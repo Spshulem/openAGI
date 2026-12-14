@@ -264,7 +264,7 @@ test("Anti-clone guard & dead-session failover redirect: Continue/Resume reuses 
   assert.equal(sentTo.at(-1).key, liveReplacement.key);
 });
 
-test("Proactive check-ins: single-publisher local-host filter, duplicate project collapse, closed-goal drop, cadence off/quiet, and agent-judged suppression/rewrite", async (t) => {
+test("Proactive check-ins: single-publisher local-host filter, duplicate project collapse, closed-goal drop, cadence off/quiet, and agent-judged suppression without rewriting the decision", async (t) => {
   const dir = makeTmpDir(t, "proactive-gate-");
   let nowMs = NOW;
   const { msgs, runtime } = makeChatRuntime([
@@ -329,22 +329,22 @@ test("Proactive check-ins: single-publisher local-host filter, duplicate project
   assert.equal(isClosedOrContradictoryDecision({ kind: "agent-ask" }, closedZombieThread), true);
 
   sup.store.upsertQuestion({
-    dedupeKey: "ask:af_closed", kind: "agent-ask", threadKey: closedZombieThread.key, prRef: "buildbetter-app/buildbetter#10423",
+    dedupeKey: "ask:af_closed", kind: "agent-ask", meta: { priority: "P1" }, threadKey: closedZombieThread.key, prRef: "buildbetter-app/buildbetter#10423",
     title: "#10423 stuck. BuildBot3 full run missing. Help?", options: ["Keep going", "Stop"],
     contextSnapshot: { threadTitle: closedZombieThread.title, recentMessages: [{ role: "user", text: "Review AppFolio" }, { role: "assistant", text: closedZombieThread.lastAgentText }] }
   });
   sup.store.upsertQuestion({
-    dedupeKey: "ask:af_1", kind: "agent-ask", threadKey: liveAppfolio1.key, prRef: "buildbetter-app/buildbetter#10423",
+    dedupeKey: "ask:af_1", kind: "agent-ask", meta: { priority: "P1" }, threadKey: liveAppfolio1.key, prRef: "buildbetter-app/buildbetter#10423",
     title: "#10423 stuck. BuildBot3 full run missing. Help?", options: ["Keep going", "Stop"],
     contextSnapshot: { threadTitle: liveAppfolio1.title, recentMessages: [{ role: "user", text: "Review AppFolio" }, { role: "assistant", text: liveAppfolio1.lastAgentText }] }
   });
   sup.store.upsertQuestion({
-    dedupeKey: "ask:af_2", kind: "agent-ask", threadKey: liveAppfolio2.key, prRef: "buildbetter-app/buildbetter#10423",
+    dedupeKey: "ask:af_2", kind: "agent-ask", meta: { priority: "P1" }, threadKey: liveAppfolio2.key, prRef: "buildbetter-app/buildbetter#10423",
     title: "#10423 stuck. BuildBot3 full run missing. Help?", options: ["Keep going", "Stop"],
     contextSnapshot: { threadTitle: liveAppfolio2.title, recentMessages: [{ role: "user", text: "Review AppFolio" }, { role: "assistant", text: liveAppfolio2.lastAgentText }] }
   });
   sup.store.upsertQuestion({
-    dedupeKey: "ask:remote", kind: "agent-ask", threadKey: remoteHostThread.key,
+    dedupeKey: "ask:remote", kind: "agent-ask", meta: { priority: "P1" }, threadKey: remoteHostThread.key,
     title: "Enable feature flag X?", options: ["Enable", "Keep off"],
     contextSnapshot: { threadTitle: remoteHostThread.title, recentMessages: [{ role: "user", text: "Feature flag X" }, { role: "assistant", text: remoteHostThread.lastAgentText }] }
   });
@@ -359,7 +359,7 @@ test("Proactive check-ins: single-publisher local-host filter, duplicate project
   assert.equal(judgedInputs[0].candidateText.includes("Remote host task"), false);
   assert.equal(msgs.length, 2, "nothing posted when agent judged it unhelpful");
 
-  // 2. When a genuinely new decision arrives and agent approves with custom phrasing, it posts tagged proactive=true.
+  // 2. The judge may approve delivery, but the recorded decision is preserved.
   nowMs += 60_000;
   agentDecision = { send: true, reason: "New merge-ready PR", message: "Quick heads-up: PR #400 (Voice rollout) is green and ready for your merge call." };
   const readyThread = {
@@ -382,7 +382,9 @@ test("Proactive check-ins: single-publisher local-host filter, duplicate project
   assert.equal(approvedRes.posted, true);
   assert.equal(approvedRes.agentReviewed, true);
   assert.equal(msgs.length, 3);
-  assert.equal(msgs[2].content, "Quick heads-up: PR #400 (Voice rollout) is green and ready for your merge call.");
+  assert.match(msgs[2].content, /Voice rollout PR #400/);
+  assert.match(msgs[2].content, /Options: Merge.*Hold/i);
+  assert.doesNotMatch(msgs[2].content, /Quick heads-up/);
   assert.equal(msgs[2].metadata.proactive, true);
   assert.equal(msgs[2].metadata.proactiveMeta.agentReviewed, true);
 
@@ -1317,6 +1319,32 @@ test("Codex round-4 fixes: post-merge deploy stays actionable, queued attachment
   assert.equal(process.env.OPENAI_MODEL_TASK_CHAT, "gpt-5");
   assert.equal(switched.result.clearedIncompatibleEffort, "xhigh");
   assert.equal(process.env.OPENAI_REASONING_EFFORT_TASK_CHAT, undefined);
+});
+
+test("set_provider revokes previous plan's API fallback before installing the live provider", async (t) => {
+  const dir = makeTmpDir(t, "plan-swap-");
+  const env = {
+    OPENAGI_PROVIDER: "codex-cli",
+    OPENAGI_FALLBACK_PROVIDERS: "openai",
+    OPENAI_API_KEY: "sk-test-fake-key-1234567890"
+  };
+  for (const [key, value] of Object.entries(env)) {
+    const old = process.env[key];
+    t.after(() => { if (old === undefined) delete process.env[key]; else process.env[key] = old; });
+    process.env[key] = value;
+  }
+  fs.writeFileSync(path.join(dir, ".env"), "OPENAGI_PROVIDER=codex-cli\nOPENAGI_FALLBACK_PROVIDERS=openai\n");
+  fs.writeFileSync(path.join(dir, "chatgpt-auth.json"), JSON.stringify({
+    accessToken: "test", expiresAt: Date.now() + 60000, planScopeGranted: true
+  }));
+  const runtime = { dataDir: dir, agentHost: { modelProvider: null }, budget: null };
+  const registry = new ToolRegistry();
+  registerCoreTools(registry, runtime);
+  const switched = await registry.invoke("set_provider", { preference: "chatgpt" }, { sessionId: "devices:supervisor:main" });
+  assert.equal(switched.result?.ok, true, switched.result?.error);
+  assert.equal(process.env.OPENAGI_FALLBACK_PROVIDERS, "none");
+  assert.match(fs.readFileSync(path.join(dir, ".env"), "utf8"), /^OPENAGI_FALLBACK_PROVIDERS=none$/m);
+  assert.equal(runtime.agentHost.modelProvider.constructor.name, "ChatGPTPlanProvider");
 });
 
 test("Codex round-5 fixes: queued drain redirects to failover replacement and claimTask throws on blocked reuse", async (t) => {

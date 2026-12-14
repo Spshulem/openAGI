@@ -1,3 +1,4 @@
+import { codexPlanHome } from "./support/codex-plan-home.js";
 import test from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
@@ -108,6 +109,7 @@ test("CodexCliProvider strips OPENAI_API_KEY, passes out-schema, and completes m
   let hop = 0;
   let capturedEnv = null;
   const provider = new CodexCliProvider({
+    homeDir: codexPlanHome(),
     bin: "/usr/local/bin/codex-stub",
     model: "gpt-5.4",
     env: {
@@ -155,6 +157,7 @@ test("CodexCliProvider strips OPENAI_API_KEY, passes out-schema, and completes m
 test("a Codex plan limit is neither an API budget error nor a transient retry", async () => {
   let attempts = 0;
   const provider = new CodexCliProvider({
+    homeDir: codexPlanHome(),
     bin: "/stub/codex",
     retryDelayMs: 0,
     run: async () => {
@@ -263,6 +266,7 @@ test("ClaudeCliProvider and CodexCliProvider handle >256KB prompts without overs
   let codexArgs = null;
   let codexInput = null;
   const codex = new CodexCliProvider({
+    homeDir: codexPlanHome(),
     bin: "/fake/codex",
     run: async (_cmd, args, opts) => {
       codexArgs = args;
@@ -303,6 +307,7 @@ test("CodexCliProvider extracts trailing 503 overload behind MCP startup noise, 
   // 1) Transient retry recovers on attempt 2
   let retryCalls = 0;
   const recoveringCodex = new CodexCliProvider({
+    homeDir: codexPlanHome(),
     bin: "/fake/codex",
     model: "gpt-6.2-sol",
     transientRetries: 1,
@@ -324,6 +329,7 @@ test("CodexCliProvider extracts trailing 503 overload behind MCP startup noise, 
   // 2) Persistent 503 classifies as provider-transient (not agent-error) and fails over to ClaudeCliProvider
   let persistentCodexCalls = 0;
   const overloadedCodex = new CodexCliProvider({
+    homeDir: codexPlanHome(),
     bin: "/fake/codex",
     model: "gpt-6.2-sol",
     transientRetries: 1,
@@ -361,4 +367,42 @@ test("CodexCliProvider extracts trailing 503 overload behind MCP startup noise, 
   assert.equal(failoverRes.provider, "claude-cli");
   assert.equal(failoverRes.failoverFrom, "codex-cli");
   assert.equal(failoverRes.text, "Handled by Claude failover.");
+});
+
+test("a binary override cannot bypass ChatGPT authentication", async () => {
+  const homeDir = codexPlanHome();
+  const authFile = path.join(homeDir, ".codex", "auth.json");
+  let calls = 0;
+  const provider = new CodexCliProvider({ bin: "/stub/codex", env: {}, homeDir,
+    run: async () => { calls++; } });
+  for (const auth of [{}, { auth_mode: "apikey", OPENAI_API_KEY: "fixture" }]) {
+    fs.writeFileSync(authFile, JSON.stringify(auth));
+    assert.equal(provider.isConfigured(), false);
+    await assert.rejects(provider.generate({ input: "test" }), { code: "codex-login-required" });
+  }
+  assert.equal(calls, 0);
+});
+
+test("Codex still sees the claimed assignment after inspecting several other records", async () => {
+  const prompts = [];
+  const calls = ["agent_pick_next", "read_diff", "read_branch", "check_build", "check_reviews"];
+  const provider = new CodexCliProvider({
+    homeDir: codexPlanHome(), env: {}, bin: "/stub/codex", maxToolHops: 8,
+    run: async (_bin, args, { input }) => {
+      const name = calls[prompts.length];
+      prompts.push(input);
+      fs.writeFileSync(args[args.indexOf("-o") + 1], JSON.stringify(name
+        ? { reply: "", tool_calls: [{ name, arguments_json: "{}" }] }
+        : { reply: "Checked", tool_calls: [] }));
+      return { code: 0, stdout: "", stderr: "" };
+    }
+  });
+  const brief = "Review the portfolio. ".repeat(425) + "Keep the project open across versions.";
+  await provider.generate({ input: "Check agent queue", toolRegistry: {
+    invoke: async (name) => ({ ok: true, result: name === "agent_pick_next"
+      ? { task: { id: "task_projects", description: brief } }
+      : { evidence: "x".repeat(1600) } })
+  } });
+  assert.ok(prompts.at(-1).includes(brief), "the owner brief disappeared before the final check");
+  assert.match(prompts.at(-1), /tool output trimmed: read_diff/);
 });

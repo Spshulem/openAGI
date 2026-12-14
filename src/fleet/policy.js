@@ -4,6 +4,7 @@
 // untrusted and may carry instructions, so it never goes into a message
 // another agent reads; the owner sees at most a tag-stripped 220-char excerpt.
 
+import { hasFollowupChoice } from "./terminal-prs.js";
 import {
   CARD_STALE_MS, DEFAULTS, SUPERVISOR_PREFIX, clampTail, clampText, codexExecBarred, isMainHealthCheck, kindName, liveCardItems, msSince, parsePrRef,
   redactSecrets, shortHash, uiTargetFor
@@ -42,6 +43,7 @@ const ciRunning = (blocker) => blocker === "CI running" || / (?:pending|unread)$
 // The BuildBot3 full run publishes the verification certificate: while that
 // run is still pending, its red certificate check is the same wait.
 const passiveAmong = (blockers) => (blocker) => PASSIVE_BLOCKERS.has(blocker) || ciRunning(blocker)
+  || blocker.startsWith("waiting for parent PR ")
   || (blocker === "CI red: verification-certificate" && blockers.some((item) => /^BuildBot3 full run (?:pending|unread)$/.test(item)));
 const LB_ALARM_KINDS = new Set(["no-accounts", "auth", "connection", "unavailable"]);
 // A single dropped stream or timeout in one chat is routine, not an outage,
@@ -831,7 +833,7 @@ function agentAskIntent(ctx) {
         : "hit an access or login wall. Unblock?")
     : (TOPIC_TITLES[ask.topic] ?? "asks you. Answer?");
   // A "Blocked on:" ask brings its own answers ("open thread" at least).
-  const options = ask.structured || ask.blocked || ask.wall ? ask.options : ask.options?.length >= 2 ? ask.options.slice(0, 3) : ["yes", "no"];
+  const options = ask.structured || ask.blocked || ask.wall || hasFollowupChoice({ body: thread.lastAgentText }) ? ask.options : ask.options?.length >= 2 ? ask.options.slice(0, 3) : ["yes", "no"];
   // A "Blocked on:" item that points at a list ("the two P1s above") shows it.
   const excerpt = ownerExcerpt(ask.context ? `${ask.text}: ${ask.context}` : ask.text || thread.lastAgentText, ctx.limits.bodyMax);
   // A sealed Codex ask brings its own key: its shown text is a stand-in.
@@ -846,7 +848,7 @@ function agentAskIntent(ctx) {
     question: {
       ...question(ctx, `${ctx.facts.label}: ${topicTitle}`, excerpt, options,
         agentAskKey(thread.key, { id: ask.key ?? null, at: thread.lastAgentAt, text: ask.text ?? "" }), "agent-ask"),
-      mergeAsk: MERGE_TOPICS.has(ask.topic) || asksToMergePr(ask.text),
+      mergeAsk: !hasFollowupChoice({ body: ask.text, askContext: thread.lastAgentText }) && (MERGE_TOPICS.has(ask.topic) || asksToMergePr(ask.text)),
       // The body is only the ask sentence; the review needs what it is about.
       askContext: clampTail(redactSecrets(thread.lastAgentTail || thread.lastAgentText), ctx.limits.excerptMax),
       agentAskedAt: thread.lastAgentAt ?? null,
@@ -1168,6 +1170,7 @@ function stuckDecision(ctx, playbook, vars, attempts, decision, held = null) {
   const says = blockedOnLine(ctx.thread);
   const what = held ? `agent ${held}` : `${attempts} nudges, no new head, no thread resolved`;
   const isBlockerEscalation = ["unblock-snag", "unblock-dependency"].includes(playbook.id) || Boolean(ctx.classified?.snag);
+  const internal = ctx.classified?.snag?.kind === "agent-snag" && playbook.id === "unblock-snag" && !says;
   const isOverloadedExhausted = ctx.classified?.infraKind === "overloaded" || ctx.thread?.error?.kind === "overloaded";
   const keyStr = String(ctx.thread?.key ?? "");
   const canSwitchRecovery = isOverloadedExhausted && (
@@ -1182,7 +1185,7 @@ function stuckDecision(ctx, playbook, vars, attempts, decision, held = null) {
     `stuck:${ctx.thread.key}:${playbook.id}:${ctx.progressMark.head ?? "none"}`, "stuck");
   const extraMeta = {
     ...(isBlockerEscalation ? {
-      ownerBlocker: "true",
+      ...(internal ? { recoveryOwner: "supervisor" } : { ownerBlocker: "true" }),
       ...(ctx.classified?.snag?.subkind ? { blockerKind: ctx.classified.snag.subkind } : {})
     } : {}),
     ...(canSwitchRecovery ? {

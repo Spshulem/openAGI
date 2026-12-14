@@ -265,7 +265,10 @@ test("an old enrollment response cannot overwrite a pairing repaired while the d
     codingNodeEnabled: false, nodeControlEnabled: false,
     nodeControlFetch: async (url, options) => {
       if (url.endsWith("/nodes/enroll")) {
-        if (++enrollments === 1) writeNodeConfig(repaired, dataDir);
+        if (++enrollments === 1) {
+          await new Promise(resolve => setTimeout(resolve, 85)); // span several heartbeat ticks
+          writeNodeConfig(repaired, dataDir);
+        }
         return Response.json({ enrolled: true });
       }
       if (url.endsWith("/nodes/heartbeat")) heartbeat.resolve(options.headers.authorization);

@@ -7,6 +7,7 @@ import Foundation
 // seen so far -- one still sending, or one that failed.
 public struct SavedChatEntry: Codable, Sendable, Equatable {
     public var id: UUID
+    public var threadRootId: String?
     public var serverID: String?
     public var role: String
     public var at: Date
@@ -38,11 +39,12 @@ public struct SavedChatEntry: Codable, Sendable, Equatable {
     // Inline visual media attached to an assistant reply. Optional: older caches decode.
     public var media: [InlineVisualItem]?
 
-    public init(id: UUID, serverID: String? = nil, role: String, at: Date, text: String, failed: Bool = false, retrySafe: Bool? = nil,
+    public init(id: UUID, threadRootId: String? = nil, serverID: String? = nil, role: String, at: Date, text: String, failed: Bool = false, retrySafe: Bool? = nil,
                 errorCode: String? = nil, sourceNodeId: String? = nil, sourceName: String? = nil, attachments: [ChatAttachment]? = nil,
                 requestID: String? = nil, detached: Bool? = nil, autoRetry: Bool? = nil, newRequestOnRetry: Bool? = nil,
                 deliveryUnknown: Bool? = nil, receiptCheck: Bool? = nil, tools: [SavedChatTool]? = nil,
                 dispatchedAgents: [DispatchedAgentRef]? = nil, media: [InlineVisualItem]? = nil) {
+        self.threadRootId = threadRootId
         self.id = id
         self.serverID = serverID
         self.role = role

@@ -161,6 +161,21 @@ test("every playbook that goes to a thread is judged; a limit resume stays mecha
   for (const id of ["manager-bb3", "manager-lb", "owner-answer", "owner-message"]) assert.equal(JUDGED_PLAYBOOKS.has(id), false, id);
 });
 
+test("plan-only nudge verdicts use ChatGPT even with legacy Claude settings", async (t) => {
+  const cfg = config(t, { enabled: true, provider: "claude", model: "claude-sonnet-5" });
+  const env = { OPENAGI_DIRECT_CODEX_CHATGPT_ONLY: "1", CODEX_CLI_MODEL: "gpt-6.2-sol" };
+  const { run, calls } = fakeRun({ action: "wait", reason: "still working" });
+  const judge = createNudgeJudge({ config: cfg, env, run });
+  await assert.rejects(judge.judge(INPUT), /ChatGPT/);
+  assert.equal(calls.length, 0);
+  fs.writeFileSync(path.join(cfg.paths.codexHome, "auth.json"), JSON.stringify({ auth_mode: "chatgpt", tokens: { access_token: "fixture" } }));
+  assert.equal((await judge.judge(INPUT)).action, "wait");
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].cmd, "/bin/codex-test");
+  assert.ok(calls[0].args.includes('forced_login_method="chatgpt"'));
+  assert.equal(calls[0].options.env.CODEX_LB_API_KEY, undefined);
+});
+
 test("judge runs codex exec read-only with the LB key and parses the doubled file", async (t) => {
   const verdict = { action: "send", reason: "CI went red after the reply", message: "verification failed on b1. Fix it and push.", question: null };
   const { run, calls } = fakeRun(JSON.stringify(verdict) + JSON.stringify(verdict));

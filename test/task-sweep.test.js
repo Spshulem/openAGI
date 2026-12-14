@@ -71,6 +71,40 @@ test("LLM pass re-homes to agent queue, tags external sends draft-only, and judg
   assert.ok(r.flagged >= 1);
 });
 
+test("cleanup keeps same-title project watches and their draft-only scope out of reclassification", async () => {
+  const tasks = new TaskStore({ runtime: {}, dataDir: dataDir() });
+  const watches = ["version history", "assignment parity"].map(description =>
+    tasks.add({ title: "Review project progress", description, tags: ["scope-watch", "plan-action"] }, { queue: "agent" }));
+  const ordinary = tasks.add({ title: "Look up the meeting time" });
+  const seen = [];
+  const modelProvider = llmProvider(title => {
+    seen.push(title);
+    return { queue: "agent", action: "act", stale: false };
+  });
+  await new TaskSweep({ runtime: { tasks, agentHost: { modelProvider } } }).sweep();
+  assert.deepEqual(watches.map(w => tasks.get(w.id)), watches);
+  assert.deepEqual(seen, [ordinary.title]);
+  assert.equal(tasks.get(ordinary.id).queue, "agent");
+});
+
+test("cleanup cannot drop a fleet reconnect while reviewing a stale snapshot", async () => {
+  const tasks = new TaskStore({ runtime: {}, dataDir: dataDir(), clock: () => 1000 });
+  const task = tasks.add({ title: "Inspect the export", tags: ["plan-action"] }, { queue: "agent" });
+  const modelProvider = llmProvider(() => {
+    tasks.agentClaimNext();
+    tasks.waitForFleet(task.id, "original");
+    return { queue: "agent", action: "act", stale: false };
+  });
+  const runtime = { tasks, agentHost: { modelProvider } };
+  await new TaskSweep({ runtime }).sweep();
+  assert.equal(tasks.get(task.id).fleetWait?.nodeId, "original");
+  runtime.agentHost.modelProvider = llmProvider(() => ({ queue: "user", stale: true }));
+  await new TaskSweep({ runtime }).sweep();
+  tasks.resumeFleetWaits("original", 2000);
+  assert.equal(tasks.agentPickNext()?.id, task.id);
+  assert.deepEqual(tasks.get(task.id).tags, ["plan-action"]);
+});
+
 test("archives terminal tasks older than the window", async () => {
   const store = new TaskStore({ runtime: {}, dataDir: dataDir() });
   const done = store.add({ title: "Finished thing" }, { source: "imessage", queue: "agent" });

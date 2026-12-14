@@ -9,7 +9,6 @@
                 <XamlControlsResources xmlns="using:Microsoft.UI.Xaml.Controls" />
             </ResourceDictionary.MergedDictionaries>
             <SolidColorBrush x:Key="NeedsYouBrush" Color="#F5A524" />
-            <SolidColorBrush x:Key="MineBubbleBrush" Color="#2B5FD9" />
         </ResourceDictionary>
     </Application.Resources>
 </Application>

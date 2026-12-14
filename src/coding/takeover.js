@@ -42,7 +42,7 @@ export function resumeCommandFor(provider, nativeSessionId) {
   return `codex resume ${nativeSessionId}`;
 }
 
-function cleanNativeHandle(raw, provider) {
+export function cleanNativeHandle(raw, provider) {
   const s = String(raw ?? "").trim();
   if (!s) return null;
   if (s.startsWith("plugin:")) {
@@ -127,6 +127,30 @@ export function takeoverChat({
     };
   }
 
+  const workspace = chat.workspaceId
+    ? (store.listWorkspaces().find((w) => w.workspaceId === chat.workspaceId) ?? null)
+    : null;
+  const { patch, provenance, nativeSessionId, resumeCommand } = planTakeoverBinding({ chat, workspace, isDirectory });
+  if (enableNode && directRunner && typeof directRunner.enableNode === "function") {
+    directRunner.enableNode(hostNodeId);
+  }
+  store.linkProvenance(chatId, provenance);
+  const updated = store.updateChat(chatId, patch);
+
+  return {
+    ok: true,
+    alreadyDirect: false,
+    chat: updated,
+    nativeSessionId,
+    resumeCommand
+  };
+}
+
+// Project the same binding for the live single-chat route and offline migration.
+// The caller must establish writer ownership before persisting the projection.
+export function planTakeoverBinding({ chat, workspace, isDirectory = DEFAULT_IS_DIRECTORY, transferredAt = nowIso() }) {
+  const { chatId } = chat;
+  const hostNodeId = chat.executionBinding?.hostNodeId ?? chat.hostNodeId ?? "local";
   if (chat.executionState !== "linked_live" && chat.executionState !== "verified_resumable") {
     throw new DirectRunnerError(
       "chat_not_eligible",
@@ -155,9 +179,6 @@ export function takeoverChat({
     );
   }
 
-  const workspace = chat.workspaceId
-    ? (store.listWorkspaces().find((w) => w.workspaceId === chat.workspaceId) ?? null)
-    : null;
   const cwd = workspace?.cwd ?? chat.executionBinding?.cwd ?? chat.metadata?.cwd ?? null;
   const checkDir = typeof isDirectory === "function" ? isDirectory : DEFAULT_IS_DIRECTORY;
   if (!cwd || !checkDir(cwd)) {
@@ -166,10 +187,6 @@ export function takeoverChat({
       409,
       `Workspace directory does not exist on host: ${cwd ?? "(none)"}`
     );
-  }
-
-  if (enableNode && directRunner && typeof directRunner.enableNode === "function") {
-    directRunner.enableNode(hostNodeId);
   }
 
   const oldExternalRef = chat.executionBinding?.externalRef
@@ -185,14 +202,14 @@ export function takeoverChat({
   const modeId = chat.executionBinding?.modeId ?? chat.metadata?.modeId ?? null;
   const resumeCommand = resumeCommandFor(provider, nativeSessionId);
 
-  store.linkProvenance(chatId, {
+  const provenance = {
     sourceKind: provider,
     hostNodeId,
     externalId: nativeSessionId,
     role: "native_resume_handle"
-  });
+  };
 
-  const updated = store.updateChat(chatId, {
+  const patch = {
     executionState: "direct_owned",
     historyOnlyReason: null,
     provider,
@@ -210,22 +227,15 @@ export function takeoverChat({
       resumeCommand,
       transferredFrom,
       transferredExternalRef: oldExternalRef,
-      transferredAt: nowIso()
+      transferredAt
     },
     metadata: {
       ...(chat.metadata ?? {}),
       nativeSessionId,
       resumeCommand
     }
-  });
-
-  return {
-    ok: true,
-    alreadyDirect: false,
-    chat: updated,
-    nativeSessionId,
-    resumeCommand
   };
+  return { patch, provenance, nativeSessionId, resumeCommand };
 }
 
 function isPaseoOriginatedChat(chat) {
@@ -342,6 +352,7 @@ export function batchPaseoTakeover({
   let queuesMigrated = 0;
   const skippedReasons = {};
   const promotedChatIds = [];
+  const sources = new Map(readPaseoDiskInventory(paseoHome).activeRecords.map(record => [record.agentId, record]));
 
   for (const chat of allChats) {
     const isPaseo = isPaseoOriginatedChat(chat);
@@ -351,6 +362,13 @@ export function batchPaseoTakeover({
 
     if (chat.executionState === "direct_owned") {
       alreadyDirect += 1;
+      continue;
+    }
+
+    const source = sources.get(chat.metadata?.paseoAgentId);
+    if (isPaseo && (source?.busy || ["running", "initializing", "busy"].includes(chat.status))) {
+      skipped += 1;
+      skippedReasons.source_busy = (skippedReasons.source_busy ?? 0) + 1;
       continue;
     }
 
@@ -456,6 +474,8 @@ function readPaseoDiskInventory(paseoHome) {
           }
           activeRecords.push({
             agentId: String(raw.id),
+            busy: ["running", "initializing", "busy"].includes(st),
+            nativeId: cleanNativeHandle(raw.persistence?.sessionId ?? raw.runtimeInfo?.sessionId, provider),
             title: redactCodingText(String(raw.title ?? `Paseo ${raw.id}`)).text.slice(0, 140),
             provider,
             cwd: raw.cwd ?? null
@@ -475,6 +495,7 @@ function readPaseoDiskInventory(paseoHome) {
     archivedAgents,
     byProvider,
     schedulesCount: schedScan.schedules.length,
+    activeSchedules: schedScan.schedules.filter(s => s.enabled).length,
     activeRecords
   };
 }
@@ -540,11 +561,21 @@ export function buildMigrationAudit({
 
   const untransferredSample = [];
   const seenSampleIds = new Set();
+  const handoffChecks = {};
   for (const rec of disk.activeRecords) {
-    if (untransferredSample.length >= 25) break;
-    if (refs.agentIds.has(rec.agentId)) continue;
     const chat = chatByPaseoAgentId.get(rec.agentId) ?? null;
-    if (chat?.executionState === "direct_owned") continue;
+    let reason = chat ? "not_yet_promoted" : "not_yet_imported";
+    if (chat?.executionState === "direct_owned") {
+      const binding = chat.executionBinding;
+      if (chat.archivedAt) reason = "archived_copy";
+      else if (rec.busy) reason = "source_busy";
+      else if (!rec.nativeId || !binding?.nativeSessionId) reason = "handle_unverified";
+      else if (normalizeDirectProvider(rec.provider) !== normalizeDirectProvider(binding.provider)
+        || rec.nativeId !== cleanNativeHandle(binding.nativeSessionId, binding.provider)) reason = "verify_handoff";
+      else continue;
+    }
+    handoffChecks[reason] = (handoffChecks[reason] ?? 0) + 1;
+    if (untransferredSample.length >= 25) continue;
     seenSampleIds.add(rec.agentId);
     untransferredSample.push({
       agentId: rec.agentId,
@@ -553,7 +584,7 @@ export function buildMigrationAudit({
       cwd: rec.cwd,
       chatId: chat?.chatId ?? null,
       executionState: chat?.executionState ?? null,
-      reason: chat ? "not_yet_promoted" : "not_yet_imported"
+      reason
     });
   }
   for (const chat of allChats) {
@@ -583,6 +614,8 @@ export function buildMigrationAudit({
       totalAgents: disk.totalAgents,
       activeAgents: disk.activeAgents,
       runningAgents: disk.runningAgents,
+      activeSchedules: disk.activeSchedules,
+      handoffChecks,
       archivedAgents: disk.archivedAgents,
       byProvider: disk.byProvider,
       schedulesCount: disk.schedulesCount

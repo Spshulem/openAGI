@@ -256,7 +256,7 @@ struct CodingWorkspaceView: View {
             Button {
               selectedChatId = hit.chatId
               highlightedChatId = hit.chatId
-              highlightedEventId = hit.eventId
+              highlightedEventId = hit.eventId == "meta:\(hit.chatId)" ? nil : hit.eventId
               if client.chat(for: hit.chatId) == nil {
                 Task {
                   _ = await client.fetchChat(chatId: hit.chatId)

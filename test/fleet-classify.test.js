@@ -817,3 +817,10 @@ test("classifyThread recognizes peer/remote-dev agent waits without misclassifyi
   });
   assert.notEqual(classify(sameSentenceResolved, { pr: null }).state, "waiting-ci");
 });
+
+test("a PR merged after a compound ask leaves its named next-step choices outstanding", () => {
+  const thread = makeThread({ lastAgentText: "Want me to merge AI-SEO #26 and kick off next step: PostHog, PEEC or competitor ad libraries?" });
+  const result = classify(thread, { pr: makePr({ state: "MERGED", mergedAt: ago(5 * MIN) }) });
+  assert.equal(result.state, "needs-human");
+  assert.deepEqual(result.ask.options, ["PostHog", "PEEC", "competitor ad libraries"]);
+});

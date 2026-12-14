@@ -1,3 +1,4 @@
+import CryptoKit
 import AppKit
 import Foundation
 
@@ -11,12 +12,13 @@ import Foundation
 /// flight, until the daemon says what happened.
 @MainActor
 final class FleetConsumer: ObservableObject {
-  static let shared = FleetConsumer()
+  static let shared = FleetConsumer(recentDefaults: .standard)
 
   @Published private(set) var questions: [FleetQuestion] = []
   @Published private(set) var openQuestionIDs: Set<String> = []
   /// The last scan's threads, for the Watching list under the questions.
   @Published private(set) var threads: [FleetThread] = []
+  @Published private(set) var migratedRecents: [String] = []
   /// The hub's decision brief for each open question, by question id.
   @Published private(set) var cardBriefs: [String: FleetCardBrief] = [:]
   @Published private(set) var activityEvents: [FleetActivityEvent] = []
@@ -159,6 +161,33 @@ final class FleetConsumer: ObservableObject {
   private let sendReplyTransport: (URLRequest) async throws -> (Data, URLResponse)
   /// State GETs; defaults to URLSession.shared, injectable so tests never hit a live daemon.
   private let fetchState: (URLRequest) async throws -> (Data, URLResponse)
+  private let recentDefaults: UserDefaults?
+
+  private func recentCacheKey() -> String {
+    let identity = AppState.shared.baseURL.absoluteString + "\n" + (AppState.shared.authToken() ?? "")
+    let digest = SHA256.hash(data: Data(identity.utf8)).map { String(format: "%02x", $0) }.joined()
+    return "workspace.recentTranscript." + digest
+  }
+
+  func restoreRecentDetails(_ keys: [String]) {
+    guard let pages = recentDefaults?.dictionary(forKey: recentCacheKey()) else { return }
+    for key in keys.prefix(8) where details[key] == nil {
+      guard let data = pages[key] as? Data, let detail = FleetThreadDetail.decodeResponse(data),
+            detail.key == key else { continue }
+      storeDetail(detail, for: key)
+    }
+  }
+
+  private func saveRecentDetail(_ data: Data, key: String, scope: String?) {
+    guard let defaults = recentDefaults, let scope, scope == recentCacheKey(), data.count <= 512 * 1024 else { return }
+    let keys = SidebarRecentSessionsHelper.parseKeys(defaults.string(forKey: "workspace.recentSessionKeys") ?? "")
+    guard keys.contains(key) else { return }
+    var pages = (defaults.dictionary(forKey: scope) ?? [:]).filter { keys.contains($0.key) }
+    guard pages[key] as? Data != data else { return }
+    pages[key] = data
+    defaults.set(pages, forKey: scope)
+  }
+
   private let itemDraftStore: FleetQuestionItemDraftStore
 
   private nonisolated static let replyURLSession: URLSession = {
@@ -172,7 +201,9 @@ final class FleetConsumer: ObservableObject {
        send: ((URLRequest) async throws -> (Data, URLResponse))? = nil,
        fetchState: @escaping (URLRequest) async throws -> (Data, URLResponse) = { try await URLSession.shared.data(for: $0) },
        itemDraftDefaults: UserDefaults = .standard,
+       recentDefaults: UserDefaults? = nil,
        maxCachedDetails: Int = FleetConsumer.defaultMaxCachedDetails) {
+    self.recentDefaults = recentDefaults
     self.fetchDetail = fetchDetail
     self.send = send ?? { try await URLSession.shared.data(for: $0) }
     self.sendReplyTransport = send ?? { try await FleetConsumer.replyURLSession.data(for: $0) }
@@ -397,6 +428,8 @@ final class FleetConsumer: ObservableObject {
           lastOwnerRequestsFetchedAt = Date()
           Task { await self.fetchOwnerRequests() }
         }
+      case 503 where !details.isEmpty:
+        setRefreshError("Hub is unavailable. Showing cached conversations.")
       case 404, 503:
         // No supervisor on this daemon (or a daemon too old to have one).
         clearState()
@@ -1442,8 +1475,11 @@ final class FleetConsumer: ObservableObject {
     } catch {
       replyNotes[slot] = FleetNote(text: "Couldn't reach the supervisor. Try again.", isError: true)
     }
-    // The chat moved on (or should have): read it again.
-    if case let .thread(key) = target { await loadDetail(key) }
+    // A send receipt releases the composer. A slow read cannot hold up the
+    // next queued message. Card replies still reconcile against their thread.
+    if case let .thread(key) = target {
+      Task { [weak self] in await self?.loadDetail(key, silent: true) }
+    }
     if case .question = target, let key = replyThreadKey(item) { await loadDetail(key) }
     moveClosedQuestionLeftovers(item, slot: slot, fallbackKey: fallbackKey)
   }
@@ -1625,7 +1661,7 @@ final class FleetConsumer: ObservableObject {
       return
     }
     let hasLoadedMessages = !(details[key]?.conversation?.messages.isEmpty ?? true)
-    let showLoadingIndicator = !silent || !hasLoadedMessages
+    let showLoadingIndicator = !hasLoadedMessages
     if detailErrors[key] != nil {
       detailErrors[key] = nil
     }
@@ -1641,7 +1677,7 @@ final class FleetConsumer: ObservableObject {
     }
     repeat {
       pendingDetails.remove(key)
-      await readDetail(key, silent: silent)
+      await readDetail(key, silent: silent || hasLoadedMessages)
     } while pendingDetails.contains(key)
   }
 
@@ -1655,9 +1691,11 @@ final class FleetConsumer: ObservableObject {
   }
 
   private func readDetail(_ key: String, silent: Bool = false) async {
-    let req = request(path: Self.threadPath(key, limit: 8, before: nil), method: "GET", timeout: Self.detailTimeoutSeconds)
+    let cacheScope = recentDefaults == nil ? nil : recentCacheKey()
+    let native = key.hasPrefix("coding:")
+    let req = request(path: Self.threadPath(key, limit: 8, before: nil), method: "GET", timeout: native ? 20 : Self.detailTimeoutSeconds)
     for attempt in 0...1 {
-      let canRetry = attempt == 0
+      let canRetry = !native && attempt == 0
       let hasExistingMessages = !(details[key]?.conversation?.messages.isEmpty ?? true)
       do {
         let (data, response) = try await fetchDetail(req)
@@ -1667,10 +1705,15 @@ final class FleetConsumer: ObservableObject {
           let detail = await Task.detached(priority: .userInitiated) {
             FleetThreadDetail.decodeResponse(data)
           }.value
-          if let detail {
+          if let detail, detail.key == key {
+            guard cacheScope == nil || cacheScope == recentCacheKey() else { return }
+            guard !Task.isCancelled else { return }
             if detailErrors[key] != nil {
               detailErrors[key] = nil
             }
+            if !(detail.conversation?.messages.isEmpty ?? true) {
+              saveRecentDetail(data, key: key, scope: cacheScope)
+            } else if silent && hasExistingMessages { return }
             storeDetail(detail, for: key)
           } else if !silent || !hasExistingMessages {
             detailErrors[key] = "Couldn't read transcript response from the hub."
@@ -2223,9 +2266,7 @@ final class FleetConsumer: ObservableObject {
 
   func apply(_ state: FleetState) {
     generation &+= 1
-    stateRevision &+= 1
     let now = Date()
-    lastFetchedAt = now
     pruneExpiredQuestionTombstones(now: now)
     let activeTombstones = activeActedQuestionIDs
     let filteredQuestions = activeTombstones.isEmpty
@@ -2234,7 +2275,19 @@ final class FleetConsumer: ObservableObject {
     let filteredCards = activeTombstones.isEmpty
       ? state.cards
       : state.cards.filter { !activeTombstones.contains($0.questionKey) && !activeTombstones.contains($0.id) }
+    let nextCardBriefs = Dictionary(filteredCards.map { ($0.questionKey, $0) }, uniquingKeysWith: { first, _ in first })
     let open = Set(filteredQuestions.map(\.id))
+    let dataChanged = (
+      filteredQuestions != questions
+      || nextCardBriefs != cardBriefs
+      || state.threads != threads
+      || state.activityEvents != activityEvents
+      || state.status != status
+    )
+    if dataChanged || lastFetchedAt == nil {
+      stateRevision &+= 1
+      lastFetchedAt = now
+    }
     // A timed-out answer whose question has since closed: say so, since its
     // row (and the "may still be sending" note in it) is about to go.
     for id in stillSending where !open.contains(id) {
@@ -2242,14 +2295,16 @@ final class FleetConsumer: ObservableObject {
       sendingDeadline[id] = nil
     }
     stillSending.formIntersection(open)
-    notes = notes.filter { open.contains($0.key) }
+    let nextNotes = notes.filter { open.contains($0.key) }
+    if nextNotes != notes { notes = nextNotes }
     let oldQuestions = questions
-    questions = filteredQuestions
+    if questions != filteredQuestions { questions = filteredQuestions }
     if currentQuestionIndex >= questions.count {
-      currentQuestionIndex = max(0, questions.count - 1)
+      let clamped = max(0, questions.count - 1)
+      if currentQuestionIndex != clamped { currentQuestionIndex = clamped }
     }
-    openQuestionIDs = open
-    cardBriefs = Dictionary(filteredCards.map { ($0.questionKey, $0) }, uniquingKeysWith: { first, _ in first })
+    if openQuestionIDs != open { openQuestionIDs = open }
+    if cardBriefs != nextCardBriefs { cardBriefs = nextCardBriefs }
     if let currentPortfolio = portfolio, !activeTombstones.isEmpty {
       let filteredPortfolio = Self.filterPortfolio(currentPortfolio, tombstones: activeTombstones)
       if filteredPortfolio != currentPortfolio {
@@ -2259,10 +2314,11 @@ final class FleetConsumer: ObservableObject {
     }
     reconcileMergeWaits(state)
     reconcileQuestionItems(closed: oldQuestions.map(\.id).filter { !open.contains($0) })
-    threads = state.threads
-    activityEvents = state.activityEvents
-    nextTickAt = state.nextTickAt
-    status = state.status
+    if threads != state.threads { threads = state.threads }
+    if migratedRecents != state.migratedRecents { migratedRecents = state.migratedRecents }
+    if activityEvents != state.activityEvents { activityEvents = state.activityEvents }
+    if nextTickAt != state.nextTickAt { nextTickAt = state.nextTickAt }
+    if status != state.status { status = state.status }
     // The detail screen stays while its question or thread does; a closed
     // question falls back to its thread.
     let keys = Set(state.threads.map(\.key))

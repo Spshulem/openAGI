@@ -934,6 +934,10 @@ function providerTag(provider) {
   return cls || "provider";
 }
 
+function canAttemptFallback(provider) {
+  return provider?.canAttemptFallback?.() ?? provider?.isConfigured?.() ?? true;
+}
+
 export class FailoverModelProvider {
   constructor(primary, fallbacks = []) {
     this.primary = primary;
@@ -977,7 +981,7 @@ export class FailoverModelProvider {
     // When a zero-API-cost fallback (CLI subscription, ChatGPT plan, local model,
     // or unmetered proxy) is available, do not let AgentHost preflight abort the
     // turn before FailoverModelProvider can fail over on BUDGET_EXCEEDED.
-    if (this.fallbacks.some((provider) => isZeroApiCostProvider(provider) && (provider.isConfigured?.() ?? true))) {
+    if (this.fallbacks.some((provider) => isZeroApiCostProvider(provider) && canAttemptFallback(provider))) {
       return null;
     }
     return this.primary?.budgetGuard ?? null;
@@ -1032,7 +1036,7 @@ export class FailoverModelProvider {
 
     for (let index = 0; index < this.providers.length; index += 1) {
       const candidate = this.providers[index];
-      if (!candidate || candidate.isConfigured?.() === false) continue;
+      if (!candidate || !canAttemptFallback(candidate)) continue;
       if (budgetOnly && !isZeroApiCostProvider(candidate)) continue;
 
       let invokedTool = false;
@@ -1079,7 +1083,7 @@ export class FailoverModelProvider {
         lastError = error;
         lastCandidate = candidate;
         if (invokedTool || args.context?.signal?.aborted) throw error;
-        const remaining = this.providers.slice(index + 1).filter((p) => p && p.isConfigured?.() !== false);
+        const remaining = this.providers.slice(index + 1).filter(canAttemptFallback);
         if (remaining.length === 0) throwPreservingBudget(error, candidate);
 
         if (isBudgetFailure(error)) {
@@ -1130,7 +1134,7 @@ function parseFallbackProviderOrder(raw, primaryKey) {
   if (text) {
     return [...new Set(text.split(/[\s,]+/).map((entry) => entry.trim()).filter((entry) => entry && entry !== primaryKey))];
   }
-  if (["local", "on-device", "deterministic", "codex-cli", "chatgpt"].includes(primaryKey)) return [];
+  if (["local", "on-device", "deterministic", "claude-cli", "codex-cli", "chatgpt"].includes(primaryKey)) return [];
   return DEFAULT_FALLBACK_ORDER.filter((key) => key !== primaryKey);
 }
 
@@ -1200,7 +1204,7 @@ export function createModelProvider(options = {}) {
     const fallbacks = [];
     for (const key of order) {
       const candidate = getProvider(key);
-      if (candidate && candidate !== primary && candidate.isConfigured?.()) {
+      if (candidate && candidate !== primary && canAttemptFallback(candidate)) {
         fallbacks.push(candidate);
       }
     }
@@ -1217,10 +1221,7 @@ export function createModelProvider(options = {}) {
   if (preference === "on-device") return onDevice();
   if (preference === "openai" && openai.isConfigured()) return cloud(openai, "openai");
   if (preference === "anthropic" && anthropic.isConfigured()) return cloud(anthropic, "anthropic");
-  if (preference === "claude-cli") {
-    const claudeCli = getProvider("claude-cli");
-    if (claudeCli.isConfigured()) return cloud(claudeCli, "claude-cli");
-  }
+  if (preference === "claude-cli") return cloud(getProvider("claude-cli"), "claude-cli");
   if (preference === "codex-cli") return cloud(getProvider("codex-cli"), "codex-cli");
   // Sign in with ChatGPT: billed to the owner's plan, so no budget guard.
   const chatgpt = getProvider("chatgpt");

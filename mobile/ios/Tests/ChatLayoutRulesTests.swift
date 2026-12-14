@@ -1,17 +1,23 @@
 import XCTest
 @testable import OpenAGI
 
-// The chat's layout rules: a column that meets the pane's edges, and a
-// queue tray that folds and never takes the composer's room.
 final class ChatLayoutRulesTests: XCTestCase {
-    func testTheQueueFoldsWhenLongAndOpensWhenEditing() {
-        XCTAssertTrue(ChatQueueTray.isOpen(choice: nil, count: 1, editing: false))
-        XCTAssertTrue(ChatQueueTray.isOpen(choice: nil, count: 2, editing: false))
-        XCTAssertFalse(ChatQueueTray.isOpen(choice: nil, count: 3, editing: false), "a long queue starts folded")
-        XCTAssertTrue(ChatQueueTray.isOpen(choice: true, count: 5, editing: false), "the owner's choice wins")
-        XCTAssertFalse(ChatQueueTray.isOpen(choice: false, count: 1, editing: false))
-        XCTAssertTrue(ChatQueueTray.isOpen(choice: false, count: 5, editing: true), "an edit is always shown")
-        XCTAssertEqual(ChatQueueTray.title(count: 4, editing: false), "Queued (4)")
+    func testPreviewFollowsMessageThroughAppendDrainAndSendNowReordering() {
+        let a = UUID(), b = UUID(), c = UUID(), d = UUID()
+        XCTAssertEqual(ChatQueuePaging.selection(nil, from: [], to: [a, b]), a)
+        XCTAssertEqual(ChatQueuePaging.selection(b, from: [a, b], to: [a, b, c]), b)
+        XCTAssertEqual(ChatQueuePaging.selection(b, from: [a, b, c], to: [b, c]), b)
+        XCTAssertEqual(ChatQueuePaging.selection(b, from: [b, c], to: [c, b, d]), b)
+        XCTAssertEqual(ChatQueuePaging.selection(b, from: [c, b, d], to: [c, b, d], editing: d), d)
+    }
+
+    func testDrainedSelectionFindsASurvivingNeighborOrResetsForANewQueue() {
+        let a = UUID(), b = UUID(), c = UUID(), d = UUID(), e = UUID()
+        let ids = [a, b, c, d]
+        XCTAssertEqual(ChatQueuePaging.selection(b, from: ids, to: [a, d, e]), d)
+        XCTAssertEqual(ChatQueuePaging.selection(d, from: ids, to: [a, b, e]), b)
+        XCTAssertEqual(ChatQueuePaging.selection(c, from: ids, to: [e]), e)
+        XCTAssertNil(ChatQueuePaging.selection(c, from: ids, to: []))
     }
 
     func testTheColumnSpansPhonesAndTheDuo() {

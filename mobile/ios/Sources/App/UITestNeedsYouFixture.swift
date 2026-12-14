@@ -1220,6 +1220,7 @@ enum UITestNeedsYouFixture {
   {
    "id": "fq_regression",
    "questionId": "fq_regression",
+   "originalMessage": "Managers should see the same Sales flag in reports and integrations. Both checks passed. Wait for independent review or bypass it for both changes?",
    "kind": "approval",
    "kindLabel": "Needs Decision",
    "rank": 1,
@@ -1396,7 +1397,7 @@ enum UITestNeedsYouFixture {
    "headSha": null,
    "ciState": null,
    "mergeState": null,
-   "noticedAt": null,
+   "noticedAt": "2026-11-26T15:59:00.000Z",
    "answerIn": "here",
    "risky": false,
    "options": [

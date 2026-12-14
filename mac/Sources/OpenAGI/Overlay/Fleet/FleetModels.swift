@@ -712,11 +712,12 @@ struct FleetState: Decodable, Equatable {
   var cards: [FleetCardBrief] = []
   var preferences: FleetPreferences? = nil
   var freshnessBanner: FleetFreshnessBanner? = nil
+  var migratedRecents: [String] = []
 
   enum CodingKeys: String, CodingKey {
     case mode, enabled, running, lastTickAt, nextTickAt, lastError, questions, snapshot, activityEvents, cards, preferences, freshness
   }
-  private enum SnapshotKeys: String, CodingKey { case threads }
+  private enum SnapshotKeys: String, CodingKey { case threads, migratedRecents }
   private enum FreshnessKeys: String, CodingKey { case banner }
 
   var status: FleetStatus {
@@ -756,6 +757,7 @@ extension FleetState {
     let snapshot = try? c.nestedContainer(keyedBy: SnapshotKeys.self, forKey: .snapshot)
     let rawThreads = (try? snapshot?.decodeIfPresent([Lossy<FleetThread>].self, forKey: .threads)) ?? nil
     threads = (rawThreads ?? []).compactMap { $0.value }
+    migratedRecents = (try? snapshot?.decodeIfPresent([String].self, forKey: .migratedRecents)) ?? []
     activityEvents = ((try? c.decodeIfPresent([Lossy<FleetActivityEvent>].self, forKey: .activityEvents)) ?? []).compactMap { $0.value }
     cards = ((try? c.decodeIfPresent([Lossy<FleetCardBrief>].self, forKey: .cards)) ?? []).compactMap { $0.value }
     preferences = try? c.decodeIfPresent(FleetPreferences.self, forKey: .preferences)
@@ -790,6 +792,8 @@ struct FleetCardBrief: Decodable, Equatable {
   var adminMergeEligible: Bool = false
   /// Goal / Status / Decision / Recommendation (src/fleet/decision-view.js).
   /// Nil from a hub before it: the card keeps the older brief rendering.
+  var originalMessage: String? = nil
+  var originalMessageTruncated: Bool = false
   var decisionView: FleetDecisionView? = nil
   var primaryAction: FleetCardAction? = nil
   var secondaryAction: FleetCardAction? = nil
@@ -826,7 +830,7 @@ struct FleetCardBrief: Decodable, Equatable {
   enum CodingKeys: String, CodingKey {
     case id, questionId, needsYou, kind, headline, summary, brief, recommendation, prRef, prUrl, ciState, adminMergeEligible
     case decisionView, primaryAction, secondaryAction, extraActions, suggestedReplies
-    case questionItems, questionItemsSummary, mergeAttempt
+    case questionItems, questionItemsSummary, mergeAttempt, originalMessage, originalMessageTruncated
   }
   private enum BriefKeys: String, CodingKey { case context, currentState, whatChanged, decision, details, verified, blocked }
 
@@ -909,6 +913,8 @@ struct FleetCardBrief: Decodable, Equatable {
       .compactMap(\.value)
       .filter { seenItems.insert($0.itemId).inserted }
     questionItemsSummary = try? c.decodeIfPresent(FleetQuestionItemsSummary.self, forKey: .questionItemsSummary)
+    originalMessage = try? c.decodeIfPresent(String.self, forKey: .originalMessage)
+    originalMessageTruncated = (try? c.decode(Bool.self, forKey: .originalMessageTruncated)) ?? false
     mergeAttempt = try? c.decodeIfPresent(FleetMergeAttempt.self, forKey: .mergeAttempt)
   }
 }

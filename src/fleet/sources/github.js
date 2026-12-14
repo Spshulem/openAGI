@@ -37,8 +37,24 @@ export const DEFAULT_REQUIRED_CHECKS = Object.freeze({
   "buildbetter-app/buildbetter": Object.freeze([Object.freeze({ name: "BuildBot3 full verification", label: "BuildBot3 full run", how: "bb-verify --full --pr" })])
 });
 
+// A green PR may target another open PR rather than the repository's
+// release destination. Include this in probes too: a parent can close or
+// change without changing the child's own head or update timestamp.
+const STACK_FIELDS = " repository{nameWithOwner defaultBranchRef{name}} parentBranch:baseRef{associatedPullRequests(first:5,states:[OPEN]){nodes{number state headRefName headRepository{nameWithOwner} repository{nameWithOwner}}}}";
+
+function stackParent(node) {
+  const repo = node.repository?.nameWithOwner;
+  const base = node.baseRefName;
+  if (!repo || !base || base === node.repository.defaultBranchRef?.name) return null;
+  const parent = node.parentBranch?.associatedPullRequests?.nodes?.find(p =>
+    p?.state === "OPEN" && p.number !== node.number && p.headRefName === base
+    && p.headRepository?.nameWithOwner === repo && p.repository?.nameWithOwner === repo);
+  return parent ? prRefKey(repo, parent.number) : null;
+}
+
 const PR_FRAGMENT = [
   "fragment P on PullRequest { number url title body additions deletions changedFiles state isDraft headRefName headRefOid baseRefName mergeStateStatus mergeable reviewDecision createdAt updatedAt mergedAt closedAt",
+  STACK_FIELDS,
   " commits(last:1){nodes{commit{oid committedDate statusCheckRollup{state contexts(first:100){checkRunCountsByState{state count} statusContextCountsByState{state count} nodes{__typename",
   " ... on CheckRun{name status conclusion startedAt completedAt detailsUrl} ... on StatusContext{context state createdAt}}}}}}}",
   " reviewThreads(first:100){totalCount pageInfo{hasNextPage} nodes{isResolved isOutdated comments(last:1){nodes{author{login}}}}}",
@@ -360,6 +376,7 @@ export function normalizePr(repo, node, config) {
     headRef: node.headRefName ?? "",
     headOid,
     baseRef: node.baseRefName ?? "",
+    stackParent: stackParent(node),
     mergeState: node.mergeStateStatus ?? null,
     mergeable: node.mergeable ?? null,
     reviewDecision: node.reviewDecision ?? null,
@@ -513,6 +530,7 @@ export function prFingerprint(node) {
   const unresolved = Array.isArray(threads) ? threads.filter((thread) => thread && !thread.isResolved).length : null;
   return JSON.stringify([
     node.state ?? null, Boolean(node.isDraft), node.headRefOid ?? null, node.updatedAt ?? null,
+    node.baseRefName ?? null, stackParent(node),
     node.mergeable ?? null, node.mergeStateStatus ?? null, node.reviewDecision ?? null,
     rollup, checks, unresolved, node.reviewThreads?.pageInfo?.hasNextPage === true, node.comments?.totalCount ?? null
   ]);
@@ -521,7 +539,8 @@ export function prFingerprint(node) {
 const PROBE_BATCH_SIZE = 50;
 // No nested connections: about two points per 50 PRs, where the full read
 // costs about one per PR.
-const PROBE_FIELDS = "number state isDraft headRefOid updatedAt mergedAt closedAt mergeable mergeStateStatus reviewDecision"
+const PROBE_FIELDS = "number state isDraft headRefOid baseRefName updatedAt mergedAt closedAt mergeable mergeStateStatus reviewDecision"
+  + STACK_FIELDS
   // Per-state check counts: one more request per PR, no check nodes. They
   // move when a check fails or reruns even while the raw rollup state does
   // not (a red rollup summarizeChecks reads green after a cancelled

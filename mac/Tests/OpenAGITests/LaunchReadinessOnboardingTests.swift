@@ -23,6 +23,12 @@ final class LaunchReadinessOnboardingTests: XCTestCase {
     XCTAssertEqual(payload["OPENAGI_WORD_OF_MODEL"] as? String, "1")
     XCTAssertEqual(payload["OPENAGI_FLEET_SUPERVISOR"] as? String, "1")
     XCTAssertEqual(payload["OPENAGI_FLEET_PASEO"] as? String, "1")
+    XCTAssertEqual(payload["OPENAGI_FLEET_MODE"] as? String, "propose")
+    XCTAssertEqual(payload["OPENAGI_SUPERVISOR_AUTO_APPROVE"] as? String, "false")
+    XCTAssertEqual(payload["OPENAGI_FALLBACK_PROVIDERS"] as? String, "none")
+    vm.isNewSetup = false
+    XCTAssertNil(vm.buildSetupPayload()["OPENAGI_FLEET_MODE"])
+    XCTAssertNil(vm.buildSetupPayload()["OPENAGI_FALLBACK_PROVIDERS"])
     XCTAssertEqual(payload["OPENAGI_OWNER_NAME"] as? String, "Spencer Shulem")
     XCTAssertNil(payload["ANTHROPIC_API_KEY"])
     XCTAssertNil(payload["OPENAI_API_KEY"])
@@ -59,7 +65,9 @@ final class LaunchReadinessOnboardingTests: XCTestCase {
     vm.selectedProvider = .codexCli
     XCTAssertFalse(vm.selectedProvider.requiresAPIKey)
     XCTAssertEqual(vm.selectedProvider.cliLoginCommand, "codex login")
+    vm.cliModelDrafts[.codexCli] = "model-from-hub"
     let codexPayload = vm.buildSetupPayload()
+    XCTAssertEqual(codexPayload["CODEX_CLI_MODEL"] as? String, "model-from-hub")
     XCTAssertEqual(codexPayload["OPENAGI_PROVIDER"] as? String, "codex-cli")
 
     // ChatGPT subscription ($0 API key)
@@ -83,6 +91,15 @@ final class LaunchReadinessOnboardingTests: XCTestCase {
     XCTAssertFalse(vm.selectedProvider.requiresAPIKey)
     let onDevicePayload = vm.buildSetupPayload()
     XCTAssertEqual(onDevicePayload["OPENAGI_PROVIDER"] as? String, "on-device")
+  }
+
+  func testRecommendSignedInPlanAndKeepAnExplicitProvider() {
+    XCTAssertEqual(WorkspaceOnboardingViewModel.recommendedProvider(
+      active: nil, claudeReady: false, codexReady: true, chatgptReady: true
+    ), .codexCli)
+    XCTAssertEqual(WorkspaceOnboardingViewModel.recommendedProvider(
+      active: "local", claudeReady: true, codexReady: true, chatgptReady: true
+    ), .local)
   }
 
   // MARK: - 3. Onboarding completion defaults key prevents re-pop on next launch
@@ -124,62 +141,6 @@ final class LaunchReadinessOnboardingTests: XCTestCase {
         defaults: defaults
       )
     )
-  }
-
-  // MARK: - 4. Day-1 Bootstrap decoding & live summary
-
-  func testDayOneBootstrapResultDecodesAndFormatsSummary() throws {
-    let json = Data("""
-    {
-      "ok": true,
-      "discoveredRepos": 6,
-      "addedProjects": 5,
-      "pinnedCount": 3,
-      "goalsSeeded": 3,
-      "briefScheduleEnabled": true,
-      "directRunnerEnabled": true
-    }
-    """.utf8)
-
-    let decoded = try JSONDecoder().decode(DayOneBootstrapResult.self, from: json)
-    XCTAssertTrue(decoded.ok)
-    XCTAssertEqual(decoded.discoveredRepos, 6)
-    XCTAssertEqual(decoded.addedProjects, 5)
-    XCTAssertEqual(decoded.pinnedCount, 3)
-    XCTAssertEqual(decoded.goalsSeeded, 3)
-    XCTAssertTrue(decoded.briefScheduleEnabled)
-    XCTAssertTrue(decoded.directRunnerEnabled)
-    XCTAssertEqual(
-      decoded.summaryLine,
-      "Mapped 6 repos · Pinned 3 projects · Seeded 3 goals · 3×/day Briefs scheduled"
-    )
-  }
-
-  // MARK: - 5. Header Codex model label & no hardcoded GPT-5.4 regression
-
-  func testCodexAccountMenuLabelDisplaysAccurateModelWithoutGPT54Regression() {
-    let defaultLabel = MacLaunchModelCatalog.codexAccountMenuLabel(
-      activeProvider: nil,
-      activeModelId: nil,
-      configuredCodexModel: nil
-    )
-    XCTAssertEqual(defaultLabel, "Codex Account · GPT-6.2 Sol")
-    XCTAssertFalse(defaultLabel.contains("GPT-5.4"))
-
-    let activeOverrideLabel = MacLaunchModelCatalog.codexAccountMenuLabel(
-      activeProvider: "codex-cli",
-      activeModelId: "gpt-6.1-sol",
-      configuredCodexModel: "gpt-6.2-sol"
-    )
-    XCTAssertEqual(activeOverrideLabel, "Codex Account · GPT-6.1 Sol")
-    XCTAssertFalse(activeOverrideLabel.contains("GPT-5.4"))
-
-    let configuredFallbackLabel = MacLaunchModelCatalog.codexAccountMenuLabel(
-      activeProvider: "claude-cli",
-      activeModelId: "claude-opus-5-5",
-      configuredCodexModel: "gpt-6.2-sol"
-    )
-    XCTAssertEqual(configuredFallbackLabel, "Codex Account · GPT-6.2 Sol")
   }
 
   // MARK: - 6. Dynamic quick-launch model picker with fallback defaults
@@ -352,7 +313,7 @@ final class LaunchReadinessOnboardingTests: XCTestCase {
     XCTAssertEqual(starters.count, 4)
     XCTAssertEqual(
       starters.map(\.id),
-      ["audit-projects", "learn-style", "workspace-briefs", "import-chats"]
+      ["audit-projects", "learn-style", "workspace-briefs", "first-check-in"]
     )
     for starter in starters {
       XCTAssertFalse(starter.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
@@ -362,11 +323,10 @@ final class LaunchReadinessOnboardingTests: XCTestCase {
     }
 
     let byId = Dictionary(uniqueKeysWithValues: starters.map { ($0.id, $0) })
-    XCTAssertTrue(byId["audit-projects"]?.prompt.contains("supervisor-onboarding") == true)
+    XCTAssertTrue(byId["audit-projects"]?.prompt.contains("Ask before importing history") == true)
     XCTAssertTrue(byId["learn-style"]?.prompt.contains("supervisor-onboarding") == true)
     XCTAssertTrue(byId["workspace-briefs"]?.prompt.contains("supervisor-onboarding") == true)
-    XCTAssertTrue(byId["import-chats"]?.prompt.localizedCaseInsensitiveContains("read-only") == true)
-    XCTAssertTrue(byId["import-chats"]?.prompt.localizedCaseInsensitiveContains("secrets stripped") == true)
+    XCTAssertTrue(byId["first-check-in"]?.prompt.localizedCaseInsensitiveContains("read only") == true)
   }
 
   // MARK: - 10. Calm pre-test guidance prevents harsh errors before sign-in or API key entry

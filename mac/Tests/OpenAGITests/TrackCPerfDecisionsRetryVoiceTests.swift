@@ -132,7 +132,27 @@ final class TrackCPerfDecisionsRetryVoiceTests: XCTestCase {
   // MARK: - 4. FleetConsumer silent poll & decide percent-encoding + inFlightOption
 
   @MainActor
-  func testSilentLoadDetailDoesNotToggleDetailLoadingWhenMessagesAlreadyLoaded() async {
+  func testRecentTranscriptSurvivesRelaunchAndHub503() async throws {
+    let suite = "recent-test-" + UUID().uuidString
+    let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+    defer { defaults.removePersistentDomain(forName: suite) }
+    defaults.set("paseo:s1", forKey: "workspace.recentSessionKeys")
+    let body = Data(#"{"thread":{"key":"paseo:s1","conversation":{"messages":[{"id":"m","role":"user","text":"Cached"}]}}}"#.utf8)
+    let first = FleetConsumer(fetchDetail: { req in
+      (body, HTTPURLResponse(url: req.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!)
+    }, recentDefaults: defaults)
+    await first.loadDetail("paseo:s1")
+    let offline = FleetConsumer(fetchState: { req in
+      (Data(), HTTPURLResponse(url: req.url!, statusCode: 503, httpVersion: nil, headerFields: nil)!)
+    }, recentDefaults: defaults)
+    offline.restoreRecentDetails(["paseo:s1"])
+    XCTAssertEqual(offline.details["paseo:s1"]?.conversation?.messages.first?.text, "Cached")
+    await offline.refresh()
+    XCTAssertEqual(offline.details["paseo:s1"]?.conversation?.messages.first?.text, "Cached")
+  }
+
+  @MainActor
+  func testOpeningCachedDetailDoesNotToggleLoading() async {
     let body = Data("""
       {"thread":{"key":"paseo:s1","conversation":{"messages":[
         {"id":"m1","role":"user","text":"Hi"},
@@ -157,8 +177,8 @@ final class TrackCPerfDecisionsRetryVoiceTests: XCTestCase {
     await consumer.loadDetail("paseo:s1")
     XCTAssertEqual(consumer.details["paseo:s1"]?.conversation?.messages.count, 2)
 
-    await consumer.loadDetail("paseo:s1", silent: true)
-    XCTAssertFalse(sawLoadingDuringSilentPoll, "silent poll must not toggle detailLoading when messages are loaded")
+    await consumer.loadDetail("paseo:s1", silent: false)
+    XCTAssertFalse(sawLoadingDuringSilentPoll, "opening a cached conversation must not hide it behind a loading indicator")
     XCTAssertFalse(consumer.detailLoading.contains("paseo:s1"))
   }
 

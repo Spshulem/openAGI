@@ -16,6 +16,7 @@ import { MEDIA_ID_RE } from "../media-store.js";
 import { isOwnerPrincipal } from "../owner-authority.js";
 import { isVerifiedApprovalActor } from "../approval-executor.js";
 import { SUPERVISOR_PREFIX, threadHealth } from "./classify.js";
+import { portfolioReader } from "./portfolio-reader.js";
 import { changedPaseoSettings } from "./paseo-settings.js";
 import {
   BATCH_DELIVERY_DEADLINE_MS,
@@ -710,14 +711,13 @@ export function registerFleetTools(registry, supervisor, options = {}) {
       type: "object",
       properties: {
         project: { type: "string", maxLength: 160, description: "Optional project name filter." },
-        limit: { type: "integer", minimum: 1, maximum: 100 }
+        limit: { type: "integer", minimum: 1, maximum: 100 },
+        cursor: { type: "string", maxLength: 100, description: "Continue the same portfolio with nextCursor until null." },
+        questionId: { type: "string", maxLength: 180, description: "Read the original agent reply for a specific open decision. Omit cursor." }
       },
       additionalProperties: false
     },
-    handler: async (args) => supervisor.getPortfolio({
-      project: typeof args?.project === "string" && args.project.trim() ? args.project.trim() : null,
-      limit: Number.isInteger(args?.limit) ? args.limit : 60
-    }) });
+    handler: portfolioReader(supervisor) });
   if (typeof supervisor.listWorkspaces === "function") registry.register({ name: "fleet_workspaces", source: SOURCE, sideEffects: false, untrustedOutput: true,
     description: "List all workspaces/projects across all Paseo hosts (local and remote Macs/servers) and local coding sources: active/idle/sleeping chat counts, default host & directory target, referenced PRs, overlapping sessions (multiple chats touching the same PR or directory), and recent chats per workspace. Pass `query` (e.g. 'bb-recorder') to focus on one workspace and see up to 25 of its sessions.",
     parameters: {
@@ -1000,8 +1000,8 @@ export function registerFleetTools(registry, supervisor, options = {}) {
                 headline: clip(target.headline ?? target.cardId, 100),
                 prRef: target.prRef ?? null,
                 ok: true,
-                status: "done",
-                detail: null
+                status: "accepted",
+                detail: "Batch accepted; no per-card result was returned."
               });
             } else {
               halted += 1;
@@ -1127,6 +1127,7 @@ export function registerFleetTools(registry, supervisor, options = {}) {
           else halted += 1;
           results.push({
             cardId: target.cardId,
+            threadKey: target.threadKey ?? null,
             headline: clip(target.headline ?? target.cardId, 100),
             prRef: target.prRef ?? null,
             ok: itemOk,
@@ -2221,6 +2222,11 @@ export function registerFleetTools(registry, supervisor, options = {}) {
           }
           scrubbedOutcomes = scrubSecretsFromOutcomes(runtimeRef?.outcomes, sessionId, secrets);
           scrubbedTasks = scrubSecretsFromTasks(runtimeRef?.tasks, sessionId, secrets);
+          if (sessionId === "devices:supervisor:main") {
+            try {
+              (runtimeRef?.fleetSupervisor ?? supervisor)?.requestsLedger?.scrubHistory?.(value => scrubSecretsFromText(value, secrets));
+            } catch { /* keep scrubbing the remaining stores after a ledger write failure */ }
+          }
           if (sessionId && typeof runtimeRef?.sessionIndex?.scrubSession === "function") {
             try {
               const idxRes = await runtimeRef.sessionIndex.scrubSession(sessionId, (txt) => scrubSecretsFromText(txt, secrets));
@@ -2696,6 +2702,7 @@ function fleetBatchCardsTarget(supervisor, args = {}) {
     });
     return {
       cardId: pinned.cardId,
+      ...(card.threadKey ? { threadKey: card.threadKey } : {}),
       op: pinned.op,
       ...(pinned.value ? { value: pinned.value } : {}),
       ...(card.prRef ? { prRef: card.prRef } : {}),

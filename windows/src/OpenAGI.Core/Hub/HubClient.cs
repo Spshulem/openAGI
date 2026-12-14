@@ -22,7 +22,9 @@ public interface IHubClient
     Task<HubHealth> GetHealthAsync(CancellationToken ct = default);
     Task<SupervisorHistory> GetSupervisorMessagesAsync(int limit = 50, CancellationToken ct = default);
     IAsyncEnumerable<SupervisorStreamUpdate> SendSupervisorMessageAsync(string text, string requestId, string? focusedCardId = null, CancellationToken ct = default);
-    Task InterruptSupervisorAsync(string requestId, CancellationToken ct = default);
+    Task<SupervisorQueueResult> InterruptSupervisorAsync(string requestId, CancellationToken ct = default);
+    Task<SupervisorQueueResult> EnqueueSupervisorAsync(string text, string requestId, string? focusedCardId, CancellationToken ct = default);
+    Task<SupervisorQueueResult> UpdateSupervisorQueueAsync(SupervisorQueueItem item, SupervisorQueueAction action, string? text = null, CancellationToken ct = default);
     Task<FleetState> GetFleetStateAsync(CancellationToken ct = default);
     Task<IReadOnlyList<HierarchyProject>> GetHierarchyAsync(int limit = 60, CancellationToken ct = default);
     Task<AgentThreadDetail> GetThreadAsync(string threadKey, int limit = 50, CancellationToken ct = default);
@@ -49,18 +51,19 @@ public sealed class HubClient : IHubClient, IDisposable
         new(@"^[A-Za-z0-9:_.-]{1,160}$", System.Text.RegularExpressions.RegexOptions.Compiled);
 
     private readonly HttpClient _http;
-    private readonly bool _ownsHttp;
 
     public HubConnection Connection { get; }
 
     public HubClient(HubConnection connection, HttpMessageHandler? handler = null)
     {
         Connection = connection;
-        _http = handler is null ? new HttpClient() : new HttpClient(handler, disposeHandler: false);
-        _ownsHttp = true;
+        _http = CreateHttpClient(handler);
         _http.BaseAddress = connection.BaseUrl;
         _http.Timeout = Timeout.InfiniteTimeSpan; // per-request timeouts below; streams are long-lived
     }
+
+    private static HttpClient CreateHttpClient(HttpMessageHandler? handler) =>
+        handler is null ? new HttpClient(new HttpClientHandler { AllowAutoRedirect = false }) : new HttpClient(handler, disposeHandler: false);
 
     public static bool IsValidThreadKey(string? key) => key is not null && ThreadKeyPattern.IsMatch(key);
 
@@ -69,7 +72,8 @@ public sealed class HubClient : IHubClient, IDisposable
     internal HttpRequestMessage Request(HttpMethod method, string path, object? body = null)
     {
         var req = new HttpRequestMessage(method, new Uri(Connection.BaseUrl, path));
-        req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", Connection.Token);
+        if (!string.IsNullOrEmpty(Connection.Token))
+            req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", Connection.Token);
         req.Headers.TryAddWithoutValidation("X-OpenAGI-Client", ClientName);
         req.Headers.TryAddWithoutValidation("X-OpenAGI-Timezone", TimeZoneInfo.Local.Id);
         if (Connection.Mode == HubAuthMode.PairedNode && Connection.NodeId is { } node)
@@ -218,8 +222,40 @@ public sealed class HubClient : IHubClient, IDisposable
         catch (JsonException) { return null; }
     }
 
-    public Task InterruptSupervisorAsync(string requestId, CancellationToken ct = default) =>
-        SendJsonAsync(HttpMethod.Post, "/conversations/supervisor/interrupt", new { requestId }, TimeSpan.FromSeconds(10), ct);
+    public async Task<SupervisorQueueResult> InterruptSupervisorAsync(string requestId, CancellationToken ct = default) =>
+        SupervisorQueueResult.From(await SendJsonAsync(HttpMethod.Post, "/conversations/supervisor/interrupt",
+            new { requestId }, TimeSpan.FromSeconds(10), ct).ConfigureAwait(false));
+
+    private const string SupervisorQueueRoute = "/conversations/supervisor/queue";
+
+    public async Task<SupervisorQueueResult> EnqueueSupervisorAsync(string text, string requestId, string? focusedCardId, CancellationToken ct = default)
+    {
+        var body = BuildMessagePayload(text, requestId, focusedCardId);
+        body["parallel"] = false;
+        var result = SupervisorQueueResult.From(await SendJsonAsync(HttpMethod.Post, SupervisorQueueRoute, body,
+            TimeSpan.FromSeconds(15), ct).ConfigureAwait(false));
+        if (result.Queue is null) throw new HubException(null, "The Hub didn't confirm the queue change. Retry to check whether it was accepted.");
+        return result;
+    }
+
+    public async Task<SupervisorQueueResult> UpdateSupervisorQueueAsync(SupervisorQueueItem item, SupervisorQueueAction action,
+        string? text = null, CancellationToken ct = default)
+    {
+        if (!System.Text.RegularExpressions.Regex.IsMatch(item.RequestId, @"\A[A-Za-z0-9_-]{8,128}\z"))
+            throw new HubException(null, "That queued message has an invalid request ID.");
+        var path = $"{SupervisorQueueRoute}/{Seg(item.RequestId)}";
+        var (method, route, body) = action switch
+        {
+            SupervisorQueueAction.Hold or SupervisorQueueAction.Release =>
+                (HttpMethod.Patch, path, (object?)new { hold = action == SupervisorQueueAction.Hold, baseRevision = item.Revision }),
+            SupervisorQueueAction.Edit => (HttpMethod.Patch, path, (object?)new { text, baseRevision = item.Revision }),
+            SupervisorQueueAction.Remove => (HttpMethod.Delete, path + FormattableString.Invariant($"?baseRevision={item.Revision}"), null),
+            SupervisorQueueAction.SendNow => (HttpMethod.Post, path + "/send-now", null),
+            SupervisorQueueAction.RunInParallel => (HttpMethod.Post, path + "/run-parallel", null),
+            _ => throw new ArgumentOutOfRangeException(nameof(action)),
+        };
+        return SupervisorQueueResult.From(await SendJsonAsync(method, route, body, TimeSpan.FromSeconds(15), ct).ConfigureAwait(false));
+    }
 
     // ---------- Fleet / workspaces / needs-you ----------
 
@@ -336,7 +372,7 @@ public sealed class HubClient : IHubClient, IDisposable
     public static async Task<HubConnection> PairAsync(PairingLink link, string deviceName, HttpMessageHandler? handler = null, CancellationToken ct = default)
     {
         var (nodeId, nodeToken) = PairingLink.NewNodeIdentity();
-        using var http = handler is null ? new HttpClient() : new HttpClient(handler, disposeHandler: false);
+        using var http = CreateHttpClient(handler);
         http.Timeout = TimeSpan.FromSeconds(20);
         var body = new { code = link.Code, platform = "mobile", nodeId, nodeToken, name = deviceName };
         using var req = new HttpRequestMessage(HttpMethod.Post, new Uri(link.ServerUrl, "/nodes/enroll/exchange"))
@@ -344,19 +380,21 @@ public sealed class HubClient : IHubClient, IDisposable
         HttpResponseMessage res;
         try { res = await http.SendAsync(req, ct).ConfigureAwait(false); }
         catch (HttpRequestException e) { throw new HubException(null, $"Can't reach {link.ServerUrl}: {e.Message}"); }
+        catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+        { throw new HubException(null, "The Hub did not answer in time. Check the address and try a fresh pairing code."); }
         using (res)
         {
             var text = await res.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
             await EnsureOkAsync(res, text).ConfigureAwait(false);
-            var n = JsonNode.Parse(text);
+            JsonNode? n;
+            try { n = JsonNode.Parse(text); }
+            catch (JsonException) { throw new HubException(res.StatusCode, "The Hub sent an unreadable pairing reply."); }
+            if (n is not JsonObject) throw new HubException(res.StatusCode, "The Hub sent an unreadable pairing reply.");
             var token = n.NonEmptyPublic("nodeToken") ?? nodeToken;
             var node = n.ObjPublic("node");
             return new HubConnection(link.ServerUrl, token, HubAuthMode.PairedNode, node.NonEmptyPublic("id") ?? nodeId, node.NonEmptyPublic("name") ?? deviceName);
         }
     }
 
-    public void Dispose()
-    {
-        if (_ownsHttp) _http.Dispose();
-    }
+    public void Dispose() => _http.Dispose();
 }

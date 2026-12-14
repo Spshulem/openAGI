@@ -4,6 +4,7 @@
 // host reachability) and enforces monotonic WriterLeaseManager fencing tokens.
 
 import fs from "node:fs";
+import { createHash } from "node:crypto";
 import { CONDUCTOR_CODEX_ORIGINATOR, codexAppOwned, codexExecBarred } from "../fleet/contracts.js";
 import { isModelUnavailableError, pickHealthyProviderAndModel, probeProxyAvailableProviders } from "../fleet/proxy-health.js";
 import { buildRedactedHandoffBrief } from "./failover.js";
@@ -11,6 +12,38 @@ import { normalizePriorityProvider, planSwitchBack } from "../fleet/provider-pri
 import { LeaseConflictError } from "./leases.js";
 import { StreamingSecretRedactor, redactCodingText, stripSecretFields } from "./redact.js";
 import { provenanceKey } from "./store.js";
+import { sourceTurn } from "./source-turn.js";
+
+function workspaceForChat(store, chat) {
+  return chat?.workspaceId
+    ? store.listWorkspaces().find((w) => w.workspaceId === chat.workspaceId) ?? null
+    : null;
+}
+
+function directTarget(chat, workspace) {
+  const binding = chat?.executionBinding;
+  // The runner prefers the workspace directory, which can change without
+  // changing either the workspace ID or the binding.
+  const cwd = workspace?.cwd ?? binding?.cwd;
+  return createHash("sha256").update(JSON.stringify([chat?.workspaceId, chat?.executionState,
+    binding?.runner, binding?.hostNodeId ?? chat?.hostNodeId, chat?.provider, binding?.provider,
+    binding?.nativeSessionId ?? chat?.metadata?.nativeSessionId ?? binding?.externalRef, binding?.cwd, cwd])).digest("hex");
+}
+
+function assertDeferredTarget(chat, workspace, expected) {
+  if (expected && (expected !== directTarget(chat, workspace) || chat?.archivedAt || chat?.status === "closed")) {
+    throw new WriteRouteRefusedError("target_changed", "The destination changed while queued. Review this message before sending.");
+  }
+}
+
+function checkExternalTurn(chat) {
+  const source = sourceTurn(chat);
+  if (!source?.fresh) return;
+  if (!source.sameWriter) {
+    throw new WriteRouteRefusedError("writer_locked", "Paseo is active on a different session. Check the handoff before sending.");
+  }
+  throw new WriteRouteRefusedError("source_turn_active", "Waiting for the current Paseo turn to finish.");
+}
 
 export class WriteRouteRefusedError extends Error {
   constructor(code, message, { status = 409, retryable = false, detail = null } = {}) {
@@ -72,7 +105,10 @@ export class CodingWriteRouter {
     return true;
   }
 
-  async preflight(chat) {
+  async preflight(chat, { deferredTarget = null } = {}) {
+    const workspace = workspaceForChat(this.store, chat);
+    assertDeferredTarget(chat, workspace, deferredTarget);
+    checkExternalTurn(chat);
     if (!chat) {
       throw new WriteRouteRefusedError("chat_not_found", "Chat not found.", { status: 404 });
     }
@@ -95,10 +131,6 @@ export class CodingWriteRouter {
 
     const runnerKey = String(chat.executionBinding?.runner ?? chat.provider ?? "").toLowerCase();
     const externalRef = chat.executionBinding?.externalRef ?? null;
-    const workspace = chat.workspaceId
-      ? this.store.listWorkspaces().find((w) => w.workspaceId === chat.workspaceId) ?? null
-      : null;
-
     if (runnerKey === "codex") {
       const locks = await this.readCodexWriterLocks(hostNodeId);
       if (locks instanceof Set ? locks.has(externalRef) : Boolean(locks?.[externalRef])) {
@@ -134,7 +166,7 @@ export class CodingWriteRouter {
       if (nativeId && directProvider !== "claude") {
         const locks = await this.readCodexWriterLocks(hostNodeId);
         if (locks instanceof Set ? locks.has(nativeId) : Boolean(locks?.[nativeId])) {
-          throw new WriteRouteRefusedError("writer_locked", "External writer active on native session; direct write refused.", { status: 409 });
+          throw new WriteRouteRefusedError("writer_locked", "External writer active on native session; waiting for this writer to finish.", { retryable: true, detail: { target: directTarget(chat, workspace) } });
         }
       }
       if (nativeId && directProvider === "claude") {
@@ -143,7 +175,7 @@ export class CodingWriteRouter {
           ? peers.has(nativeId)
           : (peers instanceof Set ? peers.has(nativeId) : Boolean(peers?.[nativeId]));
         if (peerActive) {
-          throw new WriteRouteRefusedError("writer_locked", "External Claude process active on native session; direct write refused.", { status: 409 });
+          throw new WriteRouteRefusedError("writer_locked", "External Claude process active on native session; waiting for this writer to finish.", { retryable: true, detail: { target: directTarget(chat, workspace) } });
         }
       }
     }
@@ -164,17 +196,24 @@ export class CodingWriteRouter {
       );
     }
     if (typeof runner.preflight === "function") {
-      await runner.preflight(chat);
+      try {
+        await runner.preflight(chat);
+      } catch (error) {
+        if (runnerKey !== "direct" || error?.code !== "codex_sandbox_unavailable" || error.promptSubmitted !== false) throw error;
+        throw new WriteRouteRefusedError(error.code, error.message + " Waiting for host recovery.", {
+          status: 503, retryable: true, detail: { target: directTarget(chat, workspace) }
+        });
+      }
     }
     return { runnerKey, runner, hostNodeId, workspace };
   }
 
-  async sendTurn({ chatId, requestId, text, senderDevice = "mac", activeTurnBehavior = "queue", signal = null } = {}) {
+  async sendTurn({ chatId, requestId, text, senderDevice = "mac", activeTurnBehavior = "queue", signal = null, deferredTarget = null } = {}) {
     const inflightKey = chatId && requestId ? `${chatId}\0${requestId}` : null;
     if (inflightKey && this.inFlightRequests.has(inflightKey)) {
       return await this.inFlightRequests.get(inflightKey);
     }
-    const work = this._executeTurn({ chatId, requestId, text, senderDevice, activeTurnBehavior, signal });
+    const work = this._executeTurn({ chatId, requestId, text, senderDevice, activeTurnBehavior, signal, deferredTarget });
     if (inflightKey) this.inFlightRequests.set(inflightKey, work);
     try {
       return await work;
@@ -255,9 +294,14 @@ export class CodingWriteRouter {
     return { brief, fromProvider, fromModel, toProvider: target.provider, toModel: target.model };
   }
 
-  async _executeTurn({ chatId, requestId, text, senderDevice = "mac", activeTurnBehavior = "queue", signal = null } = {}) {
+  async _executeTurn({ chatId, requestId, text, senderDevice = "mac", activeTurnBehavior = "queue", signal = null, deferredTarget = null } = {}) {
+    const revalidateDeferredTarget = (currentChat) => {
+      if (!deferredTarget) return;
+      const latest = currentChat === undefined ? this.store.getChat(chatId) : currentChat;
+      assertDeferredTarget(latest, workspaceForChat(this.store, latest), deferredTarget);
+    };
     let chat = this.store.getChat(chatId);
-    let { runnerKey, runner, hostNodeId, workspace } = await this.preflight(chat);
+    let { runnerKey, runner, hostNodeId, workspace } = await this.preflight(chat, { deferredTarget });
 
     const lease = this.leaseManager.acquire({
       chatId,
@@ -318,6 +362,7 @@ export class CodingWriteRouter {
       // Revalidate binding AFTER acquiring write authority so a failover that
       // completed during async preflight never dispatches to a parked predecessor.
       const freshChat = this.store.getChat(chatId);
+      revalidateDeferredTarget(freshChat);
       if (!freshChat) {
         throw new WriteRouteRefusedError("chat_not_found", `Unknown chatId: ${chatId}`, { status: 404 });
       }
@@ -326,8 +371,9 @@ export class CodingWriteRouter {
         || freshChat.workspaceId !== chat.workspaceId;
       if (bindingChanged) {
         chat = freshChat;
-        ({ runnerKey, runner, hostNodeId, workspace } = await this.preflight(chat));
+        ({ runnerKey, runner, hostNodeId, workspace } = await this.preflight(chat, { deferredTarget }));
       }
+      checkExternalTurn(freshChat);
       let runnerText = text;
       const switchedBack = await this._maybeSwitchBack(chat, requestId);
       if (switchedBack) {
@@ -363,6 +409,9 @@ export class CodingWriteRouter {
       }
       if (leaseLostError) throw leaseLostError;
       this.leaseManager.assertValid({ chatId, fencingToken: lease.fencingToken });
+      // Workspace edits don't need the writer lease and could have landed while
+      // the user event was written. Check once more before starting the runner.
+      revalidateDeferredTarget();
 
       const deltaRedactor = new StreamingSecretRedactor();
       let lastDeltaShape = "string";
@@ -457,11 +506,27 @@ export class CodingWriteRouter {
       try {
         result = await invokeRunnerTurn(chat, runnerText);
       } catch (err) {
+        // A failed turn hook wakes the supervisor but isn't part of the
+        // transcript it scans. Record a narrow provider rejection only when
+        // the driver observed no tool activity. Omit the upstream response,
+        // which can contain account details.
+        if (runnerKey === "direct" && this.autoFailoverOnModelUnavailable
+          && this.env?.OPENAGI_DIRECT_CODEX_CHATGPT_ONLY === "1"
+          && chat.provider === "claude" && !emittedSubstantiveDelta && err?.toolActivityObserved === false
+          && !turnController.signal.aborted && !leaseLostError
+          && /^(?:API Error:\s*)?503\s+(?:Service Unavailable:\s*)?auth_(?:unavailable|not_found):\s*no auth available\s*\(providers=claude[,)]/i.test(err?.message ?? "")) {
+          this.leaseManager.assertValid({ chatId, fencingToken: lease.fencingToken });
+          await this.store.appendEvent(chatId, {
+            type: "error", role: "system", executedBy: "openagi:direct-auth",
+            text: "503 auth_unavailable: no auth available (providers=claude)",
+            sourceEventKey: `openagi:${chatId}:${requestId}:auth-rejected`
+          }, { dedupe: true });
+        }
         if (
           runnerKey === "direct"
           && this.autoFailoverOnModelUnavailable
           && this.env?.OPENAGI_DIRECT_CODEX_CHATGPT_ONLY !== "1"
-          && !emittedSubstantiveDelta
+          && !emittedSubstantiveDelta && err?.toolActivityObserved !== true
           && !turnController.signal.aborted
           && !leaseLostError
           && isModelUnavailableError(err?.message)
@@ -647,6 +712,19 @@ export class CodingWriteRouter {
       })();
       const replyHasSystemError = /\[System Error\]/i.test(finalReplyText) || isModelUnavailableError(finalReplyText);
       const settledChat = this.store.getChat(chatId) ?? chat;
+      // A first turn creates the native session. Only advance this queue's
+      // pin if today's stored target differs by exactly that returned ID.
+      let assignedTarget = null;
+      if (deferredTarget && runnerKey === "direct" && !chat.executionBinding?.nativeSessionId
+          && !chat.metadata?.nativeSessionId && !result?.interrupted && !replyHasSystemError
+          && typeof result?.nativeSessionId === "string" && result.nativeSessionId
+          && settledChat.executionBinding?.nativeSessionId === result.nativeSessionId
+          && deferredTarget === directTarget(chat, workspace)) {
+        const expected = directTarget({ ...chat, executionBinding: {
+          ...chat.executionBinding, nativeSessionId: result.nativeSessionId
+        } }, workspace);
+        if (expected === directTarget(settledChat, workspaceForChat(this.store, settledChat))) assignedTarget = expected;
+      }
       const settledEvent = {
         chatId,
         threadKey: `coding:${chatId}`,
@@ -670,6 +748,7 @@ export class CodingWriteRouter {
         requestId,
         fencingToken: lease.fencingToken,
         runner: runnerKey,
+        ...(assignedTarget ? { assignedTarget } : {}),
         result: safeResult
       };
     } catch (err) {

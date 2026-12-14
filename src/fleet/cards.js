@@ -3,6 +3,7 @@
 // from the fleet supervisor's state. Existing FleetState fields remain intact
 // so Android, push extensions, and older clients stay 100% compatible.
 
+import { followupChoice, hasFollowupChoice } from "./terminal-prs.js";
 import { clampTailLines, clampText, clampTextLines, parsePaseoThreadKey, parsePrRef, prUrlForRef, redactSecrets } from "./contracts.js";
 import { buildDecisionView, alignActionsWithDecisionView, cleanSuggestedReplies, cleanDecisionProse, isInputSeekingActionLabel, buildInputPromptForAction, buildInputPlaceholderForAction } from "./decision-view.js";
 import { extractProjectFromCwd, isJunkProjectName, normalizeProjectAlias } from "./project-normalize.js";
@@ -11,10 +12,14 @@ export { isInputSeekingActionLabel, buildInputPromptForAction, buildInputPlaceho
 import { questionItemsFor, withItemState, mainDecisionItem, GROUP_OPTION_RE } from "./decision-items.js";
 import { asksToMergePr } from "./policy.js";
 import { classifyErrorText } from "./errors.js";
-import { buildDecisionContext, groupItemName, isFailoverHold, isGenericAsk, isSupervisorFollowThrough, renderDecisionContext, shouldHoldForContext } from "./decision-context.js";
+import {
+  buildDecisionContext, conflictsWithDecisionSource, decisionSource, decisionTranscript, groupItemName, isClosedOrContradictoryDecision, isDecisionBoilerplate, isDecisionRecap,
+  isFailoverHold, isGenericAsk, isInternalCheckpoint, isSupervisorFollowThrough, renderDecisionContext, shouldHoldForContext, withoutConflictingPr
+} from "./decision-context.js";
 import { buildProgressivePreferenceCards, isSuppressedByQuietCadence, normalizePreferences, SAFE_SLICES } from "./preferences.js";
 import {
   isAlreadyDeployedAndVerified,
+  contradictsDeployMerge,
   isDeployApprovalGoalGate,
   isExternallyMergedCompleteWithoutDeployAsk,
   isGoalGateQuestion,
@@ -104,6 +109,32 @@ function isLikelyRepoLeafPrefix(prefix, { text = "", matchIndex = 0, fallbackLea
   return false;
 }
 
+// Supervisor enrichment is useful display context, not evidence that this
+// question belongs to the PR of a sibling, precedent or dependent. The store
+// may have folded the separating newline into a space.
+function prEvidenceBody(question) {
+  const body = String(question?.body ?? "").slice(0, 600);
+  const meta = question?.meta;
+  if (!(meta?.siblingThreadKey || meta?.precedentId || meta?.precedentRule
+    || meta?.pastResolutionThreadKey || meta?.unblocksCount)) return body;
+  return body.split(/\s+(?:Owning sibling|Consulted sibling(?: session)?|Related owning session|Past owner guidance|Past rule|Past fix|Unblocks):/i, 1)[0];
+}
+
+export function prOnlyInRecoveryContext(question, ref) {
+  if (question?.kind !== "stuck" || !ref) return false;
+  const number = parsePrRef(ref)?.number;
+  if (!number) return false;
+  const body = String(question.body ?? "").slice(0, 600);
+  const own = prEvidenceBody(question);
+  const marker = new RegExp("#" + number + "\\b");
+  if (marker.test([question.title, own].join(" "))) return false;
+  if (marker.test(body.slice(own.length))) return true;
+  // A provider failure may inherit an old PR from the thread itself. Its
+  // recovery belongs to the provider path, not the PR completion sweep.
+  return question.meta?.blockerKind === "env-or-tool-snag"
+    && classifyErrorText(question.contextSnapshot?.agentSummary ?? "")?.kind === "provider-auth";
+}
+
 export function hasConflictingNamedRepoPr(question, prRef) {
   const parsed = parsePrRef(prRef);
   if (!parsed) return false;
@@ -111,7 +142,7 @@ export function hasConflictingNamedRepoPr(question, prRef) {
   const targetLeafLower = parsed.repo.split("/").pop().toLowerCase();
   const targetNum = String(parsed.number);
   const title = String(question?.title ?? "");
-  const body = String(question?.body ?? "").slice(0, 600);
+  const body = prEvidenceBody(question);
   for (const text of [title, body]) {
     if (!text) continue;
     for (const full of text.matchAll(/\b([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)#(\d{1,7})\b/g)) {
@@ -141,7 +172,7 @@ export function hasConflictingNamedRepoPr(question, prRef) {
 // and resolves `<repoLeaf> #N` against known org/repo slugs when available.
 export function extractExplicitQuestionPrRef(question, fallbackRepo = null, { knownRepos = null, knownPrRefs = null } = {}) {
   const title = String(question?.title ?? "");
-  const body = String(question?.body ?? "").slice(0, 600);
+  const body = prEvidenceBody(question);
   const repoSlug = typeof fallbackRepo === "string" && /^[^/\s]+\/[^/\s]+$/.test(fallbackRepo.trim())
     ? fallbackRepo.trim()
     : null;
@@ -320,6 +351,7 @@ function ownerDecisionFact(question, { kind = null, hasVerifiedOwnerBlocker = fa
 }
 
 function questionHasVerifiedOwnerBlocker(question, { kind = null } = {}) {
+  if (isInternalCheckpoint(question)) return false;
   if (
     question?.meta?.ownerBlocker === true
     || question?.meta?.ownerBlocker === "true"
@@ -355,12 +387,9 @@ export function isRoutineRecovery(question, { kind = question?.kind ?? null } = 
   // agent cannot clear it and the Supervisor stopped nudging it (policy
   // ownerHoldDecision). That is the owner's.
   if (String(question.dedupeKey ?? "").startsWith("held:")) return false;
-  // An agent's own "should I merge?" ask on a red head is not routed back
-  // to the agent: the policy keeps it with the owner (classify returns
-  // needs-human before PR blockers; automatic answers skip merge asks), so
-  // hiding it would leave the agent idle. It stays counted; Fix CI hands
-  // recovery back in one tap.
-  if (kind === "ci_failed") return question.kind !== "agent-ask" && question.mergeAsk !== true;
+  // A red or conflicting head still needs CI or rebase work even when
+  // the author asked to merge. The scan routes it back through PR recovery.
+  if (kind === "ci_failed") return !hasFollowupChoice(question);
   if (question.kind === "session-error") {
     const error = classifyErrorText([question.body, question.askContext].filter(Boolean).join("\n"));
     return RETRIED_ERROR_KINDS.has(error?.kind);
@@ -379,16 +408,54 @@ export function noticeHoldScope(question) {
   return null;
 }
 
+// Reviewer assignment and verification are work for the responsible team.
+// Requiring an actual merge, release, access change, or separate decision
+// is different: keep those asks for the owner.
+const REVIEW_WORK = /\b(?:non[- ]author\s+(?:github\s+)?(?:identity|reviewer)|(?:independent|third[- ]party|second|another)\s+(?:approving\s+)?review(?:er)?|(?:pick|choose|name|assign|request|find|route to|provide)\s+(?:(?:a|an|the|another|independent|human|code|github)\s+){0,4}reviewer|(?:awaiting|waiting (?:on|for)|needs?|requires?)\s+(?:an?\s+)?(?:approving|human|non[- ]author)\s+review(?:er)?|review required)\b/i;
+const EXPLICIT_OWNER_CHOICE = /\b(?:your (?:explicit |personal )?(?:approval|sign[- ]off|decision)|review (?:it|this|the pr) yourself|(?:should (?:we|i)|approve (?:the |this )?|authorize (?:the |this )?|go ahead and |yes,? )\s*(?:merge|deploy|release|publish|submit|ship|delete|spend)|(?:and|also|plus)\s+(?:should|can|would|whether|choose|decide|confirm)\b|(?:sign in|sso|credentials?|production deploy|customer data|admin merge))\b/i;
+const REVIEW_OPTION = /^(?:yes|no|approve|hold|wait|later|dismiss|cancel|continue|proceed|open thread|answer question|got it)$/i;
+
+export function isReviewerWork(question) {
+  if (!question || !["agent-ask", "agent-card", "completed"].includes(question.kind)) return false;
+  if (question.meta?.ownerGate || question.meta?.wall || question.meta?.ownerBlocker || question.ownerBlocker) return false;
+  const { title, body, askContext, originalMessage } = question;
+  const sources = [title, body, askContext, originalMessage].filter(Boolean);
+  const text = sources.join("\n");
+  if (!REVIEW_WORK.test(text) || EXPLICIT_OWNER_CHOICE.test(text)) return false;
+  if (question.mergeAsk || question.meta?.items?.length > 1 || questionItemsFor(sources).length > 1) return false;
+  for (const source of sources) {
+    // A question on another topic preserves the whole ask for the owner.
+    const questions = String(source).match(/[^.!?\n]+\?/g) ?? [];
+    if (questions.some((q) => !REVIEW_WORK.test(q) && !/^(?:.*?:\s*)?(?:what next|who (?:can |should )?review|who (?:is|should be) (?:the )?reviewer|how should (?:i|we) proceed|proceed|continue)\?$/i.test(q.trim()))) return false;
+  }
+  return (question.options ?? []).every((o) => REVIEW_OPTION.test(String(o).trim()) || /\breview(?:er)?\b/i.test(o));
+}
+
+// Urgency never makes internal work an owner decision. Explicit tiers take
+// precedence; verified authority gates and ready merges warrant P1.
+export function ownerInterruptionTier(question, { priority = null, kind = question?.kind } = {}) {
+  if (!needsOwnerDecision(question, { kind })) return null;
+  const explicit = String(question?.meta?.priority ?? question?.priority ?? "").toLowerCase();
+  const projectPriority = String(priority ?? question?.meta?.projectPriority ?? "").toLowerCase();
+  if (explicit === "p0" || explicit === "p1") return explicit.toUpperCase();
+  if (explicit === "quiet") return null;
+  if (projectPriority === "asap" || projectPriority === "p0") return "P0";
+  if (projectPriority === "high" || projectPriority === "p1") return "P1";
+  if (question.risky || question.mergeAsk || ["ready", "prompt", "storage"].includes(question.kind)
+    || question.meta?.ownerGate || questionHasVerifiedOwnerBlocker(question, { kind }) || isFailoverHold(question)) return "P1";
+  return null;
+}
+
 export function needsOwnerDecision(question, { kind = question?.kind ?? null } = {}) {
   if (!question || (question.status && question.status !== "open")) return false;
-  if (question.suppressed === true) return false;
+  if (question.suppressed === true || question.needsYou === false || isInternalCheckpoint(question) || isReviewerWork(question) || isDecisionRecap(question.originalMessage ?? question.askContext ?? question.body)) return false;
   const verifiedBlocker = questionHasVerifiedOwnerBlocker(question, { kind });
   if (kind === "completed" && !verifiedBlocker) return false;
   if ((question.askType === "fyi" || question.meta?.askType === "fyi") && !verifiedBlocker) return false;
   // By the question's own kind: a card passes its display kind (blocker,
   // ci_failed), which does not say where the question came from.
   if (isSupervisorFollowThrough(question, { kind: question?.kind ?? kind }) && !verifiedBlocker) return false;
-  if (isRoutineRecovery(question, { kind }) && !verifiedBlocker) return false;
+  if ((question.stewardDelegation?.at || isRoutineRecovery(question, { kind })) && !verifiedBlocker) return false;
   return true;
 }
 
@@ -479,6 +546,7 @@ const DRAFT_STATUS_OPTION = /^(?:mark\s+(?:as\s+)?(?:ready|draft)|ready\s+for\s+
 const UNKNOWN_DRAFT_PR_STATE = /\b(?:still|currently)\s+(?:in\s+|a\s+)?draft\b|\bdraft\s+(?:pr|pull\s+request)\b|\b(?:pr|pull\s+request)(?:\s+#?\d+)?\s+is\s+(?:still\s+)?(?:in\s+|a\s+)?draft\b/i;
 
 function isMergeReadyQuestion(question, row, prRef, prMeta = null) {
+  if (hasFollowupChoice(question)) return false;
   if (!prRef || !parsePrRef(prRef)) return false;
   const rowMatchesPr = Boolean(row?.pr && (!row.pr.ref || row.pr.ref === prRef));
   const knownIsDraft = typeof prMeta?.isDraft === "boolean"
@@ -504,6 +572,10 @@ function isMergeReadyQuestion(question, row, prRef, prMeta = null) {
 function classifyCardKind(question, row = null, prRef = null, prMeta = null) {
   const ciState = prMeta?.ciState ?? row?.pr?.ci?.state ?? null;
   const mergeState = prMeta?.mergeState ?? row?.pr?.mergeState ?? null;
+  if (question.kind === "native-command-handoff") {
+    const tier = question.meta.priority;
+    return { kind: "permission", kindLabel: tier === "quiet" ? "Command approval" : `${tier} command approval`, rank: tier === "P0" ? 0 : tier === "P1" ? 1 : 3 };
+  }
   if (isMergeReadyQuestion(question, row, prRef, prMeta)) {
     if (ciState === "FAILURE" || ciState === "ERROR") {
       return { kind: "ci_failed", kindLabel: "CI Failed", rank: 1 };
@@ -555,6 +627,7 @@ export function isQuestionLiveForDeck(question, row, prefs, { pr = null } = {}) 
   );
   const effectivePr = pr ?? (rowPrMatches ? row.pr : null) ?? question.contextSnapshot?.pr ?? null;
   const settledPr = effectivePr && SETTLED_PR.has(effectivePr.state)
+    && !prOnlyInRecoveryContext(question, prRef)
     && (!prRef || !effectivePr.ref || String(effectivePr.ref).trim().toLowerCase() === String(prRef).trim().toLowerCase())
     ? effectivePr
     : null;
@@ -592,6 +665,7 @@ export function isQuestionLiveForDeck(question, row, prefs, { pr = null } = {}) 
       return false;
     }
     if (isDeployApprovalGoalGate(question)) {
+      if (contradictsDeployMerge(question, effectivePr)) return false;
       const replyText = row?.lastAgentFull || row?.lastAgentText || question.askContext || "";
       if (isAlreadyDeployedAndVerified(replyText)) return false;
       if (prState === "CLOSED") return false;
@@ -817,7 +891,7 @@ const TRIVIAL_CONTINUATION_USER_MSG_RE = /^(?:\[openagi supervisor\]|continue\b|
 
 function extractSubstantiveGoalMessage(messages = []) {
   const userMsgs = messages
-    .filter((m) => m && m.role === "user" && typeof m.text === "string" && m.text.trim())
+    .filter((m) => m && m.role === "user" && typeof m.text === "string" && m.text.trim() && !isDecisionBoilerplate(m.text))
     .map((m) => cleanBriefProse(m.text))
     .filter((txt) => txt && !/^The previous turn stopped because of a temporary provider/i.test(txt) && !TRIVIAL_CONTINUATION_USER_MSG_RE.test(txt.trim()));
   if (!userMsgs.length) return null;
@@ -1059,7 +1133,7 @@ function buildDecisionBrief(question, row, { kind, headline = "", sessionTitle =
   const rb = activeReviewBrief(question);
   const substantiveUserGoal = extractSubstantiveGoalMessage(recentMessages);
   const prUserStory = extractUserStoryFromPrBody(prMeta?.rawBody ?? prMeta?.bodySummary);
-  const goalStory = activeGoal?.goal
+  const goalStory = activeGoal?.goal && !isDecisionBoilerplate(activeGoal.goal)
     ? `${clampText(cleanBriefProse(activeGoal.goal), 200)}${activeGoal.doneCriteria ? ` (Done when: ${clampText(cleanBriefProse(activeGoal.doneCriteria), 140)})` : ""}`
     : null;
   const combinedGoalAndStory = [goalStory, prUserStory].filter(Boolean).join(" — ") || null;
@@ -1452,6 +1526,7 @@ const BOILERPLATE_CURRENT_STATE_RE = /^(?:Paused at a decision checkpoint|Blocke
 
 function enrichBriefWithDecisionContext(brief, ctx) {
   if (!brief || !ctx) return brief;
+  if (isDecisionBoilerplate(brief.context)) brief.context = null;
   if (!brief.context && ctx.goal) brief.context = clampText(ctx.goal, 420);
   // "Where it stands" is factual status; never let generic boilerplate
   // ("Paused at a decision checkpoint...") stand when we have real status.
@@ -1506,8 +1581,9 @@ export function buildSupervisorCard(
   { rowsByKey = new Map(), threadsByKey = new Map(), prsByKey = new Map(), knownRepos = null, knownPrRefs = null, actions = [], prefs = normalizePreferences(null), blockingResolver = null, activeGoalResolver = null, organizationProjects = [], projectAliases = null, orgOverride = null, now = Date.now() } = {}
 ) {
   const primaryKey = question.threadKey ?? question.threadKeys?.[0] ?? null;
-  const row = primaryKey ? rowsByKey.get(primaryKey) ?? null : null;
+  let row = primaryKey ? rowsByKey.get(primaryKey) ?? null : null;
   const thread = primaryKey ? threadsByKey.get(primaryKey) ?? null : null;
+  const origin = decisionSource(question, thread);
   const snap = question.contextSnapshot && typeof question.contextSnapshot === "object" ? question.contextSnapshot : null;
   const allKnownRepos = new Set(knownRepos ?? []);
   const allKnownPrRefs = new Set();
@@ -1546,7 +1622,8 @@ export function buildSupervisorCard(
       if (prRepo) allKnownRepos.add(prRepo);
     }
   }
-  const rawCandidatePrRef = question.prRef ?? row?.pr?.ref ?? snap?.pr?.ref ?? thread?.prRefs?.[0] ?? null;
+  const storedRef = question.prRef ?? row?.pr?.ref ?? snap?.pr?.ref ?? thread?.prRefs?.[0] ?? null;
+  const rawCandidatePrRef = prOnlyInRecoveryContext(question, storedRef) ? null : storedRef;
   const fallbackRepo = row?.repo ?? thread?.repo ?? snap?.repo ?? parsePrRef(rawCandidatePrRef)?.repo ?? null;
   const explicitPrRef = extractExplicitQuestionPrRef(question, fallbackRepo, { knownRepos: allKnownRepos, knownPrRefs: allKnownPrRefs });
   const rawPrConflictsWithNamedRepo = Boolean(rawCandidatePrRef && hasConflictingNamedRepoPr(question, rawCandidatePrRef));
@@ -1564,10 +1641,19 @@ export function buildSupervisorCard(
       || (rawCandidatePrRef !== explicitPrRef && (SETTLED_PR.has(rawPrState) || !question.prRef || explicitPrRef === extractExplicitQuestionPrRef({ title: question.title }, fallbackRepo, { knownRepos: allKnownRepos, knownPrRefs: allKnownPrRefs })))
     )
   );
-  const candidatePrRef = preferExplicitPr
+  const proposedRef = preferExplicitPr
     ? explicitPrRef
     : (rawPrConflictsWithNamedRepo ? null : rawCandidatePrRef);
-  const matchesPrRef = (candidate) => Boolean(candidate && (!candidatePrRef || !candidate.ref || candidate.ref.toLowerCase() === candidatePrRef.toLowerCase()));
+  const conflict = conflictsWithDecisionSource(question, proposedRef ?? rawThreadPr?.ref, origin);
+  const candidatePrRef = conflict ? null : proposedRef;
+  if (conflict) {
+    // Presentation only. Don't re-target an action to a PR mentioned in
+    // the reply. Discard the stale review and its quick approval buttons.
+    question = withoutConflictingPr(question, origin);
+    if (row) row = { ...row, pr: null, prRef: null };
+  }
+  const matchesPrRef = (candidate) => Boolean(!conflict && candidate && !prOnlyInRecoveryContext(question, candidate.ref)
+    && (!candidatePrRef || !candidate.ref || candidate.ref.toLowerCase() === candidatePrRef.toLowerCase()));
   const threadKeyedPr = primaryKey ? prsByKey.get(primaryKey) : null;
   let candidatePrLookup = candidatePrRef ? prsByKey.get(candidatePrRef) : null;
   if (!candidatePrLookup && candidatePrRef && prsByKey?.entries) {
@@ -1583,6 +1669,10 @@ export function buildSupervisorCard(
   const rowPr = matchesPrRef(row?.pr) ? row.pr : null;
   const snapPr = matchesPrRef(snap?.pr) ? snap.pr : null;
   const prState = livePr?.state ?? rowPr?.state ?? snapPr?.state ?? null;
+  const remainingChoice = SETTLED_PR.has(prState) ? followupChoice(question) : null;
+  if (remainingChoice) {
+    question = { ...question, mergeAsk: false, title: `Choose the next step: ${remainingChoice.replace(/^.*?next step:\s*/i, "")}`, body: `${candidatePrRef} is ${prState.toLowerCase()}. The next step still needs a choice.`, options: question.options?.filter(opt => !/\bmerge\b/i.test(String(opt))) };
+  }
   const hideSettledPr = Boolean(prState && SETTLED_PR.has(prState) && question.kind !== "ready" && !question.mergeAsk);
   const prRef = hideSettledPr ? null : candidatePrRef;
   const parsedPr = parsePrRef(prRef);
@@ -1698,7 +1788,7 @@ export function buildSupervisorCard(
   }
   const headline = clampText(redactSecrets(cleanTitle), 140);
 
-  const rawAgentSummary = stripAttachmentMarkdown(thread?.lastAgentFull || row?.lastAgentText || question.askContext || snap?.agentSummary || "");
+  const rawAgentSummary = stripAttachmentMarkdown(origin?.originalMessage || thread?.lastAgentFull || row?.lastAgentText || question.askContext || snap?.agentSummary || "");
   const agentSummary = clampTailLines(redactSecrets(rawAgentSummary), 1600) || null;
 
   const candidateMessages = Array.isArray(thread?.meta?.conversation) && thread.meta.conversation.length
@@ -1744,7 +1834,7 @@ export function buildSupervisorCard(
     && !["suggestion", "self-fix", "preference"].includes(String(question.kind ?? ""))
     && !((question.threadKeys ?? []).length > 1)
     && answerIn === "here";
-  const activeGoal = typeof activeGoalResolver === "function"
+  const activeGoal = !conflict && typeof activeGoalResolver === "function"
     ? activeGoalResolver(primaryKey, prRef)
     : null;
   let recommendation = buildRecommendation(question, row, prRef, prefs, prMeta, thread);
@@ -1794,18 +1884,16 @@ export function buildSupervisorCard(
   const groupName = groupedQuestion
     ? groupItemName(question, (k) => rowsByKey.get(k) ?? threadsByKey.get(k) ?? null)
     : null;
+  const transcript = decisionTranscript(question, thread, origin, recentMessages);
   const decisionContext = buildDecisionContext({
     question,
     itemName: groupName,
     project: groupedQuestion ? null : (project && project !== "general" ? project : null),
     sessionTitle: groupedQuestion ? null : sessionTitle,
     prMeta: prMeta ? { ...prMeta, url: prUrl } : null,
-    recentMessages: groupedQuestion ? [] : recentMessages,
-    // The full latest reply, not the 700/1600-char excerpts: a long
-    // DECISION CONTEXT block must still be parsed from its marker.
-    agentSummary: groupedQuestion ? null : (thread?.lastAgentFull
-      ? redactSecrets(stripAttachmentMarkdown(thread.lastAgentFull))
-      : (snap?.agentSummary ? redactSecrets(String(snap.agentSummary)) : agentSummary)),
+    recentMessages: groupedQuestion ? [] : transcript.messages,
+    agentSummary: groupedQuestion ? null : transcript.summary,
+    contextSupplement: groupedQuestion ? null : transcript.supplement,
     activeGoal: groupedQuestion ? null : activeGoal,
     openChat,
     currentState: brief.currentState,
@@ -1834,10 +1922,12 @@ export function buildSupervisorCard(
     knownPrRefs: allKnownPrRefs,
     // Redacted like every other owner-facing field: transcript text never
     // reaches the decision view with credentials in it.
-    // Oldest to newest (saved snapshot, ask, live message), so newer facts
-    // win. A grouped question is not about any one member: no member's
-    // transcript is used, as for its decision context.
-    agentTexts: groupedQuestion ? [] : [snap?.agentSummary, question.askContext, thread?.lastAgentFull].filter((t) => typeof t === "string").map((t) => redactSecrets(t)),
+    agentTexts: groupedQuestion ? [] : [...new Set([
+      transcript.supplement,
+      origin?.originalMessage ?? question.askContext ?? transcript.summary
+    ].filter((t) => typeof t === "string" && !isDecisionRecap(t)).map((t) => redactSecrets(t)))],
+    statusTexts: groupedQuestion ? [] : transcript.statusTexts
+      .filter((text) => typeof text === "string" && !isDecisionRecap(text)).map(redactSecrets),
     itemName: decisionContext.itemName ?? sessionTitle
   });
   redactStringsInPlace(decisionView);
@@ -1847,6 +1937,13 @@ export function buildSupervisorCard(
     decisionFact: ownerDecision?.decisionFact ?? null,
     askContext: question?.askContext ?? question?.body ?? null
   });
+
+  if (question.kind === "native-command-handoff") {
+    aligned = { primaryAction, secondaryAction: null, extraActions: [] };
+    suggestedReplies = [];
+    decisionView.decision = { question: question.body, options: [], unknown: false };
+    decisionView.recommendation = { unknown: true, why: null };
+  }
 
   // An ask carrying several independent questions is shown as those
   // questions (each with choices or free text, recommendation and what it
@@ -1859,8 +1956,9 @@ export function buildSupervisorCard(
     ? question.meta.questionItemDefs
     : null;
   const parsedItems = savedDefs ?? (itemsEligible
-    ? questionItemsFor([thread?.lastAgentFull, snap?.agentSummary, question.askContext, question.body]
-      .filter((t) => typeof t === "string").map((t) => redactSecrets(t)))
+    ? questionItemsFor((origin && !origin.originalMessageTruncated ? [origin.originalMessage]
+      : transcript.itemTexts)
+      .filter((t) => typeof t === "string" && !isDecisionRecap(t)).map((t) => redactSecrets(t)))
     : []);
   let questionItems = null;
   if (itemsEligible && parsedItems.length >= 2) {
@@ -1938,6 +2036,8 @@ export function buildSupervisorCard(
     ? "fyi"
     : decisionContext.askType;
   const fyiSuppressed = effectiveAskType === "fyi" && !ownerDecision.ownerBlocker;
+  const checksStillRunning = kind === "merge_ready" && ["PENDING", "IN_PROGRESS", "QUEUED"].includes(ciState)
+    && !ownerDecision.ownerBlocker && !hasFollowupChoice(question);
 
   return {
     id: question.id,
@@ -1953,7 +2053,7 @@ export function buildSupervisorCard(
     // Held for context, passive FYIs, or Supervisor delivery recovery ("N stopped.
     // Nudges can't get through"): none wait on the owner, so no Done is needed.
     // (a send that may have landed stays the owner's: needsOwnerDecision).
-    ...(heldForContext || fyiSuppressed ? { needsYou: false } : {}),
+    ...(heldForContext || fyiSuppressed || checksStillRunning ? { needsYou: false } : {}),
     askType: effectiveAskType,
     contextStatus: decisionContext.complete ? "complete" : (heldForContext ? "requested" : "incomplete"),
     decisionContext: { ...decisionContext, text: renderDecisionContext(decisionContext, { markdown: true }) },
@@ -1972,6 +2072,7 @@ export function buildSupervisorCard(
     suggestedReplies,
     canReply,
     agentSummary,
+    ...origin,
     prContext,
     recentMessages,
     threadKey: primaryKey,
@@ -2707,10 +2808,21 @@ export function buildSupervisorDeck(
   }
 
   const questionById = new Map(questions.filter((q) => q?.id).map((q) => [q.id, q]));
+  // A "Got it" completion often repeats the identical PR review the
+  // owning chat just asked for. Keep both records, count only the choice.
+  const reviewKeys = new Set(questions.filter((q) =>
+    q?.status === "open" && q.threadKey && q.prRef && (q.kind === "ready" || q.mergeAsk)
+    && needsOwnerDecision(q) && !q.suppressed
+  ).map((q) => q.threadKey + "|" + q.prRef.toLowerCase()));
   const allQuestionCards = questions
     .filter((q) => {
+      if (q.kind === "completed" && q.threadKey && q.prRef && q.options?.length === 1 && q.options[0] === "Got it"
+        && reviewKeys.has(q.threadKey + "|" + q.prRef.toLowerCase())
+        && /\b(?:approving review|review required|approval to merge)\b/i.test(q.body)
+        && !q.meta?.ownerGate && !q.meta?.wall && !hasFollowupChoice(q)) return false;
       const row = q.threadKey ? rowsByKey.get(q.threadKey) : null;
       const thread = q.threadKey ? threadsByKey.get(q.threadKey) : null;
+      if (isClosedOrContradictoryDecision(q, thread ?? row)) return false;
       const fallbackRepo = row?.repo ?? thread?.repo ?? q.contextSnapshot?.repo ?? parsePrRef(q.prRef ?? row?.pr?.ref)?.repo ?? null;
       const explicitRef = extractExplicitQuestionPrRef(q, fallbackRepo, { knownRepos: deckKnownRepos, knownPrRefs: deckKnownPrRefs });
       const lookupRef = explicitRef ?? q.prRef ?? row?.pr?.ref ?? null;
@@ -2782,14 +2894,21 @@ export function buildSupervisorDeck(
     return stripped ? `${kind}:${stripped.slice(0, 80)}` : null;
   };
 
+  const lifecycleRefs = new Set(allQuestionCards
+    .filter(card => card.needsYou !== false && ["merge_ready", "pr_ready"].includes(card.kind))
+    .map(card => card.prRef?.toLowerCase()).filter(Boolean));
   const seenLifecyclePrs = new Set();
-  const seenPrThreads = new Map();
+  const seenPrDecisions = new Map();
   const actionableCardByPr = new Map(); // canonicalPr -> richer actionable card
   const seenSnagGroups = new Map(); // groupKey -> { card, threadKeys: Set, titles: Set, questionIds: Set }
   let bwrapGroup = null; // Single grouped infra card for all sandbox/bwrap namespace failures
   const dedupedAllQuestionCards = [];
   for (const card of allQuestionCards) {
     const srcQ = questionById.get(card?.questionId ?? card?.id) ?? null;
+    if (srcQ?.kind === "native-command-handoff") {
+      dedupedAllQuestionCards.push(card);
+      continue;
+    }
     if (isSandboxBwrapFailure(srcQ, card)) {
       const cardThreadKeys = Array.isArray(card.threadKeys) && card.threadKeys.length
         ? card.threadKeys
@@ -2877,12 +2996,20 @@ export function buildSupervisorDeck(
           continue;
         }
         seenLifecyclePrs.add(canonicalPr);
-        if (cardThreadKey && !seenPrThreads.has(canonicalPr)) seenPrThreads.set(canonicalPr, cardThreadKey);
         if (isActionablePrAsk && !actionableCardByPr.has(canonicalPr)) actionableCardByPr.set(canonicalPr, card);
       } else {
-        const primaryThreadKey = seenPrThreads.get(canonicalPr) ?? null;
+        const body = String(srcQ?.body ?? "").trim();
+        const genericPrContinuation = /^(?:should (?:i|we) |(?:may|can) (?:i|we) )?proceed (?:on|with) (?:the )?(?:pr|pull request)\s+#\d+[?.!]?$/i.test(body)
+          && (srcQ?.options ?? []).every(o => /^(?:proceed|continue|wait|hold|later|dismiss|open thread)$/i.test(o));
+        if (genericPrContinuation && lifecycleRefs.has(canonicalPr)) continue;
+        // Sharing a PR does not make a deploy, rollout or product choice
+        // interchangeable with another thread's decision.
+        const source = srcQ?.askedAs?.title ?? srcQ?.title ?? card.decisionContext?.decision ?? "";
+        const options = (srcQ?.askedAs?.options ?? srcQ?.options ?? []).map(String).sort();
+        const key = JSON.stringify([canonicalPr, source.trim().replace(/\s+/g, " ").toLowerCase(), options]);
+        const primaryThreadKey = seenPrDecisions.get(key) ?? null;
         if (primaryThreadKey && cardThreadKey && primaryThreadKey !== cardThreadKey) continue;
-        if (!primaryThreadKey && cardThreadKey) seenPrThreads.set(canonicalPr, cardThreadKey);
+        if (!primaryThreadKey && cardThreadKey) seenPrDecisions.set(key, cardThreadKey);
         if (isActionablePrAsk && !actionableCardByPr.has(canonicalPr)) actionableCardByPr.set(canonicalPr, card);
       }
     }

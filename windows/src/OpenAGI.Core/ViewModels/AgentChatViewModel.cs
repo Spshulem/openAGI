@@ -56,6 +56,18 @@ public sealed class AgentChatViewModel : ObservableObject
     public bool SettingsDirty => _settings is not null &&
         ((SelectedModel is not null && SelectedModel != _settings.Model) || (SelectedEffort is not null && SelectedEffort != _settings.ReasoningEffort));
 
+    internal void Reset()
+    {
+        Session = null;
+        Messages.Clear();
+        ModelOptions.Clear();
+        EffortOptions.Clear();
+        Draft = "";
+        Error = Notice = null;
+        _settings = null;
+        SettingsAvailable = IsLoading = false;
+    }
+
     public async Task OpenAsync(SessionBrief session)
     {
         Session = session;
@@ -81,13 +93,13 @@ public sealed class AgentChatViewModel : ObservableObject
         try
         {
             var detail = await hub.GetThreadAsync(s.Id, 60);
-            if (Session?.Id != s.Id) return; // switched while loading
+            if (!ReferenceEquals(_client(), hub) || Session?.Id != s.Id) return; // switched while loading
             Messages.SyncTo(detail.Messages.Select(m => new ChatLine(m.Id, m.IsOwner ? "You" : (m.Actor ?? s.Title), m.Text, m.At, m.IsOwner)).ToList());
             Notice = detail.UnavailableReason;
             Error = null;
         }
-        catch (HubException e) { Error = e.Message; }
-        finally { IsLoading = false; }
+        catch (HubException e) { if (ReferenceEquals(_client(), hub) && Session?.Id == s.Id) Error = e.Message; }
+        finally { if (ReferenceEquals(_client(), hub) && Session?.Id == s.Id) IsLoading = false; }
     }
 
     private async Task LoadSettingsAsync()
@@ -98,7 +110,7 @@ public sealed class AgentChatViewModel : ObservableObject
         try
         {
             var settings = await hub.GetThreadSettingsAsync(s.Id);
-            if (settings is null || Session?.Id != s.Id) return;
+            if (settings is null || !ReferenceEquals(_client(), hub) || Session?.Id != s.Id) return;
             ApplySettings(settings);
         }
         catch (HubException) { SettingsAvailable = false; }
@@ -126,6 +138,7 @@ public sealed class AgentChatViewModel : ObservableObject
             var model = SelectedModel != _settings.Model ? SelectedModel : null;
             var effort = SelectedEffort != _settings.ReasoningEffort ? SelectedEffort : null;
             var updated = await hub.UpdateThreadSettingsAsync(s.Id, model, effort, _settings.TargetFingerprint);
+            if (!ReferenceEquals(_client(), hub) || Session?.Id != s.Id) return;
             if (updated is not null) ApplySettings(updated);
             Notice = "Settings applied — they take effect on the agent's next turn.";
             Error = null;
@@ -142,13 +155,15 @@ public sealed class AgentChatViewModel : ObservableObject
         try
         {
             await hub.SendToAgentAsync(s.Id, text);
+            if (!ReferenceEquals(_client(), hub) || Session?.Id != s.Id) return;
             Error = null;
             await RefreshAsync();
         }
         catch (HubException e)
         {
+            if (!ReferenceEquals(_client(), hub) || Session?.Id != s.Id) return;
             Error = e.Message;
-            Draft = text;
+            if (string.IsNullOrEmpty(Draft)) Draft = text;
         }
     }
 }

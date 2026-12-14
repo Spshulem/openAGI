@@ -1,5 +1,6 @@
 using Microsoft.UI.Xaml;
 using OpenAGI.Core.Hub;
+using OpenAGI.Core.Models;
 using OpenAGI.Core.ViewModels;
 
 namespace OpenAGI.Windows;
@@ -27,10 +28,16 @@ public sealed partial class MainWindow : Window
         try
         {
             var canned = new SelfTestHub();
-            var vm = new MainViewModel(new InMemoryConnectionStore(), c => new HubClient(c, canned));
+            HubConnection? local = null;
+            await using var vm = new MainViewModel(new InMemoryConnectionStore(), c => new HubClient(c, canned), local: () => local);
             Root.Attach(vm);
             SelfTest.Pass("xaml-loaded");
-            await vm.UseConnectionAsync(new HubConnection(HubConnection.LocalBaseUrl, "self-test", HubAuthMode.LocalOwner), persist: false);
+            await vm.StartAsync();
+            Root.UpdateLayout();
+            Check(vm.Status == ConnectionStatus.SetupRequired && Root.IsLocalSetupVisible, "local-setup-handoff");
+            canned.FirstRun = false;
+            local = new HubConnection(HubConnection.LocalBaseUrl, "self-test", HubAuthMode.LocalOwner);
+            await vm.ConnectLocalCommand.ExecuteAsync();
             Check(vm.Status == ConnectionStatus.Connected, "connected");
             Check(vm.Supervisor.Messages.Count == 2, "general-history");
             Check(vm.NeedsYou.Items.Count == 2, "needs-you-cards");
@@ -40,6 +47,29 @@ public sealed partial class MainWindow : Window
             vm.Supervisor.Draft = "Status of the Windows app?";
             await vm.Supervisor.SendAsync();
             Check(vm.Supervisor.Error is null && canned.SawMessagePost, "general-send-stream");
+
+            canned.Busy = true;
+            await vm.Supervisor.RefreshAsync();
+            vm.Supervisor.Draft = "Follow up from Windows";
+            await vm.Supervisor.SendAsync();
+            Root.UpdateLayout();
+            Check(vm.Supervisor.QueueItems.Count == 1 && Root.IsQueueVisible, "shared-queue");
+            var queued = vm.Supervisor.QueueItems.Single();
+            Check(await vm.Supervisor.UpdateQueueAsync(queued, SupervisorQueueAction.Edit, "Edited follow-up")
+                && vm.Supervisor.QueueItems.Single().Text == "Edited follow-up", "shared-queue-edit");
+            Check(await vm.Supervisor.UpdateQueueAsync(vm.Supervisor.QueueItems.Single(), SupervisorQueueAction.Remove)
+                && vm.Supervisor.QueueItems.Count == 0, "shared-queue-remove");
+
+            // Use a disposable path and a canned token, never the current user's store.
+            var temp = Path.Combine(Path.GetTempPath(), "openagi-windows-smoke-" + Guid.NewGuid());
+            try
+            {
+                var path = Path.Combine(temp, "hub-connection.bin");
+                var paired = new HubConnection(new Uri("https://hub.invalid"), "mock-token", HubAuthMode.PairedNode, "mobile:win-smoke");
+                new DpapiConnectionStore(path).Save(paired);
+                Check(new DpapiConnectionStore(path).Load() == paired, "paired-connection-persistence");
+            }
+            finally { if (Directory.Exists(temp)) Directory.Delete(temp, recursive: true); }
 
             var session = vm.Workspaces.Rows.First(r => r.IsSession).Session!;
             await Root.OpenAgentAsync(session);

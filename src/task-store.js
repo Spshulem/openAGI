@@ -266,7 +266,7 @@ export class TaskStore {
     return task;
   }
 
-  update(id, patch) {
+  update(id, patch, { fleetWait = null } = {}) {
     const task = this.tasks.get(id);
     if (!task) return null;
     const next = { ...task };
@@ -302,9 +302,19 @@ export class TaskStore {
     // what makes complete_task / move_task actually release the lease
     // instead of leaving a dead reservation behind for a lease-length.
     this._releaseLeaseOnStatusChange(next);
+    // This is internal state, not a caller-supplied board field. A later
+    // edit (including another block) supersedes the previous wait even
+    // when rebuilding the store from its event log.
+    const persistedPatch = { ...patch };
+    delete persistedPatch.fleetWait;
+    if (fleetWait || task.fleetWait) {
+      next.fleetWait = fleetWait;
+      persistedPatch.fleetWait = fleetWait;
+      persistedPatch.sourceMeta = next.sourceMeta;
+    }
     next.updatedAt = nowIso();
     this.tasks.set(id, next);
-    this.appendEvent(next.queue, { op: "update", id, patch });
+    this.appendEvent(next.queue, { op: "update", id, patch: persistedPatch });
     this.snapshot();
     this.runtime?.events?.emit?.("task-updated", { op: "update", task: next });
     if (task.status === "completed" && next.status !== "completed") this.runtime?.grounded?.onTaskReopened?.(next);
@@ -499,6 +509,35 @@ export class TaskStore {
       return (a.createdAt ?? "").localeCompare(b.createdAt ?? "");
     });
     return candidates[0] ?? null;
+  }
+
+  // Only the leased, draft-only queue item can opt into a connectivity wait.
+  // Keep the original brief: a transport error belongs in the wait, not in its place.
+  waitForFleet(id, nodeId, reason) {
+    const task = this.tasks.get(id);
+    const now = this.clock();
+    if (!nodeId || task?.queue !== "agent" || task.status !== "in_progress"
+        || !this._leaseIsLive(task, now) || !task.tags?.includes("plan-action")
+        || task.dependsOn?.length || task.sourceMeta?.blockedReason || task.sourceMeta?.awaitingReview
+        || this._openDraftTaskIds().has(id) || this._leaseAttempts(task) >= this.maxAttempts) return null;
+    return this.update(id, { status: "blocked" }, {
+      fleetWait: { nodeId, since: now, reason: String(reason ?? "Fleet offline").slice(0, 300) }
+    });
+  }
+
+  resumeFleetWaits(nodeId, pollStartedAt) {
+    const now = this.clock();
+    let drafts;
+    for (const task of this.tasks.values()) {
+      const wait = task.fleetWait;
+      if (!wait || !nodeId || wait.nodeId !== nodeId || !(wait.since < pollStartedAt)
+          || task.queue !== "agent" || task.status !== "blocked" || !task.tags?.includes("plan-action")
+          || task.dependsOn?.length || task.sourceMeta?.blockedReason || task.sourceMeta?.awaitingReview
+          || this._leaseIsLive(task, now) || this._leaseAttempts(task) >= this.maxAttempts) continue;
+      drafts ??= this._openDraftTaskIds();
+      if (drafts.has(task.id)) continue;
+      this._requeue(task, "fleet-reconnected", now);
+    }
   }
 
   /// Pick AND claim in one step — what the autopilot pulse actually calls.

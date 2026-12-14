@@ -399,7 +399,7 @@ function extractConcreteRecommendationItems(agentTexts = [], recText = "") {
   return items;
 }
 
-export function buildDecisionView({ ctx = null, options = [], recommendation = null, prContext = null, prRef = null, agentTexts = [], itemName = null, knownPrRefs = [] } = {}) {
+export function buildDecisionView({ ctx = null, options = [], recommendation = null, prContext = null, prRef = null, agentTexts = [], statusTexts = agentTexts, itemName = null, knownPrRefs = [] } = {}) {
   const unknowns = [];
 
   // 1. Goal.
@@ -425,6 +425,7 @@ export function buildDecisionView({ ctx = null, options = [], recommendation = n
   // 2. Status: done, blocked, unverified, per-PR facts.
   const statusSentences = [ctx?.verified, ctx?.changed, ctx?.status]
     .flatMap((t) => splitSentences(cleanDecisionProse(t, { max: 1200 })))
+    .filter(s => !/^Supervisor review:/i.test(s))
     .map((s) => s.replace(/^(?:Supervisor review|Verified|Changed|Agent's latest update)\s*:\s*/i, "").replace(/^At \d{4}-\d{2}-\d{2}T[\d:]+Z,\s*/, ""))
     .filter((s) => !INTERNAL_SUPERVISOR_STATUS_RE.test(s) && !TRUNCATED_FRAGMENT_RE.test(s))
     .map(sentenceCase)
@@ -438,12 +439,12 @@ export function buildDecisionView({ ctx = null, options = [], recommendation = n
   });
   // What is still unverified is often only in the agent's latest message.
   // Newest first (the live message, then the ask, then the saved summary).
-  const agentSentences = [...agentTexts].reverse()
+  const agentSentences = [...statusTexts].reverse()
     .flatMap((t) => splitSentences(cleanDecisionProse(t, { max: 4000 })))
     .filter((s) => !/\?\s*$/.test(s));
   
 
-  const prs = prFacts({ texts: agentTexts, prContext, prRef, knownPrRefs });
+  const prs = prFacts({ texts: statusTexts, prContext, prRef, knownPrRefs });
   // A PR's table row is shown once, as that PR's facts.
   const isPrRow = (s) => prs.some((p) => [p.ref, `#${p.ref.split("#")[1]}`].some((r) => s.startsWith(`${r} `) || s.startsWith(`${r}:`)) && /:\s/.test(s));
   const blockedList = uniq([
@@ -451,7 +452,9 @@ export function buildDecisionView({ ctx = null, options = [], recommendation = n
     ...statusSentences.filter((s) => (BLOCKED_RE.test(s) || isFailure(s)) && !UNVERIFIED_RE.test(s) && !isPrRow(s))
   ]).slice(0, 3);
   const unverified = uniq([...statusSentences, ...agentSentences].filter((s) => UNVERIFIED_RE.test(s) && !isPrRow(s))).slice(0, 3);
-  const doneRaw = uniq(statusSentences.filter((s) => !UNVERIFIED_RE.test(s) && !BLOCKED_RE.test(s) && !isFailure(s) && !isPrRow(s)));
+  const mereVerdict = /^(?:(?:the )?(?:PR|pull request|change|work)\s*(?:#\d+)?\s*(?:is )?)?(?:ready (?:for (?:review|merge)|to merge)|(?:all |the )*(?:requested )?(?:tasks?|work|steps?) (?:are |is |have been )?(?:complete[d]?|done))(?:[.!]| (?:because|as|since) .*(?:complete[d]?|done)[.!]?)?$/i;
+  const doneRaw = uniq(statusSentences.filter((s) => !/\?$/.test(s) && !mereVerdict.test(s)
+    && !UNVERIFIED_RE.test(s) && !BLOCKED_RE.test(s) && !isFailure(s) && !isPrRow(s)));
   // Always tell the owner WHAT is changing when a PR title/summary is known
   // and isn't already described in `done` (prevents "Deploy & QA?" with zero
   // clue what the PR actually changes).

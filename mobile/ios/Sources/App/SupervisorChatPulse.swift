@@ -617,13 +617,56 @@ struct SupervisorChatPulseBar: View {
 
     let waitingCount: Int
     let workingAgentsCount: Int
+    let dispatchedAgentCount: Int
+    private var showsAgents: Bool { dispatchedAgentCount > 0 || workingAgentsCount > 0 }
+    private var agentLabel: String {
+        workingAgentsCount > 0 ? "\(workingAgentsCount) \(workingAgentsCount == 1 ? "agent" : "agents") working" : "Agents in this chat"
+    }
     let onTapWaiting: () -> Void
     let onTapAgents: () -> Void
+
+    // The decision count is not the number of approval codes. Keep each
+    // destination separately tappable even on the cover display.
+    var compact: some View {
+        HStack(spacing: 2) {
+            if waitingCount > 0 {
+                compactCount(waitingCount, icon: "hand.raised.fill", tint: Theme.caution, action: onTapWaiting)
+                    .accessibilityLabel("\(waitingCount) approvals waiting for you")
+                    .accessibilityIdentifier("supervisor-pulse-approvals")
+            }
+            if showsAgents {
+                compactCount(workingAgentsCount > 0 ? workingAgentsCount : dispatchedAgentCount, icon: "person.2.fill",
+                             tint: workingAgentsCount > 0 ? Theme.live : Theme.muted, action: onTapAgents)
+                    .accessibilityLabel(agentLabel)
+                    .accessibilityIdentifier("supervisor-pulse-agents")
+            }
+        }
+        .fixedSize()
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("supervisor-chat-pulse-bar")
+    }
+
+    private func compactCount(_ count: Int, icon: String, tint: Color, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            HStack(spacing: 4) {
+                Image(systemName: icon).foregroundStyle(tint)
+                Text("\(count)").monospacedDigit().foregroundStyle(Theme.ink)
+            }
+            .font(.caption.weight(.semibold))
+            .dynamicTypeSize(...DynamicTypeSize.xxxLarge)
+            .padding(.horizontal, 6)
+            .frame(minWidth: 44, minHeight: 28)
+            .background(tint.opacity(0.1), in: Capsule())
+            .frame(minHeight: 44)
+            .contentShape(.rect)
+        }
+        .buttonStyle(.plain)
+    }
 
     var body: some View {
         let _ = surfaceSchema
         let _ = accentPalette
-        if waitingCount > 0 || workingAgentsCount > 0 {
+        if waitingCount > 0 || showsAgents {
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 8) {
                     if waitingCount > 0 {
@@ -648,13 +691,13 @@ struct SupervisorChatPulseBar: View {
                         .accessibilityIdentifier("supervisor-pulse-approvals")
                     }
 
-                    if workingAgentsCount > 0 {
+                    if showsAgents {
                         Button(action: onTapAgents) {
                             HStack(spacing: 6) {
                                 Image(systemName: "record.circle")
                                     .font(.system(size: 11, weight: .semibold))
-                                    .foregroundStyle(Theme.live)
-                                Text("\(workingAgentsCount) \(workingAgentsCount == 1 ? "agent" : "agents") working")
+                                    .foregroundStyle(workingAgentsCount > 0 ? Theme.live : Theme.muted)
+                                Text(agentLabel)
                                     .font(.caption.weight(.semibold))
                                     .foregroundStyle(Theme.ink)
                                     .lineLimit(1)
@@ -666,7 +709,7 @@ struct SupervisorChatPulseBar: View {
                             .contentShape(Capsule())
                         }
                         .buttonStyle(.plain)
-                        .accessibilityLabel("\(workingAgentsCount) \(workingAgentsCount == 1 ? "agent" : "agents") working")
+                        .accessibilityLabel(agentLabel)
                         .accessibilityIdentifier("supervisor-pulse-agents")
                     }
                 }

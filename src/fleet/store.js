@@ -5,6 +5,7 @@
 // and roll back on failure: an unsaved Auto choice must never be acknowledged.
 
 import { ownerAnswerText, questionItemsFor } from "./decision-items.js";
+import { decisionSource } from "./decision-context.js";
 import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
@@ -14,7 +15,7 @@ import { DEFAULTS, DELIVERED_NOTHING_RE, MODES, UNCERTAIN_DELIVERY_RE, UNDELIVER
 import { feedbackPatch, fixRevision, normalizeFeedback, normalizeFixRequest } from "./feedback.js";
 import { ACTION_LOG_MAX, DAY_MS, foldActions } from "./diagnose.js";
 import { CLOSEOUT_COMBINED_MAX_ITEMS, defaultPreferences, normalizePreferences } from "./preferences.js";
-import { foldTerminalOutcome, mergeCardBlocked, terminalEntry, prune as pruneTerminalPrs } from "./terminal-prs.js";
+import { hasFollowupChoice, foldTerminalOutcome, mergeCardBlocked, terminalEntry, prune as pruneTerminalPrs } from "./terminal-prs.js";
 import { extractCharterInput, normalizeProjectCharter } from "./project-charters.js";
 
 // A question lives this long from when it was first put to the owner, asked
@@ -150,6 +151,7 @@ function emptyState() {
     lastProactiveChatAt: null,
     lastOwnerAckAt: null,
     surfacedDecisions: {},
+    dismissedAgentTurns: {},
     providerFailovers: {},
     failoverIntents: {},
     failoverHoldRounds: {},
@@ -542,6 +544,28 @@ function lastAskMs(question) {
   return Math.max(toMs(question.lastAskedAt ?? question.createdAt, 0), toMs(question.answeredAt, 0));
 }
 
+// A question ID belongs to a short-lived presentation. A dismissal belongs
+// to the originating agent turn, even if a later scan uses another card ID.
+// Never reuse that dismissal for a permission, PR gate, or group.
+function dismissalKey(q) {
+  return q?.kind === "agent-ask" && q.threadKey && !q.threadKeys?.length && !q.mergeAsk
+    && !q.meta?.ownerGate && !q.meta?.cardId && !q.askedHead && !q.prRef
+    && !String(q.dedupeKey ?? "").startsWith("goal-gate:") ? q.threadKey : null;
+}
+
+function rememberDismissal(turns, q) {
+  const key = dismissalKey(q);
+  const at = toMs(q?.agentAskedAt, null);
+  if (q?.status !== "dismissed" || !key || !at || at > toMs(q.answeredAt, 0)) return;
+  if (at >= (turns[key]?.at ?? 0)) turns[key] = { at, body: shortHash(q.askedAs?.body ?? q.body ?? "") };
+}
+
+function restoredDismissals(raw) {
+  const turns = isObject(raw.dismissedAgentTurns) ? { ...raw.dismissedAgentTurns } : {};
+  for (const q of Array.isArray(raw.questions) ? raw.questions : []) rememberDismissal(turns, q);
+  return turns;
+}
+
 // The supervisor's review closed it (stale, junk, a duplicate).
 function isReviewClosed(question) {
   return question.status === "resolved" && question.resolvedBy === "review";
@@ -832,12 +856,14 @@ export class FleetStore {
   // An agent's own ask (agent-ask) also carries mergeAsk (it asks to merge,
   // so it holds until answered or merged) and askedBy ("judge" when the
   // judge raised it, which reads the chat only before a nudge).
-  upsertQuestion({ dedupeKey, kind = null, threadKey = null, threadKeys = null, prRef = null, title, body = "", options = [], playbook = null, askContext = null, agentAskedAt = null, meta = null, baseKey = null, askedHead = null, mergeAsk = false, askedBy = null, card = null, contextSnapshot = null, reviewBrief = null } = {}) {
+  upsertQuestion({ dedupeKey, kind = null, threadKey = null, threadKeys = null, prRef = null, title, body = "", options = [], playbook = null, askContext = null, agentAskedAt = null, originalMessage = null, meta = null, baseKey = null, askedHead = null, mergeAsk = false, askedBy = null, card = null, contextSnapshot = null, reviewBrief = null } = {}) {
+    if (hasFollowupChoice({ kind, title, body, askContext, contextSnapshot })) mergeAsk = false;
     const now = this.now();
     this._expireQuestions(now);
     // Where an agent's ask came from, as first seen: the thread may move on
     // while the ask stays open.
     const origin = { askContext: clampTail(redactSecrets(askContext), ASK_CONTEXT_MAX) || null, agentAskedAt: agentAskedAt ?? null };
+    if (originalMessage) Object.assign(origin, decisionSource({ threadKey, threadKeys, originalMessage }));
     const cleanReviewBrief = isObject(reviewBrief)
       ? {
           context: reviewBrief.context ? clampText(redactSecrets(reviewBrief.context), 240) : null,
@@ -894,7 +920,15 @@ export class FleetStore {
       ...(kind === "agent-ask" ? { mergeAsk: Boolean(mergeAsk), askedBy: askedBy ?? null } : {})
     };
     const head = typeof askedHead === "string" && askedHead ? askedHead : null;
-    const key = String(dedupeKey ?? "").trim() || `${fields.threadKey ?? "fleet"}:${fields.title}`;
+    let key = String(dedupeKey ?? "").trim() || `${fields.threadKey ?? "fleet"}:${fields.title}`;
+    // A deploy decision can outlive the PR a long-running QA thread tracks.
+    // Never rewrite the target behind an existing card ID. Keep legacy holds
+    // (including owner dismissals) only for the target they actually covered.
+    if (key.startsWith("goal-gate:") && (meta?.ownerGate === "deploy_approval" || /:deploy_approval(?::|$)/.test(key))) {
+      const target = normalizePrRefKey(prRef);
+      const legacy = this.state.questions.find((q) => q.dedupeKey === key);
+      if (legacy && normalizePrRefKey(legacy.prRef) !== target) key += `:target:${shortHash(target)}`;
+    }
     if (!this.state.questions.some((q) => q.status === "open" && readyKeysEqual(q.dedupeKey, key))) this._adoptLegacyAsk(key, fields, origin);
     const existing = this.state.questions.find((q) => q.status === "open" && readyKeysEqual(q.dedupeKey, key));
     if (existing) {
@@ -903,7 +937,14 @@ export class FleetStore {
       // scanAskedAt: only a scan asking it sets this (a reopen does not).
       // Asking again does not push its expiry back (liveSinceMs).
       Object.assign(existing, { lastAskedAt: iso(now), scanAskedAt: iso(now) });
-      if (!existing.askContext && (origin.askContext || origin.agentAskedAt)) Object.assign(existing, origin);
+      if (!existing.askContext && (!existing.agentAskedAt || existing.agentAskedAt === origin.agentAskedAt)) {
+        existing.askContext = origin.askContext;
+        existing.agentAskedAt ??= origin.agentAskedAt;
+      }
+      if (!existing.originalMessage && origin.originalMessage && existing.agentAskedAt === origin.agentAskedAt) {
+        existing.originalMessage = origin.originalMessage;
+        existing.originalMessageTruncated = origin.originalMessageTruncated;
+      }
       if (cleanContext) existing.contextSnapshot = mergeContext(existing.contextSnapshot, cleanContext, fields.prRef);
       // Asked again at a new head: the ask stands at that head.
       if (head) existing.askedHead = head;
@@ -945,6 +986,11 @@ export class FleetStore {
       if (holdsWhileAsked(closed)) closed.lastAskedAt = iso(now);
       return { ...closed, suppressed: true };
     }
+    const scope = dismissalKey({ ...fields, dedupeKey: key, askedHead: head });
+    const dismissed = scope && this.state.dismissedAgentTurns?.[scope];
+    if (dismissed && dismissed.at === toMs(origin.agentAskedAt, null) && dismissed.body === shortHash(fields.body)) {
+      return { id: null, dedupeKey: key, ...fields, status: "dismissed", suppressed: true };
+    }
     // It expired while still asked: quiet for a TTL, then asked anew.
     const expired = this._expiredHold(key, now, fields);
     if (expired) {
@@ -961,7 +1007,11 @@ export class FleetStore {
     if (resolved) {
       keepReviewWording(resolved, fields);
       const mergedSnap = mergeContext(resolved.contextSnapshot, cleanContext, fields.prRef);
-      Object.assign(resolved, fields, (origin.askContext || origin.agentAskedAt) ? origin : {}, mergedSnap ? { contextSnapshot: mergedSnap } : {}, cleanReviewBrief && !resolved.reviewBrief ? { reviewBrief: cleanReviewBrief } : {}, {
+      if (origin.agentAskedAt && resolved.agentAskedAt !== origin.agentAskedAt) {
+        delete resolved.originalMessage;
+        delete resolved.originalMessageTruncated;
+      }
+      Object.assign(resolved, fields, (origin.askContext || origin.agentAskedAt || origin.originalMessage) ? origin : {}, mergedSnap ? { contextSnapshot: mergedSnap } : {}, cleanReviewBrief && !resolved.reviewBrief ? { reviewBrief: cleanReviewBrief } : {}, {
         status: "open", answeredAt: null, resolveReason: null, reopenedAt: iso(now), updatedAt: iso(now),
         reopenHistory: [...(resolved.reopenHistory ?? []), iso(now)].filter((at) => now - Date.parse(at) <= 7 * DAY_MS),
         lastAskedAt: iso(now), scanAskedAt: iso(now), expiresAt: iso(liveSinceMs(resolved) + questionTtlMs(resolved))
@@ -973,7 +1023,7 @@ export class FleetStore {
       id: makeId("fq"),
       dedupeKey: key,
       ...fields,
-      ...((origin.askContext || origin.agentAskedAt) ? origin : {}),
+      ...((origin.askContext || origin.agentAskedAt || origin.originalMessage) ? origin : {}),
       ...(cleanContext ? { contextSnapshot: cleanContext } : {}),
       ...(cleanReviewBrief ? { reviewBrief: cleanReviewBrief } : {}),
       ...(head ? { askedHead: head } : {}),
@@ -1867,6 +1917,10 @@ export class FleetStore {
     const mergedSnap = typeof mergeContext === "function"
       ? mergeContext(older.contextSnapshot, contextSnapshot, fields.prRef)
       : (contextSnapshot ?? older.contextSnapshot);
+    if (older.agentAskedAt !== origin.agentAskedAt) {
+      delete older.originalMessage;
+      delete older.originalMessageTruncated;
+    }
     Object.assign(older, fields, origin, {
       ...(mergedSnap ? { contextSnapshot: mergedSnap } : {}),
       dedupeKey: key, askedAs: null, pinned: false, reviewedAt: null, reviewFingerprint: null, reviewReason: null, reviewCategory: null, reviewStreak: 0, reviewBrief: null,
@@ -1883,7 +1937,7 @@ export class FleetStore {
     // answers; they stay only when it asks the same numbered questions.
     if (!restated && older.meta && (older.meta.itemAnswers || older.meta.questionItemDefs)) {
       const savedIds = (older.meta.questionItemDefs ?? []).map((d) => d?.itemId).filter((id) => typeof id === "string" && !id.startsWith("main-"));
-      const newIds = new Set(questionItemsFor([fields.body, origin?.askContext, contextSnapshot?.agentSummary].filter((t) => typeof t === "string")).map((i) => i.itemId));
+      const newIds = new Set(questionItemsFor([origin.originalMessage, fields.body, origin?.askContext, contextSnapshot?.agentSummary].filter((t) => typeof t === "string")).map((i) => i.itemId));
       const sameQuestions = savedIds.length >= 2 && savedIds.every((id) => newIds.has(id));
       if (!sameQuestions) {
         const { itemAnswers: _a, questionItemDefs: _d, questionItemsTotal: _t, ...rest } = older.meta;
@@ -2002,6 +2056,7 @@ export class FleetStore {
     question.answeredAt = iso(now);
     question.updatedAt = iso(now);
     Object.assign(question, extra);
+    if (status === "dismissed") rememberDismissal(this.state.dismissedAgentTurns ??= {}, question);
     // The owner closed it: no Later left over, so an answer put back after a
     // failed delivery is shown (and alerted) like any reopened question. A
     // supervisor close keeps it: the same ask reopened on a blip stays snoozed.
@@ -2070,6 +2125,7 @@ export class FleetStore {
       snapshot: raw.snapshot ?? null,
       ledger: isObject(raw.ledger) ? raw.ledger : {},
       questions: Array.isArray(raw.questions) ? raw.questions.filter(isObject) : [],
+      dismissedAgentTurns: restoredDismissals(raw),
       actions: Array.isArray(raw.actions) ? raw.actions.filter(isObject) : [],
       escalations: isObject(raw.escalations) ? raw.escalations : {},
       infraDown: isObject(raw.infraDown) ? raw.infraDown : {},
@@ -2651,6 +2707,14 @@ export class FleetStore {
     }
     const filterKey = threadKey ? String(threadKey).trim() : null;
     return (filterKey ? active.filter((item) => item.threadKey === filterKey) : active).map((item) => ({ ...item }));
+  }
+
+  flagQueuedProjectMismatch(id) {
+    const item = this.state.queuedOwnerMessages.find(q => q.id === id);
+    if (!item || item.projectReviewRequired) return;
+    item.projectReviewRequired = true;
+    item.lastDetail = "Queued project instructions do not match this destination. Nothing sent.";
+    this._save();
   }
 
   removeQueuedOwnerMessage(id) {

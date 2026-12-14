@@ -6,6 +6,7 @@ import test from "node:test";
 
 import { FleetSupervisor } from "../src/fleet/supervisor.js";
 import { FleetStore } from "../src/fleet/store.js";
+import { createHubProactiveGuard } from "../src/fleet/proactive-gate.js";
 
 function withTempDir(fn) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "openagi-checkin-dedupe-"));
@@ -136,6 +137,9 @@ test("proactive Supervisor check-ins: silent on unchanged blockers, count/reorde
         fetchPrStates: async () => currentPrs
       }
     });
+
+    sup.store.upsertProject({ name: "Paseo", priority: "high", matchers: ["buildbetter-app/paseo"] });
+    sup.store.upsertProject({ name: "BB Recorder", priority: "high", matchers: ["buildbetter-app/bb-recorder"] });
 
     const blockerA = (at = "2026-11-22T17:58:00.000Z") => makePaseoAskThread({
       id: "sess_alpha",
@@ -274,7 +278,7 @@ test("proactive Supervisor check-ins: silent on unchanged blockers, count/reorde
     assert.equal(chatMsgs.length, 2, "genuinely new blocker emits exactly 1 delta message");
     assert.match(chatMsgs[1].content, /one decision needs you/i);
     assert.match(chatMsgs[1].content, /\*\*New: /);
-    assert.doesNotMatch(chatMsgs[1].content, /\bfq_[0-9a-z]+/i, "check-ins never show internal question ids");
+    assert.doesNotMatch(chatMsgs[1].content.replace(/\]\(\/fleet\?q=[^)]+\)/g, "]"), /\bfq_[0-9a-z]+/i, "check-ins never show internal question ids");
     assert.match(chatMsgs[1].content, /xcodebuild -license accept|bb-recorder/i);
     assert.doesNotMatch(chatMsgs[1].content, /10344/, "old unanswered blockerA is NOT re-listed");
     assert.doesNotMatch(chatMsgs[1].content, /server port|Paseo/i, "old unanswered blockerB is NOT re-listed");
@@ -379,6 +383,7 @@ test("legacy state.json upgrade seeds surfacedDecisions from already-notified op
 
     const node1 = makeNodeSupervisor("node1");
     const node2 = makeNodeSupervisor("node2");
+    for (const node of [node1, node2]) node.store.upsertProject({ name: "OpenAGI", priority: "high", matchers: ["Spshulem/openAGI"] });
     await node1._tick("timer");
     await node2._tick("timer");
     assert.equal(
@@ -386,5 +391,46 @@ test("legacy state.json upgrade seeds surfacedDecisions from already-notified op
       1,
       "deterministic delta messageId deduplicates identical delta across two worker nodes"
     );
+  });
+});
+
+test("quiet owner gets one urgent project decision with its source message; lower priority stays in Needs You", async () => {
+  await withTempDir(async (dir) => {
+    const now = Date.parse("2026-11-22T18:00:00Z");
+    const runtime = createMockSharedRuntime();
+    const ask = (id, title, text) => makePaseoAskThread({
+      id, title, repo: "acme/product", updatedAt: "2026-11-22T17:59:00Z", agentText: text
+    });
+    const ads = ask("ads", "Campaign creative", "**Blocked on:** your decision on the Friday launch.\n- Run the two approved ads\n- Wait for the third cut");
+    const docs = ask("docs", "Documentation", "**Blocked on:** your decision about the guide.\n- Publish the guide now\n- Include the new screenshots first");
+    const sup = new FleetSupervisor({ dataDir: dir, runtime,
+      config: { enabled: true, mode: "observe", proactiveSupervisorChat: true,
+        proactiveCooldownMs: 3600000, paseo: {enabled:true, only:true}, review:{enabled:false} },
+      deps: { now: () => now, listPaseoThreads: async () => [ads, docs], fetchPrStates: async () => new Map() }
+    });
+    sup.store.upsertProject({ name: "Paid Ads", priority: "p0" });
+    sup.store.upsertProject({ name: "Docs", priority: "p3", pinned: true });
+    sup.store.assignThread(ads.key, {project:"Paid Ads"});
+    sup.store.assignThread(docs.key, {project:"Docs"});
+    sup.store.savePreferences({...sup.store.preferences(), cadence:"quiet_until_ready"});
+    runtime.hubProactiveGuard = createHubProactiveGuard({
+      getPreferences: () => sup.store.preferences(),
+      getRecentMessages: () => runtime.getSupervisorMessages(),
+      judgeProactiveUpdate: async () => ({ send: true }),
+      now: () => now
+    });
+    sup.store.recordProactiveChatAt(now - 5000);
+    await sup._tick("timer");
+    const state = sup.getState();
+    const urgent = state.cards.find(c => c.threadKey === ads.key && c.needsYou);
+    const quiet = state.cards.find(c => c.threadKey === docs.key && c.needsYou);
+    assert.ok(urgent && quiet, "both decisions are actionable");
+    assert.equal(urgent.originalMessage, ads.lastAgentFull);
+    assert.equal(quiet.originalMessage, docs.lastAgentFull);
+    assert.equal(runtime.getSupervisorMessages().length, 1);
+    assert.match(runtime.getSupervisorMessages()[0].content, /Friday launch|approved ads/);
+    assert.doesNotMatch(runtime.getSupervisorMessages()[0].content, /guide|screenshots/);
+    await sup.maybePostProactiveSupervisorDigest({started:now});
+    assert.equal(runtime.getSupervisorMessages().length, 1, "same decision is not posted twice");
   });
 });

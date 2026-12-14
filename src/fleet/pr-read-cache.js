@@ -35,7 +35,7 @@ const MAX_ENTRIES = 1000;
 // asking), every idleProbeMs.
 export function prIsWaiting(pr, { explicit = false } = {}) {
   if (!pr || SETTLED_STATES.has(pr.state)) return false;
-  if (explicit) return true;
+  if (explicit || pr.stackParent) return true;
   // CI running, or failed and waiting for the fix push.
   if (WAIT_ROLLUPS.has(pr.ci?.state) || FAILED_ROLLUPS.has(pr.ci?.state) || (pr.ci?.pending?.length ?? 0) > 0) return true;
   // Merge state not computed yet, or a conflict / out-of-date branch to resolve.

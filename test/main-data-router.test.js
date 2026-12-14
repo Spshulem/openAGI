@@ -6,6 +6,7 @@ import path from "node:path";
 import http from "node:http";
 import { randomUUID } from "node:crypto";
 import { createDurableRuntime, createHostedInterface } from "../src/index.js";
+import { CodingApprovalStore } from "../src/coding/approvals.js";
 import { NodeRegistry, readOrCreateIdentity } from "../src/node-registry.js";
 import { writeNodeConfig } from "../src/cli-client.js";
 import { isMainDataRoute, routeMainData } from "../src/main-data-router.js";
@@ -15,7 +16,7 @@ const WORKER = { id: "test-worker", token: "w".repeat(43) };
 const OWNER = "test-owner";
 const auth = (node) => ({ authorization: `Bearer ${node.token}`, "x-openagi-node-id": node.id });
 
-async function boot(t) {
+async function boot(t, options = {}) {
   const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "openagi-main-router-"));
   const runtime = createDurableRuntime({ dataDir, registerDefaults: false, integrations: false,
     skills: false, autoConnectMcp: false, modelProvider: {
@@ -24,7 +25,8 @@ async function boot(t) {
     } });
   const nodeRegistry = new NodeRegistry({ dir: path.join(dataDir, "nodes") });
   const app = createHostedInterface(runtime, { dataDir, nodeRegistry, host: "127.0.0.1", port: 0,
-    tickerMs: 0, authToken: OWNER, nodeControlEnabled: false });
+    tickerMs: 0, authToken: OWNER, nodeControlEnabled: false, ensureDefaultMcpServers: false,
+    codingPaseoAutoConnect: false, ...options });
   const { url } = await app.listen();
   let closed = false;
   const close = async () => { if (!closed) { closed = true; await app.close(); } };
@@ -174,6 +176,111 @@ test("main outage never substitutes worker data", async (t) => {
   const response = await request("/tasks");
   assert.equal(response.status, 502);
   assert.equal((await response.json()).error, "main-unavailable");
+});
+
+test("a paired worker's owner can inspect local Codex callbacks without forwarding or touching the queue", async t => {
+  const main = await boot(t);
+  let workerDecision;
+  let workerCallbackLive = true;
+  const worker = await boot(t, {
+    codingNodeEnabled: true,
+    codingDirectOptions: {
+      getAllowedNodes: () => new Set(["*"]),
+      codexDriver: {
+        sandbox: { status: () => ({ state: "ready", checkedAt: 1000 }) },
+        runTurn: async ({ onApproval }) => {
+          workerDecision = await onApproval({ kind: "command", command: "private worker command",
+            isCallbackLive: () => workerCallbackLive });
+          return { text: "done" };
+        },
+        interrupt() {}
+      }
+    }
+  });
+  worker.runtime.integrations = { list: () => [] };
+  const hostNodeId = readOrCreateIdentity(worker.dataDir).nodeId;
+  main.nodeRegistry.enroll(PHONE.id, PHONE.token, { platform: "mobile" });
+  worker.nodeRegistry.enroll(PHONE.id, PHONE.token, { platform: "mobile" });
+  worker.nodeRegistry.enroll(WORKER.id, WORKER.token, { platform: "openagi", ownerProxyToken: "x".repeat(43) });
+  writeNodeConfig({ remote: main.url }, worker.dataDir);
+
+  const dir = path.join(worker.dataDir, "coding", "approvals");
+  const prior = new CodingApprovalStore({ dir });
+  const stored = prior.raise({ chatId: "old-chat", sourceKind: "direct:codex", kind: "command", command: "private stored command" });
+  const priorBytes = fs.readFileSync(prior.filePath, "utf8");
+  const queueDir = path.join(worker.dataDir, "coding", "queues");
+  fs.mkdirSync(queueDir, { recursive: true });
+  const queueFile = path.join(queueDir, "old-chat.json");
+  const queueBytes = JSON.stringify({ chatId: "old-chat", items: [{ status: "dispatching", text: "private prompt" }] });
+  fs.writeFileSync(queueFile, queueBytes);
+
+  const route = "/coding/api/direct/command-callbacks";
+  const owner = { authorization: `Bearer ${OWNER}` };
+  const read = (headers = owner, pathname = route, method = "GET") => fetch(worker.url + pathname, { method, headers });
+  for (const headers of [{}, auth(PHONE), auth(WORKER), auth({ id: WORKER.id, token: "x".repeat(43) })]) {
+    assert.equal((await read(headers)).status, 401);
+  }
+  assert.equal((await read({}, `${route}?token=${OWNER}`)).status, 401);
+  assert.equal((await read(owner, route, "POST")).status, 405);
+  const upstream = await read(auth(PHONE), "/coding/api/direct/status");
+  assert.equal(upstream.headers.get("x-openagi-data-source"), "main");
+  assert.deepEqual((await upstream.json()).direct.activeTurnChatIds, []);
+  assert.equal((await (await read({}, "/health")).json()).codingCommandCallbacks, undefined);
+
+  const expired = await (await read({ cookie: `openagi_token=${OWNER}` })).json();
+  assert.deepEqual(expired.counts, { live: 0, resolving: 0, forwarded: 0, expired: 1, storedPending: 1 });
+  assert.equal(expired.callbacks[0].approvalId, stored.approvalId);
+  assert.equal(expired.readyForRestart, true);
+  assert.equal(fs.readFileSync(prior.filePath, "utf8"), priorBytes);
+
+  const dispatch = (operation, payload) => worker.runtime.nodeCapabilities.dispatch(hostNodeId, "coding-direct", operation, payload);
+  const { turnId } = await dispatch("start_turn", { chatId: "worker-chat", provider: "codex" });
+  assert.deepEqual((await (await read()).json()).workerCodexSandbox, { state: "ready", checkedAt: 1000 });
+  const store = worker.runtime.getCodingDirectRunner({ create: true }).approvalStore;
+  let localDecision;
+  const local = store.raise({ chatId: "local-chat", sourceKind: "direct:codex", kind: "command",
+    command: "private local command", onResolve: value => { localDecision = value.decision; } });
+  const res = await read();
+  assert.equal(res.status, 200);
+  assert.equal(res.headers.get("cache-control"), "no-store");
+  assert.equal(res.headers.get("x-openagi-data-source"), null);
+  const body = await res.json();
+  assert.equal(body.scope, "local");
+  assert.equal(body.hostNodeId, hostNodeId);
+  assert.equal(body.readyForRestart, false);
+  assert.equal(worker.runtime.isBusyForRestart(), true);
+  assert.deepEqual(body.counts, { live: 2, resolving: 0, forwarded: 0, expired: 1, storedPending: 2 });
+  assert.doesNotMatch(JSON.stringify(body), /private (?:\w+ )?command|private prompt/);
+  assert.equal(localDecision, undefined);
+  assert.equal(workerDecision, undefined);
+  assert.equal(fs.readFileSync(queueFile, "utf8"), queueBytes);
+
+  const { codingCommandCallbacks: health } = await (await read(owner, "/health")).json();
+  assert.deepEqual(health.counts, body.counts);
+  assert.equal(health.callbacks, undefined);
+  assert.equal(health.activity.workerTurns, 1);
+  const workerRow = body.callbacks.find(row => row.source === "worker_turn");
+  await store.resolve(local.approvalId, { decision: "deny", expectedRevision: 1 });
+  await dispatch("resolve_approval", { turnId, approvalId: workerRow.approvalId, decision: "deny" });
+  assert.equal(localDecision, "deny");
+  assert.equal(workerDecision.decision, "deny");
+  const after = await (await read()).json();
+  assert.equal(after.counts.live, 0);
+  assert.equal(after.counts.expired, 1);
+  assert.equal(after.readyForRestart, true);
+
+  workerDecision = undefined;
+  const next = await dispatch("start_turn", { chatId: "worker-chat", provider: "codex" });
+  const nextRow = (await (await read()).json()).callbacks.find(row => row.source === "worker_turn");
+  workerCallbackLive = false;
+  assert.equal((await (await read()).json()).counts.live, 0);
+  assert.deepEqual(await dispatch("resolve_approval", {
+    turnId: next.turnId, approvalId: nextRow.approvalId, decision: "approve"
+  }), { ok: false, error: "approval_handler_unavailable" });
+  assert.equal(workerDecision, undefined);
+  await dispatch("interrupt", { turnId: next.turnId });
+  assert.equal(workerDecision.decision, "deny");
+  assert.equal(fs.readFileSync(queueFile, "utf8"), queueBytes);
 });
 
 test("forwarding is pinned, does not follow redirects and detects worker loops", async (t) => {

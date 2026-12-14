@@ -135,6 +135,7 @@ function supervisor(dir, { now, threads, factory, delivered = [] }) {
   });
   // The hourly self-diagnosis (due at these daytime clocks) is out of scope.
   sup.diagnoseTick = async () => {};
+  sup.store.savePreferences({ ...sup.store.preferences(), paseoFailoverOwner: "openagi" });
   return sup;
 }
 

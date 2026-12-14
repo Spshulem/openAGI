@@ -7,6 +7,17 @@ import XCTest
 /// threadDetail; contracts.js openChatFor).
 @MainActor
 final class FleetThreadDetailTests: XCTestCase {
+  func testReceiptsAreNotHistoryAnchorsAndDoNotSurviveResolution() throws {
+    func page(_ ids: [String]) throws -> FleetConversation {
+      let rows = ids.map { ["id": $0, "role": "assistant", "text": $0] }
+      let data = try JSONSerialization.data(withJSONObject: ["thread": ["key": "coding:a", "conversation": ["messages": rows]]])
+      return try XCTUnwrap(FleetThreadDetail.decodeResponse(data)?.conversation)
+    }
+    let old = try page(["seq:1", "coding-queue:gone", "seq:2", "seq:3"])
+    let new = try page(["coding-queue:active", "seq:3", "seq:4"])
+    XCTAssertEqual(old.mergingRefresh(new).messages.map(\.id), ["seq:1", "seq:2", "coding-queue:active", "seq:3", "seq:4"])
+  }
+
   private func decode<T: Decodable>(_ type: T.Type, _ json: String) throws -> T {
     try JSONDecoder().decode(type, from: Data(json.utf8))
   }

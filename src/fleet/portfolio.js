@@ -7,8 +7,9 @@
 // thread can silently vanish without an active decision item.
 
 import { clampText, isSelfThread, parsePrRef, prUrlForRef, redactSecrets } from "./contracts.js";
-import { needsOwnerDecision } from "./cards.js";
+import { isReviewerWork, needsOwnerDecision } from "./cards.js";
 import { buildDecisionView } from "./decision-view.js";
+import { decisionSource, isClosedOrContradictoryDecision, isDecisionRecap } from "./decision-context.js";
 import { buildChiefOfStaffBriefPrompt } from "./brief.js";
 
 const SHIPPED_WINDOW_MS = 24 * 60 * 60 * 1000;
@@ -190,7 +191,20 @@ function isMutedThread(muted, threadKey, now = Date.now()) {
 }
 
 function needsHumanThread(thread) {
-  return thread?.state === "needs-human" || thread?.state === "ready-needs-human";
+  if (!["needs-human", "ready-needs-human"].includes(thread?.state)) return false;
+  const source = thread.lastAgentFull ?? thread.lastAgentText ?? thread.lastAgentTail;
+  if (isDecisionRecap(source)) return false;
+  const ask = { kind: thread.state === "ready-needs-human" ? "ready" : "agent-ask", body: source, meta: thread.meta, ownerBlocker: thread.ownerBlocker };
+  return !isReviewerWork({ ...ask, kind: "agent-ask" }) && !isClosedOrContradictoryDecision(ask, thread);
+}
+
+// An open, non-owner issue can represent this turn (e.g. an ask routed
+// to a steward). Informational receipts and older issues cannot cover a
+// later decision from the same session.
+function isInternalAskForTurn(q, thread) {
+  const agentAt = toMs(thread?.lastAgentAt);
+  return ["agent-ask", "agent-card", "ready"].includes(q.kind)
+    && agentAt !== null && toMs(q.agentAskedAt) === agentAt;
 }
 
 function isQuestionAllMuted(q, muted, now) {
@@ -198,7 +212,9 @@ function isQuestionAllMuted(q, muted, now) {
   return keys.length > 0 && keys.every((k) => isMutedThread(muted, k, now));
 }
 
-function isThreadSettledOrHeld(thread, { allQuestions = [], now = Date.now(), followupReminderHours = null } = {}) {
+function isThreadSettledOrHeld(thread, { allQuestions = [], dismissedAgentTurns, now = Date.now(), followupReminderHours = null } = {}) {
+  if (thread.state === "needs-human" && !thread.pr?.ref && !thread.prRefs?.length
+    && thread.lastAgentAt && dismissedAgentTurns?.[thread.key]?.at === toMs(thread.lastAgentAt)) return true;
   const agentMs = toMs(thread.lastAgentAt) ?? toMs(thread.lastActivityAt);
   const userMs = toMs(thread.lastOwnerAt) ?? toMs(thread.lastUserAt);
   // If the owner replied AFTER the latest agent ask, the agent isn't waiting on us.
@@ -432,6 +448,7 @@ function extractBlockerDetail(thread, failureKind) {
 }
 
 function buildSupervisorTriedSummary(thread, remediationStatus, { now = Date.now(), nextRetryAt = null, attempts = 0, failureKind = "session_error" } = {}) {
+  if (remediationStatus === "held") return thread.remediation.summary;
   const rem = thread?.remediation && typeof thread.remediation === "object" ? thread.remediation : null;
   const recentHops = Number(rem?.recentHops ?? thread?.recentHops ?? 0) || 0;
   const lastFailover = rem?.lastFailover ?? null;
@@ -490,6 +507,7 @@ function buildSupervisorTriedSummary(thread, remediationStatus, { now = Date.now
 }
 
 function recommendedActionForBlocked(thread, { remediationStatus = "needs_owner", failureKind = null, blockerDetail = null, nextRetryAt = null, attempts = 0, now = Date.now() } = {}) {
+  if (remediationStatus === "held") return "Check the writer, original assignment and ChatGPT availability before retrying this turn.";
   const reason = String(thread?.reason ?? "").trim();
   const state = String(thread?.state ?? "").trim();
   const prNum = prNumberForThread(thread);
@@ -602,6 +620,7 @@ export function remediationStatusForBlocker(thread, { mode = null } = {}) {
   }
 
   // Respect explicit active remediation recorded by Supervisor during act().
+  if (rem?.status === "held") return "held";
   if (rem?.status === "switching_model") return "switching_model";
   if (rem?.status === "auto_retrying") return "auto_retrying";
 
@@ -755,7 +774,7 @@ function formatElapsedAge(isoOrMs, nowMs = Date.now()) {
 }
 
 function isActivelyAutoRecoveringItem(item, nowMs = Date.now()) {
-  if (!item?.remediationStatus || item.remediationStatus === "needs_owner") return false;
+  if (!item?.remediationStatus || ["needs_owner", "held"].includes(item.remediationStatus)) return false;
   const retryMs = toMs(item.nextRetryAt);
   if (retryMs !== null && retryMs > nowMs) return true;
   const itemMs = toMs(item.lastActivityAt);
@@ -1197,6 +1216,8 @@ export function buildCanonicalPortfolio({
   snapshot = null,
   openQuestions = [],
   allQuestions = null,
+  dismissedAgentTurns = null,
+  ownerDirective = null,
   awaitingReviewIds = null,
   followupReminderHours = null,
   activeWorkItems = [],
@@ -1225,12 +1246,13 @@ export function buildCanonicalPortfolio({
 
   const openQuestionByThread = new Map();
   const heldThreadKeys = new Set();
+  const threadByKey = new Map(threads.filter(t => t?.key).map(t => [t.key, t]));
   for (const q of questions) {
-    if (!q || q.status !== "open" || !needsOwnerDecision(q)) continue;
-    if (isQuestionAllMuted(q, muted, now)) continue;
+    if (!q || q.status !== "open" || isQuestionAllMuted(q, muted, now)) continue;
     const keys = [q.threadKey, ...(Array.isArray(q.threadKeys) ? q.threadKeys : [])].filter(Boolean);
-    if (heldIds.has(q.id)) {
-      for (const k of keys) heldThreadKeys.add(k);
+    const ownerDecision = needsOwnerDecision(q);
+    if (heldIds.has(q.id) || !ownerDecision) {
+      for (const k of keys) if (ownerDecision || isInternalAskForTurn(q, threadByKey.get(k))) heldThreadKeys.add(k);
       continue;
     }
     for (const k of keys) {
@@ -1318,6 +1340,7 @@ export function buildCanonicalPortfolio({
     const canonicalRef = ref ?? (repo && number ? `${repo}#${number}` : null);
     if (!canonicalRef || !number) return;
     const key = canonicalRef.toLowerCase();
+    if (ownerDirective?.({ prRef: canonicalRef, project: buckets.get(bucketId)?.name })) return;
     const map = openPrsByBucket.get(bucketId);
     if (!map) return;
     const ci = prObj.ci?.state ?? (typeof prObj.ci === "string" ? prObj.ci : null) ?? prObj.ciState ?? null;
@@ -1368,7 +1391,7 @@ export function buildCanonicalPortfolio({
   const awGoalByThread = new Map();
   const awGoalByPrRef = new Map();
   for (const item of awItems) {
-    if (!item || item.state === "done" || item.state === "archived") continue;
+    if (!item || item.state === "done" || item.state === "archived" || ownerDirective?.(item)) continue;
     const g = typeof item.goal === "string" && item.goal.trim() ? item.goal.trim() : null;
     if (!g) continue;
     if (item.owner?.threadKey && !awGoalByThread.has(item.owner.threadKey)) {
@@ -1392,24 +1415,27 @@ export function buildCanonicalPortfolio({
     return raw ? clampText(redactSecrets(raw), 180) : null;
   };
   const formatPortfolioQuestion = (q, { bucket, thread = null, prRef = null } = {}) => {
-    const rawBody = q.body || q.askContext || q.reviewBrief?.whatChanged || q.reviewBrief?.decision || null;
-    const rawRec = q.reviewBrief?.recommendation || q.recommendation || null;
-    const opts = Array.isArray(q.options)
-      ? q.options.slice(0, 6).map((o) => clampText(redactSecrets(String(o ?? "").trim()), 60)).filter(Boolean)
+    const fromCard = Object.hasOwn(q, "boundPrRef");
+    const rawBody = fromCard ? q.decisionView?.decision?.question
+      : q.body || q.askContext || q.reviewBrief?.whatChanged || q.reviewBrief?.decision || null;
+    const rawRec = fromCard ? q.decisionView?.recommendation?.why
+      : q.reviewBrief?.recommendation || q.recommendation || null;
+    const options = fromCard ? q.decisionView?.decision?.options?.map(o => o.label) : q.options;
+    const opts = Array.isArray(options)
+      ? options.slice(0, 6).map((o) => clampText(redactSecrets(String(o ?? "").trim()), 60)).filter(Boolean)
       : [];
-    const resolvedPrRef = q.prRef ?? prRef ?? null;
-    const resolvedGoal = resolveGoalContext(bucket, { thread, prRef: resolvedPrRef, threadKey: q.threadKey ?? thread?.key ?? null });
+    const resolvedPrRef = fromCard ? q.boundPrRef : q.prRef ?? prRef ?? null;
+    const resolvedGoal = fromCard ? q.decisionView?.goal?.text ?? null
+      : resolveGoalContext(bucket, { thread, prRef: resolvedPrRef, threadKey: q.threadKey ?? thread?.key ?? null });
+    const origin = decisionSource(q, thread);
+    const prMatches = thread?.pr && (!fromCard || (resolvedPrRef && thread.pr.ref === resolvedPrRef));
     const agentTexts = [
-      q.askContext,
-      q.body,
-      q.reviewBrief?.whatChanged,
-      q.reviewBrief?.context,
-      thread?.lastAgentFull,
-      thread?.lastAgentText,
-      thread?.lastAgentTail
+      origin?.originalMessage,
+      ...(!fromCard ? [q.askContext, q.body, q.reviewBrief?.whatChanged, q.reviewBrief?.context,
+        thread?.lastAgentFull, thread?.lastAgentText, thread?.lastAgentTail] : [])
     ].filter((t) => typeof t === "string" && t.trim()).map((t) => redactSecrets(t));
 
-    const prContext = thread?.pr
+    const prContext = prMatches
       ? {
           ref: thread.pr.ref ?? resolvedPrRef,
           title: thread.pr.title ?? null,
@@ -1427,7 +1453,7 @@ export function buildCanonicalPortfolio({
             goal: resolvedGoal,
             status: rawBody,
             changed: q.reviewBrief?.whatChanged ?? null,
-            verified: q.reviewBrief?.context ?? null,
+            verified: null,
             decision: q.reviewBrief?.decision ?? q.body ?? null,
             sources: Array.isArray(q.evidence) ? q.evidence : []
           },
@@ -1443,11 +1469,11 @@ export function buildCanonicalPortfolio({
       existing: [...(Array.isArray(decisionView?.evidence) ? decisionView.evidence : []), ...(Array.isArray(q.evidence) ? q.evidence : [])],
       texts: agentTexts,
       prRef: resolvedPrRef,
-      prUrl: thread?.pr?.url ?? null,
-      extraUrls: [thread?.previewUrl, thread?.liveUrl, q.previewUrl, q.liveUrl]
+      prUrl: prMatches ? thread.pr.url : null,
+      extraUrls: fromCard ? [q.previewUrl, q.liveUrl] : [thread?.previewUrl, thread?.liveUrl, q.previewUrl, q.liveUrl]
     });
     const media = collectMediaItems({
-      existing: [...(Array.isArray(q.media) ? q.media : []), ...(Array.isArray(decisionView?.media) ? decisionView.media : []), ...(Array.isArray(thread?.media) ? thread.media : [])],
+      existing: [...(Array.isArray(q.media) ? q.media : []), ...(Array.isArray(decisionView?.media) ? decisionView.media : []), ...(!fromCard && Array.isArray(thread?.media) ? thread.media : [])],
       texts: agentTexts
     });
     if (decisionView && typeof decisionView === "object") {
@@ -1466,10 +1492,15 @@ export function buildCanonicalPortfolio({
       body: rawBody ? clampText(redactSecrets(String(rawBody)), 320) : null,
       goal: resolvedGoal,
       recommendation: rawRec ? clampText(redactSecrets(String(rawRec)), 200) : null,
+      recommendationSource: q.recommendationSource ?? null,
       options: opts,
       threadKey: q.threadKey ?? thread?.key ?? null,
       prRef: resolvedPrRef,
       createdAt: q.createdAt ?? null,
+      agentAskedAt: q.agentAskedAt ?? null,
+      ...(q.checked ? { checked: clampText(redactSecrets(q.checked), 900) } : {}),
+      ...origin,
+      ...(q.questionItems?.length ? { questionItems: q.questionItems } : {}),
       decisionView,
       evidence,
       media
@@ -1514,6 +1545,7 @@ export function buildCanonicalPortfolio({
     const projName = resolvePinnedProjectForThread(t, customProjects, rawProjName, threadAssignments, monorepoCtx);
     const bucket = ensureBucket(projName);
     const bucketSeenQ = seenQuestionIdsByBucket.get(bucket.id);
+    const directive = ownerDirective?.({ ...t, project: bucket.name });
     if (!bucket.repo && typeof t.repo === "string" && t.repo.includes("/")) {
       bucket.repo = t.repo.trim();
     }
@@ -1545,7 +1577,7 @@ export function buildCanonicalPortfolio({
     }
     const threadTexts = [t.lastAgentFull, t.lastAgentText, t.lastAgentTail].filter((s) => typeof s === "string" && s.trim()).map((s) => redactSecrets(s));
     const bucketEvidenceList = threadEvidenceByBucket.get(bucket.id);
-    if (bucketEvidenceList) {
+    if (bucketEvidenceList && !directive) {
       const threadEv = collectEvidenceItems({
         texts: threadTexts,
         prRef: t.pr?.ref ?? t.prRefs?.[0] ?? null,
@@ -1555,7 +1587,7 @@ export function buildCanonicalPortfolio({
       bucketEvidenceList.push(...threadEv);
     }
     const bucketMediaList = threadMediaByBucket.get(bucket.id);
-    if (bucketMediaList) {
+    if (bucketMediaList && !directive) {
       const threadMed = collectMediaItems({
         existing: Array.isArray(t.media) ? t.media : [],
         texts: threadTexts
@@ -1580,7 +1612,8 @@ export function buildCanonicalPortfolio({
     const threadMuted = isMutedThread(muted, t.key, now);
     const threadPrRef = t.pr?.ref ?? t.prRefs?.[0] ?? null;
     const threadPrUrl = (typeof t.pr?.url === "string" && t.pr.url.trim() ? t.pr.url.trim() : null) ?? (threadPrRef ? prUrlForRef(threadPrRef) : null);
-    if (t.state === "running") bucket.counts.running += 1;
+    if (directive) { /* Keep facts on the thread without elevating it as work to follow up. */ }
+    else if (t.state === "running") bucket.counts.running += 1;
     else if (t.state === "waiting-ci") {
       bucket.counts.waitingCi += 1;
       const rawCi = t.pr?.ci?.state ?? (typeof t.pr?.ci === "string" ? t.pr.ci : null) ?? t.pr?.ciState ?? "PENDING";
@@ -1598,7 +1631,7 @@ export function buildCanonicalPortfolio({
         qList.length === 0
         && !heldThreadKeys.has(t.key)
         && !threadMuted
-        && !isThreadSettledOrHeld(t, { allQuestions: historyQuestions, now, followupReminderHours })
+        && !isThreadSettledOrHeld(t, { allQuestions: historyQuestions, dismissedAgentTurns, now, followupReminderHours })
       ) {
         bucket.counts.orphanedNeedsHuman += 1;
         const orphanGoal = resolveGoalContext(bucket, { thread: t, prRef: threadPrRef });
@@ -1708,6 +1741,7 @@ export function buildCanonicalPortfolio({
       prRef: t.pr?.ref ?? t.prRefs?.[0] ?? null,
       hasOpenQuestion: qList.length > 0,
       muted: threadMuted,
+      ...(directive ? { ownerDirective: directive.kind } : {}),
       lastActivityAt: actAt
     });
   }
@@ -1859,6 +1893,8 @@ export function buildCanonicalPortfolio({
       limit: 6
     });
     const cfgMeta = configuredMetaByBucket.get(bucket.id) ?? null;
+    const projectDirective = ownerDirective?.({ project: bucket.name });
+    if (projectDirective) bucket.ownerDirective = projectDirective.kind;
     const explicitGoal = cfgMeta?.explicitGoal ?? null;
     const charterObjective = typeof bucket.charter?.objective === "string" && bucket.charter.objective.trim()
       ? bucket.charter.objective.trim()
@@ -1869,7 +1905,7 @@ export function buildCanonicalPortfolio({
     const topThreadTitle = (() => {
       const titled = (bucket.threads ?? []).filter((t) => {
         const title = typeof t?.title === "string" ? t.title.trim() : "";
-        return Boolean(title && title !== String(t?.key ?? "").trim());
+        return Boolean(!t.ownerDirective && title && title !== String(t?.key ?? "").trim());
       });
       if (!titled.length) return null;
       const unmuted = titled.filter((t) => !t.muted);
@@ -1886,6 +1922,48 @@ export function buildCanonicalPortfolio({
     bucket.stageReason = stageReason;
     bucket.status = deriveProjectStatus(bucket);
     bucket.headline = deriveProjectHeadline(bucket, cfgMeta?.goal ?? null);
+
+    // Honest unmet-goal / dropped-ball tracking: a pinned project with an
+    // explicit goal that is not verified done and currently has 0 running
+    // agents (or has failing CI / stalled work with 0 running) must NEVER be
+    // silently treated as "we're good" in briefs or audits.
+    const hasFailingCiPr = Array.isArray(bucket.openPrs)
+      && bucket.openPrs.some((p) => p?.ci === "FAILURE" || p?.ci === "ERROR");
+    const isUnmetInactiveGoal = Boolean(
+      bucket.pinned === true
+      && !projectDirective
+      && (!bucket.threads.length || bucket.threads.some(t => !t.ownerDirective) || bucket.activeWork.length > 0)
+      && bucket.hasExplicitGoal
+      && bucket.stage === "idle"
+      && (bucket.counts?.running ?? 0) === 0
+      && (bucket.counts?.waitingCi ?? 0) === 0
+    );
+    const isStalledOrRedNoAgent = Boolean(
+      !bucket.blockedItems?.some((item) => isActivelyAutoRecoveringItem(item, nowMs))
+      && (bucket.counts?.running ?? 0) === 0
+      && (bucket.counts?.waitingCi ?? 0) === 0
+      && (hasFailingCiPr || (bucket.counts?.blocked ?? 0) > 0 || (bucket.counts?.stalled ?? 0) > 0)
+    );
+    bucket.goalStatus = bucket.stage === "done"
+      ? "verified_done"
+      : !bucket.hasExplicitGoal
+        ? "no_goal"
+        : (isUnmetInactiveGoal || isStalledOrRedNoAgent)
+          ? "unmet_inactive"
+          : "active";
+    bucket.needsFollowUp = Boolean(
+      !projectDirective && bucket.pinned === true && (isUnmetInactiveGoal || isStalledOrRedNoAgent)
+    );
+    bucket.unmetGoalSummary = bucket.needsFollowUp
+      ? clampText(
+          redactSecrets(
+            isStalledOrRedNoAgent && bucket.stageReason && bucket.stageReason !== "Quiet — no active work or pending decisions"
+              ? bucket.stageReason
+              : `Unmet goal (0 agents running): ${bucket.goal || bucket.name}`
+          ),
+          160
+        )
+      : null;
   }
 
   const matchingProjects = [...buckets.values()].filter((p) => {
@@ -1953,11 +2031,14 @@ export function buildCanonicalPortfolio({
     .filter((p) => p.pinned === true)
     .map((p) => p.name);
   const autoUnblockingCount = matchingProjects.reduce(
-    (sum, p) => sum + (p.blockedItems ?? []).filter((b) => b?.remediationStatus && b.remediationStatus !== "needs_owner").length,
+    (sum, p) => sum + (p.blockedItems ?? []).filter((b) => b?.remediationStatus && !["needs_owner", "held"].includes(b.remediationStatus)).length,
     0
   );
   const ownerBlockedCount = matchingProjects.reduce(
-    (sum, p) => sum + (p.blockedItems ?? []).filter((b) => !b?.remediationStatus || b.remediationStatus === "needs_owner").length,
+    (sum, p) => {
+      const represented = new Set([...p.openQuestions, ...p.orphanedDecisions].map((q) => q.threadKey).filter(Boolean));
+      return sum + (p.blockedItems ?? []).filter((b) => b?.remediationStatus === "needs_owner" && !represented.has(b.threadKey)).length;
+    },
     0
   );
   const elevatedApprovalWorkCount = matchingProjects.reduce((sum, p) => {
@@ -1982,6 +2063,17 @@ export function buildCanonicalPortfolio({
   const missingGoalProjects = missingGoalAudit
     .slice(0, 30)
     .map((p) => p.name);
+  const overduePinnedGoals = matchingProjects
+    .filter((p) => p.pinned === true && p.needsFollowUp === true && !ownerDirective?.({ project: p.name }))
+    .map((p) => ({
+      name: p.name,
+      priority: p.priority ?? "normal",
+      goal: p.goal ?? null,
+      reason: p.unmetGoalSummary ?? p.stageReason ?? "Unmet goal with 0 agents running",
+      openPrCount: Array.isArray(p.openPrs) ? p.openPrs.length : 0,
+      latestActivityAt: p.latestActivityAt ?? null
+    }))
+    .slice(0, 30);
   const summary = {
     pinnedProjects: pinnedProjectNames.length,
     totalProjects: matchingProjects.length,
@@ -1989,7 +2081,9 @@ export function buildCanonicalPortfolio({
     autoUnblockingCount,
     shippedLast24hCount: scopedShippedLast24h.length,
     missingGoalCount: missingGoalAudit.length,
-    missingGoalProjects
+    missingGoalProjects,
+    overduePinnedGoalCount: overduePinnedGoals.length,
+    overduePinnedGoals
   };
   const briefPrompt = buildChiefOfStaffBriefPrompt({
     cadence: "live",
@@ -2028,10 +2122,13 @@ export function reconcileOrphanedDecisions(supervisor, { now = Date.now() } = {}
   const allQuestions = Array.isArray(store.state?.questions) ? store.state.questions : [];
 
   const openThreadKeys = new Set();
+  const threadByKey = new Map(threads.filter(t => t?.key).map(t => [t.key, t]));
   for (const q of openQuestions) {
-    if (!needsOwnerDecision(q)) continue;
-    if (q?.threadKey) openThreadKeys.add(q.threadKey);
-    for (const k of q?.threadKeys ?? []) openThreadKeys.add(k);
+    const ownerDecision = needsOwnerDecision(q);
+    const keys = [q?.threadKey, ...(q?.threadKeys ?? [])].filter(Boolean);
+    for (const key of keys) {
+      if (ownerDecision || isInternalAskForTurn(q, threadByKey.get(key))) openThreadKeys.add(key);
+    }
   }
 
   const surfaced = [];
@@ -2049,11 +2146,11 @@ export function reconcileOrphanedDecisions(supervisor, { now = Date.now() } = {}
       if (!linkMs || !ownerMs || ownerMs <= linkMs) continue;
     }
     if (!needsHumanThread(thread)) continue;
-    if (isMutedThread(muted, thread.key, now)) continue;
+    if (isMutedThread(muted, thread.key, now) || supervisor.ownerDirective?.(thread)) continue;
     checked += 1;
     if (openThreadKeys.has(thread.key)) continue;
 
-    if (isThreadSettledOrHeld(thread, { allQuestions, now, followupReminderHours })) continue;
+    if (isThreadSettledOrHeld(thread, { allQuestions, dismissedAgentTurns: store.state?.dismissedAgentTurns, now, followupReminderHours })) continue;
     // Never surface a stale post-merge card from portfolio reconciliation when
     // the thread's only attached PR has a known merged/closed timestamp and the
     // agent did not ask again after it closed. When closure time is unknown,
@@ -2066,6 +2163,7 @@ export function reconcileOrphanedDecisions(supervisor, { now = Date.now() } = {}
 
     const agentMs = toMs(thread.lastAgentAt) ?? toMs(thread.lastActivityAt);
     const askText = clampText(redactSecrets(thread.lastAgentText ?? thread.lastAgentTail ?? ""), 900);
+    const originalMessage = !thread.lastAgentPreviewOnly ? thread.lastAgentFull ?? null : null;
     const prRef = thread.pr?.ref ?? thread.prRefs?.[0] ?? null;
     const isReady = thread.state === "ready-needs-human";
     const stamp = agentMs ? String(agentMs) : String(Math.floor(now / 3_600_000));
@@ -2087,6 +2185,7 @@ export function reconcileOrphanedDecisions(supervisor, { now = Date.now() } = {}
       options,
       playbook: "portfolio-reconcile",
       askContext: askText || null,
+      originalMessage,
       agentAskedAt: thread.lastAgentAt ?? null
     });
     if (q && q.status === "open" && !q.suppressed) {

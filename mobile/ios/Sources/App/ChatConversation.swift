@@ -75,6 +75,9 @@ final class ChatConversation {
     private(set) var hubQueueAvailable = false
     // The message the hub runs now, when it came through the queue.
     private(set) var hubRunning: HubQueueItem?
+    private(set) var hubParallelRunning: [HubQueueItem] = []
+    private(set) var parallelRequests: Set<String> = []
+    private(set) var parallelStopOutcomes: [String: TurnInterruptOutcome] = [:]
     var isBusy: Bool { isSending || !queue.isEmpty || hubRunning != nil || hasDetachedTurn }
     private var uploadTask: Task<Void, Never>?
     private var holdRenewal: Task<Void, Never>?
@@ -281,7 +284,7 @@ final class ChatConversation {
     }
 
     func removeQueuedSubmission(id: UUID) {
-        guard let item = queue.item(id) else { return }
+        guard let item = queue.item(id), !parallelRequests.contains(item.requestID) else { return }
         defer { persistQueue() }
         // On the wire now, or sent before without an answer: the hub may
         // have it, so it is removed there too (removeAfterUploads), never
@@ -328,7 +331,7 @@ final class ChatConversation {
             return false
         }
         guard !isReadOnly, let item = queue.item(id), item.origin?.heldBy == nil, item.requestID != uploadingRequestID,
-              let text = queue.beginEditing(id) else { return false }
+              !parallelRequests.contains(item.requestID), let text = queue.beginEditing(id) else { return false }
         queue.setOrigin(id) { $0.error = nil }
         queuedEditDraft = text
         editBaseRevision = item.origin?.revision
@@ -412,8 +415,46 @@ final class ChatConversation {
         drainIfIdle()
     }
 
+    func canRunQueuedInParallel(id: UUID) -> Bool {
+        guard thread == .supervisor, !isReadOnly, !forgotten, let item = queue.item(id),
+              isOnHub(item), queue.editingID != id, item.origin?.heldBy == nil, item.sendNow == nil else { return false }
+        return !parallelRequests.contains(item.requestID)
+    }
+
+    func runQueuedInParallel(id: UUID) async {
+        guard canRunQueuedInParallel(id: id), let item = queue.item(id) else { return }
+        parallelRequests.insert(item.requestID)
+        defer { parallelRequests.remove(item.requestID) }
+        do {
+            applyHubQueue(try await client.runQueuedInParallel(thread: thread, requestId: item.requestID, conversationId: conversationID))
+        } catch let refusal as HubQueueRefused {
+            queue.setOrigin(id) { $0.error = refusal.displayMessage }
+        } catch {
+            queue.setOrigin(id) { $0.error = "Couldn't confirm that this message started in parallel. Refresh and try again." }
+        }
+        await refresh()
+    }
+
+    func runAllQueuedInParallel() async {
+        let eligible = queue.items.filter { canRunQueuedInParallel(id: $0.id) }.map(\.id)
+        for id in eligible {
+            await runQueuedInParallel(id: id)
+        }
+    }
+
+    func stopParallelTurn(requestID: String) async {
+        guard !isReadOnly, !forgotten, hubParallelRunning.contains(where: { $0.requestId == requestID }),
+              parallelStopOutcomes[requestID]?.settlesNext != true, parallelRequests.insert(requestID).inserted else { return }
+        defer { parallelRequests.remove(requestID) }
+        let outcome = await client.interruptTurn(thread: thread, requestId: requestID, conversationId: conversationID)
+        guard !forgotten, hubParallelRunning.contains(where: { $0.requestId == requestID }) else { return }
+        parallelStopOutcomes[requestID] = outcome
+        await refresh()
+    }
+
     func canSendQueuedNow(id: UUID) -> Bool {
-        guard !isReadOnly, !forgotten, let item = queue.item(id) else { return false }
+        guard !isReadOnly, !forgotten, let item = queue.item(id),
+              !parallelRequests.contains(item.requestID) else { return false }
         if hubQueueAvailable && (item.origin?.pendingUpload == true || item.origin?.heldBy != nil) { return false }
         return queue.canSendNow(id)
     }
@@ -487,7 +528,10 @@ final class ChatConversation {
             }
             hubQueueAvailable = true
         }
-        hubRunning = snapshot.running
+        hubRunning = snapshot.primaryRunning
+        hubParallelRunning = snapshot.parallelRunning
+        let currentParallelIDs = Set(hubParallelRunning.map(\.requestId))
+        parallelStopOutcomes = parallelStopOutcomes.filter { currentParallelIDs.contains($0.key) }
         // Every waiting message keeps its controls here, including one this
         // phone sent on a stream that the hub queued behind another turn.
         queue.mirror(snapshot, payload: { _ in ChatQueuedPayload(attachments: [], focusedCardID: nil) }, skip: removeAfterUpload)
@@ -1061,7 +1105,7 @@ final class ChatConversation {
     // Also while history can't be read (so "retrying" is true) and while
     // main runs a turn here (so the status line follows it if /events drops).
     private var needsPolling: Bool {
-        messages.contains(where: { $0.isDetached || ChatTurnRecovery.checksReceipt($0) }) || (hubQueueAvailable && (!queue.isEmpty || hubRunning != nil || !removeAfterUpload.isEmpty))
+        messages.contains(where: { $0.isDetached || ChatTurnRecovery.checksReceipt($0) }) || (hubQueueAvailable && (!queue.isEmpty || hubRunning != nil || !hubParallelRunning.isEmpty || !removeAfterUpload.isEmpty))
             || offlineSince != nil || !(lastPage?.inFlight ?? []).isEmpty
     }
 
@@ -1255,6 +1299,9 @@ final class ChatConversation {
         uploadTask?.cancel()
         holdRenewal?.cancel()
         hubRunning = nil
+        hubParallelRunning = []
+        parallelStopOutcomes = [:]
+        parallelRequests = []
         draft = ""
         draftAttachments = []
         queue.removeAll()

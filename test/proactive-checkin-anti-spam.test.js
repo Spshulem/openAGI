@@ -371,12 +371,12 @@ test("POST /conversations/supervisor/append on hosted-interface enforces quiet h
   assert.equal(q1.reason, "quiet_hours");
   assert.equal(q1.proactiveGuarded, true);
 
-  // 09:00 PST -> approved and rewritten by agent
+  // 09:00 PST -> the judge approves delivery; the decision text is kept
   nowMs = Date.parse("2026-11-25T17:00:00.000Z");
   const p1 = await postCheckin("msg_q1", "ready:r#555");
   assert.equal(p1.proactiveGuarded, true);
   assert.equal(p1.appended.length, 1);
-  assert.equal(p1.appended[0].text, "PR #555 is green and ready to merge.");
+  assert.equal(p1.appended[0].text, "**Supervisor check-in: one decision needs you.**\nready:r#555");
 
   // 11:00 PST (2h later, still no user reply) -> deferred by awaiting_owner_reply!
   nowMs = Date.parse("2026-11-25T19:00:00.000Z");

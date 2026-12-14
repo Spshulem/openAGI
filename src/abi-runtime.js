@@ -77,7 +77,7 @@ import { applyPersona } from "./persona.js";
 import { createId, nowIso, summarizeText } from "./utils.js";
 import { registerLocalFileHandoffTool } from "./fleet/local-file-handoff.js";
 import { MediaStore } from "./media-store.js";
-import { isPortfolioBriefJob } from "./fleet/brief.js";
+import { buildChiefOfStaffBriefPrompt, isPortfolioBriefJob, scheduledPortfolioCadence } from "./fleet/brief.js";
 
 const AUTOPILOT_DEFAULT_PROMPT = `Autopilot pulse. Look at what's recent — sessions, memory, scheduled jobs, MCP tools you have access to.
 Decide if anything needs action right now: a follow-up to send, a memory to record, a schedule to set, a check to run.
@@ -92,11 +92,14 @@ Do not invent work. Be conservative — fewer actions, higher signal.`;
 // Conservative on the empty path so we don't burn LLM cycles inventing
 // work. Users who want a different cadence can edit the cron job in
 // the dashboard; setting it to disabled turns the autopilot off entirely.
+const AGENT_COMPLETION_RULE = `once the ENTIRE goal is verified. Preserve the original scope and acceptance criteria. A block, partial PR, draft or sent handoff is not completion. Record real blocks with move_task (status blocked), not complete_task.
+   - For a claimed plan-action monitoring task blocked solely by the selected fleet computer being offline, call move_task with status blocked and waitForFleet true, leaving the brief intact. Never use this for a hold, an approval, an ambiguous send or an execution failure.`;
+
 const AGENT_PULSE_PROMPT = `Agent autopilot pulse. Drain your queue and advance active goals until their Definition of Done is genuinely met.
 
 1. Call \`agent_pick_next\` to get the highest-priority task you've committed to do (and check \`list_goals\` if multi-batch goals are active).
 2. If there's a task: work on it. Use tools as needed (\`recall\`, \`run_mcp_tool\`, \`send_message\`, \`schedule_message\`, \`verify_goal_progress\`, etc).
-   - **CRITICAL CONTINUATION RULE (Never Stop After 10 Items):** If the user's goal covers an exhaustive set (e.g. "clean ALL my emails", "go through all 888 issues", "verify all 10 customer questions"), processing one batch of 5-20 items is NOT completion. Update progress via \`verify_goal_progress\` (recording \`cursor.processed\`, \`cursor.remaining\`, and \`cursor.lastCursorToken\`) or \`move_task\` so the next pulse automatically continues the next batch until \`remaining === 0\` and \`doneCriteria\` is verified. Only call \`complete_task\` once the ENTIRE goal is satisfied or blocked on a hard owner red line.
+   - **CRITICAL CONTINUATION RULE (Never Stop After 10 Items):** If the user's goal covers an exhaustive set (e.g. "clean ALL my emails", "go through all 888 issues", "verify all 10 customer questions"), processing one batch of 5-20 items is NOT completion. Update progress via \`verify_goal_progress\` (recording \`cursor.processed\`, \`cursor.remaining\`, and \`cursor.lastCursorToken\`) or \`move_task\` so the next pulse automatically continues the next batch until \`remaining === 0\` and \`doneCriteria\` is verified. Only call \`complete_task\` ${AGENT_COMPLETION_RULE}
    - DRAFT-ONLY & HARD RED LINES: Never merge PRs, deploy to production, send external emails/messages to customers, or spend money without explicit owner confirmation. Prepare drafts (\`save_draft\`) for human review when external sends are needed.
 3. If the queue is empty (\`{task: null}\`): you don't need to invent work. Glance at recent sessions only if something obviously needs a follow-up — otherwise reply "standing by" in one sentence and stop.
 
@@ -325,8 +328,14 @@ export class AbiRuntime {
       // 30 min; set OPENAGI_AUTOPILOT_INTERVAL_MIN to slow it (e.g. 120 = 2h).
       const autopilotMin = Number(process.env.OPENAGI_AUTOPILOT_INTERVAL_MIN) || 30;
       const existingPulse = this.cron.jobs?.get?.("agent-pulse") ?? null;
+      // Match the previous built-in wording exactly; do not overwrite custom instructions.
+      const previousPulse = AGENT_PULSE_PROMPT.replace(
+        AGENT_COMPLETION_RULE,
+        "once the ENTIRE goal is satisfied or blocked on a hard owner red line."
+      );
+      const savedPrompt = String(existingPulse?.input?.prompt ?? "");
       const upgradeLegacyPulse = Boolean(
-        existingPulse && !String(existingPulse.input?.prompt ?? "").includes("verify_goal_progress")
+        existingPulse && (!savedPrompt.includes("verify_goal_progress") || savedPrompt === previousPulse)
       );
       if (upgradeLegacyPulse && typeof this.cron.updateJob === "function") {
         // Upgrade only the prompt: the owner's saved cadence, timeout, enabled
@@ -1591,6 +1600,11 @@ export class AbiRuntime {
     const firedAt = new Date();
     const zone = Intl.DateTimeFormat().resolvedOptions().timeZone;
     const header = `[Scheduled run "${job.name}", ${describeSchedule(job)}. Now: ${firedAt.toLocaleString("en-US", { dateStyle: "full", timeStyle: "short" })} (${zone}). Do the task now and reply with the result.]`;
+    const portfolioCadence = scheduledPortfolioCadence(job);
+    const prompt = portfolioCadence ? buildChiefOfStaffBriefPrompt({ cadence: portfolioCadence }) : input.prompt;
+    const taskInstructions = portfolioCadence
+      ? "Read the current portfolio and present the brief. Do not take actions in this reporting turn."
+      : "Do not create another reminder. If an authorized follow-up is needed, find the exact existing Active Work goal and use fleet_act_active_work (op=schedule_recheck, id, delaySeconds). Verify the returned status and due time. A queued request or a promise to check is not a result.";
     let result;
     try {
       result = await this.agentHost.handleMessage({
@@ -1598,15 +1612,17 @@ export class AbiRuntime {
         from: input.target ?? "cron",
         agentId: input.agentId ?? "main",
         sessionId: input.sessionId,
-        text: `${header}\n\n${input.prompt ?? "(empty scheduled prompt)"}`,
-        metadata: { scheduledJobId: job.id, scheduledJobName: job.name },
+        ...(portfolioCadence ? { ephemeral: true } : {}),
+        text: `${header}\n${taskInstructions}\n\n${prompt ?? "(empty scheduled prompt)"}`,
+        metadata: { scheduledJobId: job.id, scheduledJobName: job.name, requestId: createId("req") },
         origin: "cron"
       }, {
         // Set only from the stored job, which only an owner turn can mark
         // (scheduled-prompt.js). It lifts the scrutiny throttle so the owner's
         // routine can read and run skills; it is not owner authority, so
         // approval-gated tools still queue for the owner.
-        ownerSchedule: input.createdBy === "owner"
+        ownerSchedule: input.createdBy === "owner",
+        ...(portfolioCadence ? { isolatedContext: true, toolAllowlist: ["fleet_portfolio"] } : {})
       });
     } catch (error) {
       const errMsg = String(error?.message ?? error ?? "unknown error");
@@ -1654,7 +1670,7 @@ export class AbiRuntime {
       agentId: input.agentId ?? "main",
       sessionId: context.sessionId,
       text: `[Scheduled run "${job.name}" update: the owner approved "${action.summary}". ${outcome}]\n\nFinish the scheduled task and reply with the result.`,
-      metadata: { scheduledJobId: job.id, scheduledJobName: job.name, approvalActionId: action.id },
+      metadata: { scheduledJobId: job.id, scheduledJobName: job.name, approvalActionId: action.id, requestId: createId("req") },
       origin: "cron"
     }, { ownerSchedule: context.ownerSchedule === true || input.createdBy === "owner" });
     await this.deliverScheduledResult({ ...job, input }, result);
@@ -1680,15 +1696,33 @@ export class AbiRuntime {
     }
     // Whatever could not be sent still reaches the owner's feed (Mac
     // notification, phone), instead of sitting unread in a session.
-    if (!result.delivered) this.noticeScheduledRun(job, result.reply);
+    if (!result.delivered) {
+      const notice = this.noticeScheduledRun(job, result.reply);
+      if (notice?.id && isPortfolioBriefJob(job)) result.accountabilityOutreachId = notice.id;
+    }
     // Also surface Supervisor-originated scheduled runs (e.g. weekly SEO review,
     // daily blog check, video performance digest) into the Supervisor chat feed
-    // when available so the owner sees them directly in OpenAGI.
+    // when available — UNLESS the exact assistant reply was already persisted
+    // into `devices:supervisor:main` by agentHost (preventing duplicate
+    // back-to-back "**Scheduled check — ...**" copies in Supervisor chat).
     const fleet = this.fleet ?? this.fleetSupervisor;
+    const trimmedReply = String(result?.reply ?? "").trim();
+    const alreadyInSupervisorChat = (() => {
+      if (scheduledPortfolioCadence(job) || input.sessionId !== "devices:supervisor:main" || !trimmedReply) return false;
+      try {
+        const sess = this.agentHost?.store?.getSession?.("devices:supervisor:main");
+        const recent = Array.isArray(sess?.messages) ? sess.messages.slice(-4) : [];
+        return recent.some(
+          (m) => m?.role === "assistant" && String(m?.content ?? "").trim() === trimmedReply
+        );
+      } catch {
+        return false;
+      }
+    })();
     if (
-      !result.delivered
+      (!result.delivered || scheduledPortfolioCadence(job))
       && typeof fleet?.postSupervisorChatUpdate === "function"
-      && String(result?.reply ?? "").trim()
+      && trimmedReply
       && (input.sessionId === "devices:supervisor:main" || Boolean(input.project) || isPortfolioBriefJob(job))
     ) {
       try {
@@ -1701,6 +1735,7 @@ export class AbiRuntime {
           ? result.media
           : (Array.isArray(result?.metadata?.media) && result.metadata.media.length > 0 ? result.metadata.media : null);
         await fleet.postSupervisorChatUpdate(`${heading}\n${String(result.reply).trim().slice(0, maxChars)}`, {
+          alreadyPersistedLocally: alreadyInSupervisorChat,
           dedupeKey: `cron:${job.id}:${Math.floor(Date.now() / 60_000)}`,
           minGapMs: 60_000,
           proactive: false,
@@ -1708,7 +1743,9 @@ export class AbiRuntime {
           ...(replyMedia ? { media: replyMedia } : {}),
           metadata: {
             kind: isBrief ? "portfolio_brief" : "scheduled_routine",
+            ...(result.stoppedAtProviderFailure ? { stoppedAtProviderFailure: result.stoppedAtProviderFailure } : {}),
             scheduledJobId: job.id,
+            scheduledJobName: job.name ?? null,
             project: input.project ?? null,
             ...(replyMedia ? { media: replyMedia } : {})
           }
@@ -1719,7 +1756,7 @@ export class AbiRuntime {
 
   noticeScheduledRun(job, text) {
     try {
-      this.outreach?.append({
+      return this.outreach?.append({
         type: "scheduled-run",
         sourceRef: { kind: "cron", id: job.id },
         title: job.name ?? "Scheduled run",

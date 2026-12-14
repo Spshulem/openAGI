@@ -6,6 +6,8 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
+import zlib from "node:zlib";
+import { codexSessionExistsSync } from "../src/coding/importers/codex.js";
 import { AntigravityDirectDriver, buildAntigravitySpawnArgs } from "../src/coding/direct-runner/antigravity-direct.js";
 import { buildSafeChildEnv } from "../src/coding/direct-runner/codex-direct.js";
 import { DirectRunnerManager } from "../src/coding/direct-runner/index.js";
@@ -145,6 +147,29 @@ test("paseo.js hydrates Antigravity plugin transcripts, switched-timelines, and 
   assert.equal(swLoaded.events[0].sourceEventKey, `paseo:srv_local.${switchedAgentId}:switched:r1`);
 });
 
+test("Paseo can recover a compressed Codex tail without granting resume or duplicating it", { skip: !zlib.zstdCompressSync }, async t => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "openagi-compressed-"));
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+  const sessionId = "11111111-1111-7111-8111-111111111111";
+  writeJson(path.join(tmp, "agents", "example.json"), {
+    id: "example", provider: "codex", persistence: { sessionId }, cwd: tmp
+  });
+  const row = JSON.stringify({ type: "response_item", payload: {
+    type: "message", role: "assistant", content: [{ type: "output_text", text: "Newest answer ✓" }]
+  }});
+  const dir = path.join(tmp, "sessions");
+  fs.mkdirSync(dir);
+  const file = path.join(dir, "rollout-2026-12-13T00-00-00-" + sessionId + ".jsonl.zst");
+  fs.writeFileSync(file, zlib.zstdCompressSync(Buffer.from("x".repeat(17 * 1024 * 1024) + "\n" + row + "\n")));
+  const scan = await scanPaseoSource({ paseoHome: tmp, codexHome: tmp, includeArchived: false });
+  const candidate = scan.candidates[0];
+  const first = await candidate.loadEvents();
+  assert.equal(first.events.at(-1).text, "Newest answer ✓");
+  assert.equal(codexSessionExistsSync(tmp, sessionId), false);
+  const next = await candidate.loadEvents({ startByteOffset: first.nextByteOffset, expectedInode: first.inode });
+  assert.deepEqual(next.events, []);
+});
+
 test("paseo-schedules.js scans read-only, maps target chatId, redacts secrets, and imports idempotently", async (t) => {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "openagi-cutover-sched-"));
   t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
@@ -193,6 +218,8 @@ test("paseo-schedules.js scans read-only, maps target chatId, redacts secrets, a
   assert.equal(first.jobs[0].input.chatId, chat.chatId);
   assert.equal(first.jobs[0].intervalMs, 30 * 60_000);
   assert.equal(first.jobs[0].maxRuns, 10);
+  assert.equal(first.jobs[0].enabled, false, "copying a schedule must not create a second firing owner");
+  assert.equal(first.jobs[0].input.sourceNextRunAt, "2026-12-09T09:00:00.000Z");
 
   // User edits the imported job name on disk; re-run MUST NOT overwrite it!
   const onDisk = JSON.parse(fs.readFileSync(cronJobsPath, "utf8"));
@@ -555,13 +582,17 @@ test("Takeover endpoints (single + batch), persistent allowlist, migration-audit
   assert.equal(batchRes.status, 200);
   assert.equal(batchRes.body.ok, true);
   assert.equal(batchRes.body.directRunnerEnabled, true);
-  assert.equal(batchRes.body.promoted, 2);
+  assert.equal(batchRes.body.promoted, 1);
   assert.equal(batchRes.body.alreadyDirect, 1);
-  assert.equal(batchRes.body.skipped, 0);
+  assert.equal(batchRes.body.skipped, 1);
+  assert.equal(batchRes.body.skippedReasons.source_busy, 1);
   assert.equal(batchRes.body.queuesMigrated, 1);
   assert.equal(batchRes.body.schedules.imported, 1);
-  assert.equal(batchRes.body.suppressedPaseoRefs, 3);
-  assert.equal(batchRes.body.promotedChatIds.length, 2);
+  assert.equal(batchRes.body.suppressedPaseoRefs, 2);
+  assert.equal(batchRes.body.promotedChatIds.length, 1);
+  const activePath = path.join(paseoHome, "agents", "ag_codex.json");
+  const active = JSON.parse(fs.readFileSync(activePath, "utf8"));
+  writeJson(activePath, { ...active, lastStatus: "idle" });
 
   // 5. Re-importing Paseo does NOT downgrade direct_owned chats back to linked_live
   await runImport({
@@ -575,6 +606,9 @@ test("Takeover endpoints (single + batch), persistent allowlist, migration-audit
   assert.equal(agyAfterReimport.executionBinding.runner, "direct");
 
   // 6. Audit after takeover
+  const resumed = await route("POST", "/coding/api/paseo/takeover",
+    new URL("http://localhost/coding/api/paseo/takeover"), async () => ({}));
+  assert.equal(resumed.body.promoted, 1, "only the settled session should move");
   const auditAfter = await route("GET", "/coding/api/migration-audit", new URL("http://localhost/coding/api/migration-audit"));
   assert.equal(auditAfter.status, 200);
   assert.equal(auditAfter.body.openagi.directOwned, 3);
@@ -584,6 +618,10 @@ test("Takeover endpoints (single + batch), persistent allowlist, migration-audit
   assert.equal(auditAfter.body.deduplication.suppressedPaseoRefs, 3);
   assert.equal(auditAfter.body.deduplication.activeNativeFleetThreads, 3);
   assert.equal(auditAfter.body.untransferredSample.length, 0);
+  writeJson(activePath, { ...active, lastStatus: "idle", persistence: { sessionId: "new-session" } });
+  const changed = await route("GET", "/coding/api/migration-audit", new URL("http://localhost/coding/api/migration-audit"));
+  assert.equal(changed.body.paseo.handoffChecks.verify_handoff, 1);
+  assert.equal(changed.body.untransferredSample[0].reason, "verify_handoff");
 
   // 7. Non-destructive guarantee: ~/.paseo untouched
   assert.deepEqual(fs.readdirSync(path.join(paseoHome, "agents")).sort(), snapshotBefore);

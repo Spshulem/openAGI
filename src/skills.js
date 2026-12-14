@@ -35,7 +35,7 @@ export class SkillRegistry {
   }
 
   list() {
-    return [...this.skills.values()].map(({ body, dir, ...rest }) => rest);
+    return [...this.skills.values()].map(({ body, dir, exposeTool, ...rest }) => rest);
   }
 
   has(name) {
@@ -47,6 +47,9 @@ export class SkillRegistry {
       if (name.startsWith("skill_")) toolRegistry.unregister(name);
     }
     for (const skill of this.skills.values()) {
+      // Named skills still work through list_skills/run_skill and the
+      // dashboard. Skip the extra tool slot when the skill opts out.
+      if (skill.exposeTool === false) continue;
       const toolName = `skill_${skill.name.replaceAll("-", "_")}`;
       toolRegistry.register({
         name: toolName,
@@ -142,6 +145,7 @@ export function parseSkillContent(text, filePath = "", dir = filePath ? path.dir
     description: meta.description ?? "",
     systemPrompt: meta.systemPrompt ?? meta["system-prompt"] ?? "",
     parameters: meta.parameters ?? null,
+    ...(meta.metadata?.exposeTool === false ? { exposeTool: false } : {}),
     // Story 2: lineage back to the proactive-suggestion that birthed
     // this skill (set by skill-materialize.js when the user accepts
     // a category=skill proposal). null for hand-authored skills.

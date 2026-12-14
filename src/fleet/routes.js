@@ -13,10 +13,10 @@ import { summarizeSupervisorActivity } from "./activity-summary.js";
 import { collectLoadBalancerStatus } from "./lb-status.js";
 import { buildInputPromptForAction, isInputSeekingActionLabel } from "./cards.js";
 import { buildCanonicalPortfolio } from "./portfolio.js";
-import { getBriefScheduleConfig, triggerBriefNow, upsertBriefScheduleConfig } from "./brief.js";
+import { latestMorningBrief, getBriefScheduleConfig, triggerBriefNow, upsertBriefScheduleConfig } from "./brief.js";
 import { runDayOneBootstrap } from "./bootstrap.js";
 import { CHARTER_CADENCES, CHARTER_MODES, extractCharterInput } from "./project-charters.js";
-import { REQUEST_STATUS_VALUES, RequestsLedgerStore, buildOwnerRequestsLedger } from "./requests-ledger.js";
+import { REQUEST_STATUS_VALUES, RequestsLedgerStore } from "./requests-ledger.js";
 
 const CATCH_UP_OUTCOME_WINDOW = 60;
 const CATCH_UP_ACTION_WINDOW = 50;
@@ -28,6 +28,36 @@ const PREFIX = "/fleet/api/";
 const ID_PATTERN = /^[A-Za-z0-9_-]{1,80}$/;
 const CARD_ID_PATTERN = /^[A-Za-z0-9:_-]{1,120}$/;
 const ANSWER_MAX = 200;
+
+// Request reconciliation needs the whole inventory, including verified goals
+// ranked below the first page. Never persist a conclusion from a torn read.
+async function requestInventory(supervisor) {
+  if (typeof supervisor.activeWork?.projectAllItems === "function") {
+    return supervisor.activeWork.projectAllItems();
+  }
+  if (typeof supervisor.getActiveWork !== "function") return null;
+  const items = [];
+  const ids = new Set();
+  let total;
+  do {
+    const page = await supervisor.getActiveWork({
+      includeDone: true, includeSnoozed: true, limit: 200, offset: items.length
+    });
+    if (Array.isArray(page)) return page;
+    if (!Array.isArray(page?.items)) throw new Error("Missing work inventory");
+    total ??= page.totalMatching ?? page.items.length;
+    if (!Number.isSafeInteger(total) || total < 0 || (page.totalMatching ?? total) !== total
+        || (page.offset ?? items.length) !== items.length
+        || (!page.items.length && total > items.length)) throw new Error("Work changed during refresh");
+    for (const item of page.items) {
+      if (item.id && ids.has(item.id)) throw new Error("Work order changed during refresh");
+      if (item.id) ids.add(item.id);
+      items.push(item);
+    }
+  } while (items.length < total);
+  if (items.length !== total) throw new Error("Incomplete work inventory");
+  return items;
+}
 
 function parseRouteCharterInput(src) {
   if (src?.charter !== undefined && src?.charter !== null && (typeof src.charter !== "object" || Array.isArray(src.charter))) {
@@ -694,6 +724,15 @@ export function createFleetRoute({ supervisor, pendingActions, dataDir, actAnswe
         }
         return ok(await supervisor.getPortfolio({ project: project.trim() || null, limit }));
       }
+      if (parts.length === 1 && parts[0] === "morning-brief") {
+        if (method !== "GET") return fail(405, "Use GET.");
+        const store = resolveRuntime()?.agentHost?.store;
+        if (!store?.getSession) return fail(503, "Supervisor history is unavailable.");
+        const sessionId = "devices:supervisor:main";
+        const session = store.getSession(sessionId);
+        const older = store.archivedMessages?.(sessionId) ?? [];
+        return ok({ brief: latestMorningBrief([...older, ...session.messages]) });
+      }
       if (parts.length === 1 && parts[0] === "brief-schedule") {
         const cronScheduler = resolveCron();
         if (!cronScheduler) {
@@ -802,9 +841,14 @@ export function createFleetRoute({ supervisor, pendingActions, dataDir, actAnswe
               ...(organization ? { organization } : {}),
               ...(mergedTerminalPrs ? { terminalPrs: mergedTerminalPrs } : {})
             };
-            let portfolio = null;
-            if (typeof supervisor.getPortfolio === "function") {
-              try { portfolio = await supervisor.getPortfolio(); } catch { portfolio = null; }
+            let portfolio, activeWork;
+            try {
+              [portfolio, activeWork] = await Promise.all([
+                Promise.resolve().then(() => supervisor.getPortfolio?.({ limit: 100 })).catch(() => null),
+                requestInventory(supervisor)
+              ]);
+            } catch {
+              return fail(503, "Active work could not be verified. Refresh Requests to try again.");
             }
             if (!portfolio) {
               portfolio = buildCanonicalPortfolio({
@@ -815,23 +859,19 @@ export function createFleetRoute({ supervisor, pendingActions, dataDir, actAnswe
                 now: clock()
               });
             }
-            let activeWork = null;
-            if (typeof supervisor.getActiveWork === "function") {
-              try { activeWork = await supervisor.getActiveWork({ includeDone: true, limit: 200 }); } catch { activeWork = null; }
-            }
-            const ledger = buildOwnerRequestsLedger({
+            const ledger = requestsLedger.reconcile({
+              ...supervisor.requestDirectiveOptions?.(),
               messages,
               state: currentState,
               portfolio,
               activeWork,
-              overrides: requestsLedger.getOverrides(),
+              followThroughWatches: supervisor.store?.state?.followThroughWatches ?? [],
               limit,
               statusFilter: status || null,
               projectFilter: project || null,
               windowDays,
               now: clock()
             });
-            requestsLedger.recordCaptured(ledger.items);
             return ok(ledger);
           }
           return ok(await supervisor.getRequests({ limit, status: status || null, ...(project ? { project } : {}), windowDays }));
@@ -991,6 +1031,9 @@ export function createFleetRoute({ supervisor, pendingActions, dataDir, actAnswe
           if (!body) return fail(400, "Send a JSON object describing the outcome, project, or customer to track.");
           try {
             const tracked = await supervisor.trackWork(body);
+            // The broker attaches current state and Active Work once. Repeating
+            // them in the receipt can exceed the wire limit after a saved write.
+            if (remote) return ok(tracked);
             const activeWork = typeof supervisor.getActiveWork === "function" ? await supervisor.getActiveWork() : null;
             return ok({ ...tracked, activeWork, state: state() });
           } catch (err) {
@@ -1012,7 +1055,7 @@ export function createFleetRoute({ supervisor, pendingActions, dataDir, actAnswe
               resetCursor: body.resetCursor === true
             });
             const activeWork = typeof supervisor.getActiveWork === "function" ? await supervisor.getActiveWork() : null;
-            return ok({ pass, activeWork, state: state() });
+            return ok(remote ? { pass } : { pass, activeWork, state: state() });
           } catch (err) {
             return safeActiveWorkError(err, "Active Work inventory scan failed.");
           }
@@ -1033,7 +1076,7 @@ export function createFleetRoute({ supervisor, pendingActions, dataDir, actAnswe
               ownerConfirmedDone: body.ownerConfirmedDone === true
             });
             const activeWork = typeof supervisor.getActiveWork === "function" ? await supervisor.getActiveWork() : null;
-            return ok({ result, activeWork, state: state() });
+            return ok(remote ? { result } : { result, activeWork, state: state() });
           } catch (err) {
             return safeActiveWorkError(err, "Could not verify goal progress.");
           }
@@ -1051,6 +1094,7 @@ export function createFleetRoute({ supervisor, pendingActions, dataDir, actAnswe
           try {
             const result = await supervisor.actActiveWork(parts[1], body, sendOptions);
             if (!result) return fail(404, "No Active Work item or proposal with that id.");
+            if (remote) return ok({ result });
             const activeWork = typeof supervisor.getActiveWork === "function" ? await supervisor.getActiveWork() : null;
             return ok({ result, activeWork, state: state() });
           } catch (err) {
@@ -1850,6 +1894,34 @@ export function createFleetRoute({ supervisor, pendingActions, dataDir, actAnswe
           return fail(400, String(error?.message ?? "Bad file chunk.").slice(0, 220));
         }
       }
+      if (parts.length === 1 && parts[0] === "delivery-hold") {
+        if (method !== "POST") return fail(405, "Use POST.");
+        if (resolvedActor !== "owner") return fail(403, "Owner authorization required.");
+        const { threadKey, queuedAt } = await readObject(readBody) ?? {};
+        if (typeof threadKey !== "string" || !THREAD_KEY.test(threadKey) ||
+            typeof queuedAt !== "string" || !Number.isFinite(Date.parse(queuedAt))) {
+          return fail(400, "Pass a valid thread and queue timestamp.");
+        }
+        const hold = await supervisor.directiveDeliveryHold?.({ thread: { key: threadKey }, queuedAt });
+        if (hold !== null && !(typeof hold === "string" && hold.trim())) return fail(503, "Delivery policy unavailable.");
+        return ok({ hold });
+      }
+      if (parts.length === 1 && parts[0] === "owner-directive") {
+        if (method !== "POST") return fail(405, "Use POST.");
+        if (resolvedActor !== "owner") return fail(403, "Only the authenticated owner can record an instruction.");
+        const body = await readObject(readBody);
+        if (!body || typeof body.text !== "string" || body.text.length > 8000 || typeof body.source !== "string" || !/^[\w.:-]{1,200}$/.test(body.source)) {
+          return fail(400, "Pass the original owner text and its source id.");
+        }
+        const input = {
+          text: body.text, source: body.source,
+          focusedThreadKey: THREAD_KEY.test(body.focusedThreadKey ?? "") ? body.focusedThreadKey : null,
+          focusedCardId: typeof body.focusedCardId === "string" && body.focusedCardId.length <= 160 ? body.focusedCardId : null,
+          requestId: typeof body.requestId === "string" && body.requestId.length <= 200 ? body.requestId : null,
+          at: typeof body.at === "number" ? body.at : null
+        };
+        return ok({ receipt: await supervisor.captureOwnerDirectiveTurn?.(input) ?? null });
+      }
       if (parts.length === 1 && parts[0] === "send") {
         if (method !== "POST") return fail(405, "Use POST.");
         const body = await readObject(readBody);
@@ -1897,6 +1969,12 @@ export function createFleetRoute({ supervisor, pendingActions, dataDir, actAnswe
           // refused rather than redirected after a provider failover.
           ...(body?.exactThread === true ? { exactThread: true } : {})
         };
+        if (resolvedActor === "owner") {
+          const capture = await supervisor.captureOwnerDirectiveTurn?.({
+            text: rawMessage, threadKey, source: `fleet-send:${idempotencyKey ?? randomBytes(12).toString("hex")}`
+          });
+          if (capture?.controlOnly) return ok({ delivery: { status: "recorded", route: null, detail: "Owner instruction recorded." }, ownerDirective: capture });
+        }
         const result = await supervisor.sendOwnerMessage(threadKey, message, extraOpts);
         const deliveryStatus = result?.delivery?.status;
         // Offline-host HandoffQueue holds (`handoffKey` without `paseo-queue`)
@@ -2035,7 +2113,25 @@ export function createFleetRoute({ supervisor, pendingActions, dataDir, actAnswe
                 ? supervisor.threadDetail(threadKey, convOptions)
                 : supervisor.threadDetail(threadKey))) ?? initialThread
             : initialThread;
-          return ok({ thread: conversation ? { ...thread, conversation } : thread });
+          const detail = conversation ? { ...thread, conversation } : thread;
+          // Older workers append every failed/queued send after the latest
+          // answer. Place receipts by time without reordering real events or
+          // moving the pagination cursor onto a synthetic message.
+          const messages = detail.conversation?.messages;
+          if (threadKey.startsWith("coding:") && Array.isArray(messages)) {
+            const receipt = m => /^(?:coding-queue|queued):/.test(m?.id ?? "");
+            const queued = messages.filter(receipt);
+            if (queued.length) {
+              const ordered = messages.filter(m => !receipt(m));
+              for (const item of queued) {
+                const index = ordered.findIndex(m => Date.parse(m.at) > Date.parse(item.at));
+                if (index < 0) ordered.push(item);
+                else ordered.splice(index, 0, item);
+              }
+              return ok({ thread: { ...detail, conversation: { ...detail.conversation, messages: ordered } } });
+            }
+          }
+          return ok({ thread: detail });
         }
         if (parts[2] === "settings") {
           if (method === "GET") {

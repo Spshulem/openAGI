@@ -133,7 +133,8 @@ test("one order everywhere: proxy-health, paseo failover and new-chat resolution
 test("paseoFailoverOwner=auto-resume: automatic Paseo switches are skipped, manual ones are not", async () => {
   const mk = (owner) => ({
     store: { preferences: () => applyPreferencePatch(null, { paseoFailoverOwner: owner }) },
-    lastThreads: new Map(), knownThreads: new Map()
+    lastThreads: new Map(), knownThreads: new Map(),
+    ownerDirective: () => null
   });
   const key = "paseo:srv.ag1";
   const auto = await FleetSupervisor.prototype.switchPaseoProvider.call(mk("auto-resume"), key, { reason: "usage limit" });

@@ -246,7 +246,7 @@ test("Requests Ledger: backfills substantive requests, filters noise, deduplicat
     { id: "m_noise_6", role: "user", content: "Daily 11-category digest", createdAt: "2026-12-09T10:05:00.000Z" },
     { id: "m_noise_7", role: "user", content: "sounds good", createdAt: "2026-12-09T10:06:00.000Z" },
     // Short substantive request with PR ref -> KEPT
-    { id: "m_short_pr", role: "user", content: "Ship #10603?", createdAt: "2026-12-09T11:00:00.000Z" },
+    { id: "m_short_pr", role: "user", content: "Merge #10603?", createdAt: "2026-12-09T11:00:00.000Z" },
     { id: "m_short_pr_r", role: "assistant", content: "Merged and live on production for buildbetter-app/buildbetter#10603.", createdAt: "2026-12-09T11:02:00.000Z" },
     // 3 consecutive retries of the same message -> collapsed into 1 keeping latest attempt & reply
     { id: "m_retry_1", role: "user", content: "1. approve the posts for Vocaleo launch and schedule them", createdAt: "2026-12-09T12:00:00.000Z" },
@@ -809,7 +809,7 @@ test("Requests Ledger filters multi-confirmation replies, strips [Replying to: .
       `expected multi-confirmation reply to be filtered: ${noise}`
     );
   }
-  assert.equal(isSubstantiveOwnerRequest({ role: "user", content: "Ship #10603?" }), true);
+  assert.equal(isSubstantiveOwnerRequest({ role: "user", content: "Merge #10603?" }), true);
 
   const now = Date.parse("2026-12-10T03:00:00.000Z");
   const messages = [

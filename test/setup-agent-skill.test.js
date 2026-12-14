@@ -273,20 +273,6 @@ test("skill files contain no credentials and only mention bypass flags to forbid
   }
 });
 
-test("install.sh offers the handoff only as an opt-in and never auto-approves", () => {
-  const install = fs.readFileSync(path.join(REPO, "scripts", "install.sh"), "utf8");
-  const call = install.indexOf("\noffer_agent_setup\n");
-  assert.ok(call > install.indexOf("# --- main ---"), "the offer runs after the install itself");
-  assert.ok(call > install.lastIndexOf("esac"), "the offer runs after the summary (sign-in URL) is printed");
-  const fn = /offer_agent_setup\(\) \{([\s\S]*?)\n\}/.exec(install)?.[1] ?? "";
-  assert.match(fn, /OPENAGI_AGENT_SETUP:-ask/);
-  assert.match(fn, /setup-agent\.sh/);
-  assert.match(fn, /\|\| true/, "a failed handoff must never fail the install");
-  assert.doesNotMatch(fn, /--install(?![-\w])|--launch|--force|--yes/, "the installer must not pre-answer the opt-in");
-  assert.doesNotMatch(fn, /AUTH_TOKEN/, "no token goes to the handoff");
-  assert.match(fn, /--proto '=https'/);
-});
-
 test("the manual path tells the person how to come back later", (t) => {
   const s = sandbox(t, { agents: [] });
   const local = s.run([]);

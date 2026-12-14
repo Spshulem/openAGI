@@ -26,8 +26,7 @@ test("routine CI failure and transient-error recovery are not owner decisions; h
   // A merge ask whose head went red, or that needs a rebase: card kind ci_failed.
   assert.equal(needsOwnerDecision(q("ready", { prRef: "o/r#1" }), { kind: "ci_failed" }), false, "red CI on a merge ask");
   assert.equal(needsOwnerDecision(q("ready", { prRef: "o/r#2", dedupeKey: "ready:o/r#2:def" }), { kind: "ci_failed" }), false, "needs rebase");
-  // An agent's own merge ask on a red head stays counted (see below).
-  assert.equal(needsOwnerDecision(q("agent-ask", { mergeAsk: true }), { kind: "ci_failed" }), true);
+  assert.equal(needsOwnerDecision(q("agent-ask", { mergeAsk: true }), { kind: "ci_failed" }), false);
   // The same ask on a green head is still the owner's merge decision.
   assert.equal(needsOwnerDecision(q("ready", { prRef: "o/r#1" }), { kind: "merge_ready" }), true);
   // A held failover stays the owner's even when its PR's checks are red.
@@ -273,6 +272,12 @@ test("a merge ask whose PR went red or needs a rebase leaves Needs You, keeps Fi
   assert.equal(v.card.kindLabel, "Needs Rebase");
   assert.equal(v.card.needsYou, false, "a rebase is the agent's");
 
+  snap({ ci: { state: "PENDING" }, mergeState: "BLOCKED" });
+  v = view();
+  assert.equal(v.card.kindLabel, "Checks Running");
+  assert.equal(v.card.needsYou, false, "the owner has no merge decision while checks run");
+  assert.equal(v.count, 1);
+
   snap({ ci: { state: "SUCCESS" }, mergeState: "CLEAN" });
   v = view();
   assert.equal(v.card.kind, "merge_ready");
@@ -344,12 +349,10 @@ test("a grouped send failure stays the owner's when any member may have landed, 
   assert.equal(needsOwnerDecision(sup.store.question(again.id)), false);
 });
 
-test("an agent's own merge ask on a red head stays the owner's until recovery is handed back", () => {
-  // classify keeps it needs-human and the policy asks the owner, so hiding
-  // it would leave the agent idle (Codex, #432).
+test("an agent's own merge ask on a red head goes back to PR recovery", () => {
   const ask = q("agent-ask", { mergeAsk: true, prRef: "o/r#6522", dedupeKey: "ask:paseo:s.a:1" });
-  assert.equal(isRoutineRecovery(ask, { kind: "ci_failed" }), false);
-  assert.equal(needsOwnerDecision(ask, { kind: "ci_failed" }), true);
+  assert.equal(isRoutineRecovery(ask, { kind: "ci_failed" }), true);
+  assert.equal(needsOwnerDecision(ask, { kind: "ci_failed" }), false);
   // The Supervisor's own merge-ready ask on a red head: the agent is nudged there.
   assert.equal(needsOwnerDecision(q("ready", { prRef: "o/r#6522", dedupeKey: "ready:o/r#6522:abc" }), { kind: "ci_failed" }), false);
 });

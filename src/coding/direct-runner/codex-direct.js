@@ -12,6 +12,7 @@ import { spawn } from "node:child_process";
 import readline from "node:readline";
 import { StreamingSecretRedactor, redactCodingText } from "../redact.js";
 import { augmentChildPath, resolveHarnessBinary } from "./resolve-binary.js";
+import { checkLinuxSandbox, sandboxReadiness } from "./codex-sandbox.js";
 
 export { StreamingSecretRedactor };
 
@@ -215,6 +216,7 @@ export class CodexDirectDriver {
     binary = "codex",
     transportFactory = defaultSpawnCodexTransport,
     env = process.env,
+    sandbox = null,
     killGraceMs = 1500
   } = {}) {
     this.binary = binary;
@@ -222,6 +224,8 @@ export class CodexDirectDriver {
     this.env = env;
     this.killGraceMs = killGraceMs;
     this.activeTurns = new Map();
+    this.sandbox = sandbox ?? (process.platform === "linux" && env.INVOCATION_ID && transportFactory === defaultSpawnCodexTransport
+      ? sandboxReadiness(() => checkLinuxSandbox(this.binary, buildSafeChildEnv(this.env))) : null);
   }
 
   async runTurn({
@@ -250,6 +254,9 @@ export class CodexDirectDriver {
       };
     }
 
+    // Also covers direct calls made on behalf of a remote Hub.
+    if (this.sandbox) await this.sandbox.check();
+    if (signal?.aborted) throw signal.reason ?? new Error("Turn interrupted during sandbox check");
     const subscriptionOnly = this.env.OPENAGI_DIRECT_CODEX_CHATGPT_ONLY === "1";
     const env = buildSafeChildEnv(this.env);
     if (subscriptionOnly) {
@@ -595,7 +602,8 @@ export class CodexDirectDriver {
                 ? msg.params.changes.map((c) => c?.diff ?? c?.path).filter(Boolean).join("\n")
                 : null);
             const res = await onApproval({
-              kind: isV2FileApproval ? "file_change" : (isV2CommandApproval ? "command" : (msg.params?.kind ?? "tool")),
+              kind: isV2FileApproval ? "file_change" : ((isV2CommandApproval || msg.method === "execCommandApproval") ? "command" : (msg.params?.kind ?? "tool")),
+              isCallbackLive: () => !finished && !cancelled,
               title: msg.params?.title ?? msg.params?.reason ?? rawCmd ?? rawFilePath ?? "Codex tool approval",
               command: rawCmd,
               filePath: rawFilePath,

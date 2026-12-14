@@ -1044,3 +1044,22 @@ test("unpriced realtime versions cannot open sessions or silently inherit prices
   assert.equal(voiceModel({ OPENAGI_VOICE_MODEL: "gpt-realtime" }), "gpt-realtime");
   assert.equal(realtimePrice("gpt-realtime").audioOut, 64);
 });
+
+test("a fast reply stays behind a voice transcript waiting on an owner directive", async t => {
+  const h = harness(t);
+  h.ready();
+  let release;
+  h.session.runtime.fleetSupervisor = { recordOwnerDirectiveTurn: () => new Promise(resolve => { release = resolve; }) };
+  h.session.onCommitted("fast");
+  const pending = h.session.onTranscript("fast", "Leave the release alone.");
+  h.upstream.event({ type: "response.created" });
+  h.upstream.event(sayDone("Noted."));
+  await flush();
+  assert.equal(h.events.some(e => e.type === "reply.done"), false);
+  release({ controlOnly: true });
+  await pending;
+  await flush();
+  assert.deepEqual(h.thread.map(m => m.content), ["Leave the release alone.", "Noted."]);
+  assert.equal(h.thread[0].metadata.ownerDirectiveControl, true);
+  assert.equal(h.events.filter(e => e.type === "reply.done").length, 1);
+});

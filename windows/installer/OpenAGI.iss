@@ -14,20 +14,27 @@
 AppId={{6C1D7E52-4B0B-4E5E-9E0A-0A9C3B1F7A11}
 AppName=OpenAGI
 AppVersion={#AppVersion}
+VersionInfoVersion={#AppVersion}.0
+VersionInfoCompany=OpenAGI
 AppPublisher=OpenAGI
 AppPublisherURL=https://github.com/Spshulem/openAGI
 DefaultDirName={localappdata}\Programs\OpenAGI
+UsePreviousAppDir=yes
 DefaultGroupName=OpenAGI
 DisableProgramGroupPage=yes
 PrivilegesRequired=lowest
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
-OutputBaseFilename=OpenAGI-Windows-Setup-{#AppVersion}-x64
+OutputBaseFilename=OpenAGI-Setup-x64
 Compression=lzma2
 SolidCompression=yes
 WizardStyle=modern
 UninstallDisplayIcon={app}\OpenAGI.exe
 CloseApplications=yes
+#ifdef SignedRelease
+SignTool=openagi
+SignedUninstaller=yes
+#endif
 
 [Tasks]
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"; Flags: unchecked

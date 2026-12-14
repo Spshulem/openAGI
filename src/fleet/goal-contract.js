@@ -72,6 +72,16 @@ export function isDeployApprovalGoalGate(question) {
     || /:deploy_approval(?::|$)/.test(String(question?.dedupeKey ?? ""));
 }
 
+// A preview may legitimately target an open PR. Only disqualify a gate
+// whose own merge premise is contradicted by that same PR's state.
+export function contradictsDeployMerge(question, pr) {
+  return isDeployApprovalGoalGate(question)
+    && pr?.state === "OPEN"
+    && Boolean(question.prRef && pr.ref)
+    && question.prRef.trim().toLowerCase() === pr.ref.trim().toLowerCase()
+    && /^(?:Blocked on:\s*)?PR merged(?: for\b|\.)/i.test(String(question.body ?? "").trim());
+}
+
 export function isNonDeployGoalGate(question) {
   if (!isGoalGateQuestion(question)) return false;
   if (isDeployApprovalGoalGate(question)) return false;
@@ -1326,13 +1336,22 @@ function extractExplicitTaskReplacement(text) {
   return candidate;
 }
 
+// Imported chats store service envelopes and retries under the user role.
+// They are evidence about a turn, never a replacement goal or consent.
+export function isServiceTurn(text) {
+  if (/^(?:<permissions instructions\b|Context from earlier turns in this chat\.|This session is being continued from a previous conversation|\[(?:Scheduled run|Project Charter)\b|Scheduled check\b|Switched (?:provider\/)?model (?:in-place )?from\b)/i.test(String(text ?? "").trim())) return true;
+  if (/^(?:<(?:(?:recommended_plugins|environment_context|permissions_instructions|skills_instructions|system_instruction|turn_aborted|subagent_notification|local-command-\w+)\b)|#\s*AGENTS\.md instructions\b|Tool:\s*tool_result\b|Scheduled task:|Automatic retry\b)/i.test(String(text ?? "").trim())) return true;
+  return /^(?:\[\s*openagi\s+supervisor\s*\]|<(?:(?:paseo-system|task-notification|agent-response|system-reminder|heartbeat|automation_id)\b)|from agent ["“].+?["”]:|active goal continuation\b|the previous turn stopped because of a temporary provider\b|resume the interrupted task in this same chat from the last verified checkpoint\b)/i.test(String(text ?? "").trim());
+}
+
 function collectChronologicalOwnerTurns(thread, latestOwnerText, lastUserAtMs) {
-  const convo = Array.isArray(thread?.meta?.conversation) ? thread.meta.conversation : [];
+  const convo = Array.isArray(thread?.meta?.ownerScopeTurns) ? thread.meta.ownerScopeTurns
+    : Array.isArray(thread?.meta?.conversation) ? thread.meta.conversation : [];
   const turns = [];
   for (const m of convo) {
     if (!m || !["user", "owner"].includes(String(m.role ?? "").toLowerCase())) continue;
     const text = String(m.text ?? "").trim();
-    if (!text || text.startsWith(SUPERVISOR_PREFIX)) continue;
+    if (!text || isServiceTurn(text)) continue;
     const atMs = Date.parse(m.at ?? m.timestamp ?? m.createdAt ?? "") || 0;
     turns.push({ text, atMs, key: ownerTurnKeyFor(text, atMs) });
   }
@@ -1603,9 +1622,13 @@ function stripMarkdown(raw) {
     .trim();
 }
 
-function isTrivialFollowup(text) {
+// A response can refine an existing assignment, but cannot stand in for
+// the missing assignment on an imported or truncated transcript.
+export function isTrivialFollowup(text) {
   const s = String(text ?? "").trim();
-  if (!s || s.startsWith(SUPERVISOR_PREFIX)) return true;
+  if (!s || isServiceTurn(s)) return true;
+  if (/^(?:<send_user_message_question_reply>|Answers to your questions:|(?:use this )?password\s*:|verification code\s*:|[0-9][0-9 ]{4,8}$)/i.test(s)) return true;
+  if (/^(?:(?:yes|ok(?:ay)?|approved?)[,.:!\s]+)?(?:(?:admin\s+)?merge|deploy|ship|publish|continue|resume|proceed)(?:\s+it)?(?:\s+if\s+ready)?[.?!\s]*$/i.test(s)) return true;
   if (s.length < 18 && /^(?:finish|continue|keep going|go|yes|ok|okay|do it|proceed|retry|fix it|lgtm|approved?)[.!?]*$/i.test(s)) {
     return true;
   }
@@ -1904,6 +1927,16 @@ function formatAcceptanceCriteria(activeGoal) {
   return trimmed;
 }
 
+// A checkpoint describes when to report back. It is never an execution
+// capability: even a request to publish must pass the normal action policy.
+export function goalCheckpoint(text) {
+  const s = String(text ?? "");
+  if (/\b(?:ask|check with|confirm with|show|wait for|check in with)\s+(?:me|us|my (?:review|approval))\b|\bbefore (?:you )?(?:publish|post|send|ship|release|merge|deploy)\w*\b/i.test(s)) return "review_first";
+  if (/\b(?:draft|edit|review|audit|report|plan|local)[ -]only\b|\b(?:do not|don't|don’t|never|no)\s+(?:publish|post|send|ship|release|merge|deploy)\w*\b/i.test(s)) return "prepare_only";
+  if (/\b(?:publish|post live|send to customers|release to production)\b/i.test(s)) return "delivery_requested";
+  return "finish_in_scope";
+}
+
 export function deriveGoalContract(
   thread,
   { activeGoal = null, pr = null, existingContract = null, indexedSession = null, now = Date.now() } = {}
@@ -1915,28 +1948,31 @@ export function deriveGoalContract(
   )?.text ?? "";
   const rawUserPrompt = !isTrivialFollowup(thread?.lastUserText) ? thread.lastUserText : "";
 
-  const latestOwnerText = !String(thread?.lastUserText ?? "").trimStart().startsWith(SUPERVISOR_PREFIX)
+  const latestOwnerText = !isServiceTurn(thread?.lastUserText)
     ? String(thread?.lastUserText ?? "")
     : "";
   const lastUserAtMs = Date.parse(thread?.lastUserAt ?? "") || 0;
   const ownerTurns = collectChronologicalOwnerTurns(thread, latestOwnerText, lastUserAtMs);
   const lastOwnerTurn = ownerTurns[ownerTurns.length - 1] ?? null;
+  const verifiedProvisionalRepair = existingContract?.ownerHistoryUnverified === true
+    && thread?.meta?.ownerHistoryRecovered === true;
 
   // Detect explicit owner task replacements (or a fresh substantive owner
   // request after an untracked session already reached `verified_done`) by
   // inspecting only unprocessed owner turns when an existing contract is
-  // already persisted, so historical replacement turns in `meta.conversation`
-  // never suppress post-completion rebinding or resurrect old goals.
+  // already persisted. A provisional cursor cannot cover the missing history;
+  // when that history is verified, rebuild the explicit replacement boundary
+  // from all owner turns.
   let replacementTurn = null;
   if (!activeGoal?.goal) {
     const candidateTurns = existingContract
       ? selectUnprocessedOwnerTurns(ownerTurns, existingContract)
       : ownerTurns;
-    for (const turn of candidateTurns) {
+    for (const turn of verifiedProvisionalRepair ? ownerTurns : candidateTurns) {
       const repGoal = extractExplicitTaskReplacement(turn.text);
       if (!repGoal) continue;
       if (
-        existingContract
+        existingContract && !verifiedProvisionalRepair
         && (
           (existingContract.lastReplacementTurnKey && existingContract.lastReplacementTurnKey === turn.key)
           || (existingContract.goalDigest && goalDigestForText(repGoal) === existingContract.goalDigest)
@@ -1963,22 +1999,19 @@ export function deriveGoalContract(
     }
   }
 
-  const rawAnchoredGoal = redactSecrets(
-    String(
-      activeGoal?.goal
-      || replacementTurn?.replacementGoal
-      || existingContract?.rawGoal
-      || existingContract?.goal
-      || indexedSession?.meta?.initialOwnerPrompt
-      || indexedSession?.jobToBeDone
-      || firstUserMsg
-      || rawUserPrompt
-      || thread?.title
-      || thread?.workspace
-      || thread.key
-      || ""
-    ).replace(/\s+/g, " ").trim()
-  ).slice(0, 4000);
+  const repairing = existingContract?.missingOwnerGoal === true || existingContract?.ownerHistoryUnverified === true
+    || isServiceTurn(existingContract?.rawGoal || existingContract?.goal);
+  const truncatedRepair = (repairing || !existingContract || existingContract.ownerHistoryUnverified)
+    && thread?.meta?.ownerHistoryTruncated === true;
+  const ownerGoal = [
+    activeGoal?.goal, replacementTurn?.replacementGoal,
+    !repairing && existingContract?.rawGoal, !repairing && existingContract?.goal,
+    thread?.meta?.initialOwnerPrompt, indexedSession?.meta?.initialOwnerPrompt,
+    !truncatedRepair && firstUserMsg, !truncatedRepair && rawUserPrompt
+  ].find((text) => text && !isTrivialFollowup(text));
+  const fallback = [indexedSession?.jobToBeDone, thread?.title, thread?.workspace, thread.key]
+    .find((text) => text && !isServiceTurn(text));
+  const rawAnchoredGoal = redactSecrets(String(ownerGoal || fallback || "").replace(/\s+/g, " ").trim()).slice(0, 4000);
   const anchoredGoal = clampText(rawAnchoredGoal, 360);
   const goalDigest = shortHash(rawAnchoredGoal);
   const activeAcceptance = formatAcceptanceCriteria(activeGoal);
@@ -1991,12 +2024,13 @@ export function deriveGoalContract(
     firstUserMsg,
     rawUserPrompt,
     indexedSession?.goal
-  ].filter(Boolean).join(" \n ");
+  ].filter((text) => text && !isServiceTurn(text)).join(" \n ");
 
   const replacementIsNew = Boolean(
     replacementTurn
     && (
       !existingContract
+      || verifiedProvisionalRepair
       || existingContract.goalDigest !== goalDigest
       || (existingContract.lastReplacementTurnKey && existingContract.lastReplacementTurnKey !== replacementTurn.turn.key)
       || (!existingContract.lastReplacementTurnKey && existingContract.goalDigest !== goalDigest)
@@ -2050,13 +2084,25 @@ export function deriveGoalContract(
   }
   const ownerTextIsFreshForGoal = (!goalChanged && (!goalBoundaryOwnerDigest || currentOwnerDigest !== goalBoundaryOwnerDigest))
     || lastOwnerAfterGoalEdit;
-  const turnsToReplay = (replacementTurn && replacementIsNew)
+  const turnsToReplay = repairing && !replacementTurn && !activeGoal?.goal
+    ? ownerTurns
+    : (replacementTurn && replacementIsNew)
     ? postReplacementTurns
     : goalChanged
       ? postEditOwnerTurns
       : !existingContract
         ? ownerTurns
         : (ownerTextIsFreshForGoal ? selectUnprocessedOwnerTurns(ownerTurns, existingContract) : []);
+  const criteriaEditOnSameGoal = Boolean(goalChanged && !replacementTurn && existingContract?.goalDigest === goalDigest);
+  const scopeAmendments = [...(goalChanged && !criteriaEditOnSameGoal ? [] : existingContract?.scopeAmendments ?? [])];
+  const knownAmendmentKeys = new Set(scopeAmendments.map(turn => turn.key));
+  const freshAmendments = turnsToReplay.filter(turn =>
+    !knownAmendmentKeys.has(turn.key)
+    && goalDigestForText(turn.text) !== goalDigest
+    && /^(?:actually\b|correction\b|clarification\b|to clarify\b|not quite\b|instead[,!:]|update to (?:the )?scope\b)/i.test(turn.text));
+  for (const turn of freshAmendments) {
+    scopeAmendments.push({ key: turn.key, atMs: turn.atMs, text: cleanLine(redactSecrets(turn.text), 1200) });
+  }
   const freshOwnerTurnsText = turnsToReplay.map((t) => t.text).join("\n");
   const freshOwnerScopeText = (goalChanged || (replacementTurn && replacementIsNew))
     ? freshOwnerTurnsText
@@ -2125,10 +2171,11 @@ export function deriveGoalContract(
   // conversation history or arriving across multiple turns between scans)
   // remain effective until explicitly lifted. Session titles are never used
   // for deployment authorization.
+  const resetScope = !existingContract || goalChanged || verifiedProvisionalRepair;
   const prevDeployApprovedMs = !goalChanged && existingContract?.deployApprovedAt
     ? (Date.parse(existingContract.deployApprovedAt) || 0)
     : 0;
-  let scopeState = (!existingContract || goalChanged)
+  let scopeState = resetScope
     ? {
       localOnly: false,
       reportOnly: false,
@@ -2153,18 +2200,31 @@ export function deriveGoalContract(
       deployAuthorized: Boolean(existingContract.deployAuthorized || prevDeployApprovedMs > 0),
       prodDeployAuthorized: Boolean(existingContract.prodDeployAuthorized)
     };
-  if (!existingContract || goalChanged) {
+  if (resetScope) {
     const baselineText = replacementTurn
       ? replacementTurn.replacementGoal
       : [
         activeGoal?.goal,
         activeGoal?.doneCriteria,
         activeAcceptance,
-        !activeGoal?.goal ? indexedSession?.meta?.initialOwnerPrompt : null,
-        !activeGoal?.goal ? indexedSession?.goal : null
-      ].filter(Boolean).join("\n");
+        !activeGoal?.goal ? (thread?.meta?.initialOwnerPrompt || indexedSession?.meta?.initialOwnerPrompt) : null,
+        !activeGoal?.goal && !thread?.meta?.initialOwnerPrompt ? indexedSession?.goal : null
+      ].filter((text) => text && !isServiceTurn(text)).join("\n");
     if (baselineText) {
       scopeState = applyOwnerInstructionTurn(scopeState, baselineText, { isBaseline: true });
+    }
+  }
+  // A new acceptance check changes what must be proven. It does not
+  // silently lift a prior restriction or restore expired deployment consent.
+  if (criteriaEditOnSameGoal) {
+    for (const flag of ["ownerStoppedContinuation", "localOnly", "skipTests", "deployRevoked", "prodDeployRevoked", "stagingOnlyNarrowed"]) {
+      scopeState[flag] ||= existingContract[flag] === true;
+    }
+    scopeState.reportOnly ||= existingContract.ownerReportOnly === true
+      || (existingContract.reportOnly === true && !existingContract.titleLockedReadOnly);
+    if (scopeState.deployRevoked) scopeState.deployAuthorized = false;
+    if (scopeState.prodDeployRevoked || scopeState.deployRevoked || scopeState.stagingOnlyNarrowed) {
+      scopeState.prodDeployAuthorized = false;
     }
   }
   for (const turn of turnsToReplay) {
@@ -2172,6 +2232,24 @@ export function deriveGoalContract(
       atMs: turn.atMs,
       prevDeployApprovedMs
     });
+  }
+  // Re-anchoring must retain holds inherited from a legacy contract. Keep
+  // them separate from provisional flags derived from an incomplete history
+  // so verified replay can honor the owner's intervening scope changes.
+  const retainedScopeHolds = {};
+  if (verifiedProvisionalRepair || (
+    (repairing || thread?.meta?.ownerHistoryRecovered || (truncatedRepair && !activeGoal?.goal)) && !replacementTurn
+  )) {
+    const priorHolds = existingContract?.ownerHistoryUnverified
+      ? existingContract.retainedScopeHolds
+      : existingContract;
+    for (const flag of ["ownerStoppedContinuation", "localOnly", "skipTests", "reportOnly", "stagingOnlyNarrowed", "deployRevoked", "prodDeployRevoked"]) {
+      if (priorHolds?.[flag]) retainedScopeHolds[flag] = scopeState[flag] = true;
+    }
+    // A recovered replacement identifies the task. Replay does not grant
+    // fresh deployment approval.
+    scopeState.deployAuthorized = false;
+    scopeState.prodDeployAuthorized = false;
   }
   const ownerReportOnly = Boolean(scopeState.reportOnly);
   const titleLockedReadOnly = Boolean(titleLocksReadOnly);
@@ -2275,9 +2353,11 @@ export function deriveGoalContract(
   const reportAt = reportTimestampFor(thread);
   const lastAgentAtMs = Date.parse(reportAt ?? "") || 0;
   let goalBoundaryReportDigest = existingContract?.goalBoundaryReportDigest ?? null;
-  if (goalChanged || (!existingContract && replacementTurn)) {
+  if (goalChanged || (!existingContract && replacementTurn) || freshAmendments.length) {
+    const latestAmendmentAt = freshAmendments.at(-1)?.atMs ?? 0;
     if (
-      (existingContract?.lastReportDigest && currentReportDigest === existingContract.lastReportDigest)
+      (freshAmendments.length && (!lastAgentAtMs || !latestAmendmentAt || lastAgentAtMs <= latestAmendmentAt))
+      || (existingContract?.lastReportDigest && currentReportDigest === existingContract.lastReportDigest)
       || (goalUpdatedAtMs > 0 && lastAgentAtMs > 0 && lastAgentAtMs <= goalUpdatedAtMs)
     ) {
       goalBoundaryReportDigest = currentReportDigest;
@@ -2819,7 +2899,12 @@ export function deriveGoalContract(
 
   // Recompute temporary continuation eligibility from live state so resuming a
   // paused ActiveWork goal or sending a fresh owner resume restores evaluation.
-  const autoContinue = !ownerStoppedContinuation
+  const missingOwnerGoal = !ownerGoal && (repairing || thread?.meta?.ownerHistoryTruncated === true || thread?.meta?.serviceTurnSeen === true
+    || isServiceTurn(indexedSession?.meta?.initialOwnerPrompt) || isServiceTurn(thread.lastUserText));
+  // An unseen gap between the initial prompt and the live tail may contain
+  // a stop. Recover the label, but don't use it as authority to resume.
+  const ownerHistoryUnverified = Boolean(truncatedRepair && !replacementTurn && !activeGoal?.goal);
+  const autoContinue = !ownerStoppedContinuation && !missingOwnerGoal && !ownerHistoryUnverified
     && !thread?.watchOnly
     && !thread?.meta?.watchOnly
     && activeGoal?.state !== "paused"
@@ -2845,7 +2930,10 @@ export function deriveGoalContract(
     || (workflowKind === "ship_and_qa" && !localOnly && ((requiresDeploy && !deployedConfirmed) || !qaConfirmed))
     || (workflowKind === "store_submission" && !storeSubmissionConfirmed)
   );
-  const resetDoneStatus = goalChanged || completionInvalidated;
+  const resetDoneStatus = goalChanged || completionInvalidated || freshAmendments.length > 0;
+  const boundary = goalCheckpoint([rawAnchoredGoal, ...turnsToReplay.map((t) => t.text)].join("\n"));
+  const checkpoint = !goalChanged && existingContract?.checkpoint && boundary === "finish_in_scope"
+    ? existingContract.checkpoint : boundary;
 
   return {
     threadKey: thread.key,
@@ -2853,8 +2941,14 @@ export function deriveGoalContract(
     repo: thread?.repo ?? activeGoal?.repo ?? pr?.repo ?? existingContract?.repo ?? null,
     prRef: pr?.ref ?? activeGoal?.prRef ?? thread?.prRefs?.[0] ?? (goalChanged ? null : (existingContract?.prRef ?? null)),
     goal: anchoredGoal,
+    checkpoint,
+    ...(missingOwnerGoal ? { missingOwnerGoal: true } : {}),
+    ...(ownerHistoryUnverified ? { ownerHistoryUnverified: true } : {}),
+    ...(ownerHistoryUnverified && Object.keys(retainedScopeHolds).length ? { retainedScopeHolds } : {}),
     ...(rawAnchoredGoal.length > 360 ? { rawGoal: rawAnchoredGoal } : {}),
     goalDigest,
+    scopeAmendments,
+    acceptanceCriteriaExplicit: activeGoal ? activeGoal.acceptanceCriteriaExplicit === true : (!goalChanged && existingContract?.acceptanceCriteriaExplicit === true),
     acceptanceCriteria: activeAcceptance || (!goalChanged ? (existingContract?.acceptanceCriteria ?? null) : null),
     doneCriteria: cleanLine(
       activeGoal?.doneCriteria && !/^Owner evidence confirms the requested outcome/i.test(activeGoal.doneCriteria)
@@ -2942,7 +3036,7 @@ export function deriveGoalContract(
 function buildGoalContinuationMessage(contract, { nextStage, openMilestones = [], reason = "", localOnlyScope = false, skipTestsScope = false, ownerName = null } = {}) {
   const owner = String(ownerName ?? contract?.ownerName ?? "").trim() || "the owner";
   const stagingOnly = Boolean(contract?.stagingOnlyNarrowed && !contract?.prodDeployAuthorized);
-  const rawGoal = cleanLine(contract?.goal || contract?.title || "the requested goal", 200);
+  const rawGoal = cleanLine(contract?.rawGoal || contract?.goal || contract?.title || "the requested goal", 1200);
   const safeGoal = stagingOnly && /\bprod(?:uction)?\b/i.test(rawGoal)
     ? `${cleanLine(contract?.title || "this change", 120)} (narrowed to STAGING ONLY — do NOT deploy to production)`
     : rawGoal;
@@ -2985,7 +3079,12 @@ function buildGoalContinuationMessage(contract, { nextStage, openMilestones = []
   const milestoneLine = openMilestones.length
     ? ` Remaining open milestones: ${openMilestones.slice(0, 4).map((m) => m.label).join(", ")}.`
     : "";
-  return `${SUPERVISOR_PREFIX} Goal completion check for "${safeGoal}": ${stageLine}${localScopeClause}${milestoneLine} Keep progressing every safe in-scope step until the full goal is done (never merge PRs, trigger unapproved production deploys/global feature flags, send external messages, or bypass auth/IAM without explicit owner approval). If a genuine human/owner step or ambiguity blocks progress, reply with \`Blocked on: <exact minimal owner step>\` so OpenAGI alerts the owner immediately.`;
+  const acceptanceText = contract.acceptanceCriteriaExplicit && contract.acceptanceCriteria
+    ? ` Owner acceptance criteria (apply current scope restrictions first): ${cleanLine(contract.acceptanceCriteria, 600)}.`
+    : "";
+  const amendments = (contract.scopeAmendments ?? []).map(turn => turn.text).join(" ");
+  const amendmentText = amendments ? ` Owner corrections, in order (latest takes precedence): ${amendments}` : "";
+  return `${SUPERVISOR_PREFIX} Goal completion check for "${safeGoal}": ${stageLine}${localScopeClause}${milestoneLine}${acceptanceText}${amendmentText} Keep progressing every safe in-scope step until the full goal is done (never merge PRs, trigger unapproved production deploys/global feature flags, send external messages, or bypass auth/IAM without explicit owner approval). If a genuine human/owner step or ambiguity blocks progress, reply with \`Blocked on: <exact minimal owner step>\` so OpenAGI alerts the owner immediately.`;
 }
 
 /**
@@ -3117,7 +3216,47 @@ export function hasOutstandingGoalScope(contract, thread, { pr = null, activeGoa
   return false;
 }
 
-export function evaluateGoalCompletion(
+const ACCEPTANCE_FILLER = new Set(["acceptance", "actual", "after", "before", "complete", "confirm", "done", "each", "evidence", "must", "only", "passed", "passes", "report", "required", "show", "that", "their", "then", "when", "with", "working", "verify", "verified"]);
+const ACCEPTANCE_SHORT_FILLER = new Set(["a", "an", "and", "are", "as", "at", "be", "by", "can", "did", "for", "has", "in", "is", "it", "no", "not", "of", "on", "or", "our", "out", "run", "see", "the", "to", "was", "we", "you"]);
+const ACCEPTANCE_RESULT_RE = /\b(?:verified|validated|confirmed|passed|passing|observed|measured|recorded|returned|responded|delivered|received|installed|deployed|submitted|published|working|succeeded|correctly|matches|status\s+2\d{2}|http\s+2\d{2})\b/i;
+const ACCEPTANCE_NEGATIVE_RE = /\b(?:not|never|fail(?:ed|ing|s)?|pending|unable|untested|unknown|skipped|didn['’]t|couldn['’]t|wasn['’]t|would|will|should|to be)\b/i;
+
+function reportSupportsExplicitAcceptance(criteria, report) {
+  const tokens = text => [...new Set((String(text).toLowerCase().match(/[a-z0-9_-]+/g) ?? [])
+    .filter(word => (word.length >= 2 && /[a-z]/.test(word) || /\d/.test(word)) && !ACCEPTANCE_SHORT_FILLER.has(word) && !ACCEPTANCE_FILLER.has(word)))];
+  const results = String(report).split(/\r?\n|(?<=[.!?])\s+|;\s*/)
+    .filter(line => ACCEPTANCE_RESULT_RE.test(line) && !ACCEPTANCE_NEGATIVE_RE.test(line))
+    .map(line => ({ words: new Set(tokens(line)), absence: /\b(?:no|none|zero|without|0)\b/i.test(line) }));
+  return String(criteria).split(/\r?\n|(?<=[.!?])\s+|;\s*|\s+and\s+(?:verify|confirm|show|demonstrate)\s+/i)
+    .filter(line => line.trim() && !/^(?:do not|don['’]t|never)\s+|^no\s+(?:deploy(?:ment)?|tests?|push|publish|send)[.!?]*$|^(?:report|read[- ]only|local|staging)\s+only[.!?]*$/i.test(line.trim()))
+    .every(line => {
+      const expected = tokens(line);
+      const requiresAbsence = /\b(?:no|none|zero|without|0)\b/i.test(line);
+      return expected.length > 0 && results.some(({ words, absence }) => {
+        const matched = expected.filter(word => words.has(word)).length;
+        return matched >= Math.min(expected.length, Math.max(2, Math.ceil(expected.length * 0.6)))
+          && (!requiresAbsence || absence)
+          && expected.filter(word => /\d/.test(word)).every(word => words.has(word));
+      });
+    });
+}
+
+export function evaluateGoalCompletion(contract, thread, options = {}) {
+  const verdict = evaluateWorkflowCompletion(contract, thread, options);
+  if (verdict.verdict !== "verified_done" || contract.status === "verified_done" || !contract.acceptanceCriteriaExplicit
+    || !contract.acceptanceCriteria) return verdict;
+  const report = String(thread.lastAgentFull || thread.lastAgentTail || thread.lastAgentText || "").trim();
+  const reportDigest = reportDigestFor(thread, report);
+  if (contract.goalBoundaryReportDigest !== reportDigest && reportSupportsExplicitAcceptance(contract.acceptanceCriteria, report)) return verdict;
+  return {
+    verdict: "waiting",
+    currentStage: contract.currentStage,
+    openMilestones: [],
+    reason: "Workflow finished, but the current owner acceptance criteria still need concrete evidence."
+  };
+}
+
+function evaluateWorkflowCompletion(
   contract,
   thread,
   { pr = null, prUnreadable = false, classified = null, diagnosis = null, now = Date.now(), maxContinuations = DEFAULT_MAX_GOAL_CONTINUATIONS } = {}
@@ -3200,7 +3339,7 @@ export function evaluateGoalCompletion(
     };
   }
 
-  const rawOwnerMsg = !String(thread?.lastUserText ?? "").trimStart().startsWith(SUPERVISOR_PREFIX)
+  const rawOwnerMsg = !isServiceTurn(thread?.lastUserText)
     ? String(thread?.lastUserText ?? "")
     : "";
   const currentOwnerDigest = shortHash(JSON.stringify({ at: thread?.lastUserAt ?? null, text: rawOwnerMsg }));

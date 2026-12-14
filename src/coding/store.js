@@ -1813,14 +1813,75 @@ export class CodingStore {
     return { name: safeName, path: target, bytes: Buffer.byteLength(payload, "utf8") };
   }
 
-  readEvents(chatId, { beforeSeq = null, afterSeq = null, limit = 100 } = {}) {
+  // A fleet scan normally reads just the latest events. Find the original
+  // assignment separately, without parsing a multi-megabyte transcript on
+  // every tick. Only cache a confirmed match in the append-only prefix.
+  firstOwnerPrompt(chatId, select) {
     const file = this._chatEventsPath(chatId);
+    this.ownerPrompts ??= new Map();
+    let fd;
+    try {
+      const { ino, size, mtimeMs } = fs.statSync(file);
+      const cached = this.ownerPrompts.get(chatId);
+      if (cached?.ino === ino && cached.select === select &&
+          (cached.prompt && size > cached.size || size === cached.size && mtimeMs === cached.mtimeMs)) return cached.prompt;
+      fd = fs.openSync(file, "r");
+      const buf = Buffer.allocUnsafe(Math.min(size, 128 * 1024));
+      const n = fs.readSync(fd, buf, 0, buf.length, 0);
+      const lines = buf.subarray(0, n).toString("utf8").split("\n");
+      if (n < size) lines.pop();
+      let prompt = "";
+      for (const line of lines) {
+        if (!line.trim()) continue;
+        const event = JSON.parse(line);
+        if (event.type !== "message" || event.role !== "user") continue;
+        prompt = select(event);
+        if (prompt) break;
+      }
+      if (this.ownerPrompts.size >= 5000) this.ownerPrompts.delete(this.ownerPrompts.keys().next().value);
+      this.ownerPrompts.set(chatId, { ino, size, mtimeMs, select, prompt });
+      return prompt;
+    } catch {
+      return "";
+    } finally {
+      if (fd != null) fs.closeSync(fd);
+    }
+  }
+
+  // Cold-path contract repair only. Never clear an owner hold from a
+  // partial, rewritten or concurrently growing history.
+  async readScopeHistory(chatId, lastSeq) {
+    const file = this._chatEventsPath(chatId);
+    try {
+      const before = await fs.promises.stat(file);
+      if (before.size > 12 * 1024 * 1024 || !Number.isSafeInteger(lastSeq)) return null;
+      const lines = (await fs.promises.readFile(file, "utf8")).trimEnd().split("\n");
+      if (lines.length !== lastSeq) return null;
+      const users = [];
+      for (let i = 0; i < lines.length; i++) {
+        const event = JSON.parse(lines[i]);
+        if (event.seq !== i + 1) return null;
+        if (event.type === "message" && event.role === "user") users.push(event);
+        if (i % 256 === 255) await new Promise(resolve => setImmediate(resolve));
+      }
+      const after = await fs.promises.stat(file);
+      return before.ino === after.ino && before.mtimeMs === after.mtimeMs && before.size === after.size
+        && this.getChat(chatId)?.lastSeq === lastSeq ? users : null;
+    } catch { return null; }
+  }
+
+  readEvents(chatId, { beforeSeq = null, afterSeq = null, limit = 100 } = {}) {
+    return CodingStore.readEventPage(this._chatEventsPath(chatId), { beforeSeq, afterSeq, limit });
+  }
+
+  // Read-only history workers must not open a second writable store or its indexes.
+  static readEventPage(file, { beforeSeq = null, afterSeq = null, limit = 100 } = {}) {
     const cap = Math.max(1, Math.min(500, Number(limit) || 100));
 
     // Fast tail-first chunked reader for the common latest-messages load path:
     // reads from the end of events.jsonl in doubling chunks (starting at 256KB)
     // until cap + 1 valid JSONL events are parsed or start-of-file is reached.
-    if (beforeSeq == null && afterSeq == null) {
+    if (afterSeq == null) {
       let fd = null;
       try {
         fd = fs.openSync(file, "r");
@@ -1866,7 +1927,10 @@ export class CodingStore {
           const blockEvents = [];
           for (const line of completeBuf.toString("utf8").split("\n")) {
             if (!line.trim()) continue;
-            try { blockEvents.push(JSON.parse(line)); } catch { /* skip corrupt */ }
+            try {
+              const event = JSON.parse(line);
+              if (!Number.isInteger(beforeSeq) || event.seq < beforeSeq) blockEvents.push(event);
+            } catch { /* skip corrupt */ }
           }
           if (blockEvents.length > 0) {
             blocks.push(blockEvents);
@@ -2034,6 +2098,55 @@ export class CodingStore {
     if (!q) return [];
     const cap = Math.max(1, Math.min(100, Number(limit) || 25));
 
+    const eventHits = this._searchEventHits(q, { projectId, hostNodeId, sourceKind, includeArchived, cap });
+    const terms = q.toLowerCase().split(/\s+/).filter(Boolean);
+    const metaHits = [];
+    for (const chat of this.chatsCache.values()) {
+      if (!chat) continue;
+      const isArchived = Boolean(chat.archivedAt);
+      if (projectId && chat.projectId !== projectId) continue;
+      if (hostNodeId && chat.hostNodeId !== hostNodeId) continue;
+      if (sourceKind && chat.sourceKind !== sourceKind) continue;
+      if (!includeArchived && isArchived) continue;
+      const proj = this.projects.get(chat.projectId);
+      const haystack = [
+        chat.title,
+        chat.branch,
+        chat.cwd,
+        chat.workspace,
+        chat.metadata?.workspaceTitle,
+        chat.metadata?.workspaceName,
+        chat.lastMessagePreview,
+        proj?.name,
+        proj?.repoSlug
+      ].filter(Boolean).join(" ").toLowerCase();
+      if (terms.length > 0 && terms.every((t) => haystack.includes(t))) {
+        metaHits.push({
+          eventId: `meta:${chat.chatId}`,
+          chatId: chat.chatId,
+          projectId: chat.projectId ?? null,
+          hostNodeId: chat.hostNodeId ?? null,
+          sourceKind: chat.sourceKind ?? "coding",
+          archived: isArchived,
+          ts: chat.lastEventAt ?? chat.updatedAt ?? chat.createdAt ?? null,
+          role: "assistant",
+          snippet: capSnippet([chat.title, chat.branch, chat.lastMessagePreview].filter(Boolean).join(" · "))
+        });
+      }
+    }
+
+    if (metaHits.length === 0) return eventHits;
+    const seenChatIds = new Set(eventHits.map((h) => h.chatId));
+    const combined = [
+      ...eventHits,
+      ...metaHits.filter((h) => !seenChatIds.has(h.chatId))
+    ];
+    return combined
+      .sort((a, b) => String(b.ts ?? "").localeCompare(String(a.ts ?? "")))
+      .slice(0, cap);
+  }
+
+  _searchEventHits(q, { projectId, hostNodeId, sourceKind, includeArchived, cap }) {
     if (this.fallback || !this.db) {
       const rows = [];
       try {
@@ -2048,7 +2161,7 @@ export class CodingStore {
           }
         }
       } catch {
-        return [];
+        // Metadata remains available even when the event index is missing.
       }
       const terms = q.toLowerCase().split(/\s+/).filter(Boolean);
       return rows
@@ -2122,6 +2235,7 @@ export class CodingStore {
           snippet: capSnippet(r.snippet)
         };
       });
+
   }
 
   // ---------- Import Jobs & Watermarks ----------

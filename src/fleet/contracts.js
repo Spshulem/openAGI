@@ -13,6 +13,7 @@ export const THREAD_KINDS = Object.freeze(["codex", "claude", "conductor", "anti
 // The one list every thread-key matcher is built from (server routes, the
 // broker's and the phone's allowlists): "kind:id", the id as sources mint it.
 export const THREAD_KIND_PATTERN = THREAD_KINDS.join("|");
+export const VERIFY_DISPATCH_OUTCOME = "Check the owning session for fresh evidence against the requested outcome.";
 export const THREAD_KEY_PATTERN = new RegExp(`^(?:${THREAD_KIND_PATTERN}):[A-Za-z0-9_.-]{1,120}$`);
 
 export function isThreadKey(key) {
@@ -71,6 +72,13 @@ export const DELIVERY_MODES = Object.freeze(["cli", "computer-use", "computer-us
 // The executor prefixes every message with this. Sources and policy use it
 // to tell the supervisor's own sends apart from the owner typing.
 export const SUPERVISOR_PREFIX = "[OpenAGI supervisor]";
+
+export function blockedDispatchNextStep(detail) {
+  if (/\barchived\b/i.test(detail)) return "Find the active successor for this exact assignment. Do not retry the archived session.";
+  if (/\bin flight\b|\buncertain\b|\bunconfirmed\b/i.test(detail)) return "Check the existing turn and queue for a receipt before any retry.";
+  if (/not seen since restart/i.test(detail)) return "Refresh the session inventory and verify the target before retrying.";
+  return "Retry delivery to the existing owner";
+}
 
 // The supervisor's own chats: the G2 display thread opens with this prompt
 // (g2 agentctl.mjs). They are never watched or nudged (codex:01a0df66 got

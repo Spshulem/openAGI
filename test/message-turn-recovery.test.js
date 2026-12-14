@@ -81,7 +81,9 @@ test("a turn whose stream detached finishes on main, shows as in flight, then ca
   const controller = new AbortController();
   const response = await send({ text: "plan my day", requestId: "turn-aaaaaaaa" }, { stream: true, signal: controller.signal });
   const { text } = await readUntil(response, "session");
-  assert.ok(frames(text).some((f) => f.event === "session" && f.data.requestId === "turn-aaaaaaaa"), "acceptance names the client's turn");
+  const accepted = frames(text).find((f) => f.event === "session");
+  assert.equal(accepted?.data.requestId, "turn-aaaaaaaa");
+  assert.equal(accepted?.data.messageCount, 1, "the first session frame acknowledges a persisted user message");
   controller.abort();
 
   const running = await history();

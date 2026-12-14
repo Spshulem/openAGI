@@ -73,6 +73,12 @@ async function main() {
     const { elapsedMs, attempts } = await waitForRuntimeHealth(child, `http://127.0.0.1:${port}/health`);
     console.log(`Bundled runtime healthy after ${elapsedMs}ms (${attempts} probes)`);
     const headers = { authorization: "Bearer " + token };
+    const service = await fetch(`http://127.0.0.1:${port}/health?client=g2`, { signal: AbortSignal.timeout(3000) });
+    assert.equal(service.status, 200);
+    assert.equal((await service.json()).service, "openagi");
+    const fleet = await fetch(`http://127.0.0.1:${port}/fleet`, { headers, signal: AbortSignal.timeout(3000) });
+    assert.equal(fleet.status, 200);
+    assert.match(await fleet.text(), /<title>[^<]*(Fleet|Supervisor)/i);
     for (const route of ["/?tab=get-started", "/setup"]) {
       const response = await fetch(`http://127.0.0.1:${port}${route}`, { headers, signal: AbortSignal.timeout(3000) });
       assert.equal(response.status, 200);
@@ -82,7 +88,7 @@ async function main() {
       for (const [, script] of scripts) new vm.Script(script);
       assert.match(html, route === "/setup" ? /tab=chat&onboarding=1/ : /function renderGettingStarted/);
     }
-    console.log("Runtime boot, health, authenticated setup, and guided dashboard passed on " + process.platform + "/" + process.arch);
+    console.log("Runtime boot, health, authenticated setup, Fleet, and guided dashboard passed on " + process.platform + "/" + process.arch);
   } catch (error) {
     console.error(logs.replaceAll(token, "[test-token]"));
     throw error;

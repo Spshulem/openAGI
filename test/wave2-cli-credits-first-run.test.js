@@ -1,3 +1,4 @@
+import { codexPlanHome } from "./support/codex-plan-home.js";
 import test from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
@@ -170,6 +171,7 @@ test("CliTurnRunner trims older toolSteps beyond 3 and drops oldest history turn
 test("CodexCliProvider isolates MCP servers via --config mcp_servers={}", async () => {
   let capturedArgs = null;
   const provider = new CodexCliProvider({
+    homeDir: codexPlanHome(),
     bin: "/fake/codex",
     model: "gpt-6.2-sol",
     run: async (_bin, args) => {
@@ -262,6 +264,7 @@ test("CLI providers route lightweight background tasks to fast models and honor 
   assert.equal(capturedClaudeArgs[capturedClaudeArgs.indexOf("--effort") + 1], "max");
 
   const codexConfigured = new CodexCliProvider({
+    homeDir: codexPlanHome(),
     bin: "/fake/codex",
     env: {
       CODEX_CLI_MODEL: "gpt-6.2-sol",
@@ -275,6 +278,7 @@ test("CLI providers route lightweight background tasks to fast models and honor 
   assert.equal(codexConfigured.reasoningEffortSupport().configuredDefault, "high");
 
   const codexDirectEffort = new CodexCliProvider({
+    homeDir: codexPlanHome(),
     bin: "/fake/codex",
     env: {
       CODEX_CLI_MODEL: "gpt-6.2-sol",

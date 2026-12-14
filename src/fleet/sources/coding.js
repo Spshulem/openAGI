@@ -3,7 +3,10 @@
 
 import path from "node:path";
 import { unwrapAntigravityPluginSessionId } from "../../coding/importers/paseo.js";
-import { parsePrRef, prRefKey } from "../contracts.js";
+import { parsePrRef, prRefKey, redactSecrets } from "../contracts.js";
+import { classifyErrorText, isWorkerFailure } from "../errors.js";
+import { isServiceTurn, isTrivialFollowup } from "../goal-contract.js";
+import { cleanCodexUserText, userInputKind } from "./codex.js";
 import { canonicalizeProjectName, isGarbageProjectName, isJunkProjectName, normalizeProjectAlias } from "../project-normalize.js";
 
 export { canonicalizeProjectName, isGarbageProjectName, normalizeProjectAlias };
@@ -330,6 +333,53 @@ export function isPaseoThreadTransferred(thread, refs) {
   return false;
 }
 
+function ownerText(raw, { includeReplies = false } = {}) {
+  let text = String(raw ?? "").trim();
+  if (text.startsWith("Context from earlier turns in this chat.")) {
+    const marker = "Current user message follows:";
+    const at = text.lastIndexOf(marker);
+    if (at < 0) return "";
+    text = text.slice(at + marker.length).trim();
+  }
+  // Desktop context can precede the owner's text. Strip only the leading
+  // context blocks before checking for service messages or card replies.
+  const contextBlock = /^<(environment_context|in-app-browser-context)\b[^>]*>[\s\S]*?<\/\1>\s*/i;
+  while (contextBlock.test(text)) text = text.replace(contextBlock, "");
+  if (isSystemPreambleUserMessage(text) || isServiceTurn(text)) return "";
+  const kind = userInputKind(text);
+  if (kind === "reply" && includeReplies) {
+    try {
+      const answers = JSON.parse(text.slice(text.indexOf(">") + 1, text.lastIndexOf("<")))
+        .map(row => row?.answer).filter(value => typeof value === "string" && value.trim());
+      return answers.length ? "Answers to your questions: " + redactSecrets(answers.join("\n")) : "";
+    } catch { return ""; }
+  }
+  if (kind !== "owner") return "";
+  const clean = cleanCodexUserText(text);
+  return isServiceTurn(clean) ? "" : clean;
+}
+
+function originalAssignment(event) {
+  const text = ownerText(event.text);
+  return isTrivialFollowup(text) ? "" : redactSecrets(text).slice(0, 4000);
+}
+
+export async function recoverOwnerHistory(store, thread) {
+  const events = await store.readScopeHistory(thread.id, thread.meta.scopeThroughSeq);
+  if (!events) return false;
+  const turns = [];
+  let initial = "";
+  for (const event of events) {
+    if (!initial) initial = originalAssignment(event);
+    const text = ownerText(event.text, { includeReplies: true });
+    if (text) turns.push({ role: "user", text: redactSecrets(text), at: event.ts ?? event.at });
+  }
+  if (!initial) return false;
+  Object.assign(thread.meta, { initialOwnerPrompt: initial, ownerHistoryTruncated: false,
+    ownerHistoryRecovered: true, ownerScopeTurns: turns });
+  return true;
+}
+
 export function listCodingFleetThreads(
   codingStore,
   { includeArchived = false, activeTurnChatIds = new Set() } = {}
@@ -390,16 +440,47 @@ export function listCodingFleetThreads(
     let lastUserAt = null;
     let lastAgentText = "";
     let lastAgentFull = "";
+    let lastAgentPreviewOnly = false;
     let lastAgentAt = null;
+    let terminalError = null;
     const recentTexts = [];
     const assistantTexts = [];
+    let ownerHistoryTruncated = false;
+    let serviceTurnSeen = false;
+    const ownerScopeTurns = [];
 
     try {
-      const tail = codingStore.readEvents?.(chat.chatId, { limit: 30 })?.events ?? [];
+      const page = codingStore.readEvents?.(chat.chatId, { limit: 30 });
+      const tail = page?.events ?? [];
+      ownerHistoryTruncated = page?.hasMore === true;
       for (const ev of tail) {
+        // A provider handoff keeps the original transcript. Never charge the
+        // new provider with a previous runner's terminal error or nudge on it.
+        if (Number.isSafeInteger(ev?.seq) && ev.seq <= (chat.metadata?.failoverThroughSeq ?? -1)
+            && (ev.type === "error" || (ev.role === "assistant" && isWorkerFailure(ev.text)))) {
+          terminalError = null;
+          lastAgentText = lastAgentFull = "";
+          lastAgentAt = null;
+          continue;
+        }
+        if (ev?.type === "error" && ev.text) {
+          terminalError = { text: ev.text, at: ev.ts ?? ev.at,
+            rejectedSeq: ev.executedBy === "openagi:direct-auth" ? ev.seq : null };
+          continue;
+        }
         if (!ev || ev.type !== "message" || !ev.text) continue;
+        if (ev.role === "user" || ev.role === "assistant") {
+          terminalError = ev.role === "assistant" && isWorkerFailure(ev.text)
+            ? { text: ev.text, at: ev.ts ?? ev.at } : null;
+        }
+        if (ev.role === "user" && isServiceTurn(ev.text)) serviceTurnSeen = true;
         if (ev.role === "user" && isSystemPreambleUserMessage(ev.text)) continue;
-        const cleanText = cleanTranscriptMessageText(ev.text);
+        // The display formatter unwraps agent notifications. Don't let it
+        // silently turn a notification without a title into an owner order.
+        const display = cleanTranscriptMessageText(ev.text);
+        const owner = ev.role === "user" ? ownerText(ev.text, { includeReplies: true }) : "";
+        if (owner) ownerScopeTurns.push({ role: "user", text: redactSecrets(owner), at: ev.ts ?? ev.at });
+        const cleanText = ev.role !== "user" ? display : owner || (isServiceTurn(display) ? display : "");
         if (!cleanText) continue;
         if (ev.role === "user" && isSystemPreambleUserMessage(cleanText)) continue;
         recentTexts.push(cleanText);
@@ -415,13 +496,14 @@ export function listCodingFleetThreads(
       }
     } catch { /* non-fatal */ }
 
-    if (!lastAgentText && !lastUserText && chat.lastMessagePreview) {
+    if (!lastAgentText && !lastUserText && chat.lastMessagePreview && !isWorkerFailure(chat.lastMessagePreview)) {
       const cleanPreview = isSystemPreambleUserMessage(chat.lastMessagePreview)
         ? ""
         : cleanTranscriptMessageText(chat.lastMessagePreview);
       if (cleanPreview) {
         lastAgentText = cleanPreview;
         lastAgentFull = cleanPreview;
+        lastAgentPreviewOnly = true;
         lastAgentAt = chat.updatedAt ?? chat.createdAt ?? null;
         recentTexts.push(cleanPreview);
       }
@@ -438,8 +520,7 @@ export function listCodingFleetThreads(
     const prRefs = [...new Set([...explicitPrRefs, ...scannedPrRefs])].slice(0, 8);
     const createdPrRefs = extractCreatedCodingPrRefs(assistantTexts.reverse(), repo);
 
-    const isRunning = activeSet.has(chat.chatId) || chat.status === "running";
-    const latestMessageAt = [lastAgentAt, lastUserAt]
+    const latestMessageAt = [lastAgentAt, lastUserAt, terminalError?.at]
       .filter((ts) => typeof ts === "string" && ts && Number.isFinite(Date.parse(ts)))
       .sort((a, b) => Date.parse(b) - Date.parse(a))[0] ?? null;
     // Prefer real conversation activity timestamps over chat.updatedAt, because
@@ -450,6 +531,21 @@ export function listCodingFleetThreads(
       ?? chat.metadata?.lastActivityAt
       ?? (chat.executionBinding?.transferredFrom ? (chat.createdAt ?? chat.updatedAt) : (chat.updatedAt ?? chat.createdAt))
       ?? null;
+    // Never let an imported or crashed chat with stale `status: "running"` and
+    // NO live runner in `activeSet` impersonate a running agent forever (which
+    // blinds the Supervisor from nudging stalled threads).
+    const lastActivityMs = lastActivityAt ? Date.parse(lastActivityAt) : NaN;
+    const staleRunningGhost = !activeSet.has(chat.chatId)
+      && chat.status === "running"
+      && Number.isFinite(lastActivityMs)
+      && (Date.now() - lastActivityMs) > 30 * 60_000;
+    const isRunning = activeSet.has(chat.chatId) || (chat.status === "running" && !staleRunningGhost);
+    // Surface the failure on the single owned chat, never the transferred copy.
+    const error = !isRunning && !chat.archivedAt && chat.status !== "closed" && terminalError
+      ? { ...(classifyErrorText(terminalError.text, new Date(terminalError.at)) ?? { kind: "other" }),
+          ...(terminalError.rejectedSeq ? { rejectedSeq: terminalError.rejectedSeq } : {}),
+          at: terminalError.at, text: redactSecrets(terminalError.text).slice(0, 800) }
+      : null;
 
     threads.push({
       key: `coding:${chat.chatId}`,
@@ -461,7 +557,8 @@ export function listCodingFleetThreads(
       repo,
       branch,
       cwd,
-      agentStatus: isRunning ? "running" : "idle",
+      agentStatus: isRunning ? "running" : error ? "error" : "idle",
+      ...(error ? { error } : {}),
       live: !chat.archivedAt,
       archived: Boolean(chat.archivedAt),
       prRefs,
@@ -470,9 +567,12 @@ export function listCodingFleetThreads(
       lastUserAt,
       lastAgentText,
       lastAgentFull,
+      ...(lastAgentPreviewOnly ? { lastAgentPreviewOnly } : {}),
       lastAgentAt,
       lastActivityAt,
       meta: {
+        ownerHistoryTruncated, serviceTurnSeen, ownerScopeTurns, scopeThroughSeq: chat.lastSeq,
+        initialOwnerPrompt: codingStore.firstOwnerPrompt?.(chat.chatId, originalAssignment) || undefined,
         transferredFrom: chat.executionBinding?.transferredFrom ?? null,
         transferredAt: chat.executionBinding?.transferredAt ?? null,
         chatId: chat.chatId,

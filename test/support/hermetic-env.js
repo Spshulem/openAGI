@@ -12,6 +12,11 @@ import path from "node:path";
 // The optional local scoring service is cleared for the same reason: a
 // running one on the developer's machine must not answer test runtimes.
 for (const key of [
+  "CODEX_HOME",
+  "CCODEX_HOME",
+  "CODEX_LB_API_KEY",
+  "CODEX_API_KEY",
+  "CLAUDE_CONFIG_DIR",
   "ANTHROPIC_API_KEY",
   "ANTHROPIC_AUTH_TOKEN",
   "ANTHROPIC_BASE_URL",

@@ -1,3 +1,5 @@
+import { isOwnerPrincipal } from "../owner-authority.js";
+import { hasOwnerDirectiveLanguage } from "./owner-directives.js";
 // Fleet stays on the coding computer. Main reaches it over the existing
 // enrolled-node control channel; no owner token, shell, or arbitrary URL crosses it.
 import path from "node:path";
@@ -20,8 +22,8 @@ import { INLINE_TEXT_MAX, filesFingerprint, longTextFileName, longTextPointer, u
 import { ageFreshness, markCardEvidence, prEvidence } from './freshness.js';
 import { foldTerminalOutcome, mergeCardBlocked, terminalEntry } from './terminal-prs.js';
 
-const THREAD_ROUTE = new RegExp(String.raw`^\/fleet\/api\/(state|scan|reconcile|walkthrough|mode|send|handoff-files|screen|click|feedback|diagnose|load-balancer|hooks\/turn-settled|search|search\/(index|reindex)|workspaces|hierarchy|portfolio|requests|requests\/[A-Za-z0-9_-]{1,80}\/status|ask-supervisor|catch-up\/actions|active-work|active-work\/scan|active-work\/[A-Za-z0-9_-]{1,80}\/(act|verify)|cleanup\/(candidates|closeout|archive)|secrets\/deliver|projects|projects\/[A-Za-z0-9_.%-]{1,120}|themes\/sync|dispatch|repo-status|prs\/audit|preferences|route|tasks\/claim|sessions\/(start|lifecycle|tag)|cards\/batch|cards\/[A-Za-z0-9:%_-]{1,160}\/(?:act|admin-merge)|suggestions|suggestions\/[A-Za-z0-9_-]{1,80}|fixes|fixes\/[A-Za-z0-9_-]{1,80}\/(stop|revise)|apps\/(conductor|codex)\/(open|quit|restart|running)|questions\/[A-Za-z0-9_-]{1,80}|actions\/[A-Za-z0-9_-]{1,80}\/send|threads\/(?:${THREAD_KIND_PATTERN})(:|%3A)[A-Za-z0-9_.-]{1,120}(\/(push|mute|unmute|transcript|organize|archive|unarchive|settings|failover))?)$`);
-const LIGHTWEIGHT_REMOTE_ROUTES = /^\/fleet\/api\/(load-balancer|hierarchy|search|workspaces|portfolio|requests(?:\/[A-Za-z0-9_-]{1,80}\/status)?|ask-supervisor|prs\/audit|repo-status|diagnose|cleanup\/candidates|projects(?:\/[A-Za-z0-9_.%-]{1,120})?|threads\/[^/]+\/(?:transcript|organize|settings)|hooks\/turn-settled)$/;
+const THREAD_ROUTE = new RegExp(String.raw`^\/fleet\/api\/(state|scan|reconcile|walkthrough|mode|send|owner-directive|delivery-hold|handoff-files|screen|click|feedback|diagnose|load-balancer|hooks\/turn-settled|search|search\/(index|reindex)|workspaces|hierarchy|portfolio|requests|requests\/[A-Za-z0-9_-]{1,80}\/status|ask-supervisor|catch-up\/actions|active-work|active-work\/scan|active-work\/[A-Za-z0-9_-]{1,80}\/(act|verify)|cleanup\/(candidates|closeout|archive)|secrets\/deliver|projects|projects\/[A-Za-z0-9_.%-]{1,120}|themes\/sync|dispatch|repo-status|prs\/audit|preferences|route|tasks\/claim|sessions\/(start|lifecycle|tag)|cards\/batch|cards\/[A-Za-z0-9:%_-]{1,160}\/(?:act|admin-merge)|suggestions|suggestions\/[A-Za-z0-9_-]{1,80}|fixes|fixes\/[A-Za-z0-9_-]{1,80}\/(stop|revise)|apps\/(conductor|codex)\/(open|quit|restart|running)|questions\/[A-Za-z0-9_-]{1,80}|actions\/[A-Za-z0-9_-]{1,80}\/send|threads\/(?:${THREAD_KIND_PATTERN})(:|%3A)[A-Za-z0-9_.-]{1,120}(\/(push|mute|unmute|transcript|organize|archive|unarchive|settings|failover))?)$`);
+const LIGHTWEIGHT_REMOTE_ROUTES = /^\/fleet\/api\/(owner-directive|delivery-hold|load-balancer|hierarchy|search|workspaces|portfolio|requests(?:\/[A-Za-z0-9_-]{1,80}\/status)?|ask-supervisor|prs\/audit|repo-status|diagnose|cleanup\/candidates|projects(?:\/[A-Za-z0-9_.%-]{1,120})?|threads\/[^/]+\/(?:transcript|organize|settings)|hooks\/turn-settled)$/;
 
 export function createFleetCapability(supervisor) {
   const route = createFleetRoute({ supervisor });
@@ -279,6 +281,12 @@ export class RemoteFleetSupervisor {
     this.selfFixHub = dataDir ? new SelfFixHub({ runtime, store: new FleetStore({ dir: path.join(dataDir, "fleet-self-fix") }) }) : null;
     this.modeFile = dataDir ? path.join(dataDir, "fleet-remote-mode.json") : null;
     this.preferencesFile = dataDir ? path.join(dataDir, "fleet-remote-preferences.json") : null;
+    // An optional migration seed is scoped to the selected worker, never to
+    // every paired computer. Devices put their own visits ahead of this list.
+    const seed = dataDir ? readJsonFile(path.join(dataDir, "fleet-migrated-recents.json"), null) : null;
+    this.migratedRecents = seed?.nodeId === nodeId && Array.isArray(seed?.keys)
+      ? [...new Set(seed.keys.filter(k => typeof k === 'string' && /^coding:chat_[a-zA-Z0-9_-]{1,100}$/.test(k)))].slice(0, 12)
+      : [];
     // Only the fleet computer knows its mode. Until it answers, this is the
     // last mode it reported (kept across restarts), or none: never a guess.
     this.reportedMode = this.lastReportedMode();
@@ -402,7 +410,7 @@ export class RemoteFleetSupervisor {
   // A merge card or question about a PR verified merged is left out.
   withoutMergedCards(state) {
     const blocked = (item) => Boolean(item?.prRef) && Boolean(
-      mergeCardBlocked(this.terminalPrs, { prRef: item.prRef, kind: item.kind === 'merge_ready' ? 'ready' : item.kind, mergeAsk: item.mergeAsk === true })
+      mergeCardBlocked(this.terminalPrs, { ...item, prRef: item.prRef, kind: item.kind === 'merge_ready' ? 'ready' : item.kind, mergeAsk: item.mergeAsk === true })
       || (item.kind === 'merge_ready' && terminalEntry(this.terminalPrs, item.prRef)?.state === 'MERGED')
     );
     // A card goes with its question: a merge question shown as "CI failed"
@@ -451,6 +459,10 @@ export class RemoteFleetSupervisor {
 
   getState() {
     const state = structuredClone(this.state);
+    if (state.snapshot && this.migratedRecents.length) {
+      const visible = new Set((state.snapshot.threads ?? []).map(row => row.key));
+      state.snapshot.migratedRecents = this.migratedRecents.filter(key => visible.has(key));
+    }
     this.withoutMergedCards(state);
     if (state.freshness) {
       const unreachable = this.questionsAuthoritative === false || /unreach|offline|not connected|timed out|waiting for the fleet computer/i.test(String(state.lastError ?? '')) ? state.lastError : null;
@@ -571,12 +583,16 @@ export class RemoteFleetSupervisor {
   }
   async request(method, path, body, { actor = null, actorVia = null, timeoutMs = null } = {}) {
     const sequence = ++this.requestSequence;
+    const pollStartedAt = Date.now();
     let reached = false;
     let status = null;
     let responseBody = null;
     try {
       const effectiveTimeoutMs = resolveFleetRequestTimeoutMs(method, path, body, timeoutMs);
-      const isLightweight = LIGHTWEIGHT_REMOTE_ROUTES.test(path);
+      // The thread already carries its questions and conversation. Serializing the
+      // entire fleet on every chat poll can exhaust the node result budget.
+      const isLightweight = LIGHTWEIGHT_REMOTE_ROUTES.test(path)
+        || (method === 'GET' && /^\/fleet\/api\/threads\/[^/]+$/.test(path));
       const payload = {
         method,
         path,
@@ -665,6 +681,12 @@ export class RemoteFleetSupervisor {
       status = result.response?.status ?? null;
       responseBody = result.response?.body ?? null;
       if (status !== 200) throw new Error(result.response?.body?.error || 'Fleet request failed');
+      // Only a fresh successful state read from the selected worker counts.
+      // Cached state and a different computer answering during failover do not.
+      if (method === 'GET' && path === '/fleet/api/state' && activeNodeId === this.nodeId
+          && sequence === this.appliedSequence && this.questionsAuthoritative) {
+        this.runtime.tasks?.resumeFleetWaits?.(activeNodeId, pollStartedAt);
+      }
       return result.response.body;
     } catch (error) {
       const rawMsg = String(error?.message ?? '');
@@ -928,6 +950,29 @@ export class RemoteFleetSupervisor {
     return (await this.request('POST', '/fleet/api/handoff-files', input))?.file ?? null;
   }
 
+  async directiveDeliveryHold({ thread, queuedAt }) {
+    // POST stays on the authoritative node; GET can fail over to a peer
+    // whose directive ledger is different. Never accept a cached snapshot.
+    const result = await this.request('POST', '/fleet/api/delivery-hold',
+      { threadKey: thread.key, queuedAt }, { actor: 'owner' });
+    if (result?.hold !== null && !(typeof result?.hold === 'string' && result.hold.trim())) {
+      throw new Error('Fleet did not verify the delivery policy.');
+    }
+    return result.hold;
+  }
+
+  async recordOwnerDirectiveTurn(input, principal) {
+    if (!isOwnerPrincipal(principal)) return null;
+    return this.captureOwnerDirectiveTurn(input);
+  }
+
+  async captureOwnerDirectiveTurn(input) {
+    if (!hasOwnerDirectiveLanguage(input?.text)) return null;
+    const { threadKey, ...sourceInput } = input;
+    const body = { ...sourceInput, focusedThreadKey: sourceInput.focusedThreadKey ?? threadKey, at: sourceInput.at ?? Date.now() };
+    return (await this.request('POST', '/fleet/api/owner-directive', body, { actor: 'owner' }))?.receipt ?? null;
+  }
+
   async sendOwnerMessage(threadKey, message, { queue = undefined, images = null, idempotencyKey = null, files = null, exactThread = false } = {}) {
     // Text longer than a chat message crosses the link as a file, in chunks,
     // and the message becomes the same pointer the fleet computer would
@@ -1089,49 +1134,61 @@ export class RemoteFleetSupervisor {
     };
     let primaryRes = null;
     let primaryError = null;
-    try {
-      primaryRes = await this.request('GET', '/fleet/api/search', fetchOptions);
-    } catch (error) {
-      if (error.unsupportedRoute || error.status === 404) {
-        if (!this.questionsAuthoritative) await this.request('GET', '/fleet/api/state').catch(() => {});
-        if (this.questionsAuthoritative) this.state.lastError = null;
-        primaryRes = searchFleet(this.getState(), { natural: true, ...fetchOptions });
-      } else if (peerNodes.length === 0 || (error.reached && error.status === 400)) {
-        throw error;
-      } else {
-        primaryError = error;
+    const primaryPromise = (async () => {
+      try {
+        primaryRes = await this.request('GET', '/fleet/api/search', fetchOptions, { timeoutMs: 8000 });
+      } catch (error) {
+        if (error.unsupportedRoute || error.status === 404) {
+          if (!this.questionsAuthoritative) await this.request('GET', '/fleet/api/state').catch(() => {});
+          if (this.questionsAuthoritative) this.state.lastError = null;
+          primaryRes = searchFleet(this.getState(), { natural: true, ...fetchOptions });
+        } else if (peerNodes.length === 0 || (error.reached && error.status === 400)) {
+          throw error;
+        } else {
+          primaryError = error;
+        }
       }
-    }
+    })();
 
     if (peerNodes.length === 0) {
+      await primaryPromise;
       return {
         ...primaryRes,
         results: (primaryRes?.results ?? []).slice(0, limit)
       };
     }
 
+    // Fan out to peer nodes IN PARALLEL with the primary hub search using a
+    // bounded 3.5s budget so one slow/offline peer can never stall Command-K
+    // Deep Search for 28+ seconds.
     let peerResponded = false;
-    const peerLists = await Promise.all(peerNodes.slice(0, 4).map(async (peer) => {
+    const peerPromise = Promise.all(peerNodes.slice(0, 4).map(async (peer) => {
       try {
         const res = await this.runtime.nodeCapabilities.dispatch(
           peer.nodeId,
           'fleet-supervisor',
           'request',
           { method: 'GET', path: '/fleet/api/search', body: fetchOptions },
-          { timeoutMs: 28000 }
+          { timeoutMs: 3500 }
         );
         if (res?.response?.status === 200 && Array.isArray(res.response.body?.results)) {
           peerResponded = true;
           return res.response.body.scoredResults ?? res.response.body.results;
         }
-      } catch { /* fall through to state search for older node versions */ }
+        if (res?.response?.status !== 404 && !res?.unsupportedRoute) return [];
+      } catch (err) {
+        // Only fall back to /fleet/api/state for legacy nodes that don't expose
+        // /fleet/api/search — never burn another timeout when a peer already timed out.
+        const msg = String(err?.message ?? '');
+        if (/timeout|timed out|abort/i.test(msg)) return [];
+      }
       try {
         const stateRes = await this.runtime.nodeCapabilities.dispatch(
           peer.nodeId,
           'fleet-supervisor',
           'request',
           { method: 'GET', path: '/fleet/api/state' },
-          { timeoutMs: 6000 }
+          { timeoutMs: 2500 }
         );
         if (stateRes?.state) {
           peerResponded = true;
@@ -1141,6 +1198,8 @@ export class RemoteFleetSupervisor {
       } catch { /* peer offline or unreachable */ }
       return [];
     }));
+
+    const [, peerLists] = await Promise.all([primaryPromise, peerPromise]);
 
     if (primaryError && !peerResponded) {
       throw primaryError;
@@ -1942,6 +2001,19 @@ export class RemoteFleetSupervisor {
     if (options?.limit !== undefined && options.limit !== null) queryBody.limit = options.limit;
     if (typeof options?.before === 'string' && options.before.trim()) queryBody.before = options.before.trim();
     const hasQuery = Object.keys(queryBody).length > 0;
+    // The selected worker can answer an explicit conversation page without
+    // blocking on a full supervisor scan. Never route writes or decisions here.
+    const nodes = this.runtime?.nodeCapabilities;
+    if (threadKey.startsWith("coding:") && hasQuery && nodes?.readHistory) {
+      try {
+        const page = await nodes.readHistory(this.nodeId, { key: threadKey, ...queryBody });
+        if (page?.key === threadKey && page.conversation?.messages?.length) {
+          const row = this.state.snapshot?.threads?.find(t => t.key === threadKey);
+          const questions = (this.state.questions ?? []).filter(q => q.threadKey === threadKey || q.threadKeys?.includes(threadKey));
+          return { ...row, ...page, questions, scannedAt: this.state.snapshot?.at ?? null };
+        }
+      } catch { /* pre-upgrade worker or read outage: use the regular route */ }
+    }
     try {
       return (await (hasQuery ? this.request('GET', reqPath, queryBody) : this.request('GET', reqPath))).thread ?? null;
     } catch (error) {
@@ -1955,7 +2027,7 @@ export class RemoteFleetSupervisor {
           peer.nodeId,
           'fleet-supervisor',
           'request',
-          { method: 'GET', path: reqPath, ...(hasQuery ? { body: queryBody } : {}) },
+          { method: 'GET', path: reqPath, lightweight: true, ...(hasQuery ? { body: queryBody } : {}) },
           { timeoutMs: 15000 }
         );
         if (res?.response?.status === 200 && res.response.body?.thread) {

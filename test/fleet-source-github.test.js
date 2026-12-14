@@ -19,6 +19,21 @@ function codexThread(login = "chatgpt-codex-connector", isResolved = false) {
   return { isResolved, isOutdated: false, comments: { nodes: [{ author: { login } }] } };
 }
 
+test("a PR targeting another open PR tracks the parent even without a child commit", () => {
+  const pr = capturedResponse().data.r0.p6878;
+  const repository = { nameWithOwner: BBAPP, defaultBranchRef: { name: "main" } };
+  const parent = { number: 6877, headRefName: pr.baseRefName, headRepository: repository, repository, state: "OPEN" };
+  const read = (nodes, extra = {}) => normalizePr(BBAPP, {
+    ...pr, repository, parentBranch: { associatedPullRequests: { nodes } }, ...extra
+  }, config());
+  const child = read([parent]);
+  assert.equal(child.stackParent, BBAPP + "#6877");
+  assert.notEqual(child.fingerprint, read([]).fingerprint);
+  assert.notEqual(child.fingerprint, read([], { baseRefName: "main" }).fingerprint);
+  assert.ok(!read([{ ...parent, headRepository: { nameWithOwner: "fork/buildbetter" } }]).stackParent);
+  assert.ok(!read([{ ...parent, headRefName: "main" }], { baseRefName: "main" }).stackParent);
+});
+
 // Captured from one real `gh api graphql` call on 2026-09-26 (bodies shortened,
 // long URLs cut). Note GraphQL author logins carry no "[bot]" suffix.
 function capturedResponse() {

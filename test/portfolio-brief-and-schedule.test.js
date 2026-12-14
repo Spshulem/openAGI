@@ -23,6 +23,14 @@ import { AbiRuntime } from "../src/abi-runtime.js";
 import { MediaStore } from "../src/media-store.js";
 import { FileBackedAgentStore } from "../src/agent-store.js";
 
+test("recurring brief distinguishes an unknown project count from a measured zero", () => {
+  for (const cadence of ["morning", "midday", "evening"]) {
+    assert.doesNotMatch(buildChiefOfStaffBriefPrompt({ cadence }), /Total projects to reconcile: 0/);
+  }
+  assert.match(buildChiefOfStaffBriefPrompt({ summary: { totalProjects: 70 } }), /Total projects to reconcile: 70/);
+  assert.match(buildChiefOfStaffBriefPrompt({ totalProjects: 0 }), /Total projects to reconcile: 0/);
+});
+
 test("buildChiefOfStaffBriefPrompt enforces 4 human Chief-of-Staff sections, banned jargon, limit 100, visuals, and Hard Red Lines", () => {
   const prompt = buildChiefOfStaffBriefPrompt({
     cadence: "morning",
@@ -51,9 +59,8 @@ test("buildChiefOfStaffBriefPrompt enforces 4 human Chief-of-Staff sections, ban
   assert.match(prompt, /!\[Before:/);
   assert.match(prompt, /!\[After:/);
   assert.match(prompt, /\/api\/media\//);
-  assert.match(prompt, /fleet_screen/);
-  assert.match(prompt, /mode:\s*"website"/);
-  assert.match(prompt, /mode:\s*"publish_image"/);
+  assert.match(prompt, /Use only current fleet_portfolio decision records/);
+  assert.match(prompt, /preserve the original choices and consequences/);
   assert.match(prompt, /Hard Red Lines/i);
   assert.match(prompt, /10 pinned projects/);
   assert.match(prompt, /BuildBetter, OpenAGI, Paid Ads, AI-SEO/);
@@ -502,7 +509,7 @@ test("FleetSupervisor.postSupervisorChatUpdate supports up to 24,000 chars + med
   const nowMs = Date.parse("2026-12-10T18:00:00.000Z");
   const supervisor = new FleetSupervisor({
     dataDir: dir,
-    now: () => nowMs,
+    deps: { now: () => nowMs },
     runtime: {
       agentHost: { store: agentStore },
       events: { emit() {} }
@@ -546,4 +553,79 @@ test("FleetSupervisor.postSupervisorChatUpdate supports up to 24,000 chars + med
   assert.match(briefingSkill.instructions, /Evidence gap/i);
   assert.match(briefingSkill.instructions, /\/api\/media\//);
   assert.match(briefingSkill.instructions, /fleet_screen/);
+});
+
+test("morning brief reads archived request provenance, prefers the scheduled brief, and never triggers a run", async t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "morning-read-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const user = (requestId, scheduledJobId) => ({ role: "user", metadata: { requestId, scheduledJobId } });
+  const answer = (requestId, text, createdAt, extra = {}) => ({
+    role: "assistant", metadata: { requestId, ...extra }, content: text, createdAt
+  });
+  const archive = [user("scheduled", "portfolio-brief-morning")];
+  const messages = [
+    answer("scheduled", "Only partial portfolio data was available.", "2026-12-11T16:42:00Z"),
+    user("legacy", "job_2dd042106e9843bf"),
+    answer("legacy", "Worker copy", "2026-12-11T17:02:00Z"),
+    answer("manual", "Morning Portfolio Brief", "2026-12-12T17:10:00Z"),
+    user("failed", "portfolio-brief-morning"),
+    answer("failed", "Provider failure", "2026-12-12T17:20:00Z", { stoppedAtProviderFailure: "timeout" })
+  ];
+  const store = { getSession: () => ({ messages }), archivedMessages: () => archive };
+  const runtime = { agentHost: { store } };
+  const route = createFleetRoute({ supervisor: { dataDir: dir, runtime }, dataDir: dir });
+  const read = (method = "GET") => route(method, "/fleet/api/morning-brief", new URL("http://localhost/fleet/api/morning-brief"));
+  assert.deepEqual((await read()).body.brief, { text: messages[0].content, deliveredAt: Date.parse(messages[0].createdAt) / 1000 });
+  assert.equal((await read("POST")).status, 405);
+  messages.splice(0);
+  assert.deepEqual((await read()).body, { brief: null });
+  delete runtime.agentHost;
+  assert.equal((await read()).status, 503);
+});
+
+test("an installed morning brief reads a fresh portfolio instead of rewriting earlier chat", async () => {
+  const calls = [];
+  const delivered = [];
+  const runtime = {
+    agentHost: { handleMessage: async (input, options) => {
+      calls.push({ input, options });
+      return { reply: "Two owner decisions from the current portfolio." };
+    } },
+    deliverScheduledResult: async (job, result) => delivered.push({ job, result })
+  };
+  const job = { id: CANONICAL_BRIEF_JOB_IDS.morning, name: "Morning Portfolio Brief", task: "prompt",
+    dailyAt: "08:30", input: { prompt: "Summarize yesterday's brief.", createdBy: "owner", sessionId: "devices:supervisor:main" } };
+  await AbiRuntime.prototype.runScheduledPrompt.call(runtime, job);
+  assert.equal(calls[0].input.ephemeral, true);
+  assert.equal(calls[0].options.isolatedContext, true);
+  assert.deepEqual(calls[0].options.toolAllowlist, ["fleet_portfolio"]);
+  assert.match(calls[0].input.text, /Use only current fleet_portfolio decision records/);
+  assert.doesNotMatch(calls[0].input.text, /Summarize yesterday/);
+  assert.equal(delivered.length, 1);
+  assert.equal(delivered[0].job.id, job.id);
+
+  await AbiRuntime.prototype.runScheduledPrompt.call(runtime, {
+    ...job, id: "ordinary", name: "Personal Morning Brief", input: { prompt: "Read the personal calendar." }
+  });
+  assert.match(calls[1].input.text, /Read the personal calendar/);
+  assert.equal(calls[1].options.toolAllowlist, undefined);
+});
+
+test("the isolated scheduled result remains readable as the morning brief", async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "morning-delivery-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const store = new FileBackedAgentStore({ dir });
+  const runtime = { agentHost: { store }, noticeScheduledRun() {} };
+  const supervisor = new FleetSupervisor({ dataDir: dir, runtime, deps: { now: () => Date.parse("2026-12-13T16:30:00Z") } });
+  runtime.fleet = supervisor;
+  const job = { id: CANONICAL_BRIEF_JOB_IDS.morning, name: "Morning Portfolio Brief", input: {
+    sessionId: "devices:supervisor:main", project: "Portfolio Monitoring"
+  } };
+  await AbiRuntime.prototype.deliverScheduledResult.call(runtime, job, { reply: "Fresh decision evidence." });
+  const route = createFleetRoute({ supervisor, dataDir: dir });
+  const res = await route("GET", "/fleet/api/morning-brief", new URL("http://localhost/fleet/api/morning-brief"));
+  assert.match(res.body.brief.text, /Fresh decision evidence/);
+  const row = store.getSession("devices:supervisor:main").messages.at(-1);
+  assert.equal(row.metadata.scheduledJobId, job.id);
+  assert.equal(row.metadata.kind, "portfolio_brief");
 });

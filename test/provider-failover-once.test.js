@@ -49,6 +49,7 @@ test("auto-failover runs once per failure, not again after the mute expires", as
       executor: { deliver: async (a) => ({ status: "sent", route: a.route, detail: "ok" }), inFlight: () => [], whenIdle: async () => {} }
     }
   });
+  sup.store.savePreferences({ ...sup.store.preferences(), paseoFailoverOwner: "openagi" });
   const mapped = paseoThread(agent, "srv_x", entries, true);
   assert.equal(mapped.error?.kind, "usage-limit");
   assert.ok(!mapped.error?.resetAt, "no parsed reset time: the 12 h mute applies");

@@ -9,6 +9,8 @@ import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { createCodingRoute } from "../src/coding/routes.js";
+import { ownerPrincipal } from "../src/owner-authority.js";
 import { CodingStore } from "../src/coding/store.js";
 import { WriterLeaseManager } from "../src/coding/leases.js";
 import { CodingWriteRouter } from "../src/coding/write-router.js";
@@ -17,6 +19,39 @@ import { CodingApprovalStore } from "../src/coding/approvals.js";
 import { readWorktreeDiff } from "../src/coding/git-diff.js";
 import { failoverCodingChat } from "../src/coding/failover.js";
 import { PaseoStreamBridge } from "../src/coding/paseo-stream.js";
+
+test("a saved native PATCH takes effect while a different message owns the writer", async t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "openagi-control-edit-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const store = new CodingStore({ dataDir: path.join(root, "data") });
+  t.after(() => store.close());
+  const project = store.upsertProject({ name: "Queue" });
+  const { chatId } = store.createChat({ projectId: project.projectId, title: "Pending" });
+  let done, start;
+  const running = new Promise(resolve => { start = resolve; });
+  const busy = new Promise(resolve => { done = resolve; });
+  const captured = [], sent = [];
+  const queue = new CodingChatQueue({
+    dir: path.join(store.dir, "queues"),
+    writeRouter: { sendTurn: async item => { sent.push(item.requestId); start(); await busy; return { ok: true }; } },
+    captureControl: async item => { captured.push(item.text); return { controlOnly: true }; }
+  });
+  queue.enqueue(chatId, { text: "First item", requestId: "first" });
+  const drain = queue.drain(chatId);
+  await running;
+  try {
+    queue.enqueue(chatId, { text: "Pending", requestId: "second" });
+    const route = createCodingRoute({ store, chatQueue: queue });
+    const url = new URL("http://localhost/coding/api/chats/" + chatId + "/queue/second");
+    const text = "Do not act on coding:other.";
+    const result = await route("PATCH", url.pathname, url, async () => ({ text, expectedRevision: 1 }),
+      { actor: "owner", principal: ownerPrincipal("owner") });
+    assert.equal(result.status, 200);
+    assert.deepEqual(captured, [text]);
+    assert.equal(result.body.item.status, "cancelled");
+  } finally { done(); await drain; }
+  assert.deepEqual(sent, ["first"]);
+});
 
 test("AT-06: cross-device queue receipts, 90s edit lease, 409 revision_conflict & requestId idempotency", async (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "openagi-coding-at06-"));

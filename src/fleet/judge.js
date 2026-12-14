@@ -2,7 +2,7 @@
 // the chat and says what to do. Send one short message that names what is
 // still missing, wait (the agent already answered, or it waits on something
 // passive), or ask the owner (it needs a decision only the owner can make).
-// It runs codex exec through the owner's codex-lb, read-only, in a temp dir
+// It runs codex exec through ChatGPT or the configured provider, read-only, in a temp dir
 // that is also its HOME, with its shell, web search and other tools switched
 // off in its own Codex config (judgeCodexConfig), and only once codex itself
 // reports the shell off (fail closed). The model only returns a verdict; the
@@ -13,6 +13,19 @@ import os from "node:os";
 import path from "node:path";
 import { DEFAULTS, clampTailLines, clampText, isMainHealthCheck, parseEnvText, redactSecrets, runCommand } from "./contracts.js";
 import { fleetChildEnv, summariseExecFailure } from "./executor.js";
+import { DEFAULT_OPENAI_MODEL } from "../model-router.js";
+import { codexConfiguredModel } from "../cli-model-catalog.js";
+
+function planHome(config, env) {
+  const homeDir = config?.paths?.home || env.HOME || os.homedir();
+  const home = env.CODEX_HOME?.trim() || config?.paths?.codexHome || path.join(homeDir, ".codex");
+  return { homeDir, home };
+}
+
+export function planReviewModel(config, env) {
+  const { homeDir, home } = planHome(config, env);
+  return codexConfiguredModel({ homeDir, env: { CODEX_HOME: home, CODEX_CLI_MODEL: env.CODEX_CLI_MODEL } }) ?? DEFAULT_OPENAI_MODEL;
+}
 
 export const JUDGE_ACTIONS = Object.freeze(["send", "wait", "ask-owner"]);
 // Automatic nudges the judge reads first: every playbook that goes to a
@@ -450,7 +463,7 @@ function keyScrubber(secret) {
   };
 }
 
-// One tool-free codex exec through the owner's codex-lb, shared by the
+// One tool-free codex exec through the owner's selected route, shared by the
 // nudge judge and the needs-you review: read-only, in a temp dir that is also
 // its HOME, with a minimal Codex home (judgeCodexConfig), and only once codex
 // itself reports the shell, the other tools and every MCP server off (fail
@@ -460,6 +473,7 @@ function keyScrubber(secret) {
 // an argument. tempPrefix names the call's temp dir.
 export function createLockedCodexExec({ config, run = runCommand, env = process.env, now = Date.now, tempPrefix = "openagi-judge-" } = {}) {
   const bin = config?.bins?.codex ?? "codex";
+  const planOnly = env?.OPENAGI_DIRECT_CODEX_CHATGPT_ONLY === "1";
   // The binary the last good lockdown read was for, and when.
   let lockedDown = null;
 
@@ -486,8 +500,12 @@ export function createLockedCodexExec({ config, run = runCommand, env = process.
   // The minimal Codex home, written once per call into the call's temp dir.
   const codexHome = (dir) => {
     let text = "";
-    try { text = fs.readFileSync(path.join(config?.paths?.codexHome ?? path.join(os.homedir(), ".codex"), "config.toml"), "utf8"); } catch { /* checked below */ }
-    const minimal = judgeCodexConfig(text);
+    if (!planOnly) {
+      try { text = fs.readFileSync(path.join(config?.paths?.codexHome ?? path.join(os.homedir(), ".codex"), "config.toml"), "utf8"); } catch { /* checked below */ }
+    }
+    const minimal = planOnly
+      ? ['model_provider = "openai"', 'web_search = "disabled"', "[features]", ...JUDGE_FEATURES_OFF.map(name => `${name} = false`)].join("\n")
+      : judgeCodexConfig(text);
     if (!minimal) throw new Error("no model provider in the Codex config");
     const home = path.join(dir, "codex-home");
     fs.mkdirSync(home, { recursive: true });
@@ -570,7 +588,7 @@ export function createLockedCodexExec({ config, run = runCommand, env = process.
   }
 
   return async function exec({ prompt, schema, model, timeoutMs, stdin = false }) {
-    const key = lbKey();
+    const key = planOnly ? null : lbKey();
     const scrub = keyScrubber(key);
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), tempPrefix));
     try {
@@ -583,7 +601,24 @@ export function createLockedCodexExec({ config, run = runCommand, env = process.
       let lockdownMs;
       try { lockdownMs = await checkLockdown(options); } catch (error) { throw new Error(scrub(error?.message ?? String(error))); }
       const execMs = Math.max(1_000, timeoutMs - lockdownMs);
-      const args = ["exec", "--ephemeral", "--skip-git-repo-check", "-s", "read-only", "-m", model, "--output-schema", schemaPath, "-o", outPath, stdin ? "-" : prompt];
+      // Authenticate in place. Ignore the user's provider and MCP configuration,
+      // applying the same restrictions we verified in the disposable probe home.
+      const flags = [];
+      if (planOnly) {
+        const { codexCredentialStore, verifyCodexCliStatus } = await import("../cli-subscription-providers.js");
+        const { homeDir, home } = planHome(config, env);
+        options.env.CODEX_HOME = home;
+        const login = await verifyCodexCliStatus({ env: options.env, homeDir, binary: resolveBin(options.env.PATH) });
+        if (!login.available) throw new Error("OpenAGI review requires Codex signed in with ChatGPT");
+        flags.push("--ignore-user-config");
+        for (const value of [
+          'model_provider="openai"', 'forced_login_method="chatgpt"',
+          `cli_auth_credentials_store="${codexCredentialStore(home)}"`,
+          'web_search="disabled"', 'mcp_servers={}', 'approval_policy="never"',
+          ...JUDGE_FEATURES_OFF.map(name => `features.${name}=false`)
+        ]) flags.push("-c", value);
+      }
+      const args = ["exec", ...flags, "--ephemeral", "--skip-git-repo-check", "-s", "read-only", "-m", model, "--output-schema", schemaPath, "-o", outPath, stdin ? "-" : prompt];
       let result;
       try {
         // No input closes stdin, which codex exec needs with a prompt argument.
@@ -613,7 +648,8 @@ export function createLockedCodexExec({ config, run = runCommand, env = process.
 export function createNudgeJudge({ config, run = runCommand, env = process.env, now = Date.now,
   schema = JUDGE_SCHEMA, promptFor = buildJudgePrompt, validate = validateVerdict } = {}) {
   const settings = config?.judge ?? {};
-  const model = String(settings.model ?? "").trim();
+  const planOnly = env?.OPENAGI_DIRECT_CODEX_CHATGPT_ONLY === "1";
+  const model = planOnly ? planReviewModel(config, env) : String(settings.model ?? "").trim();
   const enabled = Boolean(settings.enabled) && Boolean(model);
   const timeoutMs = settings.timeoutMs ?? DEFAULT_JUDGE_TIMEOUT_MS;
   const limits = { ...DEFAULTS, ...(config?.limits ?? {}) };
@@ -624,7 +660,7 @@ export function createNudgeJudge({ config, run = runCommand, env = process.env, 
     if (!enabled) throw new Error("judge off");
     const limitMs = Math.min(timeoutMs, Number.isFinite(input?.timeoutMs) ? input.timeoutMs : Infinity);
     let parsed;
-    if (settings.provider === "claude") {
+    if (!planOnly && settings.provider === "claude") {
       // Lazy import avoids the review module's Codex-helper dependency cycle.
       const { createClaudeReview } = await import("./review.js");
       const review = createClaudeReview({ config: { ...config, review: { ...config.review, timeoutMs: limitMs } }, run, env, model });

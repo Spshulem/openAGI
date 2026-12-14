@@ -1666,7 +1666,7 @@ test("a grouped resume starts no member past the caller's deadline: the rest are
   const result = await supervisor.answerQuestion(group.id, "added", { deadlineAt: Date.now() + DEADLINE_MARGIN_MS + 30 });
   assert.equal(delivered.length, 1, "no member started after the deadline");
   assert.equal(result.delivery.status, "blocked");
-  assert.equal(result.delivery.detail, "1 resumed, 0 not reachable, 2 not sent (out of time); open the thread and retry if needed");
+  assert.equal(result.delivery.detail, "1 resume request accepted, 0 not reachable, 2 not sent (out of time); open the thread and retry if needed");
   assert.equal(result.question.status, "open", "still actionable");
 });
 
@@ -1957,6 +1957,25 @@ test("a ready question stays open while its thread's state flickers, and closes 
   assert.deepEqual(supervisor.getState().questions, []);
   assert.equal(supervisor.store.question(ready.id).resolveReason, "#7 merged");
   assert.deepEqual(calls, [["resolve", "out_1", "resolved", "dismissed"]]);
+});
+
+test("a newly discovered parent retires a stale ready card without approving or completing the child", async t => {
+  let now = NOW;
+  let pr = makePr({ ci: { state: "SUCCESS", failing: [], pending: [] }, unresolvedThreads: 0, mergeState: "CLEAN" });
+  const { supervisor } = fixture(t, { now: () => now, deps: { fetchPrStates: async () => new Map([["acme/app#7", pr]]) } });
+  await supervisor.tick();
+  const [ready] = supervisor.getState().questions;
+  assert.equal(ready.kind, "ready");
+  pr = { ...pr, baseRef: "release/candidate", stackParent: "acme/app#5" };
+  now += 20 * MIN;
+  await supervisor.tick();
+  assert.equal(supervisor.getState().questions.length, 0);
+  assert.match(supervisor.store.question(ready.id).resolveReason, /#5/);
+  assert.ok(!supervisor.store.question(ready.id).answer);
+  pr = { ...pr, baseRef: "main", stackParent: null };
+  now += 20 * MIN;
+  await supervisor.tick();
+  assert.equal(supervisor.getState().questions.filter(q => q.kind === "ready").length, 1, "retargeting restores normal review");
 });
 
 test("a ready question closes once the PR head moves past the asked head", async (t) => {

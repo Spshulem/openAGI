@@ -1,437 +1,579 @@
 #!/usr/bin/env sh
-# OpenAGI one-line installer for Linux SBCs and servers.
-#
-# Detects OS + architecture and chooses the cleanest install path:
-#   - If Docker is present → docker compose with persistent volume
-#   - Else on Debian/Ubuntu/Raspberry Pi OS / Armbian → install Node + clone + systemd
-#   - Else → print manual steps
-#
-# Use:
-#   curl -fsSL https://raw.githubusercontent.com/Spshulem/openAGI/main/scripts/install.sh | sh
-#
-# Or with options:
-#   curl -fsSL https://raw.githubusercontent.com/Spshulem/openAGI/main/scripts/install.sh | OPENAGI_FORCE=docker sh
-#
-# After installing, it OFFERS (never assumes) to hand setup to a coding agent:
-# scripts/setup-agent.sh installs the versioned skills/openagi-setup skill for
-# Claude Code or Codex and can open that agent with the setup context. Default
-# answer is no; without a terminal nothing is installed and the manual steps
-# are printed. Control it with:
-#   OPENAGI_AGENT_SETUP=skip        don't offer at all
-#   OPENAGI_AGENT=claude|codex|manual  preselect (still asks before installing)
-#   OPENAGI_NONINTERACTIVE=1        never prompt; print the manual path
-#
-# Tested on: Raspberry Pi OS (bookworm), Ubuntu 22.04+, Debian 12, Armbian, pamir.ai box.
+# Download this script from the OpenAGI repository and inspect it before use.
 set -eu
+umask 077
 
-REPO="${OPENAGI_REPO:-https://github.com/Spshulem/openAGI.git}"
-INSTALL_DIR="${OPENAGI_INSTALL_DIR:-/opt/openagi}"
-MODE="${OPENAGI_FORCE:-auto}"
+RELEASES=https://github.com/Spshulem/openAGI/releases
+ACTION=install
+MODE=${OPENAGI_FORCE:-auto}
+LAUNCH=none
+TAG=${OPENAGI_VERSION:-}
+DRY_RUN=0
+DATA_DIR=${OPENAGI_DATA_DIR:-"$HOME/.openagi"}
+INSTALL_DIR=${OPENAGI_INSTALL_DIR:-}
+DOCKER_VOLUME=
+LEGACY_DOCKER_DIR=${OPENAGI_LEGACY_DOCKER_DIR:-/opt/openagi}
+STAGE=
+MOUNT=
+LOCK=
+OLD_APP=
+APP_PATH=
+UNIT_STAGE=
 
-# Container image. Published to GHCR by .github/workflows/docker.yml, which
-# pushes ghcr.io/${GITHUB_REPOSITORY,,} — lowercased, so Spshulem/openAGI
-# becomes spshulem/openagi. There is NO official Docker Hub image; the
-# openagi/openagi namespace this script used to point at is unclaimed, so that
-# install was both broken and a namespace-squat waiting to happen.
-IMAGE_REPO="${OPENAGI_IMAGE_REPO:-ghcr.io/spshulem/openagi}"
-# Fallback when the GitHub API is unreachable. Bumped by the release process.
-DEFAULT_IMAGE_TAG="v0.0.10"
+say() { printf '%s\n' "$*"; }
+fail() { say "OpenAGI: $*" >&2; exit 1; }
+need() { command -v "$1" >/dev/null 2>&1 || fail "Required command is missing: $1"; }
+cleanup() {
+  keep_stage=0
+  if [ -n "$OLD_APP" ] && [ ! -e "$APP_PATH" ] && ! mv "$OLD_APP" "$APP_PATH"; then
+    say "The previous application is still at $OLD_APP." >&2
+    keep_stage=1
+  fi
+  if [ -n "$MOUNT" ] && ! hdiutil detach "$MOUNT" -quiet >/dev/null 2>&1; then
+    say "Could not detach the downloaded disk image at $MOUNT." >&2
+    keep_stage=1
+  fi
+  if [ -n "$STAGE" ] && [ "$keep_stage" = 0 ]; then rm -rf "$STAGE"; fi
+  if [ -n "$UNIT_STAGE" ]; then rm -f "$UNIT_STAGE"; fi
+  if [ -n "$LOCK" ]; then rmdir "$LOCK" || true; fi
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
-# Resolve a CONCRETE version tag, never :latest. The compose file this writes is
-# what scripts/update.sh later runs `docker compose pull` against, unattended —
-# a floating tag there means new code lands on the box without anyone deciding
-# to. Pinning makes that pull a no-op until the pin is bumped on purpose.
-resolve_image_tag() {
-  if [ -n "${OPENAGI_IMAGE_TAG:-}" ]; then
-    printf '%s' "${OPENAGI_IMAGE_TAG}"
+usage() {
+  cat <<'HELP'
+Usage: sh install.sh [install|upgrade] [--mode portable|mac|docker]
+                     [--launch none|web|service|desktop] [--version vX.Y.Z]
+                     [--install-dir PATH] [--data-dir PATH] [--dry-run]
+                     [--docker-volume EXISTING_NAME]
+Linux defaults to the verified portable runtime; macOS defaults to the signed
+desktop app. Nothing starts unless requested. Linux service mode uses your
+systemd user session. Windows users can use the verified portable ZIP.
+HELP
+}
+
+case "${1:-}" in install|upgrade) ACTION=$1; shift ;; esac
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --mode) [ "$#" -ge 2 ] || fail "$1 needs a value"; MODE=$2; shift ;;
+    --launch) [ "$#" -ge 2 ] || fail "$1 needs a value"; LAUNCH=$2; shift ;;
+    --version) [ "$#" -ge 2 ] || fail "$1 needs a value"; TAG=$2; shift ;;
+    --install-dir) [ "$#" -ge 2 ] || fail "$1 needs a value"; INSTALL_DIR=$2; shift ;;
+    --data-dir) [ "$#" -ge 2 ] || fail "$1 needs a value"; DATA_DIR=$2; shift ;;
+    --docker-volume) [ "$#" -ge 2 ] && [ -n "$2" ] || fail "$1 needs a value"; DOCKER_VOLUME=$2; shift ;;
+    --dry-run) DRY_RUN=1 ;;
+    -h|--help) usage; exit 0 ;;
+    *) fail "Unknown argument: $1 (see --help)" ;;
+  esac
+  shift
+done
+
+OS=$(uname -s)
+case "$(uname -m)" in
+  x86_64|amd64) ARCH=x64 ;;
+  aarch64|arm64) ARCH=arm64 ;;
+  *) ARCH=unsupported ;;
+esac
+if [ "$OS" = Darwin ] && [ "$ARCH" = x64 ] && [ "$(sysctl -n hw.optional.arm64 2>/dev/null || true)" = 1 ]; then
+  ARCH=arm64  # Terminal may be running under Rosetta.
+fi
+if [ "$MODE" = auto ]; then
+  case "$OS" in
+    Darwin) MODE=mac ;;
+    Linux) MODE=portable ;;
+    *) fail "Use the Windows ZIP or a source install: $RELEASES/latest" ;;
+  esac
+fi
+if [ "$MODE" = mac ] && [ "$OS" = Darwin ] && [ "$ARCH" != arm64 ]; then
+  fail "The signed desktop release requires Apple Silicon. Run the source runtime with Node.js 22+."
+fi
+case "$MODE:$OS:$ARCH:$LAUNCH" in
+  portable:Linux:x64:none|portable:Linux:arm64:none|portable:Linux:x64:web|portable:Linux:arm64:web|portable:Linux:x64:service|portable:Linux:arm64:service)
+    INSTALL_DIR=${INSTALL_DIR:-"${XDG_DATA_HOME:-"$HOME/.local/share"}/openagi"} ;;
+  mac:Darwin:arm64:none|mac:Darwin:arm64:desktop)
+    INSTALL_DIR=${INSTALL_DIR:-"$HOME/Applications"}
+    [ "$DATA_DIR" = "$HOME/.openagi" ] || fail "The Mac app uses $HOME/.openagi. Use the source runtime for a custom data directory." ;;
+  docker:Linux:x64:none|docker:Linux:arm64:none|docker:Linux:x64:service|docker:Linux:arm64:service)
+    INSTALL_DIR=${INSTALL_DIR:-"${XDG_DATA_HOME:-"$HOME/.local/share"}/openagi/docker"}
+    case "$LEGACY_DOCKER_DIR" in /*) ;; *) fail "The legacy Docker directory must be absolute." ;; esac
+    [ "$DATA_DIR" = "$HOME/.openagi" ] || fail "Docker uses its named volume. Use portable mode for a host data directory." ;;
+  systemd:*) fail "Use --mode portable --launch service for a current-user service." ;;
+  source:*) fail "For a source checkout, use npm ci --ignore-scripts and npm run serve." ;;
+  *) fail "Unsupported combination: $MODE on $OS/$ARCH with --launch $LAUNCH (see --help)." ;;
+esac
+if [ -n "$DOCKER_VOLUME" ]; then
+  [ "$MODE" = docker ] || fail "--docker-volume is only available in Docker mode."
+  case "$DOCKER_VOLUME" in
+    [!A-Za-z0-9]*|*[!A-Za-z0-9_.-]*) fail "Invalid Docker volume name." ;;
+  esac
+fi
+
+# Environment/configuration is never sourced as shell code. Use the same port
+# precedence as the runtime, with the canonical state file and no cwd .env.
+if [ "$MODE" = portable ]; then
+  case "$DATA_DIR" in /*) ;; *) fail "The data directory must be absolute." ;; esac
+  config_port=$(awk -F= '/^[[:space:]]*PORT[[:space:]]*=/ {
+    v=substr($0,index($0,"=")+1); gsub(/^[[:space:]"\047]+|[[:space:]"\047]+$/, "", v);
+    print v; exit
+  }' "$DATA_DIR/.env" 2>/dev/null || true)
+  WEB_PORT=${PORT:-${config_port:-43210}}
+else
+  WEB_PORT=43210
+fi
+case "$WEB_PORT" in ''|*[!0-9]*) fail "Invalid port; use a value from 1 to 65535." ;; esac
+[ "${#WEB_PORT}" -le 5 ] && [ "$WEB_PORT" -ge 1 ] && [ "$WEB_PORT" -le 65535 ] || fail "Invalid port; use a value from 1 to 65535."
+WEB_ORIGIN="http://127.0.0.1:$WEB_PORT"
+
+case "$INSTALL_DIR" in /*) ;; *) fail "The install directory must be absolute." ;; esac
+# Disallow control bytes before embedding a path in a service unit.
+if printf '%s\n' "$INSTALL_DIR" "$DATA_DIR" "${PATH:-}" | LC_ALL=C grep -q '[[:cntrl:]]' ||
+    [ "$(printf '%s\n' "$INSTALL_DIR" "$DATA_DIR" "${PATH:-}" | wc -l)" -ne 3 ]; then
+  fail "Install paths, state paths and PATH must not contain control characters."
+fi
+
+valid_tag() {
+  [ "$(printf '%s\n' "$1" | wc -l)" -eq 1 ] &&
+    printf '%s\n' "$1" | grep -Eq '^v(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})$'
+}
+if [ "$MODE" = docker ] && [ -z "$TAG" ]; then TAG=${OPENAGI_IMAGE_TAG:-}; fi
+if [ -n "$TAG" ]; then valid_tag "$TAG" || fail "Use a concrete stable version such as v0.0.151."; fi
+if [ "$DRY_RUN" = 1 ]; then
+  say "$ACTION: $MODE (${TAG:-latest published stable release}) on $OS/$ARCH"
+  say "Install: $INSTALL_DIR"
+  if [ "$MODE" = docker ]; then
+    say "State: ${DOCKER_VOLUME:-existing OpenAGI volume if unambiguous, otherwise openagi-data on a fresh install}"
+  else
+    say "State: $DATA_DIR (reused in place)"
+  fi
+  say "Launch: $LAUNCH"
+  say "Supervisor: $WEB_ORIGIN/fleet"
+  exit 0
+fi
+
+[ "$(id -u)" -ne 0 ] || [ "$MODE" = docker ] || fail "Run as the normal OS user who owns your coding sessions, without sudo."
+need curl
+download() { curl -q --fail --silent --show-error --location --proto '=https' --connect-timeout 15 --max-time 240 "$@"; }
+check_idle_port() {
+  if curl -q --silent --noproxy '*' --max-time 2 --output /dev/null "$WEB_ORIGIN/health"; then
+    fail "Port $WEB_PORT is already in use. Use $WEB_ORIGIN/fleet or stop its owner before continuing."
+  else
+    curl_status=$?
+    [ "$curl_status" = 7 ] || fail "Could not confirm port $WEB_PORT is free. Check the running service first."
+  fi
+}
+check_desktop_port() {
+  # The app can adopt an external OpenAGI daemon. A generic /health response
+  # does not identify OpenAGI; use its public service identity and require 200.
+  if reply=$(curl -q --silent --noproxy '*' --max-time 2 --max-filesize 4096 \
+      --write-out '\n%{http_code}' "$WEB_ORIGIN/health?client=g2"); then
+    if printf '%s\n' "$reply" | awk '
+      NR > 1 { body = body " " status }
+      { sub(/\r$/, ""); status = $0 }
+      END {
+        exit !(NR >= 2 && status == "200" &&
+          body ~ /^[[:space:]]*\{[[:space:]]*"service"[[:space:]]*:[[:space:]]*"openagi"[[:space:]]*,[[:space:]]*"pairing"[[:space:]]*:[[:space:]]*"even_g2"[[:space:]]*,[[:space:]]*"role"[[:space:]]*:[[:space:]]*"(main|node)"[[:space:]]*\}[[:space:]]*$/)
+      }'; then
+      say "The desktop app can use the existing OpenAGI daemon at $WEB_ORIGIN."
+      return 0
+    fi
+  elif [ "$?" = 7 ]; then
     return 0
   fi
-  tag="$(curl -fsSL "https://api.github.com/repos/Spshulem/openAGI/releases/latest" 2>/dev/null \
-    | grep -oE '"tag_name":[[:space:]]*"[^"]+"' | head -1 | sed -E 's/.*"([^"]+)"[[:space:]]*$/\1/')"
-  case "${tag}" in
-    v[0-9]*) printf '%s' "${tag}" ;;
-    *) printf '%s' "${DEFAULT_IMAGE_TAG}" ;;
-  esac
+  fail "Port $WEB_PORT is not a healthy OpenAGI daemon. Check the process using that port before opening the app."
 }
-
-# Set by whichever install path actually ran, so the closing summary can tell
-# the truth about where things are (set -u is on — these must exist).
-INSTALLED_MODE=""
-AUTH_TOKEN=""
-COMPOSE_PATH=""
-TMP_COMPOSE=""
-
-# 256 bits of CSPRNG output, hex so it is safe unquoted in YAML, shell and URLs.
-gen_token() {
-  if command -v openssl >/dev/null 2>&1; then
-    openssl rand -hex 32
-  elif [ -r /dev/urandom ] && command -v od >/dev/null 2>&1; then
-    od -An -tx1 -N32 /dev/urandom | tr -d ' \n'
-  elif command -v node >/dev/null 2>&1; then
-    node -e 'process.stdout.write(require("crypto").randomBytes(32).toString("hex"))'
-  else
-    return 1
-  fi
-}
-
-color_green() { printf '\033[1;32m%s\033[0m\n' "$1"; }
-color_yellow() { printf '\033[1;33m%s\033[0m\n' "$1"; }
-color_red() { printf '\033[1;31m%s\033[0m\n' "$1" >&2; }
-
-need_sudo() {
-  if [ "$(id -u)" -ne 0 ]; then
-    if command -v sudo >/dev/null 2>&1; then
-      sudo "$@"
-    else
-      color_red "This step needs root and 'sudo' is not available. Re-run as root."
-      exit 1
+wait_for_service() {
+  attempt=0
+  while [ "$attempt" -lt 20 ]; do
+    if health=$(curl -q --silent --fail --noproxy '*' --max-time 1 "$WEB_ORIGIN/health?client=g2") &&
+        printf '%s\n' "$health" | grep -Eq '"service"[[:space:]]*:[[:space:]]*"openagi"'; then
+      return 0
     fi
-  else
-    "$@"
-  fi
+    attempt=$((attempt + 1))
+    sleep 1
+  done
+  fail "The user service did not become healthy. Check: journalctl --user -u openagi.service -n 50"
+}
+if [ -z "$TAG" ]; then
+  redirected=$(download --output /dev/null --write-out '%{url_effective}' "$RELEASES/latest") || fail "Could not find the latest GitHub release. Try again or pass --version."
+  case "$redirected" in "$RELEASES/tag/"*) TAG=${redirected#"$RELEASES/tag/"} ;; esac
+  valid_tag "$TAG" || fail "GitHub did not resolve to a stable OpenAGI release. Pass --version."
+fi
+ASSETS="$RELEASES/download/$TAG"
+version_compare() {
+  awk -v a="${1#v}" -v b="${2#v}" 'BEGIN {
+    split(a,x,"."); split(b,y,".");
+    for (i=1; i<=3; i++) { if (x[i]+0<y[i]+0) {print -1; exit}; if (x[i]+0>y[i]+0) {print 1; exit} }
+    print 0
+  }'
+}
+check_version() {
+  valid_tag "$1" || fail "Could not identify the installed version."
+  [ "$(version_compare "$TAG" "$1")" != -1 ] || fail "Refusing to downgrade $1 to $TAG."
 }
 
-detect_arch() {
-  arch="$(uname -m)"
-  case "$arch" in
-    x86_64|amd64) echo amd64 ;;
-    aarch64|arm64) echo arm64 ;;
-    armv7l) echo armv7 ;;
-    *) echo "$arch" ;;
-  esac
+lock_install() {
+  mkdir -p "$INSTALL_DIR"
+  lock_path="$INSTALL_DIR/.openagi-install.lock"
+  mkdir "$lock_path" 2>/dev/null || fail "Another installer is using $INSTALL_DIR (lock: $lock_path)."
+  LOCK=$lock_path
+  STAGE=$(mktemp -d "$INSTALL_DIR/.openagi-stage.XXXXXXXX")
 }
 
-ip_for_user() {
-  if command -v hostname >/dev/null 2>&1; then
-    hostname -I 2>/dev/null | awk '{print $1}' || true
-  else
-    ip addr 2>/dev/null | awk '/inet /{print $2}' | head -1 | cut -d/ -f1
+# systemd has its own string and percent expansion, separate from shell quoting.
+unit_quote() { printf '"%s"' "$(printf '%s' "$1" | sed 's/[\\"]/\\&/g; s/%/%%/g')"; }
+shell_quote() { printf "'%s'" "$(printf '%s' "$1" | sed "s/'/'\\\\''/g")"; }
+service_path() { printf '%s/systemd/user/openagi.service' "${XDG_CONFIG_HOME:-"$HOME/.config"}"; }
+prepare_unit() {
+  UNIT=$(service_path)
+  case "$UNIT" in /*) ;; *) fail "The user systemd configuration directory must be absolute." ;; esac
+  expected="$STAGE/openagi.service"
+  {
+    say '[Unit]'
+    say 'Description=OpenAGI (current user)'
+    say 'After=network-online.target'
+    say '[Service]'
+    # WorkingDirectory takes a literal path; unlike ExecStart and Environment
+    # it does not strip quotes. Escape only the unit's percent specifiers.
+    say "WorkingDirectory=$(printf '%s' "$INSTALL_DIR/runtime" | sed 's/%/%%/g')"
+    say "Environment=$(unit_quote "OPENAGI_DATA_DIR=$DATA_DIR")"
+    say "Environment=$(unit_quote "PATH=$PATH")"
+    say "ExecStart=:$(unit_quote "$INSTALL_DIR/runtime/node/node") $(unit_quote "$INSTALL_DIR/runtime/bin/openagi.js") serve --host 127.0.0.1 --port $WEB_PORT"
+    say 'Restart=always'
+    say 'RestartSec=5s'
+    say 'UMask=0077'
+    say '[Install]'
+    say 'WantedBy=default.target'
+  } > "$expected"
+  preflight_unit
+  if [ ! -e "$UNIT" ]; then
+    mkdir -p "$(dirname "$UNIT")"
+    # Stage beside the destination before switching to another release. This
+    # also checks that the installer can actually write to the user's unit dir.
+    UNIT_STAGE=$(mktemp "$(dirname "$UNIT")/.openagi.service.XXXXXXXX") ||
+      fail "Could not stage the user service at $UNIT."
+    cp "$expected" "$UNIT_STAGE"
   fi
 }
-
-install_via_mac_dmg() {
-  color_green "▶ Installing OpenAGI for macOS"
-  if [ "$(uname -s)" != "Darwin" ]; then
-    color_red "install_via_mac_dmg only runs on macOS."
-    return 1
+without_unit_path() {
+  # Ignore exactly the PATH assignment our earlier installer generated.
+  # Everything else (including the state dir and the launch command) must
+  # still match; preserve the original PATH rather than taking this shell's.
+  awk '
+    /^Environment="PATH=([^"\\]|\\["\\])*"$/ { count++; next }
+    { print }
+    END { if (count != 1) exit 1 }
+  ' "$1"
+}
+preflight_unit() {
+  fragment=$(systemctl --user show -p FragmentPath --value openagi.service) ||
+    fail "Could not verify the user unit that owns openagi.service."
+  if [ -n "$fragment" ] && { [ ! -f "$UNIT" ] || [ "$(realpath -m -- "$fragment")" != "$(realpath -m -- "$UNIT")" ]; }; then
+    fail "Another user unit owns openagi.service. Use its existing installation."
   fi
-
-  # Pull the latest signed .dmg from the GitHub Release.
-  color_yellow "▶ Resolving latest release"
-  RELEASE_JSON="$(curl -fsSL "https://api.github.com/repos/Spshulem/openAGI/releases/latest" || true)"
-  if [ -z "$RELEASE_JSON" ]; then
-    color_red "Couldn't reach GitHub API. Check your network and try again."
-    return 1
+  dropins=$(systemctl --user show -p DropInPaths --value openagi.service) ||
+    fail "Could not verify overrides for openagi.service."
+  [ -z "$dropins" ] || fail "openagi.service has user or system overrides. Use its existing installation."
+  if [ -e "$UNIT" ] || [ -L "$UNIT" ]; then
+    [ -f "$UNIT" ] && [ ! -L "$UNIT" ] &&
+      without_unit_path "$UNIT" > "$STAGE/actual-unit" &&
+      without_unit_path "$expected" > "$STAGE/expected-unit" &&
+      cmp -s "$STAGE/actual-unit" "$STAGE/expected-unit" ||
+      fail "An existing user unit differs at $UNIT. Leave it in place and upgrade using its owning install."
   fi
-
-  DMG_URL="$(printf '%s' "$RELEASE_JSON" | grep -oE '"browser_download_url":[[:space:]]*"[^"]*\.dmg"' | head -1 | sed -E 's/.*"(https[^"]+\.dmg)".*/\1/')"
-  if [ -z "$DMG_URL" ]; then
-    color_yellow "No .dmg in the latest release yet. Falling back to source build."
-    color_yellow "Run:  git clone $REPO && cd openAGI && npm install && ./scripts/build-mac-app.sh"
-    return 1
-  fi
-
-  TMP="$(mktemp -d)"
-  DMG="$TMP/OpenAGI.dmg"
-  color_yellow "▶ Downloading $(basename "$DMG_URL")"
-  curl -fL --progress-bar -o "$DMG" "$DMG_URL"
-
-  color_yellow "▶ Verifying signature + notarization"
-  # Strict: refuse to install a DMG that Gatekeeper can't validate.
-  # Override only with OPENAGI_TRUST_UNSIGNED=1 (e.g. for ad-hoc-signed
-  # local builds you've sideloaded into a dummy release).
-  if ! spctl --assess --type install "$DMG" >/dev/null 2>&1; then
-    if [ "${OPENAGI_TRUST_UNSIGNED:-0}" != "1" ]; then
-      color_red "  ✗ Gatekeeper rejected the DMG (not signed + notarized by a Developer ID we trust)."
-      color_red "  This DMG was downloaded from $DMG_URL"
-      color_red "  Refusing to install. To override (only do this if you know what you're doing):"
-      color_red "    curl -fsSL openagi.sh | OPENAGI_TRUST_UNSIGNED=1 sh"
-      rm -rf "$TMP"
-      return 1
+}
+write_unit() {
+  preflight_unit
+  if [ ! -e "$UNIT" ]; then
+    # Keep the final installation on the same filesystem even when XDG paths differ.
+    if [ -z "$UNIT_STAGE" ] || ! ln "$UNIT_STAGE" "$UNIT"; then
+      fail "Could not install the user service at $UNIT."
     fi
-    color_yellow "  ⚠ spctl rejected the DMG, continuing anyway because OPENAGI_TRUST_UNSIGNED=1"
+    rm -f "$UNIT_STAGE"
+    UNIT_STAGE=
   fi
+  systemctl --user daemon-reload
+  systemctl --user enable --now openagi.service
+}
 
-  color_yellow "▶ Mounting"
-  MOUNT_OUT="$(hdiutil attach -nobrowse -readonly "$DMG")"
-  MOUNT_PATH="$(printf '%s' "$MOUNT_OUT" | tail -1 | awk -F'\t' '{print $NF}')"
-  if [ ! -d "$MOUNT_PATH" ]; then
-    color_red "Mount failed. DMG saved at $DMG."
-    return 1
+install_portable() {
+  need realpath
+  INSTALL_DIR=$(realpath -m -- "$INSTALL_DIR")
+  DATA_DIR=$(realpath -m -- "$DATA_DIR")
+  case "$DATA_DIR/" in "$INSTALL_DIR/runtime/"*|"$INSTALL_DIR/releases/"*) fail "Keep the state directory outside the runtime and release folders." ;; esac
+  case "$INSTALL_DIR/" in "$DATA_DIR/"*) fail "Keep the install directory outside the state directory." ;; esac
+  if [ "$LAUNCH" = service ]; then
+    need systemctl
+    systemctl --user show-environment >/dev/null || fail "No systemd user session. Use --launch web or start it after you sign in."
   fi
-
-  APP_SOURCE="$MOUNT_PATH/OpenAGI.app"
-  if [ ! -d "$APP_SOURCE" ]; then
-    color_red "OpenAGI.app not found inside the DMG."
-    hdiutil detach "$MOUNT_PATH" -quiet || true
-    return 1
-  fi
-
-  color_yellow "▶ Copying to /Applications"
-  if [ -d "/Applications/OpenAGI.app" ]; then
-    rm -rf "/Applications/OpenAGI.app.bak"
-    mv "/Applications/OpenAGI.app" "/Applications/OpenAGI.app.bak" || true
-  fi
-  cp -R "$APP_SOURCE" "/Applications/OpenAGI.app"
-  hdiutil detach "$MOUNT_PATH" -quiet || true
-  rm -rf "$TMP"
-
-  if spctl --assess --verbose=4 "/Applications/OpenAGI.app" >/dev/null 2>&1; then
-    color_green "  ✓ Gatekeeper says: signed + notarized."
-  else
-    if [ "${OPENAGI_TRUST_UNSIGNED:-0}" != "1" ]; then
-      color_red "  ✗ Installed app failed Gatekeeper assessment. Rolling back."
-      rm -rf "/Applications/OpenAGI.app"
-      if [ -d "/Applications/OpenAGI.app.bak" ]; then
-        mv "/Applications/OpenAGI.app.bak" "/Applications/OpenAGI.app"
+  lock_install
+  if [ "$LAUNCH" = service ]; then prepare_unit; fi
+  current="$INSTALL_DIR/runtime"
+  if [ -L "$current" ]; then
+    link=$(readlink "$current")
+    linked_tag=${link#releases/}
+    [ "$link" = "releases/$linked_tag" ] && valid_tag "$linked_tag" &&
+      [ -f "$current/runtime-manifest.json" ] && [ ! -L "$INSTALL_DIR/releases" ] ||
+      fail "Existing runtime does not belong to this installer."
+    # The daemon's portable self-updater may already have updated this tree
+    # in place. Compare the running payload's version, not its directory name.
+    installed=$(cd "$current" && unset NODE_OPTIONS NODE_PATH && ./node/node -p '"v" + require("./package.json").version') ||
+      fail "Could not read the current runtime version."
+    check_version "$installed"
+    [ "$ACTION" = upgrade ] || [ "$TAG" = "$installed" ] || fail "OpenAGI $installed is installed. Use upgrade to select $TAG."
+    if [ "$TAG" != "$installed" ]; then
+      if command -v systemctl >/dev/null 2>&1; then
+        service_state=$(systemctl --user show -p ActiveState --value openagi.service 2>/dev/null || true)
+        case "$service_state" in
+          active|reloading|activating|deactivating) fail "Stop the existing user service before upgrading: systemctl --user stop openagi.service" ;;
+        esac
       fi
-      return 1
+      check_idle_port
     fi
-    color_yellow "  ⚠ App is installed but not Gatekeeper-validated (OPENAGI_TRUST_UNSIGNED=1). Right-click → Open the first time."
+  elif [ -e "$current" ]; then
+    fail "Refusing to replace the existing $current."
+  elif [ "$ACTION" = upgrade ]; then
+    fail "Managed runtime not found at $current. Use install for a new installation."
   fi
 
-  color_green "▶ Launching OpenAGI"
-  open "/Applications/OpenAGI.app"
-  INSTALLED_MODE="mac"
-  color_green "✓ Installed. Look in your menu bar — the OpenAGI icon should appear."
-  color_yellow "  Setup wizard: http://127.0.0.1:43210/setup"
+  if [ "$LAUNCH" != none ]; then check_idle_port; fi
+  if [ ! -L "$current" ] || [ "$TAG" != "$installed" ]; then
+    need sha256sum
+    need tar
+    asset="OpenAGI-Linux-$ARCH.tar.gz"
+    say "Downloading $asset from $TAG"
+    download --output "$STAGE/$asset.sha256" "$ASSETS/$asset.sha256" || fail "The checksum for $asset is missing from $TAG."
+    download --output "$STAGE/$asset" "$ASSETS/$asset" || fail "$asset is missing from $TAG."
+    expected_hash=$(awk -v filename="$asset" 'NR==1 && NF==2 && length($1)==64 && $1 !~ /[^0-9a-fA-F]/ && $2==filename { print tolower($1) }' "$STAGE/$asset.sha256")
+    [ -n "$expected_hash" ] || fail "Invalid checksum for $asset."
+    printf '%s  %s\n' "$expected_hash" "$asset" | (cd "$STAGE" && sha256sum -c -) || fail "SHA-256 verification failed."
+    # Extract only the verified official archive, into a private staging directory.
+    tar --no-same-owner --no-same-permissions -xzf "$STAGE/$asset" -C "$STAGE"
+    bundle="$STAGE/OpenAGI"
+    [ -x "$bundle/node/node" ] && [ -f "$bundle/bin/openagi.js" ] && [ -f "$bundle/runtime-manifest.json" ] || fail "Incomplete runtime bundle."
+    (
+      cd "$bundle"
+      unset NODE_OPTIONS NODE_PATH
+      ./node/node -e '
+        const m = require("./runtime-manifest.json"), p = require("./package.json");
+        if ("v" + p.version !== process.argv[1] || m.version !== p.version ||
+            m.platform !== process.platform || m.arch !== process.arch || m.nodeVersion !== process.version) process.exit(1);
+      ' "$TAG"
+    ) || fail "Runtime contents do not match the selected release and host."
+
+    [ ! -L "$INSTALL_DIR/releases" ] || fail "The releases directory must not be a symlink."
+    mkdir -p "$INSTALL_DIR/releases"
+    target="$INSTALL_DIR/releases/$TAG"
+    [ ! -e "$target" ] && [ ! -L "$target" ] || fail "Existing release directory $target. Select it only after reviewing that directory."
+    ln -s "releases/$TAG" "$STAGE/runtime"
+    # Check again after downloads, before switching the launcher to new code.
+    if [ -L "$current" ] || [ "$LAUNCH" != none ]; then check_idle_port; fi
+    if [ "$LAUNCH" = service ]; then preflight_unit; fi
+    mv -T -- "$bundle" "$target"
+    mv -Tf -- "$STAGE/runtime" "$current"
+  fi
+
+  say "OpenAGI $TAG installed at $current"
+  say "Supervisor: $WEB_ORIGIN/fleet"
+  say "Setup: $WEB_ORIGIN/setup"
+  cli="$(shell_quote "$current/node/node") $(shell_quote "$current/bin/openagi.js")"
+  say "CLI: OPENAGI_DATA_DIR=$(shell_quote "$DATA_DIR") $cli"
+  say "Optional guided setup: cd $(shell_quote "$current") && sh scripts/setup-agent.sh"
+  case "$LAUNCH" in
+    service)
+      write_unit
+      wait_for_service
+      say "OpenAGI user service is responding at $WEB_ORIGIN."
+      say "Status: systemctl --user status openagi.service"
+      say "Logs: journalctl --user -u openagi.service -f" ;;
+    web)
+      cleanup
+      trap - EXIT
+      cd "$current"
+      export OPENAGI_DATA_DIR="$DATA_DIR"
+      exec ./node/node bin/openagi.js serve --host 127.0.0.1 --port "$WEB_PORT" ;;
+    none)
+      say "Start in the foreground: cd $(shell_quote "$current") && OPENAGI_DATA_DIR=$(shell_quote "$DATA_DIR") ./node/node bin/openagi.js serve --host 127.0.0.1 --port $WEB_PORT" ;;
+  esac
 }
 
-install_via_docker() {
-  color_green "▶ Installing OpenAGI via Docker"
-  if ! command -v docker >/dev/null 2>&1; then
-    color_red "Docker is missing. Install it first: https://docs.docker.com/engine/install/"
-    return 1
+install_mac() {
+  need hdiutil
+  need spctl
+  need codesign
+  need plutil
+  APP_PATH="$INSTALL_DIR/OpenAGI.app"
+  if [ "$INSTALL_DIR" = "$HOME/Applications" ] && [ ! -e "$APP_PATH" ] && [ -d /Applications/OpenAGI.app ]; then
+    INSTALL_DIR=/Applications
+    APP_PATH="$INSTALL_DIR/OpenAGI.app"
   fi
-  need_sudo mkdir -p "${INSTALL_DIR}"
-  need_sudo chown "$(id -un)" "${INSTALL_DIR}" || true
-
-  COMPOSE_PATH="${INSTALL_DIR}/docker-compose.yml"
-
-  # The container binds 0.0.0.0 (it must, for the published port to reach it),
-  # so a token is MANDATORY — without one the daemon refuses to boot rather
-  # than serving the dashboard, memory, screen recall and MCP registration to
-  # everything on the LAN. Reuse the token already in the compose file on a
-  # re-run: rotating it would silently break every paired node and saved login.
-  AUTH_TOKEN=""
-  if [ -f "${COMPOSE_PATH}" ]; then
-    # `|| true`: the file is mode 0600 and may be owned by another user. Under
-    # `set -e` a failed read here would abort the whole install rather than
-    # falling through to generating a fresh token.
-    AUTH_TOKEN="$(sed -n 's/^[[:space:]]*OPENAGI_AUTH_TOKEN:[[:space:]]*"\{0,1\}\([A-Za-z0-9._~-]\{16,\}\)"\{0,1\}[[:space:]]*$/\1/p' "${COMPOSE_PATH}" 2>/dev/null | head -1 || true)"
-    [ -n "${AUTH_TOKEN}" ] && color_yellow "▶ Reusing the auth token already in ${COMPOSE_PATH}"
+  if [ "$LAUNCH" = desktop ]; then check_desktop_port; fi
+  lock_install
+  if [ -e "$APP_PATH" ] || [ -L "$APP_PATH" ]; then
+    [ -d "$APP_PATH" ] && [ ! -L "$APP_PATH" ] || fail "Refusing to replace $APP_PATH."
+    codesign --verify --strict -R '=identifier "app.openagi.daemon"' "$APP_PATH" ||
+      fail "The existing app could not be verified; use Finder to review it before replacing it."
+    old_version=$(plutil -extract CFBundleShortVersionString raw -o - "$APP_PATH/Contents/Info.plist") || fail "Could not identify the existing app."
+    check_version "v$old_version"
+    [ "$ACTION" = upgrade ] || [ "$TAG" = "v$old_version" ] || fail "OpenAGI $old_version is installed. Quit it and use upgrade."
+  elif [ "$ACTION" = upgrade ]; then
+    fail "No OpenAGI.app at $APP_PATH."
   fi
-  if [ -z "${AUTH_TOKEN}" ]; then
-    AUTH_TOKEN="$(gen_token || true)"
-    if [ -z "${AUTH_TOKEN}" ]; then
-      color_red "Couldn't generate an auth token (no openssl, /dev/urandom or node)."
-      color_red "Install openssl, or set OPENAGI_AUTH_TOKEN yourself and re-run."
-      return 1
+  if [ "$TAG" = "v${old_version:-}" ]; then
+    say "OpenAGI $TAG is already installed at $APP_PATH."
+  else
+    if [ -n "${old_version:-}" ]; then
+      if pgrep -u "$(id -u)" -x OpenAGI >/dev/null 2>&1; then fail "Quit OpenAGI before replacing the app."; fi
+      check_idle_port
     fi
+    asset="OpenAGI-${TAG#v}.dmg"
+    download --output "$STAGE/$asset" "$ASSETS/$asset" || fail "$asset is missing from $TAG."
+    spctl --assess --type install "$STAGE/$asset" || fail "Gatekeeper rejected the DMG."
+    mkdir "$STAGE/mount"
+    hdiutil attach -readonly -nobrowse -mountpoint "$STAGE/mount" "$STAGE/$asset" >/dev/null
+    MOUNT="$STAGE/mount"
+    app="$MOUNT/OpenAGI.app"
+    codesign --verify --deep --strict -R '=identifier "app.openagi.daemon"' "$app" || fail "Invalid OpenAGI application signature."
+    spctl --assess --type execute "$app" || fail "Gatekeeper rejected the application."
+    [ "$(plutil -extract CFBundleShortVersionString raw -o - "$app/Contents/Info.plist")" = "${TAG#v}" ] || fail "Application version does not match the release."
+    ditto "$app" "$STAGE/OpenAGI.app"
+    codesign --verify --deep --strict -R '=identifier "app.openagi.daemon"' "$STAGE/OpenAGI.app" || fail "The copied application failed signature verification."
+    if [ -d "$APP_PATH" ]; then
+      check_idle_port
+      backup="$STAGE/previous.app"
+      mv "$APP_PATH" "$backup"
+      OLD_APP=$backup
+    fi
+    mv "$STAGE/OpenAGI.app" "$APP_PATH"
+    say "OpenAGI $TAG installed at $APP_PATH."
   fi
+  say "Supervisor: $WEB_ORIGIN/fleet"
+  if [ "$LAUNCH" = desktop ]; then
+    check_desktop_port
+    spctl --assess --type execute "$APP_PATH" || fail "Gatekeeper rejected the installed application."
+    open "$APP_PATH"
+  else
+    say "Start the desktop app: open $(shell_quote "$APP_PATH")"
+  fi
+}
 
-  IMAGE_TAG="$(resolve_image_tag)"
-  IMAGE="${IMAGE_REPO}:${IMAGE_TAG}"
-  color_green "▶ Image: ${IMAGE}"
+check_compose_dir() {
+  [ ! -d "$1" ] || [ -x "$1" ] || fail "Cannot check the existing Docker directory at $1."
+  for filename in compose.yaml compose.yml docker-compose.yaml docker-compose.yml; do
+    if [ -e "$1/$filename" ] || [ -L "$1/$filename" ]; then
+      fail "An existing Compose file owns this install: $1/$filename. To upgrade it, keep its volume and credentials, pin $IMAGE in that file, then run Compose with that file."
+    fi
+  done
+}
 
-  # Staged through a 0600 temp file: the token must never exist in a
-  # world-readable file, not even momentarily, and COMPOSE_PATH may already be
-  # there root-owned and 0600 from an earlier run — a direct `cat >` would die
-  # on "Permission denied" after we had already announced the image.
-  #
-  # Unquoted heredoc: IMAGE and AUTH_TOKEN must expand. Nothing else in the
-  # body uses $, so there is nothing to accidentally interpolate.
-  TMP_COMPOSE="$(mktemp)"
-  chmod 600 "${TMP_COMPOSE}" 2>/dev/null || true
-  cat > "${TMP_COMPOSE}" <<YAML
-# Generated by scripts/install.sh — contains a secret; keep it 0600.
-# The image tag is pinned deliberately: scripts/update.sh runs
-# \`docker compose pull\` unattended, and a floating :latest would let new code
-# land here without anyone choosing it. Bump the tag to update.
+check_docker_volume_owner() {
+  volume_owner=$(docker volume inspect --format '{{with index .Labels "com.docker.compose.project"}}{{.}}{{end}}' "$volume") ||
+    fail "Cannot verify ownership of Docker volume $volume."
+  [ -z "$volume_owner" ] || fail "Docker volume $volume is owned by Compose. Use its existing deployment."
+  # An external volume has no Compose labels of its own. Look for attached
+  # Compose containers too, including stopped ones.
+  compose_users=$(docker ps --all --filter "volume=$volume" --filter 'label=com.docker.compose.project' --format '{{.ID}}') ||
+    fail "Cannot check whether a Compose container already uses $volume."
+  [ -z "$compose_users" ] || fail "Docker volume $volume is owned by Compose. Use its existing deployment."
+  active_users=$(docker ps --filter "volume=$volume" --format '{{.ID}}') ||
+    fail "Cannot check whether a running container already uses $volume."
+  [ -z "$active_users" ] || fail "Docker volume $volume is in use by a running container. Stop that container before migrating."
+}
+
+select_docker_volume() {
+  volume_names=$(docker volume ls --format '{{.Name}}') || fail "Could not list Docker volumes."
+  compose_names=$(docker volume ls --filter 'label=com.docker.compose.volume=openagi-data' --format '{{.Name}}') ||
+    fail "Could not list Compose volumes."
+  if [ -n "$DOCKER_VOLUME" ]; then
+    printf '%s\n' "$volume_names" | grep -Fxq -- "$DOCKER_VOLUME" || fail "Docker volume $DOCKER_VOLUME does not exist."
+    volume=$DOCKER_VOLUME
+  else
+    candidates=$(
+      { printf '%s\n' "$volume_names" | awk '/^(openagi-data|[A-Za-z0-9][A-Za-z0-9_.-]*_openagi-data)$/'; printf '%s\n' "$compose_names"; } |
+        awk 'NF && !seen[$0]++'
+    )
+    case "$(printf '%s\n' "$candidates" | awk 'NF {n++} END {print n+0}')" in
+      0) volume=openagi-data ;;
+      1) volume=$candidates ;;
+      *) fail "Multiple OpenAGI Docker volumes exist. Review them and use --docker-volume to select the standalone volume." ;;
+    esac
+  fi
+  case "$volume" in ''|[!A-Za-z0-9]*|*[!A-Za-z0-9_.-]*) fail "Docker returned an invalid volume name." ;; esac
+  external_volume=0
+  if printf '%s\n' "$volume_names" | grep -Fxq -- "$volume"; then
+    external_volume=1
+    check_docker_volume_owner
+  elif [ -n "$candidates" ]; then
+    fail "Docker volume inventory changed. Re-run the installer to verify ownership."
+  fi
+}
+
+# Preserve the exact prior data volume. Existing Compose deployments retain
+# their Compose project, config, and credentials under their original owner.
+install_docker() {
+  IMAGE_REPO=ghcr.io/spshulem/openagi
+  IMAGE="$IMAGE_REPO:$TAG"
+  compose="$INSTALL_DIR/docker-compose.yml"
+  check_compose_dir "$LEGACY_DOCKER_DIR"
+  check_compose_dir "$INSTALL_DIR"
+  [ "$ACTION" = install ] || fail "No Compose install found at $compose."
+  need docker
+  need openssl
+  candidates=
+  select_docker_volume
+  project=openagi-installer
+  existing_project=$(docker ps --all --filter "label=com.docker.compose.project=$project" --format '{{.ID}}') ||
+    fail "Cannot check whether Compose project $project already exists."
+  [ -z "$existing_project" ] || fail "Compose project $project already exists. Use the existing deployment."
+  if [ "$LAUNCH" = service ]; then check_idle_port; fi
+  lock_install
+  check_compose_dir "$INSTALL_DIR"
+  AUTH_TOKEN=$(openssl rand -hex 32)
+  cat > "$STAGE/docker-compose.yml" <<YAML
+name: $project
 services:
   openagi:
-    image: ${IMAGE}
-    container_name: openagi
-    ports: ["43210:43210"]
+    image: $IMAGE
+    ports: ["127.0.0.1:43210:43210"]
     volumes: ["openagi-data:/data"]
     environment:
       OPENAGI_DATA_DIR: /data
       HOST: "0.0.0.0"
-      OPENAGI_AUTH_TOKEN: "${AUTH_TOKEN}"
+      OPENAGI_AUTH_TOKEN: "$AUTH_TOKEN"
     restart: unless-stopped
 volumes:
   openagi-data:
+    name: $volume
 YAML
-  if ! cp "${TMP_COMPOSE}" "${COMPOSE_PATH}" 2>/dev/null; then
-    need_sudo cp "${TMP_COMPOSE}" "${COMPOSE_PATH}"
+  if [ "$external_volume" = 1 ]; then
+    printf '    external: true\n' >> "$STAGE/docker-compose.yml"
   fi
-  rm -f "${TMP_COMPOSE}"
-  chmod 600 "${COMPOSE_PATH}" 2>/dev/null || need_sudo chmod 600 "${COMPOSE_PATH}" || true
-
-  if ! (cd "${INSTALL_DIR}" && need_sudo docker compose pull); then
-    color_red "Couldn't pull ${IMAGE}."
-    color_red "  - Check the tag exists: https://github.com/Spshulem/openAGI/pkgs/container/openagi"
-    color_red "  - If it is a private package, log in first: docker login ghcr.io"
-    color_red "  - Or pin a different one: OPENAGI_IMAGE_TAG=vX.Y.Z sh install.sh"
-    return 1
+  docker compose --project-name "$project" --project-directory "$INSTALL_DIR" -f "$STAGE/docker-compose.yml" pull
+  if [ "$external_volume" = 1 ]; then check_docker_volume_owner; fi
+  check_compose_dir "$LEGACY_DOCKER_DIR"
+  check_compose_dir "$INSTALL_DIR"
+  if [ "$LAUNCH" = service ]; then check_idle_port; fi
+  ln "$STAGE/docker-compose.yml" "$compose" || fail "Cannot write $compose."
+  if [ "$LAUNCH" = service ]; then
+    docker compose --project-name "$project" --project-directory "$INSTALL_DIR" -f "$compose" up -d
   fi
-  (cd "${INSTALL_DIR}" && need_sudo docker compose up -d)
-  INSTALLED_MODE="docker"
-  color_green "✓ Container running."
-}
+  say "State volume: $volume"
+  say "Compose installed at $compose. Open $WEB_ORIGIN/fleet after starting it."
+  say "Start: docker compose --project-name $project --project-directory $(shell_quote "$INSTALL_DIR") -f $(shell_quote "$compose") up -d"
+  say "Enter the token from the private Compose file in the browser login prompt."
+  cat <<'PAIR'
 
-install_via_systemd() {
-  color_green "▶ Installing OpenAGI from source with systemd"
-
-  if ! command -v node >/dev/null 2>&1 || ! node -v 2>/dev/null | grep -qE '^v(2[2-9]|[3-9][0-9])\.'; then
-    color_yellow "Node 22+ not found — installing via NodeSource"
-    need_sudo sh -c 'curl -fsSL https://deb.nodesource.com/setup_22.x | bash -'
-    need_sudo apt-get install -y nodejs
-  fi
-
-  if ! command -v git >/dev/null 2>&1; then
-    need_sudo apt-get update && need_sudo apt-get install -y git
-  fi
-
-  if [ ! -d "${INSTALL_DIR}/.git" ]; then
-    need_sudo git clone "${REPO}" "${INSTALL_DIR}"
-  else
-    (cd "${INSTALL_DIR}" && need_sudo git pull --ff-only)
-  fi
-
-  (cd "${INSTALL_DIR}" && need_sudo npm ci --omit=dev --ignore-scripts --no-audit --no-fund)
-
-  need_sudo mkdir -p "${INSTALL_DIR}/.openagi"
-  need_sudo touch "${INSTALL_DIR}/.openagi/.env"
-
-  need_sudo bash "${INSTALL_DIR}/scripts/install-systemd.sh"
-  INSTALLED_MODE="systemd"
-  color_green "✓ systemd service running."
-}
-
-# Offer the guided, agent-assisted setup. Never fails the install: a missing
-# download or a declined prompt just leaves the browser/manual path.
-offer_agent_setup() {
-  [ "${OPENAGI_AGENT_SETUP:-ask}" = "skip" ] && return 0
-  [ -n "${INSTALLED_MODE}" ] || return 0
-  agent_script=""
-  agent_tmp=""
-  if [ -f "${INSTALL_DIR}/scripts/setup-agent.sh" ] && [ -f "${INSTALL_DIR}/skills/openagi-setup/SKILL.md" ]; then
-    agent_script="${INSTALL_DIR}/scripts/setup-agent.sh"
-  else
-    # Same origin and ref as this installer's own documented URL.
-    agent_tmp="$(mktemp -d)"
-    if ! curl -fsSL --proto '=https' \
-        "https://raw.githubusercontent.com/Spshulem/openAGI/${OPENAGI_SKILL_REF:-main}/scripts/setup-agent.sh" \
-        -o "${agent_tmp}/setup-agent.sh"; then
-      color_yellow "Guided agent setup is unavailable right now; use the setup page above."
-      rm -rf "${agent_tmp}"
-      return 0
-    fi
-    agent_script="${agent_tmp}/setup-agent.sh"
-  fi
-  agent_dir_arg=""
-  [ "${INSTALLED_MODE}" = "systemd" ] && agent_dir_arg="${INSTALL_DIR}"
-  sh "${agent_script}" --agent "${OPENAGI_AGENT:-auto}" --install-mode "${INSTALLED_MODE}" \
-    ${agent_dir_arg:+--install-dir "${agent_dir_arg}"} ${agent_tmp:+--from-download} || true
-  [ -n "${agent_tmp}" ] && rm -rf "${agent_tmp}"
-  return 0
-}
-
-# --- main ---
-arch="$(detect_arch)"
-ip="$(ip_for_user || true)"
-color_green "Architecture: ${arch}"
-
-case "${MODE}" in
-  docker) install_via_docker ;;
-  systemd|source) install_via_systemd ;;
-  mac) install_via_mac_dmg ;;
-  auto)
-    UNAME_S="$(uname -s)"
-    if [ "$UNAME_S" = "Darwin" ]; then
-      install_via_mac_dmg
-    elif command -v docker >/dev/null 2>&1; then
-      install_via_docker || install_via_systemd
-    elif [ -f /etc/debian_version ]; then
-      install_via_systemd
-    else
-      color_red "Auto-install only supports macOS, Debian-family hosts, or systems with Docker installed."
-      color_red "Install Docker first, then re-run this script."
-      exit 1
-    fi
-    ;;
-  *) color_red "Unknown OPENAGI_FORCE=${MODE}"; exit 1 ;;
-esac
-
-printf '\n──────────────────────────────────────────────\n'
-color_green "OpenAGI is up."
-
-case "${INSTALLED_MODE}" in
-  docker)
-    cat <<EOF
-
-  Open the setup wizard (the ?token= signs you in and sets a cookie):
-    http://${ip:-<your IP>}:43210/setup?token=${AUTH_TOKEN}
-
-  Your auth token — this is a SECRET. It is the only thing standing between
-  your LAN and this agent's memory, screen recall and message history:
-    ${AUTH_TOKEN}
-
-  Stored in ${COMPOSE_PATH} (mode 0600). To read it back later:
-    sudo grep OPENAGI_AUTH_TOKEN ${COMPOSE_PATH}
-
-  Pair another device only after putting this main behind HTTPS (for example,
-  an authenticated reverse proxy or encrypted tunnel). On the node (in bash
-  or zsh), read the pairing token without echoing it or putting it in shell
-  history:
+For another device, use an authenticated HTTPS endpoint. In Bash or zsh:
     printf 'Main pairing token: ' >&2
-    IFS= read -rs OPENAGI_REMOTE_TOKEN; printf '\\n' >&2
+    IFS= read -rs OPENAGI_REMOTE_TOKEN; printf '\n' >&2
     export OPENAGI_REMOTE_TOKEN
     openagi pair https://<your-main-host>
     unset OPENAGI_REMOTE_TOKEN
+PAIR
+}
 
-  Plain HTTP pairing is accepted only on loopback for same-machine testing;
-  http://${ip:-<your IP>}:43210 is not a secure cross-device pairing URL.
-
-  Tail logs:
-    docker logs -f openagi
-EOF
-    ;;
-  systemd)
-    cat <<EOF
-
-  The service binds 127.0.0.1 only, so open the wizard ON THIS MACHINE:
-    http://127.0.0.1:43210/setup
-
-  To let other devices reach it, set OPENAGI_AUTH_TOKEN in
-  ${INSTALL_DIR}/.openagi/.env and HOST=0.0.0.0, then restart. Without a token
-  a non-loopback bind is refused rather than served unauthenticated.
-
-  Tail logs:
-    journalctl -u openagi -f
-EOF
-    ;;
-  mac)
-    cat <<EOF
-
-  Open the setup wizard:
-    http://127.0.0.1:43210/setup
-
-  Tail logs:
-    tail -f ~/Library/Application\\ Support/OpenAGI/launchd.err.log
-EOF
-    ;;
-  *)
-    cat <<EOF
-
-  Open the setup wizard:
-    http://${ip:-<your IP>}:43210/setup
-EOF
-    ;;
+case "$MODE" in
+  portable) install_portable ;;
+  mac) install_mac ;;
+  docker) install_docker ;;
 esac
-
-printf '\n──────────────────────────────────────────────\n'
-
-# Last, so the sign-in details above are on screen before any agent opens.
-offer_agent_setup

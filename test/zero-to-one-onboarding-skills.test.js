@@ -124,7 +124,7 @@ test("renderModelSetup shows Installed · sign in for unsigned CLIs, zero-sudo i
   assert.match(freshHtml, /data-quickstart="audit-projects"/);
   assert.match(freshHtml, /data-quickstart="learn-how-i-work"/);
   assert.match(freshHtml, /data-quickstart="workspace-briefs"/);
-  assert.match(freshHtml, /data-quickstart="import-chats"/);
+  assert.match(freshHtml, /data-quickstart="first-check-in"/);
   assert.match(freshHtml, /<a class="primary-link" href="\/\?tab=chat&onboarding=1">Meet your agent →<\/a>/);
   assert.doesNotThrow(() => new vm.Script(freshHtml.match(/<script>([\s\S]*?)<\/script>/)[1]));
 

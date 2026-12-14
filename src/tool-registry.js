@@ -3,7 +3,7 @@ import { toolSignal } from "./message-turns.js";
 import { createId, nowIso } from "./utils.js";
 import { resolveDataDir } from "./data-dir.js";
 import { explainEmptyMcpLookup, oauthLoginNote } from "./mcp-diagnosis.js";
-import { describeSchedule, parseScheduleDays, scheduledPromptSpec, sameScheduledPrompt } from "./scheduled-prompt.js";
+import { describeSchedule, parseScheduleDays, scheduledPromptSpec, sameScheduledPrompt, trackedRecheckTarget } from "./scheduled-prompt.js";
 import {
   intentCovers,
   intentFamilies,
@@ -28,6 +28,7 @@ const sortByName = (tools) => [...tools].sort((a, b) => String(a.name).localeCom
 export class ToolRegistry {
   constructor() {
     this.tools = new Map();
+    this.monitoringTurns = new WeakMap();
   }
 
   register(tool) {
@@ -273,6 +274,16 @@ export class ToolRegistry {
         error: `Tool ${name} is blocked this turn: scrutiny verdict 'watch' permits read-only tools only.`
       };
     }
+    // Scope watches compare evidence only. Enforce this before preparing an
+    // approval; even a held send would put an unrelated decision in the inbox.
+    const watchId = this.monitoringTurns.get(context);
+    if (watchId && tool.sideEffects) {
+      const ownBlock = name === "move_task" && args?.id === watchId && args.status === "blocked"
+        && Object.keys(args).every(k => ["id", "status", "description", "waitForFleet"].includes(k));
+      if (!ownBlock) {
+        return { ok: false, error: "Monitoring only. Read evidence or record a block on the claimed task. No action or approval was created." };
+      }
+    }
     // Confirmation gate. When set, divert the call into the pending-action
     // queue UNLESS context.__confirmed is true (which the approve endpoint
     // sets after a human OKs the action). Scrutiny 'ask' turns extend this
@@ -363,6 +374,12 @@ export class ToolRegistry {
         ]);
       } finally {
         clearTimeout(timer);
+      }
+      // Bind to this turn's context (not the shared registry or session).
+      // Only the local queue claim can narrow tool scope; ordinary tool
+      // results cannot change permissions.
+      if (tool.name === "agent_pick_next" && result?.task?.id && result.task.tags?.includes("scope-watch")) {
+        this.monitoringTurns.set(context, result.task.id);
       }
       // Tool results are data: they can only ever taint the turn, never
       // write any other part of the server-built context.
@@ -1101,6 +1118,24 @@ export function registerCoreTools(registry, runtime) {
     },
     handler: async (args, context) => {
       if (!runtime.cron) throw new Error("Cron scheduler is not available.");
+      // A scheduled turn may try to chain a reminder while monitoring an
+      // existing goal. Only recheck the owner's original, unambiguous target.
+      // Never store the new prompt, start a model turn or transfer approval.
+      if (context.origin === "cron" && context.ownerSchedule === true && context.scheduledJobId
+          && !context.__confirmed && Number.isSafeInteger(args.delaySeconds)
+          && args.delaySeconds >= 30 && args.delaySeconds <= 31536000
+          && !["intervalSeconds", "dailyAt", "days", "channel", "target"].some(k => args[k] != null)) {
+        const job = runtime.cron.listJobs().find(j => j.id === context.scheduledJobId && j.task === "prompt");
+        const id = await trackedRecheckTarget(runtime.fleetSupervisor, job?.input, args);
+        if (id) {
+          const result = await registry.invoke("fleet_act_active_work", {
+            op: "schedule_recheck", id, delaySeconds: args.delaySeconds
+          }, context);
+          if (!result.ok) throw new Error(result.error || "Active Work recheck was not scheduled.");
+          if (!result.result?.recheck?.dueAt) throw new Error("No recheck receipt; do not report this as scheduled.");
+          return { ...result.result, kind: "active_work_recheck", note: "One tracked outcome will be checked. No reminder was created." };
+        }
+      }
       const spec = scheduledPromptSpec(args, context);
       const existing = runtime.cron.listJobs().find(job => sameScheduledPrompt(job, spec));
       if (existing && !existing.enabled && isScheduleOwner(context)) {
@@ -1854,7 +1889,11 @@ export function registerCoreTools(registry, runtime) {
       additionalProperties: false
     },
     handler: async (args = {}, context = {}) => {
-      const { claudeCliStatus, codexCliStatus } = await import("./cli-subscription-providers.js");
+      const { claudeCliStatus, codexCliStatus, verifyCodexCliStatus } = await import("./cli-subscription-providers.js");
+      const { saveEnv, shouldResetFallback } = await import("./setup-wizard.js");
+      if (typeof args.preference === "string" && args.preference.trim().toLowerCase() === "codex-cli") {
+        await verifyCodexCliStatus();
+      }
       const { isPlanUsable } = await import("./chatgpt-auth.js");
       const resolvedDataDir = runtime?.dataDir ?? resolveDataDir();
       const safeCliAvailable = (fn) => {
@@ -2021,6 +2060,7 @@ export function registerCoreTools(registry, runtime) {
       // without leaking unsupported settings into process.env or .env.
       const prevEnvSnapshot = {
         OPENAGI_PROVIDER: process.env.OPENAGI_PROVIDER,
+        OPENAGI_FALLBACK_PROVIDERS: process.env.OPENAGI_FALLBACK_PROVIDERS,
         OPENAI_REASONING_EFFORT_TASK_CHAT: process.env.OPENAI_REASONING_EFFORT_TASK_CHAT,
         ...(modelEnvKey ? { [modelEnvKey]: process.env[modelEnvKey] } : {}),
         ...(taskChatPinKey ? { [taskChatPinKey]: process.env[taskChatPinKey] } : {})
@@ -2033,6 +2073,10 @@ export function registerCoreTools(registry, runtime) {
       };
 
       if (inferredPref) {
+        if (shouldResetFallback(prevEnvSnapshot.OPENAGI_PROVIDER, inferredPref)) {
+          process.env.OPENAGI_FALLBACK_PROVIDERS = "none";
+          envUpdates.OPENAGI_FALLBACK_PROVIDERS = "none";
+        }
         process.env.OPENAGI_PROVIDER = inferredPref;
         envUpdates.OPENAGI_PROVIDER = inferredPref;
       }
@@ -2094,7 +2138,6 @@ export function registerCoreTools(registry, runtime) {
       // verified rather than silently dropped.
       if (Object.keys(envUpdates).length > 0 || envClears.length > 0) {
         try {
-          const { saveEnv } = await import("./setup-wizard.js");
           saveEnv({ dataDir: runtime?.dataDir, values: envUpdates, clear: envClears });
         } catch (err) {
           restoreEnvSnapshot();
@@ -2221,6 +2264,7 @@ export function registerCoreTools(registry, runtime) {
         bucket: { type: "string", enum: ["today", "this_week", "this_month", "this_quarter", "this_year", "someday", "done"] },
         priority: { type: "integer", minimum: 0, maximum: 100 },
         status: { type: "string", enum: ["pending", "in_progress", "blocked", "completed", "cancelled"] },
+        waitForFleet: { type: "boolean", description: "Only for a claimed plan-action task blocked solely by a disconnected fleet computer: use status blocked and waitForFleet true. A fresh read from that computer will return it to the queue. Never for approvals, uncertain delivery or a user hold." },
         dueDate: { type: "string" },
         title: { type: "string" },
         description: { type: "string" },
@@ -2230,7 +2274,14 @@ export function registerCoreTools(registry, runtime) {
       additionalProperties: false
     },
     handler: async (args) => {
-      const { id, ...patch } = args;
+      const { id, waitForFleet, ...patch } = args;
+      if (waitForFleet === true) {
+        if (patch.status !== "blocked" || Object.keys(patch).some(k => !["status", "description"].includes(k))) {
+          return { error: "Use waitForFleet only with status blocked and an optional offline description." };
+        }
+        return runtime.tasks.waitForFleet(id, runtime.fleetSupervisor?.nodeId, patch.description)
+          ?? { error: "Not eligible for automatic reconnect. Keep the task blocked and record what is missing." };
+      }
       const task = runtime.tasks.update(id, patch);
       return task ? task : { error: "unknown task" };
     }

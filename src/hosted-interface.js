@@ -2,7 +2,11 @@ import os from "node:os";
 import { LOCAL_FILES_CAPABILITY, createLocalFilesCapability } from "./local-files-capability.js";
 import { renderPhonePairingPage } from "./phone-pairing-page.js";
 import { renderLoginPage } from "./dashboard-login.js";
-import { navigation, shellStyles } from "./app-shell.js";
+import { dashboardNavigation, shellStyles } from "./app-shell.js";
+import { dashboardPlugins } from "./plugins/catalog.js";
+import { createPluginSettings } from "./plugins/settings.js";
+import { createDashboardPluginRoute } from "./plugins/routes.js";
+import { dashboardPluginStyles, dashboardPluginUi } from "./plugins/ui.js";
 import { isSavedMemory, isProtectedMemory } from "./memory-system.js";
 import { getStartedStatus } from "./get-started-status.js";
 import http from "node:http";
@@ -44,8 +48,9 @@ import { batchPaseoTakeover } from "./coding/takeover.js";
 import { readExhaustedLoadBalancerProviders } from "./fleet/lb-status.js";
 import { CODING_DIFF_CAPABILITY_ID, createCodingDiffCapability } from "./coding/git-diff.js";
 import { WriterLeaseManager } from "./coding/leases.js";
-import { CodingApprovalStore } from "./coding/approvals.js";
+import { CodingApprovalStore, readStoredCodexCommandCallbacks } from "./coding/approvals.js";
 import { CodingWriteRouter } from "./coding/write-router.js";
+import { hasOwnerDirectiveLanguage } from "./fleet/owner-directives.js";
 import { CodingChatQueue } from "./coding/queue.js";
 import { PaseoStreamBridge } from "./coding/paseo-stream.js";
 import { CODING_DIRECT_CAPABILITY_ID, DirectRunnerManager, createCodingDirectCapability } from "./coding/direct-runner/index.js";
@@ -56,7 +61,8 @@ import { createHubProactiveGuard, isProactiveSupervisorText, latestProactiveMess
 import { classifyParallelTurnWithDecisions } from "./fleet/decisions-gate.js";
 import { DEFAULTS as FLEET_DEFAULTS, isThreadKey } from "./fleet/contracts.js";
 import { isQuietHour, resolveQuietTimeZone } from "./fleet/notify.js";
-import { fleetPage } from "./fleet/page.js";
+import { renderFleetPage } from "./fleet/page.js";
+import { readAccountabilityReport, startSupervisorPulse } from "./fleet/accountability.js";
 import { mountSupervisorActivity, supervisorActivityMarkup, supervisorActivityStyles } from "./fleet/activity-panel.js";
 import { resolveDataDir } from "./data-dir.js";
 import { readJsonFile, writeJsonAtomic, writeTextAtomic } from "./file-utils.js";
@@ -64,7 +70,8 @@ import { applyPersona, personaPath } from "./persona.js";
 import { deleteSkill, listSkills, readSkill, writeSkill } from "./skill-files.js";
 import { OWNER_RULE_TAG } from "./owner-guidance.js";
 import { handleChatGPTAuthRoute, isPlanUsable, onChatGPTSignedOut, status as chatgptStatus } from "./chatgpt-auth.js";
-import { claudeCliStatus, codexCliStatus } from "./cli-subscription-providers.js";
+import { cliModelCatalog } from "./cli-model-catalog.js";
+import { claudeCliStatus, codexCliStatus, verifyClaudePlanStatus, verifyCodexCliStatus } from "./cli-subscription-providers.js";
 import { createRequire } from "node:module";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 
@@ -81,7 +88,7 @@ import {
 import { ChannelManager } from "./channels.js";
 import { createCompanionRoutes, connectionsPage } from "./companion-routes.js";
 import { inferToneScore } from "./outcome-store.js";
-import { isFirstRun, renderWizard, renderAdvancedWizard, saveEnv } from "./setup-wizard.js";
+import { hasConfiguredModel, isFirstRun, renderWizard, renderAdvancedWizard, saveEnv } from "./setup-wizard.js";
 import { readModelUpgradeCache } from "./model-upgrades.js";
 import {
   NodeRegistry,
@@ -184,8 +191,24 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
   // Sign-out (or a refused token refresh) must drop the ChatGPT provider,
   // or every turn keeps failing with "sign-in needed".
   const stopSignedOutListener = onChatGPTSignedOut(() => { rebuildModelProvider().catch(() => {}); });
-  const subscriptionError = (choice) => {
-    if (choice === "codex-cli" && !codexCliStatus().available) {
+  const setupCliStatus = async () => {
+    const [claude, codex] = await Promise.all([verifyClaudePlanStatus(), verifyCodexCliStatus({ fresh: false })]);
+    const addModels = (status, provider, selectedModel) => {
+      const catalog = status.available ? cliModelCatalog(provider) : { models: [], defaultModel: null };
+      const { available, installed, signedIn } = status;
+      return { available, installed, signedIn: available && signedIn, models: catalog.models,
+        model: selectedModel?.trim() || catalog.defaultModel || (provider === "codex-cli" ? "auto" : "default") };
+    };
+    return {
+      claudeCli: addModels(claude, "claude-cli", process.env.CLAUDE_CLI_MODEL),
+      codexCli: addModels(codex, "codex-cli", process.env.CODEX_CLI_MODEL)
+    };
+  };
+  const subscriptionError = async (choice, { verifyClaude = false } = {}) => {
+    if (verifyClaude && choice === "claude-cli" && !(await verifyClaudePlanStatus({ fresh: true })).available) {
+      return "Claude Code is not signed in with a Claude plan on the OpenAGI hub. Run 'claude auth login' there.";
+    }
+    if (choice === "codex-cli" && !(await verifyCodexCliStatus()).available) {
       return "Codex is not connected on the OpenAGI hub. Install Codex there and run 'codex login' with ChatGPT.";
     }
     if (choice === "chatgpt" && !isPlanUsable(dataDir)) {
@@ -197,6 +220,7 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
     const active = runtime.agentHost?.modelProvider;
     const inner = unwrapProvider(active);
     return {
+      onboardingPending: !hasConfiguredModel(),
       preference: (process.env.OPENAGI_PROVIDER ?? "auto").toLowerCase(),
       active: {
         provider: providerKind(inner),
@@ -210,7 +234,7 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
         openai: { configured: Boolean(process.env.OPENAI_API_KEY), model: process.env.OPENAI_MODEL ?? null },
         onDevice: { available: isMobileProfile() || process.platform === "darwin", connected: Boolean(deviceModelHub.connected && deviceModelHub.info && deviceModelHub.info.model !== "unavailable") },
         local: { configured: Boolean(process.env.OPENAGI_LOCAL_MODEL), model: process.env.OPENAGI_LOCAL_MODEL ?? null, baseUrl: process.env.OPENAGI_LOCAL_BASE_URL ?? "http://localhost:11434/v1" },
-        chatgpt: (() => { try { const st = chatgptStatus({ dataDir }); return { signedIn: st.signedIn, email: st.email ?? null }; } catch { return { signedIn: false, email: null }; } })(),
+        chatgpt: (() => { try { const st = chatgptStatus({ dataDir }); return { signedIn: st.signedIn && st.planEnabled, email: st.email ?? null }; } catch { return { signedIn: false, email: null }; } })(),
         claudeCli: claudeCliStatus(),
         codexCli: codexCliStatus()
       },
@@ -228,8 +252,16 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
     supervisor: runtime.fleetSupervisor,
     pendingActions: runtime.pendingActions,
     dataDir,
+    runtime,
     getSupervisorChatMessages
   });
+  const pluginSettings = createPluginSettings(dataDir);
+  const pluginRoute = createDashboardPluginRoute({ settings: pluginSettings, fleetRoute });
+  const visibleDashboardPlugins = () => {
+    // A broken optional settings file must not take down core views.
+    try { return pluginSettings.catalog().filter(plugin => plugin.enabled).map(plugin => plugin.id); }
+    catch { return []; }
+  };
   let codingStore = options.codingStore ?? null;
   let codingLeases = null;
   let codingApprovals = null;
@@ -366,6 +398,24 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
         dir: path.join(getCodingStore().dir, "queues"),
         writeRouter: getCodingWriteRouter(),
         authorizeSender: (spec) => Boolean(mintQueuedPrincipal(spec)),
+        captureControl: (item) => {
+          if (!hasOwnerDirectiveLanguage(item.text)) return null;
+          const principal = mintQueuedPrincipal(item.senderPrincipal);
+          if (!principal) throw new Error("Sender no longer authorized");
+          const threadKey = `coding:${item.chatId}`;
+          const edit = item.digest !== item.submissionDigest ? ":" + item.digest : "";
+          return runtime.fleetSupervisor.recordOwnerDirectiveTurn({
+            text: item.text, source: `${threadKey}:${item.requestId}${edit}`.slice(-200),
+            threadKey, at: Date.parse(item.updatedAt ?? item.createdAt)
+          }, principal);
+        },
+        beforeDispatch: async (item) => {
+          const fleet = runtime?.fleetSupervisor;
+          if (!fleet) return null; // Standalone host without a fleet.
+          const hold = await fleet.directiveDeliveryHold({ thread: { key: `coding:${item.chatId}` }, queuedAt: item.createdAt });
+          if (hold !== null && !(typeof hold === "string" && hold.trim())) throw new Error("Unverified delivery policy");
+          return hold ? { detail: hold } : null;
+        },
         onChange: (payload) => events.emit("coding-queue", payload)
       });
       codingChatQueue.restoreOnBoot({ autoDrain: true });
@@ -420,6 +470,9 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
   const companionRoutes = createCompanionRoutes({ runtime, dataDir, getChannels: () => channels, env: options.companionEnv,
     getOrigin: () => getPublicUrl() ? new URL(getPublicUrl()).origin : `http://127.0.0.1:${server.address()?.port ?? port}` });
   const nodeControlBroker = options.nodeControlBroker ?? new NodeControlBroker(options.nodeControlOptions);
+  // A transcript poll must never replace the node's normal control poll or
+  // consume a queued write. Both channels use the same enrolled identity.
+  const historyBroker = new NodeControlBroker({ onlineMs: 30_000 });
   const localIdentity = readOrCreateIdentity(dataDir);
   const lazyCodingStore = new Proxy({}, {
     get(_target, prop) {
@@ -490,8 +543,9 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
     chatQueue: {
       list: (...a) => getCodingChatQueue().list(...a),
       enqueue: (...a) => getCodingChatQueue().enqueue(...a),
+      submit: (...a) => getCodingChatQueue().submit(...a),
       holdForEdit: (...a) => getCodingChatQueue().holdForEdit(...a),
-      edit: (...a) => getCodingChatQueue().edit(...a),
+      revise: (...a) => getCodingChatQueue().revise(...a),
       remove: (...a) => getCodingChatQueue().remove(...a),
       sendNow: (...a) => getCodingChatQueue().sendNow(...a),
       drain: (...a) => getCodingChatQueue().drain(...a)
@@ -565,6 +619,9 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
     async refresh() {
       localCapabilityCache = await localNodeCapabilities().catch(() => []);
       return this.list();
+    },
+    readHistory(nodeId, payload) {
+      return historyBroker.dispatch(nodeId, "coding-history", "page", payload, { timeoutMs: 3500 });
     },
     async dispatch(nodeId, capability, operation, payload, opts) {
       if (nodeId === localIdentity.nodeId) {
@@ -741,7 +798,21 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
   // The hub's queue for each shared device conversation (conversation-queue.js).
   // Every named turn a phone or the owner's Mac sends to a shared thread runs
   // through it, in order, with the sender's authority.
+  const directiveIntakes = new WeakMap();
   const conversationQueue = new ConversationQueue({
+    // Called after conflict checks and durable submission, before waiting
+    // for a slot. A new edit gets a distinct source; a restart does not.
+    onIntake: (item) => {
+      if (item.thread !== "supervisor" || !item.principal) return;
+      const principal = mintQueuedPrincipal(item.principal);
+      const source = "queued:" + createHash("sha256").update(JSON.stringify([
+        item.sessionId, item.requestId, item.revision, item.text
+      ])).digest("hex");
+      const intake = runtime.agentHost?.beginOwnerDirective?.(item.body, principal, {
+        source, at: Date.parse(item.editedAt ?? item.createdAt)
+      });
+      if (intake) directiveIntakes.set(item.body, intake);
+    },
     dir: path.join(dataDir, "conversation-queues"),
     liveTurns,
     ...(Number.isFinite(options.queueHoldMs) ? { holdMs: options.queueHoldMs } : {}),
@@ -766,7 +837,7 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
         return principal;
       };
       try { authorize(); } catch (error) { return Promise.reject(error); }
-      return channels.handleLocalMessage(item.body, { ...hooks, authorize, parallel: hooks?.parallel === true });
+      return channels.handleLocalMessage(item.body, { ...hooks, authorize, directiveIntake: directiveIntakes.get(item.body), parallel: hooks?.parallel === true });
     },
     mintPrincipal: (spec) => mintQueuedPrincipal(spec),
     onChange: ({ sessionId, revision }) => {
@@ -1247,6 +1318,7 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
 
   let closing = false;
   let tickerHandle = null;
+  let stopSupervisorPulse = null;
   let heartbeatHandle = null;
   let paseoDeltaSyncHandle = null;
   let nodeControlWorker = null;
@@ -1264,13 +1336,14 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
   // one (the main can then list, start and reply to coding sessions here);
   // OPENAGI_CODING_NODE=0 or 1 overrides. With no workspaces chosen it lists
   // nothing and starts nothing.
-  const codingNodeEnabledHere = () => {
+  const configuredCodingNode = () => {
     if (typeof options.codingNodeEnabled === "boolean") return options.codingNodeEnabled;
     const value = String(getServiceEnv().OPENAGI_CODING_NODE ?? "").trim().toLowerCase();
     if (["0", "false", "no", "off"].includes(value)) return false;
     if (["1", "true", "yes", "on"].includes(value)) return true;
-    return Boolean(readNodeConfig(dataDir)?.remote);
+    return undefined;
   };
+  const codingNodeEnabledHere = () => configuredCodingNode() ?? Boolean(readNodeConfig(dataDir)?.remote);
   const codingNodeProvider = () => {
     // This Mac's own supervisor when it is local (the store its Integrations
     // page configures); a separate one only when this Mac itself dispatches
@@ -1312,7 +1385,41 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
   let codingImportCapability = null;
   let codingDirectCapability = null;
 
-  runtime.isBusyForRestart = () => Boolean(codingWriteRouter?.inFlightRequests?.size > 0);
+  const codingActivity = () => ({
+    managedTurns: codingDirectRunner?.activeTurns.size ?? 0,
+    workerTurns: codingDirectCapability?.activeTurnCount() ?? 0,
+    unconfirmedRemoteTurns: codingDirectRunner?.unconfirmedRemoteTurns.size ?? 0,
+    writeRequests: codingWriteRouter?.inFlightRequests?.size ?? 0,
+    queueDrains: codingChatQueue?.draining.size ?? 0,
+    approvalResolutions: codingApprovals?.inFlight.size ?? 0
+  });
+  runtime.isBusyForRestart = () => Object.values(codingActivity()).some(count => count > 0)
+    || (codingApprovals?.liveCodexCommands().length ?? 0) > 0;
+
+  const localCommandInventory = ({ includeCallbacks = false } = {}) => {
+    const scope = { scope: "local", hostNodeId: localIdentity.nodeId, observedAt: new Date().toISOString() };
+    const activity = codingActivity();
+    const counts = { live: 0, resolving: 0, forwarded: 0, expired: 0, storedPending: 0 };
+    let callbacks;
+    try {
+      const codingDir = codingStore?.dir ?? options.codingStoreOptions?.dir
+        ?? path.join(options.codingStoreOptions?.dataDir ?? dataDir, "coding");
+      const stored = codingApprovals?.commandCallbacks() ?? readStoredCodexCommandCallbacks(path.join(codingDir, "approvals"));
+      callbacks = [...stored, ...(codingDirectCapability?.commandCallbacks() ?? [])];
+    } catch {
+      return { ...scope, available: false, readyForRestart: false, activity, error: "command_inventory_unavailable" };
+    }
+    for (const callback of callbacks) {
+      counts[callback.state] += 1;
+      if (callback.storedStatus === "pending") counts.storedPending += 1;
+    }
+    const readyForRestart = counts.live === 0 && counts.resolving === 0 && counts.forwarded === 0
+      && Object.values(activity).every(count => count === 0);
+    return { ...scope, available: true, readyForRestart, activity, counts,
+      codexSandbox: codingDirectRunner?.codexDriver.sandbox?.status() ?? null,
+      workerCodexSandbox: codingDirectCapability?.sandboxStatus() ?? null,
+      ...(includeCallbacks ? { callbacks } : {}) };
+  };
 
   const runFleetUpdate = async ({ action = "check", includeNodes = false, scheduleLocalRestart = false } = {}) => {
     const op = action === "apply" ? "apply" : "check";
@@ -1553,6 +1660,7 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
       const method = req.method;
       const nodeScopedRoute = method === "POST" && [
         "/nodes/heartbeat", "/nodes/control/poll", "/nodes/control/result", "/nodes/revoke",
+        "/nodes/history/poll", "/nodes/history/result",
         "/nodes/capture-memory", "/nodes/g2/experience", "/nodes/g2/chat/completions", "/nodes/g2/cues", "/nodes/g2/ask", "/nodes/g2/listen", "/nodes/g2/speech-token", "/nodes/g2/proactive"
       ].includes(pathname)
         || isNodeReconnectRequestRoute(method, pathname)
@@ -1749,7 +1857,18 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
             }
           } catch { /* fallback to existingEnv */ }
         }
-        return sendHtml(res, 200, (url.searchParams.get("advanced") === "1" ? renderAdvancedWizard : renderWizard)({ existingEnv: process.env, existingFleet, dataDir }), extraCookies);
+        // An auth-only bootstrap (for example, the ChatGPT callback) is
+        // still a new model setup. The running fleet's defaults are not
+        // owner preferences unless a mode was persisted.
+        const fleetStore = runtime.fleetSupervisor?.store;
+        if (!hasConfiguredModel() && fleetStore && !fleetStore.state?.mode && !process.env.OPENAGI_FLEET_MODE) existingFleet = null;
+        const args = { existingEnv: process.env, existingFleet, dataDir };
+        if (url.searchParams.get("advanced") === "1") return sendHtml(res, 200, renderAdvancedWizard(args), extraCookies);
+        const { claudeCli, codexCli } = await setupCliStatus();
+        return sendHtml(res, 200, renderWizard({ ...args, detectedProviders: {
+          claudeCli: claudeCli.available, claudeInstalled: claudeCli.installed, claudeModels: claudeCli.models, claudeModel: claudeCli.model,
+          codexCli: codexCli.available, codexInstalled: codexCli.installed, codexModels: codexCli.models, codexModel: codexCli.model
+        } }), extraCookies);
       }
       if (method === "GET" && pathname === "/setup/status") {
         const chatgpt = (() => {
@@ -1763,14 +1882,14 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
         return sendJson(res, 200, {
           onDevice: Boolean(deviceModelHub.connected && deviceModelHub.info && deviceModelHub.info.model !== "unavailable"),
           availability: deviceModelHub.connected ? deviceModelHub.info?.availability ?? "connecting" : "disconnected",
-          claudeCli: claudeCliStatus(),
-          codexCli: codexCliStatus(),
-          chatgpt
+          ...await setupCliStatus(),
+          chatgpt,
+          planEnabled: isPlanUsable(dataDir)
         });
       }
       if (method === "POST" && pathname === "/setup/save") {
         const body = await readJson(req);
-        const unavailable = subscriptionError(body.OPENAGI_PROVIDER?.toLowerCase?.());
+        const unavailable = await subscriptionError(body.OPENAGI_PROVIDER?.toLowerCase?.(), { verifyClaude: body.setupModel === true });
         if (unavailable) return sendJson(res, 400, { error: "subscription_unavailable", message: unavailable });
         if (body.setupModel === true) {
           const choice = body.OPENAGI_PROVIDER;
@@ -1781,6 +1900,11 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
           if (required && !String(body[required] || process.env[required] || "").trim()) {
             return sendJson(res, 400, { error: choice === "local" ? "Enter the name of an installed local model." : "Enter your API key to connect this provider." });
           }
+        }
+        if (body.setupModel === true && body.OPENAGI_PROVIDER === "claude-cli") body.OPENAGI_CLAUDE_CLI_PLAN_ONLY = "1";
+        if (body.setupModel === true && ["claude-cli", "codex-cli", "chatgpt"].includes(body.OPENAGI_PROVIDER)) {
+          body.OPENAGI_FALLBACK_PROVIDERS ??= process.env.OPENAGI_PROVIDER === body.OPENAGI_PROVIDER
+            ? process.env.OPENAGI_FALLBACK_PROVIDERS || "none" : "none";
         }
         let result;
         try { result = saveEnv({ dataDir, values: body }); }
@@ -1913,6 +2037,10 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
           if (!["anthropic", "claude-cli", "openai", "chatgpt", "codex-cli", "local", "on-device"].includes(preference)) {
             return sendJson(res, 400, { ok: false, error: "Choose a model provider." });
           }
+          if (["claude-cli", "codex-cli"].includes(preference)) {
+            const unavailable = await subscriptionError(preference, { verifyClaude: true });
+            if (unavailable) return sendJson(res, 400, { ok: false, error: "subscription_unavailable", message: unavailable });
+          }
           const value = key => String(body[key] ?? "").trim() || process.env[key] || undefined;
           const keyName = preference === "openai" ? "OPENAI_API_KEY" : preference === "anthropic" ? "ANTHROPIC_API_KEY" : null;
           if (keyName && !value(keyName)) return sendJson(res, 400, { ok: false, error: `Enter your ${preference === "openai" ? "OpenAI" : "Anthropic"} API key to continue.` });
@@ -1922,7 +2050,7 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
           provider = createModelProvider({ preferred: preference, mobile: false, failover: false, budgetGuard: runtime.budget, dataDir,
             anthropic: { apiKey: value("ANTHROPIC_API_KEY"), model: value("ANTHROPIC_MODEL"), baseUrl: value("ANTHROPIC_BASE_URL") },
             openai: { apiKey: value("OPENAI_API_KEY"), model: value("OPENAI_MODEL"), baseUrl: value("OPENAI_BASE_URL") },
-            claudeCli: value("CLAUDE_CLI_MODEL") ? { model: value("CLAUDE_CLI_MODEL") } : {},
+            claudeCli: { model: value("CLAUDE_CLI_MODEL"), planOnly: preference === "claude-cli" },
             codexCli: value("CODEX_CLI_MODEL") ? { model: value("CODEX_CLI_MODEL") } : {},
             local: { apiKey: value("OPENAGI_LOCAL_API_KEY"), model: value("OPENAGI_LOCAL_MODEL"), baseUrl: value("OPENAGI_LOCAL_BASE_URL") }
           });
@@ -1948,7 +2076,10 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
           if (result?.provider === "deterministic" || result?.provider === "on-device" && kind !== "on-device") {
             throw new Error("The selected model did not answer. Check its connection and try again.");
           }
-          return sendJson(res, 200, { ok: true, reply: result.text, model: result.model || provider.model || kind });
+          const id = result.model || provider.model || kind;
+          const model = kind === "codex-cli" && id === "auto" ? "Codex default"
+            : kind === "claude-cli" && id === "default" ? "Claude Code default" : id;
+          return sendJson(res, 200, { ok: true, reply: result.text, model });
         } catch (error) {
           let message;
           if (kind === "on-device") {
@@ -1991,7 +2122,25 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
         return res.end();
       }
 
-      if (method === "GET" && pathname === "/") return sendHtml(res, 200, renderApp(), extraCookies);
+      // Local owner diagnostics. This route is outside the main-data relay and
+      // intentionally accepts neither phone nor operational node credentials.
+      if (pathname === "/coding/api/direct/command-callbacks") {
+        res.setHeader("Cache-Control", "no-store");
+        if (!gatewayOwnerBearerAuthenticated && !gatewayCookieAuthenticated) {
+          res.setHeader("WWW-Authenticate", "Bearer");
+          return sendJson(res, 401, { error: "local_owner_auth_required" });
+        }
+        if (method !== "GET") {
+          res.setHeader("Allow", "GET");
+          return sendJson(res, 405, { error: "method_not_allowed" });
+        }
+        const inventory = localCommandInventory({ includeCallbacks: true });
+        return sendJson(res, inventory.available ? 200 : 503, inventory);
+      }
+      if (method === "GET" && pathname === "/") {
+        res.setHeader("Cache-Control", "no-store");
+        return sendHtml(res, 200, renderApp(visibleDashboardPlugins()), extraCookies);
+      }
       // /health is a PUBLIC route (isPublicRoute in auth.js) and must stay one:
       // launchd, the Docker HEALTHCHECK and the setup wizard's post-restart
       // poll all need an answer before any credential exists. But it used to
@@ -2022,6 +2171,10 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
       if (method === "GET" && pathname === "/health") {
         const probe = { ok: true, firstRun: isFirstRun() };
         if (checkAuth(req, url, getAuthToken()).ok) probe.status = runtime.status();
+        if (gatewayOwnerBearerAuthenticated || gatewayCookieAuthenticated) {
+          res.setHeader("Cache-Control", "no-store");
+          probe.codingCommandCallbacks = localCommandInventory();
+        }
         return sendJson(res, 200, probe);
       }
       if (method === "GET" && pathname === "/getting-started") return sendJson(res, 200, getStartedStatus(runtime));
@@ -2108,6 +2261,7 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
           return sendJson(res, 404, { error: "unknown node" });
         }
         nodeControlBroker.removeNode(nodeId, "node credential was revoked by the main owner");
+        historyBroker.removeNode(nodeId, "node credential was revoked by the main owner");
         nodeRegistry.revoke(nodeId);
         forgetMobilePush(nodeId, { endActivity: true });
         g2Requests?.sweep();
@@ -2485,12 +2639,13 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
           return sendJson(res, 403, { error: "nodeId does not match scoped credential" });
         }
         nodeControlBroker.removeNode(requestNodeId, "node credential was revoked");
+        historyBroker.removeNode(requestNodeId, "node credential was revoked");
         nodeRegistry.revoke(requestNodeId);
         forgetMobilePush(requestNodeId);
         g2Requests?.sweep();
         return sendJson(res, 200, { ok: true, revoked: true });
       }
-      if (method === "POST" && pathname === "/nodes/control/poll") {
+      if (method === "POST" && (pathname === "/nodes/control/poll" || pathname === "/nodes/history/poll")) {
         const body = await readJsonLimited(req, 128 * 1024);
         if (typeof body.nodeId !== "string" || !body.nodeId) {
           return sendJson(res, 400, { error: "nodeId is required" });
@@ -2503,15 +2658,16 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
           return sendJson(res, 409, { error: "node must heartbeat before polling for control work" });
         }
         const timeoutMs = Math.max(1, Math.min(25_000, Number(body.timeoutMs) || 20_000));
-        const pollPromise = nodeControlBroker.poll(body.nodeId, body.capabilities, {
+        const historyOnly = pathname === "/nodes/history/poll";
+        const pollPromise = (historyOnly ? historyBroker : nodeControlBroker).poll(body.nodeId, body.capabilities, {
           timeoutMs,
           revocationsOnly: body.revocationsOnly === true
         });
-        codingChatQueue?.notifyHostOnline?.(body.nodeId);
+        if (!historyOnly) codingChatQueue?.notifyHostOnline?.(body.nodeId);
         const command = await pollPromise;
         return sendJson(res, 200, { command });
       }
-      if (method === "POST" && pathname === "/nodes/control/result") {
+      if (method === "POST" && (pathname === "/nodes/control/result" || pathname === "/nodes/history/result")) {
         const body = await readJsonLimited(req, MAX_NODE_RESULT_BYTES);
         if (typeof body.nodeId !== "string" || typeof body.commandId !== "string") {
           return sendJson(res, 400, { error: "nodeId and commandId are required" });
@@ -2519,7 +2675,7 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
         if (body.nodeId !== requestNodeId) {
           return sendJson(res, 403, { error: "nodeId does not match scoped credential" });
         }
-        const accepted = nodeControlBroker.deliver(body.nodeId, body.commandId, {
+        const accepted = (pathname === "/nodes/history/result" ? historyBroker : nodeControlBroker).deliver(body.nodeId, body.commandId, {
           result: body.result,
           error: typeof body.error === "string" ? body.error.slice(0, 500) : null
         });
@@ -3111,6 +3267,11 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
             }
             const sessionId = sharedSessionId(queueRoute.thread, body.conversationId ?? conversationId);
             const item = conversationQueue.update(sessionId, queueRoute.requestId, actor, body);
+            const saved = conversationQueue.find(sessionId, queueRoute.requestId);
+            const intake = body.text !== undefined && saved && directiveIntakes.get(saved.body);
+            if (intake && (await intake).failed) {
+              return sendJson(res, 503, { error: "directive_unconfirmed", message: "Edit saved; Supervisor did not confirm the control." });
+            }
             return sendJson(res, 200, { item, queue: conversationQueue.snapshot(sessionId, actorKey) });
           }
           if (method === "DELETE" && !queueRoute.sendNow && !queueRoute.runParallel) {
@@ -3626,6 +3787,10 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
               if (error instanceof QueueError) return sendJson(res, error.status, { error: error.code, message: error.message });
               throw error;
             }
+            const intake = directiveIntakes.get(submitted.item.body);
+            if (intake && (await intake).failed) {
+              return sendJson(res, 503, { error: "directive_unconfirmed", requestId: clientTurnId, message: "Message queued; Supervisor did not confirm the control." });
+            }
             const launchedParallel = submitted.parallel === true;
             if (enqueueRoute) {
               const next = sendNext ? await sendQueuedNext(sessionId, clientTurnId, queueActor).catch(() => null) : null;
@@ -4063,7 +4228,31 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
           if (preference !== undefined && !MODEL_PREFERENCES.includes(preference)) {
             return sendJson(res, 400, { error: "invalid_preference", allowed: MODEL_PREFERENCES });
           }
-          const unavailable = subscriptionError(preference);
+          const fallback = body.apiFallback;
+          if (fallback !== undefined) {
+            if (!["none", "openai", "anthropic"].includes(fallback) ||
+                Object.keys(body).some(k => !["apiFallback", "preference"].includes(k))) {
+              return sendJson(res, 400, { error: "invalid_fallback" });
+            }
+            const current = modelSettings();
+            if (!["claude-cli", "codex-cli", "chatgpt"].includes(preference) || current.preference !== preference ||
+                current.active.provider !== preference) return sendJson(res, 409, { error: "plan_changed" });
+            if (fallback !== "none" && !current.providers[fallback].configured) {
+              return sendJson(res, 400, { error: "fallback_unconfigured", message: "Configure the API key first." });
+            }
+            saveEnv({ dataDir, values: { OPENAGI_FALLBACK_PROVIDERS: fallback } });
+            await rebuildModelProvider();
+            const cli = await setupCliStatus();
+            const saved = modelSettings();
+            const expected = fallback === "none" ? [] : [fallback];
+            if (saved.active.provider !== preference || JSON.stringify(saved.active.fallbacks) !== JSON.stringify(expected)) {
+              saveEnv({ dataDir, values: { OPENAGI_FALLBACK_PROVIDERS: "none" } });
+              await rebuildModelProvider();
+              return sendJson(res, 409, { error: "fallback_not_applied" });
+            }
+            return sendJson(res, 200, { ...saved, providers: { ...saved.providers, ...cli } });
+          }
+          const unavailable = await subscriptionError(preference, { verifyClaude: body.claudeCliModel !== undefined });
           if (unavailable) return sendJson(res, 400, { error: "subscription_unavailable", message: unavailable });
           const values = {};
           const take = (field, key, max) => {
@@ -4083,6 +4272,7 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
             return sendJson(res, 400, { error: "invalid_field", field: error.message });
           }
           if (preference) values.OPENAGI_PROVIDER = preference;
+          if (preference === "claude-cli" && values.CLAUDE_CLI_MODEL) values.OPENAGI_CLAUDE_CLI_PLAN_ONLY = "1";
           const CLEARABLE = {
             anthropicKey: "ANTHROPIC_API_KEY",
             openaiKey: "OPENAI_API_KEY",
@@ -4095,7 +4285,9 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
           saveEnv({ dataDir, values, clear });
           await rebuildModelProvider();
         }
-        return sendJson(res, 200, modelSettings());
+        const cli = await setupCliStatus();
+        const settings = modelSettings();
+        return sendJson(res, 200, { ...settings, providers: { ...settings.providers, ...cli } });
       }
       // Re-run the newer-model check now (same as the daily job).
       if (method === "POST" && pathname === "/settings/models/upgrades/check") {
@@ -4115,9 +4307,18 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
         }
         const started = Date.now();
         const controller = new AbortController();
-        const timer = setTimeout(() => controller.abort(), 30_000);
+        let timer;
+        const deadline = new Promise((_, reject) => {
+          timer = setTimeout(() => {
+            reject(new Error("Model verification timed out."));
+            controller.abort();
+          }, options.modelProbeTimeoutMs ?? 30_000);
+        });
         try {
-          const result = await provider.generate({ input: "Reply with exactly: OK", messages: [], tools: [], agent: { name: "OpenAGI" }, context: { signal: controller.signal } });
+          const result = await Promise.race([
+            provider.generate({ input: "Reply with exactly: OK", messages: [], tools: [], agent: { name: "OpenAGI" }, context: { signal: controller.signal } }),
+            deadline
+          ]);
           const text = String(result?.text ?? "").trim();
           if (!text || result.provider !== kind || result.stoppedAtProviderFailure) {
             return sendJson(res, 200, { ok: false, error: "verification_failed", message: "The selected provider did not answer." });
@@ -4168,7 +4369,7 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
         if (!["auto", "anthropic", "claude-cli", "openai", "chatgpt", "codex-cli", "local"].includes(choice)) {
           return sendJson(res, 400, { error: "preference must be one of: auto, anthropic, claude-cli, openai, chatgpt, codex-cli, local" });
         }
-        const unavailable = subscriptionError(choice);
+        const unavailable = await subscriptionError(choice);
         if (unavailable) return sendJson(res, 400, { error: "subscription_unavailable", message: unavailable });
         const { saveEnv } = await import("./setup-wizard.js");
         saveEnv({ dataDir, values: { OPENAGI_PROVIDER: choice } });
@@ -4495,7 +4696,8 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
       }
       if (method === "GET" && pathname === "/fleet") {
         // Pass extraCookies so /fleet?token= signs in like the dashboard does.
-        res.setHeader("Cache-Control", "no-store"); return sendHtml(res, 200, fleetPage, extraCookies);
+        res.setHeader("Cache-Control", "no-store");
+        return sendHtml(res, 200, renderFleetPage(visibleDashboardPlugins()), extraCookies);
       }
       if (pathname === "/goals" && (method === "GET" || method === "POST")) {
         res.setHeader("Cache-Control", "no-store");
@@ -4599,6 +4801,34 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
           return;
         }
         return sendJson(res, result.status, result.body);
+      }
+      if (pathname === "/api/plugins" || pathname.startsWith("/api/plugins/")) {
+        res.setHeader("Cache-Control", "no-store");
+        if (method === "POST") {
+          if (requestNodeId || req.headers["x-openagi-agent-id"] || req.headers["x-openagi-session"]
+              || req.headers["x-openagi-main-hop"] || url.searchParams.has("token")
+              || (gatewayAuthToken && !gatewayCookieAuthenticated && !gatewayOwnerBearerAuthenticated)) {
+            return sendJson(res, 403, { error: "Change plugins from the owner dashboard." });
+          }
+          if (!/^application\/json(?:\s*;|$)/i.test(req.headers["content-type"] ?? "")) {
+            return sendJson(res, 415, { error: "Use application/json." });
+          }
+        }
+        const pluginActor = resolveRequestActor();
+        try {
+          const result = await pluginRoute(method, pathname, url, () => readJsonLimited(req, 1024).catch(() => null), {
+            actor: pluginActor.by, actorVia: pluginActor.via
+          });
+          return sendJson(res, result.status, result.body);
+        } catch (error) {
+          logOperationalEvent("dashboard-plugin-error", { component: "http", reason: error?.code ?? error?.name ?? "error" }, "warn");
+          return sendJson(res, 503, { error: "Dashboard plugins are temporarily unavailable." });
+        }
+      }
+      if (pathname === "/fleet/api/accountability") {
+        res.setHeader("Cache-Control", "no-store");
+        if (method !== "GET") return sendJson(res, 405, { error: "Use GET." });
+        return sendJson(res, 200, readAccountabilityReport(dataDir));
       }
       if (pathname.startsWith("/fleet/api/")) {
         res.setHeader("Cache-Control", "no-store");
@@ -5877,6 +6107,7 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
           channels?.start();
           if (!mobileProfile) runtime.codingSupervisor?.start?.();
           runtime.fleetSupervisor?.start?.();
+          if (!mobileProfile) stopSupervisorPulse = startSupervisorPulse(runtime.fleetSupervisor, dataDir);
           mobilePush?.start();
           if (tickerMs > 0) {
             tickerHandle = setInterval(() => {
@@ -5974,7 +6205,7 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
           // sessions fresh in CodingStore without manual re-import.
           const paseoDeltaSyncEnabled = process.env.NODE_ENV !== "test" && shouldAutoImportHistory({
             paired: Boolean(pairing?.remote),
-            codingNode: codingNodeEnabledHere(),
+            codingNode: configuredCodingNode() === true,
             fleetHost: getServiceEnv().OPENAGI_FLEET_SUPERVISOR === "1" && !getServiceEnv().OPENAGI_FLEET_NODE,
             enabled: options.codingPaseoDeltaSync,
             disabled: process.env.OPENAGI_DISABLE_PASEO_DELTA_SYNC === "1"
@@ -6092,6 +6323,7 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
         runtime.codingSupervisor?.stop?.();
         codingNode?.stop?.();
         selfFixNode?.stop?.();
+        stopSupervisorPulse?.();
         runtime.fleetSupervisor?.stop?.();
         mobilePush?.stop();
         imessageBridgeRuntime?.stop?.();
@@ -6116,6 +6348,7 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
           .catch(() => {})
           .finally(() => {
             nodeControlBroker.close();
+            historyBroker.close();
             server.close((error) => (error ? reject(error) : resolve()));
           });
       });
@@ -6875,7 +7108,7 @@ export function withLiveApprovalStatus(session, store) {
   };
 }
 
-function renderApp() {
+function renderApp(enabledPlugins = []) {
   return `<!doctype html>
 <html lang="en">
 <head>
@@ -7428,11 +7661,12 @@ function renderApp() {
     .page-chat .page-chat-send:hover:not(:disabled) { opacity: 0.9; }
     .page-chat .page-chat-send:disabled { opacity: 0.5; cursor: not-allowed; }
     ${shellStyles}
+    ${dashboardPluginStyles}
   </style>
 </head>
 <body>
 <div class="app">
-  ${navigation}
+  ${dashboardNavigation(enabledPlugins)}
   <div class="workspace">
   <header class="workspace-header">
     <button type="button" id="menuToggle" aria-controls="appNavigation" aria-expanded="false" aria-label="Toggle navigation">☰</button>
@@ -7963,7 +8197,9 @@ function showSidebar(yes) {
 }
 
 async function switchTab(tab, { historyMode = "push" } = {}) {
-  if (!document.querySelector('nav button[data-tab="' + CSS.escape(tab) + '"]')) tab = "chat";
+  const tabButton = document.querySelector('nav button[data-tab="' + CSS.escape(tab) + '"]');
+  if (!tabButton) tab = "chat";
+  else if (tabButton.dataset.plugin && tabButton.hidden) tab = "plugins";
   if (tab !== "activity") state.historyObserver?.disconnect();
   if (state.tab === "chat" && $("input")) state.chatDraft = $("input").value;
   const tabUrl = new URL(window.location.href);
@@ -8004,6 +8240,9 @@ async function switchTab(tab, { historyMode = "push" } = {}) {
       const latest = latestInteractiveSession(state.sessions);
       if (latest) await loadSession(latest.id);
     }
+  } else if (tab === "plugins" || tabButton?.dataset.plugin) {
+    showSidebar(false);
+    await renderDashboardPluginTab(tab);
   } else if (tab === "supervisor") {
     showSidebar(false);
     renderSupervisor();
@@ -9605,6 +9844,7 @@ function openMcpComposer() {
 }
 
 ${workspaceUi}
+${dashboardPluginUi}
 ${codingSupervisorUi}
 ${getStartedUi}
 ${vocaleoUi}
@@ -12922,7 +13162,12 @@ setInterval(() => {
 
 // Honor ?tab=X in URL on first load — notifications + Mac tray menu deep-link
 // to specific tabs and we need to land on them. Defaults to chat.
-const VALID_TABS = new Set(["chat","get-started","supervisor","tasks","review","approvals","memory","cron","skills","mcp","integrations","agents","coding-agents","nodes","channels","budget","outcomes","scrutiny","health","activity","suggestions","computer-use","today"]);
+const VALID_TABS = new Set(${JSON.stringify([
+  "chat", "get-started", "supervisor", "tasks", "review", "approvals", "memory", "cron",
+  "skills", "mcp", "integrations", "agents", "coding-agents", "nodes", "channels",
+  "budget", "outcomes", "scrutiny", "health", "activity", "suggestions", "computer-use",
+  "today", "plugins", ...dashboardPlugins.map((plugin) => plugin.id)
+])});
 const initialTab = (() => {
   try {
     const t = new URLSearchParams(window.location.search).get("tab");

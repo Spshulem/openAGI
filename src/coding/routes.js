@@ -162,6 +162,10 @@ export function createCodingRoute({
     ?? opts?.env?.PASEO_HOME
     ?? process.env.PASEO_HOME
     ?? path.join(opts?.homeDir ?? os.homedir(), ".paseo");
+  // Importers use the synchronous queue primitive. Native submissions also
+  // wait for the owner's controls to reach the authoritative supervisor.
+  const submit = (...args) => chatQueue.submit ? chatQueue.submit(...args) : chatQueue.enqueue(...args);
+  const revise = (...args) => chatQueue.revise ? chatQueue.revise(...args) : chatQueue.edit(...args);
   return async function codingRoute(method, pathname, url, readBody, { actor = "owner", principal = null, headers = {} } = {}) {
     if (!pathname.startsWith(PREFIX)) return null;
     if (!store) return fail(503, "Coding workspace store is unavailable.");
@@ -214,14 +218,15 @@ export function createCodingRoute({
           if (method !== "GET") return fail(405, "Use GET.");
           const chatId = url?.searchParams?.get("chatId") || null;
           const status = url?.searchParams?.get("status") || null;
-          return ok({ approvals: approvalStore.list({ chatId, status }) });
+          return ok({ approvals: approvalStore.list({ chatId, status, projectCommandCallbacks: true }) });
         }
         if (parts.length === 3 && parts[2] === "resolve") {
           if (method !== "POST") return fail(405, "Use POST.");
           const approvalId = decodeURIComponent(parts[1]);
           const body = (await readBody?.()) ?? {};
+          if (typeof body.decision !== "string" || !body.decision.trim()) return fail(400, "An explicit decision is required.");
           const res = await approvalStore.resolve(approvalId, {
-            decision: body.decision ?? "approve",
+            decision: body.decision,
             answer: body.answer ?? null,
             decidedBy: body.decidedBy ?? actor ?? "owner",
             expectedRevision: body.expectedRevision ?? null
@@ -312,11 +317,12 @@ export function createCodingRoute({
         let receipt = null;
         if (typeof body.prompt === "string" && body.prompt.trim() && chatQueue) {
           const requestId = body.requestId ?? `req_${crypto.randomUUID()}`;
-          const enq = chatQueue.enqueue(started.chat.chatId, {
+          const enq = await submit(started.chat.chatId, {
             requestId,
             text: body.prompt,
             senderDevice: body.senderDevice ?? actor ?? "mac",
-            senderPrincipal: principal
+            senderPrincipal: principal,
+            ownerInstruction: actor === "owner" && Boolean(principal)
           });
           if (body.wait === true) {
             await chatQueue.drain(started.chat.chatId);
@@ -348,7 +354,7 @@ export function createCodingRoute({
             workspace,
             lease: leaseManager?.get?.(chatId) ?? null,
             queue: chatQueue?.list?.(chatId) ?? [],
-            approvals: approvalStore?.list?.({ chatId, status: "pending" }) ?? []
+            approvals: approvalStore?.list?.({ chatId, status: "pending", projectCommandCallbacks: true }) ?? []
           });
         }
 
@@ -544,15 +550,16 @@ export function createCodingRoute({
               }
               const body = (await readBody?.()) ?? {};
               const requestId = body.requestId ?? `req_${crypto.randomUUID()}`;
-              const enq = chatQueue.enqueue(chatId, {
+              const enq = await submit(chatId, {
                 requestId,
                 text: body.text,
                 senderDevice: body.senderDevice ?? actor ?? "mac",
                 senderPrincipal: principal,
+                ownerInstruction: actor === "owner" && Boolean(principal),
                 sendNow: body.sendNow === true
               });
               let receipt = enq.receipt;
-              if (body.sendNow === true && !enq.deduped) {
+              if (body.sendNow === true && !enq.deduped && receipt.status !== "cancelled") {
                 const updated = await chatQueue.sendNow(chatId, requestId);
                 receipt = chatQueue.list(chatId).find((i) => i.requestId === requestId) ?? updated;
               }
@@ -570,9 +577,10 @@ export function createCodingRoute({
               if (body.hold === true) {
                 return ok({ item: chatQueue.holdForEdit(chatId, requestId, { editorDevice: body.editorDevice ?? actor ?? "mac" }) });
               }
-              const edited = chatQueue.edit(chatId, requestId, {
+              const edited = await revise(chatId, requestId, {
                 text: body.text,
                 expectedRevision: body.expectedRevision,
+                ownerInstruction: actor === "owner" && Boolean(principal),
                 ...(principal ? { senderPrincipal: principal } : {})
               });
               if (body.autoDrain !== false) chatQueue.drain(chatId).catch(() => {});
@@ -612,15 +620,16 @@ export function createCodingRoute({
           }
           if (chatQueue) {
             const requestId = body.requestId ?? `req_${crypto.randomUUID()}`;
-            const enq = chatQueue.enqueue(chatId, {
+            const enq = await submit(chatId, {
               requestId,
               text: body.text,
               senderDevice: body.senderDevice ?? actor ?? "mac",
               senderPrincipal: principal,
+              ownerInstruction: actor === "owner" && Boolean(principal),
               sendNow: body.sendNow === true
             });
             let receipt = enq.receipt;
-            if (body.sendNow === true && !enq.deduped) {
+            if (body.sendNow === true && !enq.deduped && receipt.status !== "cancelled") {
               const updated = await chatQueue.sendNow(chatId, requestId);
               receipt = chatQueue.list(chatId).find((i) => i.requestId === requestId) ?? updated;
             }
@@ -693,7 +702,12 @@ export function createCodingRoute({
             : rawSup;
         }
 
-        const merged = [...codingHits, ...supervisorHits]
+        const codingCap = Math.min(codingHits.length, limit - Math.min(supervisorHits.length, Math.floor(limit / 2)));
+        const supCap = limit - codingCap;
+        const merged = [
+          ...codingHits.slice(0, codingCap),
+          ...supervisorHits.slice(0, supCap)
+        ]
           .sort((a, b) => String(b.at ?? b.ts ?? "").localeCompare(String(a.at ?? a.ts ?? "")))
           .slice(0, limit);
         return ok({ query, hits: merged });

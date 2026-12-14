@@ -5,7 +5,7 @@
 // letting the OpenAGI ToolRegistry remain the sole authority and executor for
 // OpenAGI tools (including owner confirmation / `/v1/decisions` gates).
 
-import { spawn, spawnSync } from "node:child_process";
+import { spawn } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -21,6 +21,7 @@ import {
 import { isTransientProviderError } from "./agent-failure.js";
 import { recordModelTransientFailure } from "./fleet/proxy-health.js";
 import { DEFAULT_ANTHROPIC_MODEL, DEFAULT_OPENAI_MODEL, reasoningEffortsForModel } from "./model-router.js";
+import { codexConfiguredModel } from "./cli-model-catalog.js";
 import { providerFailureStop } from "./model-provider.js";
 
 const CODEX_CLI_EFFORTS = Object.freeze(["minimal", "low", "medium", "high", "xhigh"]);
@@ -37,7 +38,8 @@ const LIGHTWEIGHT_CLI_TASKS = Object.freeze(new Set([
 const DEFAULT_CLAUDE_CLI_FAST_MODEL = "haiku";
 const DISABLED_FAST_MODEL_VALUES = new Set(["none", "off", "false", "0", "base", "default"]);
 // What the CLI's config accepts AND the target model takes.
-const codexEffortsForModel = (model) => reasoningEffortsForModel(model).filter((e) => CODEX_CLI_EFFORTS.includes(e));
+const codexEffortsForModel = (model) => reasoningEffortsForModel(model === "auto" ? DEFAULT_OPENAI_MODEL : model)
+  .filter((e) => CODEX_CLI_EFFORTS.includes(e));
 const claudeEffortsForModel = (model) => {
   const id = String(model ?? "").trim().toLowerCase();
   if (!id) return [...CLAUDE_CLI_EFFORTS];
@@ -229,7 +231,8 @@ export function claudeCliStatus({ env = process.env, homeDir = os.homedir(), fs:
     String(env?.ANTHROPIC_AUTH_TOKEN ?? "").trim()
     || String(env?.CLAUDE_CODE_OAUTH_TOKEN ?? "").trim()
   );
-  const hasAuth = hasEnvAuth
+  const hasAuth = claudePlanChecks.get(JSON.stringify([bin, homeDir, explicitConfigDir]))?.signedIn === true
+    || hasEnvAuth
     || hasCredentialFile(path.join(configDir, ".credentials.json"), fsImpl)
     || hasCredentialFile(path.join(configDir, "credentials.json"), fsImpl)
     || hasCredentialFile(path.join(configDir, "auth.json"), fsImpl)
@@ -247,7 +250,43 @@ export function claudeCliStatus({ env = process.env, homeDir = os.homedir(), fs:
   };
 }
 
-function codexCredentialStore(codexHome, fsImpl) {
+// Claude Code's onboarding markers are useful for legacy CLI providers, but
+// they do not prove a current subscription (in particular on macOS Keychain).
+const claudePlanChecks = new Map();
+export async function verifyClaudePlanStatus({ env = process.env, homeDir = os.homedir(), fresh = false } = {}) {
+  const bin = findCliBinary("claude", { env, homeDir });
+  const configDir = env.CLAUDE_CONFIG_DIR?.trim() || null;
+  const key = JSON.stringify([bin, homeDir, configDir]);
+  const status = signedIn => ({ installed: Boolean(bin), available: signedIn, signedIn });
+  const base = env.ANTHROPIC_BASE_URL?.trim().replace(/\/+$/, "");
+  if (!bin || (base && !["https://api.anthropic.com", "https://api.anthropic.com/v1"].includes(base))
+    || env.ANTHROPIC_AUTH_TOKEN?.trim()) return status(false);
+  let entry = claudePlanChecks.get(key);
+  if (!entry) {
+    entry = { signedIn: false, expires: 0 };
+    claudePlanChecks.set(key, entry);
+  }
+  if (!entry.pending && (fresh || Date.now() >= entry.expires)) {
+    entry.pending = defaultRunCli(bin, ["auth", "status", "--json"], {
+      cwd: os.tmpdir(), timeoutMs: 2500,
+      env: buildCliChildEnv({ env, homeDir, kind: "claude", binPath: bin })
+    }).then(result => {
+      const auth = parseJsonCandidate(result.stdout);
+      return result.code === 0 && auth?.loggedIn === true &&
+        ["claude.ai", "oauth_token"].includes(auth.authMethod) &&
+        (!auth.apiProvider || auth.apiProvider === "firstParty");
+    }).catch(() => false).then(signedIn => {
+      entry.signedIn = signedIn;
+      entry.expires = Date.now() + (signedIn ? 30000 : 3000);
+      entry.pending = null;
+      if (claudePlanChecks.size > 64) claudePlanChecks.delete(claudePlanChecks.keys().next().value);
+      return signedIn;
+    });
+  }
+  return status(entry.pending ? await entry.pending : entry.signedIn);
+}
+
+export function codexCredentialStore(codexHome, fsImpl = fs) {
   try {
     const config = fsImpl.readFileSync(path.join(codexHome, "config.toml"), "utf8");
     return config.match(/^\s*cli_auth_credentials_store\s*=\s*["'](keyring|auto)["']/m)?.[1] ?? "file";
@@ -256,29 +295,60 @@ function codexCredentialStore(codexHome, fsImpl) {
   }
 }
 
-export function codexCliStatus({ env = process.env, homeDir = os.homedir(), fs: fsImpl = fs } = {}) {
-  const bin = findCliBinary("codex", { env, homeDir, fs: fsImpl });
+// Health and model pickers are synchronous. Keep their last observation separate
+// from admission: an actual turn or an explicit login check awaits a fresh probe.
+const keyringChecks = new Map();
+function checkCodexKeyring({ bin, homeDir, codexHome, env, store }, fresh) {
+  const key = JSON.stringify([bin, homeDir, codexHome, store]);
+  let entry = keyringChecks.get(key);
+  if (!entry) {
+    entry = { signedIn: false, expires: 0 };
+    keyringChecks.set(key, entry);
+  }
+  if (!entry.pending && (fresh || Date.now() >= entry.expires)) {
+    entry.pending = defaultRunCli(bin, ["login", "status"], {
+      cwd: os.tmpdir(), timeoutMs: 1500,
+      env: buildCliChildEnv({ env, homeDir, kind: "codex", binPath: bin })
+    }).then(result => result.code === 0 && /^Logged in using ChatGPT\b/im.test(`${result.stdout}\n${result.stderr}`))
+      .catch(() => false)
+      .then(signedIn => {
+        entry.signedIn = signedIn;
+        entry.expires = Date.now() + (signedIn ? 30000 : 3000);
+        entry.pending = null;
+        if (keyringChecks.size > 64) keyringChecks.delete(keyringChecks.keys().next().value);
+        return signedIn;
+      });
+  }
+  return entry;
+}
+
+function readCodexStatus({ env = process.env, homeDir = os.homedir(), fs: fsImpl = fs, binary } = {}, fresh, wait = fresh) {
+  const bin = binary ?? findCliBinary("codex", { env, homeDir, fs: fsImpl });
   const codexHome = env.CODEX_HOME?.trim() || path.join(homeDir, ".codex");
   const store = codexCredentialStore(codexHome, fsImpl);
-  let hasAuth = false;
-  if (store === "file") {
-    const auth = readJsonFileSafe(path.join(codexHome, "auth.json"), fsImpl);
-    hasAuth = (!auth?.auth_mode || auth.auth_mode === "chatgpt") && !auth?.OPENAI_API_KEY
-      && Boolean(typeof auth?.tokens?.access_token === "string" && auth.tokens.access_token.trim());
-  } else if (bin) {
-    const result = spawnSync(bin, ["login", "status"], {
-      cwd: os.tmpdir(), encoding: "utf8", timeout: 1500, maxBuffer: 8192,
-      env: buildCliChildEnv({ env, homeDir, kind: "codex", binPath: bin })
-    });
-    hasAuth = result.status === 0 && /^Logged in using ChatGPT\b/im.test(`${result.stdout}\n${result.stderr}`);
-  }
-  return {
-    available: Boolean(bin && hasAuth),
+  const status = signedIn => ({
+    available: Boolean(bin && signedIn),
     installed: Boolean(bin),
     bin: bin ?? null,
-    signedIn: Boolean(hasAuth),
-    model: String(env?.CODEX_CLI_MODEL ?? "").trim() || DEFAULT_OPENAI_MODEL
-  };
+    signedIn,
+    model: codexConfiguredModel({ env, homeDir, fs: fsImpl }) ?? DEFAULT_OPENAI_MODEL
+  });
+  if (store === "file") {
+    const auth = readJsonFileSafe(path.join(codexHome, "auth.json"), fsImpl);
+    return status(Boolean((!auth?.auth_mode || auth.auth_mode === "chatgpt") && !auth?.OPENAI_API_KEY
+      && typeof auth?.tokens?.access_token === "string" && auth.tokens.access_token.trim()));
+  }
+  if (!bin) return status(false);
+  const entry = checkCodexKeyring({ bin, homeDir, codexHome, env, store }, fresh);
+  return wait && entry.pending ? entry.pending.then(status) : { ...status(entry.signedIn), checking: Boolean(entry.pending) };
+}
+
+export function codexCliStatus(options) {
+  return readCodexStatus(options, false);
+}
+
+export async function verifyCodexCliStatus(options) {
+  return readCodexStatus(options, options?.fresh !== false, true);
 }
 
 export function defaultRunCli(cmd, args, { env, cwd, timeoutMs = DEFAULT_CLI_TIMEOUT_MS, input = "", signal } = {}) {
@@ -382,7 +452,7 @@ export function buildCliChildEnv({ env = process.env, homeDir = os.homedir(), ki
   ].filter(Boolean);
   allowed.PATH = [...new Set(enrichedPathEntries)].join(path.delimiter);
   if (kind === "claude") {
-    for (const key of ["ANTHROPIC_BASE_URL", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CONFIG_DIR"]) {
+    for (const key of ["ANTHROPIC_BASE_URL", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN", "CLAUDE_CONFIG_DIR"]) {
       if (typeof env?.[key] === "string" && env[key]) allowed[key] = env[key];
     }
   }
@@ -481,7 +551,7 @@ function fitCliTurnConversation({
     for (let i = 0; i < cutoff; i += 1) {
       const step = toolSteps[i];
       const info = contextWindow.meta.get(step);
-      if (info && !info.stubbed && String(step.output ?? "").length >= 1_000) {
+      if (info?.kind === "output" && !info.stubbed && String(step.output ?? "").length >= 1_000) {
         contextWindow.stub(step);
       }
     }
@@ -510,7 +580,7 @@ function fitCliTurnConversation({
       if (estimateTokens(String(systemPrompt ?? "").length + userPrompt.length) <= maxTokens) break;
       const step = toolSteps[i];
       const info = contextWindow.meta.get(step);
-      if (info && !info.stubbed && String(step.output ?? "").length >= 100) {
+      if (info?.kind === "output" && !info.stubbed && String(step.output ?? "").length >= 100) {
         contextWindow.stub(step);
         userPrompt = formatConversationPrompt({ history, latestPrompt: anchor.content, toolSteps });
       } else if (!info && String(step.output ?? "").length >= 100) {
@@ -710,6 +780,7 @@ class CliTurnRunner {
     const baseInstructions = instructions ?? `You are ${agent?.name ?? "OpenAGI"}, an always-on local assistant.`;
     const toolCalls = [];
     const toolSteps = [];
+    let assignment = null;
     const toolContext = { ...context, runtime: context.runtime };
 
     let finalReply = "";
@@ -777,12 +848,21 @@ class CliTurnRunner {
             : {})
         });
         const payload = invocation.ok ? invocation.result : { error: invocation.error };
-        const clipped = clipToolOutput(JSON.stringify(payload), call.name);
-        toolSteps.push(contextWindow.mark({
+        // During an autopilot pulse the user message is just a queue trigger.
+        // The claimed task is the actual assignment. Keep it verbatim, counted
+        // against the context budget, until another successful claim replaces it.
+        const claimed = call.name === "agent_pick_next" && invocation.ok && Boolean(payload?.task?.id);
+        const json = JSON.stringify(payload);
+        const step = contextWindow.mark({
           name: call.name,
           arguments: parsedArgs,
-          output: clipped
-        }, { kind: "output", contentKey: "output", tool: call.name, hop }));
+          output: claimed ? json : clipToolOutput(json, call.name)
+        }, { kind: claimed ? "anchor" : "output", contentKey: "output", tool: call.name, hop });
+        if (claimed) {
+          if (assignment) contextWindow.meta.get(assignment).kind = "output";
+          assignment = step;
+        }
+        toolSteps.push(step);
       }
 
       if (typeof extendToolHops === "function") {
@@ -845,6 +925,7 @@ export class ClaudeCliProvider {
   constructor(options = {}) {
     this.name = "claude-cli";
     this.env = options.env ?? process.env;
+    this.planOnly = options.planOnly ?? this.env?.OPENAGI_CLAUDE_CLI_PLAN_ONLY === "1";
     this.homeDir = options.homeDir ?? os.homedir();
     this.model = options.model ?? (String(this.env?.CLAUDE_CLI_MODEL ?? "").trim() || DEFAULT_ANTHROPIC_MODEL);
     this.fastModel = options.fastModel !== undefined
@@ -919,6 +1000,11 @@ export class ClaudeCliProvider {
   async generate(args = {}) {
     const bin = this.resolveBinary();
     if (!bin) throw new Error("Claude Code CLI ('claude') was not found on this host.");
+    if (this.planOnly && !(await verifyClaudePlanStatus({ env: this.env, homeDir: this.homeDir, fresh: true })).available) {
+      throw Object.assign(new Error("Run 'claude auth login' with your Claude account on the OpenAGI hub."), {
+        code: "claude-login-required", provider: this.name
+      });
+    }
     const chosenModel = this.resolveModel(args);
     const requestedEffort = args.reasoningEffort !== undefined
       ? args.reasoningEffort
@@ -1024,7 +1110,7 @@ export class CodexCliProvider {
     this.name = "codex-cli";
     this.env = options.env ?? process.env;
     this.homeDir = options.homeDir ?? os.homedir();
-    this.model = options.model ?? (String(this.env?.CODEX_CLI_MODEL ?? "").trim() || DEFAULT_OPENAI_MODEL);
+    this.modelOverride = options.model ?? codexConfiguredModel({ env: this.env, homeDir: this.homeDir });
     this.fastModel = options.fastModel !== undefined
       ? options.fastModel
       : (String(this.env?.CODEX_CLI_FAST_MODEL ?? "").trim() || null);
@@ -1038,13 +1124,25 @@ export class CodexCliProvider {
     this.bin = options.bin ?? null;
   }
 
+  // Keep the current OpenAGI recommendation for clients that read the model
+  // field, while allowing an unpinned CLI to use its own account default.
+  get model() { return this.modelOverride ?? DEFAULT_OPENAI_MODEL; }
+
+  set model(value) { this.modelOverride = value; }
+
   resolveBinary() {
     return this.bin ?? findCliBinary("codex", { env: this.env, homeDir: this.homeDir });
   }
 
   isConfigured() {
-    if (this.bin) return true;
-    return codexCliStatus({ env: this.env, homeDir: this.homeDir }).available;
+    return codexCliStatus({ env: this.env, homeDir: this.homeDir, binary: this.bin }).available;
+  }
+
+  // Keep a cold keyring candidate in the chain. This is not a login receipt:
+  // generate() still waits for fresh ChatGPT authentication before any prompt.
+  canAttemptFallback() {
+    const status = codexCliStatus({ env: this.env, homeDir: this.homeDir, binary: this.bin });
+    return status.available || status.checking === true;
   }
 
   resolveModel({ model, task } = {}) {
@@ -1060,7 +1158,7 @@ export class CodexCliProvider {
         }
       }
     }
-    return this.model;
+    return this.modelOverride ?? "auto";
   }
 
   _configuredEffort(model, task = "chat") {
@@ -1093,7 +1191,7 @@ export class CodexCliProvider {
 
   async generate(args = {}) {
     const bin = this.resolveBinary();
-    if (!bin || !this.isConfigured()) {
+    if (!bin || !(await verifyCodexCliStatus({ env: this.env, homeDir: this.homeDir, binary: bin })).available) {
       throw Object.assign(new Error("Install Codex and run 'codex login' with ChatGPT on the OpenAGI hub."), {
         code: "codex-login-required", provider: this.name
       });
@@ -1144,7 +1242,7 @@ export class CodexCliProvider {
             "--ephemeral",
             "--skip-git-repo-check",
             "-s", "read-only",
-            "-m", model,
+            ...(model === "auto" ? [] : ["-m", model]),
             ...(effort ? ["-c", `model_reasoning_effort=${JSON.stringify(effort)}`] : []),
             "--config", "mcp_servers={}",
             "--config", 'approval_policy="never"',

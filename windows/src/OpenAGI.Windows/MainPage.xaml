@@ -16,9 +16,8 @@
                            HorizontalAlignment="{x:Bind local:Ui.Align(IsMine)}">
                     <Run Text="{x:Bind Author}" FontWeight="SemiBold" /><Run Text="  " /><Run Text="{x:Bind TimeLabel}" />
                 </TextBlock>
-                <Border Background="{x:Bind local:Ui.BubbleBrush(IsMine)}" CornerRadius="10" Padding="12,8" Margin="0,2,0,0">
-                    <TextBlock Text="{x:Bind Text}" TextWrapping="Wrap" IsTextSelectionEnabled="True"
-                               Foreground="{x:Bind local:Ui.BubbleForeground(IsMine)}" />
+                <Border Background="{ThemeResource CardBackgroundFillColorDefaultBrush}" CornerRadius="10" Padding="12,8" Margin="0,2,0,0">
+                    <TextBlock Text="{x:Bind Text}" TextWrapping="Wrap" IsTextSelectionEnabled="True" />
                 </Border>
             </StackPanel>
         </DataTemplate>
@@ -174,6 +173,7 @@
                     <RowDefinition Height="*" />
                     <RowDefinition Height="Auto" />
                     <RowDefinition Height="Auto" />
+                    <RowDefinition Height="Auto" />
                 </Grid.RowDefinitions>
                 <StackPanel>
                     <TextBlock Text="#general" FontSize="20" FontWeight="SemiBold" />
@@ -195,12 +195,43 @@
                         </StackPanel>
                     </ListView.Footer>
                 </ListView>
-                <StackPanel Grid.Row="2" Orientation="Horizontal" Spacing="8">
-                    <ProgressRing x:Name="TurnRing" Width="16" Height="16" IsActive="False" />
-                    <TextBlock x:Name="TurnStatus" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                <StackPanel Grid.Row="2" Spacing="4">
+                    <StackPanel Orientation="Horizontal" Spacing="8">
+                        <ProgressRing x:Name="TurnRing" Width="16" Height="16" IsActive="False" />
+                        <TextBlock x:Name="TurnStatus" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                    </StackPanel>
                     <TextBlock x:Name="GeneralError" Foreground="{ThemeResource SystemFillColorCriticalBrush}" TextWrapping="Wrap" />
                 </StackPanel>
-                <Grid Grid.Row="3" ColumnSpacing="8">
+                <StackPanel Grid.Row="3" Spacing="4">
+                    <TextBlock x:Name="QueueError" Foreground="{ThemeResource SystemFillColorCriticalBrush}" TextWrapping="Wrap" />
+                    <TextBlock x:Name="QueueNotice" Foreground="{ThemeResource TextFillColorSecondaryBrush}" TextWrapping="Wrap" />
+                    <Expander x:Name="QueuePanel" Header="Shared queue" HorizontalAlignment="Stretch"
+                              HorizontalContentAlignment="Stretch" IsExpanded="True" Visibility="Collapsed">
+                        <ScrollViewer MaxHeight="180" VerticalScrollBarVisibility="Auto">
+                            <ItemsControl x:Name="QueueList">
+                                <ItemsControl.ItemTemplate>
+                                    <DataTemplate x:DataType="models:SupervisorQueueItem">
+                                        <StackPanel Spacing="4" Margin="0,0,0,10">
+                                            <TextBlock Text="{x:Bind Text}" TextWrapping="Wrap" MaxLines="2" TextTrimming="CharacterEllipsis" />
+                                            <TextBlock Text="{x:Bind Detail}" FontSize="12" TextWrapping="Wrap"
+                                                       Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                                            <StackPanel Orientation="Horizontal" Spacing="6" Visibility="{x:Bind local:Ui.Show(CanEdit)}">
+                                                <Button Content="Edit" Click="OnEditQueue" Tag="{x:Bind}" />
+                                                <Button Content="Send now" Click="OnSendQueueNow" Tag="{x:Bind}"
+                                                        ToolTipService.ToolTip="Stop the current reply and send this message next" />
+                                                <Button Content="Run in parallel" Click="OnRunQueueParallel" Tag="{x:Bind}" />
+                                                <Button Content="Remove" Click="OnRemoveQueue" Tag="{x:Bind}" />
+                                            </StackPanel>
+                                            <Button Content="Stop reply" Click="OnStopQueue" Tag="{x:Bind}"
+                                                    Visibility="{x:Bind local:Ui.Show(IsRunning)}" />
+                                        </StackPanel>
+                                    </DataTemplate>
+                                </ItemsControl.ItemTemplate>
+                            </ItemsControl>
+                        </ScrollViewer>
+                    </Expander>
+                </StackPanel>
+                <Grid Grid.Row="4" ColumnSpacing="8">
                     <Grid.ColumnDefinitions>
                         <ColumnDefinition Width="*" />
                         <ColumnDefinition Width="Auto" />
@@ -316,25 +347,31 @@
 
         <!-- First-run / re-pair overlay -->
         <Grid x:Name="SetupOverlay" Grid.RowSpan="2" Background="{ThemeResource SolidBackgroundFillColorBaseBrush}" Visibility="Collapsed">
-            <StackPanel MaxWidth="520" VerticalAlignment="Center" HorizontalAlignment="Center" Spacing="14" Padding="24">
-                <TextBlock Text="Connect OpenAGI for Windows" FontSize="26" FontWeight="SemiBold" />
-                <TextBlock TextWrapping="Wrap" Foreground="{ThemeResource TextFillColorSecondaryBrush}"
-                           Text="Use the OpenAGI runtime on this PC, or pair with your Hub (Mac, Linux box or server). On the Hub, open Connect a phone and copy the pairing link or 6-digit code." />
-                <Button x:Name="UseLocalButton" Content="Use OpenAGI on this PC" HorizontalAlignment="Stretch" Click="OnConnectLocal" />
-                <TextBlock Text="— or pair with a Hub —" HorizontalAlignment="Center" Foreground="{ThemeResource TextFillColorTertiaryBrush}" />
-                <TextBox x:Name="PairLink" Header="Pairing link" PlaceholderText="openagi://pair?url=…&amp;code=123456" />
-                <Grid ColumnSpacing="8">
-                    <Grid.ColumnDefinitions>
-                        <ColumnDefinition Width="*" />
-                        <ColumnDefinition Width="140" />
-                    </Grid.ColumnDefinitions>
-                    <TextBox x:Name="PairServer" Header="Hub address" PlaceholderText="192.168.1.20 or https://hub.ts.net" />
-                    <TextBox x:Name="PairCode" Grid.Column="1" Header="6-digit code" MaxLength="6" InputScope="Number" />
-                </Grid>
-                <Button x:Name="PairButton" Content="Pair this PC" Style="{ThemeResource AccentButtonStyle}" HorizontalAlignment="Stretch" Click="OnPair" />
-                <TextBlock x:Name="PairError" TextWrapping="Wrap" Foreground="{ThemeResource SystemFillColorCriticalBrush}" />
-                <HyperlinkButton x:Name="CloseSetup" Content="Cancel" HorizontalAlignment="Center" Click="OnCloseSetup" Visibility="Collapsed" />
-            </StackPanel>
+            <ScrollViewer VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
+                <StackPanel MaxWidth="540" VerticalAlignment="Center" HorizontalAlignment="Center" Spacing="10" Padding="24">
+                    <TextBlock Text="Connect OpenAGI for Windows" FontSize="26" FontWeight="SemiBold" />
+                    <TextBlock TextWrapping="Wrap" Foreground="{ThemeResource TextFillColorSecondaryBrush}"
+                               Text="Use the OpenAGI runtime on this PC, or pair with your Hub (Mac, Linux box or server). On the Hub, open Connect a phone and copy the pairing link or 6-digit code." />
+                    <Button x:Name="UseLocalButton" Content="Use OpenAGI on this PC" HorizontalAlignment="Stretch" Click="OnConnectLocal" />
+                    <Button x:Name="OpenLocalSetup" Content="Open model setup in the browser" HorizontalAlignment="Stretch"
+                            Click="OnOpenLocalSetup" Visibility="Collapsed" />
+                    <HyperlinkButton Content="Download the Windows runtime ZIP"
+                                     NavigateUri="https://github.com/Spshulem/openAGI/releases/latest/download/OpenAGI-Windows-x64.zip" />
+                    <TextBlock Text="— or pair with a Hub —" HorizontalAlignment="Center" Foreground="{ThemeResource TextFillColorTertiaryBrush}" />
+                    <TextBox x:Name="PairLink" Header="Pairing link" PlaceholderText="openagi://pair?url=…&amp;code=123456" />
+                    <Grid ColumnSpacing="8">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="*" />
+                            <ColumnDefinition Width="140" />
+                        </Grid.ColumnDefinitions>
+                        <TextBox x:Name="PairServer" Header="Hub address" PlaceholderText="192.168.1.20 or https://hub.ts.net" />
+                        <TextBox x:Name="PairCode" Grid.Column="1" Header="6-digit code" MaxLength="6" InputScope="Number" />
+                    </Grid>
+                    <Button x:Name="PairButton" Content="Pair this PC" Style="{ThemeResource AccentButtonStyle}" HorizontalAlignment="Stretch" Click="OnPair" />
+                    <TextBlock x:Name="PairError" TextWrapping="Wrap" Foreground="{ThemeResource SystemFillColorCriticalBrush}" />
+                    <HyperlinkButton x:Name="CloseSetup" Content="Cancel" HorizontalAlignment="Center" Click="OnCloseSetup" Visibility="Collapsed" />
+                </StackPanel>
+            </ScrollViewer>
         </Grid>
     </Grid>
 </Page>

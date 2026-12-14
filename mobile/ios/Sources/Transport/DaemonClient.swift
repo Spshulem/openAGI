@@ -372,6 +372,7 @@ public actor DaemonClient {
         if let thread, !sharedThreadsUnsupported {
             var threaded = body
             threaded["thread"] = thread.rawValue
+            if thread == .supervisor { threaded["parallel"] = false }
             if let focusedCardId, !focusedCardId.isEmpty, !focusedCardUnsupported {
                 threaded["focusedCardId"] = focusedCardId
             } else if let focusedThreadKey, !focusedThreadKey.isEmpty, !focusedThreadUnsupported, !focusedCardUnsupported {
@@ -667,6 +668,13 @@ public actor DaemonClient {
         request.timeoutInterval = 20
         let (data, response) = try await Self.networkCall(request, session: session)
         guard let http = response as? HTTPURLResponse else { throw DaemonError.malformedResponse }
+        if http.statusCode == 404, path.hasSuffix("/run-parallel") {
+            let refusal = try? ProtocolDecoder.json.decode(QueueRefusalBody.self, from: data)
+            if refusal?.error == "queue_item_not_found" {
+                throw HubQueueRefused(code: "queue_item_not_found", message: refusal?.message)
+            }
+            throw HubQueueRefused(code: "parallel_hub_outdated", message: "Update your OpenAGI hub to run queued messages in parallel.")
+        }
         if [400, 409, 413, 429].contains(http.statusCode) {
             let refusal = try? ProtocolDecoder.json.decode(QueueRefusalBody.self, from: data)
             if let message = Self.legacyFourImageOutdatedMessage(code: refusal?.error, message: refusal?.message) {
@@ -694,7 +702,7 @@ public actor DaemonClient {
     /// `acknowledged`: the hub's answer names this request id. Anything else
     /// (empty, HTML, unrelated JSON) proves nothing about the message.
     public func enqueueQueuedMessage(thread: ConversationThread, text: String, requestId: String) async throws -> (acknowledged: Bool, duplicate: Bool, outcome: String?) {
-        let data = try await queueCall("/conversations/\(thread.rawValue)/queue", method: "POST", body: ["text": text, "requestId": requestId])
+        let data = try await queueCall("/conversations/\(thread.rawValue)/queue", method: "POST", body: ["text": text, "requestId": requestId, "parallel": false])
         let decoded = try? ProtocolDecoder.json.decode(EnqueueOutcome.self, from: data)
         return (decoded?.requestId == requestId, decoded?.duplicate == true, decoded?.outcome)
     }
@@ -703,7 +711,7 @@ public actor DaemonClient {
                                focusedCardId: String? = nil, focusedThreadKey: String? = nil,
                                requestId: String, conversationId: String = "main",
                                next: Bool = false) async throws -> (HubQueueSnapshot?, TurnInterruptOutcome?) {
-        var body: [String: Any] = ["text": text, "requestId": requestId]
+        var body: [String: Any] = ["text": text, "requestId": requestId, "parallel": false]
         if next { body["next"] = true }
         if !attachments.isEmpty {
             try await requireImageSupport()
@@ -755,6 +763,16 @@ public actor DaemonClient {
         let data = try await queueCall("/conversations/\(thread.rawValue)/queue/\(requestId)/send-now", method: "POST", query: query)
         let answer = try Self.decodeJSON(SendNowAnswer.self, from: data)
         return (TurnInterruptOutcome.fromServer(status: answer.status, tool: answer.tool), answer.queue)
+    }
+
+    /// Launch one queued message without interrupting the primary reply.
+    public func runQueuedInParallel(thread: ConversationThread, requestId: String, conversationId: String) async throws -> HubQueueSnapshot {
+        let query = conversationId == "main" ? [] : [URLQueryItem(name: "conversationId", value: conversationId)]
+        let data = try await queueCall("/conversations/\(thread.rawValue)/queue/\(requestId)/run-parallel", method: "POST", query: query)
+        guard let snapshot = try Self.decodeJSON(QueueEnvelope.self, from: data).queue else {
+            throw DaemonError.malformedResponse
+        }
+        return snapshot
     }
 
     public func conversations() async throws -> [ConversationSummary] {
@@ -821,8 +839,11 @@ public actor DaemonClient {
             queryItems.append(URLQueryItem(name: "before", value: before))
         }
         var request = try authorizedRequest(path: "/fleet/api/threads/\(key)", method: "GET", queryItems: queryItems)
-        request.timeoutInterval = 25
-        let (data, _) = try await performIdempotentGET(request)
+        // The open conversation refreshes itself. Do not queue a second
+        // long timeout in front of its cached tail or archive fallback.
+        let tail = before == nil && key.hasPrefix("coding:")
+        request.timeoutInterval = tail ? 20 : 25
+        let (data, _) = try await (tail ? perform(request) : performIdempotentGET(request))
         let detail = try Self.decodeJSON(FleetThreadDetailResponse.self, from: data).thread
         guard detail.key == key else { throw DaemonError.malformedResponse }
         return detail
@@ -1247,6 +1268,18 @@ public actor DaemonClient {
         request.timeoutInterval = 60
         let (data, _) = try await perform(request)
         return try Self.decodeJSON(DayOneBootstrapResult.self, from: data)
+    }
+
+    public struct DeliveredBrief: Decodable, Sendable {
+        public let text: String
+        public let deliveredAt: TimeInterval
+    }
+
+    public func latestMorningBrief() async throws -> DeliveredBrief? {
+        struct Response: Decodable { let brief: DeliveredBrief? }
+        let request = try authorizedRequest(path: "/fleet/api/morning-brief", method: "GET")
+        let (data, _) = try await performIdempotentGET(request)
+        return try Self.decodeJSON(Response.self, from: data).brief
     }
 
     public func fetchBriefSchedule() async throws -> BriefScheduleConfig {

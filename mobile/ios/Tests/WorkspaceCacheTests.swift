@@ -35,6 +35,23 @@ final class WorkspaceCacheTests: XCTestCase {
             queue: OutboundQueue(directory: directory), chatDirectory: directory)
     }
 
+    @MainActor
+    func testRecentVisitsRestoreLatestPageWithoutAHub() {
+        let app = model()
+        app.visitThread("coding:a")
+        app.cachedThreadDetails["coding:a"] = FleetThreadDetail(key: "coding:a", conversation: FleetConversation(messages: (1...12).map {
+            FleetConversationMessage(id: "event-\($0)", role: "user", text: "Message \($0)", archiveSeq: $0)
+        }))
+        app.visitThread("coding:b")
+        app.visitThread("coding:a")
+        let reopened = model()
+        XCTAssertEqual(reopened.recentThreadKeys, ["coding:a", "coding:b"])
+        let page = reopened.cachedThreadDetails["coding:a"]?.conversation
+        XCTAssertEqual(page?.messages.count, 8)
+        XCTAssertEqual(page?.oldestMessageId, "archive:5")
+        XCTAssertEqual(page?.hasOlder, true)
+    }
+
     func testCacheIsolatesServerNodeAndCredentialAndSurvivesCorruption() throws {
         let tasks = try ProtocolDecoder.json.decode(TasksListResponse.self, from: fixture("tasks-list")).tasks
         let snapshot = WorkspaceSnapshot(tasks: ["user": tasks])

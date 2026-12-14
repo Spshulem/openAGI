@@ -1437,6 +1437,106 @@ test("project summaries list current blockers, not blockers on verified outcomes
   }
 });
 
+test("unchanged running work is checked again when due, without claiming progress or prompting", async t => {
+  const ctx = seedRepresentativeFixtures();
+  t.after(ctx.cleanup);
+  const { supervisor } = ctx;
+  const key = "paseo:srv_distiller.billing_audit_v2";
+  const track = (project, extra) => supervisor.trackWork({
+    project, threadKey: key, cadence: "hourly", goal: `Verify ${project} delivery`, ...extra
+  }).item.id;
+  const fixed = isoAgo(-4);
+  const rolling = track("Build", {});
+  const explicit = track("Launch", { nextCheckAt: fixed });
+  const row = id => supervisor.activeWork.state.items.find(item => item.id === id);
+  const scan = async (extra = {}) => {
+    supervisor.store.recordSnapshot({ at: new Date(ctx.advanceHours(0)).toISOString(), threads: [...supervisor.lastThreads.values()], ...extra });
+    return supervisor.scanActiveWork({ pageSize: 1, maxRepoChecks: 0, resetCursor: true });
+  };
+  await scan();
+  ctx.advanceHours(2);
+  await scan(); // Cross the stale boundary once.
+  const before = structuredClone(row(rolling));
+  assert.equal(before.wasStaleAtLastEval, true);
+  assert.equal(before.nextCheckAt, fixed);
+  const checkedAt = ctx.advanceHours(2);
+  await scan({ unknownPrefixes: ["paseo:srv_distiller."] });
+  await scan({ sourceErrors: { paseo: "unavailable" } });
+  await scan({ at: isoAgo(-3) });
+  const current = supervisor.lastThreads.get(key);
+  supervisor.lastThreads.delete(key);
+  await scan({ threads: [] }); // knownThreads cache alone is not coverage.
+  supervisor.lastThreads.set(key, current);
+  assert.equal(row(rolling).lastEvaluatedAt, before.lastEvaluatedAt, "cached session did not settle the check");
+  assert.equal(row(rolling).nextCheckAt, fixed);
+  await scan({ threads: [] }); // Current inventory, outside the rotating dashboard page.
+  assert.equal(row(rolling).lastEvaluatedAt, new Date(checkedAt).toISOString());
+  assert.equal(row(rolling).nextCheckAt, isoAgo(-6));
+  assert.equal(row(explicit).nextCheckAt, fixed);
+  assert.equal(row(explicit).lastEvaluatedAt, new Date(checkedAt).toISOString());
+  ctx.advanceHours(0.5);
+  await scan();
+  assert.equal(row(explicit).lastEvaluatedAt, new Date(checkedAt).toISOString());
+  assert.equal(row(rolling).lastMeaningfulProgressAt, before.lastMeaningfulProgressAt);
+  assert.equal(row(rolling).outcomeVerified, false);
+  assert.equal(row(rolling).outreachId, null);
+  assert.deepEqual(ctx.sentMessages, []);
+});
+
+test("a missing owner is rechecked only after a complete, healthy source scan", async t => {
+  const ctx = seedRepresentativeFixtures();
+  t.after(ctx.cleanup);
+  const { supervisor } = ctx;
+  const key = "paseo:srv_distiller.gone";
+  const { item } = supervisor.trackWork({
+    project: "Archive", goal: "Verify the report was delivered", cadence: "hourly",
+    threadKey: key, permittedNudges: "propose_only"
+  });
+  const row = () => supervisor.activeWork.state.items.find(r => r.id === item.id);
+  const due = row().nextCheckAt;
+  const at = new Date(ctx.advanceHours(4)).toISOString();
+  const scan = async extra => {
+    supervisor.store.recordSnapshot({ at, threads: [], sourceErrors: {}, counts: { sources: { paseo: 12 } }, ...extra });
+    await supervisor.scanActiveWork({ maxRepoChecks: 0, maxDecisionItems: 0, maxPromptsPerPass: 10 });
+  };
+  await scan({ sourceErrors: { paseo: "unavailable" } });
+  await scan({ unknownPrefixes: ["paseo:srv_distiller."] });
+  await scan({ counts: { sources: { paseo: supervisor.config.limits.maxThreads } } });
+  await scan({ at: isoAgo(1) });
+  assert.equal(row().nextCheckAt, due);
+  assert.equal(row().outreachId, null);
+  await scan({});
+  assert.equal(row().lastEvaluatedAt, at);
+  assert.ok(row().outreachId);
+  assert.equal(row().outcomeVerified, false);
+  assert.deepEqual(ctx.sentMessages, []);
+});
+
+test("a native inventory outage cannot look like a missing owner", async t => {
+  const ctx = seedRepresentativeFixtures();
+  t.after(ctx.cleanup);
+  const { supervisor } = ctx;
+  const { item } = supervisor.trackWork({
+    project: "Report", goal: "Verify export succeeded", cadence: "hourly",
+    threadKey: "coding:chat_report", permittedNudges: "none"
+  });
+  const row = () => supervisor.activeWork.state.items.find(r => r.id === item.id);
+  const at = new Date(ctx.advanceHours(4)).toISOString();
+  const scan = async listAllChats => {
+    supervisor.runtime.codingStore = { listAllChats };
+    supervisor.store.recordSnapshot({ at, threads: [], sourceErrors: {}, counts: { sources: { coding: 0 } } });
+    await supervisor.scanActiveWork({ maxRepoChecks: 0, maxDecisionItems: 0 });
+  };
+  await scan(() => { throw new Error("offline"); });
+  assert.equal(row().lastEvaluatedAt, null);
+  await scan(() => [{ chatId: "chat_report" }]);
+  assert.equal(row().lastEvaluatedAt, null);
+  await scan(() => []);
+  assert.equal(row().lastEvaluatedAt, at);
+  assert.equal(row().outreachId, null);
+  assert.deepEqual(ctx.sentMessages, []);
+});
+
 test("recording a blocker without a state change invalidates the scan cache", async () => {
   const ctx = seedRepresentativeFixtures();
   try {
@@ -1549,6 +1649,15 @@ test("resume_owner retries a long blocked dispatch with the complete ask before 
     assert.ok(delivered.includes(finalRequirement), "the retried dispatch carries the final requirement");
     assert.equal(stored().blocker, null);
     assert.equal(stored().state, "active");
+    assert.equal(retry.item.outcomeVerified, false);
+    assert.match(retry.item.nextAction, /check the owning session/i);
+    const tracker = ctx.supervisor.activeWork;
+    stored().nextAction = "Owner evidence received and verified";
+    stored().nextMilestone = "Verify the VoiceOver recording";
+    tracker._save();
+    const restored = tracker._load().items.find(item => item.id === id);
+    assert.equal(restored.nextAction, retry.item.nextAction);
+    assert.equal(restored.nextMilestone, "Verify the VoiceOver recording");
   } finally {
     ctx.cleanup();
   }
