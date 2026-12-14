@@ -41,7 +41,7 @@ import { createSelfUpdateCapability, isSupervisedLinuxService } from "./self-upd
 import { CodingStore } from "./coding/store.js";
 import { createCodingRoute } from "./coding/routes.js";
 import { CODING_IMPORT_CAPABILITY_ID, createCodingImportCapability } from "./coding/remote-import.js";
-import { discoverCodexWriterLocksSync } from "./coding/importers/codex.js";
+import { createCodexWriterLockReader } from "./coding/importers/codex.js";
 import { readLiveClaudePeers } from "./coding/importers/claude.js";
 import { runImport as runCodingImport, shouldAutoImportHistory } from "./coding/importers/index.js";
 import { batchPaseoTakeover } from "./coding/takeover.js";
@@ -269,6 +269,7 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
   let codingChatQueue = null;
   let codingPaseoBridge = null;
   let codingDirectRunner = null;
+  const readCodexWriterLocks = createCodexWriterLockReader();
   let codingAuthBroker = options.codingAuthBroker ?? runtime.codingAuthBroker ?? null;
   let codingBrowserBroker = options.codingBrowserBroker ?? null;
   const getCodingStore = () => {
@@ -368,7 +369,7 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
             if (options.codingImporterOptions?.writerLocks !== undefined) {
               return options.codingImporterOptions.writerLocks;
             }
-            return discoverCodexWriterLocksSync(options.codingImporterOptions?.roots?.codexHome);
+            return readCodexWriterLocks(options.codingImporterOptions?.roots?.codexHome);
           }
           const res = await nodeControlBroker.dispatch(hostNodeId, CODING_IMPORT_CAPABILITY_ID, "check_writer_locks", {});
           return new Set(Array.isArray(res?.codexLocks) ? res.codexLocks : []);

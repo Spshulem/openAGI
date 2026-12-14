@@ -4,16 +4,19 @@
 // writerLocked, CONDUCTOR_CODEX_ORIGINATOR) when classifying verified_resumable
 // vs history_only. Never opens auth.json or codex-lb.env.
 
-import { execFileSync } from "node:child_process";
+import { execFile, execFileSync } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import zlib from "node:zlib";
 import { pipeline } from "node:stream/promises";
+import { promisify } from "node:util";
 import { CONDUCTOR_CODEX_ORIGINATOR, codexAppOwned, codexExecBarred, isPidAlive as defaultIsPidAlive, openReadOnlyDb, repoFromRemote } from "../../fleet/contracts.js";
 import { cleanCodexUserText } from "../../fleet/sources/codex.js";
 import { isSecretFile, redactCodingText, stripSecretFields } from "../redact.js";
+
+const execFileAsync = promisify(execFile);
 
 function sanitizeToolPayloadText(rawPayload) {
   if (typeof rawPayload === "string") {
@@ -146,6 +149,80 @@ export function discoverCodexWriterLocksSync(
     }
   }
   return locked;
+}
+
+// Async counterpart for live write preflight. The sync implementation must
+// remain available to importers and direct-runner checks, but walking every
+// `/proc/<pid>/fd` entry synchronously can starve the hosted HTTP server when
+// many queues recover together. `find` performs the same read-only symlink
+// match outside the Node event loop; the final PID check remains in-process.
+export async function discoverCodexWriterLocks(
+  codexHome = process.env.CODEX_HOME || path.join(os.homedir(), ".codex"),
+  ids = null,
+  { isPidAlive = defaultIsPidAlive } = {}
+) {
+  if (process.platform !== "linux") return discoverCodexWriterLocksSync(codexHome, ids, { isPidAlive });
+  const locked = new Set();
+  if (!codexHome) return locked;
+  const dir = path.join(codexHome, "thread-writer-locks");
+  let names;
+  try { names = await fs.promises.readdir(dir); } catch { return locked; }
+  const wanted = ids ? new Set(ids) : null;
+  const files = names
+    .filter((name) => name.endsWith(".lock") && (!wanted || wanted.has(name.slice(0, -5))))
+    .map((name) => path.join(dir, name));
+  if (files.length === 0) return locked;
+
+  for (const id of scanLinuxProcLocksByInode(files, { isPidAlive })) locked.add(id);
+
+  let stdout = "";
+  try {
+    const result = await execFileAsync("find", [
+      "/proc", "-mindepth", "3", "-maxdepth", "3", "-type", "l",
+      "-lname", `${dir}/*.lock`, "-printf", "%p\\0%l\\0"
+    ], { encoding: "utf8", timeout: 5_000, maxBuffer: 8 * 1024 * 1024 });
+    stdout = String(result.stdout ?? "");
+  } catch (error) {
+    // find returns non-zero for unreadable proc entries, but its stdout still
+    // contains matches from accessible processes. Keep those matches; only a
+    // missing tool, timeout, or empty output is inconclusive.
+    stdout = String(error?.stdout ?? "");
+    if (!stdout) return locked;
+  }
+  const parts = stdout.split("\0");
+  for (let i = 0; i + 1 < parts.length; i += 2) {
+    const procPath = parts[i];
+    const target = parts[i + 1];
+    const match = /^\/proc\/(\d+)\/fd\/\d+$/.exec(procPath);
+    if (!match || !target.startsWith(`${dir}${path.sep}`) || !target.endsWith(".lock")) continue;
+    const id = path.basename(target, ".lock");
+    if (wanted && !wanted.has(id)) continue;
+    const pid = Number(match[1]);
+    if (Number.isFinite(pid) && isPidAlive(pid)) locked.add(id);
+  }
+  return locked;
+}
+
+// Queue drains often start together after a daemon restart. The Linux
+// descriptor fallback above is intentionally synchronous because importers
+// and direct-runner checks also use it, so coalesce concurrent whole-home
+// reads at the async write-router boundary. Targeted reads still bypass the
+// coalescer for one-off direct-runner checks.
+export function createCodexWriterLockReader({ discover = discoverCodexWriterLocks } = {}) {
+  const inFlightByHome = new Map();
+  return (codexHome = process.env.CODEX_HOME || path.join(os.homedir(), ".codex"), ids = null, options = {}) => {
+    if (ids !== null && ids !== undefined) {
+      return Promise.resolve().then(() => discover(codexHome, ids, options));
+    }
+    const key = String(codexHome ?? "");
+    const inFlight = inFlightByHome.get(key);
+    if (inFlight) return inFlight;
+    const next = Promise.resolve()
+      .then(() => discover(codexHome, null, options))
+      .finally(() => { if (inFlightByHome.get(key) === next) inFlightByHome.delete(key); });
+    inFlightByHome.set(key, next);
+    return next;
+  };
 }
 
 function parseCatalogTimestampMs(raw) {
