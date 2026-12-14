@@ -452,6 +452,24 @@ final class VoiceTests: XCTestCase {
     XCTAssertEqual(connection.token, "test-daemon-token-1234")
   }
 
+  // QA on the deployed Mac: its saved outreach token had gone stale (401 on
+  // every hub route) and voice used it. A Mac paired to a main now goes
+  // through its local daemon, which proxies voice with the pairing.
+  func testAMacPairedToAMainTalksThroughItsLocalDaemonNotASavedOutreachToken() {
+    let paired = Data(#"{"remote":"https://main.example.ts.net:8443","nodeEnrollmentConfirmed":true,"ownerProxyToken":"x"}"#.utf8)
+    XCTAssertEqual(VoiceConnection.source(captureURL: "", captureToken: "", nodePairing: paired,
+                                          outreachURL: "https://main.example.ts.net:8443", outreachToken: "stale-token-0123456789"),
+                   .localDaemon)
+    let unconfirmed = Data(#"{"remote":"https://main.example.ts.net:8443","nodeEnrollmentConfirmed":false}"#.utf8)
+    XCTAssertEqual(VoiceConnection.source(captureURL: "", captureToken: "", nodePairing: unconfirmed,
+                                          outreachURL: "https://main.example", outreachToken: "outreach-token-0123456789"),
+                   .remote(base: "https://main.example", token: "outreach-token-0123456789"), "not yet enrolled: the outreach main")
+    XCTAssertEqual(VoiceConnection.source(captureURL: " https://capture.example ", captureToken: "capture-token-0123456789", nodePairing: paired,
+                                          outreachURL: "", outreachToken: ""),
+                   .remote(base: "https://capture.example", token: "capture-token-0123456789"), "an explicit capture target wins")
+    XCTAssertEqual(VoiceConnection.source(captureURL: "", captureToken: "", nodePairing: nil, outreachURL: "", outreachToken: ""), .localDaemon)
+  }
+
   func testConnectionRejectsInsecureRemoteOrMissingPairing() throws {
     XCTAssertThrowsError(try VoiceConnection(base: "http://hub.example", token: "test-daemon-token-1234"))
     XCTAssertThrowsError(try VoiceConnection(base: "https://hub.example", token: ""))
