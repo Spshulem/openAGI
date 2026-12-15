@@ -437,6 +437,10 @@ test("lookback and maxThreads keep only the newest recent transcripts", async (t
   assert.deepEqual(all.map((thread) => thread.id), ["new-1", "new-2", "new-3"]);
   const capped = await listClaudeThreads(makeConfig(home, { limits: { maxThreads: 2 } }), { now: NOW, isPidAlive: () => false });
   assert.deepEqual(capped.map((thread) => thread.id), ["new-1", "new-2"]);
+  const only = ["new-3", "old-1", "missing", "new-3"];
+  const refresh = await listClaudeThreads(makeConfig(home, { limits: { maxThreads: 2 } }), { now: NOW, peers: new Map(), only });
+  assert.deepEqual(refresh.map(t => t.id), ["new-3"], "exact refresh bypasses the cap but retains the lookback");
+  assert.deepEqual(await listClaudeThreads(makeConfig(home), { now: NOW, only: [] }), []);
 });
 
 test("excluded transcripts do not use up the maxThreads budget", async (t) => {
