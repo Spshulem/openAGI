@@ -357,7 +357,7 @@ final class FleetOverlayTests: XCTestCase {
     XCTAssertEqual(blocks[4], .codeBlock(language: "swift", code: "print(\"ok\")"))
 
     XCTAssertEqual(MacModelOption.displayName(for: "gpt-6.2-sol"), "GPT-6.2 Sol")
-    XCTAssertEqual(MacModelOption.displayName(for: "custom-model"), "custom-model")
+    XCTAssertEqual(MacModelOption.displayName(for: "custom-model"), "Custom Model")
     XCTAssertEqual(MacModelOption.displayName(for: nil), "Model")
 
     let suiteName = "FleetOverlayTests.dock.\(UUID().uuidString)"
