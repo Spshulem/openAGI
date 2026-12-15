@@ -967,7 +967,24 @@ export async function readChatTranscript(supervisor, { key, limit = 20, requireL
     };
   }
 
-  const conv = await readThreadConversation(thread, supervisor.config);
+  let liveThread = thread;
+  if (requireLive) {
+    liveThread = await supervisor.refreshThread?.(thread);
+    if (!liveThread || liveThread.key !== cleanKey || liveThread.kind !== thread.kind || liveThread.writerLocked) {
+      throw new Error("The source session could not be refreshed.");
+    }
+  }
+  const codingStore = liveThread.kind === "coding"
+    ? supervisor.runtime?.codingStore ?? supervisor.runtime?.getCodingStore?.() : null;
+  if (requireLive && liveThread.kind === "coding" && !codingStore?.readEvents) {
+    throw new Error("Current coding transcript unavailable.");
+  }
+  const conv = await readThreadConversation(liveThread, supervisor.config, {
+    codingStore, requireLive
+  });
+  if (requireLive && (conv?.unavailableReason || conv?.queuedTurns?.length || !conv?.messages?.length)) {
+    throw new Error("Current transcript unavailable or a turn is queued.");
+  }
   const messages = (conv?.messages ?? []).slice(-maxMessages).map((m) => ({
     role: m.role,
     text: redactSecrets(String(m.text ?? "")).slice(-3000),
@@ -981,12 +998,13 @@ export async function readChatTranscript(supervisor, { key, limit = 20, requireL
     repo: thread.repo ?? null,
     prRefs: thread.prRefs ?? [],
     cwd: thread.meta?.paseoCwd ?? thread.cwd ?? null,
-    status: normalizeSessionState(thread),
+    status: normalizeSessionState(liveThread),
     ...(requireLive ? {
-      requiresAttention: Boolean(thread.requiresAttention || thread.meta?.blockedOnOwner),
-      pendingPermission: Boolean(thread.meta?.pendingPermission),
-      pendingCard: Boolean(thread.meta?.pendingCard),
-      pendingProviderHandoff: Boolean(thread.meta?.pendingProviderHandoff)
+      fresh: true,
+      requiresAttention: Boolean(liveThread.requiresAttention || liveThread.meta?.blockedOnOwner),
+      pendingPermission: Boolean(liveThread.meta?.pendingPermission),
+      pendingCard: Boolean(liveThread.meta?.pendingCard),
+      pendingProviderHandoff: Boolean(liveThread.meta?.pendingProviderHandoff)
     } : {}),
     wakeable: !isThreadArchived(thread),
     ...(paseoLiveFallback ? { live: false, fresh: false } : {}),

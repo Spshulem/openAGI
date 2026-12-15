@@ -106,6 +106,31 @@ test("the remote host checks holds before a draft; a legacy transcript cannot su
   await assert.rejects(draft(), /did not verify/);
 });
 
+test("a relay cannot use a disconnected host, a cached exchange or a busy writer", async () => {
+  const { readChatTranscript } = await import("../src/fleet/coordinator.js");
+  const { draftAgentRelay } = await import("../src/fleet/tools.js");
+  const target = row(), key = "coding:chat_advisor";
+  const cached = { key, kind: "coding", id: "chat_advisor", agentStatus: "idle",
+    lastAgentText: "old answer", lastAgentAt: "2026-12-13T01:00:00Z" };
+  const supervisor = {
+    ...fakeSupervisor({ snapshot: { threads: [target] } }),
+    lastThreads: new Map([[key, cached]]), refreshThread: async () => null,
+    readChatTranscript: args => readChatTranscript(supervisor, args)
+  };
+  const draft = () => draftAgentRelay(supervisor, key, target.key);
+  await assert.rejects(draft(), /refreshed/);
+  supervisor.refreshThread = async () => cached;
+  await assert.rejects(draft(), /transcript/);
+  supervisor.runtime = { codingStore: {
+    getChat: () => ({ chatId: cached.id, eventCount: 1 }),
+    readEvents: () => ({ events: [{ type: "message", seq: 1, role: "assistant",
+      text: "new answer", ts: "2026-12-13T02:00:00Z" }] })
+  } };
+  assert.match((await draft()).message, /new answer/);
+  supervisor.refreshThread = async () => ({ ...cached, agentStatus: "running" });
+  await assert.rejects(draft(), /current assistant/);
+});
+
 test("fleet_status never reports a mode the fleet computer has not confirmed as fact", () => {
   const base = { enabled: true, running: false, questions: [], actions: [], settings: {} };
   const waiting = fleetStatus({ getState: () => ({ ...base, mode: null, modeConfirmed: false }) });

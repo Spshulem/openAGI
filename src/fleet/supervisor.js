@@ -5681,14 +5681,43 @@ Command preview: ${card.command ?? "(not supplied)"}`,
   // can show it (Codex and Conductor). A thread the last scan saw that this
   // read does not list (a full page) keeps its last state. null when a
   // source failed: unknown is not idle.
-  // One Conductor chat or Antigravity conversation read again now (a
-  // background or agentapi send re-checks it).
+  // Re-read the source itself. Retained inventory rows cannot prove liveness.
   async refreshThread(thread) {
     const config = { ...this.config, mode: this.mode };
     const d = this.deps;
+    if (thread?.kind === "coding") {
+      const store = this.runtime?.codingStore ?? this.runtime?.getCodingStore?.();
+      const runner = this.runtime?.codingDirectRunner ?? this.runtime?.getCodingDirectRunner?.();
+      const chat = store?.getChat?.(thread.id);
+      const host = chat?.executionBinding?.hostNodeId ?? chat?.hostNodeId;
+      const local = typeof runner?.localHostNodeId === "function" ? runner.localHostNodeId() : runner?.localHostNodeId;
+      const active = runner?.status?.()?.activeTurnChatIds;
+      if (!chat || chat.archivedAt || chat.executionState !== "direct_owned" || chat.status !== "idle"
+        || !host || (host !== "local" && host !== local) || !Array.isArray(active) || active.includes(thread.id)) return null;
+      return listCodingFleetThreads({
+        listAllChats: () => [chat], readEvents: (...args) => store.readEvents(...args)
+      }).find(entry => entry.key === thread.key) ?? null;
+    }
     if (thread?.kind === "antigravity") {
       const read = Promise.resolve().then(() => (d.listAntigravityThreads ?? antigravity.listAntigravityThreads)(config, { now: this.now(), only: [thread.id] }));
       const fresh = await withTimeout(read, SOURCE_TIMEOUT_MS, "antigravity");
+      return (fresh ?? []).find((entry) => entry.key === thread.key) ?? null;
+    }
+    if (thread?.kind === "codex") {
+      const fresh = await withTimeout(
+        Promise.resolve().then(() => (d.listCodexThreads ?? codex.listCodexThreads)(config, {
+          now: this.now(), run: d.run ?? runCommand, only: [thread.id]
+        })),
+        SOURCE_TIMEOUT_MS, "codex"
+      );
+      return (fresh ?? []).find((entry) => entry.key === thread.key) ?? null;
+    }
+    if (thread?.kind === "claude") {
+      const peers = (d.readLivePeers ?? claude.readLivePeers)(config) ?? new Map();
+      const fresh = await withTimeout(
+        Promise.resolve().then(() => (d.listClaudeThreads ?? claude.listClaudeThreads)(config, { now: this.now(), peers, only: [thread.id] })),
+        SOURCE_TIMEOUT_MS, "claude"
+      );
       return (fresh ?? []).find((entry) => entry.key === thread.key) ?? null;
     }
     if (thread?.kind !== "conductor") return null;
