@@ -1998,12 +1998,12 @@ export class FleetSupervisor {
     return this._nudgeJudge;
   }
 
-  // Lightweight `/v1/decisions` (`gpt-6-luna`) keep-alive gate; 0% codex-lb draw.
+  // Private pools use Responses; the public predicate service is separate.
   get decisionsGate() {
     if (this.deps.decisionsGate !== undefined) return this.deps.decisionsGate;
     this._decisionsGate ??= createDecisionsKeepAliveGate({
       config: this.config,
-      env: this.deps.env ?? {},
+      env: this.deps.env ?? { OPENAGI_MODEL_DENY: process.env.OPENAGI_MODEL_DENY },
       fetchImpl: this.deps.decisionsFetch ?? this.deps.fetchImpl ?? globalThis.fetch,
       now: () => this.now(),
       meter: (record) => this.usage.model("decisions:keep-alive", record)

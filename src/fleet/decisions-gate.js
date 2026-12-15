@@ -13,7 +13,8 @@ import { fetchAvailableModels, latestCatalogModel } from "../model-upgrades.js";
 //   3. Smart theme classifier: assigns unlabelled sessions to project workstreams.
 
 import crypto from "node:crypto";
-import { clampTail, clampText, redactSecrets } from "./contracts.js";
+import { clampTail, clampText, PRIVATE_KEEP_ALIVE_TIMEOUT_MS, redactSecrets } from "./contracts.js";
+import { deniedModel } from "../model-router.js";
 
 export const DEFAULT_DECISIONS_URL = "https://api.openai.com/v1/decisions";
 export const DEFAULT_DECISIONS_MODEL = "gpt-6-luna";
@@ -136,13 +137,14 @@ async function callDecisionsEndpointOnce({ input, questions, apiKey, url, model,
 // Private pools speak Responses, not the public Decisions API. Keep the
 // same predicates and thresholds. This adapter cannot approve owner actions,
 // change permissions, verify completion, or execute tools.
-async function callPrivateKeepAlive({ pool, input, questions, model, timeoutMs, fetchImpl, meter }) {
+async function callPrivateKeepAlive({ pool, input, questions, model, timeoutMs, fetchImpl, meter, isDenied }) {
   const fail = error => ({ ok: false, error });
   if (!isUnmeteredProxyBaseUrl(pool.baseUrl) || !pool.apiKey) return fail("Private model route is unavailable");
   const env = { OPENAI_BASE_URL: pool.baseUrl, CODEX_LB_API_KEY: pool.apiKey };
   const catalog = await fetchAvailableModels("openai", { env, fetchImpl, timeoutMs: Math.min(2000, timeoutMs) });
   if (!catalog.ok) return fail("Check the load balancer model list and credentials");
-  const selected = catalog.ids.includes(model) ? model : latestCatalogModel("openai", catalog.ids);
+  const selected = model && catalog.ids.includes(model) && !isDenied(model)
+    ? model : latestCatalogModel("openai", catalog.ids, { isDenied });
   if (!selected) return fail("No Codex chat model available for the resume check");
   const names = questions.map(q => q.name);
   const schema = {
@@ -174,7 +176,8 @@ async function callPrivateKeepAlive({ pool, input, questions, model, timeoutMs, 
     const inputTokens = Number(data.usage?.input_tokens) || 0;
     try { meter?.({ calls: 1, items: names.length, inputTokens, model: selected, ok: true }); } catch { /* telemetry only */ }
     return { ok: true, probabilities: new Map(Object.entries(values)), inputTokens, model: selected };
-  } catch {
+  } catch (err) {
+    if (err?.name === "TimeoutError") return fail("Load balancer resume check timed out");
     return fail("Load balancer resume check interrupted or malformed");
   }
 }
@@ -190,8 +193,10 @@ export function createDecisionsKeepAliveGate({
   const apiKey = decisionsKey(settings, env);
   const pool = !apiKey && (settings.keepAliveProxy ?? (!settings.url && privateKeepAlive(env)));
   const url = validateDecisionsUrl(settings.url ?? env?.OPENAGI_DECISIONS_URL ?? DEFAULT_DECISIONS_URL);
-  const model = String(settings.model ?? env?.OPENAGI_DECISIONS_MODEL ?? DEFAULT_DECISIONS_MODEL).trim() || DEFAULT_DECISIONS_MODEL;
-  const timeoutMs = Number(settings.timeoutMs) > 0 ? Number(settings.timeoutMs) : DEFAULT_DECISIONS_TIMEOUT_MS;
+  const model = String(settings.model ?? env?.OPENAGI_DECISIONS_MODEL ?? "").trim() || (pool ? null : DEFAULT_DECISIONS_MODEL);
+  let lastModel = model;
+  const timeoutMs = Number(settings.timeoutMs) > 0 ? Number(settings.timeoutMs)
+    : pool ? PRIVATE_KEEP_ALIVE_TIMEOUT_MS : DEFAULT_DECISIONS_TIMEOUT_MS;
   const keepAliveThreshold = typeof settings.threshold === "number" ? settings.threshold : DEFAULT_KEEP_ALIVE_THRESHOLD;
   const needsOwnerThreshold = typeof settings.needsOwnerThreshold === "number" ? settings.needsOwnerThreshold : DEFAULT_NEEDS_OWNER_THRESHOLD;
   // A misconfigured gate must hold the nudge, not silently turn off.
@@ -313,6 +318,7 @@ export function createDecisionsKeepAliveGate({
       const evaluate = pool ? callPrivateKeepAlive : callDecisionsEndpoint;
       const res = await evaluate({
         pool,
+        isDenied: id => deniedModel(id, env),
         input: { candidates: payloadItems },
         questions,
         apiKey,
@@ -330,6 +336,7 @@ export function createDecisionsKeepAliveGate({
         continue;
       }
 
+      if (pool) lastModel = res.model;
       for (let idx = 0; idx < slice.length; idx += 1) {
         const item = slice[idx];
         const pKeep = res.probabilities.get(`c${idx}_keep_alive`) ?? 0;
@@ -370,7 +377,7 @@ export function createDecisionsKeepAliveGate({
 
   return {
     enabled,
-    model,
+    get model() { return lastModel; },
     url,
     evaluateBatch,
     cacheSize: () => cache.size

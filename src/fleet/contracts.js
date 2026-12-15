@@ -212,6 +212,9 @@ export const DEFAULT_RELAY_MODEL = "claude-haiku-4-5-20251001";
 // pins one.
 export const DEFAULT_REVIEW_MODEL = "claude-sonnet-5";
 export const DEFAULT_REVIEW_CODEX_MODEL = "gpt-6-luna";
+// A private Responses call can include an upstream account failover. The
+// public binary predicate endpoint has a much shorter latency budget.
+export const PRIVATE_KEEP_ALIVE_TIMEOUT_MS = 90_000;
 export const REVIEW_PROVIDERS = Object.freeze(["codex", "claude"]);
 // The Codex try leaves the Claude fallback its own full timeout.
 export const DEFAULT_REVIEW_CODEX_TIMEOUT_MS = 180_000;
@@ -546,10 +549,10 @@ export function resolveFleetConfig(env = process.env, overrides = {}) {
         ...(pool ? { keepAliveProxy: pool } : requested && !apiKey ? { transportUnavailable: true } : {}),
         apiKey,
         url: overrides.decisions?.url ?? (String(env.OPENAGI_DECISIONS_URL ?? "").trim() || "https://api.openai.com/v1/decisions"),
-        model: overrides.decisions?.model ?? (String(env.OPENAGI_DECISIONS_MODEL ?? "").trim() || DEFAULT_REVIEW_CODEX_MODEL),
+        model: overrides.decisions?.model ?? (String(env.OPENAGI_DECISIONS_MODEL ?? "").trim() || (pool ? null : DEFAULT_REVIEW_CODEX_MODEL)),
         threshold: typeof overrides.decisions?.threshold === "number" ? overrides.decisions.threshold : 0.5,
         needsOwnerThreshold: typeof overrides.decisions?.needsOwnerThreshold === "number" ? overrides.decisions.needsOwnerThreshold : 0.6,
-        timeoutMs: overrides.decisions?.timeoutMs ?? envNumber(env.OPENAGI_DECISIONS_TIMEOUT_MS, 8_000)
+        timeoutMs: overrides.decisions?.timeoutMs ?? envNumber(env.OPENAGI_DECISIONS_TIMEOUT_MS, pool ? PRIVATE_KEEP_ALIVE_TIMEOUT_MS : 8_000)
       };
     })(),
     // Disk space: safe cleanup, archive to the SD card, and asks. On with
