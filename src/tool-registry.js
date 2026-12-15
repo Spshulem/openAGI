@@ -2502,11 +2502,15 @@ export function registerCoreTools(registry, runtime) {
           const existing = openGoalContinuations(runtime.tasks, { activeWorkId: args.id })[0] ?? null;
           if (existing) {
             const sourceMeta = { ...(existing.sourceMeta ?? {}), cursor: args.cursor ?? verdict?.item?.cursor ?? null };
+            const leaseExpiresAt = Date.parse(sourceMeta.agentLease?.expiresAt ?? "");
+            const keepLiveLease = existing.status === "in_progress"
+              && Number.isFinite(leaseExpiresAt)
+              && leaseExpiresAt > (typeof runtime.tasks.clock === "function" ? runtime.tasks.clock() : Date.now());
             delete sourceMeta.verificationHold;
             if (sourceMeta.blockedReason === "Awaiting outcome verification") delete sourceMeta.blockedReason;
             delete sourceMeta.agentStall;
             runtime.tasks.update(existing.id, {
-              status: "pending",
+              ...(keepLiveLease ? {} : { status: "pending" }),
               description: `Continue next batch. Done criteria: ${verdict?.item?.doneCriteria ?? ""}\nLatest batch: ${args.evidenceSummary}\nCursor: ${JSON.stringify(args.cursor ?? verdict?.item?.cursor ?? {})}`,
               sourceMeta
             });
@@ -2854,14 +2858,17 @@ function holdGoalContinuations(tasks, link) {
 }
 
 function resumeGoalContinuations(tasks, link, { description = null, cursor = null } = {}) {
+  const now = typeof tasks?.clock === "function" ? tasks.clock() : Date.now();
   for (const task of openGoalContinuations(tasks, link)) {
     if (task.source !== "goal-ledger") continue;
     const sourceMeta = { ...(task.sourceMeta ?? {}) };
+    const leaseExpiresAt = Date.parse(sourceMeta.agentLease?.expiresAt ?? "");
+    const keepLiveLease = task.status === "in_progress" && Number.isFinite(leaseExpiresAt) && leaseExpiresAt > now;
     delete sourceMeta.verificationHold;
     if (sourceMeta.blockedReason === "Awaiting outcome verification") delete sourceMeta.blockedReason;
     delete sourceMeta.agentStall;
     tasks.update(task.id, {
-      status: "pending",
+      ...(keepLiveLease ? {} : { status: "pending" }),
       ...(description ? { description } : {}),
       sourceMeta: { ...sourceMeta, ...(cursor ? { cursor } : {}) }
     });

@@ -649,6 +649,9 @@ for (const fleet of [true, false]) {
       });
       const claimed = tasks.agentClaimNext();
       const expires = Date.parse(claimed.sourceMeta.agentLease.expiresAt);
+      await verify(1);
+      assert.equal(tasks.get(claimed.id).status, "in_progress");
+      assert.equal(tasks.agentPickNext(), null);
       await verify(0);
       assert.equal(tasks.get(claimed.id).status, "in_progress");
       assert.deepEqual(tasks.get(claimed.id).sourceMeta.agentLease, claimed.sourceMeta.agentLease);

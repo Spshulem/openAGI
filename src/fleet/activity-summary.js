@@ -182,7 +182,8 @@ function waitingSummary(questions, { oldestWait, unattributedWait, now, project,
   const blocked = new Set();
   for (const q of questions ?? []) {
     if (!q?.id || q.status !== "open" || q.needsYou === false || !needsOwnerDecision(q)
-      || isQuestionSnoozed(q, now) || (time(q.expiresAt) ?? Infinity) <= now) continue;
+      || isQuestionSnoozed(q, now)
+      || (q.kind !== "work-blocker" && (time(q.expiresAt) ?? Infinity) <= now)) continue;
     for (const key of [q.threadKey, ...(q.threadKeys ?? [])]) if (key) blocked.add(key);
     const projectId = projects.resolve({ key: q.threadKey, ref: q.prRef, project: q.project,
       repo: q.contextSnapshot?.repo, workspace: q.contextSnapshot?.workspace });

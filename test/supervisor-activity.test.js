@@ -188,6 +188,15 @@ test("longest wait uses the current question lifetime and includes local remote 
   assert.equal(outageSummary.wait.status, "partial");
 });
 
+test("work blockers remain in activity after their ordinary question expiry", () => {
+  const blocker = {
+    id: "blocker", title: "Blocked recording", kind: "work-blocker", status: "open",
+    createdAt: at(3 * DAY), expiresAt: at(DAY), meta: { workId: "tw_blocked" }
+  };
+  const result = summarizeSupervisorActivity({ receipts: [], evidence: { snapshot: fresh(), questions: [blocker] }, now: NOW });
+  assert.equal(result.wait.item.id, "blocker");
+});
+
 test("merge buckets use GitHub's time, UTC Monday weeks, and case-insensitive repo plus PR identity", () => {
   const merge = (mergedAt, props) => ({ state: "MERGED", mergedAt, verifiedAt: at(MIN), ...props });
   const ledger = {

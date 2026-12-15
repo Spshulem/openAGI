@@ -10450,7 +10450,10 @@ Command preview: ${card.command ?? "(not supplied)"}`,
     // Held like a question awaiting review: not a needs-you count, and its
     // thread is not an orphan either.
     const nowMs = this.now();
-    const heldIds = new Set([...this.awaitingReview, ...openQuestions.filter((q) => isQuestionSnoozed(q, nowMs) || this.questionDirective(q)).map((q) => q.id)]);
+    const heldIds = new Set([
+      ...this.awaitingReview,
+      ...openQuestions.filter((q) => isQuestionSnoozed(q, nowMs) || this.questionDirective(q) || this.questionForOwner(q) === null).map((q) => q.id)
+    ]);
     const decisionCards = new Map();
     // Reuse the deck's presentation rules, not getState() (which can
     // refresh model health and wake questions). A collapsed duplicate or
