@@ -327,7 +327,7 @@ export function usesMacAppListener(dataDir, { platform = process.platform, binar
 function resolveLocalTarget({ token, dataDir }) {
   const configured = readLocalSettings(dataDir);
   const app = usesMacAppListener(dataDir);
-  const host = app ? "127.0.0.1" : configured.HOST || "127.0.0.1";
+  const host = app ? "127.0.0.1" : process.env.HOST || configured.HOST || "127.0.0.1";
   const port = process.env.PORT ?? (app ? "43210" : configured.PORT ?? "43210");
   if (!/^\d{1,5}$/.test(port) || Number(port) < 1 || Number(port) > 65535) throw new Error("Invalid local daemon port.");
   const local = ["localhost", "0.0.0.0", "::"].includes(host) ? "127.0.0.1" : host;

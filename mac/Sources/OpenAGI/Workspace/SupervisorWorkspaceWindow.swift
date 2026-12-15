@@ -3473,7 +3473,7 @@ struct SupervisorWorkspaceView: View {
   private func cliModelChoices(
     _ provider: String, title: String, field: String, choices: [CLIModelChoice], fallbackModel: String
   ) -> some View {
-    let preferred = supervisor.activeProvider == provider ? supervisor.activeModelId ?? fallbackModel : fallbackModel
+    let preferred = fallbackModel
     let options = choices.contains { $0.id == preferred } ? choices
       : [CLIModelChoice(id: preferred, label: ["default", "auto"].contains(preferred) ? "CLI default" : preferred)] + choices
     ForEach(options) { option in
@@ -3481,7 +3481,7 @@ struct SupervisorWorkspaceView: View {
         Task { await supervisor.selectModelPreference(preference: provider, modelField: field, modelId: option.id) }
       } label: {
         let label = "\(title) · \(option.label)"
-        if supervisor.activeProvider == provider && supervisor.activeModelId == option.id {
+        if supervisor.activeProvider == provider && preferred == option.id {
           Label(label, systemImage: "checkmark")
         } else {
           Text(label)
@@ -3492,6 +3492,11 @@ struct SupervisorWorkspaceView: View {
 
   @ViewBuilder
   private var supervisorModelMenuContent: some View {
+    if let issue = infraStore.loadBalancer?.catalogIssue {
+      Text(issue == "authorization" ? "Model list rejected · Check proxy sign-in" : "Load balancer model list unavailable")
+    } else if infraStore.loadBalancerError != nil {
+      Text("Load balancer unavailable · Check the fleet computer")
+    }
     Section("Subscriptions & CLI ($0 API)") {
       if supervisor.claudeCliAvailable {
         cliModelChoices("claude-cli", title: "Claude Code", field: "claudeCliModel",

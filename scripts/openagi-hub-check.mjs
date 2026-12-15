@@ -13,8 +13,8 @@ const read = name => {
 };
 const settings = parseEnv(read(".env"));
 const paired = JSON.parse(read("node.json") || "{}");
-const host = process.platform === "darwin" ? "127.0.0.1" : settings.HOST || settings.OPENAGI_HOST || "127.0.0.1";
-const port = process.platform === "darwin" ? "43210" : settings.PORT || "43210";
+const host = process.platform === "darwin" ? "127.0.0.1" : process.env.HOST || settings.HOST || "127.0.0.1";
+const port = process.platform === "darwin" ? "43210" : process.env.PORT || settings.PORT || "43210";
 const bind = ["localhost", "0.0.0.0", "::"].includes(host) ? "127.0.0.1" : host;
 if (!isIP(bind) || !Object.values(os.networkInterfaces()).flat().some(v => v.address === bind)
     || !/^\d{1,5}$/.test(port) || Number(port) > 65535 || Number(port) < 1) {
@@ -46,7 +46,7 @@ const routes = {
   work: ["/fleet/api/active-work?limit=1", j => ({ tracked: j.counts?.totalTracked, blocked: j.counts?.blocked })],
   requests: ["/fleet/api/requests?windowDays=9", j => ({ total: j.counts?.total, open: j.counts?.open, blocked: j.counts?.blocked,
     retrying: j.counts?.retrying, waitingOnYou: j.counts?.waitingOnYou })],
-  pool: ["/fleet/api/load-balancer", j => ({ address: hostname(j.proxyBaseUrl),
+  pool: ["/fleet/api/load-balancer", j => ({ address: hostname(j.proxyBaseUrl), issue: tag(j.catalogIssue),
     providers: (j.providers || []).map(p => ({ provider: tag(p.id), accounts: p.activeAccounts, models: p.availableModels })) })],
   history: ["/conversations/supervisor/messages?limit=100", j => {
     const messages = j.messages || [];

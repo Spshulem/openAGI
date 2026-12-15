@@ -595,10 +595,9 @@ export function createFleetRoute({ supervisor, pendingActions, dataDir, actAnswe
         if (typeof supervisor?.loadBalancer === "function") {
           try {
             const remoteLb = await supervisor.loadBalancer({ forceRefresh });
-            if (remoteLb && typeof remoteLb === "object") return ok(remoteLb);
-          } catch {
-            // Fall through to local inspection if the remote fleet worker is unreachable or older.
-          }
+            if (Array.isArray(remoteLb?.providers) || Array.isArray(remoteLb?.accounts)) return ok(remoteLb);
+          } catch { /* Local accounts cannot establish the remote host's availability. */ }
+          return fail(503, "The fleet computer could not provide its load balancer status. Check its connection and refresh.");
         }
         return ok(await collectLoadBalancerStatus({
           env: supervisor?.deps?.env ?? process.env,

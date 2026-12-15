@@ -13,10 +13,11 @@ import {
 } from "../src/cli-client.js";
 
 const cleanEnv = (t) => {
-  const saved = { r: process.env.OPENAGI_REMOTE, rt: process.env.OPENAGI_REMOTE_TOKEN, a: process.env.OPENAGI_AUTH_TOKEN, p: process.env.PORT };
+  const saved = { r: process.env.OPENAGI_REMOTE, rt: process.env.OPENAGI_REMOTE_TOKEN, a: process.env.OPENAGI_AUTH_TOKEN, p: process.env.PORT, h: process.env.HOST };
+  delete process.env.HOST;
   delete process.env.OPENAGI_REMOTE; delete process.env.OPENAGI_REMOTE_TOKEN; delete process.env.OPENAGI_AUTH_TOKEN; delete process.env.PORT;
   t.after(() => {
-    for (const [k, v] of [["OPENAGI_REMOTE", saved.r], ["OPENAGI_REMOTE_TOKEN", saved.rt], ["OPENAGI_AUTH_TOKEN", saved.a], ["PORT", saved.p]]) {
+    for (const [k, v] of [["OPENAGI_REMOTE", saved.r], ["OPENAGI_REMOTE_TOKEN", saved.rt], ["OPENAGI_AUTH_TOKEN", saved.a], ["PORT", saved.p], ["HOST", saved.h]]) {
       if (v === undefined) delete process.env[k]; else process.env[k] = v;
     }
   });
@@ -35,6 +36,8 @@ test("the local CLI honors the bound local IP and port without sending local cre
   assert.throws(() => resolveTarget({ dataDir }), /not on this computer/);
   save("not-local.example.com");
   assert.throws(() => resolveTarget({ dataDir }), /not on this computer/);
+  process.env.HOST = "127.0.0.1";
+  assert.equal(resolveTarget({ dataDir }).url, "http://127.0.0.1:43876");
 });
 
 test("session listing includes later pages, sorts before limiting, and rejects a drifting inventory", async () => {

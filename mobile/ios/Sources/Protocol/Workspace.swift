@@ -28,12 +28,44 @@ public struct ModelSettings: Decodable, Sendable, Equatable {
         public let email: String?
     }
     public struct CliProvider: Decodable, Sendable, Equatable {
+        public struct Choice: Decodable, Sendable, Equatable, Identifiable {
+            public let id: String
+            public let label: String?
+        }
         public let available: Bool
         public let model: String?
+        public let models: [Choice]
 
         public init(available: Bool, model: String? = nil) {
             self.available = available
             self.model = model
+            models = []
+        }
+
+        private enum CodingKeys: CodingKey { case available, model, models }
+
+        public init(from decoder: Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            available = c.lenient(Bool.self, .available) ?? false
+            model = c.lenient(String.self, .model)
+            models = c.lenientList(Choice.self, .models)
+        }
+
+        // Preserve a manual pin with an older hub but never mix proxy-only
+        // models into the subscription choices.
+        public func choices(defaultID: String, defaultLabel: String) -> [Choice] {
+            guard available else { return [] }
+            var seen = Set<String>()
+            var result: [Choice] = []
+            func add(_ raw: String?, label: String?) {
+                guard let id = raw?.trimmingCharacters(in: .whitespacesAndNewlines),
+                      !id.isEmpty, seen.insert(id).inserted else { return }
+                result.append(Choice(id: id, label: label))
+            }
+            add(defaultID, label: defaultLabel)
+            for choice in models { add(choice.id, label: choice.label) }
+            add(model, label: nil)
+            return result
         }
     }
     public struct Providers: Decodable, Sendable, Equatable {
@@ -161,6 +193,18 @@ public enum LiveModelCatalog {
 }
 
 public struct ModelSettingsUpdate: Encodable, Sendable, Equatable {
+    // A successful HTTP response alone doesn't establish that a model switch took.
+    // CLI aliases are saved as aliases even when the active runtime reports a resolved name.
+    public func unconfirmedSelection(in saved: ModelSettings) -> String? {
+        switch preference {
+        case "codex-cli": return codexCliModel == saved.providers.codexCli?.model ? nil : codexCliModel
+        case "claude-cli": return claudeCliModel == saved.providers.claudeCli?.model ? nil : claudeCliModel
+        case "openai": return openaiModel == saved.active.model ? nil : openaiModel
+        case "anthropic": return anthropicModel == saved.active.model ? nil : anthropicModel
+        default: return nil
+        }
+    }
+
     public var preference: String?
     public var anthropicKey: String?
     public var openaiKey: String?

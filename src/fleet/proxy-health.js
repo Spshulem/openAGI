@@ -4,6 +4,7 @@
 // accounts under quota guard) is temporarily disabled on the proxy while
 // another provider family (such as Codex / gpt-6.2-sol) remains healthy.
 
+import { createHash } from "node:crypto";
 import { defaultPriorityModels, priorityModelFor, priorityOrder } from "./provider-priority.js";
 
 const PROXY_HEALTH_TTL_MS = 20_000;
@@ -24,7 +25,7 @@ const UNCHECKED_FALLBACK_CANDIDATES = Object.freeze({
   antigravity: ["gemini-4-neon", "gemini-4-carbon-high"]
 });
 
-const cacheByBaseUrl = new Map();
+const cacheByProxy = new Map();
 const modelFailureEvents = new Map();
 
 function telemetryKey(provider, model) {
@@ -134,8 +135,15 @@ function resolveProxyConfig(env = process.env) {
   return null;
 }
 
+// Never reuse an account's model list after a credential rotation. Keep
+// the fingerprint internal; it isn't part of the health response.
+export function proxyCacheKey(env) {
+  const cfg = resolveProxyConfig(env);
+  return createHash("sha256").update(JSON.stringify(cfg)).digest("hex");
+}
+
 export function clearProxyHealthCache() {
-  cacheByBaseUrl.clear();
+  cacheByProxy.clear();
   modelFailureEvents.clear();
 }
 
@@ -157,8 +165,10 @@ export async function probeProxyAvailableProviders({
     };
   }
 
-  const cached = cacheByBaseUrl.get(cfg.baseUrl);
-  if (!forceRefresh && cached && (now - cached.at) < PROXY_HEALTH_TTL_MS) {
+  const cacheKey = proxyCacheKey(env);
+  if (forceRefresh) cacheByProxy.delete(cacheKey);
+  const cached = cacheByProxy.get(cacheKey);
+  if (cached && now >= cached.at && (now - cached.at) < PROXY_HEALTH_TTL_MS) {
     return cached.value;
   }
 
@@ -171,12 +181,14 @@ export async function probeProxyAvailableProviders({
     if (cfg.apiKey) headers.Authorization = `Bearer ${cfg.apiKey}`;
     const res = await fetchImpl(`${cfg.baseUrl}/v1/models`, {
       method: "GET",
+      redirect: "error",
       headers,
       signal: controller.signal
     });
     if (!res?.ok) {
       return {
         checked: false,
+        catalogIssue: [401, 403].includes(res?.status) ? "authorization" : "unavailable",
         baseUrl: cfg.baseUrl,
         availableModels: [],
         availableProviders: new Set(),
@@ -184,12 +196,13 @@ export async function probeProxyAvailableProviders({
       };
     }
     const body = await res.json();
+    if (!Array.isArray(body?.data) && !Array.isArray(body?.models)) throw new Error("Missing model list");
     const rawList = Array.isArray(body?.data) ? body.data : (Array.isArray(body?.models) ? body.models : []);
     const availableModels = [];
     const availableProviders = new Set();
     const providerModels = {};
     for (const item of rawList) {
-      const id = String(typeof item === "string" ? item : (item?.id ?? "")).trim();
+      const id = (typeof item === "string" ? item : typeof item?.id === "string" ? item.id : "").trim();
       if (!id) continue;
       availableModels.push(id);
       const fam = inferProviderFamilyFromModel(id);
@@ -199,6 +212,7 @@ export async function probeProxyAvailableProviders({
         if (!providerModels[fam].includes(id)) providerModels[fam].push(id);
       }
     }
+    if (rawList.length && !availableModels.length) throw new Error("Invalid model list");
     const value = {
       checked: true,
       baseUrl: cfg.baseUrl,
@@ -206,11 +220,12 @@ export async function probeProxyAvailableProviders({
       availableProviders,
       providerModels
     };
-    cacheByBaseUrl.set(cfg.baseUrl, { at: now, value });
+    cacheByProxy.set(cacheKey, { at: now, value });
     return value;
   } catch {
     return {
       checked: false,
+      catalogIssue: "unavailable",
       baseUrl: cfg.baseUrl,
       availableModels: [],
       availableProviders: new Set(),

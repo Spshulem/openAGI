@@ -491,6 +491,7 @@ struct LoadBalancerConsumer: Decodable, Equatable, Identifiable, Sendable {
 }
 
 struct LoadBalancerStatus: Decodable, Equatable, Sendable {
+  let catalogIssue: String?
   let ok: Bool
   let checkedAt: String?
   let proxyBaseUrl: String?
@@ -501,7 +502,7 @@ struct LoadBalancerStatus: Decodable, Equatable, Sendable {
   let topConsumers: [LoadBalancerConsumer]
 
   enum CodingKeys: String, CodingKey {
-    case ok, checkedAt, proxyBaseUrl, smartModelRouting, subagentModel
+    case ok, checkedAt, proxyBaseUrl, smartModelRouting, subagentModel, catalogIssue
     case activeProcesses, providers, topConsumers
   }
 
@@ -518,6 +519,7 @@ struct LoadBalancerStatus: Decodable, Equatable, Sendable {
     self.ok = ok
     self.checkedAt = checkedAt
     self.proxyBaseUrl = proxyBaseUrl
+    self.catalogIssue = nil
     self.smartModelRouting = smartModelRouting
     self.subagentModel = subagentModel
     self.activeProcesses = activeProcesses
@@ -530,6 +532,7 @@ struct LoadBalancerStatus: Decodable, Equatable, Sendable {
     ok = (try? c.decodeIfPresent(Bool.self, forKey: .ok)) ?? true
     checkedAt = try? c.decodeIfPresent(String.self, forKey: .checkedAt)
     proxyBaseUrl = try? c.decodeIfPresent(String.self, forKey: .proxyBaseUrl)
+    catalogIssue = try? c.decodeIfPresent(String.self, forKey: .catalogIssue)
     smartModelRouting = try? c.decodeIfPresent(Bool.self, forKey: .smartModelRouting)
     subagentModel = try? c.decodeIfPresent(String.self, forKey: .subagentModel)
     activeProcesses = try? c.decodeIfPresent(LoadBalancerActiveProcesses.self, forKey: .activeProcesses)
@@ -629,6 +632,7 @@ final class WorkspaceInfraStore: ObservableObject {
   @Published private(set) var loadBalancer: LoadBalancerStatus? = nil
   @Published private(set) var loadingLoadBalancer = false
   @Published private(set) var loadBalancerError: String? = nil
+  private var loadBalancerGeneration = 0
 
   @Published private(set) var cronJobs: [MacCronJob] = []
   @Published private(set) var runningJobIds: Set<String> = []
@@ -659,8 +663,10 @@ final class WorkspaceInfraStore: ObservableObject {
   }
 
   func refreshLoadBalancer(force: Bool = false) async {
+    loadBalancerGeneration += 1
+    let generation = loadBalancerGeneration
     loadingLoadBalancer = true
-    defer { loadingLoadBalancer = false }
+    defer { if generation == loadBalancerGeneration { loadingLoadBalancer = false } }
     let path = force ? "/fleet/api/load-balancer?refresh=1" : "/fleet/api/load-balancer"
     var req = URLRequest(url: AppState.buildURL(base: AppState.shared.baseURL, path: path))
     req.httpMethod = "GET"
@@ -668,10 +674,13 @@ final class WorkspaceInfraStore: ObservableObject {
     authed(&req)
     do {
       let (data, response) = try await URLSession.shared.data(for: req)
+      guard generation == loadBalancerGeneration else { return }
       try AppState.ensureOK(response, data)
       loadBalancer = try JSONDecoder().decode(LoadBalancerStatus.self, from: data)
       loadBalancerError = nil
     } catch {
+      guard generation == loadBalancerGeneration else { return }
+      loadBalancer = nil
       loadBalancerError = error.localizedDescription
     }
   }
@@ -1051,12 +1060,16 @@ struct WorkspaceHostsView: View {
       }
 
       if let lb = store.loadBalancer {
+        if let issue = lb.catalogIssue {
+          Text(issue == "authorization" ? "The proxy rejected the model list request. Check the fleet computer’s proxy sign-in." : "The model list is unavailable. Check the proxy connection and refresh.")
+            .foregroundStyle(WorkspaceTheme.alert)
+        }
         // Top status pills: Smart Routing, Subagent Model, Live Agent Processes
         LoadBalancerPillFlow(spacing: 6, lineSpacing: 6) {
           if let smart = lb.smartModelRouting {
             statusPill(
               icon: "sparkles",
-              label: smart ? "Smart Routing · Sonnet/6.1 routine · Opus/6.2 complex" : "Smart Routing · Off",
+              label: smart ? "Smart Routing · On" : "Smart Routing · Off",
               tint: smart ? Color.green : WorkspaceTheme.muted
             )
           }

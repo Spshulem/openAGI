@@ -153,7 +153,10 @@ struct ModelSettingsView: View {
                             }
                         }
                     }
-                    if !model.isOnPhone,
+                    if let issue = loadBalancerStatus?.catalogIssue {
+                        Text(issue == "authorization" ? "Check the fleet computer’s proxy sign-in to load models." : "Load balancer model list unavailable. Pull down to retry.")
+                            .foregroundStyle(Theme.alert)
+                    } else if !model.isOnPhone,
                        settings.providers.codexCli?.available != true,
                        LiveModelCatalog.models(in: loadBalancerStatus, for: "codex").isEmpty {
                         Text("To use your Codex subscription, install Codex on the OpenAGI hub and run ‘codex login’ with ChatGPT there.")
@@ -381,7 +384,7 @@ struct ModelSettingsView: View {
         defer { isLoading = false }
         do {
             async let freshSettings = try? model.client.modelSettings()
-            async let freshLoadBalancer = try? model.client.fetchLoadBalancerStatus(forceRefresh: false)
+            async let freshLoadBalancer = try? model.client.fetchLoadBalancerStatus(forceRefresh: true)
             settings = await freshSettings
             loadBalancerStatus = await freshLoadBalancer
             if settings == nil {
@@ -434,6 +437,10 @@ struct ModelSettingsView: View {
             settings = saved
             if let choice = update.preference, choice != "auto", saved.active.provider != choice {
                 status = ("The hub couldn’t switch providers. Still using \(activeLabel(saved)).", true)
+                return false
+            }
+            if let requested = update.unconfirmedSelection(in: saved) {
+                status = ("The hub didn’t confirm \(requested). Still using \(activeLabel(saved)).", true)
                 return false
             }
             if let fallback = update.apiFallback, saved.active.fallbacks != (fallback == "none" ? [] : [fallback]) {

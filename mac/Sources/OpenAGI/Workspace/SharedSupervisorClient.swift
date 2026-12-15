@@ -2577,6 +2577,14 @@ final class SharedSupervisorClient: ObservableObject {
         lastError = "The hub couldn’t switch providers. Still using \(activeModelLabel)."
         return
       }
+      if let modelId {
+        let confirmed = preference == "codex-cli" ? codexCliModel
+          : preference == "claude-cli" ? claudeCliModel : activeModelId
+        guard confirmed == modelId else {
+          lastError = "The hub didn’t confirm \(modelId). Still using \(activeModelLabel)."
+          return
+        }
+      }
       lastError = nil
       await refreshReasoningEffort()
     } catch {
