@@ -484,6 +484,19 @@ export function createLockedCodexExec({ config, run = runCommand, env = process.
     return parseEnvText(text).CODEX_LB_API_KEY ?? env?.CODEX_LB_API_KEY ?? null;
   };
 
+  // Paseo's shared Codex config historically names the same private-pool
+  // credential PASEO_CPA_TOKEN, while OpenAGI's direct runner uses
+  // CODEX_LB_API_KEY. The disposable review home keeps the configured
+  // provider, so its env_key must receive the credential too.
+  const configuredCredentialEnvKey = (() => {
+    if (planOnly) return null;
+    let text = "";
+    try { text = fs.readFileSync(path.join(config?.paths?.codexHome ?? path.join(os.homedir(), ".codex"), "config.toml"), "utf8"); } catch { /* checked below */ }
+    const minimal = judgeCodexConfig(text) ?? "";
+    const match = /\benv_key\s*=\s*["'](CODEX_LB_API_KEY|PASEO_CPA_TOKEN)["']/.exec(minimal);
+    return match?.[1] ?? "CODEX_LB_API_KEY";
+  })();
+
   // The codex child gets only what codex needs (PATH, TMPDIR, the locale)
   // from the fleet's allowlisted env, the call's temp dir as HOME, the
   // ccodex shim's own home, and the LB key only because the provider reads
@@ -494,7 +507,12 @@ export function createLockedCodexExec({ config, run = runCommand, env = process.
     const ccodex = env?.CCODEX_HOME || path.join(env?.HOME || os.homedir(), ".ccodex");
     let shim = false;
     try { shim = fs.statSync(ccodex).isDirectory(); } catch { /* no ccodex here */ }
-    return { ...base, HOME: dir, ...(shim ? { CCODEX_HOME: ccodex } : {}), ...(key ? { CODEX_LB_API_KEY: key } : {}) };
+    return {
+      ...base,
+      HOME: dir,
+      ...(shim ? { CCODEX_HOME: ccodex } : {}),
+      ...(key ? { CODEX_LB_API_KEY: key, ...(configuredCredentialEnvKey ? { [configuredCredentialEnvKey]: key } : {}) } : {})
+    };
   };
 
   // The minimal Codex home, written once per call into the call's temp dir.

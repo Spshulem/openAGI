@@ -432,13 +432,13 @@ const CODEX_FEATURES = [
 const OK = { code: 0, stdout: "", stderr: "", timedOut: false, error: null };
 const CLAUDE_OUT = { reviews: [{ id: "fq_a", decision: "keep", category: "live", reason: "from claude" }] };
 
-function codexConfig(t, review = { enabled: true }, { provider = true, providerName = "codex-lb" } = {}) {
+function codexConfig(t, review = { enabled: true }, { provider = true, providerName = "codex-lb", envKey = "CODEX_LB_API_KEY" } = {}) {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), "fleet-review-codex-"));
   t.after(() => fs.rmSync(home, { recursive: true, force: true }));
   fs.mkdirSync(path.join(home, ".codex"), { recursive: true });
   fs.writeFileSync(path.join(home, ".codex", "codex-lb.env"), "CODEX_LB_API_KEY=lb-key-review-1\n");
   fs.writeFileSync(path.join(home, ".codex", "config.toml"), provider
-    ? ['model = "gpt-6.1-sol"', `model_provider = "${providerName}"`, "", "[mcp_servers.x]", 'url = "https://mcp.example"', "", `[model_providers.${providerName}]`, 'name = "openai"', 'base_url = "http://lb.local:2455/backend-api/codex"', 'env_key = "CODEX_LB_API_KEY"'].join("\n")
+    ? ['model = "gpt-6.1-sol"', `model_provider = "${providerName}"`, "", "[mcp_servers.x]", 'url = "https://mcp.example"', "", `[model_providers.${providerName}]`, 'name = "openai"', 'base_url = "http://lb.local:2455/backend-api/codex"', `env_key = "${envKey}"`].join("\n")
     : 'model = "gpt-6.1-sol"\n');
   return resolveFleetConfig({}, { home, bins: { codex: "/bin/codex-test", claude: "/bin/claude" }, paths: { relayCwd: path.join(home, "relay") }, review });
 }
@@ -530,6 +530,15 @@ test("the review runs on gpt-6-luna through codex-lb, tool-free, when a provider
   const other = reviewRun({ codexOut });
   await createReviewRunner({ config: codexConfig(t, { enabled: true, model: "gpt-6.1-sol" }), run: other.run, env: { PATH: "/usr/bin" } })({ system: "S", prompt: "P", schema: REVIEW_SCHEMA });
   assert.equal(other.codex[0].args[6], "gpt-6.1-sol");
+});
+
+test("the review honors Paseo's PASEO_CPA_TOKEN provider env_key", async (t) => {
+  const { run, codex } = reviewRun({ codexOut: { reviews: [] } });
+  const config = codexConfig(t, { enabled: true }, { envKey: "PASEO_CPA_TOKEN" });
+  const runModel = createReviewRunner({ config, run, env: { PATH: "/usr/bin", HOME: "/h" } });
+  await runModel({ system: "SYS", prompt: "PROMPT", schema: REVIEW_SCHEMA });
+  assert.equal(codex[0].options.env.CODEX_LB_API_KEY, "lb-key-review-1");
+  assert.equal(codex[0].options.env.PASEO_CPA_TOKEN, "lb-key-review-1");
 });
 
 test("a failed codex call falls back to Claude Sonnet and records which ran", async (t) => {
