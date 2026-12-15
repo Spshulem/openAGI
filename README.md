@@ -55,6 +55,14 @@ npm ci --ignore-scripts
 npm run serve
 ```
 
+To find existing work from a checkout, run `node bin/openagi.js sessions`
+for the newest Supervisor sessions, or `node bin/openagi.js coding list` for
+imported and native chats. Add a search term, `--limit 100`, or `--json`
+for all matching rows. The output identifies the daemon. These commands
+don't start agents or import history. Run `node scripts/openagi-hub-check.mjs`
+on the affected machine to compare local health, paired hub access, active
+work, recent error codes and available models without printing transcripts.
+
 Windows PowerShell users can use `npm.cmd ci --ignore-scripts` and
 `npm.cmd run serve`. Source/portable users should relaunch after setup asks for
 a restart. See [all install paths, Docker, updates, and troubleshooting](docs/INSTALL.md).

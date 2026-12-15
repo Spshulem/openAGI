@@ -58,6 +58,16 @@ export function classifyAgentFailure(error) {
   }
 
   if (code === "INPUT_CONTEXT_TOO_LARGE") return { code: "input-limit", message: PUBLIC_FAILURES["input-limit"] };
+  if (code === "claude-login-required") return {
+    code: "provider-auth",
+    message: "The OpenAGI hub couldn't verify its Claude subscription. Check Claude CLI sign-in on the hub."
+  };
+  if (code === "claude-plan-limit") return {
+    code: "provider-rate-limit", message: "Claude subscription limit reached. Check the account reset time on the hub."
+  };
+  if (code === "CLI_NOT_INSTALLED") return {
+    code: "provider-unavailable", message: "The selected CLI was not found on the OpenAGI hub. Check its installation and executable path."
+  };
   // ChatGPT plan errors carry their own stable codes (chatgpt-provider.js).
   if (code === "codex-login-required") return { code: "provider-auth", message: "Install Codex and run 'codex login' with ChatGPT on the OpenAGI hub." };
   if (code === "codex-plan-limit") return { code: "provider-rate-limit", message: "Codex subscription limit reached. Retry when your plan resets." };
@@ -83,7 +93,7 @@ export function classifyAgentFailure(error) {
   if (/AbortError|TimeoutError|timed? out|absolute timeout|idle timeout|ETIMEDOUT|UND_ERR_(?:CONNECT|HEADERS|BODY)_TIMEOUT/i.test(detail)) {
     return { code: "provider-timeout", message: withDiagnosticHint(PUBLIC_FAILURES["provider-timeout"], error) };
   }
-  if (code === "EMPTY_MODEL_RESPONSE" || /empty final response|returned no answer/i.test(detail)) {
+  if (code === "EMPTY_MODEL_RESPONSE" || /empty final response|returned no answer|(?:Claude|Codex) CLI returned no structured response/i.test(detail)) {
     return { code: "provider-empty-response", message: PUBLIC_FAILURES["provider-empty-response"] };
   }
   if (isTransientProviderError(error)) {
@@ -95,7 +105,7 @@ export function classifyAgentFailure(error) {
   if (/\b(?:ECONNREFUSED|ECONNRESET|ENOTFOUND|EAI_AGAIN|UND_ERR_[A-Z_]+)\b|network|fetch failed|provider unavailable|request failed with 5\d\d|stream (?:ended|was unavailable)/i.test(detail)) {
     return { code: "provider-unavailable", message: withDiagnosticHint(PUBLIC_FAILURES["provider-unavailable"], error) };
   }
-  return { code: "agent-error", message: PUBLIC_FAILURES["agent-error"] };
+  return { code: "agent-error", message: withDiagnosticHint(PUBLIC_FAILURES["agent-error"], error) };
 }
 
 const TRANSIENT_PROVIDER_STATUSES = new Set([429, 500, 502, 503, 504, 520, 521, 522, 523, 524, 529]);
@@ -112,7 +122,7 @@ const NON_RETRYABLE_QUOTA_TEXT = /insufficient_quota|billing_hard_limit|quota_ex
 // (the turn has already waited its full timeout; a retry would double it).
 export function isTransientProviderError(error) {
   if (!error || typeof error !== "object") return false;
-  if (["BUDGET_EXCEEDED", "codex-plan-limit", "codex-login-required"].includes(error.code)) return false;
+  if (["BUDGET_EXCEEDED", "codex-plan-limit", "codex-login-required", "claude-plan-limit", "claude-login-required"].includes(error.code)) return false;
   if (error.name === "AbortError" || error.code === "OWNER_INTERRUPTED") return false;
   if (error.code === "chatgpt-plan-limit" || error.code === "chatgpt-signed-out" || error.code === "chatgpt-not-eligible") return false;
   if (error.code === "chatgpt-unavailable") return true;

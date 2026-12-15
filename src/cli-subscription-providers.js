@@ -699,6 +699,9 @@ function buildCliFailureError({ provider, label, res, parsedResult = null }) {
   if (provider === "codex-cli" && /usage_limit_reached|(?:hit|reached|exceeded) (?:your |the )?(?:codex |plan )?usage limit|individual quota reached|quota_exceeded/i.test(detail)) {
     err.code = "codex-plan-limit";
   }
+  if (provider === "claude-cli" && /usage_limit_reached|(?:hit|reached|exceeded) (?:your |the )?(?:claude |plan )?(?:usage |session |weekly )?limit|(?:session|weekly|subscription) limit (?:reached|exceeded)/i.test(detail)) {
+    err.code = "claude-plan-limit";
+  }
   err.provider = provider;
   err.openagiProvider = provider;
   if (Number.isFinite(status)) err.status = status;
@@ -1030,7 +1033,9 @@ export class ClaudeCliProvider {
 
   async generate(args = {}) {
     const bin = this.resolveBinary();
-    if (!bin) throw new Error("Claude Code CLI ('claude') was not found on this host.");
+    if (!bin) throw Object.assign(new Error("Claude Code CLI ('claude') was not found on this host."), {
+      code: "CLI_NOT_INSTALLED", provider: this.name
+    });
     if (this.planOnly && !(await verifyClaudePlanStatus({ env: this.env, homeDir: this.homeDir, fresh: true })).available) {
       throw Object.assign(new Error("Run 'claude auth login' with your Claude account on the OpenAGI hub."), {
         code: "claude-login-required", provider: this.name

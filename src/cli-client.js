@@ -1,4 +1,6 @@
 import fs from "node:fs";
+import { networkInterfaces } from "node:os";
+import { isIP } from "node:net";
 import path from "node:path";
 import { randomBytes } from "node:crypto";
 import { resolveDataDir } from "./data-dir.js";
@@ -309,10 +311,21 @@ export async function restartLocalDaemon({
   };
 }
 
+// A daemon may listen exclusively on this machine's Tailscale interface.
+// Never send the local owner token to a DNS name or another computer.
 function resolveLocalTarget({ token, dataDir }) {
+  const configured = readLocalSettings(dataDir);
+  const host = configured.HOST || configured.OPENAGI_HOST || "127.0.0.1";
+  const port = process.env.PORT ?? configured.PORT ?? "43210";
+  if (!/^\d{1,5}$/.test(port) || Number(port) < 1 || Number(port) > 65535) throw new Error("Invalid local daemon port.");
+  const local = ["localhost", "0.0.0.0", "::"].includes(host) ? "127.0.0.1" : host;
+  if (local !== "127.0.0.1" && local !== "::1" && (!isIP(local)
+      || !Object.values(networkInterfaces()).flat().some(row => row?.address === local))) {
+    throw new Error("The daemon bind address is not on this computer. Check HOST in the OpenAGI data directory.");
+  }
   return {
-    url: normalizeBase(`127.0.0.1:${DEFAULT_LOCAL_PORT()}`),
-    token: token ?? process.env.OPENAGI_AUTH_TOKEN ?? peekEnvToken(dataDir),
+    url: new URL(`http://${isIP(local) === 6 ? "[" + local + "]" : local}:${port}`).origin,
+    token: token ?? process.env.OPENAGI_AUTH_TOKEN ?? configured.OPENAGI_AUTH_TOKEN ?? null,
     source: "local",
     remote: false
   };
@@ -393,17 +406,15 @@ export function createRefreshingNodeClientProvider({
   };
 }
 
-function peekEnvToken(dataDir) {
+function readLocalSettings(dataDir) {
+  const settings = {};
   try {
     for (const raw of fs.readFileSync(path.join(dataDir, ".env"), "utf8").split(/\r?\n/)) {
-      const line = raw.trim();
-      if (line.startsWith("OPENAGI_AUTH_TOKEN=")) {
-        const v = line.slice("OPENAGI_AUTH_TOKEN=".length).trim().replace(/^['"]|['"]$/g, "");
-        return v || null;
-      }
+      const match = /^(HOST|OPENAGI_HOST|PORT|OPENAGI_AUTH_TOKEN)\s*=(.*)$/.exec(raw.trim());
+      if (match && !Object.hasOwn(settings, match[1])) settings[match[1]] = match[2].trim().replace(/^['"]|['"]$/g, "");
     }
   } catch { /* no env file */ }
-  return null;
+  return settings;
 }
 
 function readStoredNodeId(dataDir) {

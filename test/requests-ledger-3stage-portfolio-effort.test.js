@@ -18,6 +18,24 @@ import { providerReasoningEffortSupport } from "../src/session-reasoning-effort.
 import { createDurableRuntime } from "../src/abi-runtime.js";
 import { createHostedInterface } from "../src/hosted-interface.js";
 
+test("owner confirmation followed by a subscription failure does not claim a working handoff", () => {
+  const now = Date.now();
+  const messages = [
+    ["user", "Investigate why the report preview is blank and fix it."],
+    ["assistant", "Please confirm whether you want me to start the agent now."],
+    ["user", "go ahead"],
+    ["assistant", "I couldn't complete that request: Codex subscription limit reached. Retry when your plan resets."]
+  ].map(([role, content], i) => ({ id: "turn" + i, role, content,
+    createdAt: new Date(now - (4 - i) * 60000).toISOString(),
+    metadata: role === "assistant" ? { replyToMessageId: "turn" + (i - 1) } : {} }));
+  const [item] = buildOwnerRequestsLedger({ messages, now, state: { snapshot: { threads: [] }, questions: [] } }).items;
+  assert.equal(item.ownerConfirmedAfter, true);
+  assert.equal(item.handoffConfirmed, false);
+  assert.match(item.statusReason, /^Handoff failed .*subscription limit/);
+  assert.equal(item.readyToVerify, false);
+  assert.equal(item.status, "retrying");
+});
+
 test("Portfolio: blocked excludes idle-no-pr, populates blockedItems & waitingCiItems, and enforces strict 3-stage model", () => {
   const now = Date.parse("2026-12-10T01:00:00.000Z");
 

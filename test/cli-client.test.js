@@ -3,6 +3,7 @@
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
+import { listSessions } from "../src/cli-sessions.js";
 import path from "node:path";
 import test from "node:test";
 import {
@@ -20,6 +21,38 @@ const cleanEnv = (t) => {
     }
   });
 };
+
+test("the local CLI honors the bound local IP and port without sending local credentials off host", t => {
+  cleanEnv(t);
+  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "openagi-bound-"));
+  t.after(() => fs.rmSync(dataDir, { recursive: true, force: true }));
+  const save = host => fs.writeFileSync(path.join(dataDir, ".env"), 'HOST="' + host + '"\nPORT = 43876\nOPENAGI_AUTH_TOKEN=fake\n');
+  save("::1");
+  assert.equal(resolveTarget({ dataDir }).url, "http://[::1]:43876");
+  save("0.0.0.0");
+  assert.equal(resolveTarget({ dataDir }).url, "http://127.0.0.1:43876");
+  save("203.0.113.87");
+  assert.throws(() => resolveTarget({ dataDir }), /not on this computer/);
+  save("not-local.example.com");
+  assert.throws(() => resolveTarget({ dataDir }), /not on this computer/);
+});
+
+test("session listing includes later pages, sorts before limiting, and rejects a drifting inventory", async () => {
+  const client = { request: async (method, route) => {
+    assert.equal(method, "GET");
+    const offset = Number(new URL(route, "http://localhost").searchParams.get("offset"));
+    return { ok: true, json: { offset, totalMatching: 2, hasMore: !offset, nextOffset: 1,
+      sessions: [{ key: "codex:" + offset, lastActivityAt: "2026-01-0" + (1 + offset), title: "Test\ncase",
+        snippet: "private transcript", goal: "private instructions" }] } };
+  } };
+  const result = await listSessions(client, { limit: 1 });
+  assert.equal(result.total, 2);
+  assert.equal(result.sessions[0].key, "codex:1");
+  assert.equal(result.sessions[0].title, "Test case");
+  assert.doesNotMatch(JSON.stringify(result), /private/);
+  assert.equal((await listSessions(client, { query: "codex:0" })).total, 1);
+  await assert.rejects(listSessions({ request: () => client.request("GET", "/") }), /changed during pagination/);
+});
 
 test("normalizeBase fills scheme + daemon port", () => {
   assert.equal(normalizeBase("node.example.test"), "http://node.example.test:43210");

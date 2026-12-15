@@ -172,6 +172,25 @@ test("Codex CLI timeout follows CODEX_CLI_TIMEOUT_MS and expands high reasoning 
   assert.deepEqual(observed, [420_000, 600_000]);
 });
 
+test("a Claude plan failure is actionable, sanitized and not retried as transient HTTP 429", async () => {
+  let attempts = 0;
+  const provider = new ClaudeCliProvider({ bin: "/stub/claude", env: {}, retryDelayMs: 0,
+    run: async () => {
+      attempts++;
+      return { code: 1, stderr: "ERROR: HTTP 429 You've hit your session limit. PRIVATE_DETAIL" };
+    }
+  });
+  await assert.rejects(provider.generate({ input: "status" }), error => {
+    const publicError = classifyAgentFailure(error);
+    assert.equal(publicError.code, "provider-rate-limit");
+    assert.match(publicError.message, /Claude subscription limit/);
+    assert.doesNotMatch(publicError.message, /PRIVATE_DETAIL/);
+    return true;
+  });
+  assert.equal(attempts, 1);
+  assert.equal(classifyAgentFailure({ code: "claude-login-required" }).code, "provider-auth");
+});
+
 test("a Codex plan limit is neither an API budget error nor a transient retry", async () => {
   let attempts = 0;
   const provider = new CodexCliProvider({
