@@ -113,6 +113,13 @@ not background conversation review.
 
 `OPENAGI_PUBLIC_URL`, when set, makes phone pushes deep-link to `/fleet?q=<id>`.
 
+Private load balancers use their own Responses endpoint to check whether a
+session needs a follow-up. Each uncached batch reads the current model list,
+respects `OPENAGI_MODEL_DENY`, and uses the newest eligible model unless
+`OPENAGI_DECISIONS_MODEL` names an available, allowed model. Set
+`OPENAGI_DECISIONS_TIMEOUT_MS` to override the wait per request (90 seconds
+for a private pool, 8 seconds for the public Decisions service).
+
 ## Change the wording
 
 Nudge text lives in playbook files. Bundled copies:

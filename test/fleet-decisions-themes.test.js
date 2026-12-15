@@ -1679,6 +1679,31 @@ test("a private pool keeps resume checks on that pool and requires every predica
   }
 });
 
+test("private resume checks track the live catalog, honor pins and exclude denied models", async () => {
+  const env = { OPENAI_API_KEY: "local", OPENAI_BASE_URL: "http://127.0.0.1:8318/v1", OPENAGI_MODEL_DENY: "gpt-9*" };
+  const models = ["gpt-6-luna", "gpt-7-astra", "gpt-9-astra"];
+  const requested = [];
+  const fetchImpl = async (url, init) => {
+    if (url.endsWith("/models")) return Response.json({ data: models });
+    requested.push(JSON.parse(init.body).model);
+    return Response.json({ status: "completed", output: [{ type: "message", role: "assistant",
+      content: [{ type: "output_text", text: '{"c0_keep_alive":0,"c0_needs_owner":0}' }] }] });
+  };
+  const config = resolveFleetConfig(env);
+  assert.ok(config.decisions.timeoutMs >= 80_000, "allow time for private pool failover");
+  assert.equal(resolveFleetConfig({ OPENAI_API_KEY: "public" }).decisions.timeoutMs, 8_000);
+  const gate = createDecisionsKeepAliveGate({ config, env, fetchImpl });
+  const check = (gate, key) => gate.evaluateBatch([{ thread: { key }, decision: { playbook: "resume" } }]);
+  await check(gate, "test:one");
+  models.push("gpt-8-astra");
+  await check(gate, "test:two");
+  assert.equal(gate.model, "gpt-8-astra");
+  const pinned = resolveFleetConfig({ ...env, OPENAGI_DECISIONS_MODEL: "gpt-6-luna", OPENAGI_DECISIONS_TIMEOUT_MS: "15000" });
+  assert.equal(pinned.decisions.timeoutMs, 15_000);
+  await check(createDecisionsKeepAliveGate({ config: pinned, env, fetchImpl }), "test:three");
+  assert.deepEqual(requested, ["gpt-7-astra", "gpt-8-astra", "gpt-6-luna"]);
+});
+
 test("a separate decisions URL never inherits a private chat credential", async () => {
   const config = resolveFleetConfig({ OPENAI_API_KEY: "pool", OPENAI_BASE_URL: "http://127.0.0.1:8318",
     OPENAGI_DECISIONS_URL: "https://api.openai.com/v1/decisions" });
