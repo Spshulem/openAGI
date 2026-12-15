@@ -75,7 +75,7 @@ export const SUPERVISOR_PREFIX = "[OpenAGI supervisor]";
 
 export function blockedDispatchNextStep(detail) {
   if (/\barchived\b/i.test(detail)) return "Find the active successor for this exact assignment. Do not retry the archived session.";
-  if (/\bin flight\b|\buncertain\b|\bunconfirmed\b/i.test(detail)) return "Check the existing turn and queue for a receipt before any retry.";
+  if (/\bin flight\b|\buncertain\b|\bunconfirmed\b|\bwriter[- ]locked\b/i.test(detail)) return "Check the existing turn and queue for a receipt before any retry.";
   if (/not seen since restart/i.test(detail)) return "Refresh the session inventory and verify the target before retrying.";
   return "Retry delivery to the existing owner";
 }
