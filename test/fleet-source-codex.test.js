@@ -619,6 +619,10 @@ test("listCodexThreads reads past excluded rows until it has maxThreads in-scope
   assert.deepEqual(threads.filter((thread) => !thread.excluded).map((thread) => thread.id), ["t-real-1", "t-real-2"]);
   assert.equal(new Set(threads.map((thread) => thread.id)).size, threads.length, "no row is read twice across pages");
   assert.equal(threads.some((thread) => thread.id === "t-dormant"), false);
+  const only = ["t-real-3", "t-real-3", "t-dormant", "missing' OR 1=1 --"];
+  const refresh = await listCodexThreads(config, { now: NOW, only, run: async () => ({ code: 1, stdout: "" }) });
+  assert.deepEqual(refresh.map(t => t.id), ["t-real-3"], "exact refresh ignores the cap, not turn age");
+  assert.deepEqual(await listCodexThreads(config, { now: NOW, only: [] }), []);
 });
 
 test("listCodexThreads exposes when an aborted turn was stopped", async (t) => {

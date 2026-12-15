@@ -2172,6 +2172,11 @@ export function createFleetRoute({ supervisor, pendingActions, dataDir, actAnswe
           const limit = Number(url?.searchParams?.get("limit") ?? 20);
           if (!Number.isInteger(limit) || limit < 1 || limit > 60) return fail(400, "limit must be 1-60.");
           try {
+            if (url?.searchParams?.has("handoffTo")) {
+              const { draftAgentRelay } = await import("./tools.js");
+              const draft = await draftAgentRelay(supervisor, threadKey, url.searchParams.get("handoffTo"));
+              return ok({ draft });
+            }
             const transcript = await supervisor.readChatTranscript({ key: threadKey, limit });
             return ok({ transcript });
           } catch (err) {

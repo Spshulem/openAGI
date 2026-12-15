@@ -1751,6 +1751,41 @@ test("a remote send with no time left skips the readiness probe and waits", asyn
   assert.equal(delivered.length, before.sent);
 });
 
+test("a detached manager dispatch waits for the real exit and never repeats the send", async t => {
+  const { createExecutor } = await import("../src/fleet/executor.js");
+  const thread = makeThread({ prRefs: [] });
+  const { supervisor, dataDir } = fixture(t, { threads: [thread] });
+  thread.cwd = dataDir;
+  await supervisor.tick();
+  const exits = [];
+  const executor = createExecutor({
+    config: supervisor.config, store: supervisor.store,
+    spawnBackground: async (_cmd, _args, { onExit }) => {
+      exits.push(onExit);
+      return { detached: true };
+    }
+  });
+  supervisor.deps.executor = executor;
+  for (const code of [1, 0]) {
+    const result = await supervisor.dispatchGoal({
+      project: "Billing", targetKey: thread.key, mode: "execute", goal: code ? "Check the release" : "Check the changelog"
+    });
+    await executor.whenIdle();
+    assert.equal(result.status, "queued_existing");
+    const action = supervisor.store.actions().find(a => a.deliveryActionId === result.delivery.actionId);
+    const work = () => supervisor.activeWork.state.items.find(i => i.id === action.goalId);
+    assert.equal(action.status, "queued");
+    assert.equal(work().state, "active");
+    exits.at(-1)({ code, tail: code ? "error: thread has an active writer" : "finished" });
+    await settle();
+    assert.equal(supervisor.store.action(action.id).status, code ? "failed" : "sent");
+    assert.equal(work().state, code ? "blocked" : "active");
+    assert.equal(work().outcomeVerified, false);
+    if (code) assert.match(work().blocker, /Writer locked/);
+  }
+  assert.equal(exits.length, 2);
+});
+
 test("the owner's own message to a thread goes through the supervisor's delivery", async (t) => {
   const { supervisor, delivered } = fixture(t, { threads: [makeThread()] });
   await supervisor.tick();

@@ -603,6 +603,9 @@ export function settledAsk(question, { thread = null, pr = null, prMissing = fal
   if (question.kind === "ready" && pr?.state === "OPEN" && pr.stackParent && !hasFollowupChoice(question)) {
     return `Waiting for parent PR ${pr.stackParent}`;
   }
+  if (question.kind === "ready" && pr?.state === "OPEN" && pr.defaultBranch && pr.baseRef !== pr.defaultBranch && !hasFollowupChoice(question)) {
+    return "Verify non-default target branch before requesting a merge";
+  }
   if (pr && SETTLED_PR_STATES.has(pr.state) && !hasFollowupChoice(question)) {
     // An ask made after the merge (a release, QA on it) is not about it —
     // unless the ask explicitly treats the PR as still open/unmerged ("PR #283 is up", mergeAsk)
@@ -5679,14 +5682,43 @@ Command preview: ${card.command ?? "(not supplied)"}`,
   // can show it (Codex and Conductor). A thread the last scan saw that this
   // read does not list (a full page) keeps its last state. null when a
   // source failed: unknown is not idle.
-  // One Conductor chat or Antigravity conversation read again now (a
-  // background or agentapi send re-checks it).
+  // Re-read the source itself. Retained inventory rows cannot prove liveness.
   async refreshThread(thread) {
     const config = { ...this.config, mode: this.mode };
     const d = this.deps;
+    if (thread?.kind === "coding") {
+      const store = this.runtime?.codingStore ?? this.runtime?.getCodingStore?.();
+      const runner = this.runtime?.codingDirectRunner ?? this.runtime?.getCodingDirectRunner?.();
+      const chat = store?.getChat?.(thread.id);
+      const host = chat?.executionBinding?.hostNodeId ?? chat?.hostNodeId;
+      const local = typeof runner?.localHostNodeId === "function" ? runner.localHostNodeId() : runner?.localHostNodeId;
+      const active = runner?.status?.()?.activeTurnChatIds;
+      if (!chat || chat.archivedAt || chat.executionState !== "direct_owned" || chat.status !== "idle"
+        || !host || (host !== "local" && host !== local) || !Array.isArray(active) || active.includes(thread.id)) return null;
+      return listCodingFleetThreads({
+        listAllChats: () => [chat], readEvents: (...args) => store.readEvents(...args)
+      }).find(entry => entry.key === thread.key) ?? null;
+    }
     if (thread?.kind === "antigravity") {
       const read = Promise.resolve().then(() => (d.listAntigravityThreads ?? antigravity.listAntigravityThreads)(config, { now: this.now(), only: [thread.id] }));
       const fresh = await withTimeout(read, SOURCE_TIMEOUT_MS, "antigravity");
+      return (fresh ?? []).find((entry) => entry.key === thread.key) ?? null;
+    }
+    if (thread?.kind === "codex") {
+      const fresh = await withTimeout(
+        Promise.resolve().then(() => (d.listCodexThreads ?? codex.listCodexThreads)(config, {
+          now: this.now(), run: d.run ?? runCommand, only: [thread.id]
+        })),
+        SOURCE_TIMEOUT_MS, "codex"
+      );
+      return (fresh ?? []).find((entry) => entry.key === thread.key) ?? null;
+    }
+    if (thread?.kind === "claude") {
+      const peers = (d.readLivePeers ?? claude.readLivePeers)(config) ?? new Map();
+      const fresh = await withTimeout(
+        Promise.resolve().then(() => (d.listClaudeThreads ?? claude.listClaudeThreads)(config, { now: this.now(), peers, only: [thread.id] })),
+        SOURCE_TIMEOUT_MS, "claude"
+      );
       return (fresh ?? []).find((entry) => entry.key === thread.key) ?? null;
     }
     if (thread?.kind !== "conductor") return null;
@@ -8199,6 +8231,9 @@ Command preview: ${card.command ?? "(not supplied)"}`,
     };
     if (delivery.done && typeof delivery.done.then === "function") {
       Object.defineProperty(outDelivery, "done", { value: delivery.done, enumerable: false, configurable: true });
+    }
+    if (delivery.exitedSuccessfully) {
+      Object.defineProperty(outDelivery, "exitedSuccessfully", { value: delivery.exitedSuccessfully });
     }
     return { delivery: outDelivery };
   }
@@ -10859,7 +10894,7 @@ Command preview: ${card.command ?? "(not supplied)"}`,
       if (!thread?.key || thread.excluded || thread.archived) continue;
       if (thread.watchOnly || thread.meta?.watchOnly) continue;
       const existingContract = this.goalContracts.get(thread.key);
-      const indexedSession = !existingContract || existingContract.missingOwnerGoal || isServiceTurn(existingContract.goal)
+      const indexedSession = !existingContract || existingContract.missingOwnerGoal || isTrivialFollowup(existingContract.goal)
         ? resolveIndexedSession(thread.key) : null;
       const fallbackPrRef = itemPr?.ref ?? thread.prRefs?.[0] ?? existingContract?.prRef ?? indexedSession?.prRefs?.[0] ?? null;
       const activeGoal = (() => {
@@ -16285,7 +16320,10 @@ Command preview: ${card.command ?? "(not supplied)"}`,
         }
         // Never synthesize a "CI is green" ready card purely from stale ActiveWork
         // fields when live GitHub state is missing, non-OPEN, draft, or non-SUCCESS.
-        if (!livePr || livePr.state !== "OPEN" || livePr.isDraft || livePr.stackParent || livePr.ci?.state !== "SUCCESS") continue;
+        if (!livePr || livePr.state !== "OPEN" || !livePr.headOid || livePr.ci?.state !== "SUCCESS") continue;
+        const readiness = prReadiness(livePr, null);
+        const reviewRequired = readiness.onlyHumanLeft && livePr.reviewDecision === "REVIEW_REQUIRED";
+        if (!readiness.ready && !reviewRequired) continue;
         const parsedPr = parsePrRef(aw.prRef);
         if (!parsedPr) continue;
         asks.push({
@@ -16297,12 +16335,14 @@ Command preview: ${card.command ?? "(not supplied)"}`,
             dedupeKey: `ready:${aw.prRef}`,
             threadKey: aw.owner?.threadKey ?? null,
             prRef: aw.prRef,
-            askedHead: livePr.headOid ?? aw.prHeadSha ?? null,
+            askedHead: livePr.headOid,
             project: aw.project ?? null,
-            title: `PR #${parsedPr.number} ready for merge review: ${clampText(redactSecrets(livePr?.title || aw.goal || aw.prRef), 100)}`,
+            title: `PR #${parsedPr.number} ${reviewRequired ? "needs reviewer approval" : "ready for merge review"}: ${clampText(redactSecrets(livePr.title || aw.goal || aw.prRef), 100)}`,
             body: clampText(
               redactSecrets(
-                `CI is green on ${aw.prRef}${aw.goal ? ` (Goal: ${aw.goal})` : ""}. ${config.ownerName === "the owner" ? "The owner" : config.ownerName} reviews every merge — inspect the PR diff and merge when satisfied.`
+                `CI passed on ${aw.prRef} at ${livePr.headOid.slice(0, 8)}${livePr.baseRef ? " into " + livePr.baseRef : ""}. `
+                + (reviewRequired ? "GitHub still requires an approving review. " : "Review the diff before deciding whether to merge. ")
+                + (aw.goal ? `Goal: ${aw.goal}. ` : "") + (aw.doneCriteria ? `Verify: ${aw.doneCriteria}` : "")
               ),
               600
             ),
@@ -16324,7 +16364,7 @@ Command preview: ${card.command ?? "(not supplied)"}`,
         for (const { thread } of items) {
           if (!thread?.key) continue;
           const existing = this.goalContracts.get(thread.key);
-          if (existing && !existing.missingOwnerGoal && !isServiceTurn(existing.goal)) continue;
+          if (existing && !existing.missingOwnerGoal && !isTrivialFollowup(existing.goal)) continue;
           try {
             const rec = typeof idxStore.getSessionSync === "function"
               ? idxStore.getSessionSync(thread.key)
@@ -16343,7 +16383,7 @@ Command preview: ${card.command ?? "(not supplied)"}`,
             || thread.agentStatus === "running" || !thread.meta?.ownerHistoryTruncated
             || !thread.meta?.initialOwnerPrompt || this._scopeAttempts.get(thread.key) === thread.meta.scopeThroughSeq) continue;
           const old = this.goalContracts.get(thread.key);
-          if (old && !old.ownerHistoryUnverified && !old.missingOwnerGoal && !isServiceTurn(old.rawGoal || old.goal)) continue;
+          if (old && !old.ownerHistoryUnverified && !old.missingOwnerGoal && !isTrivialFollowup(old.rawGoal || old.goal)) continue;
           this._scopeAttempts.set(thread.key, thread.meta.scopeThroughSeq);
           if (this._scopeAttempts.size > 5000) this._scopeAttempts.delete(this._scopeAttempts.keys().next().value);
           await recoverOwnerHistory(scopeStore, thread);
@@ -16798,6 +16838,7 @@ Command preview: ${card.command ?? "(not supplied)"}`,
         && askPrRef
         && askPr
         && !askPr.stackParent
+        && (!askPr.defaultBranch || askPr.baseRef === askPr.defaultBranch)
         && !this.ownerDirective({ threadKey: fields.threadKey, prRef: askPrRef }, "act")
         && !this.questionDirective(question, "act")
         && autoExpectedHeadSha

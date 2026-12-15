@@ -737,12 +737,19 @@ function buildThread(row, context) {
 }
 
 // One page, newest first. after is the last row of the previous page.
-function readThreadRows(db, sinceMs, limit, after = null) {
+function readThreadRows(db, sinceMs, limit, after = null, only = null) {
   const present = new Set(db.prepare("PRAGMA table_info(threads)").all().map((column) => column.name));
   if (!present.has("id") || !present.has("updated_at")) return [];
   const select = THREAD_COLUMNS.map((name) => (present.has(name) ? name : `NULL AS ${name}`));
   select.push(present.has("first_user_message") ? "substr(first_user_message, 1, 400) AS first_user_head" : "NULL AS first_user_head");
   const since = Math.floor(sinceMs / 1000);
+  if (only) {
+    // A relay refresh asks about a known session, independent of the recent
+    // inventory. Bind IDs as data and keep the ordinary freshness cutoff.
+    return db.prepare(`SELECT ${select.join(", ")} FROM threads
+      WHERE id IN (SELECT value FROM json_each(?)) AND updated_at >= ?
+      ORDER BY updated_at DESC, id DESC`).all(JSON.stringify(only), since);
+  }
   const page = after ? " AND (updated_at < ? OR (updated_at = ? AND id < ?))" : "";
   const params = after ? [since, after.updated_at, after.updated_at, after.id, limit] : [since, limit];
   return db.prepare(`SELECT ${select.join(", ")} FROM threads WHERE updated_at >= ?${page} ORDER BY updated_at DESC, id DESC LIMIT ?`)
@@ -867,6 +874,8 @@ function readCardedRows(db, history, after, { config, now, cutoff, pageSize, tai
 }
 
 export async function listCodexThreads(config, options = {}) {
+  const only = Array.isArray(options.only) ? options.only.filter(id => typeof id === "string" && id) : null;
+  if (only?.length === 0) return [];
   const now = options.now ?? Date.now();
   const run = options.run ?? runCommand;
   const isPidAlive = options.isPidAlive ?? defaultIsPidAlive;
@@ -891,7 +900,7 @@ export async function listCodexThreads(config, options = {}) {
     // lookback window runs out; no fixed row cap hides an older real thread.
     let unread = null;
     for (let after = null, inScope = 0; ;) {
-      const rows = readThreadRows(db, cutoff, pageSize, after);
+      const rows = readThreadRows(db, cutoff, pageSize, after, only);
       const attachments = readPrAttachments(db, rows.map((row) => String(row.id)));
       const context = { config, now, attachments, history, tailBytes: options.tailBytes ?? TAIL_BYTES };
       for (const row of rows) {
@@ -909,7 +918,7 @@ export async function listCodexThreads(config, options = {}) {
         }
         if (!thread.excluded) inScope += 1;
       }
-      if (rows.length < pageSize) break;
+      if (only || rows.length < pageSize) break;
       after = rows.at(-1);
       // Stopped by the cap with rows left: those are scanned for cards below.
       if (inScope >= limits.maxThreads) {
@@ -936,7 +945,7 @@ export async function listCodexThreads(config, options = {}) {
     try { db.close(); } catch { /* already closed */ }
     if (options.history === undefined) try { history?.db.close(); } catch { /* already closed */ }
   }
-  const threads = capThreads(built, limits.maxThreads);
+  const threads = only ? built : capThreads(built, limits.maxThreads);
   const locked = await readWriterLocks(config, threads.map((thread) => thread.id), { run, isPidAlive });
   for (const thread of threads) thread.writerLocked = locked.has(thread.id);
   return threads;

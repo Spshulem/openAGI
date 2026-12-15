@@ -678,7 +678,7 @@ export async function readThreadConversation(thread, config, options = {}) {
           if (text.length < clean.length) anyTextTruncated = true;
           passMapped.push({
             id: Number.isInteger(ev.seq) ? `seq:${ev.seq}` : String(ev.eventId ?? `idx:${pass}:${passMapped.length}`),
-            role: ev.role === "user" ? "user" : "assistant",
+            role: options?.requireLive && ev.type === "error" ? "error" : ev.role === "user" ? "user" : "assistant",
             text,
             at: toIso(ev.ts ?? ev.at)
           });
@@ -712,6 +712,7 @@ export async function readThreadConversation(thread, config, options = {}) {
         ...(queuedTurns.length > 0 ? { queuedTurns } : {})
       };
     }
+    if (options?.requireLive) throw new Error("Current coding transcript unavailable.");
     const fallbackQueuedTurns = readCodingQueuedTurns(codingStore, chatId, options);
     if (thread.lastUserText || thread.lastAgentFull || thread.lastAgentText) {
       const result = lastExchange(thread, null, pageOpts);

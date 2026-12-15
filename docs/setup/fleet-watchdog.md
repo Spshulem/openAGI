@@ -91,6 +91,21 @@ old owner messages, handoffs past their retry or expiry window, unconfirmed
 handoffs, undelivered replies, expired agent task leases, and tasks marked
 in progress for a week without evidence of a lease.
 
+`coverage` counts stopped and infrastructure-blocked sessions separately from
+ongoing checks. `interruptedWithoutFollowUp` means there is no exact active
+watch or scheduled work check for at least one of those records. A recovery
+attempt, its predecessor and a merged PR can all describe the same job.
+Inspect the source request and delivery receipts before deciding what remains.
+`noProjectGoalsObserved` and `noOwnerRequestsObserved` indicate missing local
+evidence, not permission to start over. A fleet-only worker doesn't have to
+hold the hub's request ledger. Observe mode never proves execution.
+
+History sync checkpoints each available source under `coding/history-sync.json`.
+The first scan covers 20 minutes. After an outage it overlaps the previous
+successful scan by five minutes, up to nine days. For an older gap or a lost
+data directory, preview the import explicitly. Sync never promotes a linked
+chat or takes ownership of a schedule.
+
 For each configured daily brief slot, the watchdog checks the exact automatic
 run's persisted receipt. A successful cron status or a manual run is
 insufficient. Transport confirmation means the configured transport accepted
