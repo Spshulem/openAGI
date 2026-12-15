@@ -1730,7 +1730,7 @@ export class FleetSupervisor {
     if (question.kind === "work-blocker") {
       const item = this.activeWork.state.items.find(it => it.id === question.meta?.workId);
       if (!item || this.ownerDirective(item) || (item.owner?.threadKey && this.store.mutedUntil(item.owner.threadKey))) return null;
-      return { ...question, project: item.project };
+      return question;
     }
     if (question.threadKey || (question.threadKeys?.length ?? 0) <= 1 || !this.ownerDirectives.rows.size) return question;
     const threadKeys = question.threadKeys.filter(threadKey => !this.ownerDirective({ threadKey }, "remind", { exact: true }));

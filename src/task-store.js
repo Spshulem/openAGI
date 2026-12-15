@@ -498,6 +498,7 @@ export class TaskStore {
     const candidates = [...this.tasks.values()]
       .filter((t) => t.queue === "agent")
       .filter((t) => t.status === "pending")
+      .filter((t) => !t.sourceMeta?.blockedReason)
       .filter((t) => !openDrafts.has(t.id))
       .filter((t) => this._leaseAttempts(t) < this.maxAttempts)
       .filter((t) => !this._leaseIsLive(t, now));
@@ -631,15 +632,31 @@ export class TaskStore {
       }
       if (task.status !== "in_progress") continue;
       if (leaseExpired) {
-        this._requeue(task, "lease-expired", now);
-        report.requeued.push(task.id);
+        if (task.sourceMeta?.blockedReason) {
+          const meta = { ...(task.sourceMeta ?? {}) };
+          delete meta.agentLease;
+          meta.agentReconcile = { from: task.status, reason: "verification-hold-expired", at: new Date(now).toISOString() };
+          this.update(task.id, { status: "blocked", sourceMeta: meta });
+          report.stalled.push(task.id);
+        } else {
+          this._requeue(task, "lease-expired", now);
+          report.requeued.push(task.id);
+        }
         continue;
       }
       // No valid reservation + long dead: recover abandoned work. Preserve
       // recorded attempts; only pre-lease tasks get a fresh attempt budget.
       if (staleUnreserved) {
-        this._requeue(task, "stale-in-progress", now, { resetAttempts: !lease });
-        report.requeued.push(task.id);
+        if (task.sourceMeta?.blockedReason) {
+          const meta = { ...(task.sourceMeta ?? {}) };
+          delete meta.agentLease;
+          meta.agentReconcile = { from: task.status, reason: "verification-hold-stale", at: new Date(now).toISOString() };
+          this.update(task.id, { status: "blocked", sourceMeta: meta });
+          report.stalled.push(task.id);
+        } else {
+          this._requeue(task, "stale-in-progress", now, { resetAttempts: !lease });
+          report.requeued.push(task.id);
+        }
       }
     }
     return report;

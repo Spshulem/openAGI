@@ -633,6 +633,41 @@ test("an empty cursor holds the pending task for verification instead of complet
   });
 });
 
+for (const fleet of [true, false]) {
+  test(`goal verification survives lease expiry and releases only its own hold (fleet: ${fleet})`, async () => {
+    await withTempDir(async dir => {
+      const { tasks: fleetTasks, sup } = fleet ? goalToolHarness(dir) : { tasks: null, sup: null };
+      const tasks = fleetTasks ?? new TaskStore({ dataDir: path.join(dir, "tasks") });
+      const registry = new ToolRegistry();
+      registerCoreTools(registry, { dataDir: dir, tasks, fleetSupervisor: sup });
+      const goal = await registry.tools.get("upsert_goal").handler({
+        project: "Example", goal: "Verify playback", doneCriteria: "Audio heard", cursor: { remaining: 1 }
+      });
+      const id = fleet ? goal.activeWorkItem.id : goal.taskGoalId;
+      const verify = remaining => registry.tools.get("verify_goal_progress").handler({
+        id, evidenceSummary: "Reviewing delivery", cursor: { remaining }
+      });
+      const claimed = tasks.agentClaimNext();
+      const expires = Date.parse(claimed.sourceMeta.agentLease.expiresAt);
+      await verify(0);
+      assert.equal(tasks.get(claimed.id).status, "in_progress");
+      assert.deepEqual(tasks.get(claimed.id).sourceMeta.agentLease, claimed.sourceMeta.agentLease);
+      assert.equal(tasks.agentPickNext({ now: expires + 1 }), null);
+      assert.equal(tasks.get(claimed.id).status, "blocked");
+      await verify(1);
+      assert.equal(tasks.agentPickNext()?.id, claimed.id);
+      await verify(0);
+      assert.equal(tasks.agentPickNext(), null);
+      await verify(1);
+      assert.equal(tasks.get(claimed.id).sourceMeta.blockedReason, undefined);
+      assert.equal(tasks.agentPickNext()?.id, claimed.id);
+      tasks.update(claimed.id, { status: "blocked", sourceMeta: { ...tasks.get(claimed.id).sourceMeta, blockedReason: "Owner hold" } });
+      await verify(1);
+      assert.equal(tasks.agentPickNext(), null);
+    });
+  });
+}
+
 test("owner-confirmed goal completion retires the queued continuation (#332 review [18])", async () => {
   await withTempDir(async (dir) => {
     const { tasks, registry } = goalToolHarness(dir);

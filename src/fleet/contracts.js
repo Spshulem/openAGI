@@ -16,7 +16,12 @@ export const THREAD_KINDS = Object.freeze(["codex", "claude", "conductor", "anti
 export const THREAD_KIND_PATTERN = THREAD_KINDS.join("|");
 export const VERIFY_DISPATCH_OUTCOME = "Check the owning session for fresh evidence against the requested outcome.";
 export function requiresRecordingProof(scope) {
-  return /\b(?:demo (?:video|recording)|video demo|screen recording|narrated (?:demo|video|walkthrough|recording))\b|\b(?:record|capture|film|create|make)\b[^\n.!?]{0,100}\b(?:demo|walkthrough|video|screencast)\b/i.test(scope);
+  const clauses = String(scope ?? "").split(/\r?\n|(?<=[.!?])\s+|;\s*/);
+  return clauses.some(clause => {
+    const text = clause.trim();
+    if (!text || /^(?:do not|don't|don’t|never|no|without)\b/i.test(text)) return false;
+    return /\b(?:demo (?:video|recording)|video demo|screen recording|narrated (?:demo|video|walkthrough|recording))\b|\b(?:record|capture|film|create|make)\b[^\n.!?]{0,100}\b(?:demo|walkthrough|video|screencast)\b/i.test(text);
+  });
 }
 export const THREAD_KEY_PATTERN = new RegExp(`^(?:${THREAD_KIND_PATTERN}):[A-Za-z0-9_.-]{1,120}$`);
 

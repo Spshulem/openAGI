@@ -803,7 +803,12 @@ function scopeWords(text) {
 // Text can describe an upload, but cannot prove what a reviewer received.
 // Require an explicitly verified matching goal or an owner disposition.
 function requiresArtifactReceipt(scope) {
-  return requiresRecordingProof(scope) || /\b(?:(?:re-?)?submit(?:ting|ted|s)?|upload(?:ed|ing|s)?|(?:re-?)?submission)\b/i.test(scope);
+  const clauses = String(scope ?? "").split(/\r?\n|(?<=[.!?])\s+|;\s*/);
+  return requiresRecordingProof(scope) || clauses.some(clause => {
+    const text = clause.trim();
+    return text && !/^(?:do not|don't|don’t|never|no|without)\b/i.test(text)
+      && /\b(?:(?:re-?)?submit(?:ting|ted|s)?|upload(?:ed|ing|s)?|(?:re-?)?submission)\b/i.test(text);
+  });
 }
 
 function completionEvidenceCoversScope(scope, reply) {

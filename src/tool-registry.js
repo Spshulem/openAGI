@@ -2501,10 +2501,13 @@ export function registerCoreTools(registry, runtime) {
         } else if (runtime.tasks?.add) {
           const existing = openGoalContinuations(runtime.tasks, { activeWorkId: args.id })[0] ?? null;
           if (existing) {
+            const sourceMeta = { ...(existing.sourceMeta ?? {}), cursor: args.cursor ?? verdict?.item?.cursor ?? null };
+            if (sourceMeta.blockedReason === "Awaiting outcome verification") delete sourceMeta.blockedReason;
+            delete sourceMeta.agentStall;
             runtime.tasks.update(existing.id, {
               status: "pending",
               description: `Continue next batch. Done criteria: ${verdict?.item?.doneCriteria ?? ""}\nLatest batch: ${args.evidenceSummary}\nCursor: ${JSON.stringify(args.cursor ?? verdict?.item?.cursor ?? {})}`,
-              sourceMeta: { ...(existing.sourceMeta ?? {}), cursor: args.cursor ?? verdict?.item?.cursor ?? null }
+              sourceMeta
             });
           } else if (verdict?.item && !verdict.item.owner?.threadKey) {
             runtime.tasks.add(
@@ -2526,6 +2529,18 @@ export function registerCoreTools(registry, runtime) {
       const readyForOwnerSignoff = !accomplished && remaining === 0;
       if (accomplished) retireGoalContinuations(runtime.tasks, { goalId: args.id });
       else if (readyForOwnerSignoff) holdGoalContinuations(runtime.tasks, { goalId: args.id });
+      else if (remaining !== null && remaining > 0) {
+        const existing = openGoalContinuations(runtime.tasks, { goalId: args.id })[0] ?? null;
+        if (existing) {
+          const goal = existing.parentGoalId ? runtime.tasks.getGoal?.(existing.parentGoalId) : null;
+          resumeGoalContinuations(runtime.tasks, { goalId: args.id }, {
+            description: "Continue next batch. Done criteria: " + (goal?.description ?? "")
+              + "\\nLatest batch: " + args.evidenceSummary
+              + "\\nCursor: " + JSON.stringify(args.cursor ?? {}),
+            cursor: args.cursor
+          });
+        }
+      }
       return {
         ok: true,
         id: args.id,
@@ -2827,8 +2842,25 @@ function openGoalContinuations(tasks, { activeWorkId = null, goalId = null } = {
 // Never steal a live lease or replay work while the result awaits verification.
 function holdGoalContinuations(tasks, link) {
   for (const task of openGoalContinuations(tasks, link)) {
-    if (task.status !== "pending" || task.source !== "goal-ledger") continue;
-    tasks.update(task.id, { status: "blocked", sourceMeta: { ...task.sourceMeta, blockedReason: "Awaiting outcome verification" } });
+    if (task.source !== "goal-ledger") continue;
+    tasks.update(task.id, {
+      ...(task.status === "pending" ? { status: "blocked" } : {}),
+      sourceMeta: { ...(task.sourceMeta ?? {}), blockedReason: "Awaiting outcome verification" }
+    });
+  }
+}
+
+function resumeGoalContinuations(tasks, link, { description = null, cursor = null } = {}) {
+  for (const task of openGoalContinuations(tasks, link)) {
+    if (task.source !== "goal-ledger") continue;
+    const sourceMeta = { ...(task.sourceMeta ?? {}) };
+    if (sourceMeta.blockedReason === "Awaiting outcome verification") delete sourceMeta.blockedReason;
+    delete sourceMeta.agentStall;
+    tasks.update(task.id, {
+      status: "pending",
+      ...(description ? { description } : {}),
+      sourceMeta: { ...sourceMeta, ...(cursor ? { cursor } : {}) }
+    });
   }
 }
 

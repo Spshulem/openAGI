@@ -99,6 +99,8 @@ test("an urgent blocked outcome stays in Projects and Needs You across a closed 
   const visible = s => s.getState().cards.filter(c => c.needsYou && c.questionId);
   assert.equal(visible(supervisor).length, 1);
   const qid = visible(supervisor)[0].questionId;
+  const question = supervisor.store.question(qid);
+  assert.equal(supervisor.questionForOwner(question), question, "unrelated directives must not retire this outreach");
   assert.match(JSON.stringify(visible(supervisor)[0]), /replacement test environment/i);
   assert.equal(visible(supervisor)[0].project, "Example");
   const project = supervisor.getPortfolio().projects.find(p => p.name === "Example");
