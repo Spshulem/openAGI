@@ -1,0 +1,121 @@
+export type SupervisorMode = "observe" | "propose" | "auto";
+
+export type PluginSettings = {
+  openagiUrl?: string;
+  pollIntervalSec?: number;
+};
+
+export type OpenChatLink = {
+  app?: string;
+  workbenchPath?: string | null;
+  url?: string | null;
+  label?: string | null;
+};
+
+export type SupervisorOption = {
+  label: string;
+  action?: string;
+  answer?: string;
+  primary?: boolean;
+  destructive?: boolean;
+  needsConfirm?: boolean;
+};
+
+export type SupervisorBrief = {
+  goal?: string | null;
+  status?: string | null;
+  decision?: string | null;
+  context?: string | null;
+  recommendation?: string | null;
+};
+
+export type SupervisorCard = {
+  id: string;
+  kind?: string;
+  title?: string;
+  headline?: string;
+  summary?: string;
+  project?: string;
+  workspace?: string;
+  repo?: string;
+  branch?: string;
+  threadKey?: string;
+  prRef?: string;
+  prUrl?: string;
+  ciState?: string;
+  mergeState?: string;
+  mergeAsk?: boolean;
+  risky?: boolean;
+  recommendation?: string;
+  cardRevision?: string;
+  options?: Array<string | SupervisorOption>;
+  brief?: SupervisorBrief;
+  openChat?: OpenChatLink | null;
+};
+
+export type FleetThread = {
+  key: string;
+  kind?: string;
+  title?: string;
+  workspace?: string;
+  project?: string;
+  branch?: string;
+  repo?: string;
+  agentStatus?: string;
+  state?: string;
+  lastActivityAt?: string;
+  lastAgentText?: string;
+  prRefs?: string[];
+  openChat?: OpenChatLink | null;
+};
+
+export type WorkbenchSyncStatus = {
+  configured?: boolean;
+  connected?: boolean;
+  mode?: string | null;
+  email?: string | null;
+  expiresAt?: string | null;
+  expired?: boolean;
+};
+
+export type SupervisorState = {
+  connected: boolean;
+  error?: string;
+  mode: SupervisorMode;
+  needsYouCount: number;
+  cards: SupervisorCard[];
+  threads: FleetThread[];
+  workbench: WorkbenchSyncStatus | null;
+  scannedAt: string | null;
+};
+
+export type ChatMessage = {
+  id?: string;
+  role: "user" | "assistant" | "system";
+  text: string;
+  at?: string | null;
+};
+
+export type ThreadTranscriptMessage = {
+  role?: string;
+  text?: string;
+  content?: string;
+  at?: string | null;
+  timestamp?: string | null;
+};
+
+export type SupervisorTask = {
+  id: string;
+  title: string;
+  status?: string;
+  queue?: string;
+  source?: string;
+  createdAt?: string | null;
+  updatedAt?: string | null;
+};
+
+export type OpenAGIConnection = {
+  url: string;
+  token: string;
+  pollIntervalSec: number;
+};

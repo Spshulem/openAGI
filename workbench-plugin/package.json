@@ -1,0 +1,23 @@
+{
+  "name": "openagi-workbench-plugin",
+  "private": true,
+  "type": "module",
+  "description": "Native Workbench v1 plugin for OpenAGI Fleet Supervisor.",
+  "scripts": {
+    "typecheck": "tsc -p tsconfig.json",
+    "build": "node scripts/build.mjs",
+    "check": "npm run typecheck && npm run build"
+  },
+  "devDependencies": {
+    "@base-ui/react": "1.9.0",
+    "@tanstack/react-query": "^5.108.1",
+    "@types/react": "^19.3.0",
+    "@vitejs/plugin-react": "^6.1.2",
+    "class-variance-authority": "^0.7.1",
+    "clsx": "^2.1.1",
+    "lucide-react": "^1.76.0",
+    "react": "^19.3.0",
+    "typescript": "^5.9.3",
+    "vite": "^8.3.4"
+  }
+}
