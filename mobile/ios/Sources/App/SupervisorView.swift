@@ -41,6 +41,7 @@ struct SupervisorView: View {
     @State private var state: FleetState?
     @State private var walkthrough: SupervisorWalkthrough?
     @State private var modelSettings: ModelSettings?
+    @State private var chatCatalog: ModelSettings?
     @State private var loadBalancerStatus: LoadBalancerStatus?
     @State private var isSwitchingModel = false
     @State private var loadError: DaemonError?
@@ -2109,7 +2110,8 @@ struct SupervisorView: View {
             .task {
                 // Refresh on return from Model & Keys, including a changed provider.
                 async let pool = try? model.client.fetchLoadBalancerStatus(forceRefresh: true)
-                if let settings = try? await model.client.modelSettings(), !isSwitchingModel {
+                chatCatalog = try? await model.client.modelSettings(catalog: true)
+                if let settings = chatCatalog, !isSwitchingModel {
                     modelSettings = settings
                     await model.refreshSupervisorReasoningEffort()
                 }
@@ -2125,8 +2127,8 @@ struct SupervisorView: View {
             } label: {
                 modelMenuRow("Automatic (hub routing)", selected: modelSettings?.preference == "auto")
             }
-            subscriptionModels(modelSettings?.providers.claudeCli, codex: false)
-            subscriptionModels(modelSettings?.providers.codexCli, codex: true)
+            subscriptionModels((chatCatalog ?? modelSettings)?.providers.claudeCli, codex: false)
+            subscriptionModels((chatCatalog ?? modelSettings)?.providers.codexCli, codex: true)
             if modelSettings?.providers.chatgpt?.signedIn == true {
                 Button {
                     Task { await selectModelPreference(preference: "chatgpt") }
@@ -2134,32 +2136,13 @@ struct SupervisorView: View {
                     modelMenuRow("ChatGPT Plan", selected: modelSettings?.active.provider == "chatgpt")
                 }
             }
-            if modelSettings?.providers.openai.configured == true,
-               LiveModelCatalog.models(in: loadBalancerStatus, for: "codex").isEmpty {
-                Section("OpenAI API") {
-                    ForEach(["gpt-6.2-sol", "gpt-6.1-sol", "gpt-6-luna"], id: \.self) { mId in
-                        Button {
-                            Task { await selectModelPreference(preference: "openai", openaiModel: mId) }
-                        } label: {
-                            modelMenuRow(mId, selected: modelSettings?.active.provider == "openai" && modelSettings?.active.model == mId)
-                        }
-                    }
-                }
+            if chatCatalog == nil {
+                Text("Couldn’t refresh models. Check the hub connection.")
             }
-            if modelSettings?.providers.anthropic.configured == true,
-               LiveModelCatalog.models(in: loadBalancerStatus, for: "claude").isEmpty {
-                Section("Claude API") {
-                    ForEach([("claude-sonnet-5-5", "Claude Sonnet 5.5"), ("claude-opus-5-5", "Claude Opus 5.5")], id: \.0) { mId, label in
-                        Button {
-                            Task { await selectModelPreference(preference: "anthropic", anthropicModel: mId) }
-                        } label: {
-                            modelMenuRow(label, selected: modelSettings?.active.provider == "anthropic" && modelSettings?.active.model == mId)
-                        }
-                    }
+            if let local = chatCatalog?.providers.antigravityCli, local.available {
+                Section("Antigravity · local agents") {
+                    ForEach(local.models) { choice in Text(choice.label ?? choice.id) }
                 }
-            }
-            if let issue = loadBalancerStatus?.catalogIssue {
-                Text(issue == "authorization" ? "Model list rejected · Check proxy sign-in" : "Load balancer model list unavailable")
             }
             liveModelMenuSection(pool: "claude", title: "Claude · load balancer")
             liveModelMenuSection(pool: "codex", title: "Codex · load balancer")
@@ -2203,14 +2186,20 @@ struct SupervisorView: View {
 
     @ViewBuilder
     private func liveModelMenuSection(pool: String, title: String) -> some View {
-        if let livePool = LiveModelCatalog.pool(in: loadBalancerStatus, for: pool), !livePool.models.isEmpty {
-            let models = LiveModelCatalog.models(in: loadBalancerStatus, for: pool)
-            Section(title) {
+        let account = pool == "codex" ? chatCatalog?.providers.openai : chatCatalog?.providers.anthropic
+        let models = LiveModelCatalog.choices(account, in: loadBalancerStatus, pool: pool)
+        let issue = account?.source == nil ? loadBalancerStatus?.catalogIssue : account?.issue
+        if let issue {
+            Text(issue == "authorization" ? "\(pool.capitalized) · Check hub credentials" : "\(pool.capitalized) · Couldn’t load models")
+        }
+        if !models.isEmpty {
+            Section(account?.source == "api" ? (pool == "codex" ? "OpenAI API" : "Claude API") : title) {
                 ForEach(models, id: \.self) { modelID in
-                    if let update = LiveModelCatalog.settingsUpdate(for: modelID, pool: pool) {
+                    if let update = LiveModelCatalog.settingsUpdate(for: modelID, pool: pool, source: account?.source) {
                         Button {
                             Task { await selectModelPreference(
                                 preference: update.preference ?? "auto",
+                                modelSource: update.modelSource,
                                 anthropicModel: update.anthropicModel,
                                 openaiModel: update.openaiModel
                             ) }
@@ -2222,9 +2211,6 @@ struct SupervisorView: View {
                         }
                     }
                 }
-                Text("Live from the paired OpenAGI load balancer · \(livePool.activeAccounts)/\(livePool.totalAccounts) accounts")
-                    .font(.caption)
-                    .foregroundStyle(Theme.muted)
             }
         }
     }
@@ -2781,6 +2767,7 @@ struct SupervisorView: View {
 
     private func selectModelPreference(
         preference: String,
+        modelSource: String? = nil,
         anthropicModel: String? = nil,
         openaiModel: String? = nil,
         claudeCliModel: String? = nil,
@@ -2791,6 +2778,7 @@ struct SupervisorView: View {
         defer { isSwitchingModel = false }
         let update = ModelSettingsUpdate(
             preference: preference,
+            modelSource: modelSource,
             anthropicModel: anthropicModel,
             openaiModel: openaiModel,
             claudeCliModel: claudeCliModel,

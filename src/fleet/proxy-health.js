@@ -87,9 +87,12 @@ export function isModelUnavailableError(text) {
   return MODEL_UNAVAILABLE_ERROR_RE.test(String(text ?? ""));
 }
 
-export function inferProviderFamilyFromModel(modelId) {
+export function inferProviderFamilyFromModel(modelId, owner) {
   const m = String(modelId ?? "").trim().toLowerCase();
   if (!m) return null;
+  if (/^(?:openai|codex)$/i.test(owner)) return "codex";
+  if (/^(?:anthropic|claude)$/i.test(owner)) return "claude";
+  if (/^(?:google|gemini|antigravity)$/i.test(owner)) return "antigravity";
   if (/claude|opus|sonnet|haiku/.test(m)) return "claude";
   if (/gemini|carbon|argon|neon|antigravity/.test(m)) return "antigravity";
   if (/gpt|codex|\bo[134]\b|sol|luna|terra|astra/.test(m)) return "codex";
@@ -205,7 +208,7 @@ export async function probeProxyAvailableProviders({
       const id = (typeof item === "string" ? item : typeof item?.id === "string" ? item.id : "").trim();
       if (!id) continue;
       availableModels.push(id);
-      const fam = inferProviderFamilyFromModel(id);
+      const fam = inferProviderFamilyFromModel(id, item?.owned_by ?? item?.provider);
       if (fam) {
         availableProviders.add(fam);
         providerModels[fam] ??= [];

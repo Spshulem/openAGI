@@ -1,3 +1,4 @@
+import { decisionsKey } from "../provider-transport.js";
 // Historical Owner-Decision Precedent Engine for the OpenAGI Fleet Supervisor.
 //
 // Captures every owner decision (card answers, typed replies, Supervisor directives,
@@ -1867,7 +1868,7 @@ export class OwnerPrecedentStore {
       // AND require `is_strictly_readonly >= 0.92` AND `has_any_side_effect_or_risk <= 0.08`.
       const modelApiKey = decisionsConfig.enabled === false || modelPaused
         ? ""
-        : String(decisionsConfig.apiKey ?? env?.OPENAI_API_KEY ?? "").trim();
+        : decisionsKey(decisionsConfig, env);
       const allowOptForModel = (question.options ?? []).find((opt) => /^(?:allow(?:\s+once|\s+for\s+session|\s+this\s+conversation|\s+always)?|approve(?:\s+once)?|yes)$/i.test(String(opt).trim()));
       const roPrec = this.state.precedents.find((p) => p.id === "prec_readonly_bash");
       if (
@@ -2128,7 +2129,7 @@ export class OwnerPrecedentStore {
         const bestCustom = customNudges[0];
         const customApiKey = decisionsConfig.enabled === false || modelPaused
           ? ""
-          : String(decisionsConfig.apiKey ?? env?.OPENAI_API_KEY ?? "").trim();
+          : decisionsKey(decisionsConfig, env);
         if (customApiKey) {
           const customCacheKey = shortHash(JSON.stringify(["custom-nudge", bestCustom.precedent.id, clampText(redactSecrets(hay), 500)]));
           const cachedCustom = this.decisionCache.get(customCacheKey);
@@ -2309,7 +2310,7 @@ export class OwnerPrecedentStore {
     // OPENAGI_FLEET_DECISIONS=0 resolves to) blocks every endpoint call below.
     const apiKey = decisionsConfig.enabled === false || modelPaused
       ? ""
-      : String(decisionsConfig.apiKey ?? env?.OPENAI_API_KEY ?? "").trim();
+      : decisionsKey(decisionsConfig, env);
     const url = decisionsConfig.url ?? env?.OPENAGI_DECISIONS_URL ?? DEFAULT_DECISIONS_URL;
     const model = decisionsConfig.model ?? env?.OPENAGI_DECISIONS_MODEL ?? DEFAULT_DECISIONS_MODEL;
     const queryText = [question.title, question.body, question.askContext].filter(Boolean).join(" ");

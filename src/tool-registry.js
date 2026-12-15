@@ -1,3 +1,4 @@
+import { decisionsKey } from "./provider-transport.js";
 import fs from "node:fs";
 import { toolSignal } from "./message-turns.js";
 import { createId, nowIso } from "./utils.js";
@@ -609,13 +610,13 @@ export class ToolRegistry {
       && String(process.env.OPENAGI_DECISIONS_OWNER_INTENT ?? "").trim().toLowerCase() !== "off"
     ) {
       const decisionsCfg = context?.runtime?.fleetSupervisor?.config?.decisions ?? {};
-      const decisionsKey = String(decisionsCfg.apiKey ?? process.env.OPENAI_API_KEY ?? "").trim();
+      const intentKey = decisionsKey(decisionsCfg, process.env);
       const clarity = await evaluateOwnerIntentClarityWithDecisions({
         ownerIntent: turn.intent ?? "",
         previousAssistantText: prevAssistant,
         toolName: tool.name,
         actionSummary: summary,
-        apiKey: decisionsKey,
+        apiKey: intentKey,
         url: decisionsCfg.url,
         model: decisionsCfg.model,
         fetchImpl: context?.decisionsFetch ?? decisionsCfg.fetchImpl ?? globalThis.fetch

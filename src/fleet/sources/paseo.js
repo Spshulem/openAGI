@@ -1,3 +1,4 @@
+import { scheduledRunLabel } from "../../scheduled-message.js";
 // Native Paseo reads. Never creates/imports/reloads an agent or changes its mode.
 import fs from "node:fs";
 import os from "node:os";
@@ -684,7 +685,7 @@ function detectInterruptedTurn(agent, entries) {
 
 export function paseoThread(agent, serverId, entries = [], historyKnown = true, { planArtifactPath = null, workspaceMeta = null, sleepingActive = false, silentStuck = false, lastProgressAt = null, interruptedTurn: precomputedInterruptedTurn = null } = {}) {
   const messages = entries.filter(e => ["user_message", "assistant_message"].includes(e.item?.type));
-  const users = messages.filter(e => e.item.type === "user_message" && !INTERRUPTED_USER_RE.test(String(e.item.text ?? "").trim()));
+  const users = messages.filter(e => e.item.type === "user_message" && !scheduledRunLabel(e.item.text) && !INTERRUPTED_USER_RE.test(String(e.item.text ?? "").trim()));
   const owner = users.findLast(e => !e.item.text?.startsWith(SUPERVISOR_PREFIX));
   const firstOwner = users.find(e => !e.item.text?.startsWith(SUPERVISOR_PREFIX));
   const supervisor = users.findLast(e => e.item.text?.startsWith(SUPERVISOR_PREFIX));
@@ -710,7 +711,7 @@ export function paseoThread(agent, serverId, entries = [], historyKnown = true, 
   const rawProvider = String(agent.provider ?? "").trim().toLowerCase();
   if (["codex", "claude", "antigravity"].includes(rawProvider) && nativeId) aliases.push(`${rawProvider}:${nativeId}`);
   const text = stripAgentInternalMarkup(redactSecrets(assistant?.item.text ?? "")).slice(-8000);
-  const prRefs = extractPaseoPrRefs(messages, agent.title ?? "");
+  const prRefs = extractPaseoPrRefs(messages.filter(e => e.item.type !== "user_message" || !scheduledRunLabel(e.item.text)), agent.title ?? "");
   const pendingCard = extractPaseoPendingCard(agent);
   const pendingPermissions = extractPaseoPendingPermissions(agent);
   const pendingPermission = pendingPermissions[0] ?? null;

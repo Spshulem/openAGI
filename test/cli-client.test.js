@@ -565,3 +565,22 @@ test("a rejected proxy upgrade preserves the worker enrollment and an accepted u
   assert.equal(readNodeConfig(dir).ownerProxyToken, grant);
   assert.equal(readNodeConfig(dir).token, null);
 });
+
+test("live model CLI never writes for API-only IDs or retries an unconfirmed change", async () => {
+  const { liveModels } = await import("../src/cli-client.js");
+  const writes = [];
+  const view = { preference: "openai", active: { provider: "openai", model: "gpt-old", configured: true },
+    providers: { openai: { source: "proxy", models: ["gpt-new"] },
+      anthropic: { source: "api", models: ["claude-external"] }, chatgpt: { email: "private" } } };
+  const client = { request: async (method, route, body) => {
+    if (method === "POST") writes.push(body);
+    return { ok: true, json: view };
+  } };
+  assert.doesNotMatch(JSON.stringify(await liveModels(client)), /private/);
+  await assert.rejects(liveModels(client, "claude-external"), /private pool/);
+  await assert.rejects(liveModels(client, "gpt-new"), /did not confirm/);
+  assert.deepEqual(writes, [{ preference: "openai", modelSource: "proxy", openaiModel: "gpt-new" }]);
+  view.active.model = "gpt-new";
+  assert.equal((await liveModels(client, "gpt-new")).active.model, "gpt-new");
+  assert.equal(writes.length, 1);
+});

@@ -1,3 +1,4 @@
+import { decisionsKey } from "../provider-transport.js";
 // Incremental, mtime-cached Chat-History Precedent Miner for OpenAGI Fleet.
 //
 // Scrapes real historical Codex and Claude JSONL conversations to discover
@@ -572,7 +573,7 @@ export function extractCodingStoreTurns(rawText) {
       }
       if (/^(?:Caveat:|\[Request interrupted)/i.test(text)) continue;
       const kind = userInputKind(text);
-      if (kind === "supervisor" || kind === "heartbeat" || kind === "context" || kind === "reply") continue;
+      if (kind !== "owner") continue;
       text = cleanCodexUserText(text);
       if (
         !text
@@ -1093,7 +1094,7 @@ export class HistoryPrecedentMiner {
 
     const apiKey = decisionsConfig?.enabled === false || modelPaused
       ? ""
-      : String(decisionsConfig?.apiKey ?? env?.OPENAI_API_KEY ?? "").trim();
+      : decisionsKey(decisionsConfig, env);
     if (!apiKey) return null;
 
     const ownerInstructions = collectCurrentOwnerInstructions(thread, { contract, activeGoal });

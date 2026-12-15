@@ -43,6 +43,8 @@ function parseArgs(argv) {
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
     if (a === "--json") flags.json = true;
+    else if (a === "--live") flags.live = true;
+    else if (a === "--use-proxy") flags.useProxy = argv[++i] ?? "";
     else if (a === "--remote") flags.remote = argv[++i];
     else if (a === "--token") flags.token = argv[++i];
     else if (a === "--host") flags.host = argv[++i];
@@ -713,6 +715,19 @@ async function cmdTick(flags) {
 // Show the model tiering plan: base model + which jobs run on cheaper tiers,
 // with recommendations for what to set. Reads the same env the daemon uses.
 async function cmdModels(flags) {
+  if (flags.live || flags.useProxy !== undefined) {
+    const { client, origin } = workspaceClient(flags);
+    const { liveModels } = await import("../src/cli-client.js");
+    const report = await liveModels(client, flags.useProxy);
+    if (flags.json) console.log(JSON.stringify({ origin, ...report }));
+    else {
+      console.log(origin + " · " + report.active.provider + " · " + (report.active.model || "default"));
+      for (const { provider, source, models, issue } of report.catalogs) {
+        console.log(provider + " (" + source + "): " + (issue || models.join(", ") || "no advertised models"));
+      }
+    }
+    return 0;
+  }
   const { loadBootEnv } = await import("../src/boot.js");
   loadBootEnv();
   const { createModelProvider, renderModelPlan } = await import("../src/index.js");
@@ -766,6 +781,8 @@ ${c(BOLD, "Use it (local, or a remote main):")}
                               from the snapshot (backs up first)
   openagi tick                fire a scheduler tick
   openagi models              show the model tiering plan + savings tips
+  openagi models --live       list the serving hub's current models
+  openagi models --use-proxy ID  set and verify an advertised pool model
 
 ${c(BOLD, "Turn this device into a node of a remote main:")}
   OPENAGI_REMOTE_TOKEN=… openagi pair <https-main-url>

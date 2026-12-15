@@ -2,6 +2,31 @@ import XCTest
 @testable import OpenAGI
 
 final class WorkspaceProtocolTests: XCTestCase {
+    func testHubChoicesAreBoundToTheChatTransport() throws {
+        let body = #"""
+        {"preference":"openai","active":{"provider":"openai","model":"gpt-next"},
+         "providers":{"openai":{"configured":true,"source":"proxy","models":["gpt-next","gpt-next"]},
+                      "anthropic":{"configured":true,"source":"proxy","models":[],"issue":"authorization"}}}
+        """#
+        let settings = try JSONDecoder().decode(ModelSettings.self, from: Data(body.utf8))
+        let lb = #"{"providers":[{"id":"claude","models":["wrong-host"]}]}"#
+        let fleet = try JSONDecoder().decode(LoadBalancerStatus.self, from: Data(lb.utf8))
+        XCTAssertEqual(LiveModelCatalog.choices(settings.providers.openai, in: fleet, pool: "codex"), ["gpt-next"])
+        XCTAssertEqual(LiveModelCatalog.choices(settings.providers.anthropic, in: fleet, pool: "claude"), [])
+        XCTAssertEqual(LiveModelCatalog.choices(nil, in: fleet, pool: "claude"), ["wrong-host"])
+        let update = LiveModelCatalog.settingsUpdate(for: "gpt-next", pool: "codex", source: settings.providers.openai.source)
+        XCTAssertEqual(update?.modelSource, "proxy")
+        XCTAssertEqual(update?.openaiModel, "gpt-next")
+    }
+
+    func testOnlyScheduledEnvelopesGetOneLine() {
+        let event = "Schedule \"Watch\" fired (id=abc123, run=xyz-87).\nDetails"
+        XCTAssertEqual(ScheduledMessageDisplay.label(event), "Scheduled run · Watch")
+        XCTAssertEqual(ScheduledMessageDisplay.label("<paseo-system>\n" + event + "\n</paseo-system>"), "Scheduled run · Watch")
+        XCTAssertNil(ScheduledMessageDisplay.label("Please fix this:\n" + event))
+        XCTAssertNil(ScheduledMessageDisplay.label("Schedule \"Watch\" for tomorrow."))
+    }
+
     func testFallbackUpdatesDistinguishNoChangeFromExplicitOff() throws {
         let choices: [String?] = [nil, "none", "openai", "anthropic"]
         for choice in choices {

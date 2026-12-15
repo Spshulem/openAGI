@@ -282,14 +282,19 @@ export function claudeCliStatus({ env = process.env, homeDir = os.homedir(), fs:
 // Claude Code's onboarding markers are useful for legacy CLI providers, but
 // they do not prove a current subscription (in particular on macOS Keychain).
 const claudePlanChecks = new Map();
+function claudePlanEnv(options) {
+  const child = buildCliChildEnv({ ...options, kind: "claude" });
+  delete child.ANTHROPIC_AUTH_TOKEN;
+  delete child.ANTHROPIC_BASE_URL;
+  return child;
+}
+
 export async function verifyClaudePlanStatus({ env = process.env, homeDir = os.homedir(), fresh = false } = {}) {
   const bin = findCliBinary("claude", { env, homeDir });
   const configDir = env.CLAUDE_CONFIG_DIR?.trim() || null;
   const key = JSON.stringify([bin, homeDir, configDir]);
   const status = signedIn => ({ installed: Boolean(bin), available: signedIn, signedIn });
-  const base = env.ANTHROPIC_BASE_URL?.trim().replace(/\/+$/, "");
-  if (!bin || (base && !["https://api.anthropic.com", "https://api.anthropic.com/v1"].includes(base))
-    || env.ANTHROPIC_AUTH_TOKEN?.trim()) return status(false);
+  if (!bin) return status(false);
   let entry = claudePlanChecks.get(key);
   if (!entry) {
     entry = { signedIn: false, expires: 0 };
@@ -298,7 +303,7 @@ export async function verifyClaudePlanStatus({ env = process.env, homeDir = os.h
   if (!entry.pending && (fresh || Date.now() >= entry.expires)) {
     entry.pending = defaultRunCli(bin, ["auth", "status", "--json"], {
       cwd: os.tmpdir(), timeoutMs: 2500,
-      env: buildCliChildEnv({ env, homeDir, kind: "claude", binPath: bin })
+      env: claudePlanEnv({ env, homeDir, binPath: bin })
     }).then(result => {
       const auth = parseJsonCandidate(result.stdout);
       return result.code === 0 && auth?.loggedIn === true &&
@@ -1099,7 +1104,7 @@ export class ClaudeCliProvider {
         try {
           res = await this.run(bin, cliArgs, {
             cwd: os.tmpdir(),
-            env: buildCliChildEnv({ env: this.env, homeDir: this.homeDir, kind: "claude", binPath: bin }),
+            env: (this.planOnly ? claudePlanEnv : buildCliChildEnv)({ env: this.env, homeDir: this.homeDir, kind: "claude", binPath: bin }),
             timeoutMs,
             input: `${userPrompt}${attachmentNote}`,
             signal

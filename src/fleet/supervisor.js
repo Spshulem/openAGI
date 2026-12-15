@@ -73,6 +73,7 @@ import { autoResumeOwnsPaseoFailover, priorityModelFor } from "./provider-priori
 import { WORD_OF_MODEL_CACHE_TTL_MS, refreshWordOfModelCache } from "./word-of-model.js";
 import { checkPaseoReceipt, failoverPaseoSessionProvider, paseoAgentState, paseoImagesHash, readPaseoAgent, titlesMatchForFailover } from "./paseo-delivery.js";
 // How long an unconfirmed handoff is still checked for a late-starting turn.
+import { localModels } from "../supervisor-catalog.js";
 import { cliModelCatalog } from "../cli-model-catalog.js";
 const HANDOFF_SETTLE_MS = 24 * 60 * 60 * 1000;
 import { applyPaseoSessionSettings, parsePaseoSettingsTarget, readPaseoSessionSettings, upgradePaseoSessionToFullAccess } from "./paseo-settings.js";
@@ -10123,7 +10124,27 @@ Command preview: ${card.command ?? "(not supplied)"}`,
 
   async paseoSessionSettings(threadKey, options = {}) {
     const codingResult = this._codingSessionSettings(threadKey);
-    if (codingResult) return codingResult;
+    if (codingResult) {
+      const settings = codingResult.settings;
+      if (!settings) return codingResult;
+      const store = this.runtime?.codingStore ?? this.runtime?.getCodingStore?.();
+      const runner = this.runtime?.codingDirectRunner ?? this.runtime?.getCodingDirectRunner?.();
+      const local = typeof runner?.localHostNodeId === "function" ? runner.localHostNodeId() : runner?.localHostNodeId;
+      const binding = store?.getChat?.(settings.agentId)?.executionBinding;
+      const host = binding?.hostNodeId ?? settings.serverId;
+      const kind = settings.provider === "antigravity" ? "agy" : settings.provider;
+      if (binding?.runner === "direct" && (host === "local" || host === local) && ["agy", "claude", "codex"].includes(kind)) {
+        const models = await localModels(kind, { subscription: binding.subscriptionOnly === true });
+        if (models.length) {
+          const current = settings.current.model;
+          if (current && !models.some(m => m.id === current)) models.push({ id: current, label: current });
+          settings.supported.model = models.map(m => ({ ...m, selectable: true }));
+        } else if (kind === "agy") {
+          settings.supported.model = settings.supported.model.filter(m => m.id === settings.current.model);
+        }
+      }
+      return codingResult;
+    }
     const target = parsePaseoSettingsTarget(threadKey);
     if (!target) return { ok: false, status: "wrong-target", detail: "Choose one exact Paseo session." };
     return readPaseoSessionSettings(this.config, {

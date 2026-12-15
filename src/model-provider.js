@@ -1,3 +1,5 @@
+import { providerTransport, isUnmeteredProxyBaseUrl } from "./provider-transport.js";
+export { isUnmeteredProxyBaseUrl };
 import { imageContent, imageHistory, unsupportedImageInput } from "./message-attachments.js";
 import { classifyAgentFailure, isTransientProviderError, redactFailureDiagnostic } from "./agent-failure.js";
 import { DEFAULT_ANTHROPIC_MODEL, DEFAULT_OPENAI_MODEL, DEFAULT_REASONING_EFFORT, ModelRouter, reasoningEffortsForModel } from "./model-router.js";
@@ -86,19 +88,8 @@ export class OpenAIResponsesProvider {
   constructor(options = {}) {
     const env = options.env ?? process.env;
     this.env = env;
-    const configuredBase = options.baseUrl ?? env.OPENAI_BASE_URL;
-    const sharedPrivateProxy = !configuredBase && isUnmeteredProxyBaseUrl(env.ANTHROPIC_BASE_URL)
-      ? env.ANTHROPIC_BASE_URL
-      : null;
-    const sharedProxyKey = sharedPrivateProxy
-      ? (env.ANTHROPIC_AUTH_TOKEN ?? env.CODEX_LB_API_KEY)
-      : undefined;
-    // BuildBot3 exposes one OpenAI-compatible proxy URL for both the Claude
-    // and Codex pools. Let the OpenAI-compatible provider reuse that live
-    // private transport when OPENAI_* is intentionally unset; otherwise a
-    // model selected from the live Codex catalog falls back to api.openai.com
-    // and fails before it can reach the pool.
-    this.apiKey = options.apiKey ?? env.OPENAI_API_KEY ?? sharedProxyKey;
+    const transport = providerTransport("openai", env, options.baseUrl);
+    this.apiKey = options.apiKey ?? transport.apiKey;
     const autoOpenAIDefault = resolveLatestDefaultModel("openai", DEFAULT_OPENAI_MODEL, {
       dataDir: options.dataDir ?? env.OPENAGI_DATA_DIR ?? null
     });
@@ -113,8 +104,7 @@ export class OpenAIResponsesProvider {
       ? DEFAULT_REASONING_EFFORT
       : null;
     this.reasoningEffort = explicitEffort !== undefined ? explicitEffort : defaultLiveEffort;
-    const rawBaseUrl = String(configuredBase ?? sharedPrivateProxy ?? "https://api.openai.com/v1").replace(/\/+$/, "");
-    this.baseUrl = sharedPrivateProxy && !/\/v\d+$/i.test(rawBaseUrl) ? `${rawBaseUrl}/v1` : rawBaseUrl;
+    this.baseUrl = transport.baseUrl;
     this.timeoutMs = options.timeoutMs ?? 120000;
     // Waits before each retry of a transient provider failure (providerRequest).
     this.providerRetryDelaysMs = Array.isArray(options.retryDelaysMs)
@@ -514,23 +504,13 @@ export class AnthropicProvider {
   constructor(options = {}) {
     const env = options.env ?? process.env;
     this.env = env;
-    const configuredBase = options.baseUrl ?? env.ANTHROPIC_BASE_URL;
-    // The private subscription proxy authenticates with the pool token exposed
-    // as ANTHROPIC_AUTH_TOKEN (or CODEX_LB_API_KEY). Accept it only for a
-    // private endpoint; never send an OAuth/pool token to api.anthropic.com.
-    const proxyKey = isUnmeteredProxyBaseUrl(configuredBase)
-      ? (env.ANTHROPIC_AUTH_TOKEN ?? env.CODEX_LB_API_KEY)
-      : undefined;
-    this.apiKey = options.apiKey ?? env.ANTHROPIC_API_KEY ?? proxyKey;
+    const transport = providerTransport("anthropic", env, options.baseUrl);
+    this.apiKey = options.apiKey ?? transport.apiKey;
     const autoAnthropicDefault = resolveLatestDefaultModel("anthropic", DEFAULT_ANTHROPIC_MODEL, {
       dataDir: options.dataDir ?? env.OPENAGI_DATA_DIR ?? null
     });
     this.model = options.model ?? env.ANTHROPIC_MODEL ?? autoAnthropicDefault;
-    const rawAnthropicBase = String(options.baseUrl ?? env.ANTHROPIC_BASE_URL ?? "https://api.anthropic.com/v1").replace(/\/+$/, "");
-    // Anthropic SDKs and Claude CLI expect ANTHROPIC_BASE_URL without `/v1` (e.g.
-    // http://100.99.3.113:8318), while OpenAGI posts to `${baseUrl}/messages`.
-    // Append `/v1` when a bare origin/root URL is given so one env var works for both.
-    this.baseUrl = /\/v\d+$/i.test(rawAnthropicBase) ? rawAnthropicBase : `${rawAnthropicBase}/v1`;
+    this.baseUrl = transport.baseUrl;
     this.version = options.version ?? "2023-06-01";
     this.maxTokens = options.maxTokens ?? 4096;
     this.timeoutMs = options.timeoutMs ?? 120000;
@@ -924,41 +904,6 @@ export class AnthropicProvider {
   }
 }
 
-function isPrivateOrTailscaleIpv4(host) {
-  const match = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(host);
-  if (!match) return false;
-  const octets = match.slice(1).map(Number);
-  if (octets.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) return false;
-  const [a, b] = octets;
-  if (a === 127) return true; // 127.0.0.0/8 loopback
-  if (a === 10) return true; // 10.0.0.0/8 RFC1918
-  if (a === 192 && b === 168) return true; // 192.168.0.0/16 RFC1918
-  if (a === 172 && b >= 16 && b <= 31) return true; // 172.16.0.0/12 RFC1918
-  if (a === 100 && b >= 64 && b <= 127) return true; // 100.64.0.0/10 CGNAT / Tailscale
-  if (a === 169 && b === 254) return true; // 169.254.0.0/16 link-local
-  return false;
-}
-
-// True when a provider base URL points at a local/private/Tailscale proxy
-// (such as cli-proxy-api on 127.0.0.1 or 100.64.0.0/10) rather than a metered
-// public vendor API endpoint.
-export function isUnmeteredProxyBaseUrl(baseUrl) {
-  if (typeof baseUrl !== "string" || !baseUrl.trim()) return false;
-  let parsed;
-  try {
-    parsed = new URL(baseUrl.trim());
-  } catch {
-    return false;
-  }
-  const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, "").replace(/\.$/, "");
-  if (!host) return false;
-  if (host === "localhost" || host.endsWith(".localhost")) return true;
-  if (host === "::1" || host === "0:0:0:0:0:0:0:1") return true;
-  if (host.startsWith("::ffff:") && isPrivateOrTailscaleIpv4(host.slice(7))) return true;
-  if (/^f[cd][0-9a-f]{2}:/i.test(host) || /^fe[89ab][0-9a-f]:/i.test(host)) return true;
-  return isPrivateOrTailscaleIpv4(host);
-}
-
 export function isUnmeteredProxy({ baseUrl, env = process.env } = {}) {
   const flag = String(env?.OPENAGI_PROXY_UNMETERED ?? "").trim().toLowerCase();
   if (["1", "true", "yes", "on"].includes(flag)) return true;
@@ -1319,6 +1264,9 @@ export function createModelProvider(options = {}) {
     const fallbacks = [];
     for (const key of order) {
       const candidate = getProvider(key);
+      // Do not silently cross from a private pool to a metered provider.
+      if (isUnmeteredProxyBaseUrl(primary.baseUrl) && ["openai", "anthropic"].includes(key) &&
+          !isUnmeteredProxyBaseUrl(candidate?.baseUrl)) continue;
       if (candidate && candidate !== primary && canAttemptFallback(candidate)) {
         fallbacks.push(candidate);
       }

@@ -492,3 +492,29 @@ test("Codex still sees the claimed assignment after inspecting several other rec
   assert.ok(prompts.at(-1).includes(brief), "the owner brief disappeared before the final check");
   assert.match(prompts.at(-1), /tool output trimmed: read_diff/);
 });
+
+test("local CLI model discovery requests capabilities without a prompt or hub credentials", async t => {
+  const { localModels } = await import("../src/supervisor-catalog.js");
+  const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), "catalog-cli-"));
+  t.after(() => fs.rmSync(homeDir, { recursive: true, force: true }));
+  const env = { HOME: homeDir, PATH: homeDir, OPENAI_API_KEY: "private", ANTHROPIC_AUTH_TOKEN: "proxy", OPENAGI_AUTH_TOKEN: "hub" };
+  for (const kind of ["claude", "codex", "agy"]) {
+    const bin = path.join(homeDir, kind);
+    fs.writeFileSync(bin, "#!" + process.execPath + "\n" + [
+      "if(process.env.OPENAI_API_KEY || process.env.OPENAGI_AUTH_TOKEN || process.env.ANTHROPIC_AUTH_TOKEN) process.exit(1)",
+      "if(process.argv[2]==='models'){console.log('  gemini-7-blue'); process.exit(0)}",
+      "const emit = x=>console.log(JSON.stringify(x))",
+      "require('node:readline').createInterface({input:process.stdin}).on('line',line=>{",
+      " const m=JSON.parse(line);",
+      " if(m.method==='initialize') emit({id:1,result:{}});",
+      " else if(m.method==='model/list') emit({id:2,result:{data:[{model:'gpt-new'}, {model:'gpt-secret',hidden:true}]}});",
+      " else if(m.request?.subtype==='initialize') emit({type:'control_response', response:{request_id:m.request_id,response:{models:[{value:'opus-next'}]}}});",
+      " else if(m.method!=='initialized') process.exit(1);",
+      "})"
+    ].join("\n"), { mode: 0o700 });
+  }
+  const ids = async kind => (await localModels(kind, { env, homeDir, subscription: true })).map(m => m.id);
+  assert.deepEqual(await ids("claude"), ["opus-next"]);
+  assert.deepEqual(await ids("codex"), ["gpt-new"]);
+  assert.deepEqual(await ids("agy"), ["gemini-7-blue"]);
+});

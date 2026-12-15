@@ -1,3 +1,4 @@
+import { scheduledRunLabel } from "../scheduled-message.js";
 // Per-session Goal Contract store and deterministic Goal-Completion Verification
 // Loop for the OpenAGI Fleet Supervisor.
 //
@@ -1339,6 +1340,7 @@ function extractExplicitTaskReplacement(text) {
 // Imported chats store service envelopes and retries under the user role.
 // They are evidence about a turn, never a replacement goal or consent.
 export function isServiceTurn(text) {
+  if (scheduledRunLabel(text) || /^Scheduled run · /.test(text)) return true;
   if (/^(?:<permissions instructions\b|Context from earlier turns in this chat\.|This session is being continued from a previous conversation|\[(?:Scheduled run|Project Charter)\b|Scheduled check\b|Switched (?:provider\/)?model (?:in-place )?from\b)/i.test(String(text ?? "").trim())) return true;
   if (/^(?:<(?:(?:recommended_plugins|environment_context|permissions_instructions|skills_instructions|system_instruction|turn_aborted|subagent_notification|local-command-\w+)\b)|#\s*AGENTS\.md instructions\b|Tool:\s*tool_result\b|Scheduled task:|Automatic retry\b)/i.test(String(text ?? "").trim())) return true;
   return /^(?:\[\s*openagi\s+supervisor\s*\]|<(?:(?:paseo-system|task-notification|agent-response|system-reminder|heartbeat|automation_id)\b)|from agent ["“].+?["”]:|active goal continuation\b|the previous turn stopped because of a temporary provider\b|resume the interrupted task in this same chat from the last verified checkpoint\b)/i.test(String(text ?? "").trim());

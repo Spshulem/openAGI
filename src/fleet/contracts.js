@@ -1,3 +1,4 @@
+import { decisionsKey, privateKeepAlive } from "../provider-transport.js";
 // Shared shapes, defaults, and small helpers for the fleet supervisor.
 // Every fleet module imports from here so the units agree on names and
 // limits. Keep this file dependency-free apart from node built-ins.
@@ -535,11 +536,14 @@ export function resolveFleetConfig(env = process.env, overrides = {}) {
       timeoutMs: overrides.judge?.timeoutMs ?? 40_000
     },
     // Lightweight `/v1/decisions` (`gpt-6-luna`) keep-alive gate & goal matcher.
-    // Uses OPENAI_API_KEY directly (0% codex-lb quota draw, output_tokens: 0).
+    // Never reuse the load balancer key as a public API key.
     decisions: (() => {
-      const apiKey = String(overrides.decisions?.apiKey ?? env.OPENAI_API_KEY ?? "").trim();
+      const apiKey = decisionsKey(overrides.decisions, env);
+      const pool = !apiKey && !overrides.decisions?.url ? privateKeepAlive(env) : null;
+      const requested = Boolean(apiKey || pool || env.OPENAI_API_KEY);
       return {
-        enabled: overrides.decisions?.enabled ?? (Boolean(apiKey) && !envOff(env.OPENAGI_FLEET_DECISIONS)),
+        enabled: overrides.decisions?.enabled ?? (requested && !envOff(env.OPENAGI_FLEET_DECISIONS)),
+        ...(pool ? { keepAliveProxy: pool } : requested && !apiKey ? { transportUnavailable: true } : {}),
         apiKey,
         url: overrides.decisions?.url ?? (String(env.OPENAGI_DECISIONS_URL ?? "").trim() || "https://api.openai.com/v1/decisions"),
         model: overrides.decisions?.model ?? (String(env.OPENAGI_DECISIONS_MODEL ?? "").trim() || DEFAULT_REVIEW_CODEX_MODEL),

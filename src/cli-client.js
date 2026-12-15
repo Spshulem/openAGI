@@ -673,3 +673,42 @@ export async function useCliProvider(client, choice, { replace = false } = {}) {
   }
   return { ok: true, step: "done", provider: choice, model: test.json?.model ?? after.model, reply: String(test.json?.reply ?? "").slice(0, 200), state: after };
 }
+
+// The serving hub, not a paired worker's local .env, owns Supervisor chat.
+export async function liveModels(client, selected) {
+  const get = async () => {
+    const res = await client.request("GET", "/settings/models?catalog=1");
+    if (!res.ok || !res.json?.providers || !res.json.active) {
+      throw new Error("Cannot read Supervisor settings on this hub (HTTP " + res.status + "). Use an owner-authorized client.");
+    }
+    return res.json;
+  };
+  let view = await get();
+  function catalogs() {
+    const rows = [];
+    for (const provider of ["openai", "anthropic", "codexCli", "claudeCli", "antigravityCli"]) {
+      const entry = view.providers[provider];
+      if (!entry || !Array.isArray(entry.models)) continue;
+      const models = entry.models.map(m => typeof m === "string" ? m : m?.id).filter(id => typeof id === "string" && /^[a-z0-9][a-z0-9._:/-]{0,119}$/i.test(id));
+      rows.push({ provider, source: entry.source ?? "cli", models, issue: entry.issue });
+    }
+    return rows;
+  }
+  if (!catalogs().some(c => c.source === "proxy" || c.source === "api")) throw new Error("Update the serving hub to use live model discovery.");
+  if (selected !== undefined) {
+    const matches = catalogs().filter(c => ["openai", "anthropic"].includes(c.provider) &&
+      c.source === "proxy" && !c.issue && c.models.includes(selected));
+    if (matches.length !== 1) throw new Error("Expected one matching private pool model. Check openagi models --live.");
+    const preference = matches[0].provider;
+    if (view.preference !== preference || view.active.provider !== preference || view.active.model !== selected) {
+      const saved = await client.request("POST", "/settings/models", { preference, modelSource: "proxy", [preference + "Model"]: selected });
+      if (!saved.ok) throw new Error("Hub refused model selection (HTTP " + saved.status + "). Refresh the catalog.");
+      view = await get();
+    }
+    if (view.preference !== preference || view.active.provider !== preference || view.active.model !== selected ||
+        !view.active.configured || view.providers[preference]?.source !== "proxy" || !view.providers[preference].models?.includes(selected)) {
+      throw new Error("Hub did not confirm the selected proxy model. Check Supervisor settings.");
+    }
+  }
+  return { active: { provider: view.active.provider, model: view.active.model }, catalogs: catalogs() };
+}

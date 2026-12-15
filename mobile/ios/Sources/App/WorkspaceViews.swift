@@ -383,7 +383,7 @@ struct ModelSettingsView: View {
         status = nil
         defer { isLoading = false }
         do {
-            async let freshSettings = try? model.client.modelSettings()
+            async let freshSettings = try? model.client.modelSettings(catalog: true)
             async let freshLoadBalancer = try? model.client.fetchLoadBalancerStatus(forceRefresh: true)
             settings = await freshSettings
             loadBalancerStatus = await freshLoadBalancer
@@ -399,10 +399,16 @@ struct ModelSettingsView: View {
 
     @ViewBuilder
     private func liveModelSettingsSection(pool: String, title: String, settings: ModelSettings) -> some View {
-        if let livePool = LiveModelCatalog.pool(in: loadBalancerStatus, for: pool), !livePool.models.isEmpty {
+        let account = pool == "codex" ? settings.providers.openai : settings.providers.anthropic
+        let choices = LiveModelCatalog.choices(account, in: loadBalancerStatus, pool: pool)
+        let exhausted = account.source == nil && LiveModelCatalog.pool(in: loadBalancerStatus, for: pool)?.normalizedStatus == "exhausted"
+        if let issue = account.issue {
+            Text(issue == "authorization" ? "\(pool.capitalized) · Check hub credentials" : "\(pool.capitalized) · Couldn’t load models")
+        }
+        if !choices.isEmpty {
             Section {
-                ForEach(livePool.models, id: \.self) { modelID in
-                    if let update = LiveModelCatalog.settingsUpdate(for: modelID, pool: pool) {
+                ForEach(choices, id: \.self) { modelID in
+                    if let update = LiveModelCatalog.settingsUpdate(for: modelID, pool: pool, source: account.source) {
                         Button {
                             Task { _ = await save(update) }
                         } label: {
@@ -415,13 +421,13 @@ struct ModelSettingsView: View {
                                 }
                             }
                         }
-                        .disabled(livePool.normalizedStatus == "exhausted")
+                        .disabled(exhausted)
                     }
                 }
             } header: {
-                Text(title)
+                Text(account.source == "api" ? (pool == "codex" ? "OpenAI API" : "Claude API") : title)
             } footer: {
-                Text(livePool.normalizedStatus == "exhausted"
+                Text(account.source == "api" ? "Read from the hub’s configured API account." : exhausted
                      ? "The catalog is visible, but this pool has no active account right now."
                      : "Read from the live OpenAGI load balancer; selecting a model uses the paired hub's provider proxy.")
             }
@@ -434,7 +440,7 @@ struct ModelSettingsView: View {
         defer { isWorking = false }
         do {
             let saved = try await model.client.updateModelSettings(update)
-            settings = saved
+            settings = (try? await model.client.modelSettings(catalog: true)) ?? saved
             if let choice = update.preference, choice != "auto", saved.active.provider != choice {
                 status = ("The hub couldn’t switch providers. Still using \(activeLabel(saved)).", true)
                 return false
