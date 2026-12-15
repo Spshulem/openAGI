@@ -20,7 +20,7 @@ import { resolveDataDir } from "../data-dir.js";
 import { readNodeConfig } from "../cli-client.js";
 import { readOrCreateIdentity } from "../node-registry.js";
 import { appendSharedThreadMessages } from "../shared-conversations.js";
-import { isSelfThread, isSupervisorOwnPrompt, isWatchOnlyThread, CARD_EXCLUSIONS, DEFAULTS, MODES, SUPERVISOR_PREFIX, THREAD_KINDS, UI_APPS, clampTail, deliveryOutcome, withDeliveryOutcome, clampTailLines, clampText, clampTextLines, linkUiHosts, openChatFor, parsePaseoThreadKey, parseWorkbenchThreadKey, parsePrRef, prUrlForRef, redactSecrets, resolveFleetConfig, runCommand, shortHash, uiTargetFor, prRefKey, UNCERTAIN_DELIVERY_RE } from "./contracts.js";
+import { isSelfThread, isSupervisorOwnPrompt, isWatchOnlyThread, CARD_EXCLUSIONS, DEFAULTS, MODES, SUPERVISOR_PREFIX, THREAD_KINDS, UI_APPS, clampTail, deliveryOutcome, withDeliveryOutcome, clampTailLines, clampText, clampTextLines, linkUiHosts, openChatFor, parsePaseoThreadKey, parseWorkbenchThreadKey, parsePrRef, prUrlForRef, redactSecrets, requiresRecordingProof, resolveFleetConfig, runCommand, shortHash, uiTargetFor, prRefKey, UNCERTAIN_DELIVERY_RE } from "./contracts.js";
 import { WATCH_GROUPS, classifyThread, deliberateStop, liveWatch, mergeThreads, prReadiness, threadHealth, watchOf } from "./classify.js";
 import { dependencyResolvedByLine, diagnoseAgentBlocker, estimateExpectedCheckIn, replyClearedDependencyWithoutRelapse } from "./watchdog.js";
 import { extractBlockerSignals, findUnblockingSiblings, planBlockerUnblock } from "./blocker-unblock.js";
@@ -1727,6 +1727,11 @@ export class FleetSupervisor {
 
   questionForOwner(question) {
     if (!question || this.questionDirective(question)) return null;
+    if (question.kind === "work-blocker") {
+      const item = this.activeWork.state.items.find(it => it.id === question.meta?.workId);
+      if (!item || this.ownerDirective(item) || (item.owner?.threadKey && this.store.mutedUntil(item.owner.threadKey))) return null;
+      return { ...question, project: item.project };
+    }
     if (question.threadKey || (question.threadKeys?.length ?? 0) <= 1 || !this.ownerDirectives.rows.size) return question;
     const threadKeys = question.threadKeys.filter(threadKey => !this.ownerDirective({ threadKey }, "remind", { exact: true }));
     if (threadKeys.length === question.threadKeys.length) return question;
@@ -3906,6 +3911,7 @@ export class FleetSupervisor {
 
   start() {
     if (!this.config.enabled || this.timer) return false;
+    this.syncWorkBlockers();
     const fire = (reason) => this.tick({ reason }).catch(() => { /* recorded in lastError */ });
     this.timer = setInterval(() => fire("interval"), this.scanIntervalMs);
     this.timer.unref?.();
@@ -4986,6 +4992,13 @@ Command preview: ${card.command ?? "(not supplied)"}`,
     this.applyOverride(question, "dismiss");
     this.resolveOutreach(question, "dismiss", "dismissed");
     const dismissed = this.store.dismissQuestion(id);
+    if (dismissed && question.kind === "work-blocker") {
+      const item = this.activeWork.state.items.find(it => it.id === question.meta?.workId);
+      if (item) {
+        item.dismissedBlocker = question.dedupeKey;
+        this.activeWork._save();
+      }
+    }
     this.recordOwnerActivity();
     this.emitFleet("question-dismissed");
     return dismissed;
@@ -10503,7 +10516,7 @@ Command preview: ${card.command ?? "(not supplied)"}`,
       const recoveredIds = new Set((rec?.surfaced ?? []).map((item) => item.questionId));
       for (const q of allOpen) {
         if (!q || q.status !== "open" || this.questionDirective(q) || this.awaitingReview?.has?.(q.id) || isQuestionSnoozed(q, now)) continue;
-        const isRecovered = recoveredIds.has(q.id)
+        const isRecovered = q.kind === "work-blocker" || recoveredIds.has(q.id)
           || q.playbook === "portfolio-reconcile"
           || String(q.dedupeKey ?? "").startsWith("reconcile:");
         if (!isRecovered || q.pushedAt) continue;
@@ -11427,8 +11440,52 @@ Command preview: ${card.command ?? "(not supplied)"}`,
     return catchUpActionsAfter(this.store.actions(this.config.limits.maxActionsKept), { after, limit });
   }
 
+  // A blocked goal can outlive the owning session and its last turn. Keep a
+  // project question, not a command addressed to a closed or reassigned chat.
+  syncWorkBlockers() {
+    const questions = this.store.state.questions;
+    const wanted = new Set();
+    const now = this.now();
+    for (const item of this.activeWork.state.items) {
+      if (item?.kind !== "goal" || !item.id || item.archivedAt || item.outcomeVerified ||
+          Date.parse(item.snoozedUntil) > now || !["active", "blocked", "snoozed"].includes(item.state)) continue;
+      if (item.state === "snoozed" && !(Date.parse(item.snoozedUntil) <= now)) continue;
+      const verify = item.awaitingFollowup && item.awaitingFollowupSource === "verify_outcome";
+      const urgent = item.pinned || ["high", "asap"].includes(item.urgency) || Date.parse(item.deadlineAt) <= now;
+      if (!verify && !(item.blocker && (urgent || item.owner?.kind === "human" || requiresRecordingProof(
+        [item.goal, item.acceptanceCriteria, item.doneCriteria].join("\n")
+      )))) continue;
+      const threadKey = item.owner?.threadKey;
+      if (this.ownerDirective(item) || (threadKey && (this.store.mutedUntil(threadKey)
+        || this.goalContracts.get(threadKey)?.ownerStoppedContinuation))) continue;
+      const body = item.blocker || "Batch checks finished. The requested outcome has not been verified.";
+      const next = item.blocker ? item.nextAction : "Verify the result: " + (item.acceptanceCriteria || item.doneCriteria || item.goal);
+      const key = "work-blocker:" + item.id + ":" + shortHash(JSON.stringify([item.goal, body, item.acceptanceCriteria]));
+      wanted.add(key);
+      if (item.dismissedBlocker === key || questions.some(q => q.dedupeKey === key && ["dismissed", "answered"].includes(q.status))) continue;
+      this.store.upsertQuestion({
+        dedupeKey: key, kind: "work-blocker", playbook: "active-work",
+        title: clampText(item.theme || item.goal, 100) + (item.blocker ? " · blocked" : " · verify outcome"),
+        body,
+        askContext: next,
+        options: ["Later", "Dismiss"],
+        meta: { workId: item.id, project: item.project, priority: "P1", ownerBlocker: "true" },
+        contextSnapshot: { workspace: item.project, repo: item.repo, threadTitle: item.theme },
+        reviewBrief: { deterministic: true, context: item.goal, whatChanged: body,
+          decision: next || "Identify the next owner.", recommendation: next }
+      });
+    }
+    for (const q of questions) {
+      if (q.kind === "work-blocker" && q.status === "open" && !wanted.has(q.dedupeKey)) {
+        this.store.resolveQuestion(q.id, "Tracked blocker changed or cleared");
+        this.resolveOutreach(q, "resolved", "dismissed");
+      }
+    }
+  }
+
   trackWork(input = {}) {
     const result = this.activeWork.trackWork(input);
+    this.syncWorkBlockers();
     this.emitFleet("active-work-updated");
     if (input?.state === "done" || input?.outcomeVerified === true || result?.item?.state === "done" || result?.item?.outcomeVerified === true) {
       this.emitFleet("requests-updated");
@@ -11448,6 +11505,7 @@ Command preview: ${card.command ?? "(not supplied)"}`,
 
   async verifyGoalProgress(input = {}) {
     const result = await this.activeWork.verifyGoalProgress(input);
+    this.syncWorkBlockers();
     this.emitFleet("active-work-updated");
     this.emitFleet("requests-updated");
     return result;
@@ -12004,6 +12062,7 @@ Command preview: ${card.command ?? "(not supplied)"}`,
         .map((it) => it.id)
     );
     const pass = await this.activeWork.scanInventory(options);
+    this.syncWorkBlockers();
     this.emitFleet("active-work-scanned");
     const afterDone = (this.activeWork.getActiveWork?.({ includeDone: true, limit: 200 })?.items ?? [])
       .filter((it) => it?.state === "done" || it?.outcomeVerified === true);
@@ -12016,6 +12075,7 @@ Command preview: ${card.command ?? "(not supplied)"}`,
   async actActiveWork(id, input = {}, sendOptions = {}) {
     const result = await this.activeWork.actOnWork(id, input, sendOptions);
     if (result?.ok) {
+      this.syncWorkBlockers();
       this.emitFleet("active-work-acted");
       if (result?.item?.state === "done" || result?.item?.outcomeVerified === true || result?.verified === true) {
         this.emitFleet("requests-updated");
@@ -13797,6 +13857,7 @@ Command preview: ${card.command ?? "(not supplied)"}`,
 
   async _tick(reason, { deferUi = false } = {}) {
     const started = this.now();
+    this.syncWorkBlockers();
     this.tickCount += 1;
     try { this.maybeRefreshWordOfModel(started); } catch { /* never breaks a tick */ }
     // The owner asked for this scan ("Scan now", the chat): recheck every

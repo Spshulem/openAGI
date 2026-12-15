@@ -1751,7 +1751,7 @@ export function buildCanonicalPortfolio({
     if (!q || q.status !== "open" || !needsOwnerDecision(q) || heldIds.has(q.id) || isQuestionAllMuted(q, muted, now) || attachedOpenQIds.has(q.id)) continue;
     attachedOpenQIds.add(q.id);
     const prRepo = typeof q.prRef === "string" && q.prRef.includes("/") ? q.prRef.split("#")[0].split("/").pop() : null;
-    const rawQProj = prRepo || "General";
+    const rawQProj = (q.kind === "work-blocker" && q.meta?.project) || prRepo || "General";
     const resolvedQProj = resolvePinnedProjectForThread(
       { key: q.threadKey ?? null, title: q.title ?? "", pr: q.prRef ? { ref: q.prRef } : null },
       customProjects,

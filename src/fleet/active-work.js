@@ -1694,18 +1694,19 @@ export class ActiveWorkManager {
 
     const readyForOwnerSignoff = (explicitRemaining === 0) || pAccomplished >= 0.85;
     item.awaitingFollowup = readyForOwnerSignoff;
-    item.awaitingFollowupSource = null;
+    item.awaitingFollowupSource = readyForOwnerSignoff ? "verify_outcome" : null;
     item.updatedAt = nowIso;
     this._save();
     const { byKey: sessionsByKey } = this._knownSessionsByKey();
     return {
       ok: true,
       id: item.id,
-      accomplished: readyForOwnerSignoff,
+      accomplished: item.outcomeVerified === true,
+      readyForOwnerSignoff,
       continueRequired: !readyForOwnerSignoff,
       confidence: Math.round(pAccomplished * 100) / 100,
       note: readyForOwnerSignoff
-        ? "All tracked batches satisfied; ready for owner verification (`confirm_done`)."
+        ? "Batch checks are complete. Verify the deliverable before confirming the outcome."
         : "Definition of Done is not yet satisfied; continue next batch.",
       item: this._projectItem(item, { nowMs, sessionsByKey, prsByRef: this._livePrMap() })
     };

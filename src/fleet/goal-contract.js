@@ -11,7 +11,7 @@ import { scheduledRunLabel } from "../scheduled-message.js";
 import path from "node:path";
 import { ensureDir, readJsonFile, writeJsonAtomic } from "../file-utils.js";
 import { deliberateStop, prReadiness } from "./classify.js";
-import { SUPERVISOR_PREFIX, clampText, redactSecrets, shortHash } from "./contracts.js";
+import { SUPERVISOR_PREFIX, clampText, redactSecrets, requiresRecordingProof, shortHash } from "./contracts.js";
 import { HARD_RED_LINE_RULES, checkHardRedLine } from "./precedent-memory.js";
 import { detectPassiveMetricReport } from "./handoff-watch.js";
 
@@ -3252,6 +3252,15 @@ function reportSupportsExplicitAcceptance(criteria, report) {
 
 export function evaluateGoalCompletion(contract, thread, options = {}) {
   const verdict = evaluateWorkflowCompletion(contract, thread, options);
+  if (verdict.verdict === "verified_done" && requiresRecordingProof(
+    [contract.rawGoal || contract.goal, contract.acceptanceCriteria, contract.doneCriteria].join("\n")
+  )) {
+    return {
+      verdict: "blocked_on_owner", ownerBlocker: true, currentStage: "verify_recording",
+      blockedReason: "Check the actual recording against the requested scenes and narration before confirming completion. Do not submit again.",
+      reason: "A status report or submission receipt cannot verify the recorded content."
+    };
+  }
   if (verdict.verdict !== "verified_done" || contract.status === "verified_done" || !contract.acceptanceCriteriaExplicit
     || !contract.acceptanceCriteria) return verdict;
   const report = String(thread.lastAgentFull || thread.lastAgentTail || thread.lastAgentText || "").trim();

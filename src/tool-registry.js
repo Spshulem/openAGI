@@ -2465,7 +2465,7 @@ export function registerCoreTools(registry, runtime) {
     needsConfirmation: true,
     confirmationRequired: (args) => args?.ownerConfirmedDone === true,
     summarize: (args) => `Mark goal ${args.id} done (owner-confirmed): ${String(args.evidenceSummary ?? "").slice(0, 120)}`,
-    description: "Update batch cursor/evidence on a tracked Goal and evaluate via deterministic checks + OpenAI /v1/decisions whether `doneCriteria` is genuinely accomplished (>= 0.85). If `remaining > 0` or `goal_accomplished < 0.85`, keeps the goal active and ensures the next continuation batch stays scheduled in `queue: 'agent'` instead of stopping prematurely.",
+    description: "Record batch progress and evidence. Zero remaining or a positive model assessment means ready for verification, not accomplished. Confirm completion only with owner approval.",
     parameters: {
       type: "object",
       properties: {
@@ -2493,8 +2493,11 @@ export function registerCoreTools(registry, runtime) {
       }
       if (typeof runtime.fleetSupervisor?.verifyGoalProgress === "function" && String(args.id).startsWith("tw_")) {
         const verdict = await runtime.fleetSupervisor.verifyGoalProgress(args);
-        if (verdict?.accomplished) {
+        if (verdict?.accomplished && verdict?.item?.outcomeVerified === true) {
           retireGoalContinuations(runtime.tasks, { activeWorkId: args.id });
+        } else if (verdict?.readyForOwnerSignoff || verdict?.accomplished) {
+          holdGoalContinuations(runtime.tasks, { activeWorkId: args.id });
+          return { ...verdict, accomplished: false, readyForOwnerSignoff: true, continueRequired: false };
         } else if (runtime.tasks?.add) {
           const existing = openGoalContinuations(runtime.tasks, { activeWorkId: args.id })[0] ?? null;
           if (existing) {
@@ -2519,16 +2522,20 @@ export function registerCoreTools(registry, runtime) {
         return verdict;
       }
       const remaining = Number.isInteger(args.cursor?.remaining) ? args.cursor.remaining : null;
-      const accomplished = Boolean(args.ownerConfirmedDone === true || remaining === 0);
+      const accomplished = args.ownerConfirmedDone === true;
+      const readyForOwnerSignoff = !accomplished && remaining === 0;
       if (accomplished) retireGoalContinuations(runtime.tasks, { goalId: args.id });
+      else if (readyForOwnerSignoff) holdGoalContinuations(runtime.tasks, { goalId: args.id });
       return {
         ok: true,
         id: args.id,
         accomplished,
-        continueRequired: !accomplished,
+        readyForOwnerSignoff,
+        continueRequired: !accomplished && !readyForOwnerSignoff,
         cursor: args.cursor ?? null,
         note: accomplished
           ? "Goal progress verified complete."
+          : readyForOwnerSignoff ? "Verify the deliverable before confirming completion."
           : `Goal still has remaining scope (${remaining ?? "unverified"}); keep continuing batches until doneCriteria is satisfied.`
       };
     }
@@ -2817,8 +2824,14 @@ function openGoalContinuations(tasks, { activeWorkId = null, goalId = null } = {
       || (goalId && t.source === "goal-ledger" && t.parentGoalId === goalId)));
 }
 
-// A goal with nothing left to do retires its queued continuations so
-// autopilot does not pick finished work back up with a stale cursor.
+// Never steal a live lease or replay work while the result awaits verification.
+function holdGoalContinuations(tasks, link) {
+  for (const task of openGoalContinuations(tasks, link)) {
+    if (task.status !== "pending" || task.source !== "goal-ledger") continue;
+    tasks.update(task.id, { status: "blocked", sourceMeta: { ...task.sourceMeta, blockedReason: "Awaiting outcome verification" } });
+  }
+}
+
 function retireGoalContinuations(tasks, link) {
   const retired = [];
   for (const task of openGoalContinuations(tasks, link)) {

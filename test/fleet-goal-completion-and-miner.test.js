@@ -460,6 +460,14 @@ test("GoalContract drives store_submission pipelines (BB Recorder TestFlight, De
   assert.equal(slackVerdict.verdict, "continue_goal");
   assert.equal(slackVerdict.nextStage, "prepare_assets_and_screenshots");
 
+  const slides = {
+    ...slackThread, key: "paseo:srv_local.media_submission",
+    lastUserText: "Record a live narrated walkthrough and submit the marketplace app for public review.",
+    lastAgentFull: "Slack Marketplace app is submitted for review and now Waiting for Review."
+  };
+  const media = evaluateGoalCompletion(store.syncThread(slides), slides);
+  assert.equal(media.verdict, "blocked_on_owner", "a store receipt does not verify the walkthrough");
+
   // 3. Defense Chronicles screenshots & build ready -> Hard Red Line owner store_submit gate (never silently submits publicly)!
   const defReady = {
     key: "paseo:srv_local.defense_sub_1",

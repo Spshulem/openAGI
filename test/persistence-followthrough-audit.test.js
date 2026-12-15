@@ -612,6 +612,27 @@ test("upsert_goal re-upsert reuses the task goal and open continuation and updat
   });
 });
 
+test("an empty cursor holds the pending task for verification instead of completing it or replaying it", async () => {
+  await withTempDir(async dir => {
+    const { tasks, registry } = goalToolHarness(dir);
+    const goal = await registry.tools.get("upsert_goal").handler({
+      project: "Example", goal: "Record a narrated demo", doneCriteria: "Reviewer playback confirmed",
+      cursor: { total: 1, processed: 0, remaining: 1 }
+    });
+    const verify = registry.tools.get("verify_goal_progress");
+    const args = { id: goal.activeWorkItem.id, evidenceSummary: "Generated a URL", cursor: { remaining: 0 } };
+    const result = await verify.handler(args);
+    assert.equal(result.accomplished, false);
+    assert.equal(result.readyForOwnerSignoff, true);
+    assert.equal(result.item.outcomeVerified, false);
+    assert.equal(tasks.get(goal.continuationTaskId).status, "blocked");
+    assert.equal(tasks.agentPickNext(), null);
+    const final = await verify.handler({ ...args, ownerConfirmedDone: true }, { __confirmed: true });
+    assert.equal(final.accomplished, true);
+    assert.equal(tasks.get(goal.continuationTaskId).status, "completed");
+  });
+});
+
 test("owner-confirmed goal completion retires the queued continuation (#332 review [18])", async () => {
   await withTempDir(async (dir) => {
     const { tasks, registry } = goalToolHarness(dir);

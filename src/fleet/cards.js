@@ -570,6 +570,7 @@ function isMergeReadyQuestion(question, row, prRef, prMeta = null) {
 }
 
 function classifyCardKind(question, row = null, prRef = null, prMeta = null) {
+  if (question.kind === "work-blocker") return { kind: "blocker", kindLabel: "Project blocked", rank: 0 };
   const ciState = prMeta?.ciState ?? row?.pr?.ci?.state ?? null;
   const mergeState = prMeta?.mergeState ?? row?.pr?.mergeState ?? null;
   if (question.kind === "native-command-handoff") {
@@ -733,6 +734,9 @@ const LATER_ACTION = Object.freeze({ op: "defer", label: "Later", value: null, d
 const DISMISS_ACTION = Object.freeze({ op: "dismiss", label: "Dismiss", value: "dismiss", destructive: false });
 
 function buildActionsForQuestion(question, row, prRef, prMeta = null) {
+  if (question.kind === "work-blocker") return {
+    primaryAction: { ...LATER_ACTION }, secondaryAction: { ...DISMISS_ACTION }, extraActions: []
+  };
   const options = Array.isArray(question.options) ? question.options.filter(Boolean) : [];
   const ciState = prMeta?.ciState ?? row?.pr?.ci?.state ?? null;
   const mergeState = prMeta?.mergeState ?? row?.pr?.mergeState ?? null;
