@@ -54,6 +54,7 @@ function readyKeysEqual(a, b) {
 }
 
 function questionTtlMs(question) {
+  if (question?.kind === "work-blocker") return Infinity;
   if (question?.kind === "completed" && question?.pinned !== true) {
     return COMPLETED_NOTICE_TTL_MS;
   }
@@ -535,7 +536,7 @@ function toMs(value, fallback) {
 }
 
 function iso(ms) {
-  return new Date(ms).toISOString();
+  return Number.isFinite(ms) ? new Date(ms).toISOString() : null;
 }
 
 // When the question was last asked (records saved before lastAskedAt used

@@ -10477,7 +10477,9 @@ Command preview: ${card.command ?? "(not supplied)"}`,
     const portfolio = buildCanonicalPortfolio({
       snapshot: mergedSnapshot,
       openQuestions: openQuestions.map(raw => {
-        const q = this.questionForOwner(raw) ?? raw;
+        const ownerQuestion = this.questionForOwner(raw);
+        if (!ownerQuestion) return { ...raw, needsYou: false };
+        const q = ownerQuestion;
         const card = decisionCards.get(q.id);
         if (!card) return q;
         // Use the same source and decision as the app without mutating stored questions.
