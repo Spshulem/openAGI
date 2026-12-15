@@ -1602,7 +1602,7 @@ export async function dispatchManagerGoal(
         }
         supervisor.emitFleet?.("goal-dispatched");
       };
-      void Promise.resolve(child.done).then(settle, () => settle(false)).catch(() => {
+      void Promise.resolve(child.exitedSuccessfully ?? child.done).then(settle, () => settle(false)).catch(() => {
         // A persistence failure must not cause a second send.
         supervisor.emitFleet?.("active-work-updated");
       });

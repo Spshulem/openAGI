@@ -636,9 +636,14 @@ export function createExecutor({ config, run, paseoDelivery = deliverPaseo, work
   const launch = (thread, step, base, actionId, env) => {
     const id = journal(actionId, { ...base, status: "sent", running: true, detail: "started", startedAt: new Date().toISOString() });
     let reached = true;
+    // done reports launch/reachability at the timeout boundary. A detached
+    // process still owns its turn until its actual exit receipt arrives.
+    let resolveExit;
+    const exitedSuccessfully = new Promise(resolve => { resolveExit = resolve; });
     // The child's end, journaled: at once, or when a detached turn ends.
     const settle = (result) => {
       const ok = !result?.error && !result?.timedOut && result?.code === 0;
+      resolveExit(ok);
       if (!id) return;
       const output = result?.tail ?? `${result?.stdout ?? ""}\n${result?.stderr ?? ""}`;
       const detail = ok
@@ -703,6 +708,7 @@ export function createExecutor({ config, run, paseoDelivery = deliverPaseo, work
     // Resolves to whether the child reached the agent. Not enumerable, so the
     // delivery JSON the routes return stays the same.
     Object.defineProperty(sent, "done", { value: task.then(() => reached) });
+    Object.defineProperty(sent, "exitedSuccessfully", { value: exitedSuccessfully });
     return sent;
   };
 

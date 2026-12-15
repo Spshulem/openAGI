@@ -8231,6 +8231,9 @@ Command preview: ${card.command ?? "(not supplied)"}`,
     if (delivery.done && typeof delivery.done.then === "function") {
       Object.defineProperty(outDelivery, "done", { value: delivery.done, enumerable: false, configurable: true });
     }
+    if (delivery.exitedSuccessfully) {
+      Object.defineProperty(outDelivery, "exitedSuccessfully", { value: delivery.exitedSuccessfully });
+    }
     return { delivery: outDelivery };
   }
 
