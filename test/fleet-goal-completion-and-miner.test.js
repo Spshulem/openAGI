@@ -469,9 +469,10 @@ test("GoalContract drives store_submission pipelines (BB Recorder TestFlight, De
   const media = evaluateGoalCompletion(store.syncThread(slides), slides);
   assert.equal(media.verdict, "blocked_on_owner", "a store receipt does not verify the walkthrough");
   for (const restriction of ["Do not record a demo video.", "No narrated demo.", "Don't film a walkthrough."]) {
-    const textOnly = { ...slides, key: "codex:summary", lastUserText: "Summarize the release notes. " + restriction,
+    const textOnly = { ...slides, key: "codex:summary", title: "Release notes", lastUserText: "Summarize the release notes. " + restriction,
       lastAgentFull: "Summary delivered. All requirements are met." };
     assert.equal(requiresRecordingProof(textOnly.lastUserText), false);
+    assert.equal(evaluateGoalCompletion(deriveGoalContract(textOnly), textOnly).verdict, "verified_done");
   }
 
   // 3. Defense Chronicles screenshots & build ready -> Hard Red Line owner store_submit gate (never silently submits publicly)!
