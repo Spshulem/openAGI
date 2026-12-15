@@ -16,6 +16,7 @@ import { needsOwnerDecision } from "./cards.js";
 import { prReadiness } from "./classify.js";
 import { evaluateCloseoutForThread } from "./cleanup.js";
 import { resolveCloseoutChecklist } from "./preferences.js";
+import { indexedPrEvidence } from "./session-index.js";
 
 export const SESSION_LIFECYCLE_STATUSES = Object.freeze([
   "active",
@@ -225,6 +226,10 @@ export function classifySessionLifecycle(
     };
   }
 
+  if (thread.unverifiedIndexLink) {
+    return { status: "stalled_needs_nudge", reason: "verify historical PR association before closing", recommendedAction: "review_or_tag" };
+  }
+
   // 7. Verified close-out (revalidated for post-closeout activity, queued
   // owner follow-ups, and checklist drift) or finite completed/dormant session
   // -> ready to archive.
@@ -327,12 +332,14 @@ export function buildSessionLifecycleAudit(
   for (const idx of indexedRows) {
     if (!idx?.key || !byKey.has(idx.key)) continue;
     const existing = byKey.get(idx.key);
+    const indexed = indexedPrEvidence(idx, supervisor?.allDiscoveredThreads?.get(idx.key));
     const mergedRefs = [...new Set([
       ...(Array.isArray(existing.prRefs) ? existing.prRefs : []),
-      ...(Array.isArray(idx.prRefs) ? idx.prRefs : [])
+      ...indexed.refs
     ].filter(Boolean))];
     byKey.set(idx.key, {
       ...existing,
+      unverifiedIndexLink: indexed.uncertain,
       repo: existing.repo || idx.repo || null,
       branch: existing.branch || idx.branch || null,
       workspace: existing.workspace || idx.workspace || null,

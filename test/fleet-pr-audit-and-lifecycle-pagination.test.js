@@ -3,7 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
-import { auditOpenPrs, classifyOpenPr, normalizeAuditPrNode } from "../src/fleet/pr-audit.js";
+import { auditOpenPrs, buildSessionJoinMaps, classifyOpenPr, matchSessionsForPr, normalizeAuditPrNode } from "../src/fleet/pr-audit.js";
 import { GithubThrottle } from "../src/fleet/github-throttle.js";
 import { buildSessionLifecycleAudit } from "../src/fleet/session-lifecycle.js";
 import { FleetSessionIndex } from "../src/fleet/session-index.js";
@@ -15,6 +15,28 @@ import { registerFleetTools } from "../src/fleet/tools.js";
 import { ToolRegistry } from "../src/tool-registry.js";
 
 const NOW = Date.parse("2026-12-05T03:00:00.000Z");
+
+test("an old shared checkout PR cannot claim unrelated native sessions after a restart", () => {
+  const repo = "acme/app";
+  const rows = ["codex:a", "claude:b", "codex:c"].map((key, i) => ({
+    key, repo, prRefs: [], lastActivityAt: "2026-11-01T03:00:00Z", agentStatus: "idle",
+    ...(i === 2 ? { prRefs: ["acme/app#87"] } : {})
+  }));
+  const supervisor = {
+    allDiscoveredThreads: new Map(rows.map(t => [t.key, t])),
+    sessionIndex: { listSessionsSync: () => rows.map(t => ({
+      key: t.key, repo, prRefs: ["acme/app#87"], transcriptPath: "/local/" + t.key,
+      transcriptExcerpt: t.key === "claude:b" ? "I opened https://github.com/acme/app/pull/87" : "No issue here"
+    })) }
+  };
+  const listed = buildSessionLifecycleAudit(supervisor, { now: NOW }).sessions;
+  const unrelated = listed.find(s => s.key === "codex:a");
+  assert.equal(unrelated.prRef, null);
+  assert.notEqual(unrelated.lifecycleStatus, "ready_to_archive");
+  const owners = matchSessionsForPr({ ref: "acme/app#87", repo, number: 87 }, buildSessionJoinMaps(supervisor, { now: NOW }));
+  assert.deepEqual(owners.map(t => t.key).sort(), ["claude:b", "codex:c"]);
+  assert.equal(listed.find(s => s.key === "claude:b").prRef, "acme/app#87");
+});
 
 function tmpDir(prefix) {
   return fs.mkdtempSync(path.join(os.tmpdir(), prefix));

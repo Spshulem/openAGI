@@ -191,6 +191,19 @@ function extractPrRefsFromText(text) {
   return [...found].slice(0, 10);
 }
 
+// A disk index can retain a checkout's previous PR long after the native
+// reader has stopped associating it with this session. Index-only history
+// still works; a current native read needs corroboration for extra refs.
+export function indexedPrEvidence(row, source) {
+  const refs = Array.isArray(row?.prRefs) ? row.prRefs : [];
+  if (!refs.length || !row.transcriptPath || !/^(codex|claude):/.test(row.key)
+      || !Array.isArray(source?.prRefs)) return { refs, uncertain: false };
+  const evidence = new Set([...source.prRefs, source.pr?.ref,
+    ...extractPrRefsFromText(row.transcriptExcerpt)].filter(Boolean).map(ref => String(ref).toLowerCase()));
+  const supported = refs.filter(ref => evidence.has(String(ref).toLowerCase()));
+  return { refs: supported, uncertain: supported.length !== refs.length };
+}
+
 function extractDeliverables(thread, { cards = [], transcriptExcerpt = "" } = {}) {
   const deliverables = [];
   const seen = new Set();
