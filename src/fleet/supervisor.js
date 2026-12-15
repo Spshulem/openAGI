@@ -10840,7 +10840,7 @@ Command preview: ${card.command ?? "(not supplied)"}`,
       if (!thread?.key || thread.excluded || thread.archived) continue;
       if (thread.watchOnly || thread.meta?.watchOnly) continue;
       const existingContract = this.goalContracts.get(thread.key);
-      const indexedSession = !existingContract || existingContract.missingOwnerGoal || isServiceTurn(existingContract.goal)
+      const indexedSession = !existingContract || existingContract.missingOwnerGoal || isTrivialFollowup(existingContract.goal)
         ? resolveIndexedSession(thread.key) : null;
       const fallbackPrRef = itemPr?.ref ?? thread.prRefs?.[0] ?? existingContract?.prRef ?? indexedSession?.prRefs?.[0] ?? null;
       const activeGoal = (() => {
@@ -16305,7 +16305,7 @@ Command preview: ${card.command ?? "(not supplied)"}`,
         for (const { thread } of items) {
           if (!thread?.key) continue;
           const existing = this.goalContracts.get(thread.key);
-          if (existing && !existing.missingOwnerGoal && !isServiceTurn(existing.goal)) continue;
+          if (existing && !existing.missingOwnerGoal && !isTrivialFollowup(existing.goal)) continue;
           try {
             const rec = typeof idxStore.getSessionSync === "function"
               ? idxStore.getSessionSync(thread.key)
@@ -16324,7 +16324,7 @@ Command preview: ${card.command ?? "(not supplied)"}`,
             || thread.agentStatus === "running" || !thread.meta?.ownerHistoryTruncated
             || !thread.meta?.initialOwnerPrompt || this._scopeAttempts.get(thread.key) === thread.meta.scopeThroughSeq) continue;
           const old = this.goalContracts.get(thread.key);
-          if (old && !old.ownerHistoryUnverified && !old.missingOwnerGoal && !isServiceTurn(old.rawGoal || old.goal)) continue;
+          if (old && !old.ownerHistoryUnverified && !old.missingOwnerGoal && !isTrivialFollowup(old.rawGoal || old.goal)) continue;
           this._scopeAttempts.set(thread.key, thread.meta.scopeThroughSeq);
           if (this._scopeAttempts.size > 5000) this._scopeAttempts.delete(this._scopeAttempts.keys().next().value);
           await recoverOwnerHistory(scopeStore, thread);

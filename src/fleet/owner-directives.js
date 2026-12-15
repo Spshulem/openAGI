@@ -139,11 +139,8 @@ function validScope(scope) {
 
 // De-duplicate by source event order, not the time a scan replayed it. There
 // is no TTL on a hold or on its reopen marker; pruning either can resurrect it.
-export class OwnerDirectiveStore {
-  constructor({ dir }) {
-    ensureDir(dir);
-    this.file = path.join(dir, "owner-directives.json");
-    const raw = readJsonFile(this.file, null);
+export class OwnerDirectiveIndex {
+  constructor(raw) {
     this.rows = new Map();
     this.sourceReceipts = new Set((Array.isArray(raw?.sources) ? raw.sources : []).filter(id => /^[a-f0-9]{16}$/.test(id)));
     for (const row of Array.isArray(raw?.rows) ? raw.rows : []) {
@@ -155,35 +152,6 @@ export class OwnerDirectiveStore {
         this.rows.set(key, values);
       }
     }
-  }
-
-  record(events) {
-    let next = this.rows;
-    const accepted = [];
-    const sourceReceipts = new Set();
-    for (const { kind, scope, at, source } of events) {
-      if (!TYPES.has(kind) || !validScope(scope) || !Number.isFinite(at) || typeof source !== "string" || !source) continue;
-      const key = `${scope.type}:${scope.key}`;
-      const values = next.get(key) ?? {};
-      const sourceHash = shortHash(source);
-      if (this.sourceReceipts.has(sourceHash)) continue;
-      sourceReceipts.add(sourceHash);
-      if (values[kind] && values[kind].at >= at) continue;
-      if (next === this.rows) next = new Map(this.rows);
-      const aliases = scope.type === "thread"
-        ? distinct((Array.isArray(scope.aliases) ? scope.aliases : []).filter(key => THREAD.test(key))).slice(0, 16)
-        : [];
-      const row = { kind, scope: { type: scope.type, key: scope.key, ...(aliases.length ? { aliases } : {}) }, at, source: sourceHash };
-      next.set(key, { ...values, [kind]: row });
-      accepted.push(row);
-    }
-    if (sourceReceipts.size) {
-      const sources = new Set([...this.sourceReceipts, ...sourceReceipts]);
-      writeJsonAtomic(this.file, { version: 1, rows: [...next.values()].flatMap(Object.values), sources: [...sources] });
-      this.rows = next;
-      this.sourceReceipts = sources;
-    }
-    return accepted;
   }
 
   matching(target = {}, { aliases = [], organization = null, queuedAt = null } = {}) {
@@ -229,6 +197,44 @@ export class OwnerDirectiveStore {
       }
     }
     return out.sort((a, b) => b.at - a.at);
+  }
+}
+
+export class OwnerDirectiveStore extends OwnerDirectiveIndex {
+  constructor({ dir }) {
+    ensureDir(dir);
+    const file = path.join(dir, "owner-directives.json");
+    super(readJsonFile(file, null));
+    this.file = file;
+  }
+
+  record(events) {
+    let next = this.rows;
+    const accepted = [];
+    const sourceReceipts = new Set();
+    for (const { kind, scope, at, source } of events) {
+      if (!TYPES.has(kind) || !validScope(scope) || !Number.isFinite(at) || typeof source !== "string" || !source) continue;
+      const key = `${scope.type}:${scope.key}`;
+      const values = next.get(key) ?? {};
+      const sourceHash = shortHash(source);
+      if (this.sourceReceipts.has(sourceHash)) continue;
+      sourceReceipts.add(sourceHash);
+      if (values[kind] && values[kind].at >= at) continue;
+      if (next === this.rows) next = new Map(this.rows);
+      const aliases = scope.type === "thread"
+        ? distinct((Array.isArray(scope.aliases) ? scope.aliases : []).filter(key => THREAD.test(key))).slice(0, 16)
+        : [];
+      const row = { kind, scope: { type: scope.type, key: scope.key, ...(aliases.length ? { aliases } : {}) }, at, source: sourceHash };
+      next.set(key, { ...values, [kind]: row });
+      accepted.push(row);
+    }
+    if (sourceReceipts.size) {
+      const sources = new Set([...this.sourceReceipts, ...sourceReceipts]);
+      writeJsonAtomic(this.file, { version: 1, rows: [...next.values()].flatMap(Object.values), sources: [...sources] });
+      this.rows = next;
+      this.sourceReceipts = sources;
+    }
+    return accepted;
   }
 }
 

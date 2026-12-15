@@ -1,5 +1,6 @@
 import fs from "node:fs";
 import { isInternalCheckpoint } from "./decision-context.js";
+import { OwnerDirectiveIndex } from "./owner-directives.js";
 import { observedWorkSession, workCheckDue } from "./work-check.js";
 import { createHash } from "node:crypto";
 import path from "node:path";
@@ -194,6 +195,43 @@ function followUpCheck(fleet, activeWork, now, graceMs) {
     unobservedWatches: sample(unobserved), unverifiedFollowUpNotices: sample(unverifiedNotices) };
 }
 
+// A successful scan can describe lost supervision. Counts only: a stopped
+// session may be a predecessor or already shipped, never a retry instruction.
+function recoveryCoverage(fleet, work, requests, goals, directives, now) {
+  const snap = fleet?.snapshot;
+  const index = new OwnerDirectiveIndex(directives);
+  const tracked = new Set(list(fleet?.followThroughWatches)
+    .filter(row => row?.status === "watching").map(row => row.threadKey));
+  const excluded = new Set();
+  for (const item of list(work?.items)) {
+    const key = item?.owner?.threadKey;
+    if (!key) continue;
+    if (["paused", "snoozed"].includes(item.state)) excluded.add(key);
+    if (!item.archivedAt && !item.outcomeVerified && ["active", "blocked"].includes(item.state)
+      && Number.isFinite(ms(item.nextCheckAt))) tracked.add(key);
+  }
+  const coverage = {
+    mode: ["observe", "propose", "auto"].includes(snap?.mode) ? snap.mode : "unknown",
+    stopped: 0, infrastructure: 0, withoutFollowUp: 0, mergedWithoutFollowUp: 0,
+    projectsWithGoals: list(fleet?.organization?.projects).filter(p => typeof p?.goal === "string" && p.goal.trim()).length,
+    capturedRequests: Object.keys(requests?.captured ?? {}).length
+  };
+  for (const row of list(snap?.threads)) {
+    const key = row?.key;
+    if (!["stopped", "infra-blocked"].includes(row?.state) || !observedWorkSession(snap, key)
+      || row.archived || row.excluded || row.muted || row.watchOnly || row.watch?.group === "quiet"
+      || excluded.has(key) || ms(fleet.muted?.[key]) > now || goals?.contracts?.[key]?.ownerStoppedContinuation
+      || index.matching(row, { organization: fleet.organization }).length) continue;
+    if (row.state === "stopped") coverage.stopped++;
+    else coverage.infrastructure++;
+    if (!tracked.has(key)) {
+      coverage.withoutFollowUp++;
+      if (row.pr?.state === "MERGED") coverage.mergedWithoutFollowUp++;
+    }
+  }
+  return coverage;
+}
+
 function queueCheck(fleet, handoffs, tasks, now) {
   const projectMismatches = list(fleet?.queuedOwnerMessages)
     .filter(row => row?.projectReviewRequired === true)
@@ -276,6 +314,9 @@ export function collectAccountability(dataDir, { scope = "all", now = Date.now()
   const handoffs = fleetSide ? read(["fleet", "handoffs.json"], withArray("entries")) : {};
   const activeWork = fleetSide ? read(["fleet", "active-work.json"], withArray("rechecks")) : {};
   const requests = read(["fleet", "requests-ledger.json"], v => validRecord(v?.captured));
+  const goals = fleetSide ? read(["fleet", "goal-contracts.json"], v => validRecord(v?.contracts)) : {};
+  const directives = fleetSide ? read(["fleet", "owner-directives.json"], withArray("rows")) : {};
+  const coverage = fleetSide ? recoveryCoverage(fleet.value, activeWork.value, requests.value, goals.value, directives.value, now) : null;
   const tasks = hubSide ? read(["tasks", "snapshot.json"], withArray("tasks")) : {};
   const cron = hubSide ? read(["cron", "jobs.json"], withArray("jobs")) : {};
   const outreach = hubSide && list(cron.value?.jobs).some((job) => list(job?.accountabilityRuns).some((r) => r?.outreachId))
@@ -294,10 +335,13 @@ export function collectAccountability(dataDir, { scope = "all", now = Date.now()
   const today = new Date(now);
   const dailyDate = new Date(today.getFullYear(), today.getMonth(), today.getDate() - 1);
   const briefs = hubSide ? briefCheck(cron, outreach, today, now) : null;
-  const evidenceProblems = Object.entries({ fleet, pulse, handoffs, activeWork, requests, tasks, cron, outreach })
+  const evidenceProblems = Object.entries({ fleet, pulse, handoffs, activeWork, requests, goals, directives, tasks, cron, outreach })
     .filter(([, r]) => ["invalid", "unreadable"].includes(r.state)).map(([name, r]) => ({ name, status: r.state }));
   if (tasks.state === "missing" && fs.existsSync(path.join(dataDir, "tasks", "agent.jsonl"))) evidenceProblems.push({ name: "tasks", status: "snapshot_missing" });
   const findings = [
+    ...(coverage?.withoutFollowUp ? ["interruptedWithoutFollowUp"] : []),
+    ...(coverage?.withoutFollowUp && !coverage.projectsWithGoals ? ["noProjectGoalsObserved"] : []),
+    ...(hubSide && coverage?.withoutFollowUp && !coverage.capturedRequests ? ["noOwnerRequestsObserved"] : []),
     ...(scan && !["fresh"].includes(scan.snapshot.status) && scan.supervisor.status !== "starting" ? [`snapshot:${scan.snapshot.status}`] : []),
     ...(scan && !["running", "starting"].includes(scan.supervisor.status) ? [`supervisor:${scan.supervisor.status}`] : []),
     ...Object.entries({ ...followUps, ...queues }).filter(([, v]) => v.count).map(([name]) => name),
@@ -306,7 +350,7 @@ export function collectAccountability(dataDir, { scope = "all", now = Date.now()
   ];
   return {
     report: { version: 1, observedAt: iso(now), day: dateKey(today), scope, status: findings.length ? "attention" : "healthy",
-      scan: scan ? { snapshot: scan.snapshot, supervisor: scan.supervisor } : null, followUps, queues, briefs, evidenceProblems, findings },
+      scan: scan ? { snapshot: scan.snapshot, supervisor: scan.supervisor } : null, coverage, followUps, queues, briefs, evidenceProblems, findings },
     recovery: scan?.recoverable
       ? { snapshotAt: scan.snapshot.at, watchKeys: list(fleet.value?.followThroughWatches).filter((row) => row?.status === "watching").map((row) => id(row.threadKey)).filter(Boolean) }
       : null,

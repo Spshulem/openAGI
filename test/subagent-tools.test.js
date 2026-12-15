@@ -39,6 +39,37 @@ test("explicit subagent tasks return findings, enforce read-only tools and preve
   assert.deepEqual(f.captured.context.__allowedTools, ["web_search"]);
   assert.equal(f.captured.context.__subagentDepth, 1);
 });
+test("committee reserves both isolated seats, rejects overflow and returns partial evidence", async () => {
+  const f = fixture();
+  const pending = [];
+  f.runtime.agentHost.handleMessage = (message, options) => new Promise(resolve => {
+    pending.push({ message, options, resolve });
+  });
+  const ask = () => f.registry.invoke("run_subagent", { committee: true, task: "Which dependency failed?" });
+  const panel = ask();
+  assert.equal(pending.length, 2);
+  const [a, b] = pending;
+  assert.notEqual(a.message.sessionId, b.message.sessionId);
+  for (const { message, options } of pending) {
+    assert.equal(message.routeTo, false);
+    assert.equal(options.isolatedContext, true);
+    assert.deepEqual(options.toolAllowlist, []);
+    assert.equal(options.subagentDepth, 1);
+  }
+  assert.equal((await ask()).ok, false);
+  assert.equal(pending.length, 2);
+  a.resolve({ reply: "Cache stamp is stale" });
+  b.resolve({ reply: "Unfinished", stoppedAtProviderFailure: true });
+  const { result } = await panel;
+  assert.equal(result.complete, false);
+  assert.equal(result.reviews[0].reply, "Cache stamp is stale");
+  assert.equal(result.reviews[1].status, "failed");
+  assert.equal(result.reviews[1].reply, undefined);
+  const second = ask();
+  pending.slice(2).forEach(r => r.resolve({ reply: "Evidence checked" }));
+  assert.equal((await second).result.complete, true);
+});
+
 test("subagents cannot expand parent scope, choose mutating tools, or accept unbounded tasks", async () => {
   const f = fixture();
   for (const [args, context] of [[{ task: "read", tools: ["send_message"] }, {}], [{ task: "read", tools: ["web_search"] }, { __allowedTools: [] }], [{ task: "nested" }, { __subagentDepth: 1 }], [{ task: "x".repeat(4001) }, {}]]) assert.equal((await f.registry.invoke("run_subagent", args, context)).ok, false);

@@ -124,7 +124,7 @@ test("dashboard plugins opt in independently, persist and leave Supervisor data 
   assert.equal(scans, 0, "reading plugin data does not trigger a scan");
 });
 
-test("all four workflows run by name without taking additional model tool slots", async () => {
+test("coordination workflows run by name without taking additional model tool slots", async () => {
   const runtime = {
     dataDir: process.env.OPENAGI_DATA_DIR,
     tools: new ToolRegistry(),
@@ -135,7 +135,8 @@ test("all four workflows run by name without taking additional model tool slots"
     runtime,
     dirs: [fileURLToPath(new URL("../examples/skills/", import.meta.url))]
   });
-  const names = ["openagi-handoff", "openagi-background-agent", "openagi-supervisor-triage", "openagi-advisor"];
+  const names = ["openagi-handoff", "openagi-background-agent", "openagi-supervisor-triage", "openagi-advisor",
+    "openagi-committee", "openagi-relay", "openagi-operations", "openagi-recovery", "openagi-help", "openagi-plugin"];
   const visibleOnDashboard = runtime.skills.list().map(skill => skill.name);
   const availableToAgent = await runtime.tools.invoke("list_skills", {});
   assert.equal(availableToAgent.ok, true);

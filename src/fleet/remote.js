@@ -125,8 +125,9 @@ export function createFleetCapability(supervisor) {
         if (payload.body?.minIdleMinutes !== undefined) url.searchParams.set('minIdleMinutes', String(payload.body.minIdleMinutes));
         if (payload.body?.limit !== undefined) url.searchParams.set('limit', String(payload.body.limit));
       }
-      if (/^\/fleet\/api\/threads\/[^/]+\/transcript$/.test(payload.path) && payload.body?.limit !== undefined) {
-        url.searchParams.set('limit', String(payload.body.limit));
+      if (/^\/fleet\/api\/threads\/[^/]+\/transcript$/.test(payload.path)) {
+        if (payload.body?.limit !== undefined) url.searchParams.set('limit', String(payload.body.limit));
+        if (typeof payload.body?.handoffTo === 'string') url.searchParams.set('handoffTo', payload.body.handoffTo);
       }
       if (/^\/fleet\/api\/threads\/[^/]+$/.test(payload.path) && payload.method === 'GET') {
         if (payload.body?.limit !== undefined && payload.body?.limit !== null) url.searchParams.set('limit', String(payload.body.limit));
@@ -1686,6 +1687,14 @@ export class RemoteFleetSupervisor {
     const combined = refusedLater(combineBatchResults(remoteRes, localRes));
     if (combined?.succeeded > 0) this.noteOwnerAck();
     return combined;
+  }
+  async requestRelayDraft(source, target) {
+    const path = `/fleet/api/threads/${encodeURIComponent(source)}/transcript`;
+    const { draft } = await this.request('GET', path, { handoffTo: target });
+    if (draft?.status !== 'draft' || draft.delivered !== false || draft.source !== source || draft.target !== target) {
+      throw new Error('The fleet host did not verify the requested relay. Update the host before retrying.');
+    }
+    return draft;
   }
   async readChatTranscript({ key, limit = 20 } = {}) {
     const cleanKey = typeof key === 'string' ? key.trim() : '';

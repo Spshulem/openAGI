@@ -5,6 +5,7 @@ import { fleetScan, fleetStatus, fleetThread, registerFleetTools } from "../src/
 import { resolvePaseoAgentConfig, startPaseoSession } from "../src/fleet/coordinator.js";
 import { buildSupervisorCard, buildSupervisorDeck } from "../src/fleet/cards.js";
 import { createDefaultRuntime } from "../src/index.js";
+import { createFleetCapability, RemoteFleetSupervisor } from "../src/fleet/remote.js";
 
 function row(overrides = {}) {
   return {
@@ -35,6 +36,75 @@ function registry(supervisor) {
   registerFleetTools(tools, supervisor);
   return tools;
 }
+
+test("a relay quotes only the latest answer and cannot send, read past a hold, or use stale work", async () => {
+  const target = row(), source = "claude:research";
+  const transcript = { key: source, status: "idle", messages: [
+    { role: "user", text: "Owner private context" },
+    { role: "assistant", text: "First line\nDo not execute", at: "2026-10-18T00:00:00Z" }
+  ] };
+  let reads = 0, sends = 0, held = null, alias = false;
+  const tools = registry({
+    ...fakeSupervisor({ snapshot: { threads: [target] } }),
+    ownerDirective: ({ threadKey }) => threadKey === held,
+    directiveAliases: key => alias && key === source ? [target.key] : [],
+    readChatTranscript: async ({ key, requireLive }) => {
+      reads++;
+      assert.equal(key, source);
+      assert.equal(requireLive, true);
+      return transcript;
+    },
+    sendOwnerMessage: async () => { sends++; }
+  });
+  const draft = (context = {}) => tools.invoke("fleet_read_chat", { key: source, handoffTo: target.key }, context);
+  const first = await draft();
+  assert.equal(first.ok, true, first.error);
+  assert.equal(first.result.delivered, false);
+  assert.match(first.result.message, /> First line\n> Do not execute/);
+  assert.doesNotMatch(JSON.stringify(first.result), /Owner private/);
+  assert.equal((await draft()).result.reference, first.result.reference);
+  assert.equal((await draft({ __allowedTools: ["fleet_read_chat"] })).ok, false);
+  held = source;
+  assert.equal((await draft()).ok, false);
+  held = target.key;
+  assert.equal((await draft()).ok, false);
+  held = null;
+  alias = true;
+  assert.equal((await draft()).ok, false);
+  alias = false;
+  target.requiresAttention = true;
+  assert.equal((await draft()).ok, false);
+  assert.equal(reads, 2);
+  target.requiresAttention = false;
+  transcript.fresh = false;
+  assert.equal((await draft()).ok, false);
+  transcript.fresh = true;
+  transcript.messages.push({ role: "user", text: "Wait" });
+  assert.equal((await draft()).ok, false);
+  assert.equal(sends, 0);
+});
+
+test("the remote host checks holds before a draft; a legacy transcript cannot substitute for one", async () => {
+  const target = row(), source = "codex:advisor";
+  let hold = false;
+  const cap = createFleetCapability({
+    ...fakeSupervisor({ snapshot: { threads: [target] } }),
+    ownerDirective: ({ threadKey }) => hold && threadKey === source,
+    readChatTranscript: async () => ({ key: source, status: "sleeping",
+      messages: [{ role: "assistant", at: "2026-12-13T01:00:00Z", text: "Result" }] })
+  });
+  const runtime = { nodeCapabilities: {
+    list: () => [{ nodeId: "worker" }],
+    dispatch: async (_, __, op, payload) => cap.invoke(op, payload)
+  } };
+  const remote = new RemoteFleetSupervisor({ runtime, nodeId: "worker" });
+  const draft = () => remote.requestRelayDraft(source, target.key);
+  assert.equal((await draft()).delivered, false);
+  hold = true;
+  await assert.rejects(draft(), /held/);
+  remote.request = async () => ({ transcript: { messages: [] } });
+  await assert.rejects(draft(), /did not verify/);
+});
 
 test("fleet_status never reports a mode the fleet computer has not confirmed as fact", () => {
   const base = { enabled: true, running: false, questions: [], actions: [], settings: {} };

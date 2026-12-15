@@ -43,8 +43,7 @@ import { createCodingRoute } from "./coding/routes.js";
 import { CODING_IMPORT_CAPABILITY_ID, createCodingImportCapability } from "./coding/remote-import.js";
 import { createCodexWriterLockReader } from "./coding/importers/codex.js";
 import { readLiveClaudePeers } from "./coding/importers/claude.js";
-import { runImport as runCodingImport, shouldAutoImportHistory } from "./coding/importers/index.js";
-import { batchPaseoTakeover } from "./coding/takeover.js";
+import { syncCodingHistory, shouldAutoImportHistory } from "./coding/importers/index.js";
 import { readExhaustedLoadBalancerProviders } from "./fleet/lb-status.js";
 import { CODING_DIFF_CAPABILITY_ID, createCodingDiffCapability } from "./coding/git-diff.js";
 import { WriterLeaseManager } from "./coding/leases.js";
@@ -6243,7 +6242,6 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
               }
             };
             let deltaSyncInFlight = false;
-            let lastDeltaSyncMs = Date.now() - 15 * 60_000;
             const runPaseoDeltaSync = async () => {
               if (closing || deltaSyncInFlight) return;
               const activeSources = deltaSources.filter(sourceRootPresent);
@@ -6251,36 +6249,14 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
               const storeNow = runtime.getCodingStore?.();
               if (!storeNow) return;
               deltaSyncInFlight = true;
-              const sinceIso = new Date(Math.max(0, lastDeltaSyncMs - 5 * 60_000)).toISOString();
-              const startedMs = Date.now();
               try {
-                const localId = localIdentity?.nodeId ?? "local";
-                const job = await runCodingImport({
-                  store: storeNow,
-                  hostNodeId: localId,
-                  sources: activeSources,
-                  selection: { since: sinceIso, includeArchived: false, includeSubagents: false }
+                // History sync never transfers execution or schedule ownership.
+                await syncCodingHistory({
+                  store: storeNow, hostNodeId: localIdentity?.nodeId ?? "local", sources: activeSources
                 });
-                lastDeltaSyncMs = startedMs;
-                if (activeSources.includes("paseo") && (job?.counts?.newChats ?? 0) > 0) {
-                  const hasTransferred = storeNow.listChats?.({ includeArchived: true, limit: 500 })
-                    ?.some((c) => c?.executionState === "direct_owned" && c?.executionBinding?.transferredFrom === "paseo");
-                  if (hasTransferred) {
-                    batchPaseoTakeover({
-                      store: storeNow,
-                      directRunner: getCodingDirectRunner(),
-                      chatQueue: getCodingChatQueue(),
-                      fleetSupervisor: runtime.fleetSupervisor ?? null,
-                      paseoHome: paseoHomeDir,
-                      cronJobsPath: path.join(dataDir, "cron", "jobs.json"),
-                      hostNodeId: localId,
-                      localHostNodeId: localId,
-                      includeSchedules: false,
-                      enableDirectRunner: true
-                    });
-                  }
-                }
-              } catch { /* non-fatal background sync */ } finally {
+              } catch (error) {
+                if (error?.code !== "import_busy") console.warn("[openagi] coding history sync failed; retrying from the previous checkpoint");
+              } finally {
                 deltaSyncInFlight = false;
               }
             };

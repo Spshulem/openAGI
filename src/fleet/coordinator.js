@@ -916,6 +916,8 @@ export async function readChatTranscript(supervisor, { key, limit = 20, requireL
             wakeable: !agent.archivedAt,
             live: true,
             fresh: true,
+            requiresAttention: agent.requiresAttention === true,
+            pendingProviderHandoff: Boolean(agent.pendingProviderHandoff),
             pendingCard: freshThread.meta?.pendingCard ?? null,
             pendingPermission: freshThread.meta?.pendingPermission ?? null,
             messageCount: messages.length,
@@ -947,6 +949,7 @@ export async function readChatTranscript(supervisor, { key, limit = 20, requireL
     if (thread) mergeDiscoveredIntoKnown(supervisor, thread);
   }
   if (!thread) {
+    if (requireLive) throw new Error("No current session status available for this transcript.");
     const conv = await supervisor?.threadConversation?.(cleanKey);
     if (!conv) throw new Error(`No session found with key "${clampText(cleanKey, 120)}". Call fleet_workspaces or fleet_search first.`);
     return {
@@ -979,6 +982,12 @@ export async function readChatTranscript(supervisor, { key, limit = 20, requireL
     prRefs: thread.prRefs ?? [],
     cwd: thread.meta?.paseoCwd ?? thread.cwd ?? null,
     status: normalizeSessionState(thread),
+    ...(requireLive ? {
+      requiresAttention: Boolean(thread.requiresAttention || thread.meta?.blockedOnOwner),
+      pendingPermission: Boolean(thread.meta?.pendingPermission),
+      pendingCard: Boolean(thread.meta?.pendingCard),
+      pendingProviderHandoff: Boolean(thread.meta?.pendingProviderHandoff)
+    } : {}),
     wakeable: !isThreadArchived(thread),
     ...(paseoLiveFallback ? { live: false, fresh: false } : {}),
     messageCount: messages.length,
