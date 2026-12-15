@@ -2502,6 +2502,7 @@ export function registerCoreTools(registry, runtime) {
           const existing = openGoalContinuations(runtime.tasks, { activeWorkId: args.id })[0] ?? null;
           if (existing) {
             const sourceMeta = { ...(existing.sourceMeta ?? {}), cursor: args.cursor ?? verdict?.item?.cursor ?? null };
+            delete sourceMeta.verificationHold;
             if (sourceMeta.blockedReason === "Awaiting outcome verification") delete sourceMeta.blockedReason;
             delete sourceMeta.agentStall;
             runtime.tasks.update(existing.id, {
@@ -2843,9 +2844,11 @@ function openGoalContinuations(tasks, { activeWorkId = null, goalId = null } = {
 function holdGoalContinuations(tasks, link) {
   for (const task of openGoalContinuations(tasks, link)) {
     if (task.source !== "goal-ledger") continue;
+    const sourceMeta = { ...(task.sourceMeta ?? {}), verificationHold: true };
+    if (!sourceMeta.blockedReason) sourceMeta.blockedReason = "Awaiting outcome verification";
     tasks.update(task.id, {
       ...(task.status === "pending" ? { status: "blocked" } : {}),
-      sourceMeta: { ...(task.sourceMeta ?? {}), blockedReason: "Awaiting outcome verification" }
+      sourceMeta
     });
   }
 }
@@ -2854,6 +2857,7 @@ function resumeGoalContinuations(tasks, link, { description = null, cursor = nul
   for (const task of openGoalContinuations(tasks, link)) {
     if (task.source !== "goal-ledger") continue;
     const sourceMeta = { ...(task.sourceMeta ?? {}) };
+    delete sourceMeta.verificationHold;
     if (sourceMeta.blockedReason === "Awaiting outcome verification") delete sourceMeta.blockedReason;
     delete sourceMeta.agentStall;
     tasks.update(task.id, {

@@ -498,7 +498,7 @@ export class TaskStore {
     const candidates = [...this.tasks.values()]
       .filter((t) => t.queue === "agent")
       .filter((t) => t.status === "pending")
-      .filter((t) => !t.sourceMeta?.blockedReason)
+      .filter((t) => !t.sourceMeta?.blockedReason && !t.sourceMeta?.verificationHold)
       .filter((t) => !openDrafts.has(t.id))
       .filter((t) => this._leaseAttempts(t) < this.maxAttempts)
       .filter((t) => !this._leaseIsLive(t, now));
@@ -632,7 +632,7 @@ export class TaskStore {
       }
       if (task.status !== "in_progress") continue;
       if (leaseExpired) {
-        if (task.sourceMeta?.blockedReason) {
+        if (task.sourceMeta?.verificationHold) {
           const meta = { ...(task.sourceMeta ?? {}) };
           delete meta.agentLease;
           meta.agentReconcile = { from: task.status, reason: "verification-hold-expired", at: new Date(now).toISOString() };
@@ -647,7 +647,7 @@ export class TaskStore {
       // No valid reservation + long dead: recover abandoned work. Preserve
       // recorded attempts; only pre-lease tasks get a fresh attempt budget.
       if (staleUnreserved) {
-        if (task.sourceMeta?.blockedReason) {
+        if (task.sourceMeta?.verificationHold) {
           const meta = { ...(task.sourceMeta ?? {}) };
           delete meta.agentLease;
           meta.agentReconcile = { from: task.status, reason: "verification-hold-stale", at: new Date(now).toISOString() };

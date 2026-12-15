@@ -474,6 +474,8 @@ test("GoalContract drives store_submission pipelines (BB Recorder TestFlight, De
     assert.equal(requiresRecordingProof(textOnly.lastUserText), false);
     assert.equal(evaluateGoalCompletion(deriveGoalContract(textOnly), textOnly).verdict, "verified_done");
   }
+  assert.equal(requiresRecordingProof("Summarize the screen recording API."), false);
+  assert.equal(requiresRecordingProof(slides.lastUserText), true);
 
   // 3. Defense Chronicles screenshots & build ready -> Hard Red Line owner store_submit gate (never silently submits publicly)!
   const defReady = {

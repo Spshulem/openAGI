@@ -11455,13 +11455,14 @@ Command preview: ${card.command ?? "(not supplied)"}`,
       if (!verify && !(item.blocker && (urgent || item.owner?.kind === "human" || requiresRecordingProof(
         [item.goal, item.acceptanceCriteria, item.doneCriteria].join("\n")
       )))) continue;
-      const threadKey = item.owner?.threadKey;
-      if (this.ownerDirective(item) || (threadKey && (this.store.mutedUntil(threadKey)
-        || this.goalContracts.get(threadKey)?.ownerStoppedContinuation))) continue;
       const body = item.blocker || "Batch checks finished. The requested outcome has not been verified.";
       const next = item.blocker ? item.nextAction : "Verify the result: " + (item.acceptanceCriteria || item.doneCriteria || item.goal);
       const key = "work-blocker:" + item.id + ":" + shortHash(JSON.stringify([item.goal, body, item.acceptanceCriteria]));
       wanted.add(key);
+      const threadKey = item.owner?.threadKey;
+      if (this.ownerDirective(item) || (threadKey && (this.store.mutedUntil(threadKey)
+        || this.goalContracts.get(threadKey)?.ownerStoppedContinuation))) continue;
+      if (questions.some(q => q.dedupeKey === key && q.status === "snoozed")) continue;
       if (item.dismissedBlocker === key || questions.some(q => q.dedupeKey === key && ["dismissed", "answered"].includes(q.status))) continue;
       this.store.upsertQuestion({
         dedupeKey: key, kind: "work-blocker", playbook: "active-work",

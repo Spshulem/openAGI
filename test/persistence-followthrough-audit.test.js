@@ -664,6 +664,7 @@ for (const fleet of [true, false]) {
       tasks.update(claimed.id, { status: "blocked", sourceMeta: { ...tasks.get(claimed.id).sourceMeta, blockedReason: "Owner hold" } });
       await verify(1);
       assert.equal(tasks.agentPickNext(), null);
+      assert.equal(tasks.get(claimed.id).sourceMeta.blockedReason, "Owner hold");
     });
   });
 }

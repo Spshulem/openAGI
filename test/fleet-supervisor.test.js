@@ -109,6 +109,11 @@ test("an urgent blocked outcome stays in Projects and Needs You across a closed 
   assert.equal(supervisor.getState().activeSummary.needsYou, 1);
   supervisor.snoozeQuestion(qid, new Date(now + 3600000).toISOString());
   assert.equal(visible(supervisor).length, 0);
+  supervisor.muteThread("codex:old", { hours: 1 });
+  supervisor.syncWorkBlockers();
+  assert.equal(supervisor.store.question(qid).status, "open");
+  assert.equal(supervisor.store.question(qid).snoozedUntil, new Date(now + 3600000).toISOString());
+  supervisor.unmuteThread("codex:old");
   now += 22 * 86400000;
   const restarted = new FleetSupervisor({ dataDir, config: supervisor.config, deps: supervisor.deps });
   await restarted.tick();

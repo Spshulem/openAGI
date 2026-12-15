@@ -20,7 +20,8 @@ export function requiresRecordingProof(scope) {
   return clauses.some(clause => {
     const text = clause.trim();
     if (!text || /^(?:do not|don't|don’t|never|no|without)\b/i.test(text)) return false;
-    return /\b(?:demo (?:video|recording)|video demo|screen recording|narrated (?:demo|video|walkthrough|recording))\b|\b(?:record|capture|film|create|make)\b[^\n.!?]{0,100}\b(?:demo|walkthrough|video|screencast)\b/i.test(text);
+    return /\b(?:record|capture|film|create|make|produce|upload|host|share)\b[^\n.!?]{0,100}\b(?:demo|walkthrough|video|screencast|recording)\b/i.test(text)
+      || /\b(?:need(?:s)?|require(?:d|s)?|deliverable|one)\b[^\n.!?]{0,80}\bnarrated (?:demo|video|walkthrough|recording)\b/i.test(text);
   });
 }
 export const THREAD_KEY_PATTERN = new RegExp(`^(?:${THREAD_KIND_PATTERN}):[A-Za-z0-9_.-]{1,120}$`);
