@@ -499,13 +499,19 @@ struct SupervisorWorkspaceView: View {
   }
 
   private var liveCodexModelOptions: [MacModelOption] {
+    if let ids = supervisor.catalogModels["openai"] {
+      return ids.map { MacModelOption(id: $0, label: MacModelOption.displayName(for: $0)) }
+    }
     let live = liveLoadBalancerOptions(for: ["codex", "openai", "codex-cli"])
-    return live.isEmpty ? MacModelOption.curatedOpenAI : live
+    return live
   }
 
   private var liveClaudeModelOptions: [MacModelOption] {
+    if let ids = supervisor.catalogModels["anthropic"] {
+      return ids.map { MacModelOption(id: $0, label: MacModelOption.displayName(for: $0)) }
+    }
     let live = liveLoadBalancerOptions(for: ["claude", "anthropic", "claude-cli"])
-    return live.isEmpty ? MacModelOption.curatedClaude : live
+    return live
   }
 
   @State private var inspectorSelection: WorkspaceInspectorSelection? = nil
@@ -3473,7 +3479,7 @@ struct SupervisorWorkspaceView: View {
   private func cliModelChoices(
     _ provider: String, title: String, field: String, choices: [CLIModelChoice], fallbackModel: String
   ) -> some View {
-    let preferred = supervisor.activeProvider == provider ? supervisor.activeModelId ?? fallbackModel : fallbackModel
+    let preferred = fallbackModel
     let options = choices.contains { $0.id == preferred } ? choices
       : [CLIModelChoice(id: preferred, label: ["default", "auto"].contains(preferred) ? "CLI default" : preferred)] + choices
     ForEach(options) { option in
@@ -3481,7 +3487,7 @@ struct SupervisorWorkspaceView: View {
         Task { await supervisor.selectModelPreference(preference: provider, modelField: field, modelId: option.id) }
       } label: {
         let label = "\(title) · \(option.label)"
-        if supervisor.activeProvider == provider && supervisor.activeModelId == option.id {
+        if supervisor.activeProvider == provider && preferred == option.id {
           Label(label, systemImage: "checkmark")
         } else {
           Text(label)
@@ -3492,6 +3498,11 @@ struct SupervisorWorkspaceView: View {
 
   @ViewBuilder
   private var supervisorModelMenuContent: some View {
+    if let issue = infraStore.loadBalancer?.catalogIssue {
+      Text(issue == "authorization" ? "Model list rejected · Check proxy sign-in" : "Load balancer model list unavailable")
+    } else if infraStore.loadBalancerError != nil {
+      Text("Load balancer unavailable · Check the fleet computer")
+    }
     Section("Subscriptions & CLI ($0 API)") {
       if supervisor.claudeCliAvailable {
         cliModelChoices("claude-cli", title: "Claude Code", field: "claudeCliModel",
@@ -3545,7 +3556,18 @@ struct SupervisorWorkspaceView: View {
       }
     }
 
-    Section("OpenAI API") {
+    Button("Refresh models") {
+      Task { await supervisor.refreshModelSettings(forceCatalog: true) }
+    }
+    ForEach(supervisor.catalogIssues.keys.sorted(), id: \.self) { key in
+      Text(supervisor.catalogIssues[key] == "authorization" ? "\(key) · Check hub credentials" : "\(key) · Couldn’t load models")
+    }
+    if !supervisor.antigravityModels.isEmpty {
+      Section("Antigravity · local agents") {
+        ForEach(supervisor.antigravityModels) { choice in Text(choice.label) }
+      }
+    }
+    Section(supervisor.catalogSources["openai"] == "proxy" ? "Codex · load balancer" : "OpenAI API") {
       ForEach(liveCodexModelOptions) { option in
         Button {
           Task { await supervisor.selectOpenAIModel(option.id) }
@@ -3559,7 +3581,7 @@ struct SupervisorWorkspaceView: View {
       }
     }
     if supervisor.anthropicConfigured || !liveClaudeModelOptions.isEmpty {
-      Section("Claude API") {
+      Section(supervisor.catalogSources["anthropic"] == "proxy" ? "Claude · load balancer" : "Claude API") {
         ForEach(liveClaudeModelOptions) { option in
           Button {
             Task {
@@ -5617,13 +5639,11 @@ struct SupervisorWorkspaceView: View {
   ) -> some View {
     let isUpdating = fleet.sessionSettingsUpdating.contains(threadKey)
     let modelChoices: [FleetSessionSettingOption] = {
-      var merged = (settings?.availableModels ?? []).filter(\.selectable).map {
+      let merged = (settings?.availableModels ?? []).filter(\.selectable).map {
         FleetSessionSettingOption(id: $0.id, label: $0.label)
       }
-      let live = liveCodexModelOptions + liveClaudeModelOptions
-      for option in live where !merged.contains(where: { $0.id.caseInsensitiveCompare(option.id) == .orderedSame }) {
-        merged.append(FleetSessionSettingOption(id: option.id, label: option.label))
-      }
+      // This session may be on a different worker or subscription. The
+      // Supervisor's own proxy models aren't valid alternatives here.
       var fallback = merged
       if let cur = settings?.model, !cur.isEmpty, !fallback.contains(where: { $0.id == cur }) {
         fallback.insert(FleetSessionSettingOption(id: cur, label: MacModelOption.displayName(for: cur)), at: 0)
@@ -5848,7 +5868,7 @@ struct SupervisorWorkspaceView: View {
     collapsed.reserveCapacity(rawMessages.count)
 
     for msg in rawMessages {
-      let (senderNote, body) = cleanChatMessageText(msg.text)
+      let (senderNote, body) = cleanChatMessageText(msg.isOwner ? (ScheduledMessageDisplay.label(msg.text) ?? msg.text) : msg.text)
       guard !body.isEmpty else { continue }
 
       let candidate = PreparedAgentChatMessage(
@@ -6900,7 +6920,7 @@ struct SupervisorWorkspaceView: View {
   }
 
   private func userBubbleRow(_ msg: SyncedSupervisorMessage, threadIndex: SupervisorThreadIndex) -> some View {
-    let messagePreview = Self.compactReplyPreview(msg.text)
+    let messagePreview = Self.compactReplyPreview(ScheduledMessageDisplay.label(msg.text) ?? msg.text)
     let isReply = msg.replyToMessageId != nil || msg.replyToText != nil
     let quotedSnippet = isReply ? (threadIndex.quotedPreview(for: msg) ?? msg.replyToText) : nil
     let parentRootId = isReply ? (threadIndex.parentThreadRootId(for: msg) ?? msg.threadRootId ?? msg.replyToMessageId ?? msg.id) : nil
@@ -6935,7 +6955,7 @@ struct SupervisorWorkspaceView: View {
           }
         }
       }
-      Text(msg.text)
+      Text(ScheduledMessageDisplay.label(msg.text) ?? msg.text)
         .font(WorkspaceTheme.Typography.chatBody)
         .foregroundStyle(WorkspaceTheme.ink)
         .textSelection(.enabled)
@@ -7337,7 +7357,7 @@ struct SupervisorWorkspaceView: View {
                           .foregroundStyle(appearance.muted)
                       }
                       if msg.role == "user" {
-                        Text(msg.text)
+                        Text(ScheduledMessageDisplay.label(msg.text) ?? msg.text)
                           .font(WorkspaceTheme.Typography.chatBody)
                           .foregroundStyle(WorkspaceTheme.ink)
                           .textSelection(.enabled)

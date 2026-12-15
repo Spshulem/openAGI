@@ -282,14 +282,19 @@ export function claudeCliStatus({ env = process.env, homeDir = os.homedir(), fs:
 // Claude Code's onboarding markers are useful for legacy CLI providers, but
 // they do not prove a current subscription (in particular on macOS Keychain).
 const claudePlanChecks = new Map();
+function claudePlanEnv(options) {
+  const child = buildCliChildEnv({ ...options, kind: "claude" });
+  delete child.ANTHROPIC_AUTH_TOKEN;
+  delete child.ANTHROPIC_BASE_URL;
+  return child;
+}
+
 export async function verifyClaudePlanStatus({ env = process.env, homeDir = os.homedir(), fresh = false } = {}) {
   const bin = findCliBinary("claude", { env, homeDir });
   const configDir = env.CLAUDE_CONFIG_DIR?.trim() || null;
   const key = JSON.stringify([bin, homeDir, configDir]);
   const status = signedIn => ({ installed: Boolean(bin), available: signedIn, signedIn });
-  const base = env.ANTHROPIC_BASE_URL?.trim().replace(/\/+$/, "");
-  if (!bin || (base && !["https://api.anthropic.com", "https://api.anthropic.com/v1"].includes(base))
-    || env.ANTHROPIC_AUTH_TOKEN?.trim()) return status(false);
+  if (!bin) return status(false);
   let entry = claudePlanChecks.get(key);
   if (!entry) {
     entry = { signedIn: false, expires: 0 };
@@ -298,7 +303,7 @@ export async function verifyClaudePlanStatus({ env = process.env, homeDir = os.h
   if (!entry.pending && (fresh || Date.now() >= entry.expires)) {
     entry.pending = defaultRunCli(bin, ["auth", "status", "--json"], {
       cwd: os.tmpdir(), timeoutMs: 2500,
-      env: buildCliChildEnv({ env, homeDir, kind: "claude", binPath: bin })
+      env: claudePlanEnv({ env, homeDir, binPath: bin })
     }).then(result => {
       const auth = parseJsonCandidate(result.stdout);
       return result.code === 0 && auth?.loggedIn === true &&
@@ -699,6 +704,9 @@ function buildCliFailureError({ provider, label, res, parsedResult = null }) {
   if (provider === "codex-cli" && /usage_limit_reached|(?:hit|reached|exceeded) (?:your |the )?(?:codex |plan )?usage limit|individual quota reached|quota_exceeded/i.test(detail)) {
     err.code = "codex-plan-limit";
   }
+  if (provider === "claude-cli" && /usage_limit_reached|(?:hit|reached|exceeded) (?:your |the )?(?:claude |plan )?(?:usage |session |weekly )?limit|(?:session|weekly|subscription) limit (?:reached|exceeded)/i.test(detail)) {
+    err.code = "claude-plan-limit";
+  }
   err.provider = provider;
   err.openagiProvider = provider;
   if (Number.isFinite(status)) err.status = status;
@@ -1030,7 +1038,9 @@ export class ClaudeCliProvider {
 
   async generate(args = {}) {
     const bin = this.resolveBinary();
-    if (!bin) throw new Error("Claude Code CLI ('claude') was not found on this host.");
+    if (!bin) throw Object.assign(new Error("Claude Code CLI ('claude') was not found on this host."), {
+      code: "CLI_NOT_INSTALLED", provider: this.name
+    });
     if (this.planOnly && !(await verifyClaudePlanStatus({ env: this.env, homeDir: this.homeDir, fresh: true })).available) {
       throw Object.assign(new Error("Run 'claude auth login' with your Claude account on the OpenAGI hub."), {
         code: "claude-login-required", provider: this.name
@@ -1094,7 +1104,7 @@ export class ClaudeCliProvider {
         try {
           res = await this.run(bin, cliArgs, {
             cwd: os.tmpdir(),
-            env: buildCliChildEnv({ env: this.env, homeDir: this.homeDir, kind: "claude", binPath: bin }),
+            env: (this.planOnly ? claudePlanEnv : buildCliChildEnv)({ env: this.env, homeDir: this.homeDir, kind: "claude", binPath: bin }),
             timeoutMs,
             input: `${userPrompt}${attachmentNote}`,
             signal

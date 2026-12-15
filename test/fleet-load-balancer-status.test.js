@@ -9,6 +9,7 @@ import {
   collectLoadBalancerStatus
 } from "../src/fleet/lb-status.js";
 import { createFleetRoute } from "../src/fleet/routes.js";
+import { RemoteFleetSupervisor } from "../src/fleet/remote.js";
 import { isMainDataRoute } from "../src/main-data-router.js";
 import { isMobileRouteAllowed } from "../src/mobile-node.js";
 
@@ -439,6 +440,67 @@ test("collectLoadBalancerStatus degrades gracefully on an empty host without cli
     assert.equal(p.nextResetAt, null);
     assert.equal(p.status, "unknown");
   }
+});
+
+test("changing the pool token never reuses a different account's cached models", async t => {
+  const homeDir = makeTempHome(t);
+  writeJson(path.join(homeDir, ".config/cliproxy-native/auth/codex-test.json"), { type: "codex", disabled: false });
+  const seen = [];
+  const read = (key, status, forceRefresh = false) => collectLoadBalancerStatus({
+    homeDir, env: { OPENAI_BASE_URL: "http://127.0.0.1:8318/v1", CODEX_LB_API_KEY: key, PATH: "" },
+    listProcesses: async () => ({}), forceRefresh,
+    fetchImpl: async (url, options) => {
+      seen.push([url, options.headers.Authorization, options.redirect]);
+      return { ok: status === 200, status, json: async () => ({ data: [{id:"gpt-6.3-astra"}] }) };
+    }
+  });
+  const codex = s => s.providers.find(p => p.id === "codex");
+  assert.deepEqual(codex(await read("first-token", 200)).models, ["gpt-6.3-astra"]);
+  const denied = await read("second-token", 401);
+  assert.equal(denied.catalogIssue, "authorization");
+  assert.equal(codex(denied).activeAccounts, 1);
+  assert.equal(codex(denied).status, "unknown");
+  assert.deepEqual(codex(denied).models, []);
+  assert.doesNotMatch(JSON.stringify(denied), /first-token|second-token/);
+  assert.deepEqual(seen[1], ["http://127.0.0.1:8318/v1/models", "Bearer second-token", "error"]);
+  assert.equal((await read("first-token", 403, true)).catalogIssue, "authorization");
+  assert.equal((await read("first-token", 503, true)).catalogIssue, "unavailable");
+  assert.equal(codex(await read("first-token", 200, true)).status, "healthy");
+});
+
+test("an offline fleet computer cannot be replaced by another host's pool or session pages", async () => {
+  const calls = [];
+  const supervisor = new RemoteFleetSupervisor({ nodeId: "selected", runtime: { nodeCapabilities: {
+    list: () => [{ nodeId: "other" }],
+    dispatch: async (id, cap, op, payload) => {
+      calls.push([id, payload.path, payload.lightweight]);
+      if (id === "selected") throw new Error("selected node is not connected");
+      return { lightweight: true, response: { status: 200, body: { providers: [], sessions: [] } } };
+    }
+  } } });
+  const endpoint = "/fleet/api/load-balancer";
+  const route = createFleetRoute({ supervisor });
+  const result = await route("GET", endpoint, new URL(endpoint, "http://localhost"), async () => ({}));
+  assert.equal(result.status, 503);
+  assert.match(result.body.error, /fleet computer/);
+  await assert.rejects(supervisor.getSessionLifecycleAudit({offset: 200}));
+  assert.deepEqual(calls, [["selected", endpoint, true], ["selected", "/fleet/api/sessions/lifecycle", true]]);
+});
+
+test("a delayed remote model response cannot restore a pool after a failed refresh", async () => {
+  const supervisor = new RemoteFleetSupervisor({ nodeId: "selected", runtime: {} });
+  const slow = Promise.withResolvers();
+  let calls = 0;
+  supervisor.request = async () => {
+    if (++calls === 1) return slow.promise;
+    if (calls === 2) throw new Error("unavailable");
+    return { providers: [], catalogIssue: "authorization" };
+  };
+  const before = supervisor.loadBalancer();
+  await assert.rejects(supervisor.loadBalancer({ forceRefresh: true }), /unavailable/);
+  slow.resolve({ providers: [{ models: ["stale"] }] });
+  await before;
+  assert.equal((await supervisor.loadBalancer()).catalogIssue, "authorization");
 });
 
 test("GET /fleet/api/load-balancer works through fleet routes, main-data-router, and mobile-node allowlist", async (t) => {

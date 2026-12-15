@@ -1555,7 +1555,7 @@ private struct MessageBubbleRow: View {
     }
 
     private var userCard: some View {
-        let fullText = cleanedText
+        let fullText = ScheduledMessageDisplay.label(message.text) ?? cleanedText
         let isCollapsible = ChatMessageDisplay.shouldCollapseUserMessage(fullText)
         let isCollapsed = isCollapsible && !isExpanded
         let shownText = isCollapsed ? ChatMessageDisplay.collapsedPreview(fullText) : fullText

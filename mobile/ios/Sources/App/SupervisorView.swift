@@ -41,6 +41,7 @@ struct SupervisorView: View {
     @State private var state: FleetState?
     @State private var walkthrough: SupervisorWalkthrough?
     @State private var modelSettings: ModelSettings?
+    @State private var chatCatalog: ModelSettings?
     @State private var loadBalancerStatus: LoadBalancerStatus?
     @State private var isSwitchingModel = false
     @State private var loadError: DaemonError?
@@ -2108,10 +2109,13 @@ struct SupervisorView: View {
             }
             .task {
                 // Refresh on return from Model & Keys, including a changed provider.
-                if let settings = try? await model.client.modelSettings(), !isSwitchingModel {
+                async let pool = try? model.client.fetchLoadBalancerStatus(forceRefresh: true)
+                chatCatalog = try? await model.client.modelSettings(catalog: true)
+                if let settings = chatCatalog, !isSwitchingModel {
                     modelSettings = settings
                     await model.refreshSupervisorReasoningEffort()
                 }
+                loadBalancerStatus = await pool
             }
         }
     }
@@ -2123,31 +2127,8 @@ struct SupervisorView: View {
             } label: {
                 modelMenuRow("Automatic (hub routing)", selected: modelSettings?.preference == "auto")
             }
-            if modelSettings?.providers.claudeCli?.available == true {
-                Section("Claude subscription") {
-                    Button {
-                        Task { await selectModelPreference(preference: "claude-cli") }
-                    } label: {
-                        modelMenuRow("Claude Account (Pass-Through)", selected: modelSettings?.active.provider == "claude-cli" && modelSettings?.active.model == nil)
-                    }
-                }
-            }
-            if modelSettings?.providers.codexCli?.available == true {
-                Section("Codex subscription") {
-                    Button {
-                        Task { await selectModelPreference(preference: "codex-cli") }
-                    } label: {
-                        modelMenuRow("Codex default", selected: modelSettings?.active.provider == "codex-cli" && modelSettings?.active.model == nil)
-                    }
-                    if let manual = modelSettings?.providers.codexCli?.model?.trimmingCharacters(in: .whitespacesAndNewlines), !manual.isEmpty, manual != "auto" {
-                        Button {
-                            Task { await selectModelPreference(preference: "codex-cli", codexCliModel: manual) }
-                        } label: {
-                            modelMenuRow(LiveModelCatalog.label(for: manual), selected: modelSettings?.active.provider == "codex-cli" && modelSettings?.active.model == manual)
-                        }
-                    }
-                }
-            }
+            subscriptionModels((chatCatalog ?? modelSettings)?.providers.claudeCli, codex: false)
+            subscriptionModels((chatCatalog ?? modelSettings)?.providers.codexCli, codex: true)
             if modelSettings?.providers.chatgpt?.signedIn == true {
                 Button {
                     Task { await selectModelPreference(preference: "chatgpt") }
@@ -2155,26 +2136,12 @@ struct SupervisorView: View {
                     modelMenuRow("ChatGPT Plan", selected: modelSettings?.active.provider == "chatgpt")
                 }
             }
-            if modelSettings?.providers.openai.configured == true {
-                Section("OpenAI API") {
-                    ForEach(["gpt-6.2-sol", "gpt-6.1-sol", "gpt-6-luna"], id: \.self) { mId in
-                        Button {
-                            Task { await selectModelPreference(preference: "openai", openaiModel: mId) }
-                        } label: {
-                            modelMenuRow(mId, selected: modelSettings?.active.provider == "openai" && modelSettings?.active.model == mId)
-                        }
-                    }
-                }
+            if chatCatalog == nil {
+                Text("Couldn’t refresh models. Check the hub connection.")
             }
-            if modelSettings?.providers.anthropic.configured == true {
-                Section("Claude API") {
-                    ForEach([("claude-sonnet-5-5", "Claude Sonnet 5.5"), ("claude-opus-5-5", "Claude Opus 5.5")], id: \.0) { mId, label in
-                        Button {
-                            Task { await selectModelPreference(preference: "anthropic", anthropicModel: mId) }
-                        } label: {
-                            modelMenuRow(label, selected: modelSettings?.active.provider == "anthropic" && modelSettings?.active.model == mId)
-                        }
-                    }
+            if let local = chatCatalog?.providers.antigravityCli, local.available {
+                Section("Antigravity · local agents") {
+                    ForEach(local.models) { choice in Text(choice.label ?? choice.id) }
                 }
             }
             liveModelMenuSection(pool: "claude", title: "Claude · load balancer")
@@ -2195,15 +2162,44 @@ struct SupervisorView: View {
     }
 
     @ViewBuilder
+    private func subscriptionModels(_ cli: ModelSettings.CliProvider?, codex: Bool) -> some View {
+        if let cli, cli.available {
+            let provider = codex ? "codex-cli" : "claude-cli"
+            let defaultID = codex ? "auto" : "default"
+            let choices = cli.choices(defaultID: defaultID, defaultLabel: codex ? "Codex default" : "Claude Code default")
+            Section(codex ? "Codex subscription" : "Claude subscription") {
+                ForEach(choices) { choice in
+                    Button {
+                        Task { await selectModelPreference(
+                            preference: provider,
+                            claudeCliModel: codex ? nil : choice.id,
+                            codexCliModel: codex ? choice.id : nil
+                        ) }
+                    } label: {
+                        modelMenuRow(choice.label ?? LiveModelCatalog.label(for: choice.id),
+                                     selected: modelSettings?.active.provider == provider && (cli.model ?? defaultID) == choice.id)
+                    }
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
     private func liveModelMenuSection(pool: String, title: String) -> some View {
-        if let livePool = LiveModelCatalog.pool(in: loadBalancerStatus, for: pool) {
-            let models = LiveModelCatalog.models(in: loadBalancerStatus, for: pool)
-            Section(title) {
+        let account = pool == "codex" ? chatCatalog?.providers.openai : chatCatalog?.providers.anthropic
+        let models = LiveModelCatalog.choices(account, in: loadBalancerStatus, pool: pool)
+        let issue = account?.source == nil ? loadBalancerStatus?.catalogIssue : account?.issue
+        if let issue {
+            Text(issue == "authorization" ? "\(pool.capitalized) · Check hub credentials" : "\(pool.capitalized) · Couldn’t load models")
+        }
+        if !models.isEmpty {
+            Section(account?.source == "api" ? (pool == "codex" ? "OpenAI API" : "Claude API") : title) {
                 ForEach(models, id: \.self) { modelID in
-                    if let update = LiveModelCatalog.settingsUpdate(for: modelID, pool: pool) {
+                    if let update = LiveModelCatalog.settingsUpdate(for: modelID, pool: pool, source: account?.source) {
                         Button {
                             Task { await selectModelPreference(
                                 preference: update.preference ?? "auto",
+                                modelSource: update.modelSource,
                                 anthropicModel: update.anthropicModel,
                                 openaiModel: update.openaiModel
                             ) }
@@ -2215,9 +2211,6 @@ struct SupervisorView: View {
                         }
                     }
                 }
-                Text("Live from the paired OpenAGI load balancer · \(livePool.activeAccounts)/\(livePool.totalAccounts) accounts")
-                    .font(.caption)
-                    .foregroundStyle(Theme.muted)
             }
         }
     }
@@ -2722,9 +2715,8 @@ struct SupervisorView: View {
         if let updatedModels = await freshModelSettings {
             modelSettings = updatedModels
         }
-        if let updatedLoadBalancer = await freshLoadBalancer {
-            loadBalancerStatus = updatedLoadBalancer
-        }
+        let updatedLoadBalancer = await freshLoadBalancer
+        if sequence >= applied { loadBalancerStatus = updatedLoadBalancer }
         if let updatedHierarchy = await freshHierarchy {
             model.latestFleetHierarchy = updatedHierarchy
         }
@@ -2775,6 +2767,7 @@ struct SupervisorView: View {
 
     private func selectModelPreference(
         preference: String,
+        modelSource: String? = nil,
         anthropicModel: String? = nil,
         openaiModel: String? = nil,
         claudeCliModel: String? = nil,
@@ -2785,6 +2778,7 @@ struct SupervisorView: View {
         defer { isSwitchingModel = false }
         let update = ModelSettingsUpdate(
             preference: preference,
+            modelSource: modelSource,
             anthropicModel: anthropicModel,
             openaiModel: openaiModel,
             claudeCliModel: claudeCliModel,
@@ -2795,6 +2789,10 @@ struct SupervisorView: View {
             modelSettings = saved
             guard preference == "auto" || saved.active.provider == preference else {
                 showToast("The hub couldn’t switch providers. Check Model settings.", isError: true)
+                return
+            }
+            if let requested = update.unconfirmedSelection(in: saved) {
+                showToast("The hub didn’t confirm \(requested). Check Model settings.", isError: true)
                 return
             }
             statusNote = nil

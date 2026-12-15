@@ -1283,6 +1283,10 @@ function evaluateLifecycle({
     stage = "moving_forward";
     status = "moving_forward";
     statusReason = "Linked PR merged — requested outcome still needs verification";
+  } else if (!handoffConfirmed && FAILED_HANDOFF_RE.test(effectiveReplyText)) {
+    stage = "moving_forward";
+    status = "retrying";
+    statusReason = clampText(`Handoff failed — needs retry after checking delivery. ${summarizeReply(effectiveReplyText)}`, 160);
   } else if (entry.ownerConfirmedAfter) {
     stage = "moving_forward";
     status = handoffConfirmed ? "moving_forward" : "retrying";

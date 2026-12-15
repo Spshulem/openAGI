@@ -2956,6 +2956,7 @@ public struct LoadBalancerConsumer: Decodable, Sendable, Equatable, Identifiable
 }
 
 public struct LoadBalancerStatus: Decodable, Sendable, Equatable {
+    public var catalogIssue: String?
     public var ok: Bool
     public var checkedAt: String?
     public var proxyBaseUrl: String?
@@ -2966,7 +2967,7 @@ public struct LoadBalancerStatus: Decodable, Sendable, Equatable {
     public var topConsumers: [LoadBalancerConsumer]
 
     private enum CodingKeys: String, CodingKey {
-        case ok, checkedAt, proxyBaseUrl, smartModelRouting, subagentModel
+        case ok, checkedAt, proxyBaseUrl, smartModelRouting, subagentModel, catalogIssue
         case activeProcesses, providers, topConsumers
     }
 
@@ -2995,6 +2996,7 @@ public struct LoadBalancerStatus: Decodable, Sendable, Equatable {
         ok = c.lenient(Bool.self, .ok) ?? true
         checkedAt = c.lenient(String.self, .checkedAt)
         proxyBaseUrl = c.lenient(String.self, .proxyBaseUrl)
+        catalogIssue = c.lenient(String.self, .catalogIssue)
         smartModelRouting = c.lenient(Bool.self, .smartModelRouting)
         subagentModel = c.lenient(String.self, .subagentModel)
         activeProcesses = c.lenient(LoadBalancerActiveProcesses.self, .activeProcesses)

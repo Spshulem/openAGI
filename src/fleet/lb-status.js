@@ -11,7 +11,7 @@ import path from "node:path";
 import readline from "node:readline";
 import { promisify } from "node:util";
 import { clampText, redactSecrets, toIso } from "./contracts.js";
-import { clearProxyHealthCache, probeProxyAvailableProviders } from "./proxy-health.js";
+import { clearProxyHealthCache, probeProxyAvailableProviders, proxyCacheKey } from "./proxy-health.js";
 
 const execFileAsync = promisify(execFile);
 
@@ -936,7 +936,7 @@ export async function collectLoadBalancerStatus({
   listProcesses = null
 } = {}) {
   const smartModelRouting = resolveSmartModelRouting(preferences);
-  const cacheKey = `${homeDir}|${env?.ANTHROPIC_BASE_URL ?? ""}|${env?.OPENAI_BASE_URL ?? ""}`;
+  const cacheKey = `${homeDir}|${proxyCacheKey(env)}`;
   const cached = fullStatusCache.get(cacheKey);
   if (!forceRefresh && cached && now >= cached.at && (now - cached.at) < FULL_CACHE_TTL_MS) {
     return {
@@ -1010,7 +1010,7 @@ export async function collectLoadBalancerStatus({
       availableModels,
       models,
       nextResetAt,
-      status,
+      status: proxyHealth.catalogIssue && status === "healthy" ? "unknown" : status,
       accounts
     };
   });
@@ -1019,6 +1019,7 @@ export async function collectLoadBalancerStatus({
     ok: true,
     checkedAt: new Date(now).toISOString(),
     proxyBaseUrl: proxyHealth?.baseUrl ?? null,
+    ...(proxyHealth.catalogIssue ? { catalogIssue: proxyHealth.catalogIssue } : {}),
     smartModelRouting,
     subagentModel,
     activeProcesses,

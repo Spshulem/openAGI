@@ -26,7 +26,7 @@ import { resolveDataDir } from "../src/data-dir.js";
 import {
   resolveTarget, resolveUpdateTarget, CliClient, runDoctor, writeNodeConfig, normalizeBase,
   authorizeWorkerProxy, reconnectWorker, readNodeConfig, revokeAndClearNodeConfig, restartLocalDaemon, createRefreshingNodeClientProvider,
-  readProviderState, useCliProvider
+  readProviderState, useCliProvider, usesMacAppListener
 } from "../src/cli-client.js";
 import { pinnedRemoteOrigin } from "../src/node-control.js";
 import { buildPairingUrl, assertPhoneReachable } from "../src/pair-phone.js";
@@ -43,6 +43,8 @@ function parseArgs(argv) {
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
     if (a === "--json") flags.json = true;
+    else if (a === "--live") flags.live = true;
+    else if (a === "--use-proxy") flags.useProxy = argv[++i] ?? "";
     else if (a === "--remote") flags.remote = argv[++i];
     else if (a === "--token") flags.token = argv[++i];
     else if (a === "--host") flags.host = argv[++i];
@@ -74,8 +76,27 @@ function parseArgs(argv) {
 }
 
 function makeClient(flags) {
+  if (flags.port !== undefined) process.env.PORT = lifecyclePort(flags);
   const target = resolveTarget({ remote: flags.remote, token: flags.token });
   return { client: new CliClient(target), target };
+}
+
+function workspaceClient(flags, { workerInventory = false } = {}) {
+  const { target, client } = makeClient(flags);
+  if (target.source !== "node.json" || !target.nodeId) return { client, source: target.source, origin: target.url };
+  // Leave the upstream grant on the desktop daemon. It already proxies
+  // fleet queries to the paired hub and enforces the caller's access.
+  const pairing = readNodeConfig();
+  if (pairing?.workerOnly === true) {
+    if (!workerInventory || !pairing.workerOnlyEnforced) throw new Error("Worker-only pairing. Use the main’s owner client for chat settings and coding history.");
+    const local = resolveUpdateTarget();
+    if (!local.token) throw new Error("Local worker authentication is unavailable.");
+    return { client: new CliClient(local), worker: true, source: "local worker inventory", origin: local.url };
+  }
+  if (!pairing?.ownerProxyToken) throw new Error("The paired device lacks workspace access. Check openagi reconnect on this device.");
+  const local = resolveUpdateTarget();
+  if (!local.token) throw new Error("Local owner authentication is unavailable.");
+  return { client: new CliClient(local), source: "paired main via local daemon", origin: target.url };
 }
 
 async function cmdServe(flags, onReady) {
@@ -106,7 +127,7 @@ function cmdInstall(action, args) {
 // checkout's .env to build a URL.
 function lifecyclePort(flags) {
   let configured;
-  if (flags.port === undefined && process.env.PORT === undefined) {
+  if (flags.port === undefined && process.env.PORT === undefined && !usesMacAppListener(resolveDataDir())) {
     try {
       const line = readFileSync(path.join(resolveDataDir(), ".env"), "utf8")
         .split(/\r?\n/).find(raw => /^\s*PORT\s*=/.test(raw));
@@ -173,7 +194,8 @@ function cmdSupervise(positional, flags) {
   if (positional.length || Object.keys(flags).some(key => !["port", "open"].includes(key))) {
     throw new Error("Usage: openagi supervise [--port PORT] [--open]");
   }
-  const url = `http://127.0.0.1:${lifecyclePort(flags)}/fleet`;
+  process.env.PORT = lifecyclePort(flags);
+  const url = resolveUpdateTarget().url + "/fleet";
   console.log(url);
   return flags.open ? openSupervisor(url) : 0;
 }
@@ -232,8 +254,24 @@ async function cmdStatus(flags) {
   const tasks = await client.tasks();
   if (tasks.ok) {
     const s = tasks.json?.stats?.user ?? {};
-    console.log(`  tasks:      ${s.pending ?? 0} pending · ${s.total ?? 0} total`);
+    console.log(`  user tasks: ${s.pending ?? 0} pending · ${s.total ?? 0} total`);
   }
+  try {
+    const workspace = workspaceClient(flags, { workerInventory: true });
+    if (workspace.worker) console.log("  Fleet scope: local worker inventory");
+    const [fleet, work] = await Promise.all([
+      workspace.client.request("GET", "/fleet/api/state"),
+      workspace.client.request("GET", "/fleet/api/active-work?limit=1")
+    ]);
+    if (fleet.ok && fleet.json?.mode) {
+      const data = fleet.json;
+      console.log(`  Supervisor: ${data.enabled ? data.mode : "disabled"} · last scan ${data.lastTickAt ?? "unknown"}`);
+    } else console.log("  Supervisor: unavailable");
+    if (work.ok && work.json?.counts) {
+      const counts = work.json.counts;
+      console.log(`  tracked:    ${counts.totalTracked} · ${counts.blocked} blocked · ${counts.orphanPrs} PRs without an owner`);
+    }
+  } catch { console.log("  Supervisor: workspace access unavailable"); }
   return 0;
 }
 
@@ -725,6 +763,19 @@ async function cmdTick(flags) {
 // Show the model tiering plan: base model + which jobs run on cheaper tiers,
 // with recommendations for what to set. Reads the same env the daemon uses.
 async function cmdModels(flags) {
+  if (flags.live || flags.useProxy !== undefined) {
+    const { client, origin, worker } = workspaceClient(flags, { workerInventory: flags.useProxy === undefined });
+    const { liveModels } = await import("../src/cli-client.js");
+    const report = await liveModels(client, flags.useProxy, { worker });
+    if (flags.json) console.log(JSON.stringify({ origin, ...report }));
+    else {
+      console.log(origin + " · " + report.active.provider + " · " + (report.active.model || "default"));
+      for (const { provider, source, models, issue } of report.catalogs) {
+        console.log(provider + " (" + source + "): " + (issue || models.join(", ") || "no advertised models"));
+      }
+    }
+    return 0;
+  }
   const { loadBootEnv } = await import("../src/boot.js");
   loadBootEnv();
   const { createModelProvider, renderModelPlan } = await import("../src/index.js");
@@ -756,6 +807,10 @@ ${c(BOLD, "Run the main (the brain — holds all integrations):")}
 ${c(BOLD, "Use it (local, or a remote main):")}
   openagi chat [message]      send a message; interactive REPL if no message
   openagi status              health, provider, memory, task counts
+  openagi sessions [query] [--limit N] [--json]
+                              list Supervisor sessions, newest first
+  openagi coding list [query] [--limit N] [--json]
+                              list imported and native coding chats
   openagi doctor              diagnose setup/connection and print fixes
   openagi setup               print the dashboard/setup URL + token
   openagi provider            which model is active; is Claude Code / Codex
@@ -774,6 +829,8 @@ ${c(BOLD, "Use it (local, or a remote main):")}
                               from the snapshot (backs up first)
   openagi tick                fire a scheduler tick
   openagi models              show the model tiering plan + savings tips
+  openagi models --live       list the serving hub's current models
+  openagi models --use-proxy ID  set and verify an advertised pool model
 
 ${c(BOLD, "Turn this device into a node of a remote main:")}
   OPENAGI_REMOTE_TOKEN=… openagi pair <https-main-url>
@@ -808,8 +865,34 @@ ${c(DIM, "Target precedence: --remote > OPENAGI_REMOTE env > saved pairing > loc
 ${c(DIM, "Update exception: `openagi update` targets this device; pass --remote explicitly to update another main.")}`);
 }
 
+async function cmdSessions(positional, flags, coding = false) {
+  if (positional.some(arg => arg.startsWith("-")) ||
+      Object.keys(flags).some(k => !["limit", "port", "json", "remote", "token"].includes(k))) {
+    throw new Error("Use sessions [query] [--limit N] [--json].");
+  }
+  const limit = Object.hasOwn(flags, "limit") ? Number(flags.limit) : flags.json ? Infinity : 40;
+  if (Object.hasOwn(flags, "limit") && (!Number.isSafeInteger(limit) || limit <= 0)) throw new Error("Expected a positive --limit.");
+  const query = positional.join(" ").trim();
+  if (query.length > 200) throw new Error("Use up to 200 characters to filter sessions.");
+  const { client, source, origin } = workspaceClient(flags, { workerInventory: !coding });
+  const { listSessions } = await import("../src/cli-sessions.js");
+  const result = await listSessions(client, { coding, query, limit });
+  if (flags.json) console.log(JSON.stringify({ origin, source, ...result }));
+  else {
+    console.log(`${result.sessions.length} of ${result.total}${result.capped ? "+" : ""} ${coding ? "coding chats" : "fleet sessions"} · ${source} · ${origin}`);
+    for (const row of result.sessions) {
+      console.log([row.key, row.status, row.provider, row.repo, row.title].filter(Boolean).join("  "));
+    }
+    if (result.total > result.sessions.length) console.log("Use --limit N or --json for more results.");
+    if (result.capped) console.log("The coding endpoint returned its 1,000 chat limit. Use Supervisor sessions for the wider inventory.");
+    if (!result.total) console.log(query ? "No matching sessions." : "This source returned no sessions. Check the daemon and pairing above.");
+  }
+  return 0;
+}
+
 async function cmdCoding(positional, flags) {
   const sub = positional[0];
+  if (sub === "list" || sub === "sessions") return cmdSessions(positional.slice(1), flags, true);
   if (sub === "import") {
     if (positional.length !== 1 || (flags.apply && flags.dryRun) ||
         Object.keys(flags).some(key => !["port", "json", "sources", "dryRun", "apply"].includes(key))) {
@@ -885,6 +968,7 @@ async function main() {
       case "supervise": return cmdSupervise(positional, flags);
       case "chat": return await cmdChat(positional, flags);
       case "status": return await cmdStatus(flags);
+      case "sessions": return await cmdSessions(positional[0] === "list" ? positional.slice(1) : positional, flags);
       case "doctor": return await cmdDoctor(flags);
       case "setup": return await cmdSetup(flags);
       case "provider": return await cmdProvider(positional, flags);
@@ -914,6 +998,6 @@ async function main() {
 }
 
 main().then((code) => {
-  // `serve` keeps the loop alive; everything else exits with its status.
-  if (typeof code === "number" && process.argv[2] !== "serve") process.exit(code);
+  // process.exit() truncates large piped inventories before stdout drains.
+  if (typeof code === "number" && process.argv[2] !== "serve") process.exitCode = code;
 });

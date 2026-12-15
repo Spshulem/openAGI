@@ -30,7 +30,7 @@ enum OwnerRequestFilter: String, CaseIterable, Identifiable, Equatable, Sendable
     switch self {
     case .open: return "All Open"
     case .waitingOnYou: return "Needs You"
-    case .movingForward: return "In Progress"
+    case .movingForward: return "With Supervisor"
     case .done: return "Done"
     }
   }
@@ -786,6 +786,13 @@ private struct OwnerRequestRowCard: View {
     }
     switch req.normalizedStage {
     case "moving_forward":
+      switch req.status?.lowercased() {
+      case "retrying": return ("Handoff unverified", appearance.caution)
+      case "blocked": return ("Blocked", appearance.caution)
+      case "unblocking": return ("Needs follow-up", appearance.caution)
+      default: break
+      }
+      if req.readyToVerify == true { return ("Verify result", appearance.accent) }
       return ("In Progress", appearance.accent)
     default:
       return ("Needs You", appearance.caution)

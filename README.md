@@ -55,6 +55,14 @@ npm ci --ignore-scripts
 npm run serve
 ```
 
+To find existing work from a checkout, run `node bin/openagi.js sessions`
+for the newest Supervisor sessions, or `node bin/openagi.js coding list` for
+imported and native chats. Add a search term, `--limit 100`, or `--json`
+for all matching rows. The output identifies the daemon. These commands
+don't start agents or import history. Run `node scripts/openagi-hub-check.mjs`
+on the affected machine to compare local health, paired hub access, active
+work, recent error codes and available models without printing transcripts.
+
 Windows PowerShell users can use `npm.cmd ci --ignore-scripts` and
 `npm.cmd run serve`. Source/portable users should relaunch after setup asks for
 a restart. See [all install paths, Docker, updates, and troubleshooting](docs/INSTALL.md).
@@ -476,6 +484,10 @@ See `.env.example`. All keys read from `.env` and `~/.openagi/.env` (override th
 You set **one base model** for everything (`OPENAI_MODEL` / `ANTHROPIC_MODEL`). You do **not** need a top model for every internal job — the small, frequent background work (proactive observation, scrutiny judging, memory condensing, session mining, daily recaps) runs fine on a cheaper `mini`/`nano` model, which is where most of the spend hides. Tiering is **opt-in**: until you set a tier, every task stays on the base model.
 
 Run `openagi models` to see the plan — which job runs on which model, why each is safe to shrink, and exactly what to set to start saving.
+
+On a client with owner access, run `openagi models --live` for the serving hub’s current proxy, API and local CLI catalogs. Use `openagi models --use-proxy MODEL_ID` to set the Supervisor default for future turns. This checks the private pool before saving and reads the active provider and model back. It sends no prompt. With enforced worker-only pairing, the read-only commands show the local worker’s inventory. They do not grant access to the main chat setting. Antigravity choices are for agent sessions.
+
+The Supervisor checks whether stalled work should continue before sending a nudge. With a private OpenAI-compatible pool, this check uses the pool’s model list and structured Responses endpoint. A rejected or incomplete answer holds the job. Public Decisions features cannot reuse the private key; they require a separately configured Decisions credential.
 
 | Variable | What it does |
 |---|---|

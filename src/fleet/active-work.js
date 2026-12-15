@@ -1,3 +1,4 @@
+import { decisionsKey } from "../provider-transport.js";
 // Supervisor Active Work / Follow-through (V1):
 // Distinct from sidebar project/theme grouping (FleetStore.organization / getHierarchy)
 // and distinct from Needs You approval cards (FleetStore.questions / cards).
@@ -1659,7 +1660,7 @@ export class ActiveWorkManager {
     let pAccomplished = 0;
     const settings = this.config?.decisions ?? {};
     const env = this.deps?.env ?? process.env ?? {};
-    const apiKey = String(settings.apiKey ?? env.OPENAI_API_KEY ?? "").trim();
+    const apiKey = decisionsKey(settings, env);
     const fetchImpl = this.deps?.decisionsFetch ?? this.deps?.fetchImpl ?? globalThis.fetch;
     // OpenAGI's model budget is spent: no Decisions request (as with it off).
     if (settings.enabled !== false && apiKey && !this.supervisor?.modelBudgetPause?.()) {
@@ -2552,7 +2553,7 @@ export class ActiveWorkManager {
 
     const settings = this.config?.decisions ?? {};
     const env = this.deps?.env ?? process.env ?? {};
-    const apiKey = String(settings.apiKey ?? env.OPENAI_API_KEY ?? "").trim();
+    const apiKey = decisionsKey(settings, env);
     const url = settings.url ?? env.OPENAGI_DECISIONS_URL ?? DEFAULT_DECISIONS_URL;
     const model = settings.model ?? env.OPENAGI_DECISIONS_MODEL ?? DEFAULT_DECISIONS_MODEL;
     const timeoutMs = Number(settings.timeoutMs) > 0 ? Number(settings.timeoutMs) : DEFAULT_DECISIONS_TIMEOUT_MS;

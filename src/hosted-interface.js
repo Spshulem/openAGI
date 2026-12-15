@@ -1,3 +1,5 @@
+import { decisionsKey } from "./provider-transport.js";
+import { scheduledRunLabel } from "./scheduled-message.js";
 import os from "node:os";
 import { LOCAL_FILES_CAPABILITY, createLocalFilesCapability } from "./local-files-capability.js";
 import { renderPhonePairingPage } from "./phone-pairing-page.js";
@@ -95,7 +97,8 @@ import { createCompanionRoutes, connectionsPage } from "./companion-routes.js";
 import { inferToneScore } from "./outcome-store.js";
 import { hasConfiguredModel, isFirstRun, renderWizard, renderAdvancedWizard, saveEnv } from "./setup-wizard.js";
 import { readModelUpgradeCache } from "./model-upgrades.js";
-import { isUnmeteredProxyBaseUrl } from "./model-provider.js";
+import { providerTransport } from "./provider-transport.js";
+import { localModels, providerCatalog } from "./supervisor-catalog.js";
 import {
   NodeRegistry,
   readOrCreateIdentity,
@@ -225,8 +228,6 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
   const modelSettings = () => {
     const active = runtime.agentHost?.modelProvider;
     const inner = unwrapProvider(active);
-    const sharedPrivateProxy = isUnmeteredProxyBaseUrl(process.env.OPENAI_BASE_URL ?? process.env.ANTHROPIC_BASE_URL)
-      && Boolean(String(process.env.ANTHROPIC_AUTH_TOKEN ?? process.env.CODEX_LB_API_KEY ?? "").trim());
     return {
       onboardingPending: !hasConfiguredModel(),
       preference: (process.env.OPENAGI_PROVIDER ?? "auto").toLowerCase(),
@@ -238,8 +239,8 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
         offlineFallback: active?.constructor?.name === "OfflineFallbackProvider"
       },
       providers: {
-        anthropic: { configured: Boolean(process.env.ANTHROPIC_API_KEY), model: process.env.ANTHROPIC_MODEL ?? null },
-        openai: { configured: Boolean(process.env.OPENAI_API_KEY) || sharedPrivateProxy, model: process.env.OPENAI_MODEL ?? null },
+        anthropic: { configured: Boolean(providerTransport("anthropic").apiKey), model: process.env.ANTHROPIC_MODEL ?? null },
+        openai: { configured: Boolean(providerTransport("openai").apiKey), model: process.env.OPENAI_MODEL ?? null },
         onDevice: { available: isMobileProfile() || process.platform === "darwin", connected: Boolean(deviceModelHub.connected && deviceModelHub.info && deviceModelHub.info.model !== "unavailable") },
         local: { configured: Boolean(process.env.OPENAGI_LOCAL_MODEL), model: process.env.OPENAGI_LOCAL_MODEL ?? null, baseUrl: process.env.OPENAGI_LOCAL_BASE_URL ?? "http://localhost:11434/v1" },
         chatgpt: (() => { try { const st = chatgptStatus({ dataDir }); return { signedIn: st.signedIn && st.planEnabled, email: st.email ?? null }; } catch { return { signedIn: false, email: null }; } })(),
@@ -4282,6 +4283,16 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
           if (preference !== undefined && !MODEL_PREFERENCES.includes(preference)) {
             return sendJson(res, 400, { error: "invalid_preference", allowed: MODEL_PREFERENCES });
           }
+          if (body.modelSource !== undefined) {
+            if (!["openai", "anthropic"].includes(preference) ||
+                Object.keys(body).some(k => !["preference", "modelSource", preference + "Model"].includes(k))) {
+              return sendJson(res, 400, { error: "invalid_selection" });
+            }
+            const catalog = await providerCatalog(preference);
+            if (catalog.source !== body.modelSource || !catalog.models.includes(body[preference + "Model"])) {
+              return sendJson(res, 409, { error: "catalog_changed", message: "Refresh models on the hub before switching." });
+            }
+          }
           const fallback = body.apiFallback;
           if (fallback !== undefined) {
             if (!["none", "openai", "anthropic"].includes(fallback) ||
@@ -4339,8 +4350,28 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
           saveEnv({ dataDir, values, clear });
           await rebuildModelProvider();
         }
-        const cli = await setupCliStatus();
         const settings = modelSettings();
+        // Only an explicit catalog refresh launches capability probes. Routine
+        // status polling and key saves must not start CLIs or contact vendors.
+        const discover = method === "GET" && url.searchParams.get("catalog") === "1";
+        const [cli, openai, anthropic, agy] = await Promise.all([
+          setupCliStatus(), discover && providerCatalog("openai"), discover && providerCatalog("anthropic"),
+          discover && localModels("agy")
+        ]);
+        if (discover) {
+          Object.assign(settings.providers.openai, openai);
+          Object.assign(settings.providers.anthropic, anthropic);
+          settings.providers.antigravityCli = { available: !!agy.length, models: agy };
+          await Promise.all(["claude", "codex"].map(async kind => {
+            const status = cli[kind + "Cli"];
+            if (!status.available) return;
+            const live = await localModels(kind, { subscription: true });
+            if (live.length) {
+              const defaults = status.models.filter(m => ["auto", "default"].includes(m.id));
+              status.models = [...new Map([...defaults, ...live].map(m => [m.id, m])).values()];
+            }
+          }));
+        }
         return sendJson(res, 200, { ...settings, providers: { ...settings.providers, ...cli } });
       }
       // Re-run the newer-model check now (same as the daily job).
@@ -6522,7 +6553,7 @@ export function createDefaultParallelClassifier({ runtime = null, env = process.
       return { parallel: false, reason: null };
     }
     const fleetDecisions = runtime?.fleetSupervisor?.config?.decisions ?? null;
-    const apiKey = String(fleetDecisions?.apiKey ?? env?.OPENAI_API_KEY ?? "").trim();
+    const apiKey = decisionsKey(fleetDecisions, env);
     if (!apiKey) {
       return { parallel: false, reason: null };
     }
@@ -9158,6 +9189,7 @@ function renderMessageMedia(msg) {
   return figures.length ? '<div class="md-media-grid">' + figures.join("") + '</div>' : "";
 }
 
+${scheduledRunLabel.toString()}
 function appendMessage(msg, autoscroll = true, { pending = false } = {}) {
   const thread = $("thread");
   if (!thread) return;
@@ -9168,7 +9200,8 @@ function appendMessage(msg, autoscroll = true, { pending = false } = {}) {
     ? "OpenAGI approval"
     : msg.role === "assistant" && msg.metadata?.model ? \`\${msg.metadata.model} · \${msg.metadata.provider ?? ""}\` : msg.role === "user" && /^browser(?:-|$)/.test(msg.from ?? "") ? "You" : msg.from ?? "";
   // Assistant replies render markdown; user messages stay literal.
-  const body = msg.role === "assistant" && !runtimeApproval ? renderMarkdown(msg.content ?? "") : escapeHtml(msg.content ?? "");
+  const schedule = msg.role === "user" && scheduledRunLabel(msg.content);
+  const body = msg.role === "assistant" && !runtimeApproval ? renderMarkdown(msg.content ?? "") : escapeHtml(schedule || msg.content || "");
   const mediaHtml = !runtimeApproval ? renderMessageMedia(msg) : "";
   const context = msg.role === "user" ? screenContextChip(msg.metadata) : "";
   const pendingNote = pending

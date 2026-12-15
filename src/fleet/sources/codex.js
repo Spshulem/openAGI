@@ -1,3 +1,4 @@
+import { scheduledRunLabel } from "../../scheduled-message.js";
 // Codex threads from ~/.codex: the state_5.sqlite catalog, rollout tails,
 // PR attachments, writer locks, and LB retry errors from logs_2.sqlite.
 // Read-only. Every export degrades to [] instead of throwing.
@@ -117,10 +118,12 @@ function isCiphertext(value) {
 // the owner.
 export function userInputKind(raw) {
   const text = String(raw ?? "");
+  if (scheduledRunLabel(text)) return "schedule";
   if (parseCardReply(text)) return "reply";
   if (text.trimStart().startsWith(SUPERVISOR_PREFIX)) return "supervisor";
   if (HEARTBEAT_PATTERN.test(text)) return "heartbeat";
   const cleaned = cleanCodexUserText(text);
+  if (scheduledRunLabel(cleaned)) return "schedule";
   if (cleaned.startsWith(SUPERVISOR_PREFIX)) return "supervisor";
   return cleaned ? "owner" : "context";
 }
@@ -129,6 +132,7 @@ function readUserInput(summary, raw, at, turnId = null) {
   const text = String(raw ?? "");
   if (!text.trim()) return;
   const kind = userInputKind(text);
+  if (kind === "schedule") return;
   // The supervisor's own words never answer an ask.
   if (kind === "supervisor") {
     summary.lastSupervisorAt = at;

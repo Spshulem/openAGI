@@ -4,7 +4,7 @@ import SwiftUI
 enum OwnerRequestFilter: String, CaseIterable, Identifiable, Equatable, Sendable {
     case open = "All Open"
     case waitingOnYou = "Needs You"
-    case movingForward = "In Progress"
+    case movingForward = "With Supervisor"
     case done = "Done"
 
     var id: String { rawValue }
@@ -620,6 +620,13 @@ private struct OwnerRequestCardView: View {
         }
         switch request.normalizedStage {
         case "moving_forward":
+            switch request.status?.lowercased() {
+            case "retrying": return ("Handoff unverified", Theme.caution)
+            case "blocked": return ("Blocked", Theme.caution)
+            case "unblocking": return ("Needs follow-up", Theme.caution)
+            default: break
+            }
+            if request.readyToVerify == true { return ("Verify result", accentPalette.color) }
             return ("In Progress", accentPalette.color)
         default:
             return ("Needs You", Theme.caution)

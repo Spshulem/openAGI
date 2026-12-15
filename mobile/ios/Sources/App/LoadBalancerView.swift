@@ -89,6 +89,10 @@ struct LoadBalancerView: View {
     @ViewBuilder
     private func routingSummarySection(_ lb: LoadBalancerStatus) -> some View {
         Section {
+            if let issue = lb.catalogIssue {
+                Text(issue == "authorization" ? "The proxy rejected the model list request. Check the fleet computer’s proxy sign-in." : "The model list is unavailable. Check the proxy connection and refresh.")
+                    .foregroundStyle(Theme.alert)
+            }
             if let smart = lb.smartModelRouting {
                 HStack(alignment: .top, spacing: 10) {
                     Image(systemName: "sparkles")
@@ -102,11 +106,6 @@ struct LoadBalancerView: View {
                                 .foregroundStyle(Theme.ink)
                             Spacer()
                             pill(smart ? "Enabled" : "Off", tint: smart ? Color.green : Theme.muted)
-                        }
-                        if smart {
-                            Text("Sonnet/6.1 routine · Opus/6.2 complex")
-                                .font(Theme.Typography.caption)
-                                .foregroundStyle(Theme.muted)
                         }
                     }
                 }
@@ -430,6 +429,7 @@ struct LoadBalancerView: View {
             status = try await model.client.fetchLoadBalancerStatus(forceRefresh: forceRefresh)
             errorMessage = nil
         } catch {
+            status = nil
             errorMessage = error.localizedDescription
         }
     }

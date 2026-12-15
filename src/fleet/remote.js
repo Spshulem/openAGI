@@ -599,7 +599,9 @@ export class RemoteFleetSupervisor {
       const effectiveTimeoutMs = resolveFleetRequestTimeoutMs(method, path, body, timeoutMs);
       // The thread already carries its questions and conversation. Serializing the
       // entire fleet on every chat poll can exhaust the node result budget.
-      const isLightweight = LIGHTWEIGHT_REMOTE_ROUTES.test(path)
+      const hostInventory = method === 'GET'
+        && (path === '/fleet/api/load-balancer' || path === '/fleet/api/sessions/lifecycle');
+      const isLightweight = hostInventory || LIGHTWEIGHT_REMOTE_ROUTES.test(path)
         || (method === 'GET' && /^\/fleet\/api\/threads\/[^/]+$/.test(path));
       const payload = {
         method,
@@ -616,7 +618,9 @@ export class RemoteFleetSupervisor {
       } catch (primaryErr) {
         const primaryMsg = String(primaryErr?.message ?? '');
         const primaryOffline = /selected node is not connected|no poll in|not connected/i.test(primaryMsg);
-        const failoverSafe = primaryOffline && (
+        // Pool credentials and paginated session inventories belong to one
+        // computer. A healthy peer is not evidence about the selected host.
+        const failoverSafe = primaryOffline && !hostInventory && (
           method === 'GET'
           || path === '/fleet/api/send'
           || path === '/fleet/api/sessions/start'
@@ -1095,6 +1099,7 @@ export class RemoteFleetSupervisor {
   async diagnose(options = {}) { return this.request('GET', '/fleet/api/diagnose', options); }
   async loadBalancer(options = {}) {
     const forceRefresh = Boolean(options?.forceRefresh ?? options?.refresh);
+    if (forceRefresh) this._lbCache = null;
     const now = Date.now();
     const age = this._lbCache ? (now - this._lbCache.at) : Infinity;
     if (!forceRefresh && this._lbCache && age < 20_000) {
@@ -1104,10 +1109,15 @@ export class RemoteFleetSupervisor {
       if (!this._lbRefreshPromise || forceRefresh) {
         const p = this.request('GET', '/fleet/api/load-balancer', { refresh: forceRefresh })
           .then((body) => {
-            if (body && typeof body === 'object') {
+            if (!Array.isArray(body?.providers) && !Array.isArray(body?.accounts)) throw new Error('Invalid fleet load balancer response');
+            if (this._lbRefreshPromise === p) {
               this._lbCache = { at: Date.now(), body };
             }
             return body;
+          })
+          .catch((error) => {
+            if (this._lbRefreshPromise === p) this._lbCache = null;
+            throw error;
           })
           .finally(() => {
             if (this._lbRefreshPromise === p) this._lbRefreshPromise = null;

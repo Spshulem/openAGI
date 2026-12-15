@@ -1641,3 +1641,50 @@ test("repeatsLastSend and liveSnapshot do not throw when a snapshot row has no l
   assert.equal(snap.threads.length, 1);
   assert.equal(snap.threads[0].key, orphanKey);
 });
+
+test("a private pool keeps resume checks on that pool and requires every predicate", async () => {
+  const env = { OPENAI_API_KEY: "local-token", OPENAI_BASE_URL: "http://100.75.11.7:8318/v1" };
+  const config = resolveFleetConfig(env);
+  assert.equal(config.decisions.apiKey, "", "the public decision service cannot inherit the pool key");
+  const calls = [];
+  const evaluate = async (values, http = 200) => {
+    const gate = createDecisionsKeepAliveGate({ config, fetchImpl: async (url, init) => {
+      calls.push({ url, init });
+      if (url.endsWith("/models")) return Response.json({ data: [{ id: "gpt-7.2-astra" }] });
+      return Response.json({ status: "completed", output: [
+        { role: "assistant", type: "message", content: [{ type: "output_text", text: JSON.stringify(values) }] }
+      ] }, { status: http });
+    } });
+    assert.equal(gate.enabled, true);
+    const result = await gate.evaluateBatch([{ thread: { key: "claude:work", lastAgentText: "Pending tests" },
+      decision: { playbook: "resume", message: "Follow up" }, classified: { state: "stopped" } }]);
+    return result.get("claude:work");
+  };
+  const pass = { c0_keep_alive: 0.95, c0_needs_owner: 0.01 };
+  assert.equal((await evaluate(pass)).action, "send");
+  assert.equal((await evaluate({ ...pass, c0_needs_owner: 1 })).action, "ask-owner");
+  assert.equal((await evaluate({ ...pass, c0_keep_alive: 0 })).action, "wait");
+  assert.equal((await evaluate({ c0_keep_alive: 1 })).action, "error");
+  assert.equal((await evaluate({ ...pass, c0_needs_owner: -1 })).action, "error");
+  assert.equal((await evaluate(pass, 401)).action, "error");
+  for (const { url, init } of calls) {
+    assert.ok([env.OPENAI_BASE_URL + "/models", env.OPENAI_BASE_URL + "/responses"].includes(url));
+    assert.equal(init.redirect, "error");
+    if (init.method === "POST") {
+      const body = JSON.parse(init.body);
+      assert.equal(body.model, "gpt-7.2-astra");
+      assert.equal(body.store, false);
+      assert.deepEqual(body.tools, []);
+    }
+  }
+});
+
+test("a separate decisions URL never inherits a private chat credential", async () => {
+  const config = resolveFleetConfig({ OPENAI_API_KEY: "pool", OPENAI_BASE_URL: "http://127.0.0.1:8318",
+    OPENAGI_DECISIONS_URL: "https://api.openai.com/v1/decisions" });
+  let attempts = 0;
+  const gate = createDecisionsKeepAliveGate({ config, fetchImpl: async () => { attempts++; } });
+  const verdicts = await gate.evaluateBatch([{ thread: { key: "codex:a" }, decision: { playbook: "resume" } }]);
+  assert.equal(verdicts.get("codex:a").action, "error");
+  assert.equal(attempts, 0);
+});

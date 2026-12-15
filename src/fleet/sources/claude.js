@@ -1,3 +1,4 @@
+import { scheduledRunLabel } from "../../scheduled-message.js";
 // Claude Code threads from transcript tails (~/.claude/projects/<slug>/<id>.jsonl)
 // plus the live peer registry (~/.claude/sessions/<pid>.json). Read-only.
 // Conductor sessions also write transcripts here; mergeThreads folds them
@@ -144,6 +145,7 @@ function blockText(content) {
 }
 
 export function isOwnerText(row, text) {
+  if (scheduledRunLabel(text)) return false;
   if (NON_OWNER_ORIGINS.has(row.origin?.kind)) return false;
   if (NON_OWNER_TURNS.has(row.turnOrigin)) return false;
   if (row.promptSource === "system") return false;

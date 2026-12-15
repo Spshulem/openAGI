@@ -1,3 +1,4 @@
+import { scheduledRunLabel } from "../scheduled-message.js";
 // Owner-only context for a thread already present in the fleet. Reads stay
 // bounded and use source paths/IDs from the scan, never from the caller.
 import fs from "node:fs";
@@ -85,7 +86,7 @@ function append(messages, role, text, at) {
 }
 
 function appendCodexUser(messages, text, at) {
-  if (["owner", "reply"].includes(userInputKind(text))) append(messages, "user", cleanCodexUserText(text), at);
+  if (["owner", "reply", "schedule"].includes(userInputKind(text))) append(messages, "user", cleanCodexUserText(text), at);
 }
 
 export function codexConversation(text) {
@@ -121,7 +122,7 @@ export function claudeConversation(text) {
     if (row.type === "assistant") append(messages, "assistant", claudeAssistantText(row.message?.content), row.timestamp);
     else if (row.type === "user" && !row.isMeta && !row.isCompactSummary) {
       const text = textOf(row.message?.content).trim();
-      if (text && isOwnerText(row, text)) append(messages, "user", text, row.timestamp);
+      if (text && (isOwnerText(row, text) || scheduledRunLabel(text))) append(messages, "user", text, row.timestamp);
     }
   }
   return messages;
@@ -250,7 +251,10 @@ export function boundConversation(messages, truncated = false, unavailableReason
     total += entry.text.length;
     if (entry.textTruncated) anyTextTruncated = true;
     firstSelectedIdx = i;
-    selected.unshift({ ...message, text: entry.text, id: entry.id });
+    const label = message.role === "user" && scheduledRunLabel(entry.text);
+    selected.unshift(label
+      ? { ...message, text: label, actor: "Scheduler", id: entry.id }
+      : { ...message, text: entry.text, id: entry.id });
   }
 
   const hasOlder = selected.length > 0 && firstSelectedIdx > 0;

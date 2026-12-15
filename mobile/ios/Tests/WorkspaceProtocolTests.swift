@@ -2,6 +2,31 @@ import XCTest
 @testable import OpenAGI
 
 final class WorkspaceProtocolTests: XCTestCase {
+    func testHubChoicesAreBoundToTheChatTransport() throws {
+        let body = #"""
+        {"preference":"openai","active":{"provider":"openai","model":"gpt-next"},
+         "providers":{"openai":{"configured":true,"source":"proxy","models":["gpt-next","gpt-next"]},
+                      "anthropic":{"configured":true,"source":"proxy","models":[],"issue":"authorization"}}}
+        """#
+        let settings = try JSONDecoder().decode(ModelSettings.self, from: Data(body.utf8))
+        let lb = #"{"providers":[{"id":"claude","models":["wrong-host"]}]}"#
+        let fleet = try JSONDecoder().decode(LoadBalancerStatus.self, from: Data(lb.utf8))
+        XCTAssertEqual(LiveModelCatalog.choices(settings.providers.openai, in: fleet, pool: "codex"), ["gpt-next"])
+        XCTAssertEqual(LiveModelCatalog.choices(settings.providers.anthropic, in: fleet, pool: "claude"), [])
+        XCTAssertEqual(LiveModelCatalog.choices(nil, in: fleet, pool: "claude"), ["wrong-host"])
+        let update = LiveModelCatalog.settingsUpdate(for: "gpt-next", pool: "codex", source: settings.providers.openai.source)
+        XCTAssertEqual(update?.modelSource, "proxy")
+        XCTAssertEqual(update?.openaiModel, "gpt-next")
+    }
+
+    func testOnlyScheduledEnvelopesGetOneLine() {
+        let event = "Schedule \"Watch\" fired (id=abc123, run=xyz-87).\nDetails"
+        XCTAssertEqual(ScheduledMessageDisplay.label(event), "Scheduled run · Watch")
+        XCTAssertEqual(ScheduledMessageDisplay.label("<paseo-system>\n" + event + "\n</paseo-system>"), "Scheduled run · Watch")
+        XCTAssertNil(ScheduledMessageDisplay.label("Please fix this:\n" + event))
+        XCTAssertNil(ScheduledMessageDisplay.label("Schedule \"Watch\" for tomorrow."))
+    }
+
     func testFallbackUpdatesDistinguishNoChangeFromExplicitOff() throws {
         let choices: [String?] = [nil, "none", "openai", "anthropic"]
         for choice in choices {
@@ -31,11 +56,37 @@ final class WorkspaceProtocolTests: XCTestCase {
         XCTAssertTrue(settings.hasUsableCloudModel)
     }
 
+    func testSubscriptionCatalogAndSavedModelReadback() throws {
+        let json = """
+        {"preference":"codex-cli","active":{"provider":"codex-cli","model":"gpt-future"},
+         "providers":{"anthropic":{"configured":false},"openai":{"configured":false},
+          "claudeCli":{"available":true,"model":"opus"},
+          "codexCli":{"available":true,"model":"pinned","models":[
+            {"id":"auto"},{"id":"gpt-future","label":"Future"},null,{"id":1},{"id":"gpt-future"}]}}}
+        """
+        let saved = try ProtocolDecoder.json.decode(ModelSettings.self, from: Data(json.utf8))
+        let codex = try XCTUnwrap(saved.providers.codexCli)
+        let choices = codex.choices(defaultID: "auto", defaultLabel: "Default")
+        XCTAssertEqual(choices.map(\.id), ["auto", "gpt-future", "pinned"])
+        XCTAssertEqual(choices[1].label, "Future")
+        let claude = try XCTUnwrap(saved.providers.claudeCli)
+        XCTAssertEqual(claude.choices(defaultID: "default", defaultLabel: "Default").map(\.id), ["default", "opus"])
+        let request = ModelSettingsUpdate(preference: "codex-cli", codexCliModel: "gpt-future")
+        XCTAssertEqual(request.unconfirmedSelection(in: saved), "gpt-future")
+        XCTAssertNil(ModelSettingsUpdate(preference: "codex-cli", codexCliModel: "pinned").unconfirmedSelection(in: saved))
+        let refused = #"{"catalogIssue":"authorization","providers":[]}"#
+        let status = try ProtocolDecoder.json.decode(LoadBalancerStatus.self, from: Data(refused.utf8))
+        XCTAssertEqual(status.catalogIssue, "authorization")
+        XCTAssertTrue(LiveModelCatalog.models(in: status, for: "codex").isEmpty)
+    }
+
     func testLiveLoadBalancerModelsAreAvailableToTheModelPicker() throws {
-        let json = #"{"ok":true,"providers":[
+        let json = """
+        {"ok":true,"providers":[
           {"id":"codex","label":"Codex","activeAccounts":4,"totalAccounts":4,"availableModels":2,"models":["gpt-6.3-astra","gpt-6.3-astra"]},
           {"id":"antigravity","label":"Antigravity","activeAccounts":0,"totalAccounts":1,"availableModels":1,"models":["gemini-4-neon"],"status":"exhausted"}
-        ]}"#
+        ]}
+        """
         let status = try ProtocolDecoder.json.decode(LoadBalancerStatus.self, from: Data(json.utf8))
         XCTAssertEqual(LiveModelCatalog.models(in: status, for: "codex-cli"), ["gpt-6.3-astra"])
         XCTAssertEqual(LiveModelCatalog.label(for: "gpt-6.3-astra"), "GPT-6.3 Astra")

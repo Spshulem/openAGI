@@ -1451,6 +1451,9 @@ private struct ModelSettingsResponse: Decodable {
     let configured: Bool?
   }
   struct KeyProvider: Decodable {
+    let source: String?
+    let issue: String?
+    let models: [String]?
     let configured: Bool
     let model: String?
   }
@@ -1480,6 +1483,7 @@ private struct ModelSettingsResponse: Decodable {
     let chatgpt: ChatGPTProvider?
     let claudeCli: CliProvider?
     let codexCli: CliProvider?
+    let antigravityCli: CliProvider?
     let local: LocalProvider?
     let onDevice: OnDeviceProvider?
   }
@@ -1776,6 +1780,12 @@ final class SharedSupervisorClient: ObservableObject {
   @Published private(set) var modelPreference: String = "auto"
   @Published private(set) var activeModelConfigured: Bool? = nil
   @Published private(set) var modelOnboardingPending: Bool? = nil
+  @Published private(set) var catalogModels: [String: [String]] = [:]
+  @Published private(set) var catalogSources: [String: String] = [:]
+  @Published private(set) var catalogIssues: [String: String] = [:]
+  @Published private(set) var antigravityModels: [CLIModelChoice] = []
+  private var catalogCheckedAt: Date?
+  private var readingCatalog = false
   @Published private(set) var claudeCliModels: [CLIModelChoice] = []
   @Published private(set) var codexCliModels: [CLIModelChoice] = []
   @Published private(set) var claudeCliAvailable = false
@@ -2508,23 +2518,41 @@ final class SharedSupervisorClient: ObservableObject {
     }
   }
 
-  func refreshModelSettings() async {
+  func refreshModelSettings(forceCatalog: Bool = false) async {
+    guard !readingCatalog, !isSwitchingModel else { return }
+    let discover = forceCatalog || (catalogCheckedAt.map { Date().timeIntervalSince($0) > 60 } ?? true)
+    if discover { readingCatalog = true }
+    defer { if discover { readingCatalog = false } }
+    let origin = baseURL
     var req = URLRequest(url: AppState.buildURL(
-      base: baseURL,
-      path: "/settings/models"))
+      base: origin,
+      path: discover ? "/settings/models?catalog=1" : "/settings/models"))
     authed(&req)
     req.timeoutInterval = 8
     do {
       let (data, response) = try await session.data(for: req)
       try AppState.ensureOK(response, data)
       let decoded = try JSONDecoder().decode(ModelSettingsResponse.self, from: data)
-      applyModelSettings(decoded)
+      guard origin == baseURL, !isSwitchingModel else { return }
+      if discover {
+        catalogCheckedAt = Date()
+        catalogModels = [:]
+        catalogSources = [:]
+        catalogIssues = [:]
+        for (key, provider) in [("openai", decoded.providers?.openai), ("anthropic", decoded.providers?.anthropic)] {
+          catalogModels[key] = provider?.models
+          catalogSources[key] = provider?.source
+          catalogIssues[key] = provider?.issue
+        }
+        antigravityModels = decoded.providers?.antigravityCli?.models ?? []
+      }
+      applyModelSettings(decoded, catalog: discover)
     } catch {
       // Non-fatal while daemon or main restarts.
     }
   }
 
-  private func applyModelSettings(_ decoded: ModelSettingsResponse) {
+  private func applyModelSettings(_ decoded: ModelSettingsResponse, catalog: Bool = false) {
     modelPreference = decoded.preference ?? "auto"
     activeProvider = decoded.active?.provider
     activeModelConfigured = decoded.active?.configured
@@ -2534,11 +2562,11 @@ final class SharedSupervisorClient: ObservableObject {
     claudeCliAvailable = decoded.providers?.claudeCli?.available ?? false
     claudeCliInstalled = decoded.providers?.claudeCli?.installed ?? claudeCliAvailable
     claudeCliModel = decoded.providers?.claudeCli?.model
-    claudeCliModels = decoded.providers?.claudeCli?.models ?? []
+    if catalog || claudeCliModels.isEmpty { claudeCliModels = decoded.providers?.claudeCli?.models ?? [] }
     codexCliAvailable = decoded.providers?.codexCli?.available ?? false
     codexCliInstalled = decoded.providers?.codexCli?.installed ?? codexCliAvailable
     codexCliModel = decoded.providers?.codexCli?.model
-    codexCliModels = decoded.providers?.codexCli?.models ?? []
+    if catalog || codexCliModels.isEmpty { codexCliModels = decoded.providers?.codexCli?.models ?? [] }
     chatgptSignedIn = decoded.providers?.chatgpt?.signedIn ?? false
     anthropicConfigured = decoded.providers?.anthropic?.configured ?? false
     localConfigured = decoded.providers?.local?.configured ?? false
@@ -2559,6 +2587,7 @@ final class SharedSupervisorClient: ObservableObject {
     var body: [String: Any] = ["preference": preference]
     if let modelField, let modelId {
       body[modelField] = modelId
+      if let source = catalogSources[preference] { body["modelSource"] = source }
     }
     var req = URLRequest(url: AppState.buildURL(
       base: baseURL,
@@ -2576,6 +2605,14 @@ final class SharedSupervisorClient: ObservableObject {
       guard preference == "auto" || activeProvider == preference else {
         lastError = "The hub couldn’t switch providers. Still using \(activeModelLabel)."
         return
+      }
+      if let modelId {
+        let confirmed = preference == "codex-cli" ? codexCliModel
+          : preference == "claude-cli" ? claudeCliModel : activeModelId
+        guard confirmed == modelId else {
+          lastError = "The hub didn’t confirm \(modelId). Still using \(activeModelLabel)."
+          return
+        }
       }
       lastError = nil
       await refreshReasoningEffort()
@@ -3967,4 +4004,19 @@ final class SharedSupervisorClient: ObservableObject {
     req.setValue("openagi-mac", forHTTPHeaderField: "X-OpenAGI-Client")
     req.setValue(TimeZone.current.identifier, forHTTPHeaderField: "X-OpenAGI-Timezone")
   }
+}
+
+// Older hubs return the full scheduler envelope as a user message.
+// Keep its original text for history and copy; only abbreviate the view.
+enum ScheduledMessageDisplay {
+    private static let header = try? NSRegularExpression(
+        pattern: #"^\s*(?:<paseo-system\b[^>]*>\s*)?(?:Schedule "([^"\r\n]{1,256})" fired \(id=[\w-]+, run=[\w-]+\)\.(?=\s|$)|\[Scheduled run "([^"\r\n]{1,256})", [^\r\n]*\. Now: [^\r\n]*Do the task now and reply with the result\.\])"#
+    )
+
+    static func label(_ raw: String) -> String? {
+        let start = String(raw.prefix(1024)) as NSString
+        guard let m = header?.firstMatch(in: start as String, range: NSRange(location: 0, length: start.length)) else { return nil }
+        let name = start.substring(with: m.range(at: m.range(at: 1).location == NSNotFound ? 2 : 1))
+        return "Scheduled run · " + (name.count > 80 ? String(name.prefix(79)) + "…" : name)
+    }
 }
