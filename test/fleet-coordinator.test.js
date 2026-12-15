@@ -4,6 +4,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { FleetSupervisor } from "../src/fleet/supervisor.js";
+import { inspectRepoStatus } from "../src/fleet/coordinator.js";
 import { resolveFleetConfig } from "../src/fleet/contracts.js";
 import { registerFleetTools } from "../src/fleet/tools.js";
 import { createFleetRoute } from "../src/fleet/routes.js";
@@ -13,6 +14,33 @@ import { ToolRegistry } from "../src/tool-registry.js";
 import { PendingActionStore } from "../src/pending-actions.js";
 import { AgentHost } from "../src/agent-host.js";
 import { ownerPrincipal } from "../src/owner-authority.js";
+
+test("overdue project checks get exact PR evidence even behind a full reconciliation backlog", async () => {
+  const repo = "acme/app";
+  const due = { state: "blocked", nextCheckAt: "2026-12-01T10:00:00Z", permittedNudges: "none" };
+  const supervisor = {
+    now: () => Date.parse("2026-12-02T10:00:00Z"),
+    lastPrs: new Map(Array.from({ length: 12 }, (_, n) => [repo + "#" + (n + 1), {}])),
+    activeWork: { state: { items: [
+      { ...due, prRef: "ACME/app#87" },
+      { ...due, prRef: "acme/app#88", lastEvaluatedAt: "2026-12-01T11:00:00Z" },
+      { ...due, prRef: "acme/app#89", state: "snoozed" },
+      { ...due, prRef: "acme/app#90" }
+    ] } }
+  };
+  const reads = [];
+  const run = async (_, args) => {
+    if (args[1] === "view") {
+      const number = Number(args[2]);
+      reads.push(number);
+      return { code: 0, stdout: JSON.stringify({ number, state: "OPEN", reviewDecision: "REVIEW_REQUIRED" }) };
+    }
+    return { code: 0, stdout: args.includes("open") ? '[{"number":90}]' : "[]" };
+  };
+  const result = await inspectRepoStatus(supervisor, { repo, run });
+  assert.equal(result.trackedPrs.find(row => row.number === 87)?.reviewDecision, "REVIEW_REQUIRED");
+  assert.deepEqual(reads.sort((a, b) => a - b), [1, 2, 3, 4, 5, 6, 7, 87]);
+});
 
 function makePaseoMock() {
   const created = [];
