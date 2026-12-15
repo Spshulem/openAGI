@@ -25,6 +25,15 @@ import { foldTerminalOutcome, mergeCardBlocked, terminalEntry } from './terminal
 const THREAD_ROUTE = new RegExp(String.raw`^\/fleet\/api\/(state|scan|reconcile|walkthrough|mode|send|owner-directive|delivery-hold|handoff-files|screen|click|feedback|diagnose|load-balancer|hooks\/turn-settled|search|search\/(index|reindex)|workspaces|hierarchy|portfolio|requests|requests\/[A-Za-z0-9_-]{1,80}\/status|ask-supervisor|catch-up\/actions|active-work|active-work\/scan|active-work\/[A-Za-z0-9_-]{1,80}\/(act|verify)|cleanup\/(candidates|closeout|archive)|secrets\/deliver|projects|projects\/[A-Za-z0-9_.%-]{1,120}|themes\/sync|dispatch|repo-status|prs\/audit|preferences|route|tasks\/claim|sessions\/(start|lifecycle|tag)|cards\/batch|cards\/[A-Za-z0-9:%_-]{1,160}\/(?:act|admin-merge)|suggestions|suggestions\/[A-Za-z0-9_-]{1,80}|fixes|fixes\/[A-Za-z0-9_-]{1,80}\/(stop|revise)|apps\/(conductor|codex)\/(open|quit|restart|running)|questions\/[A-Za-z0-9_-]{1,80}|actions\/[A-Za-z0-9_-]{1,80}\/send|threads\/(?:${THREAD_KIND_PATTERN})(:|%3A)[A-Za-z0-9_.-]{1,120}(\/(push|mute|unmute|transcript|organize|archive|unarchive|settings|failover))?)$`);
 const LIGHTWEIGHT_REMOTE_ROUTES = /^\/fleet\/api\/(owner-directive|delivery-hold|load-balancer|hierarchy|search|workspaces|portfolio|requests(?:\/[A-Za-z0-9_-]{1,80}\/status)?|ask-supervisor|prs\/audit|repo-status|diagnose|cleanup\/candidates|projects(?:\/[A-Za-z0-9_.%-]{1,120})?|threads\/[^/]+\/(?:transcript|organize|settings)|hooks\/turn-settled)$/;
 
+// Exactly the fleet requests main may send this computer's capability. A
+// worker-only fleet computer serves this same set locally
+// (main-data-router.js), so both reach one FleetSupervisor.
+export function isFleetCapabilityRequest(method, path) {
+  if (typeof path !== 'string' || !THREAD_ROUTE.test(path)) return false;
+  if (method === 'GET' || method === 'POST') return true;
+  return method === 'DELETE' && /^\/fleet\/api\/projects\/[A-Za-z0-9_.%-]{1,120}$/.test(path);
+}
+
 export function createFleetCapability(supervisor) {
   const route = createFleetRoute({ supervisor });
   return {
@@ -35,10 +44,9 @@ export function createFleetCapability(supervisor) {
     // so time queued before this Mac picked it up counts): app sends end
     // inside it.
     async invoke(operation, payload, { expiresAt = null } = {}) {
-      const allowDelete = payload.method === 'DELETE' && /^\/fleet\/api\/projects\/[A-Za-z0-9_.%-]{1,120}$/.test(payload.path);
-      if (operation !== 'request' || !payload || typeof payload.path !== 'string'
-          || !THREAD_ROUTE.test(payload.path)
-          || (!['GET', 'POST'].includes(payload.method) && !allowDelete)) throw new Error('Unsupported fleet request');
+      if (operation !== 'request' || !payload || !isFleetCapabilityRequest(payload.method, payload.path)) {
+        throw new Error('Unsupported fleet request');
+      }
       const deadlineAt = Date.parse(expiresAt ?? '');
       const url = new URL(payload.path, 'http://localhost');
       if (payload.path === '/fleet/api/diagnose') for (const key of ['window', 'area']) {

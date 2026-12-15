@@ -9,7 +9,7 @@
 //   openagi doctor                        diagnose setup/connection, print fixes
 //   openagi setup                         print the dashboard/setup URL + token
 //   openagi provider [use <claude-cli|codex-cli>]  check / verify+select a CLI sign-in provider
-//   OPENAGI_REMOTE_TOKEN=… openagi pair <url>  pair to an HTTPS remote main
+//   OPENAGI_REMOTE_TOKEN=… openagi pair [--worker-only] <url>  pair to an HTTPS remote main
 //   openagi unpair                        forget the saved remote main
 //   openagi tick                          fire a scheduler tick
 //
@@ -60,6 +60,7 @@ function parseArgs(argv) {
     else if (a === "--sources") flags.sources = argv[++i] ?? "";
     else if (a === "--force") flags.force = true;
     else if (a === "--replace") flags.replace = true;
+    else if (a === "--worker-only") flags.workerOnly = true;
     else if (a === "--respond") flags.respond = argv[++i];
     else if (a === "--capture") flags.capture = argv[++i];
     else if (a === "--trigger") flags.trigger = argv[++i];
@@ -215,6 +216,11 @@ async function cmdStatus(flags) {
   const ah = h.status?.agentHost ?? {};
   const mem = h.status?.memory ?? {};
   console.log(`${c(GREEN, "●")} ${target.remote ? "main" : "local"} ${c(DIM, target.url)}`);
+  if (target.workerOnly) {
+    console.log(`  pairing:    ${target.workerOnlyEnforced === false
+      ? c(YELLOW, "worker-only, but this main does not enforce it (update the main, then unpair and pair again)")
+      : c(GREEN, "worker-only")} ${c(DIM, "— node credential only; use the main's dashboard")}`);
+  }
   if (h.access === "node-scoped") {
     console.log(`  credential: ${c(GREEN, "paired node accepted")}`);
     console.log(`  main detail: ${c(DIM, "hidden from node-scoped credentials")}`);
@@ -300,7 +306,7 @@ async function cmdProvider(positional, flags) {
 
 async function cmdPair(positional, flags) {
   const url = positional[0];
-  if (!url) { console.error(c(RED, "usage: OPENAGI_REMOTE_TOKEN=… openagi pair <main-url>")); return 1; }
+  if (!url) { console.error(c(RED, "usage: OPENAGI_REMOTE_TOKEN=… openagi pair [--worker-only] <main-url>")); return 1; }
   if (flags.token) {
     console.error(c(RED, "refusing a pairing credential on the command line; set OPENAGI_REMOTE_TOKEN in the environment instead"));
     return 1;
@@ -328,6 +334,20 @@ async function cmdPair(positional, flags) {
       return 1;
     }
   }
+  // Worker-only is chosen when a pairing is created. Neither direction is
+  // converted in place: the main would keep (or never get) the owner grant.
+  const workerOnly = flags.workerOnly === true;
+  if (existing?.remote && existing.workerOnly === true && !workerOnly) {
+    console.error(c(RED, "✗ this device is paired worker-only, so it never holds owner access on the main."));
+    console.error(c(DIM, "To give it owner access, run `openagi unpair`, then pair again without --worker-only."));
+    return 1;
+  }
+  if (existing?.remote && existing.workerOnly !== true && workerOnly) {
+    console.error(c(RED, "✗ this device already has a full pairing with that main; it is not converted in place."));
+    console.error(c(DIM, "Run `openagi unpair` first (it revokes the current credentials on the main), then `openagi pair --worker-only`."));
+    return 1;
+  }
+  if (workerOnly) return await pairWorkerOnly({ dataDir, remote, existing });
   const alreadyConfirmed = existingRemote === remote && existing?.nodeEnrollmentConfirmed === true;
   // Older workers have only the operational token. An explicit owner
   // credential can authorize the new workspace proxy without replacing
@@ -345,20 +365,40 @@ async function cmdPair(positional, flags) {
   }
   const file = writeNodeConfig({ remote, token: alreadyConfirmed ? null : pairingToken }, dataDir);
   console.log(c(GREEN, alreadyConfirmed && !authorizeProxy ? `✓ pairing with ${remote} is already confirmed` : `✓ pairing saved for ${remote}`));
+  if (!await activateSavedPairing(dataDir, file)) return 1;
+  if (!alreadyConfirmed && !pairingToken) console.log(c(YELLOW, MISSING_PAIRING_SECRET));
+  return 0;
+}
 
+const MISSING_PAIRING_SECRET = "No OPENAGI_REMOTE_TOKEN was set. An authenticated main cannot enroll this node until it is provided for the first handshake.";
+
+// The saved secret is used once, by the local daemon, to enroll without an
+// owner-proxy credential; the daemon erases it when main confirms.
+async function pairWorkerOnly({ dataDir, remote, existing }) {
+  const alreadyConfirmed = existing?.nodeEnrollmentConfirmed === true;
+  const pairingToken = alreadyConfirmed ? null : (process.env.OPENAGI_REMOTE_TOKEN ?? existing?.token ?? null);
+  const file = writeNodeConfig({ remote, token: pairingToken, workerOnly: true }, dataDir);
+  console.log(c(GREEN, alreadyConfirmed ? `✓ worker-only pairing with ${remote} is already confirmed` : `✓ worker-only pairing saved for ${remote}`));
+  console.log(c(DIM, "This device holds only its node credential: it runs work the main sends it and has no owner access there."));
+  if (!await activateSavedPairing(dataDir, file)) return 1;
+  if (!alreadyConfirmed && !pairingToken) console.log(c(YELLOW, MISSING_PAIRING_SECRET));
+  return 0;
+}
+
+async function activateSavedPairing(dataDir, file) {
   const local = await restartLocalDaemon({ dataDir });
   if (local.restarted) {
     console.log(c(DIM, `saved to ${file}; the local daemon accepted a restart request to activate the pairing.`));
     console.log(c(DIM, "A supervised installation starts again automatically; otherwise start OpenAGI again."));
-  } else if (local.running === false) {
-    console.log(c(DIM, `saved to ${file}; the local daemon is not running and will load the pairing on its next start.`));
-  } else {
-    console.error(c(RED, "✗ pairing was saved, but the running local daemon could not be restarted."));
-    console.error(c(DIM, "Restart OpenAGI before relying on the new pairing."));
-    return 1;
+    return true;
   }
-  if (!alreadyConfirmed && !pairingToken) console.log(c(YELLOW, "No OPENAGI_REMOTE_TOKEN was set. An authenticated main cannot enroll this node until it is provided for the first handshake."));
-  return 0;
+  if (local.running === false) {
+    console.log(c(DIM, `saved to ${file}; the local daemon is not running and will load the pairing on its next start.`));
+    return true;
+  }
+  console.error(c(RED, "✗ pairing was saved, but the running local daemon could not be restarted."));
+  console.error(c(DIM, "Restart OpenAGI before relying on the new pairing."));
+  return false;
 }
 
 async function cmdPairPhone(flags) {
@@ -739,6 +779,10 @@ ${c(BOLD, "Turn this device into a node of a remote main:")}
   OPENAGI_REMOTE_TOKEN=… openagi pair <https-main-url>
                                          enroll once, then retain only a
                                          revocable node-scoped credential
+  OPENAGI_REMOTE_TOKEN=… openagi pair --worker-only <https-main-url>
+                                         same, but never hold owner access on
+                                         the main: the node only runs work the
+                                         main sends it (coding/fleet hosts)
   openagi pair-phone --platform ios|android   pair a phone as a mobile node
   openagi reconnect [--wait SECONDS]     request owner approval to reconnect this node
   openagi unpair [--force]               revoke its scoped credential, then forget it

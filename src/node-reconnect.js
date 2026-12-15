@@ -64,6 +64,11 @@ export class NodeReconnectManager {
     this.sweep(now);
     const enrollment = this.nodeRegistry.enrollment(targetNodeId);
     if (!enrollment) return { ok: false, code: "unknown_node", message: "This node is no longer enrolled on the main." };
+    // A worker-only node was paired without owner authority. No phone
+    // approval can grant it one; the owner removes it and pairs it again.
+    if (enrollment.workerOnly === true) {
+      return { ok: false, code: "worker_only_node", message: "This node is paired worker-only. Remove it on the main and pair it again without --worker-only to grant owner access." };
+    }
     // An approved request remains resumable until the target acknowledges
     // delivery. A CLI retry after a lost response must not create a second
     // approval request or require the owner to approve the same repair again.

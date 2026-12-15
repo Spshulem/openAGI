@@ -3,6 +3,7 @@ import https from "node:https";
 import { pinnedRemoteOrigin } from "./node-control.js";
 import { isMobileRouteAllowed } from "./mobile-node.js";
 import { resolveFleetRequestActor } from "./fleet/routes.js";
+import { isFleetCapabilityRequest } from "./fleet/remote.js";
 
 // A paired worker has its own stores for its local capabilities. They are
 // never a fallback for the main's workspace. Forward the client's credential
@@ -72,11 +73,32 @@ export function mainDataTimeout(method, pathname, timeoutMs = 15_000) {
   return timeoutMs;
 }
 
+// fleetHost: this computer runs the FleetSupervisor that main reaches over the
+// node control channel (OPENAGI_FLEET_SUPERVISOR=1 without OPENAGI_FLEET_NODE).
 export function routeMainData(req, res, url, { pairing, identity, ownerAuthenticated, ownerBearerAuthenticated = false,
-  localActor = null, allowInsecureRemote = false, timeoutMs = 15_000 } = {}) {
+  localActor = null, allowInsecureRemote = false, timeoutMs = 15_000, fleetHost = false } = {}) {
   if (!pairing?.remote || !isMainDataRoute(req.method, url.pathname, url.searchParams)) return false;
   if (req.headers["x-openagi-main-hop"]) {
     failure(res, 508, "main-routing-loop", "This worker's main connection loops back to another worker.");
+    return true;
+  }
+  const exchange = req.method === "POST" && url.pathname === "/nodes/enroll/exchange";
+  const g2Code = req.method === "POST" && url.pathname === G2_CODE_ROUTE;
+  const incomingToken = req.headers.authorization;
+  const incomingID = req.headers["x-openagi-node-id"];
+  const forwardIncoming = !ownerBearerAuthenticated && typeof incomingToken === "string" && incomingToken.startsWith("Bearer ") && typeof incomingID === "string";
+  const workerOnly = pairing.workerOnly === true;
+  if (workerOnly && !forwardIncoming && !exchange) {
+    // Paired without owner authority: nothing this computer holds may act
+    // as the owner on main, including a not-yet-erased pairing secret.
+    // Main reaches this computer's own FleetSupervisor over the control
+    // channel, so the same requests are answered here, by that instance.
+    if (fleetHost && isFleetCapabilityRequest(req.method, url.pathname)) return false;
+    if (ownerAuthenticated) {
+      failure(res, 403, "worker-only-node", "This computer is paired worker-only, so it cannot act for you on the main. Open the main's dashboard instead.");
+    } else {
+      failure(res, 401, "unauthorized", "A paired client credential is required.");
+    }
     return true;
   }
   let origin;
@@ -85,12 +107,7 @@ export function routeMainData(req, res, url, { pairing, identity, ownerAuthentic
     failure(res, 502, "main-unavailable", "The paired main's address needs attention. Local data has not been substituted.");
     return true;
   }
-  const exchange = req.method === "POST" && url.pathname === "/nodes/enroll/exchange";
-  const g2Code = req.method === "POST" && url.pathname === G2_CODE_ROUTE;
-  const incomingToken = req.headers.authorization;
-  const incomingID = req.headers["x-openagi-node-id"];
   const headers = { "content-type": "application/json", "x-openagi-main-hop": "1" };
-  const forwardIncoming = !ownerBearerAuthenticated && typeof incomingToken === "string" && incomingToken.startsWith("Bearer ") && typeof incomingID === "string";
   if (forwardIncoming) {
     headers.authorization = incomingToken;
     headers["x-openagi-node-id"] = incomingID;
@@ -163,7 +180,9 @@ export function routeMainData(req, res, url, { pairing, identity, ownerAuthentic
     }
     if (!exchange && [401, 403].includes(response.statusCode)) {
       response.resume();
-      failure(res, 502, "main-pairing-required", "This worker is still connected at the node level, but main workspace authorization is missing. Run `openagi reconnect` and approve it from an already paired owner phone; your current pairing is kept.");
+      failure(res, 502, "main-pairing-required", workerOnly
+        ? "Main refused this request. This computer is paired worker-only; connect to the main directly."
+        : "This worker is still connected at the node level, but main workspace authorization is missing. Run `openagi reconnect` and approve it from an already paired owner phone; your current pairing is kept.");
       return;
     }
     if (response.statusCode >= 300 && response.statusCode < 400 && response.statusCode !== 304) {

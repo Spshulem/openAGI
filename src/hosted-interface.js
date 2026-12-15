@@ -76,6 +76,11 @@ import { createRequire } from "node:module";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 
 const PACKAGE_VERSION = createRequire(import.meta.url)("../package.json").version;
+// Everything a worker-only node credential may do on a main (all POST).
+const WORKER_ONLY_NODE_ROUTES = new Set([
+  "/nodes/heartbeat", "/nodes/control/poll", "/nodes/control/result",
+  "/nodes/history/poll", "/nodes/history/result", "/nodes/revoke"
+]);
 import {
   buildSetCookie,
   checkAuth,
@@ -669,6 +674,10 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
   // that need a main and a node with different configuration in one process.
   const serviceProbe = options.serviceProbe ?? new ServiceProbe(options.serviceProbeOptions);
   const getServiceEnv = () => options.serviceEnv ?? process.env;
+  // This computer runs the coding fleet itself. Main reaches this exact
+  // FleetSupervisor over the node control channel ("fleet-supervisor").
+  const hostsFleetSupervisor = () => process.env.OPENAGI_FLEET_SUPERVISOR === "1"
+    && !process.env.OPENAGI_FLEET_NODE && Boolean(runtime.fleetSupervisor);
   const allowInsecureNodeRelay = options.allowInsecureNodeRelay === true
     || String(process.env.OPENAGI_ALLOW_INSECURE_NODE_RELAY ?? "").toLowerCase() === "true"
     || process.env.OPENAGI_ALLOW_INSECURE_NODE_RELAY === "1";
@@ -1491,7 +1500,7 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
       });
       providers.set("self-update", selfUpdateCapability);
     }
-    if (process.env.OPENAGI_FLEET_SUPERVISOR === "1" && !process.env.OPENAGI_FLEET_NODE && runtime.fleetSupervisor) {
+    if (hostsFleetSupervisor()) {
       providers.set("fleet-supervisor", createFleetCapability(runtime.fleetSupervisor));
     }
     // Owner-approved file handoff from this computer (local-files-capability.js):
@@ -1600,9 +1609,12 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
     // safely retry with the same token after a restart instead of becoming
     // permanently locked out of its stable node id.
     if (pairing.nodeToken && pairing.nodeEnrollmentConfirmed === true) return pairing.nodeToken;
+    // A worker-only pairing never creates, stores, or sends an owner-proxy
+    // credential; main records the enrollment without that grant.
+    const workerOnly = pairing.workerOnly === true;
     const nodeToken = pairing.nodeToken ?? randomBytes(32).toString("base64url");
-    const ownerProxyToken = pairing.ownerProxyToken ?? randomBytes(32).toString("base64url");
-    if (pairing.nodeToken !== nodeToken || pairing.ownerProxyToken !== ownerProxyToken
+    const ownerProxyToken = workerOnly ? null : (pairing.ownerProxyToken ?? randomBytes(32).toString("base64url"));
+    if (pairing.nodeToken !== nodeToken || (pairing.ownerProxyToken ?? null) !== ownerProxyToken
         || pairing.nodeEnrollmentConfirmed !== false) {
       writeNodeConfig({ remote: pairing.remote, token: pairing.token,
         nodeToken, ownerProxyToken, nodeEnrollmentConfirmed: false }, dataDir);
@@ -1619,7 +1631,9 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
           "content-type": "application/json",
           ...(pairing.token ? { authorization: `Bearer ${pairing.token}` } : {})
         },
-        body: JSON.stringify({ nodeId: identity.nodeId, nodeToken, ownerProxyToken }),
+        body: JSON.stringify(workerOnly
+          ? { nodeId: identity.nodeId, nodeToken, workerOnly: true }
+          : { nodeId: identity.nodeId, nodeToken, ownerProxyToken }),
         redirect: "manual",
         signal: enrollmentController.signal
       });
@@ -1632,15 +1646,23 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
     // wire. Never overwrite the repaired pairing with that late response.
     const current = readNodeConfig(dataDir);
     if (current?.remote !== pairing.remote || current.nodeToken !== nodeToken
-        || current.ownerProxyToken !== ownerProxyToken || current.token !== pairing.token) {
+        || (current.ownerProxyToken ?? null) !== ownerProxyToken || current.token !== pairing.token
+        || (current.workerOnly === true) !== workerOnly) {
       throw new Error("pairing changed during enrollment");
+    }
+    // An older main ignores workerOnly: the node still holds no owner
+    // credential, but that main does not narrow what this one accepts.
+    const workerOnlyEnforced = workerOnly ? body.workerOnly === true : undefined;
+    if (workerOnly && !workerOnlyEnforced) {
+      console.warn("[openagi] worker-only pairing confirmed, but the main does not enforce worker-only limits; update the main, then unpair and pair again");
     }
     writeNodeConfig({
       remote: pairing.remote,
       token: null,
       nodeToken,
       ownerProxyToken,
-      nodeEnrollmentConfirmed: true
+      nodeEnrollmentConfirmed: true,
+      ...(workerOnly ? { workerOnly: true, workerOnlyEnforced } : {})
     }, dataDir);
     return nodeToken;
   };
@@ -1718,12 +1740,22 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
       const workbenchOwnerProxy = workbenchSyncRequest && Boolean(requestNodeId)
         && ![MOBILE_PLATFORM, EVEN_G2_PLATFORM].includes(requestEnrollment?.platform)
         && nodeRegistry.authenticateOwnerProxy(requestNodeId, scopedBearer);
+      // A worker-only computer was paired without owner authority. Its
+      // credential heartbeats, fetches and answers its own control and
+      // history work, and revokes itself. No chat, task, memory, roster,
+      // integration, or reconnect route accepts it.
+      const workerOnlyRouteAllowed = requestEnrollment?.workerOnly !== true
+        || (method === "POST" && WORKER_ONLY_NODE_ROUTES.has(pathname));
       // On an authenticated main, operational node routes accept ONLY the
       // credential enrolled for this stable node id. A main-wide dashboard
       // token must never let one paired node poll another node's control queue.
       const nodeScopedAuth = ownerProxyRoute || ((nodeScopedRoute || nodeClientRoute || mobileNodeRoute)
-        ? g2NodeRouteAllowed && mobileRouteAllowed && nodeRegistry.authenticate(requestNodeId, scopedBearer)
+        ? g2NodeRouteAllowed && mobileRouteAllowed && workerOnlyRouteAllowed && nodeRegistry.authenticate(requestNodeId, scopedBearer)
         : false);
+      // Name the limit only to the holder of that node's own credential.
+      const nodeCredentialRefusal = !workerOnlyRouteAllowed && nodeRegistry.authenticate(requestNodeId, scopedBearer)
+        ? "this computer is paired worker-only; its credential is limited to heartbeat and control routes"
+        : "missing or invalid scoped node credential";
       // Even Hub runs the G2 client in a phone webview whose Origin is not the
       // daemon's origin. Bypass only the browser-origin check, and only after
       // the request has proven its G2 scoped bearer credential (and, when
@@ -1785,7 +1817,8 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
         ownerAuthenticated: gatewayOwnerAuthenticated,
         ownerBearerAuthenticated: gatewayOwnerBearerAuthenticated,
         localActor: gatewayLocalActor,
-        allowInsecureRemote: allowInsecureNodeRelay
+        allowInsecureRemote: allowInsecureNodeRelay,
+        fleetHost: hostsFleetSupervisor()
       })) return;
 
       // Auth gate. Webhooks self-validate, /health stays open, setup routes
@@ -1794,13 +1827,13 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
       const setupBypass = setupActive && setupRoutes;
       if (!isPublicRoute(pathname) && !setupBypass) {
         const auth = nodeScopedRoute
-          ? { ok: Boolean(requestNodeId && nodeScopedAuth), reason: "missing or invalid scoped node credential" }
+          ? { ok: Boolean(requestNodeId && nodeScopedAuth), reason: nodeCredentialRefusal }
           : g2CodeRequest && requestNodeId
             ? { ok: g2CodeIssuer, reason: "this computer is not authorized by the main owner to request glasses codes" }
           : workbenchSyncRequest && requestNodeId
             ? { ok: workbenchOwnerProxy, reason: "this computer is not authorized by the main owner to sync Workbench auth" }
           : (nodeClientRoute || mobileNodeRoute || ownerProxyRoute) && requestNodeId
-            ? { ok: nodeScopedAuth, reason: "missing or invalid scoped node credential" }
+            ? { ok: nodeScopedAuth, reason: nodeCredentialRefusal }
             : checkAuth(req, url, getAuthToken());
         if (!auth.ok) {
           // Browsers (Accept: text/html) get the login form on ANY failed GET,
@@ -2277,10 +2310,14 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
           return sendJson(res, 400, { error: "nodeId and nodeToken are required" });
         }
         try {
-          const enrollment = nodeRegistry.enroll(body.nodeId, body.nodeToken, { ownerProxyToken: body.ownerProxyToken ?? null });
-          return sendJson(res, 200, { nodeId: body.nodeId, enrolled: true, created: enrollment.created });
+          // workerOnly: the computer asked to be paired without any owner
+          // authority. The answer echoes it so the node knows this main
+          // enforces the narrower credential.
+          const workerOnly = body.workerOnly === true;
+          const enrollment = nodeRegistry.enroll(body.nodeId, body.nodeToken, { ownerProxyToken: body.ownerProxyToken ?? null, workerOnly });
+          return sendJson(res, 200, { nodeId: body.nodeId, enrolled: true, created: enrollment.created, ...(workerOnly ? { workerOnly: true } : {}) });
         } catch (error) {
-          if (error.code === "NODE_ALREADY_ENROLLED") {
+          if (["NODE_ALREADY_ENROLLED", "WORKER_ONLY_NODE", "WORKER_ONLY_CONVERSION"].includes(error.code)) {
             return sendJson(res, 409, { error: error.message });
           }
           return sendJson(res, 400, { error: error.message });
@@ -2297,7 +2334,10 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
       }
       if (isNodeReconnectRequestRoute(method, pathname)) {
         const result = nodeReconnect.create(requestNodeId);
-        if (!result.ok) return sendJson(res, result.code === "unknown_node" ? 404 : 409, { error: result.code, message: result.message });
+        if (!result.ok) {
+          const status = result.code === "unknown_node" ? 404 : result.code === "worker_only_node" ? 403 : 409;
+          return sendJson(res, status, { error: result.code, message: result.message });
+        }
         return sendJson(res, result.created ? 201 : 200, result.request);
       }
       if (method === "GET" && pathname === "/nodes/reconnect/requests") {
@@ -2830,6 +2870,16 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
             .map((e) => row(e, { status: statusFor(e.lastSeenAt, now), statusAsOf: nowIso }));
           return respond([selfRow("main"), ...others], {
             pairedTo: null, stale: false, cachedAt: null, unreachableReason: null,
+            services: await localServicesPromise
+          });
+        }
+        if (pairing.workerOnly === true) {
+          // The main's roster is owner data; a worker-only credential is not
+          // offered it. Show the pairing itself, not a false outage.
+          const mainRow = row({ role: "main", url: pairing.remote, lastSeenAt: null }, { status: "unknown", statusAsOf: nowIso });
+          mainRow.name ??= hostLabel(pairing.remote);
+          return respond([mainRow, selfRow("node")], {
+            pairedTo: pairing.remote, workerOnly: true, stale: false, cachedAt: null, unreachableReason: null,
             services: await localServicesPromise
           });
         }
@@ -10149,7 +10199,15 @@ async function renderNodesOnce({ showLoading = true } = {}) {
   // The default experience when a main is down is this banner, not the table,
   // so it has to say three things plainly: we could not reach it, why, and
   // how old the rows below actually are.
-  const banner = data.stale
+  const banner = data.workerOnly
+    ? \`<div class="card">
+         <div class="name">Worker-only pairing</div>
+         <div class="desc">
+           This computer holds only its node credential for <code>\${escapeHtml(self.pairedTo ?? "")}</code>.
+           It runs work the main sends it and cannot read the main's computers or act for you there. Open the main's dashboard to see every computer.
+         </div>
+       </div>\`
+    : data.stale
     ? \`<div class="card warn-banner">
          <div class="name warn">Can't reach the main — showing what I last knew</div>
          <div class="desc">

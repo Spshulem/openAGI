@@ -89,6 +89,9 @@ export function attachVoiceRelay({ nodeRegistry, getAuthToken = () => null, crea
     catch { return deny(502); }
     const localOwnerToken = getAuthToken();
     const isLocalOwner = Boolean(localOwnerToken && safeEqual(token, localOwnerToken));
+    // A worker-only computer holds no credential that may speak for the
+    // owner on main, not even a pairing secret awaiting erasure.
+    if (isLocalOwner && pairing.workerOnly === true) return deny(403);
     const upstreamToken = isLocalOwner
       ? ((pairing.nodeEnrollmentConfirmed === true && pairing.ownerProxyToken) || pairing.token || null)
       : token;
