@@ -10139,8 +10139,6 @@ Command preview: ${card.command ?? "(not supplied)"}`,
           const current = settings.current.model;
           if (current && !models.some(m => m.id === current)) models.push({ id: current, label: current });
           settings.supported.model = models.map(m => ({ ...m, selectable: true }));
-        } else if (kind === "agy") {
-          settings.supported.model = settings.supported.model.filter(m => m.id === settings.current.model);
         }
       }
       return codingResult;

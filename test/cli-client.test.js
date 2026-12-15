@@ -584,3 +584,17 @@ test("live model CLI never writes for API-only IDs or retries an unconfirmed cha
   assert.equal((await liveModels(client, "gpt-new")).active.model, "gpt-new");
   assert.equal(writes.length, 1);
 });
+
+test("worker model reads stay on the local capability and cannot write a Supervisor preference", async () => {
+  const { liveModels } = await import("../src/cli-client.js");
+  const calls = [];
+  const client = { request: async (method, route) => {
+    calls.push([method, route]);
+    return { ok: true, json: { providers: [{ id: "codex", models: ["gpt-worker"] }] } };
+  } };
+  const summary = await liveModels(client, undefined, { worker: true });
+  assert.equal(summary.catalogs[0].source, "worker pool");
+  assert.equal(summary.active.model, "main default unknown");
+  await assert.rejects(liveModels(client, "gpt-worker", { worker: true }), /owner client/);
+  assert.deepEqual(calls, [["GET", "/fleet/api/load-balancer?refresh=1"]]);
+});

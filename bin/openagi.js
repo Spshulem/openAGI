@@ -80,12 +80,19 @@ function makeClient(flags) {
   return { client: new CliClient(target), target };
 }
 
-function workspaceClient(flags) {
+function workspaceClient(flags, { workerInventory = false } = {}) {
   const { target, client } = makeClient(flags);
   if (target.source !== "node.json" || !target.nodeId) return { client, source: target.source, origin: target.url };
   // Leave the upstream grant on the desktop daemon. It already proxies
   // fleet queries to the paired hub and enforces the caller's access.
-  if (!readNodeConfig()?.ownerProxyToken) throw new Error("The paired device lacks workspace access. Check openagi reconnect on this device.");
+  const pairing = readNodeConfig();
+  if (pairing?.workerOnly === true) {
+    if (!workerInventory || !pairing.workerOnlyEnforced) throw new Error("Worker-only pairing. Use the main’s owner client for chat settings and coding history.");
+    const local = resolveUpdateTarget();
+    if (!local.token) throw new Error("Local worker authentication is unavailable.");
+    return { client: new CliClient(local), worker: true, source: "local worker inventory", origin: local.url };
+  }
+  if (!pairing?.ownerProxyToken) throw new Error("The paired device lacks workspace access. Check openagi reconnect on this device.");
   const local = resolveUpdateTarget();
   if (!local.token) throw new Error("Local owner authentication is unavailable.");
   return { client: new CliClient(local), source: "paired main via local daemon", origin: target.url };
@@ -244,7 +251,8 @@ async function cmdStatus(flags) {
     console.log(`  user tasks: ${s.pending ?? 0} pending · ${s.total ?? 0} total`);
   }
   try {
-    const workspace = workspaceClient(flags);
+    const workspace = workspaceClient(flags, { workerInventory: true });
+    if (workspace.worker) console.log("  Fleet scope: local worker inventory");
     const [fleet, work] = await Promise.all([
       workspace.client.request("GET", "/fleet/api/state"),
       workspace.client.request("GET", "/fleet/api/active-work?limit=1")
@@ -716,9 +724,9 @@ async function cmdTick(flags) {
 // with recommendations for what to set. Reads the same env the daemon uses.
 async function cmdModels(flags) {
   if (flags.live || flags.useProxy !== undefined) {
-    const { client, origin } = workspaceClient(flags);
+    const { client, origin, worker } = workspaceClient(flags, { workerInventory: flags.useProxy === undefined });
     const { liveModels } = await import("../src/cli-client.js");
-    const report = await liveModels(client, flags.useProxy);
+    const report = await liveModels(client, flags.useProxy, { worker });
     if (flags.json) console.log(JSON.stringify({ origin, ...report }));
     else {
       console.log(origin + " · " + report.active.provider + " · " + (report.active.model || "default"));
@@ -822,7 +830,7 @@ async function cmdSessions(positional, flags, coding = false) {
   if (Object.hasOwn(flags, "limit") && (!Number.isSafeInteger(limit) || limit <= 0)) throw new Error("Expected a positive --limit.");
   const query = positional.join(" ").trim();
   if (query.length > 200) throw new Error("Use up to 200 characters to filter sessions.");
-  const { client, source, origin } = workspaceClient(flags);
+  const { client, source, origin } = workspaceClient(flags, { workerInventory: !coding });
   const { listSessions } = await import("../src/cli-sessions.js");
   const result = await listSessions(client, { coding, query, limit });
   if (flags.json) console.log(JSON.stringify({ origin, source, ...result }));

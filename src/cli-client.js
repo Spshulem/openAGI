@@ -675,7 +675,14 @@ export async function useCliProvider(client, choice, { replace = false } = {}) {
 }
 
 // The serving hub, not a paired worker's local .env, owns Supervisor chat.
-export async function liveModels(client, selected) {
+export async function liveModels(client, selected, { worker = false } = {}) {
+  if (worker) {
+    if (selected !== undefined) throw new Error("Use the owner client on main to select a model.");
+    const result = await client.request("GET", "/fleet/api/load-balancer?refresh=1");
+    if (!result.ok || !Array.isArray(result.json?.providers)) throw new Error("Worker pool discovery unavailable.");
+    return { active: { provider: "worker inventory only", model: "main default unknown" },
+      catalogs: result.json.providers.map(p => ({ provider: p.id, source: "worker pool", models: p.models ?? [], issue: result.json.catalogIssue })) };
+  }
   const get = async () => {
     const res = await client.request("GET", "/settings/models?catalog=1");
     if (!res.ok || !res.json?.providers || !res.json.active) {

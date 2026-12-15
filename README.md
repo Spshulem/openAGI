@@ -485,7 +485,7 @@ You set **one base model** for everything (`OPENAI_MODEL` / `ANTHROPIC_MODEL`). 
 
 Run `openagi models` to see the plan — which job runs on which model, why each is safe to shrink, and exactly what to set to start saving.
 
-On a client with owner access, run `openagi models --live` for the serving hub’s current proxy, API and local CLI catalogs. Use `openagi models --use-proxy MODEL_ID` to set the Supervisor default for future turns. This checks the private pool before saving and reads the active provider and model back. It sends no prompt. Worker-only pairing does not grant access to this setting. Antigravity choices are for agent sessions.
+On a client with owner access, run `openagi models --live` for the serving hub’s current proxy, API and local CLI catalogs. Use `openagi models --use-proxy MODEL_ID` to set the Supervisor default for future turns. This checks the private pool before saving and reads the active provider and model back. It sends no prompt. With enforced worker-only pairing, the read-only commands show the local worker’s inventory. They do not grant access to the main chat setting. Antigravity choices are for agent sessions.
 
 The Supervisor checks whether stalled work should continue before sending a nudge. With a private OpenAI-compatible pool, this check uses the pool’s model list and structured Responses endpoint. A rejected or incomplete answer holds the job. Public Decisions features cannot reuse the private key; they require a separately configured Decisions credential.
 
