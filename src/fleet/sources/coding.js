@@ -333,7 +333,11 @@ export function isPaseoThreadTransferred(thread, refs) {
   return false;
 }
 
-function ownerText(raw, { includeReplies = false } = {}) {
+// Canonical owner-intake text for coding chats.  The Fleet request ledger is
+// sourced from the Supervisor conversation too, but coding/Paseo chats are
+// also owner-authenticated input.  Keep this parser in the coding source so
+// every intake path applies the same service-envelope and card-reply rules.
+export function ownerRequestText(raw, { includeReplies = false } = {}) {
   let text = String(raw ?? "").trim();
   if (text.startsWith("Context from earlier turns in this chat.")) {
     const marker = "Current user message follows:";
@@ -360,7 +364,7 @@ function ownerText(raw, { includeReplies = false } = {}) {
 }
 
 function originalAssignment(event) {
-  const text = ownerText(event.text);
+  const text = ownerRequestText(event.text);
   return isTrivialFollowup(text) ? "" : redactSecrets(text).slice(0, 4000);
 }
 
@@ -371,7 +375,7 @@ export async function recoverOwnerHistory(store, thread) {
   let initial = "";
   for (const event of events) {
     if (!initial) initial = originalAssignment(event);
-    const text = ownerText(event.text, { includeReplies: true });
+    const text = ownerRequestText(event.text, { includeReplies: true });
     if (text) turns.push({ role: "user", text: redactSecrets(text), at: event.ts ?? event.at });
   }
   if (!initial) return false;
@@ -478,7 +482,7 @@ export function listCodingFleetThreads(
         // The display formatter unwraps agent notifications. Don't let it
         // silently turn a notification without a title into an owner order.
         const display = cleanTranscriptMessageText(ev.text);
-        const owner = ev.role === "user" ? ownerText(ev.text, { includeReplies: true }) : "";
+        const owner = ev.role === "user" ? ownerRequestText(ev.text, { includeReplies: true }) : "";
         if (owner) ownerScopeTurns.push({ role: "user", text: redactSecrets(owner), at: ev.ts ?? ev.at });
         const cleanText = ev.role !== "user" ? display : owner || (isServiceTurn(display) ? display : "");
         if (!cleanText) continue;

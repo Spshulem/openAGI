@@ -922,7 +922,14 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
   events.on("computer-use", (data) => broadcast("computer-use", data));
   events.on("outreach", (data) => broadcast("outreach", data));
   events.on("outreach-resolved", (data) => broadcast("outreach-resolved", data));
-  events.on("coding-event", (data) => broadcast("coding-event", data));
+  events.on("coding-event", (data) => {
+    broadcast("coding-event", data);
+    // Coding/Paseo owner turns must enter the durable Requests/Active Work
+    // intake immediately, even when the owner never opens the Fleet page.
+    if (data?.type === "message" && data?.event?.role === "user") {
+      runtime.fleetSupervisor?.scheduleOwnerRequestIntake?.();
+    }
+  });
   events.on("coding-queue", (data) => broadcast("coding-queue", data));
   events.on("coding-approval", (data) => broadcast("coding-approval", data));
   events.on("outreach-updated", (data) => broadcast("outreach-updated", data));

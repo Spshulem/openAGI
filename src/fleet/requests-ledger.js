@@ -2345,7 +2345,7 @@ export class RequestsLedgerStore {
 
   // Fill only missing receipts. No dispatch, approvals or outcome inference
   // from old assistant prose. Never resurrect a dismissed or merged child.
-  recoverOwnerHistory(messages, { now = Date.now(), ownerDirective = null } = {}) {
+  recoverOwnerHistory(messages, { now = Date.now(), ownerDirective = null, windowDays = 90 } = {}) {
     const { captured, overrides, retired = [] } = this._read();
     const known = new Set([...Object.keys(overrides), ...retired]);
     const sources = new Set();
@@ -2404,7 +2404,7 @@ export class RequestsLedgerStore {
         && (adjacent.has(row.id) || parentIds.some(id => hasSourceMessage(row, id)))));
     const missing = [];
     buildOwnerRequestsLedger({
-      messages: pending, captured: related, retryParents, now, ownerDirective, windowDays: 30,
+      messages: pending, captured: related, retryParents, now, ownerDirective, windowDays,
       recordCaptured: rows => {
         // The display page is bounded; persistence needs every derived row.
         for (const item of rows) {
