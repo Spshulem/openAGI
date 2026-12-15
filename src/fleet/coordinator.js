@@ -6,6 +6,7 @@
 //   - batchActCards: rapid multi-card triage with per-card safety preflight
 
 import { githubThrottle, throttledGh } from "./github-throttle.js";
+import { workCheckDue } from "./work-check.js";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -1234,16 +1235,26 @@ export async function inspectRepoStatus(supervisor, { repo = null, workspace = n
   for (const thread of [...(supervisor?.knownThreads ?? []), ...(supervisor?.lastThreads ?? [])].map(([, value]) => value)) {
     for (const ref of thread?.prRefs ?? []) addTrackedRef(ref);
   }
-  for (const item of supervisor?.activeWork?.state?.items ?? []) addTrackedRef(item?.prRef);
+  const dueNumbers = new Set();
+  const now = supervisor?.now?.() ?? Date.now();
+  for (const item of supervisor?.activeWork?.state?.items ?? []) {
+    addTrackedRef(item?.prRef);
+    if (!workCheckDue(item, now)) continue;
+    const pr = parsePrRef(item.prRef);
+    if (pr?.repo.toLowerCase() === resolvedRepo.toLowerCase()) dueNumbers.add(pr.number);
+  }
   const represented = new Set([
     ...(Array.isArray(rawOpen) ? rawOpen : []).map((pr) => `${resolvedRepo}#${pr.number}`),
     ...(Array.isArray(rawMerged) ? rawMerged : []).map((pr) => `${resolvedRepo}#${pr.number}`)
   ]);
   const trackedPrs = [];
-  const trackedCandidates = [...trackedRefs.entries()]
+  const backlog = [...trackedRefs.entries()]
     .filter(([ref]) => !represented.has(ref))
-    .sort(([, a], [, b]) => (Date.parse(a.reconciledAt ?? "") || 0) - (Date.parse(b.reconciledAt ?? "") || 0))
-    .slice(0, 8);
+    .sort(([, a], [, b]) => (Date.parse(a.reconciledAt ?? "") || 0) - (Date.parse(b.reconciledAt ?? "") || 0));
+  // A goal's deadline needs its own PR read. Give due checks up to half
+  // the existing budget so a failing lookup cannot starve ordinary reads.
+  const due = backlog.filter(([, pr]) => dueNumbers.has(pr.number)).slice(0, 4);
+  const trackedCandidates = [...due, ...backlog.filter(entry => !due.includes(entry))].slice(0, 8);
   await Promise.all(trackedCandidates.map(async ([ref, number]) => {
     try {
       const viewed = await runImpl(
