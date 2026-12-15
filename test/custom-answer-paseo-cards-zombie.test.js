@@ -288,7 +288,7 @@ test("supervisor ActiveWork ready_pr synthesis never resurrects missing/closed/m
   const prs = new Map([
     ["acme/app#20", { ref: "acme/app#20", state: "CLOSED", closedAt: "2026-12-10T10:00:00.000Z", headOid: "sha20", title: "Closed PR 20", ci: { state: "SUCCESS" } }],
     ["acme/app#21", { ref: "acme/app#21", state: "OPEN", isDraft: false, headOid: "sha21", title: "Red PR 21", ci: { state: "FAILURE" } }],
-    ["acme/app#22", { ref: "acme/app#22", state: "OPEN", isDraft: false, headOid: "sha22", title: "Green PR 22", ci: { state: "SUCCESS" } }]
+    ["acme/app#22", { ref: "acme/app#22", state: "OPEN", isDraft: false, headOid: "sha22", title: "Green PR 22", ci: { state: "SUCCESS" }, mergeable: "MERGEABLE", mergeState: "CLEAN", defaultBranch: "main", baseRef: "main" }]
   ]);
   // Running threads referencing these PRs populate `prs` in the scan without
   // directly raising policy ready cards, isolating the ActiveWork ready_pr synthesis path.
@@ -307,6 +307,19 @@ test("supervisor ActiveWork ready_pr synthesis never resurrects missing/closed/m
     // Live OPEN + SUCCESS PR #22 should synthesize with askedHead: "sha22"
     { followThroughState: "ready_pr", prRef: "acme/app#22", prState: "OPEN", prCiState: "SUCCESS", goal: "Green PR 22" }
   ];
+  for (const [number, patch] of [
+    [23, { baseRef: "merged-parent-branch" }],
+    [24, { reviewDecision: "CHANGES_REQUESTED" }],
+    [25, { unresolvedThreads: 1 }],
+    [26, { gates: [{ name: "required", state: "FAILURE" }] }],
+    [27, { mergeState: "UNKNOWN" }],
+    [28, { mergeState: null, mergeable: null }]
+  ]) {
+    const ref = "acme/app#" + number;
+    prs.set(ref, { ...prs.get("acme/app#22"), ref, headOid: "sha" + number, ...patch });
+    threads.push({ ...threads[2], key: "paseo:local.t" + number, id: "t" + number, prRefs: [ref] });
+    activeWorkItems.push({ followThroughState: "orphan_pr", prRef: ref, goal: "Green CI but not ready" });
+  }
   const { supervisor } = makeSupervisor(t, { now, threads, prs, activeWorkItems });
 
   await supervisor.tick("test");

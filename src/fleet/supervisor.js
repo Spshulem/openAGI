@@ -602,6 +602,9 @@ export function settledAsk(question, { thread = null, pr = null, prMissing = fal
   if (question.kind === "ready" && pr?.state === "OPEN" && pr.stackParent && !hasFollowupChoice(question)) {
     return `Waiting for parent PR ${pr.stackParent}`;
   }
+  if (question.kind === "ready" && pr?.state === "OPEN" && pr.defaultBranch && pr.baseRef !== pr.defaultBranch && !hasFollowupChoice(question)) {
+    return "Verify non-default target branch before requesting a merge";
+  }
   if (pr && SETTLED_PR_STATES.has(pr.state) && !hasFollowupChoice(question)) {
     // An ask made after the merge (a release, QA on it) is not about it —
     // unless the ask explicitly treats the PR as still open/unmerged ("PR #283 is up", mergeAsk)
@@ -16266,7 +16269,10 @@ Command preview: ${card.command ?? "(not supplied)"}`,
         }
         // Never synthesize a "CI is green" ready card purely from stale ActiveWork
         // fields when live GitHub state is missing, non-OPEN, draft, or non-SUCCESS.
-        if (!livePr || livePr.state !== "OPEN" || livePr.isDraft || livePr.stackParent || livePr.ci?.state !== "SUCCESS") continue;
+        if (!livePr || livePr.state !== "OPEN" || !livePr.headOid || livePr.ci?.state !== "SUCCESS") continue;
+        const readiness = prReadiness(livePr, null);
+        const reviewRequired = readiness.onlyHumanLeft && livePr.reviewDecision === "REVIEW_REQUIRED";
+        if (!readiness.ready && !reviewRequired) continue;
         const parsedPr = parsePrRef(aw.prRef);
         if (!parsedPr) continue;
         asks.push({
@@ -16278,12 +16284,14 @@ Command preview: ${card.command ?? "(not supplied)"}`,
             dedupeKey: `ready:${aw.prRef}`,
             threadKey: aw.owner?.threadKey ?? null,
             prRef: aw.prRef,
-            askedHead: livePr.headOid ?? aw.prHeadSha ?? null,
+            askedHead: livePr.headOid,
             project: aw.project ?? null,
-            title: `PR #${parsedPr.number} ready for merge review: ${clampText(redactSecrets(livePr?.title || aw.goal || aw.prRef), 100)}`,
+            title: `PR #${parsedPr.number} ${reviewRequired ? "needs reviewer approval" : "ready for merge review"}: ${clampText(redactSecrets(livePr.title || aw.goal || aw.prRef), 100)}`,
             body: clampText(
               redactSecrets(
-                `CI is green on ${aw.prRef}${aw.goal ? ` (Goal: ${aw.goal})` : ""}. ${config.ownerName === "the owner" ? "The owner" : config.ownerName} reviews every merge — inspect the PR diff and merge when satisfied.`
+                `CI passed on ${aw.prRef} at ${livePr.headOid.slice(0, 8)}${livePr.baseRef ? " into " + livePr.baseRef : ""}. `
+                + (reviewRequired ? "GitHub still requires an approving review. " : "Review the diff before deciding whether to merge. ")
+                + (aw.goal ? `Goal: ${aw.goal}. ` : "") + (aw.doneCriteria ? `Verify: ${aw.doneCriteria}` : "")
               ),
               600
             ),
@@ -16779,6 +16787,7 @@ Command preview: ${card.command ?? "(not supplied)"}`,
         && askPrRef
         && askPr
         && !askPr.stackParent
+        && (!askPr.defaultBranch || askPr.baseRef === askPr.defaultBranch)
         && !this.ownerDirective({ threadKey: fields.threadKey, prRef: askPrRef }, "act")
         && !this.questionDirective(question, "act")
         && autoExpectedHeadSha

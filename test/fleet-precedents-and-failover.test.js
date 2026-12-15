@@ -630,6 +630,11 @@ test("groupQuestions and supervisor.act handle orphan ActiveWork ready PRs (thre
           isDraft: false,
           ci: { state: "SUCCESS" },
           title: "Fix orphan PR surfacing",
+          mergeState: "BLOCKED",
+          mergeable: "MERGEABLE",
+          reviewDecision: "REVIEW_REQUIRED",
+          defaultBranch: "main",
+          baseRef: "main",
           headOid: "abc1234567"
         }
       ]
@@ -647,6 +652,9 @@ test("groupQuestions and supervisor.act handle orphan ActiveWork ready PRs (thre
     assert.equal(open.length, 1);
     assert.equal(open[0].prRef, "buildbetter-app/buildbetter#9253");
     assert.equal(open[0].threadKey, null);
+    assert.match(open[0].title, /needs reviewer approval/);
+    assert.match(open[0].body, /abc12345 into main/);
+    assert.doesNotMatch(open[0].body, /merge when satisfied/);
   });
 });
 
