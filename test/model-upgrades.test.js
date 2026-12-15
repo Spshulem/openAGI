@@ -6,7 +6,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { catalogServes, checkModelUpgrades, configuredModels, newestSuccessor, parseModelId, readModelUpgradeCache, suggestModelUpgrades } from "../src/model-upgrades.js";
+import { catalogServes, checkModelUpgrades, configuredModels, frontierCatalogModels, latestCatalogModel, newestSuccessor, parseModelId, readModelUpgradeCache, suggestModelUpgrades } from "../src/model-upgrades.js";
 import { DEFAULT_OPENAI_MODEL, DEFAULT_OPENAI_SMALL_MODEL } from "../src/model-router.js";
 import { OpenAIResponsesProvider } from "../src/model-provider.js";
 import { CodexCliProvider, codexCliStatus } from "../src/cli-subscription-providers.js";
@@ -51,6 +51,35 @@ test("successor is the newest same-variant model, never a different tier or spec
   assert.equal(newestSuccessor("gpt-5.4-mini", OPENAI_IDS), "gpt-6-luna", "size ladder maps to luna");
   assert.equal(newestSuccessor("gpt-5.4", ["gpt-5.5-2026-04-23", "gpt-5.5"]), "gpt-5.5", "undated alias over snapshot");
   assert.equal(newestSuccessor("claude-sonnet-4-6", ["claude-sonnet-4-7", "claude-opus-5-0", "claude-sonnet-4-5"]), "claude-sonnet-4-7");
+});
+
+test("latestCatalogModel chooses the newest usable live model without a maintained ID list", () => {
+  assert.equal(latestCatalogModel("openai", ["gpt-6.2-sol", "gpt-6.3-astra", "gpt-6.3-luna", "gpt-image-9"]), "gpt-6.3-astra");
+  assert.equal(latestCatalogModel("anthropic", ["claude-sonnet-6-1", "claude-opus-5-5", "claude-opus-6-0"]), "claude-sonnet-6-1");
+  assert.equal(latestCatalogModel("openai", ["gpt-image-9", "codex-auto-review"]), null);
+  assert.deepEqual(frontierCatalogModels("openai", ["gpt-6.2-sol", "gpt-6.3-astra", "gpt-image-9"]), ["gpt-6.3-astra"]);
+});
+
+test("an unpinned private proxy refreshes the provider default from its live catalog", async () => {
+  const env = {
+    OPENAI_API_KEY: "sk-proxy",
+    OPENAI_BASE_URL: "http://127.0.0.1:8318/v1"
+  };
+  const provider = new OpenAIResponsesProvider({
+    env,
+    fetchImpl: async (url) => {
+      assert.equal(url, "http://127.0.0.1:8318/v1/models");
+      return new Response(JSON.stringify({ data: [
+        { id: "gpt-6.2-sol" },
+        { id: "gpt-6.3-astra" },
+        { id: "gpt-image-9" }
+      ] }));
+    }
+  });
+  assert.equal(provider.model, "gpt-6.2-sol");
+  await provider.refreshLiveDefault();
+  assert.equal(provider.model, "gpt-6.3-astra");
+  assert.equal(provider.router.baseModel, "gpt-6.3-astra");
 });
 
 test("owner's live config: suggests gpt-6.2-sol for OPENAI_MODEL and flags a missing model", () => {

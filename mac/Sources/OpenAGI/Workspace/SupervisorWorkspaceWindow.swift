@@ -213,6 +213,7 @@ final class SupervisorWindowController {
         await SharedSupervisorClient.shared.refreshAll()
         await FleetConsumer.shared.refresh()
         await PendingApprovalConsumer.shared.refresh()
+        await WorkspaceInfraStore.shared.refreshLoadBalancer(force: true)
       }
       return
     }
@@ -354,6 +355,30 @@ enum MacLaunchModelCatalog {
 
     return result
   }
+
+  static func preferredModel(from options: [MacModelOption]) -> MacModelOption? {
+    options.max { lhs, rhs in
+      let left = modelSortKey(lhs.id)
+      let right = modelSortKey(rhs.id)
+      if left.version != right.version {
+        for (l, r) in zip(left.version, right.version) where l != r { return l < r }
+        return left.version.count < right.version.count
+      }
+      if left.variantRank != right.variantRank { return left.variantRank < right.variantRank }
+      return lhs.id.localizedCaseInsensitiveCompare(rhs.id) == .orderedDescending
+    }
+  }
+
+  private static func modelSortKey(_ id: String) -> (version: [Int], variantRank: Int) {
+    let parts = id.replacingOccurrences(of: "_", with: "-").split(separator: "-").map(String.init)
+    let numericParts = parts.dropFirst().prefix(while: { token in
+      !token.isEmpty && token.split(separator: ".").allSatisfy { $0.allSatisfy({ $0.isNumber }) }
+    })
+    let numeric = numericParts.flatMap { $0.split(separator: ".").compactMap { Int($0) } }
+    let variant = parts.dropFirst(1 + numericParts.count).joined(separator: " ").lowercased()
+    let rank = variant.contains("astra") ? 4 : variant.contains("opus") ? 3 : variant.contains("sol") ? 2 : variant.contains("terra") ? 1 : 0
+    return (numeric, rank)
+  }
 }
 
 struct SupervisorWorkspaceView: View {
@@ -419,7 +444,7 @@ struct SupervisorWorkspaceView: View {
 
   @State private var showNewSessionCreator = false
   @State private var newSessionWorkspace = ""
-  @State private var newSessionModel = "gpt-6.2-sol"
+  @State private var newSessionModel = ""
   @State private var newSessionEffort = "medium"
   @State private var newSessionLocation = "openagi"
   @State private var newSessionTitle = ""
@@ -444,6 +469,43 @@ struct SupervisorWorkspaceView: View {
       activeModelId: supervisor.activeModelId,
       currentSelection: newSessionModel
     )
+  }
+
+  private func synchronizeNewSessionModel() {
+    guard newSessionModel.isEmpty else { return }
+    if let active = supervisor.activeModelId,
+       supervisor.activeProvider == "openai",
+       quickLaunchModelOptions.contains(where: { $0.id.caseInsensitiveCompare(active) == .orderedSame }) {
+      newSessionModel = active
+    } else if let preferred = MacLaunchModelCatalog.preferredModel(from: quickLaunchModelOptions) {
+      newSessionModel = preferred.id
+    }
+  }
+
+  /// The load balancer is the source of truth for models that can actually run
+  /// on this installation. Curated values remain an offline fallback; a newly
+  /// advertised model must appear without a Mac app update.
+  private func liveLoadBalancerOptions(for ids: Set<String>) -> [MacModelOption] {
+    var seen = Set<String>()
+    var result: [MacModelOption] = []
+    for pool in infraStore.loadBalancer?.providers ?? [] where ids.contains(pool.id.lowercased()) {
+      for raw in pool.models {
+        let id = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !id.isEmpty, seen.insert(id.lowercased()).inserted else { continue }
+        result.append(MacModelOption(id: id, label: MacModelOption.displayName(for: id)))
+      }
+    }
+    return result
+  }
+
+  private var liveCodexModelOptions: [MacModelOption] {
+    let live = liveLoadBalancerOptions(for: ["codex", "openai", "codex-cli"])
+    return live.isEmpty ? MacModelOption.curatedOpenAI : live
+  }
+
+  private var liveClaudeModelOptions: [MacModelOption] {
+    let live = liveLoadBalancerOptions(for: ["claude", "anthropic", "claude-cli"])
+    return live.isEmpty ? MacModelOption.curatedClaude : live
   }
 
   @State private var inspectorSelection: WorkspaceInspectorSelection? = nil
@@ -1137,6 +1199,8 @@ struct SupervisorWorkspaceView: View {
       await approvals.refresh()
       await infraStore.refreshNodes()
       await infraStore.refreshCron()
+      await infraStore.refreshLoadBalancer(force: true)
+      synchronizeNewSessionModel()
       AppDelegate.updateDockBadge(count: waitingTotal)
     }
     .preferredColorScheme(appearance.resolvedColorScheme)
@@ -2537,9 +2601,8 @@ struct SupervisorWorkspaceView: View {
     .frame(width: 460)
     .background(WorkspaceTheme.surface)
     .task {
-      if infraStore.loadBalancer == nil {
-        await infraStore.refreshLoadBalancer()
-      }
+      await infraStore.refreshLoadBalancer(force: true)
+      synchronizeNewSessionModel()
     }
   }
 
@@ -3483,7 +3546,7 @@ struct SupervisorWorkspaceView: View {
     }
 
     Section("OpenAI API") {
-      ForEach(MacModelOption.curatedOpenAI) { option in
+      ForEach(liveCodexModelOptions) { option in
         Button {
           Task { await supervisor.selectOpenAIModel(option.id) }
         } label: {
@@ -3495,9 +3558,9 @@ struct SupervisorWorkspaceView: View {
         }
       }
     }
-    if supervisor.anthropicConfigured {
+    if supervisor.anthropicConfigured || !liveClaudeModelOptions.isEmpty {
       Section("Claude API") {
-        ForEach(MacModelOption.curatedClaude) { option in
+        ForEach(liveClaudeModelOptions) { option in
           Button {
             Task {
               await supervisor.selectModelPreference(
@@ -3752,6 +3815,7 @@ struct SupervisorWorkspaceView: View {
           await fleet.fetchPortfolio()
           await fleet.fetchOwnerRequests()
           await approvals.refresh()
+          await infraStore.refreshLoadBalancer(force: true)
           for key in expandedThreadKeys {
             await fleet.loadDetail(key)
           }
@@ -5553,11 +5617,14 @@ struct SupervisorWorkspaceView: View {
   ) -> some View {
     let isUpdating = fleet.sessionSettingsUpdating.contains(threadKey)
     let modelChoices: [FleetSessionSettingOption] = {
-      let fromHub = (settings?.availableModels ?? []).filter(\.selectable)
-      if !fromHub.isEmpty { return fromHub }
-      var fallback = (MacModelOption.curatedOpenAI + MacModelOption.curatedClaude).map {
+      var merged = (settings?.availableModels ?? []).filter(\.selectable).map {
         FleetSessionSettingOption(id: $0.id, label: $0.label)
       }
+      let live = liveCodexModelOptions + liveClaudeModelOptions
+      for option in live where !merged.contains(where: { $0.id.caseInsensitiveCompare(option.id) == .orderedSame }) {
+        merged.append(FleetSessionSettingOption(id: option.id, label: option.label))
+      }
+      var fallback = merged
       if let cur = settings?.model, !cur.isEmpty, !fallback.contains(where: { $0.id == cur }) {
         fallback.insert(FleetSessionSettingOption(id: cur, label: MacModelOption.displayName(for: cur)), at: 0)
       }

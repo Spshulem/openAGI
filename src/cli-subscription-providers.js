@@ -48,7 +48,36 @@ const claudeEffortsForModel = (model) => {
 };
 
 const MAX_CLI_OUTPUT_BYTES = 2 * 1024 * 1024;
-const DEFAULT_CLI_TIMEOUT_MS = 120_000;
+// A fleet turn can spend most of its time waiting for a provider account to
+// recover from a transient 503. Two minutes cut off otherwise resumable
+// Codex/Claude turns while the proxy is still failing over.
+export const DEFAULT_CLI_TIMEOUT_MS = 300_000;
+const HIGH_REASONING_CLI_TIMEOUT_MS = 600_000;
+
+function configuredCliTimeout(env, provider) {
+  const keys = provider === "codex"
+    ? ["CODEX_CLI_TIMEOUT_MS", "OPENAGI_CLI_TIMEOUT_MS"]
+    : ["CLAUDE_CLI_TIMEOUT_MS", "OPENAGI_CLI_TIMEOUT_MS"];
+  for (const key of keys) {
+    const value = Number(env?.[key]);
+    if (Number.isFinite(value) && value >= 30_000) return Math.min(value, 1_800_000);
+  }
+  return DEFAULT_CLI_TIMEOUT_MS;
+}
+
+function timeoutForReasoning({ baseMs, env, provider, effort, explicit }) {
+  if (explicit) return baseMs;
+  const normalized = String(effort ?? "").trim().toLowerCase();
+  if (!["high", "xhigh", "max"].includes(normalized)) return baseMs;
+  const keys = provider === "codex"
+    ? ["CODEX_CLI_HIGH_REASONING_TIMEOUT_MS", "OPENAGI_HIGH_REASONING_CLI_TIMEOUT_MS"]
+    : ["CLAUDE_CLI_HIGH_REASONING_TIMEOUT_MS", "OPENAGI_HIGH_REASONING_CLI_TIMEOUT_MS"];
+  for (const key of keys) {
+    const value = Number(env?.[key]);
+    if (Number.isFinite(value) && value >= 30_000) return Math.min(value, 1_800_000);
+  }
+  return Math.max(baseMs, HIGH_REASONING_CLI_TIMEOUT_MS);
+}
 export const MAX_INLINE_SYSTEM_PROMPT_BYTES = 32 * 1024;
 const FINAL_ANSWER_NOTE = [
   "The runtime has finished the available tool phase.",
@@ -933,7 +962,9 @@ export class ClaudeCliProvider {
       : (this.env?.CLAUDE_CLI_FAST_MODEL !== undefined
         ? String(this.env.CLAUDE_CLI_FAST_MODEL).trim()
         : DEFAULT_CLAUDE_CLI_FAST_MODEL);
-    this.timeoutMs = options.timeoutMs ?? DEFAULT_CLI_TIMEOUT_MS;
+    this.timeoutMsExplicit = options.timeoutMs !== undefined
+      || ["CLAUDE_CLI_TIMEOUT_MS", "OPENAGI_CLI_TIMEOUT_MS"].some((key) => this.env?.[key] !== undefined);
+    this.timeoutMs = options.timeoutMs ?? configuredCliTimeout(this.env, "claude");
     this.maxToolHops = options.maxToolHops ?? (Number(this.env?.OPENAGI_MAX_TOOL_HOPS) || 6);
     this.maxInputTokens = options.maxInputTokens ?? maxInputTokensFromEnv(this.env, DEFAULT_MAX_INPUT_TOKENS);
     this.transientRetries = options.transientRetries ?? DEFAULT_CLI_TRANSIENT_RETRIES;
@@ -1010,11 +1041,18 @@ export class ClaudeCliProvider {
       ? args.reasoningEffort
       : this._configuredEffort(chosenModel, args.task ?? "chat");
     const effort = claudeEffortsForModel(chosenModel).includes(requestedEffort) ? requestedEffort : null;
+    const timeoutMs = timeoutForReasoning({
+      baseMs: this.timeoutMs,
+      env: this.env,
+      provider: "claude",
+      effort,
+      explicit: this.timeoutMsExplicit
+    });
     const runner = new CliTurnRunner({
       name: this.name,
       env: this.env,
       homeDir: this.homeDir,
-      timeoutMs: this.timeoutMs,
+      timeoutMs,
       maxToolHops: this.maxToolHops,
       maxInputTokens: this.maxInputTokens,
       transientRetries: this.transientRetries,
@@ -1057,7 +1095,7 @@ export class ClaudeCliProvider {
           res = await this.run(bin, cliArgs, {
             cwd: os.tmpdir(),
             env: buildCliChildEnv({ env: this.env, homeDir: this.homeDir, kind: "claude", binPath: bin }),
-            timeoutMs: this.timeoutMs,
+            timeoutMs,
             input: `${userPrompt}${attachmentNote}`,
             signal
           });
@@ -1067,7 +1105,7 @@ export class ClaudeCliProvider {
           }
         }
         if (res?.timedOut) {
-          const err = new Error(`Claude CLI timed out after ${Math.round(this.timeoutMs / 1000)}s.`);
+            const err = new Error(`Claude CLI timed out after ${Math.round(timeoutMs / 1000)}s.`);
           err.provider = this.name;
           err.openagiProvider = this.name;
           throw err;
@@ -1114,7 +1152,9 @@ export class CodexCliProvider {
     this.fastModel = options.fastModel !== undefined
       ? options.fastModel
       : (String(this.env?.CODEX_CLI_FAST_MODEL ?? "").trim() || null);
-    this.timeoutMs = options.timeoutMs ?? DEFAULT_CLI_TIMEOUT_MS;
+    this.timeoutMsExplicit = options.timeoutMs !== undefined
+      || ["CODEX_CLI_TIMEOUT_MS", "OPENAGI_CLI_TIMEOUT_MS"].some((key) => this.env?.[key] !== undefined);
+    this.timeoutMs = options.timeoutMs ?? configuredCliTimeout(this.env, "codex");
     this.maxToolHops = options.maxToolHops ?? (Number(this.env?.OPENAGI_MAX_TOOL_HOPS) || 6);
     this.maxInputTokens = options.maxInputTokens ?? maxInputTokensFromEnv(this.env, DEFAULT_MAX_INPUT_TOKENS);
     this.transientRetries = options.transientRetries ?? DEFAULT_CLI_TRANSIENT_RETRIES;
@@ -1202,11 +1242,18 @@ export class CodexCliProvider {
       ? args.reasoningEffort
       : this._configuredEffort(chosenModel, args.task ?? "chat");
     const effort = codexEffortsForModel(chosenModel).includes(requestedEffort) ? requestedEffort : null;
+    const timeoutMs = timeoutForReasoning({
+      baseMs: this.timeoutMs,
+      env: this.env,
+      provider: "codex",
+      effort,
+      explicit: this.timeoutMsExplicit
+    });
     const runner = new CliTurnRunner({
       name: this.name,
       env: this.env,
       homeDir: this.homeDir,
-      timeoutMs: this.timeoutMs,
+      timeoutMs,
       maxToolHops: this.maxToolHops,
       maxInputTokens: this.maxInputTokens,
       transientRetries: this.transientRetries,
@@ -1254,12 +1301,12 @@ export class CodexCliProvider {
           const res = await this.run(bin, cliArgs, {
             cwd: dir,
             env: buildCliChildEnv({ env: this.env, homeDir: this.homeDir, kind: "codex", binPath: bin }),
-            timeoutMs: this.timeoutMs,
+            timeoutMs,
             input: combinedPrompt,
             signal
           });
           if (res?.timedOut) {
-            const err = new Error(`Codex CLI timed out after ${Math.round(this.timeoutMs / 1000)}s.`);
+            const err = new Error(`Codex CLI timed out after ${Math.round(timeoutMs / 1000)}s.`);
             err.provider = this.name;
             err.openagiProvider = this.name;
             throw err;

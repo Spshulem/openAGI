@@ -25,11 +25,18 @@ struct CodingProjectsView: View {
     @State private var showImport: Bool = false
 
     private var visibleChats: [CodingChat] {
-        CodingWorkspaceProjection.filterChats(
+        let filtered = CodingWorkspaceProjection.filterChats(
             chats,
             projectId: selectedProjectId,
             includeArchived: includeArchived
         )
+        var seen = Set<String>()
+        return filtered.filter { seen.insert($0.chatId).inserted }
+    }
+
+    private var uniqueProjects: [CodingProject] {
+        var seen = Set<String>()
+        return projects.filter { seen.insert($0.projectId).inserted }
     }
 
     var body: some View {
@@ -175,7 +182,7 @@ struct CodingProjectsView: View {
                             }
                         }
                     }
-                    ForEach(projects) { project in
+                    ForEach(uniqueProjects) { project in
                         Button {
                             selectedProjectId = project.projectId
                         } label: {

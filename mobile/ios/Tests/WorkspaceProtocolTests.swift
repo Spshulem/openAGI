@@ -31,6 +31,30 @@ final class WorkspaceProtocolTests: XCTestCase {
         XCTAssertTrue(settings.hasUsableCloudModel)
     }
 
+    func testLiveLoadBalancerModelsAreAvailableToTheModelPicker() throws {
+        let json = #"{"ok":true,"providers":[
+          {"id":"codex","label":"Codex","activeAccounts":4,"totalAccounts":4,"availableModels":2,"models":["gpt-6.3-astra","gpt-6.3-astra"]},
+          {"id":"antigravity","label":"Antigravity","activeAccounts":0,"totalAccounts":1,"availableModels":1,"models":["gemini-4-neon"],"status":"exhausted"}
+        ]}"#
+        let status = try ProtocolDecoder.json.decode(LoadBalancerStatus.self, from: Data(json.utf8))
+        XCTAssertEqual(LiveModelCatalog.models(in: status, for: "codex-cli"), ["gpt-6.3-astra"])
+        XCTAssertEqual(LiveModelCatalog.label(for: "gpt-6.3-astra"), "GPT-6.3 Astra")
+        XCTAssertEqual(LiveModelCatalog.pool(in: status, for: "antigravity")?.normalizedStatus, "exhausted")
+
+        let claudeUpdate = try XCTUnwrap(LiveModelCatalog.settingsUpdate(for: "claude-opus-5-5", pool: "claude"))
+        XCTAssertEqual(claudeUpdate.preference, "anthropic")
+        XCTAssertEqual(claudeUpdate.anthropicModel, "claude-opus-5-5")
+        let codexUpdate = try XCTUnwrap(LiveModelCatalog.settingsUpdate(for: "gpt-6.3-astra", pool: "codex"))
+        XCTAssertEqual(codexUpdate.preference, "openai")
+        XCTAssertEqual(codexUpdate.openaiModel, "gpt-6.3-astra")
+        XCTAssertNil(LiveModelCatalog.settingsUpdate(for: "gemini-4-neon", pool: "antigravity"))
+
+        let update = try ProtocolDecoder.jsonEncoder.encode(ModelSettingsUpdate(
+            preference: "codex-cli", codexCliModel: "gpt-6.3-astra"))
+        let fields = try XCTUnwrap(JSONSerialization.jsonObject(with: update) as? [String: String])
+        XCTAssertEqual(fields["codexCliModel"], "gpt-6.3-astra")
+    }
+
     func testOnboardingRequiresTheActiveCloudProviderToBeConfigured() {
         let configured = ModelSettings.KeyProvider(configured: true, model: nil)
         let missing = ModelSettings.KeyProvider(configured: false, model: nil)

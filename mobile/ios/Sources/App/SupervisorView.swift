@@ -41,6 +41,7 @@ struct SupervisorView: View {
     @State private var state: FleetState?
     @State private var walkthrough: SupervisorWalkthrough?
     @State private var modelSettings: ModelSettings?
+    @State private var loadBalancerStatus: LoadBalancerStatus?
     @State private var isSwitchingModel = false
     @State private var loadError: DaemonError?
     @State private var lastLoadFailed = false
@@ -159,7 +160,8 @@ struct SupervisorView: View {
 
     private var cards: [SupervisorCard] {
         guard let state else { return [] }
-        return SupervisorFormat.allActionableCards(state)
+        var seen = Set<String>()
+        return SupervisorFormat.allActionableCards(state).filter { seen.insert($0.id).inserted }
     }
 
     private var decisionItems: [SupervisorDecisionItem] {
@@ -337,8 +339,10 @@ struct SupervisorView: View {
     /// FYIs and completions (needsYou false): listed apart in Needs You,
     /// never counted in it.
     private var updateCards: [SupervisorCard] {
-        (state?.cards ?? []).filter {
+        var seen = Set<String>()
+        return (state?.cards ?? []).filter {
             !$0.id.isEmpty
+                && seen.insert($0.id).inserted
                 && !SupervisorAttentionCounting.isActionable(needsYou: $0.needsYou)
                 && !optimisticallyDismissedCardIDs.contains($0.id)
                 && !model.isCardTombstoned($0)
@@ -2036,8 +2040,10 @@ struct SupervisorView: View {
         case "claude-cli": return "Claude CLI"
         case "codex-cli": return modelSettings?.providers.codexCli?.available == true ? "Codex plan" : "Codex · Sign in on hub"
         case "chatgpt": return "ChatGPT plan"
-        case "anthropic": return "Claude API"
-        case "openai": return "OpenAI API"
+        case "anthropic":
+            return modelSettings?.active.model.map { "Claude · \(LiveModelCatalog.label(for: $0))" } ?? "Claude API"
+        case "openai":
+            return modelSettings?.active.model.map { "Codex · \(LiveModelCatalog.label(for: $0))" } ?? "OpenAI API"
         default: return modelSettings?.active.model ?? "Model"
         }
     }
@@ -2112,18 +2118,34 @@ struct SupervisorView: View {
 
     @ViewBuilder
     private var modelMenuItems: some View {
+            Button {
+                Task { await selectModelPreference(preference: "auto") }
+            } label: {
+                modelMenuRow("Automatic (hub routing)", selected: modelSettings?.preference == "auto")
+            }
             if modelSettings?.providers.claudeCli?.available == true {
-                Button {
-                    Task { await selectModelPreference(preference: "claude-cli", claudeCliModel: "claude-sonnet-5-5") }
-                } label: {
-                    modelMenuRow("Claude Account (Pass-Through)", selected: modelSettings?.active.provider == "claude-cli")
+                Section("Claude subscription") {
+                    Button {
+                        Task { await selectModelPreference(preference: "claude-cli") }
+                    } label: {
+                        modelMenuRow("Claude Account (Pass-Through)", selected: modelSettings?.active.provider == "claude-cli" && modelSettings?.active.model == nil)
+                    }
                 }
             }
             if modelSettings?.providers.codexCli?.available == true {
-                Button {
-                    Task { await selectModelPreference(preference: "codex-cli") }
-                } label: {
-                    modelMenuRow("Codex subscription", selected: modelSettings?.active.provider == "codex-cli")
+                Section("Codex subscription") {
+                    Button {
+                        Task { await selectModelPreference(preference: "codex-cli") }
+                    } label: {
+                        modelMenuRow("Codex default", selected: modelSettings?.active.provider == "codex-cli" && modelSettings?.active.model == nil)
+                    }
+                    if let manual = modelSettings?.providers.codexCli?.model?.trimmingCharacters(in: .whitespacesAndNewlines), !manual.isEmpty, manual != "auto" {
+                        Button {
+                            Task { await selectModelPreference(preference: "codex-cli", codexCliModel: manual) }
+                        } label: {
+                            modelMenuRow(LiveModelCatalog.label(for: manual), selected: modelSettings?.active.provider == "codex-cli" && modelSettings?.active.model == manual)
+                        }
+                    }
                 }
             }
             if modelSettings?.providers.chatgpt?.signedIn == true {
@@ -2155,6 +2177,49 @@ struct SupervisorView: View {
                     }
                 }
             }
+            liveModelMenuSection(pool: "claude", title: "Claude · load balancer")
+            liveModelMenuSection(pool: "codex", title: "Codex · load balancer")
+            if let pool = LiveModelCatalog.pool(in: loadBalancerStatus, for: "antigravity"), !pool.models.isEmpty {
+                Section("Load balancer · fleet only") {
+                    ForEach(pool.models, id: \.self) { mID in
+                        HStack {
+                            Text(LiveModelCatalog.label(for: mID))
+                            Spacer()
+                            Text(pool.normalizedStatus == "exhausted" ? "Unavailable" : "Fleet")
+                                .font(.caption)
+                                .foregroundStyle(pool.normalizedStatus == "exhausted" ? Theme.alert : Theme.muted)
+                        }
+                    }
+                }
+            }
+    }
+
+    @ViewBuilder
+    private func liveModelMenuSection(pool: String, title: String) -> some View {
+        if let livePool = LiveModelCatalog.pool(in: loadBalancerStatus, for: pool) {
+            let models = LiveModelCatalog.models(in: loadBalancerStatus, for: pool)
+            Section(title) {
+                ForEach(models, id: \.self) { modelID in
+                    if let update = LiveModelCatalog.settingsUpdate(for: modelID, pool: pool) {
+                        Button {
+                            Task { await selectModelPreference(
+                                preference: update.preference ?? "auto",
+                                anthropicModel: update.anthropicModel,
+                                openaiModel: update.openaiModel
+                            ) }
+                        } label: {
+                            modelMenuRow(
+                                LiveModelCatalog.label(for: modelID),
+                                selected: LiveModelCatalog.isSelected(modelSettings, model: modelID, pool: pool)
+                            )
+                        }
+                    }
+                }
+                Text("Live from the paired OpenAGI load balancer · \(livePool.activeAccounts)/\(livePool.totalAccounts) accounts")
+                    .font(.caption)
+                    .foregroundStyle(Theme.muted)
+            }
+        }
     }
 
     @ViewBuilder
@@ -2639,6 +2704,7 @@ struct SupervisorView: View {
     private func refresh() async {
         let sequence = nextSequence()
         async let freshModelSettings = try? model.client.modelSettings()
+        async let freshLoadBalancer = try? model.client.fetchLoadBalancerStatus(forceRefresh: false)
         async let freshHierarchy = try? model.client.fleetHierarchy(limit: 60)
         async let freshPortfolio = try? model.client.fleetPortfolio(limit: 60)
         async let freshBudget = try? model.client.budget()
@@ -2655,6 +2721,9 @@ struct SupervisorView: View {
         }
         if let updatedModels = await freshModelSettings {
             modelSettings = updatedModels
+        }
+        if let updatedLoadBalancer = await freshLoadBalancer {
+            loadBalancerStatus = updatedLoadBalancer
         }
         if let updatedHierarchy = await freshHierarchy {
             model.latestFleetHierarchy = updatedHierarchy
@@ -4141,7 +4210,10 @@ private struct ActiveSessionsSheet: View {
     }
 
     private var threads: [FleetThread] {
-        SupervisorFormat.sorted(state?.snapshot?.threads ?? [])
+        var seen = Set<String>()
+        return SupervisorFormat.sorted(state?.snapshot?.threads ?? []).filter {
+            !$0.key.isEmpty && seen.insert($0.key).inserted
+        }
     }
 
     private var recentThreads: [FleetThread] {
@@ -4156,6 +4228,11 @@ private struct ActiveSessionsSheet: View {
     private var activeProject: FleetProjectGroup? {
         guard let selectedProjectId, let hierarchy else { return nil }
         return hierarchy.projects.first(where: { $0.id == selectedProjectId })
+    }
+
+    private func uniqueByID<T: Identifiable>(_ values: [T]) -> [T] where T.ID: Hashable {
+        var seen = Set<T.ID>()
+        return values.filter { seen.insert($0.id).inserted }
     }
 
     private var combinedBoardTasks: [TaskRecord] {
@@ -4650,7 +4727,7 @@ private struct ActiveSessionsSheet: View {
 
             if let work = project.activeWork, !work.items.isEmpty {
                 Section("Tracked Goals (\(work.total))") {
-                    ForEach(work.items) { item in
+                    ForEach(uniqueByID(work.items)) { item in
                         VStack(alignment: .leading, spacing: 3) {
                             HStack {
                                 Text(item.goal)
@@ -4691,7 +4768,7 @@ private struct ActiveSessionsSheet: View {
 
             if !project.schedules.isEmpty {
                 Section("Recurring & Monitoring (\(project.schedules.count))") {
-                    ForEach(project.schedules) { sched in
+                    ForEach(uniqueByID(project.schedules)) { sched in
                         HStack {
                             VStack(alignment: .leading, spacing: 2) {
                                 Text(sched.name)
@@ -4717,9 +4794,9 @@ private struct ActiveSessionsSheet: View {
                 }
             }
 
-            ForEach(project.themes) { theme in
+            ForEach(uniqueByID(project.themes)) { theme in
                 Section("\(theme.name) (\(theme.counts.total))") {
-                    ForEach(theme.sessions) { item in
+                    ForEach(uniqueByID(theme.sessions)) { item in
                         let mapped = resolveThread(
                             key: item.key,
                             title: item.title,
@@ -4770,8 +4847,9 @@ private struct ActiveSessionsSheet: View {
                 }
             }
         } else if let effectiveHierarchy, !effectiveHierarchy.projects.isEmpty {
-            Section("Active Projects (\(effectiveHierarchy.projects.count))") {
-                ForEach(effectiveHierarchy.projects) { project in
+            let uniqueProjects = uniqueByID(effectiveHierarchy.projects)
+            Section("Active Projects (\(uniqueProjects.count))") {
+                ForEach(uniqueProjects) { project in
                     let isSelected = selectedProjectId == project.id
                     Button {
                         selectedProjectId = project.id

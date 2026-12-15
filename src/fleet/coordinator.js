@@ -37,6 +37,7 @@ import { pickHealthyProviderAndModel, probeProxyAvailableProviders } from "./pro
 import { readExhaustedLoadBalancerProviders } from "./lb-status.js";
 import { pickPriorityEntry, priorityModelFor, priorityModelMap, rankProvidersForSelection } from "./provider-priority.js";
 import { getCachedWordOfModelSnapshot, inferTaskType, rankCandidatesWithWordOfModel } from "./word-of-model.js";
+import { frontierCatalogModels, latestCatalogModel } from "../model-upgrades.js";
 
 const OPAQUE_ID_RE = /^(?:paseo chat|wks_[0-9a-f]+|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{6,}|[0-9a-f]{12,64}|(?=[0-9a-f]*\d)[0-9a-f]{4,11})$/i;
 const REPO_SLUG_RE = /^([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)$/;
@@ -3153,7 +3154,8 @@ export async function startNativeCodingSession(supervisor, {
     let proxyHealth = null;
     if ((supervisor?.deps?.env ?? process.env).OPENAGI_DIRECT_CODEX_CHATGPT_ONLY === "1" && !hasExplicitProviderOrModel) {
       agentSettings = { ...agentSettings, provider: "codex", model: priorityModelFor(ownerPreferences, "codex") };
-    } else if (!hasExplicitModel) {
+    }
+    if (!hasExplicitModel) {
       try {
         proxyHealth = await probeProxyAvailableProviders({
           env: supervisor?.deps?.env ?? process.env,
@@ -3177,10 +3179,14 @@ export async function startNativeCodingSession(supervisor, {
         const liveProviderModels = proxyHealth?.checked
           ? (proxyHealth.providerModels?.[agentSettings.provider] ?? null)
           : null;
-        if (Array.isArray(liveProviderModels) && liveProviderModels.length > 1 && ownerPreferences?.wordOfModelEnabled !== false) {
+        if (Array.isArray(liveProviderModels) && liveProviderModels.length > 1) {
           const activeSnapshot = wordOfModelSnapshot ?? (wordOfModelDataDir ? getCachedWordOfModelSnapshot(wordOfModelDataDir) : null);
-          if (activeSnapshot?.models && Object.keys(activeSnapshot.models).length > 0) {
-            const womModel = resolveSmartModelForTask({
+          const catalogProvider = agentSettings.provider === "codex" ? "openai" : agentSettings.provider === "claude" ? "anthropic" : null;
+          const frontier = catalogProvider ? frontierCatalogModels(catalogProvider, liveProviderModels) : [];
+          const liveDefault = catalogProvider ? latestCatalogModel(catalogProvider, frontier) : null;
+          let liveModel = liveDefault;
+          if (activeSnapshot?.models && Object.keys(activeSnapshot.models).length > 0 && ownerPreferences?.wordOfModelEnabled !== false) {
+            liveModel = resolveSmartModelForTask({
               provider: agentSettings.provider,
               explicitModel: null,
               prompt: cleanPrompt,
@@ -3191,13 +3197,13 @@ export async function startNativeCodingSession(supervisor, {
               wordOfModelSnapshot: activeSnapshot,
               dataDir: wordOfModelDataDir,
               store: supervisor?.store ?? null
-            });
-            if (womModel) {
-              agentSettings = {
-                ...agentSettings,
-                model: womModel
-              };
-            }
+            }) ?? liveDefault;
+          }
+          if (liveModel) {
+            agentSettings = {
+              ...agentSettings,
+              model: liveModel
+            };
           }
         }
       } catch { /* proxy health probe is best-effort */ }

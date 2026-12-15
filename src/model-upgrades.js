@@ -70,6 +70,56 @@ export function newestSuccessor(current, availableIds = [], { isDenied = () => f
   return best?.raw ?? null;
 }
 
+// Choose the strongest current model from a live provider catalog. This is
+// intentionally based on the catalog's IDs rather than a maintained list of
+// model names, so a newly released version can be used without a code update.
+// Specialty builds (images, embeddings, auto-review, etc.) are excluded by
+// parseModelId; an unrecognised but usable catalog ID is retained as a final
+// compatibility fallback.
+export function latestCatalogModel(provider, availableIds = [], { isDenied = () => false } = {}) {
+  const clean = [...new Set((Array.isArray(availableIds) ? availableIds : [])
+    .map((item) => String(typeof item === "string" ? item : (item?.id ?? "")).trim()).filter(Boolean))]
+    .filter((id) => !isDenied(id));
+  const parsed = clean.map((raw) => ({ raw, parsed: parseModelId(raw) })).filter((x) => x.parsed);
+  const quality = (entry) => {
+    const variant = entry.parsed.variant;
+    if (entry.parsed.line === "claude") {
+      return variant === "opus" ? 3 : variant === "sonnet" ? 2 : variant === "haiku" ? 1 : 0;
+    }
+    if (provider === "openai") {
+      return variant === "astra" ? 4 : variant === "sol" ? 3 : variant === "terra" ? 2 : variant === "luna" ? 1 : 0;
+    }
+    return 0;
+  };
+  parsed.sort((a, b) => {
+    const av = a.parsed.version;
+    const bv = b.parsed.version;
+    if (av[0] !== bv[0]) return bv[0] - av[0];
+    if (av[1] !== bv[1]) return bv[1] - av[1];
+    const q = quality(b) - quality(a);
+    if (q) return q;
+    if (a.parsed.snapshot !== b.parsed.snapshot) return a.parsed.snapshot ? 1 : -1;
+    return a.raw.localeCompare(b.raw);
+  });
+  if (parsed.length) return parsed[0].raw;
+  return clean.find((id) => !/(?:image|embedding|moderation|auto-review|realtime|audio|transcrib|tts)/i.test(id)) ?? null;
+}
+
+// Keep the newest version line represented by the live catalog. This prevents
+// a stale model from re-entering through a secondary ranking layer after the
+// provider has advertised a newer release.
+export function frontierCatalogModels(provider, availableIds = [], { isDenied = () => false } = {}) {
+  const clean = [...new Set((Array.isArray(availableIds) ? availableIds : [])
+    .map((item) => String(typeof item === "string" ? item : (item?.id ?? "")).trim()).filter(Boolean))]
+    .filter((id) => !isDenied(id));
+  const parsed = clean.map((raw) => ({ raw, parsed: parseModelId(raw) }))
+    .filter((x) => x.parsed && !/(?:image|embedding|moderation|auto-review|realtime|audio|transcrib|tts)/i.test(x.raw));
+  if (!parsed.length) return [];
+  const maxMajor = Math.max(...parsed.map((x) => x.parsed.version[0]));
+  const maxMinor = Math.max(...parsed.filter((x) => x.parsed.version[0] === maxMajor).map((x) => x.parsed.version[1]));
+  return parsed.filter((x) => x.parsed.version[0] === maxMajor && x.parsed.version[1] === maxMinor).map((x) => x.raw);
+}
+
 // Which env keys hold a model, and which provider's catalog they are checked
 // against. Unset keys fall back to the code default (what actually runs).
 export function configuredModels(env = process.env) {

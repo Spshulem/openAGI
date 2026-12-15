@@ -1,7 +1,8 @@
 import { imageContent, imageHistory, unsupportedImageInput } from "./message-attachments.js";
 import { classifyAgentFailure, isTransientProviderError, redactFailureDiagnostic } from "./agent-failure.js";
 import { DEFAULT_ANTHROPIC_MODEL, DEFAULT_OPENAI_MODEL, DEFAULT_REASONING_EFFORT, ModelRouter, reasoningEffortsForModel } from "./model-router.js";
-import { resolveLatestDefaultModel } from "./model-upgrades.js";
+import { latestCatalogModel, resolveLatestDefaultModel } from "./model-upgrades.js";
+import { probeProxyAvailableProviders } from "./fleet/proxy-health.js";
 import { AnthropicToolLoopContext, ToolLoopContext, clipToolOutput, maxInputTokensFromEnv } from "./context-trim.js";
 import { OnDeviceModelProvider } from "./on-device-provider.js";
 import { OfflineFallbackProvider, isNetworkError } from "./offline-fallback-provider.js";
@@ -84,7 +85,20 @@ export class DeterministicModelProvider {
 export class OpenAIResponsesProvider {
   constructor(options = {}) {
     const env = options.env ?? process.env;
-    this.apiKey = options.apiKey ?? env.OPENAI_API_KEY;
+    this.env = env;
+    const configuredBase = options.baseUrl ?? env.OPENAI_BASE_URL;
+    const sharedPrivateProxy = !configuredBase && isUnmeteredProxyBaseUrl(env.ANTHROPIC_BASE_URL)
+      ? env.ANTHROPIC_BASE_URL
+      : null;
+    const sharedProxyKey = sharedPrivateProxy
+      ? (env.ANTHROPIC_AUTH_TOKEN ?? env.CODEX_LB_API_KEY)
+      : undefined;
+    // BuildBot3 exposes one OpenAI-compatible proxy URL for both the Claude
+    // and Codex pools. Let the OpenAI-compatible provider reuse that live
+    // private transport when OPENAI_* is intentionally unset; otherwise a
+    // model selected from the live Codex catalog falls back to api.openai.com
+    // and fails before it can reach the pool.
+    this.apiKey = options.apiKey ?? env.OPENAI_API_KEY ?? sharedProxyKey;
     const autoOpenAIDefault = resolveLatestDefaultModel("openai", DEFAULT_OPENAI_MODEL, {
       dataDir: options.dataDir ?? env.OPENAGI_DATA_DIR ?? null
     });
@@ -99,7 +113,8 @@ export class OpenAIResponsesProvider {
       ? DEFAULT_REASONING_EFFORT
       : null;
     this.reasoningEffort = explicitEffort !== undefined ? explicitEffort : defaultLiveEffort;
-    this.baseUrl = String(options.baseUrl ?? env.OPENAI_BASE_URL ?? "https://api.openai.com/v1").replace(/\/+$/, "");
+    const rawBaseUrl = String(configuredBase ?? sharedPrivateProxy ?? "https://api.openai.com/v1").replace(/\/+$/, "");
+    this.baseUrl = sharedPrivateProxy && !/\/v\d+$/i.test(rawBaseUrl) ? `${rawBaseUrl}/v1` : rawBaseUrl;
     this.timeoutMs = options.timeoutMs ?? 120000;
     // Waits before each retry of a transient provider failure (providerRequest).
     this.providerRetryDelaysMs = Array.isArray(options.retryDelaysMs)
@@ -112,9 +127,33 @@ export class OpenAIResponsesProvider {
     this.maxInputTokens = options.maxInputTokens ?? maxInputTokensFromEnv();
     this.fetchImpl = options.fetchImpl ?? globalThis.fetch;
     this.streamLimits = normalizeSseLimits(options.streamLimits);
+    this.liveDefault = options.model === undefined && !String(env.OPENAI_MODEL ?? "").trim() && this.unmeteredProxy;
+    this.liveDefaultCheckedAt = 0;
+    this.liveDefaultRefresh = null;
+    this.explicitReasoningEffort = explicitEffort !== undefined;
     // Per-task model tiering. Defaults to base for everything until tier env
     // vars are set, so this is a no-op until the user opts in.
     this.router = options.router ?? new ModelRouter({ envPrefix: "OPENAI", baseModel: this.model });
+  }
+
+  async refreshLiveDefault() {
+    if (!this.liveDefault) return;
+    const now = Date.now();
+    if (now - this.liveDefaultCheckedAt < 20_000) return this.liveDefaultRefresh;
+    if (this.liveDefaultRefresh) return this.liveDefaultRefresh;
+    this.liveDefaultCheckedAt = now;
+    this.liveDefaultRefresh = (async () => {
+      const health = await probeProxyAvailableProviders({ env: this.env, fetchImpl: this.fetchImpl, now });
+      const model = latestCatalogModel("openai", health.providerModels?.codex);
+      if (!model) return;
+      this.model = model;
+      if (this.router) this.router.baseModel = model;
+      if (!this.explicitReasoningEffort) {
+        this.reasoningEffort = reasoningEffortsForModel(model).includes(DEFAULT_REASONING_EFFORT)
+          ? DEFAULT_REASONING_EFFORT : null;
+      }
+    })().catch(() => {}).finally(() => { this.liveDefaultRefresh = null; });
+    return this.liveDefaultRefresh;
   }
 
   isConfigured() {
@@ -146,6 +185,7 @@ export class OpenAIResponsesProvider {
   }
 
   async generate({ input, attachments = [], instructions, turnContext, messages = [], memoryHits = [], scrutiny, agent, tools = [], toolRegistry, context = {}, model: modelOverride, tier, task, reasoningEffort: reasoningEffortOverride, maxToolHops: maxToolHopsOverride, extendToolHops, onProgress, onTextDelta }) {
+    await this.refreshLiveDefault();
     const model = this.resolveModel({ model: modelOverride, tier, task });
     let maxToolHops = boundedToolHops(maxToolHopsOverride, this.maxToolHops);
     if (!this.apiKey) throw new Error("OPENAI_API_KEY is not configured.");
@@ -473,6 +513,7 @@ export class OpenAIResponsesProvider {
 export class AnthropicProvider {
   constructor(options = {}) {
     const env = options.env ?? process.env;
+    this.env = env;
     const configuredBase = options.baseUrl ?? env.ANTHROPIC_BASE_URL;
     // The private subscription proxy authenticates with the pool token exposed
     // as ANTHROPIC_AUTH_TOKEN (or CODEX_LB_API_KEY). Accept it only for a
@@ -504,7 +545,26 @@ export class AnthropicProvider {
     this.maxInputTokens = options.maxInputTokens ?? maxInputTokensFromEnv();
     this.fetchImpl = options.fetchImpl ?? globalThis.fetch;
     this.streamLimits = normalizeSseLimits(options.streamLimits);
+    this.liveDefault = options.model === undefined && !String(env.ANTHROPIC_MODEL ?? "").trim() && this.unmeteredProxy;
+    this.liveDefaultCheckedAt = 0;
+    this.liveDefaultRefresh = null;
     this.router = options.router ?? new ModelRouter({ envPrefix: "ANTHROPIC", baseModel: this.model });
+  }
+
+  async refreshLiveDefault() {
+    if (!this.liveDefault) return;
+    const now = Date.now();
+    if (now - this.liveDefaultCheckedAt < 20_000) return this.liveDefaultRefresh;
+    if (this.liveDefaultRefresh) return this.liveDefaultRefresh;
+    this.liveDefaultCheckedAt = now;
+    this.liveDefaultRefresh = (async () => {
+      const health = await probeProxyAvailableProviders({ env: this.env, fetchImpl: this.fetchImpl, now });
+      const model = latestCatalogModel("anthropic", health.providerModels?.claude);
+      if (!model) return;
+      this.model = model;
+      if (this.router) this.router.baseModel = model;
+    })().catch(() => {}).finally(() => { this.liveDefaultRefresh = null; });
+    return this.liveDefaultRefresh;
   }
 
   isConfigured() {
@@ -517,6 +577,7 @@ export class AnthropicProvider {
   }
 
   async generate({ input, attachments = [], instructions, turnContext, messages = [], memoryHits = [], scrutiny, agent, toolRegistry, context = {}, model: modelOverride, tier, task, maxToolHops: maxToolHopsOverride, extendToolHops, onProgress, onTextDelta }) {
+    await this.refreshLiveDefault();
     if (!this.apiKey) throw new Error("ANTHROPIC_API_KEY is not configured.");
     const model = this.resolveModel({ model: modelOverride, tier, task });
     let maxToolHops = boundedToolHops(maxToolHopsOverride, this.maxToolHops);

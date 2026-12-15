@@ -154,6 +154,24 @@ test("CodexCliProvider strips OPENAI_API_KEY, passes out-schema, and completes m
   assert.equal(capturedEnv.CODEX_LB_API_KEY, undefined);
 });
 
+test("Codex CLI timeout follows CODEX_CLI_TIMEOUT_MS and expands high reasoning by default", async () => {
+  const observed = [];
+  const makeProvider = (env, effort) => new CodexCliProvider({
+    homeDir: codexPlanHome(),
+    bin: "/usr/local/bin/codex-stub",
+    env: { PATH: "/usr/bin:/bin", HOME: "/tmp", ...env },
+    run: async (_bin, args, opts) => {
+      observed.push(opts.timeoutMs);
+      fs.writeFileSync(args[args.indexOf("-o") + 1], JSON.stringify({ reply: "ok", tool_calls: [] }));
+      return { code: 0, stdout: "", stderr: "" };
+    }
+  });
+
+  await makeProvider({ CODEX_CLI_TIMEOUT_MS: "420000" }, "high").generate({ input: "wait", reasoningEffort: "high" });
+  await makeProvider({}, "high").generate({ input: "wait", reasoningEffort: "high" });
+  assert.deepEqual(observed, [420_000, 600_000]);
+});
+
 test("a Codex plan limit is neither an API budget error nor a transient retry", async () => {
   let attempts = 0;
   const provider = new CodexCliProvider({

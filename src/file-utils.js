@@ -77,6 +77,7 @@ export function hardenDataDir(dataDir, { log = console.log, warn = console.warn 
   const result = { dirs: 0, files: 0, skipped: 0, failed: 0, truncated: false };
   if (!dataDir) return result;
   const uid = typeof process.getuid === "function" ? process.getuid() : null;
+  const executableRoot = path.resolve(dataDir, "bin") + path.sep;
   let seen = 0;
 
   // Returns the lstat when the caller may descend into `target`, else null.
@@ -96,9 +97,15 @@ export function hardenDataDir(dataDir, { log = console.log, warn = console.warn 
       result.skipped += 1;
       return null; // not ours: don't chmod it, don't walk into it
     }
-    if ((stat.mode & 0o777) !== wantMode) {
+    // ~/.openagi/bin may contain the user's local CLI wrappers. Keep those
+    // owner-executable while still removing every group/world permission;
+    // flattening them to 0600 makes the next provider discovery report the
+    // wrapper as missing after every daemon restart.
+    const isExecutableBinFile = stat.isFile() && path.resolve(target).startsWith(executableRoot);
+    const effectiveMode = isExecutableBinFile && (stat.mode & 0o111) ? (FILE_MODE | 0o100) : wantMode;
+    if ((stat.mode & 0o777) !== effectiveMode) {
       try {
-        fs.chmodSync(target, wantMode);
+        fs.chmodSync(target, effectiveMode);
         if (stat.isDirectory()) result.dirs += 1;
         else result.files += 1;
       } catch {

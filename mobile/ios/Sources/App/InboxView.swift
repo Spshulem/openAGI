@@ -21,17 +21,27 @@ struct InboxView: View {
     @State private var showingSearch = false
 
     private var pendingActions: [PendingAction] {
-        AppModel.filterPendingActions(model.workspace.pendingActions ?? [], tombstones: model.activeActedApprovalIDs)
+        var seen = Set<String>()
+        return AppModel.filterPendingActions(model.workspace.pendingActions ?? [], tombstones: model.activeActedApprovalIDs)
+            .filter { !$0.id.isEmpty && seen.insert($0.id).inserted }
     }
     private var pendingActionsError: String? { model.pendingActionsError }
-    private var clarifications: [Clarification] { model.workspace.clarifications ?? [] }
+    private var clarifications: [Clarification] {
+        var seen = Set<String>()
+        return (model.workspace.clarifications ?? []).filter { !$0.id.isEmpty && seen.insert($0.id).inserted }
+    }
     private var clarificationsError: String? { model.clarificationsError }
     private var isLoading: Bool { model.isRefreshingInbox }
     private var hasLoaded: Bool { model.workspace.pendingActions != nil && model.workspace.clarifications != nil }
     private var isUITesting: Bool { ProcessInfo.processInfo.arguments.contains("--ui-testing") }
 
     private var totalNeedsYouCount: Int {
-        fleetCards.count + pendingActions.count + clarifications.count
+        visibleFleetCards.count + pendingActions.count + clarifications.count
+    }
+
+    private var visibleFleetCards: [SupervisorCard] {
+        var seen = Set<String>()
+        return fleetCards.filter { !$0.id.isEmpty && seen.insert($0.id).inserted }
     }
 
     private var showDecisions: Bool {
@@ -62,7 +72,7 @@ struct InboxView: View {
             List {
                 if !model.isSynced { Section { AgentConnectionRow() } }
 
-                if !isUITesting && (totalNeedsYouCount > 0 || !fleetCards.isEmpty) {
+                if !isUITesting && (totalNeedsYouCount > 0 || !visibleFleetCards.isEmpty) {
                     Section {
                         filterChipsBar
                             .listRowInsets(EdgeInsets(top: 4, leading: Theme.gutter, bottom: 4, trailing: Theme.gutter))
@@ -90,13 +100,13 @@ struct InboxView: View {
                     }
                 }
 
-                if !hasLoaded && isLoading && fleetCards.isEmpty {
+                if !hasLoaded && isLoading && visibleFleetCards.isEmpty {
                     ProgressView("Loading inbox…").frame(maxWidth: .infinity)
                 }
 
-                if showDecisions && !fleetCards.isEmpty {
-                    Section("Needs You · Decisions (\(fleetCards.count))") {
-                        ForEach(fleetCards) { card in
+                if showDecisions && !visibleFleetCards.isEmpty {
+                    Section("Needs You · Decisions (\(visibleFleetCards.count))") {
+                        ForEach(visibleFleetCards) { card in
                             fleetCardRow(card)
                                 .swipeActions(edge: .trailing, allowsFullSwipe: true) {
                                     Button("Dismiss", systemImage: "xmark.circle") {
@@ -445,7 +455,7 @@ struct InboxView: View {
     }
 
     private var isEverythingEmpty: Bool {
-        let visibleDecisions = showDecisions ? fleetCards.count : 0
+        let visibleDecisions = showDecisions ? visibleFleetCards.count : 0
         let visibleApprovals = showApprovals ? pendingActions.count : 0
         let visibleQuestions = showQuestions ? clarifications.count : 0
         return visibleDecisions == 0 && visibleApprovals == 0 && visibleQuestions == 0

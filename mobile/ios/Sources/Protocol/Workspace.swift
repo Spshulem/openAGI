@@ -80,6 +80,86 @@ public struct ModelSettings: Decodable, Sendable, Equatable {
     }
 }
 
+// The load balancer is the source of truth for subscription-backed model
+// availability. Keep this mapping in the protocol layer so the Supervisor
+// picker and the full Model settings screen present the same live catalog.
+public enum LiveModelCatalog {
+    private static func poolID(for provider: String) -> String? {
+        switch provider {
+        case "claude", "claude-cli", "anthropic": return "claude"
+        case "codex", "codex-cli", "openai", "chatgpt": return "codex"
+        case "antigravity": return "antigravity"
+        default: return nil
+        }
+    }
+
+    public static func models(in status: LoadBalancerStatus?, for provider: String) -> [String] {
+        guard let poolID = poolID(for: provider),
+              let pool = status?.providers.first(where: { $0.id.caseInsensitiveCompare(poolID) == .orderedSame }) else {
+            return []
+        }
+        var seen = Set<String>()
+        return pool.models.filter { seen.insert($0).inserted }
+    }
+
+    public static func pool(in status: LoadBalancerStatus?, for provider: String) -> LoadBalancerProviderPool? {
+        guard let poolID = poolID(for: provider) else { return nil }
+        return status?.providers.first { $0.id.caseInsensitiveCompare(poolID) == .orderedSame }
+    }
+
+    public static func label(for model: String) -> String {
+        let id = model.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !id.isEmpty else { return "Model" }
+        let parts = id.replacingOccurrences(of: "_", with: "-")
+            .split(separator: "-").map(String.init)
+        guard let first = parts.first?.lowercased(), parts.count > 1 else { return id }
+        if first == "gpt" {
+            var numeric: [String] = []
+            for token in parts.dropFirst() where token.split(separator: ".").allSatisfy({ $0.allSatisfy({ $0.isNumber }) }) {
+                numeric.append(token)
+            }
+            let version = numeric.joined(separator: ".")
+            let variant = parts.dropFirst(1 + numeric.count).joined(separator: " ").capitalized
+            return variant.isEmpty ? "GPT-\(version)" : "GPT-\(version) \(variant)"
+        }
+        if first == "claude" {
+            return (["Claude"] + parts.dropFirst().map { $0.capitalized }).joined(separator: " ")
+        }
+        if first == "gemini" {
+            return (["Gemini"] + parts.dropFirst().map { $0.capitalized }).joined(separator: " ")
+        }
+        return parts.map { $0.capitalized }.joined(separator: " ")
+    }
+
+    // A live load-balancer pool is reached through the provider API shape on
+    // the paired hub. It is not the phone's local `codex` or `claude` binary:
+    // Codex pool models use the OpenAI-compatible proxy and Claude pool
+    // models use the Anthropic-compatible proxy. Antigravity has no equivalent
+    // settings route yet, so it remains visible as fleet-only until a direct
+    // transport is available.
+    public static func settingsUpdate(for model: String, pool: String) -> ModelSettingsUpdate? {
+        let model = model.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !model.isEmpty else { return nil }
+        switch pool.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+        case "claude": return ModelSettingsUpdate(preference: "anthropic", anthropicModel: model)
+        case "codex": return ModelSettingsUpdate(preference: "openai", openaiModel: model)
+        default: return nil
+        }
+    }
+
+    public static func isSelected(_ settings: ModelSettings?, model: String, pool: String) -> Bool {
+        guard let settings, let update = settingsUpdate(for: model, pool: pool) else { return false }
+        switch update.preference {
+        case "anthropic":
+            return settings.active.provider == "anthropic" && settings.active.model == update.anthropicModel
+        case "openai":
+            return settings.active.provider == "openai" && settings.active.model == update.openaiModel
+        default:
+            return false
+        }
+    }
+}
+
 public struct ModelSettingsUpdate: Encodable, Sendable, Equatable {
     public var preference: String?
     public var anthropicKey: String?

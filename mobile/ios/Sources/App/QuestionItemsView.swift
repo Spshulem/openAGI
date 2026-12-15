@@ -1,6 +1,19 @@
 import SwiftUI
 import SupervisorChannelsKit
 
+enum SupervisorQuestionItems {
+    /// Older hubs can return the same item twice, or an item with no id.
+    /// Keep the first row so SwiftUI never receives duplicate identities.
+    static func unique(_ items: [SupervisorQuestionItem]) -> [SupervisorQuestionItem] {
+        var seen = Set<String>()
+        return items.filter { item in
+            let raw = item.itemId.trimmingCharacters(in: .whitespacesAndNewlines)
+            let key = raw.isEmpty ? "index:\(item.index)" : raw
+            return seen.insert(key).inserted
+        }
+    }
+}
+
 // Needs You asks that carry several independent questions (card.questionItems,
 // src/fleet/decision-items.js). Each question is shown on its own: compactly
 // on the deck card, in full on the decision screen and the Thread sheet, and
@@ -274,7 +287,7 @@ final class QuestionWalkthroughModel {
 
     init(card: SupervisorCard, startItemID: String? = nil, store: QuestionItemsDraftStore) {
         let questionKey = card.questionId ?? card.id
-        let list = card.questionItems
+        let list = SupervisorQuestionItems.unique(card.questionItems)
         let saved = store.drafts(questionID: questionKey, items: list)
         self.cardID = card.id
         self.questionID = questionKey
@@ -302,7 +315,7 @@ final class QuestionWalkthroughModel {
     /// drafts stay unless that question is now sent.
     func reconcile(_ fresh: [SupervisorQuestionItem]) {
         guard !fresh.isEmpty else { return }
-        let byID = Dictionary(fresh.map { ($0.itemId, $0) }, uniquingKeysWith: { first, _ in first })
+        let byID = Dictionary(SupervisorQuestionItems.unique(fresh).map { ($0.itemId, $0) }, uniquingKeysWith: { first, _ in first })
         let updated = items.map { byID[$0.itemId] ?? $0 }
         guard updated != items else { return }
         items = updated
@@ -461,7 +474,7 @@ struct QuestionItemsCompactList: View {
                 .font(.caption.weight(.bold))
                 .foregroundStyle(Theme.muted)
                 .accessibilityIdentifier("question-items-summary")
-            ForEach(card.questionItems) { item in
+            ForEach(SupervisorQuestionItems.unique(card.questionItems)) { item in
                 let style = QuestionItemStatusStyle.of(item, draft: drafts[item.itemId])
                 HStack(alignment: .firstTextBaseline, spacing: 6) {
                     Text("\(Text(QuestionItemsText.title(item)).fontWeight(.semibold)): \(DecisionContract.clean(item.question) ?? item.question)")
@@ -498,7 +511,7 @@ struct QuestionItemsFullList: View {
     var retryingItemID: String? = nil
 
     var body: some View {
-        ForEach(card.questionItems) { item in
+        ForEach(SupervisorQuestionItems.unique(card.questionItems)) { item in
             QuestionItemFullRow(item: item, draft: drafts[item.itemId], idPrefix: idPrefix,
                                 retrying: retryingItemID == item.itemId,
                                 onOpen: { onOpen(item.itemId) },

@@ -247,7 +247,12 @@ final class AppModel {
 
     func actionableFleetCards(from state: FleetState) -> [SupervisorCard] {
         let active = activeActedCardIDs
-        return SupervisorFormat.allActionableCards(state).filter { !Self.isCardTombstoned($0, tombstones: active) }
+        var seen = Set<String>()
+        return SupervisorFormat.allActionableCards(state).filter {
+            !$0.id.isEmpty
+                && seen.insert($0.id).inserted
+                && !Self.isCardTombstoned($0, tombstones: active)
+        }
     }
 
     private func pruneExpiredTombstones(now: Date = Date()) {

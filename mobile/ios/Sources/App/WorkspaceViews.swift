@@ -102,6 +102,7 @@ struct ModelSettingsView: View {
     @State private var openaiModel = ""
     @State private var isWorking = false
     @State private var status: (text: String, isError: Bool)?
+    @State private var loadBalancerStatus: LoadBalancerStatus?
 
     private var choices: [(id: String, label: String)] {
         var list = [("auto", "Automatic"), ("anthropic", "Claude API"), ("openai", "OpenAI API"), ("chatgpt", "ChatGPT plan")]
@@ -152,7 +153,9 @@ struct ModelSettingsView: View {
                             }
                         }
                     }
-                    if !model.isOnPhone, settings.providers.codexCli?.available != true {
+                    if !model.isOnPhone,
+                       settings.providers.codexCli?.available != true,
+                       LiveModelCatalog.models(in: loadBalancerStatus, for: "codex").isEmpty {
                         Text("To use your Codex subscription, install Codex on the OpenAGI hub and run ‘codex login’ with ChatGPT there.")
                             .font(Theme.Typography.caption)
                     }
@@ -174,6 +177,25 @@ struct ModelSettingsView: View {
                     Text(model.isOnPhone
                          ? "Apple Intelligence keeps model requests on this iPhone. Automatic can use saved cloud keys or ChatGPT sign-in. Cloud models send requests to that provider and can fall back to this iPhone when offline."
                          : "Automatic uses Claude, OpenAI, signed-in host accounts, or local Ollama / LM Studio models configured on your hub.")
+                }
+
+                liveModelSettingsSection(pool: "claude", title: "Live Claude load-balancer models", settings: settings)
+                liveModelSettingsSection(pool: "codex", title: "Live Codex load-balancer models", settings: settings)
+
+                if let pool = LiveModelCatalog.pool(in: loadBalancerStatus, for: "antigravity"), !pool.models.isEmpty {
+                    Section("Antigravity · fleet only") {
+                        ForEach(pool.models, id: \.self) { modelID in
+                            HStack {
+                                Text(LiveModelCatalog.label(for: modelID))
+                                Spacer()
+                                Text(pool.normalizedStatus == "exhausted" ? "Unavailable" : "Fleet")
+                                    .font(.caption)
+                                    .foregroundStyle(pool.normalizedStatus == "exhausted" ? Theme.alert : Theme.muted)
+                            }
+                        }
+                    } footer: {
+                        Text("Antigravity is visible in the fleet catalog but has no direct model settings transport on this hub.")
+                    }
                 }
 
                 Section {
@@ -356,11 +378,46 @@ struct ModelSettingsView: View {
         status = nil
         defer { isLoading = false }
         do {
-            settings = try await model.client.modelSettings()
+            async let freshSettings = try? model.client.modelSettings()
+            async let freshLoadBalancer = try? model.client.fetchLoadBalancerStatus(forceRefresh: false)
+            settings = await freshSettings
+            loadBalancerStatus = await freshLoadBalancer
+            if settings == nil {
+                throw DaemonError.malformedResponse
+            }
         } catch is CancellationError {
             return
         } catch {
             status = (ModelSettingsErrorCopy.message(for: error), true)
+        }
+    }
+
+    @ViewBuilder
+    private func liveModelSettingsSection(pool: String, title: String, settings: ModelSettings) -> some View {
+        if let livePool = LiveModelCatalog.pool(in: loadBalancerStatus, for: pool), !livePool.models.isEmpty {
+            Section(title) {
+                ForEach(livePool.models, id: \.self) { modelID in
+                    if let update = LiveModelCatalog.settingsUpdate(for: modelID, pool: pool) {
+                        Button {
+                            Task { _ = await save(update) }
+                        } label: {
+                            HStack {
+                                Text(LiveModelCatalog.label(for: modelID))
+                                Spacer()
+                                if LiveModelCatalog.isSelected(settings, model: modelID, pool: pool) {
+                                    Image(systemName: "checkmark")
+                                        .foregroundStyle(.tint)
+                                }
+                            }
+                        }
+                        .disabled(livePool.normalizedStatus == "exhausted")
+                    }
+                }
+            } footer: {
+                Text(livePool.normalizedStatus == "exhausted"
+                     ? "The catalog is visible, but this pool has no active account right now."
+                     : "Read from the live OpenAGI load balancer; selecting a model uses the paired hub's provider proxy.")
+            }
         }
     }
 

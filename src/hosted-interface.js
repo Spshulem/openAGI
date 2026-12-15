@@ -90,6 +90,7 @@ import { createCompanionRoutes, connectionsPage } from "./companion-routes.js";
 import { inferToneScore } from "./outcome-store.js";
 import { hasConfiguredModel, isFirstRun, renderWizard, renderAdvancedWizard, saveEnv } from "./setup-wizard.js";
 import { readModelUpgradeCache } from "./model-upgrades.js";
+import { isUnmeteredProxyBaseUrl } from "./model-provider.js";
 import {
   NodeRegistry,
   readOrCreateIdentity,
@@ -219,6 +220,8 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
   const modelSettings = () => {
     const active = runtime.agentHost?.modelProvider;
     const inner = unwrapProvider(active);
+    const sharedPrivateProxy = isUnmeteredProxyBaseUrl(process.env.OPENAI_BASE_URL ?? process.env.ANTHROPIC_BASE_URL)
+      && Boolean(String(process.env.ANTHROPIC_AUTH_TOKEN ?? process.env.CODEX_LB_API_KEY ?? "").trim());
     return {
       onboardingPending: !hasConfiguredModel(),
       preference: (process.env.OPENAGI_PROVIDER ?? "auto").toLowerCase(),
@@ -231,7 +234,7 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
       },
       providers: {
         anthropic: { configured: Boolean(process.env.ANTHROPIC_API_KEY), model: process.env.ANTHROPIC_MODEL ?? null },
-        openai: { configured: Boolean(process.env.OPENAI_API_KEY), model: process.env.OPENAI_MODEL ?? null },
+        openai: { configured: Boolean(process.env.OPENAI_API_KEY) || sharedPrivateProxy, model: process.env.OPENAI_MODEL ?? null },
         onDevice: { available: isMobileProfile() || process.platform === "darwin", connected: Boolean(deviceModelHub.connected && deviceModelHub.info && deviceModelHub.info.model !== "unavailable") },
         local: { configured: Boolean(process.env.OPENAGI_LOCAL_MODEL), model: process.env.OPENAGI_LOCAL_MODEL ?? null, baseUrl: process.env.OPENAGI_LOCAL_BASE_URL ?? "http://localhost:11434/v1" },
         chatgpt: (() => { try { const st = chatgptStatus({ dataDir }); return { signedIn: st.signedIn && st.planEnabled, email: st.email ?? null }; } catch { return { signedIn: false, email: null }; } })(),

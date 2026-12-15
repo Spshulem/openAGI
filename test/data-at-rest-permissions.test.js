@@ -97,6 +97,21 @@ test("hardenDataDir is idempotent — a second boot changes nothing", () => {
   assert.equal(second.failed, 0);
 });
 
+test("hardenDataDir preserves owner execute permission for local CLI wrappers", () => {
+  const root = tmp("perm-bin-wrapper-");
+  const bin = path.join(root, "bin");
+  fs.mkdirSync(bin);
+  const wrapper = path.join(bin, "openagi-codex-lb");
+  fs.writeFileSync(wrapper, "#!/bin/sh\n", { mode: 0o755 });
+  fs.chmodSync(wrapper, 0o755);
+
+  const result = hardenDataDir(root, { log: () => {}, warn: () => {} });
+
+  assert.equal(mode(bin), DIR_MODE);
+  assert.equal(mode(wrapper), 0o700, "the wrapper stays executable but private to the owner");
+  assert.equal(result.failed, 0);
+});
+
 test("hardenDataDir preserves file contents and mtime ordering — mode bits only", () => {
   const root = tmp("perm-content-");
   const file = path.join(root, "memory-state.json");

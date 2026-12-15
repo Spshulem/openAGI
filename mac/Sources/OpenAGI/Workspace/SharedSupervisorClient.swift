@@ -1409,7 +1409,32 @@ struct MacModelOption: Identifiable, Equatable, Sendable {
     }
     return curatedOpenAI.first(where: { $0.id == id })?.label
       ?? curatedClaude.first(where: { $0.id == id })?.label
-      ?? id
+      ?? humanReadableCatalogID(id)
+  }
+
+  /// Keep newly advertised load-balancer IDs readable without maintaining a
+  /// client-side list for every model release (for example, gpt-6.3-astra).
+  private static func humanReadableCatalogID(_ id: String) -> String {
+    let parts = id.replacingOccurrences(of: "_", with: "-")
+      .split(separator: "-")
+      .map(String.init)
+    guard let first = parts.first?.lowercased(), parts.count > 1 else { return id }
+    if first == "gpt" {
+      let numeric = parts.dropFirst().prefix(while: { token in
+        !token.isEmpty && token.split(separator: ".").allSatisfy { $0.allSatisfy({ $0.isNumber }) }
+      })
+      let version = numeric.joined(separator: ".")
+      let variant = parts.dropFirst(1 + numeric.count).joined(separator: " ").capitalized
+      return variant.isEmpty ? "GPT-\(version)" : "GPT-\(version) \(variant)"
+    }
+    if first == "claude" {
+      let words = parts.dropFirst().map { token in
+        if !token.isEmpty && token.split(separator: ".").allSatisfy({ $0.allSatisfy({ $0.isNumber }) }) { return token }
+        return token.capitalized
+      }
+      return (["Claude"] + words).joined(separator: " ")
+    }
+    return parts.map { $0.capitalized }.joined(separator: " ")
   }
 }
 
