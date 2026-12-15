@@ -183,7 +183,7 @@ struct ModelSettingsView: View {
                 liveModelSettingsSection(pool: "codex", title: "Live Codex load-balancer models", settings: settings)
 
                 if let pool = LiveModelCatalog.pool(in: loadBalancerStatus, for: "antigravity"), !pool.models.isEmpty {
-                    Section("Antigravity · fleet only") {
+                    Section {
                         ForEach(pool.models, id: \.self) { modelID in
                             HStack {
                                 Text(LiveModelCatalog.label(for: modelID))
@@ -193,6 +193,8 @@ struct ModelSettingsView: View {
                                     .foregroundStyle(pool.normalizedStatus == "exhausted" ? Theme.alert : Theme.muted)
                             }
                         }
+                    } header: {
+                        Text("Antigravity · fleet only")
                     } footer: {
                         Text("Antigravity is visible in the fleet catalog but has no direct model settings transport on this hub.")
                     }
@@ -395,7 +397,7 @@ struct ModelSettingsView: View {
     @ViewBuilder
     private func liveModelSettingsSection(pool: String, title: String, settings: ModelSettings) -> some View {
         if let livePool = LiveModelCatalog.pool(in: loadBalancerStatus, for: pool), !livePool.models.isEmpty {
-            Section(title) {
+            Section {
                 ForEach(livePool.models, id: \.self) { modelID in
                     if let update = LiveModelCatalog.settingsUpdate(for: modelID, pool: pool) {
                         Button {
@@ -413,6 +415,8 @@ struct ModelSettingsView: View {
                         .disabled(livePool.normalizedStatus == "exhausted")
                     }
                 }
+            } header: {
+                Text(title)
             } footer: {
                 Text(livePool.normalizedStatus == "exhausted"
                      ? "The catalog is visible, but this pool has no active account right now."
