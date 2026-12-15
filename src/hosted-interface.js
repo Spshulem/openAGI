@@ -5225,7 +5225,7 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
         // KeepAlive / Mac DaemonController) respawns with the new code.
         // Pass ?all=1 or { includeNodes: true } to also fan out updates to
         // every online enrolled Linux worker node before restarting Main.
-        const body = await readJsonBody(req).catch(() => ({}));
+        const body = await readJsonLimited(req, 8 * 1024).catch(() => ({}));
         const includeNodes = url.searchParams.get("all") === "1"
           || url.searchParams.get("all") === "true"
           || body?.includeNodes === true
