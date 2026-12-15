@@ -1368,14 +1368,16 @@ export class RemoteFleetSupervisor {
     const item = (active?.items ?? []).find((it) => it.id === cleanId) ?? null;
     if (!item) throw new Error(`No tracked goal with id "${cleanId}".`);
     const remaining = Number.isInteger(cursor?.remaining) ? cursor.remaining : null;
-    const accomplished = remaining === 0 || item.outcomeVerified === true;
+    const accomplished = item.outcomeVerified === true;
+    const readyForOwnerSignoff = !accomplished && remaining === 0;
     return {
       ok: true,
       id: cleanId,
       accomplished,
-      continueRequired: !accomplished,
+      readyForOwnerSignoff,
+      continueRequired: !accomplished && !readyForOwnerSignoff,
       confidence: accomplished ? 1 : 0,
-      note: accomplished
+      note: accomplished || readyForOwnerSignoff
         ? 'All tracked batches satisfied; ready for owner verification (`confirm_done`).'
         : 'Definition of Done is not yet satisfied; continue next batch.',
       item

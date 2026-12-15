@@ -2430,10 +2430,20 @@ export function registerCoreTools(registry, runtime) {
           linkedSkill: args.linkedSkill ?? null,
           cursor: args.cursor ?? null
         };
+        const hasMore = Number.isInteger(args.cursor?.remaining) && args.cursor.remaining > 0;
+        if (hasMore && sourceMeta.verificationHold) {
+          delete sourceMeta.verificationHold;
+          if (sourceMeta.blockedReason === "Awaiting outcome verification") delete sourceMeta.blockedReason;
+        }
+        const leaseExpiresAt = Date.parse(sourceMeta.agentLease?.expiresAt ?? "");
+        const keepLiveLease = existingContinuation?.status === "in_progress"
+          && Number.isFinite(leaseExpiresAt)
+          && leaseExpiresAt > (typeof runtime.tasks.clock === "function" ? runtime.tasks.clock() : Date.now());
         continuationTask = existingContinuation && runtime.tasks.update
           ? runtime.tasks.update(existingContinuation.id, {
               description,
               sourceMeta,
+              ...(hasMore && !keepLiveLease && !sourceMeta.blockedReason ? { status: "pending" } : {}),
               ...(taskGoal?.id && existingContinuation.parentGoalId !== taskGoal.id ? { parentGoalId: taskGoal.id } : {})
             })
           : runtime.tasks.add(
@@ -2465,7 +2475,7 @@ export function registerCoreTools(registry, runtime) {
     needsConfirmation: true,
     confirmationRequired: (args) => args?.ownerConfirmedDone === true,
     summarize: (args) => `Mark goal ${args.id} done (owner-confirmed): ${String(args.evidenceSummary ?? "").slice(0, 120)}`,
-    description: "Update batch cursor/evidence on a tracked Goal and evaluate via deterministic checks + OpenAI /v1/decisions whether `doneCriteria` is genuinely accomplished (>= 0.85). If `remaining > 0` or `goal_accomplished < 0.85`, keeps the goal active and ensures the next continuation batch stays scheduled in `queue: 'agent'` instead of stopping prematurely.",
+    description: "Record batch progress and evidence. Zero remaining or a positive model assessment means ready for verification, not accomplished. Confirm completion only with owner approval.",
     parameters: {
       type: "object",
       properties: {
@@ -2493,15 +2503,26 @@ export function registerCoreTools(registry, runtime) {
       }
       if (typeof runtime.fleetSupervisor?.verifyGoalProgress === "function" && String(args.id).startsWith("tw_")) {
         const verdict = await runtime.fleetSupervisor.verifyGoalProgress(args);
-        if (verdict?.accomplished) {
+        if (verdict?.accomplished && verdict?.item?.outcomeVerified === true) {
           retireGoalContinuations(runtime.tasks, { activeWorkId: args.id });
+        } else if (verdict?.readyForOwnerSignoff || verdict?.accomplished) {
+          holdGoalContinuations(runtime.tasks, { activeWorkId: args.id });
+          return { ...verdict, accomplished: false, readyForOwnerSignoff: true, continueRequired: false };
         } else if (runtime.tasks?.add) {
           const existing = openGoalContinuations(runtime.tasks, { activeWorkId: args.id })[0] ?? null;
           if (existing) {
+            const sourceMeta = { ...(existing.sourceMeta ?? {}), cursor: args.cursor ?? verdict?.item?.cursor ?? null };
+            const leaseExpiresAt = Date.parse(sourceMeta.agentLease?.expiresAt ?? "");
+            const keepLiveLease = existing.status === "in_progress"
+              && Number.isFinite(leaseExpiresAt)
+              && leaseExpiresAt > (typeof runtime.tasks.clock === "function" ? runtime.tasks.clock() : Date.now());
+            delete sourceMeta.verificationHold;
+            if (sourceMeta.blockedReason === "Awaiting outcome verification") delete sourceMeta.blockedReason;
+            delete sourceMeta.agentStall;
             runtime.tasks.update(existing.id, {
-              status: "pending",
+              ...(keepLiveLease || sourceMeta.blockedReason ? {} : { status: "pending" }),
               description: `Continue next batch. Done criteria: ${verdict?.item?.doneCriteria ?? ""}\nLatest batch: ${args.evidenceSummary}\nCursor: ${JSON.stringify(args.cursor ?? verdict?.item?.cursor ?? {})}`,
-              sourceMeta: { ...(existing.sourceMeta ?? {}), cursor: args.cursor ?? verdict?.item?.cursor ?? null }
+              sourceMeta
             });
           } else if (verdict?.item && !verdict.item.owner?.threadKey) {
             runtime.tasks.add(
@@ -2519,16 +2540,32 @@ export function registerCoreTools(registry, runtime) {
         return verdict;
       }
       const remaining = Number.isInteger(args.cursor?.remaining) ? args.cursor.remaining : null;
-      const accomplished = Boolean(args.ownerConfirmedDone === true || remaining === 0);
+      const accomplished = args.ownerConfirmedDone === true;
+      const readyForOwnerSignoff = !accomplished && remaining === 0;
       if (accomplished) retireGoalContinuations(runtime.tasks, { goalId: args.id });
+      else if (readyForOwnerSignoff) holdGoalContinuations(runtime.tasks, { goalId: args.id });
+      else if (remaining !== null && remaining > 0) {
+        const existing = openGoalContinuations(runtime.tasks, { goalId: args.id })[0] ?? null;
+        if (existing) {
+          const goal = existing.parentGoalId ? runtime.tasks.getGoal?.(existing.parentGoalId) : null;
+          resumeGoalContinuations(runtime.tasks, { goalId: args.id }, {
+            description: "Continue next batch. Done criteria: " + (goal?.description ?? "")
+              + "\\nLatest batch: " + args.evidenceSummary
+              + "\\nCursor: " + JSON.stringify(args.cursor ?? {}),
+            cursor: args.cursor
+          });
+        }
+      }
       return {
         ok: true,
         id: args.id,
         accomplished,
-        continueRequired: !accomplished,
+        readyForOwnerSignoff,
+        continueRequired: !accomplished && !readyForOwnerSignoff,
         cursor: args.cursor ?? null,
         note: accomplished
           ? "Goal progress verified complete."
+          : readyForOwnerSignoff ? "Verify the deliverable before confirming completion."
           : `Goal still has remaining scope (${remaining ?? "unverified"}); keep continuing batches until doneCriteria is satisfied.`
       };
     }
@@ -2817,8 +2854,37 @@ function openGoalContinuations(tasks, { activeWorkId = null, goalId = null } = {
       || (goalId && t.source === "goal-ledger" && t.parentGoalId === goalId)));
 }
 
-// A goal with nothing left to do retires its queued continuations so
-// autopilot does not pick finished work back up with a stale cursor.
+// Never steal a live lease or replay work while the result awaits verification.
+function holdGoalContinuations(tasks, link) {
+  for (const task of openGoalContinuations(tasks, link)) {
+    if (task.source !== "goal-ledger") continue;
+    const sourceMeta = { ...(task.sourceMeta ?? {}), verificationHold: true };
+    if (!sourceMeta.blockedReason) sourceMeta.blockedReason = "Awaiting outcome verification";
+    tasks.update(task.id, {
+      ...(task.status === "pending" ? { status: "blocked" } : {}),
+      sourceMeta
+    });
+  }
+}
+
+function resumeGoalContinuations(tasks, link, { description = null, cursor = null } = {}) {
+  const now = typeof tasks?.clock === "function" ? tasks.clock() : Date.now();
+  for (const task of openGoalContinuations(tasks, link)) {
+    if (task.source !== "goal-ledger") continue;
+    const sourceMeta = { ...(task.sourceMeta ?? {}) };
+    const leaseExpiresAt = Date.parse(sourceMeta.agentLease?.expiresAt ?? "");
+    const keepLiveLease = task.status === "in_progress" && Number.isFinite(leaseExpiresAt) && leaseExpiresAt > now;
+    delete sourceMeta.verificationHold;
+    if (sourceMeta.blockedReason === "Awaiting outcome verification") delete sourceMeta.blockedReason;
+    delete sourceMeta.agentStall;
+    tasks.update(task.id, {
+      ...(keepLiveLease || sourceMeta.blockedReason ? {} : { status: "pending" }),
+      ...(description ? { description } : {}),
+      sourceMeta: { ...sourceMeta, ...(cursor ? { cursor } : {}) }
+    });
+  }
+}
+
 function retireGoalContinuations(tasks, link) {
   const retired = [];
   for (const task of openGoalContinuations(tasks, link)) {

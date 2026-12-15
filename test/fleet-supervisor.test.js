@@ -86,6 +86,84 @@ function fixture(t, { threads = [makeThread()], prs = null, mode = "observe", de
   return { supervisor, delivered, notified, dataDir };
 }
 
+test("an urgent blocked outcome stays in Projects and Needs You across a closed source and restart", async t => {
+  let now = NOW;
+  const { supervisor, dataDir, delivered } = fixture(t, { threads: [], now: () => now });
+  const input = {
+    project: "Example", theme: "Marketplace review", kind: "goal",
+    threadKey: "codex:old", state: "blocked", permittedNudges: "none", pinned: true,
+    goal: "Record a narrated walkthrough and verify the demo URL",
+    blocker: "The reviewer backend was retired.", nextAction: "Identify a replacement test environment."
+  };
+  const { item } = supervisor.trackWork(input);
+  const visible = s => s.getState().cards.filter(c => c.needsYou && c.questionId);
+  assert.equal(visible(supervisor).length, 1);
+  const qid = visible(supervisor)[0].questionId;
+  const question = supervisor.store.question(qid);
+  assert.equal(supervisor.questionForOwner(question), question, "unrelated directives must not retire this outreach");
+  assert.match(JSON.stringify(visible(supervisor)[0]), /replacement test environment/i);
+  assert.equal(visible(supervisor)[0].project, "Example");
+  const project = supervisor.getPortfolio().projects.find(p => p.name === "Example");
+  assert.ok(project.openQuestions.some(q => q.id === qid));
+  assert.equal(project.counts.needsYou, 1);
+  assert.equal(supervisor.getState().activeSummary.needsYou, 1);
+  supervisor.snoozeQuestion(qid, new Date(now + 3600000).toISOString());
+  assert.equal(visible(supervisor).length, 0);
+  supervisor.muteThread("codex:old", { hours: 1 });
+  supervisor.syncWorkBlockers();
+  assert.equal(supervisor.store.question(qid).status, "open");
+  assert.equal(supervisor.store.question(qid).snoozedUntil, new Date(now + 3600000).toISOString());
+  supervisor.unmuteThread("codex:old");
+  now += 22 * 86400000;
+  const restarted = new FleetSupervisor({ dataDir, config: supervisor.config, deps: supervisor.deps });
+  await restarted.tick();
+  assert.deepEqual(visible(restarted).map(c => c.questionId), [qid]);
+  restarted.dismissQuestion(qid);
+  await restarted.actActiveWork(item.id, { op: "update_tracking", nextAction: "Check the new workspace again." });
+  now += 22 * 86400000;
+  await restarted.tick();
+  assert.equal(visible(restarted).length, 0);
+  assert.equal(restarted.activeWork.state.items.find(i => i.id === item.id).outcomeVerified, false);
+  await restarted.actActiveWork(item.id, { op: "update_tracking", blocker: "The new test workspace requires access." });
+  assert.equal(visible(restarted).length, 1);
+  assert.notEqual(visible(restarted)[0].questionId, qid);
+  await restarted.actActiveWork(item.id, { op: "update_tracking", blocker: null });
+  assert.equal(visible(restarted).length, 0);
+  assert.deepEqual(delivered, []);
+});
+
+test("normal-priority recording blockers and pending signoff survive without a live thread", async t => {
+  const { supervisor } = fixture(t, { threads: [] });
+  const { item } = supervisor.trackWork({ project: "Example", kind: "goal",
+    goal: "Record a demo video", doneCriteria: "Check audio and playback",
+    blocker: "Review workspace unavailable", state: "blocked" });
+  const cards = () => supervisor.getState().cards.filter(c => c.needsYou);
+  assert.equal(cards().length, 1);
+  await supervisor.actActiveWork(item.id, { op: "update_tracking", blocker: null });
+  assert.equal(cards().length, 0);
+  await supervisor.verifyGoalProgress({ id: item.id, cursor: { remaining: 0 } });
+  assert.equal(cards().length, 1);
+  assert.match(JSON.stringify(cards()[0]), /Check audio and playback/);
+  await supervisor.verifyGoalProgress({ id: item.id, ownerConfirmedDone: true });
+  assert.equal(cards().length, 0);
+});
+
+test("a live session decision suppresses the duplicate project blocker", async t => {
+  const thread = makeThread({ key: "codex:old", state: "running", agentStatus: "running" });
+  const { supervisor } = fixture(t, { threads: [thread] });
+  supervisor.lastThreads.set(thread.key, thread);
+  supervisor.store.upsertQuestion({
+    dedupeKey: "session-decision", kind: "agent-ask", threadKey: "codex:old",
+    title: "Verify the session result", body: "Check the current result.", options: ["Later", "Dismiss"]
+  });
+  supervisor.trackWork({
+    project: "Example", theme: "Marketplace review", kind: "goal", threadKey: "codex:old",
+    state: "blocked", goal: "Record a narrated demo", blocker: "Review backend unavailable",
+    nextAction: "Restore the review backend."
+  });
+  assert.equal(supervisor.store.openQuestions().filter(q => q.kind === "work-blocker").length, 0);
+});
+
 // Review fix (#350): a remote approval check needs to know who wrote the
 // row's last user turn; the row says so without carrying the words.
 test("snapshot rows say whether the reader saw the owner write the last turn", async (t) => {

@@ -15,6 +15,15 @@ export const THREAD_KINDS = Object.freeze(["codex", "claude", "conductor", "anti
 // broker's and the phone's allowlists): "kind:id", the id as sources mint it.
 export const THREAD_KIND_PATTERN = THREAD_KINDS.join("|");
 export const VERIFY_DISPATCH_OUTCOME = "Check the owning session for fresh evidence against the requested outcome.";
+export function requiresRecordingProof(scope) {
+  const clauses = String(scope ?? "").split(/\r?\n|(?<=[.!?])\s+|;\s*/);
+  return clauses.some(clause => {
+    const text = clause.trim();
+    if (!text || /^(?:do not|don't|don’t|never|no|without)\b/i.test(text)) return false;
+    return /\b(?:record|capture|film|create|make|produce|upload|host|share)\b[^\n.!?]{0,100}\b(?:demo|walkthrough|video|screencast|recording)\b/i.test(text)
+      || /\b(?:need(?:s)?|require(?:d|s)?|deliverable|one)\b[^\n.!?]{0,80}\bnarrated (?:demo|video|walkthrough|recording)\b/i.test(text);
+  });
+}
 export const THREAD_KEY_PATTERN = new RegExp(`^(?:${THREAD_KIND_PATTERN}):[A-Za-z0-9_.-]{1,120}$`);
 
 export function isThreadKey(key) {

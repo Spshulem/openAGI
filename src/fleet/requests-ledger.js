@@ -10,7 +10,7 @@
 
 import path from "node:path";
 import { ensureDir, readJsonFile, writeJsonAtomic } from "../file-utils.js";
-import { clampText, parsePrRef, prUrlForRef, redactSecrets, shortHash } from "./contracts.js";
+import { clampText, parsePrRef, prUrlForRef, redactSecrets, requiresRecordingProof, shortHash } from "./contracts.js";
 import { DEFAULT_PROJECT_ALIASES, normalizeProjectAlias } from "./project-normalize.js";
 import { inferSessionTheme } from "./themes.js";
 import { directiveReason } from "./owner-directives.js";
@@ -800,6 +800,20 @@ function scopeWords(text) {
   return distinctiveWords(withoutLinks).filter(word => !["verified", "confirm", "validate", "complete", "already"].includes(word));
 }
 
+// Text can describe an upload, but cannot prove what a reviewer received.
+// Require an explicitly verified matching goal or an owner disposition.
+function requiresArtifactReceipt(scope) {
+  const clauses = String(scope ?? "").split(/\r?\n|(?<=[.!?])\s+|;\s*/);
+  return requiresRecordingProof(scope) || clauses.some(clause => {
+    const text = clause.trim();
+    return text && !/^(?:do not|don't|don’t|never|no|without)\b/i.test(text)
+      && (
+        /\b(?:upload|submit|resubmit|publish|post|ship|deliver|host|share)\b[^\n.!?]{0,100}\b(?:demo|video|recording|artifact|file|asset|app|application|build|release|store|marketplace|listing|screenshot|screenshots|link|url|document|bundle|package)\b/i.test(text)
+        || /\b(?:upload|submit|resubmit|publish|post|ship|deliver|host|share)\b\s+(?:it|this|that|the|a|an|my|our|new|updated)\b/i.test(text)
+      );
+  });
+}
+
 function completionEvidenceCoversScope(scope, reply) {
   const evidence = new Set(scopeWords(reply));
   return scope.split(/\r?\n/).filter(line => line.trim() && !SCOPE_CORRECTION_RE.test(line.trim())).every(line => {
@@ -1206,7 +1220,8 @@ function evaluateLifecycle({
   const affirmativeScope = scopeText.split(/\r?\n|;\s*|(?<=[.!?])\s+/)
     .filter(clause => !/^(?:for (?:both|all)(?: [^,:]+)?[:,]\s*)?(?:do not|don['’]t|never|no)\s+/i.test(clause.trim()))
     .join("\n");
-  const verifiedDirectly = replyConfirmsCompletion(effectiveReplyText)
+  const verifiedDirectly = !requiresArtifactReceipt(affirmativeScope)
+    && replyConfirmsCompletion(effectiveReplyText)
     && DIRECT_VERIFICATION_RE.test(effectiveReplyText)
     && DIRECT_RESULT_RE.test(effectiveReplyText)
     && completionEvidenceCoversScope(affirmativeScope, effectiveReplyText)
@@ -1755,6 +1770,7 @@ export function buildOwnerRequestsLedger({
     const threadTitle = matchedThread?.title ? clampText(redactSecrets(matchedThread.title), 120) : null;
 
     const matchedQuestion = openQuestions.find((q) => {
+      if (q.kind === "work-blocker") return Boolean(matchedActiveWork?.id && q.meta?.workId === matchedActiveWork.id && exactScopeMatches(entry.text, matchedActiveWork));
       if (threadKey && (q.threadKey === threadKey || (Array.isArray(q.threadKeys) && q.threadKeys.includes(threadKey)))) {
         return true;
       }
@@ -1875,6 +1891,7 @@ export function buildOwnerRequestsLedger({
     if (!cap?.id || liveIds.has(cap.id)) continue;
     const override = resolveBestOverride(ids, overrideMap);
     const legacyUnproven = ["auto_thread_done", "auto_superseded", "auto_verified_stale"].includes(cap.closedBy)
+      || (cap.closedBy === "auto_shipped" && requiresArtifactReceipt([cap.text, ...(cap.scopeTurns ?? []).map(t => t.text)].join("\n")))
       || (["auto_pr_merged", "auto_shipped", "auto_active_work"].includes(cap.closedBy) && !cap.scopeTurns);
     const changedAcceptance = cap.acceptanceEvidence?.kind === "verified_goal" && activeWorkItems.some(item =>
       item.id === cap.acceptanceEvidence.ref && (item.outcomeVerified !== true || (
@@ -1896,6 +1913,7 @@ export function buildOwnerRequestsLedger({
     const receiptKeys = new Set([...(cap.deliveryThreads ?? []), ...currentWatch.map(watch => watch.threadKey)]);
     const sourceThreadKey = receiptKeys.size === 1 ? [...receiptKeys][0] : (cap.matchQuality === "receipt" ? cap.threadKey : null);
     const questionId = openQuestions.find(q => q.id === cap.questionId
+      || (matchedActiveWork?.id && q.kind === "work-blocker" && q.meta?.workId === matchedActiveWork.id)
       || (sourceThreadKey && q.threadKey === sourceThreadKey))?.id ?? null;
     const refresh = checkControl || override || cap.stage !== "done" || legacyUnproven || changedAcceptance;
     const lifecycle = refresh ? evaluateLifecycle({

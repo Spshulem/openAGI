@@ -22,6 +22,33 @@ function directory(t) {
   return dir;
 }
 
+test("a reply and a working link are not proof of a live narrated recording or resubmission", t => {
+  const dataDir = directory(t);
+  const messages = [
+    owner("demo", "Record a live narrated walkthrough for the marketplace, upload the demo video and resubmit the app.", -60),
+    reply("demo", "All set. Recorded a live narrated walkthrough for the marketplace, uploaded the demo video and resubmitted the app. Verified playback: https://example.org/demo.mp4 returned HTTP 200.", -59)
+  ];
+  const first = new RequestsLedgerStore({ dataDir }).reconcile({ messages, now }).items[0];
+  assert.notEqual(first.stage, "done");
+  assert.equal(first.acceptanceEvidence, null);
+  new RequestsLedgerStore({ dataDir }).recordCaptured([{ ...first, stage: "done", status: "done",
+    closedBy: "auto_shipped", acceptanceEvidence: { kind: "reported_verification" } }]);
+  const later = new RequestsLedgerStore({ dataDir }).reconcile({ messages: [], now: now + 22 * 86400000 }).items[0];
+  assert.equal(later.id, first.id);
+  assert.notEqual(later.stage, "done");
+  assert.equal(later.acceptanceEvidence, null);
+});
+
+test("upload and submission words in a bug subject do not require artifact proof", () => {
+  const dataDir = directory({ after() {} });
+  const messages = [
+    owner("upload-bug", "Fix the upload validation bug.", -60),
+    reply("upload-bug", "All set. The upload validation bug is fixed; all tests passed and the result is done.", -59)
+  ];
+  const item = new RequestsLedgerStore({ dataDir }).reconcile({ messages, now }).items[0];
+  assert.equal(item.stage, "done");
+});
+
 test("mixed owner asks keep separate owners, constraints and acceptance evidence", () => {
   const messages = [
     owner("mixed", "Fix Alpha's nightly import in paseo:host.alpha; separately, investigate Beta's billing export in paseo:host.beta. For both, do not deploy.", -12),

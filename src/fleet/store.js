@@ -54,6 +54,7 @@ function readyKeysEqual(a, b) {
 }
 
 function questionTtlMs(question) {
+  if (question?.kind === "work-blocker") return Infinity;
   if (question?.kind === "completed" && question?.pinned !== true) {
     return COMPLETED_NOTICE_TTL_MS;
   }
@@ -535,7 +536,7 @@ function toMs(value, fallback) {
 }
 
 function iso(ms) {
-  return new Date(ms).toISOString();
+  return Number.isFinite(ms) ? new Date(ms).toISOString() : null;
 }
 
 // When the question was last asked (records saved before lastAskedAt used
@@ -604,6 +605,7 @@ function liveSinceMs(question) {
 }
 
 function questionHasExpired(question, now) {
+  if (question?.kind === "work-blocker") return false; // Lifetime follows the tracked goal.
   return now - liveSinceMs(question) >= questionTtlMs(question);
 }
 
@@ -960,7 +962,9 @@ export class FleetStore {
         };
       }
       const changed = Object.keys(fields).some((name) => JSON.stringify(existing[name]) !== JSON.stringify(fields[name]));
-      const needsBriefFill = Boolean(cleanReviewBrief && !existing.reviewBrief);
+      const needsBriefFill = Boolean(cleanReviewBrief && (!existing.reviewBrief ||
+        (kind === "work-blocker" && JSON.stringify(cleanReviewBrief) !== JSON.stringify(existing.reviewBrief))));
+      if (kind === "work-blocker") fields.askContext = origin.askContext;
       if (changed || needsBriefFill) {
         Object.assign(existing, fields, ...(needsBriefFill ? [{ reviewBrief: cleanReviewBrief }] : []), { updatedAt: iso(now) });
         this._save();
