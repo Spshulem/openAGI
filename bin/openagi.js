@@ -26,7 +26,7 @@ import { resolveDataDir } from "../src/data-dir.js";
 import {
   resolveTarget, resolveUpdateTarget, CliClient, runDoctor, writeNodeConfig, normalizeBase,
   authorizeWorkerProxy, reconnectWorker, readNodeConfig, revokeAndClearNodeConfig, restartLocalDaemon, createRefreshingNodeClientProvider,
-  readProviderState, useCliProvider
+  readProviderState, useCliProvider, usesMacAppListener
 } from "../src/cli-client.js";
 import { pinnedRemoteOrigin } from "../src/node-control.js";
 import { buildPairingUrl, assertPhoneReachable } from "../src/pair-phone.js";
@@ -117,7 +117,7 @@ function cmdInstall(action, args) {
 // checkout's .env to build a URL.
 function lifecyclePort(flags) {
   let configured;
-  if (flags.port === undefined && process.env.PORT === undefined) {
+  if (flags.port === undefined && process.env.PORT === undefined && !usesMacAppListener(resolveDataDir())) {
     try {
       const line = readFileSync(path.join(resolveDataDir(), ".env"), "utf8")
         .split(/\r?\n/).find(raw => /^\s*PORT\s*=/.test(raw));
@@ -929,6 +929,6 @@ async function main() {
 }
 
 main().then((code) => {
-  // `serve` keeps the loop alive; everything else exits with its status.
-  if (typeof code === "number" && process.argv[2] !== "serve") process.exit(code);
+  // process.exit() truncates large piped inventories before stdout drains.
+  if (typeof code === "number" && process.argv[2] !== "serve") process.exitCode = code;
 });

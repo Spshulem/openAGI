@@ -7,7 +7,7 @@ import { listSessions } from "../src/cli-sessions.js";
 import path from "node:path";
 import test from "node:test";
 import {
-  authorizeWorkerProxy, resolveTarget, resolveUpdateTarget, normalizeBase, CliClient, runDoctor,
+  authorizeWorkerProxy, resolveTarget, resolveUpdateTarget, normalizeBase, CliClient, runDoctor, usesMacAppListener,
   writeNodeConfig, readNodeConfig, clearNodeConfig, revokeAndClearNodeConfig,
   restartLocalDaemon, createRefreshingNodeClientProvider
 } from "../src/cli-client.js";
@@ -52,6 +52,14 @@ test("session listing includes later pages, sorts before limiting, and rejects a
   assert.doesNotMatch(JSON.stringify(result), /private/);
   assert.equal((await listSessions(client, { query: "codex:0" })).total, 1);
   await assert.rejects(listSessions({ request: () => client.request("GET", "/") }), /changed during pagination/);
+});
+
+test("the Mac bundle overrides old .env addresses without changing standalone source daemons", () => {
+  const options = { home: "/Users/me", binary: "/usr/local/bin/node", platform: "darwin", exists: () => true };
+  assert.equal(usesMacAppListener("/Users/me/.openagi", options), true);
+  assert.equal(usesMacAppListener("/Users/me/dev-data", options), false);
+  assert.equal(usesMacAppListener("/Users/me/.openagi", { ...options, exists: () => false }), false);
+  assert.equal(usesMacAppListener("/Users/me/.openagi", { ...options, platform: "linux" }), false);
 });
 
 test("normalizeBase fills scheme + daemon port", () => {

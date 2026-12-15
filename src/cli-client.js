@@ -1,5 +1,5 @@
 import fs from "node:fs";
-import { networkInterfaces } from "node:os";
+import { homedir, networkInterfaces } from "node:os";
 import { isIP } from "node:net";
 import path from "node:path";
 import { randomBytes } from "node:crypto";
@@ -311,12 +311,24 @@ export async function restartLocalDaemon({
   };
 }
 
+// DaemonController sets HOST and PORT before boot, overriding stale state
+// left by a previous remote install. Source-only Macs still use their .env.
+export function usesMacAppListener(dataDir, { platform = process.platform, binary = process.execPath,
+  home = homedir(), exists = fs.existsSync } = {}) {
+  if (platform !== "darwin") return false;
+  if (binary.endsWith(".app/Contents/Resources/node/bin/node")) return true;
+  return path.resolve(dataDir) === path.join(home, ".openagi")
+    && ["/Applications", path.join(home, "Applications")].some(root =>
+      exists(path.join(root, "OpenAGI.app/Contents/Resources/node/bin/node")));
+}
+
 // A daemon may listen exclusively on this machine's Tailscale interface.
 // Never send the local owner token to a DNS name or another computer.
 function resolveLocalTarget({ token, dataDir }) {
   const configured = readLocalSettings(dataDir);
-  const host = configured.HOST || configured.OPENAGI_HOST || "127.0.0.1";
-  const port = process.env.PORT ?? configured.PORT ?? "43210";
+  const app = usesMacAppListener(dataDir);
+  const host = app ? "127.0.0.1" : configured.HOST || "127.0.0.1";
+  const port = process.env.PORT ?? (app ? "43210" : configured.PORT ?? "43210");
   if (!/^\d{1,5}$/.test(port) || Number(port) < 1 || Number(port) > 65535) throw new Error("Invalid local daemon port.");
   const local = ["localhost", "0.0.0.0", "::"].includes(host) ? "127.0.0.1" : host;
   if (local !== "127.0.0.1" && local !== "::1" && (!isIP(local)
