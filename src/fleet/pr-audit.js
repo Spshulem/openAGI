@@ -9,6 +9,7 @@
 
 import { clampText, redactSecrets, runCommand } from "./contracts.js";
 import { githubThrottle, throttledGh } from "./github-throttle.js";
+import { indexedPrEvidence } from "./session-index.js";
 import { DEFAULT_UI_PATH_PREFIXES, codexReviewFor, requiredChecksFor } from "./sources/github.js";
 
 export const PR_AUDIT_STATUSES = Object.freeze([
@@ -374,7 +375,7 @@ export function buildSessionJoinMaps(supervisor, { now = Date.now() } = {}) {
       claudeSessionId: row.claudeSessionId ?? row.meta?.claudeSessionId ?? null,
       lastActivityAt: row.lastActivityAt ?? null,
       transcriptExcerpt: `${row.title ?? ""} ${row.goal ?? ""} ${row.transcriptExcerpt ?? ""}`.slice(0, 1200),
-      prRefs: Array.isArray(row.prRefs) ? row.prRefs : []
+      prRefs: indexedPrEvidence(row, supervisor?.allDiscoveredThreads?.get(row.key)).refs
     }, { overwrite: false });
   }
 
