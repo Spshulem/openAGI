@@ -148,6 +148,22 @@ test("normal-priority recording blockers and pending signoff survive without a l
   assert.equal(cards().length, 0);
 });
 
+test("a live session decision suppresses the duplicate project blocker", async t => {
+  const thread = makeThread({ key: "codex:old", state: "running", agentStatus: "running" });
+  const { supervisor } = fixture(t, { threads: [thread] });
+  supervisor.lastThreads.set(thread.key, thread);
+  supervisor.store.upsertQuestion({
+    dedupeKey: "session-decision", kind: "agent-ask", threadKey: "codex:old",
+    title: "Verify the session result", body: "Check the current result.", options: ["Later", "Dismiss"]
+  });
+  supervisor.trackWork({
+    project: "Example", theme: "Marketplace review", kind: "goal", threadKey: "codex:old",
+    state: "blocked", goal: "Record a narrated demo", blocker: "Review backend unavailable",
+    nextAction: "Restore the review backend."
+  });
+  assert.equal(supervisor.store.openQuestions().filter(q => q.kind === "work-blocker").length, 0);
+});
+
 // Review fix (#350): a remote approval check needs to know who wrote the
 // row's last user turn; the row says so without carrying the words.
 test("snapshot rows say whether the reader saw the owner write the last turn", async (t) => {

@@ -807,7 +807,10 @@ function requiresArtifactReceipt(scope) {
   return requiresRecordingProof(scope) || clauses.some(clause => {
     const text = clause.trim();
     return text && !/^(?:do not|don't|don’t|never|no|without)\b/i.test(text)
-      && /\b(?:(?:re-?)?submit(?:ting|ted|s)?|upload(?:ed|ing|s)?|(?:re-?)?submission)\b/i.test(text);
+      && (
+        /\b(?:upload|submit|resubmit|publish|post|ship|deliver|host|share)\b[^\n.!?]{0,100}\b(?:demo|video|recording|artifact|file|asset|app|application|build|release|store|marketplace|listing|screenshot|screenshots|link|url|document|bundle|package)\b/i.test(text)
+        || /\b(?:upload|submit|resubmit|publish|post|ship|deliver|host|share)\b\s+(?:it|this|that|the|a|an|my|our|new|updated)\b/i.test(text)
+      );
   });
 }
 

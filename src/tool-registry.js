@@ -2430,10 +2430,20 @@ export function registerCoreTools(registry, runtime) {
           linkedSkill: args.linkedSkill ?? null,
           cursor: args.cursor ?? null
         };
+        const hasMore = Number.isInteger(args.cursor?.remaining) && args.cursor.remaining > 0;
+        if (hasMore && sourceMeta.verificationHold) {
+          delete sourceMeta.verificationHold;
+          if (sourceMeta.blockedReason === "Awaiting outcome verification") delete sourceMeta.blockedReason;
+        }
+        const leaseExpiresAt = Date.parse(sourceMeta.agentLease?.expiresAt ?? "");
+        const keepLiveLease = existingContinuation?.status === "in_progress"
+          && Number.isFinite(leaseExpiresAt)
+          && leaseExpiresAt > (typeof runtime.tasks.clock === "function" ? runtime.tasks.clock() : Date.now());
         continuationTask = existingContinuation && runtime.tasks.update
           ? runtime.tasks.update(existingContinuation.id, {
               description,
               sourceMeta,
+              ...(hasMore && !keepLiveLease && !sourceMeta.blockedReason ? { status: "pending" } : {}),
               ...(taskGoal?.id && existingContinuation.parentGoalId !== taskGoal.id ? { parentGoalId: taskGoal.id } : {})
             })
           : runtime.tasks.add(
@@ -2510,7 +2520,7 @@ export function registerCoreTools(registry, runtime) {
             if (sourceMeta.blockedReason === "Awaiting outcome verification") delete sourceMeta.blockedReason;
             delete sourceMeta.agentStall;
             runtime.tasks.update(existing.id, {
-              ...(keepLiveLease ? {} : { status: "pending" }),
+              ...(keepLiveLease || sourceMeta.blockedReason ? {} : { status: "pending" }),
               description: `Continue next batch. Done criteria: ${verdict?.item?.doneCriteria ?? ""}\nLatest batch: ${args.evidenceSummary}\nCursor: ${JSON.stringify(args.cursor ?? verdict?.item?.cursor ?? {})}`,
               sourceMeta
             });
@@ -2868,7 +2878,7 @@ function resumeGoalContinuations(tasks, link, { description = null, cursor = nul
     if (sourceMeta.blockedReason === "Awaiting outcome verification") delete sourceMeta.blockedReason;
     delete sourceMeta.agentStall;
     tasks.update(task.id, {
-      ...(keepLiveLease ? {} : { status: "pending" }),
+      ...(keepLiveLease || sourceMeta.blockedReason ? {} : { status: "pending" }),
       ...(description ? { description } : {}),
       sourceMeta: { ...sourceMeta, ...(cursor ? { cursor } : {}) }
     });

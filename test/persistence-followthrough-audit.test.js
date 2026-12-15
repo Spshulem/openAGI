@@ -659,6 +659,9 @@ for (const fleet of [true, false]) {
       assert.equal(tasks.get(claimed.id).status, "blocked");
       await verify(1);
       assert.equal(tasks.agentPickNext()?.id, claimed.id);
+      const upsert = registry.tools.get("upsert_goal");
+      await upsert.handler({ project: "Example", goal: "Verify playback", doneCriteria: "Audio heard", cursor: { remaining: 2 } });
+      assert.equal(tasks.agentPickNext()?.id, claimed.id);
       await verify(0);
       assert.equal(tasks.agentPickNext(), null);
       await verify(1);

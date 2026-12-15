@@ -11467,6 +11467,20 @@ Command preview: ${card.command ?? "(not supplied)"}`,
       const threadKey = item.owner?.threadKey;
       if (this.ownerDirective(item) || (threadKey && (this.store.mutedUntil(threadKey)
         || this.goalContracts.get(threadKey)?.ownerStoppedContinuation))) continue;
+      const ownerSession = threadKey
+        ? (this.lastThreads?.get?.(threadKey) ?? this.knownThreads?.get?.(threadKey) ?? null)
+        : null;
+      const sessionLive = Boolean(ownerSession && (
+        ownerSession.agentStatus === "running"
+        || ownerSession.state === "running"
+        || ownerSession.live?.status === "running"
+        || ownerSession.live?.status === "busy"
+      ));
+      const existingSessionDecision = threadKey && questions.some(q => q.status === "open"
+        && q.kind !== "work-blocker"
+        && q.threadKey === threadKey
+        && needsOwnerDecision(q));
+      if (sessionLive && existingSessionDecision) continue;
       if (questions.some(q => q.dedupeKey === key && q.status === "snoozed")) continue;
       if (item.dismissedBlocker === key || questions.some(q => q.dedupeKey === key && ["dismissed", "answered"].includes(q.status))) continue;
       this.store.upsertQuestion({
@@ -18143,6 +18157,10 @@ Command preview: ${card.command ?? "(not supplied)"}`,
       if (!checkIn) continue;
       const diag = classified.snag ?? diagnoseAgentBlocker(thread, { pr, now, limits: this.config.limits });
       const prevWatchdog = task.sourceMeta?.watchdog ?? null;
+      const previousReason = task.sourceMeta?.blockedReason ?? null;
+      const previousWatchdogReason = prevWatchdog?.diagnosisLabel
+        ? previousReason?.startsWith(prevWatchdog.diagnosisLabel + ":")
+        : false;
       const nextStatus = checkIn.status;
       const diagKind = diag?.kind ?? null;
       if (prevWatchdog?.status === nextStatus && prevWatchdog?.diagnosisKind === diagKind && prevWatchdog?.checkInDueAt === checkIn.checkInDueAt) {
@@ -18150,7 +18168,9 @@ Command preview: ${card.command ?? "(not supplied)"}`,
       }
       const nextMeta = {
         ...(task.sourceMeta ?? {}),
-        ...(diag ? { blockedReason: `${diag.snagLabel}: ${diag.summary}`.slice(0, 240) } : {}),
+        ...(diag && (!previousReason || previousWatchdogReason)
+          ? { blockedReason: `${diag.snagLabel}: ${diag.summary}`.slice(0, 240) }
+          : {}),
         ...(checkIn.severelyStuck && !task.sourceMeta?.stalledSince ? { stalledSince: checkIn.anchorAt } : {}),
         watchdog: {
           expectedMinutes: checkIn.expectedMinutes,
@@ -18162,6 +18182,7 @@ Command preview: ${card.command ?? "(not supplied)"}`,
           ...(diagKind ? { diagnosisKind: diagKind, diagnosisLabel: diag.snagLabel } : {})
         }
       };
+      if (!diag && previousWatchdogReason) delete nextMeta.blockedReason;
       try { taskStore.update(task.id, { sourceMeta: nextMeta }); } catch { /* best-effort task sync */ }
     }
   }

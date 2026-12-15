@@ -39,6 +39,16 @@ test("a reply and a working link are not proof of a live narrated recording or r
   assert.equal(later.acceptanceEvidence, null);
 });
 
+test("upload and submission words in a bug subject do not require artifact proof", () => {
+  const dataDir = directory({ after() {} });
+  const messages = [
+    owner("upload-bug", "Fix the upload validation bug.", -60),
+    reply("upload-bug", "All set. The upload validation bug is fixed; all tests passed and the result is done.", -59)
+  ];
+  const item = new RequestsLedgerStore({ dataDir }).reconcile({ messages, now }).items[0];
+  assert.equal(item.stage, "done");
+});
+
 test("mixed owner asks keep separate owners, constraints and acceptance evidence", () => {
   const messages = [
     owner("mixed", "Fix Alpha's nightly import in paseo:host.alpha; separately, investigate Beta's billing export in paseo:host.beta. For both, do not deploy.", -12),

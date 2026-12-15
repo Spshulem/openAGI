@@ -498,7 +498,7 @@ export class TaskStore {
     const candidates = [...this.tasks.values()]
       .filter((t) => t.queue === "agent")
       .filter((t) => t.status === "pending")
-      .filter((t) => !t.sourceMeta?.blockedReason && !t.sourceMeta?.verificationHold)
+      .filter((t) => !t.sourceMeta?.verificationHold)
       .filter((t) => !openDrafts.has(t.id))
       .filter((t) => this._leaseAttempts(t) < this.maxAttempts)
       .filter((t) => !this._leaseIsLive(t, now));
