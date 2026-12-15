@@ -31,8 +31,12 @@ export function readNodeConfig(dataDir = resolveDataDir()) {
   }
 }
 
+// workerOnly: this pairing never holds owner authority on the main (see
+// docs/MAIN-AND-NODES.md). It belongs to one main, is kept across rewrites
+// for that main, and is written only when set, so other pairings keep their
+// exact shape. workerOnlyEnforced records whether that main confirmed it.
 export function writeNodeConfig({ remote, token, nodeToken = undefined, nodeEnrollmentConfirmed = undefined,
-  ownerProxyToken = undefined }, dataDir = resolveDataDir()) {
+  ownerProxyToken = undefined, workerOnly = undefined, workerOnlyEnforced = undefined }, dataDir = resolveDataDir()) {
   const file = nodeConfigPath(dataDir);
   const existing = readNodeConfig(dataDir);
   const sameRemote = sameNormalizedRemote(existing?.remote, remote);
@@ -42,23 +46,38 @@ export function writeNodeConfig({ remote, token, nodeToken = undefined, nodeEnro
   const nextEnrollmentConfirmed = nodeEnrollmentConfirmed === undefined
     ? (sameRemote ? (existing?.nodeEnrollmentConfirmed ?? null) : null)
     : Boolean(nodeEnrollmentConfirmed);
+  const nextWorkerOnly = workerOnly === undefined
+    ? (sameRemote && existing?.workerOnly === true)
+    : workerOnly === true;
+  const nextEnforced = workerOnlyEnforced === undefined
+    ? (sameRemote && typeof existing?.workerOnlyEnforced === "boolean" ? existing.workerOnlyEnforced : null)
+    : Boolean(workerOnlyEnforced);
   writeJsonAtomic(file, {
     remote,
     // A confirmed node must never retain the main-wide enrollment credential,
     // including when `pair` is run again against the same main.
     token: nextEnrollmentConfirmed === true ? null : (token ?? null),
     nodeToken: nextNodeToken,
-    ownerProxyToken: ownerProxyToken === undefined ? (sameRemote ? existing?.ownerProxyToken ?? null : null) : ownerProxyToken,
-    nodeEnrollmentConfirmed: nextEnrollmentConfirmed
+    // A worker-only pairing stores no owner-proxy credential, whatever a
+    // caller passes.
+    ownerProxyToken: nextWorkerOnly
+      ? null
+      : (ownerProxyToken === undefined ? (sameRemote ? existing?.ownerProxyToken ?? null : null) : ownerProxyToken),
+    nodeEnrollmentConfirmed: nextEnrollmentConfirmed,
+    ...(nextWorkerOnly ? { workerOnly: true, workerOnlyEnforced: nextEnforced } : {})
   }, 0o600);
   return file;
 }
+
+export const WORKER_ONLY_OWNER_ACCESS_MESSAGE = "This device is paired worker-only, so it never holds owner access on the main. "
+  + "To give it owner access, run `openagi unpair`, then pair it again without --worker-only.";
 
 // Upgrade owner workspace access without taking an existing operational
 // enrollment offline. Main must accept before the saved grant is changed.
 export async function authorizeWorkerProxy({ dataDir, remote, token, allowInsecureRemote = false, fetchImpl } = {}) {
   const existing = readNodeConfig(dataDir);
   const nodeId = readStoredNodeId(dataDir);
+  if (existing?.workerOnly === true) return { ok: false, status: 0, code: "worker-only-node" };
   if (!existing?.nodeEnrollmentConfirmed || !existing.nodeToken || !nodeId || !sameNormalizedRemote(existing.remote, remote)) {
     return { ok: false, status: 0 };
   }
@@ -85,6 +104,9 @@ export async function reconnectWorker({
 } = {}) {
   const existing = readNodeConfig(dataDir);
   const nodeId = readStoredNodeId(dataDir);
+  if (existing?.workerOnly === true) {
+    return { ok: false, code: "worker-only-node", message: WORKER_ONLY_OWNER_ACCESS_MESSAGE };
+  }
   if (!existing?.remote || existing.nodeEnrollmentConfirmed !== true || !existing.nodeToken || !nodeId) {
     return { ok: false, code: "not-paired", message: "This device has no confirmed node pairing. Re-pair it once with the main owner to establish a scoped node credential." };
   }
@@ -256,12 +278,16 @@ export function resolveTarget({ remote, token, dataDir = resolveDataDir() } = {}
     // main confirms enrollment, so one-shot clients must keep using the
     // pairing credential during that short pending window.
     const scopedToken = cfg.nodeEnrollmentConfirmed === true ? cfg.nodeToken : null;
+    // A worker-only pairing secret exists only for the daemon's enrollment
+    // handshake; one-shot commands never borrow it.
+    const workerOnly = cfg.workerOnly === true;
     return {
       url: normalizeBase(cfg.remote),
-      token: token ?? scopedToken ?? cfg.token ?? null,
+      token: token ?? scopedToken ?? (workerOnly ? null : cfg.token) ?? null,
       nodeId: token ? null : (scopedToken ? nodeId : null),
       source: "node.json",
-      remote: true
+      remote: true,
+      ...(workerOnly ? { workerOnly: true, workerOnlyEnforced: cfg.workerOnlyEnforced ?? null } : {})
     };
   }
   // 4. local default. The token is usually only in <dataDir>/.env (the wizard
@@ -479,6 +505,16 @@ export async function runDoctor(client) {
 
   const target = client.target;
   add("target", true, `${target.remote ? "remote main" : "local daemon"} → ${target.url} (via ${target.source})`);
+  if (target.workerOnly) {
+    if (target.workerOnlyEnforced === false) {
+      add("pairing", false, "worker-only: this node holds no owner credential, but the main does not enforce worker-only limits",
+        "Update the main, then run `openagi unpair` and pair again with `openagi pair --worker-only`.");
+    } else {
+      add("pairing", true, target.workerOnlyEnforced === true
+        ? "worker-only: node credential only (heartbeat and control work); no owner access on the main"
+        : "worker-only: waiting for the local daemon to finish enrollment with the main");
+    }
+  }
 
   const health = await client.health();
   if (!health.ok) {

@@ -122,6 +122,94 @@ reports only generic capability/status data and accepts scoped work from the
 main. Local-only dashboard and capture state still belong to the companion and
 should not be mistaken for a copy of the main's memory or credentials.
 
+## 4. Worker-only computers
+
+A normal pairing gives a computer two credentials. Its node credential runs
+work the main sends it. Its owner-proxy credential acts as you on the main:
+every phone-allowed route, all `/fleet/api/*`, and Workbench sign-in sync.
+Anyone who steals that second credential can drive the main.
+
+Pair with `--worker-only` when a computer only does work for the main, such as
+a coding or fleet host, and should never act as you there. It holds only the
+node credential. Main stores no owner grant for it.
+
+### What a stolen worker-only credential can and cannot do
+
+On a main running this version, the credential is accepted only on
+`POST /nodes/heartbeat`, `/nodes/control/poll`, `/nodes/control/result`,
+`/nodes/history/poll`, `/nodes/history/result`, and `/nodes/revoke`. A
+holder can:
+
+- heartbeat as that computer: its roster row, version, and claimed
+  capabilities;
+- fetch and answer that computer's own control and history jobs, including
+  answering them falsely, and claim capabilities so main sends it those jobs;
+- revoke that computer.
+
+It cannot chat with the main or as you, read tasks, the roster, integration
+status, or shared threads, write memory, call `/fleet/api/*` on the main, enroll
+anything, or request a reconnect. Main refuses an owner grant for a
+worker-only computer, even with phone approval.
+
+### Pair
+
+Update the main first. Enter the pairing secret through a hidden prompt:
+
+```bash
+printf 'Main pairing token: ' >&2
+IFS= read -rs OPENAGI_REMOTE_TOKEN; printf '\n' >&2
+export OPENAGI_REMOTE_TOKEN
+openagi pair --worker-only https://main.example.com
+unset OPENAGI_REMOTE_TOKEN
+
+openagi doctor      # pairing: worker-only
+```
+
+The local daemon uses the secret once to enroll, then erases it from
+`node.json`. An older main ignores worker-only. The computer still holds no
+owner credential, but that main accepts its node credential on its older,
+wider route set. `openagi doctor` reports this. Update the main, then unpair and
+pair again.
+
+A pairing does not change mode in place. To go either way, run
+`openagi unpair` (it revokes the credentials on the main), then pair again.
+`openagi reconnect` refuses on a worker-only computer.
+
+### Fleet host
+
+Set `OPENAGI_FLEET_SUPERVISOR=1` on the worker-only computer and
+`OPENAGI_FLEET_NODE=<its node id>` on the main. The main supervises its coding
+and Paseo chats over the control channel. On the computer itself, any
+`/fleet/api/*` request that the main could send it is answered locally by the
+same FleetSupervisor instance. Its local routes and the main's requests share
+one store. Other main-owned routes return `403 worker-only-node`. Use the
+main's dashboard for those routes.
+
+### What a worker-only computer gives up
+
+- Its local dashboard cannot show the main's chat, tasks, inbox, approvals,
+  drafts, settings, coding workspace, or roster. Use the main's dashboard.
+- Its FleetSupervisor's own Supervisor chat posts, such as proactive check-ins
+  and digests, stay in its local Supervisor chat. They do not reach the main's.
+  The main still shows its questions, cards, and needs-you state through the
+  control channel.
+- Fleet routes that the main answers itself are refused locally. Examples are
+  catch-up, goals, brief schedule, and accountability.
+- Glasses codes, Workbench sign-in sync, and voice relay through this computer
+  to the main are refused.
+- iMessage capture and relay to the main are refused. That needs a normal
+  pairing.
+
+A phone that uses this computer as its gateway still reaches the main with its
+own credential. This computer adds no authority to it.
+
+### Revoke
+
+On the computer, run `openagi unpair`. From the main, remove it in the
+dashboard's computers view. You can also send `POST /nodes/<node-id>/revoke`
+with the main owner's credential. Either way, the node credential stops working
+immediately.
+
 ## Commands
 
 | Command | What |
@@ -132,7 +220,7 @@ should not be mistaken for a copy of the main's memory or credentials.
 | `openagi doctor` | diagnose setup/connection, print fixes |
 | `openagi setup` | print the dashboard/setup URL + token |
 | `openagi update [--check]` | fast-forward this device's checkout + restart (or just check) |
-| `openagi pair <https-url>` / `unpair` | enroll with / forget a remote main; read the pairing secret into `OPENAGI_REMOTE_TOKEN` |
+| `openagi pair [--worker-only] <https-url>` / `unpair` | enroll with / forget a remote main; read the pairing secret into `OPENAGI_REMOTE_TOKEN`. `--worker-only`: no owner access on the main (see section 4) |
 | `openagi tick` | fire a scheduler tick |
 
 Global flags: `--remote <url>`, `--token <token>`, `--json`.
