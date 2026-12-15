@@ -87,7 +87,7 @@ test("a worker-only fleet computer enrolls without owner authority; main still s
   const workerId = readOrCreateIdentity(workerDir).nodeId;
   const mainRuntime = quietRuntime(mainDir);
   const workerRuntime = quietRuntime(workerDir);
-  // Distiller + BuildBot3: main selects the worker as its fleet computer.
+  // Main selects the worker as its fleet computer (OPENAGI_FLEET_NODE).
   mainRuntime.fleetSupervisor = new RemoteFleetSupervisor({ runtime: mainRuntime, nodeId: workerId });
   // Set after both runtimes exist: the worker's FleetSupervisor stays idle,
   // but the daemon hosts and advertises it like OPENAGI_FLEET_SUPERVISOR=1.
