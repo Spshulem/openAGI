@@ -156,6 +156,19 @@ export function followupChoice(fields) {
 
 export const hasFollowupChoice = fields => Boolean(followupChoice(fields));
 
+// An ask that takes a PR for still open: it asks to merge it, or its words
+// say "#283 is up" / "ready to merge" and never that it merged. Once that
+// PR has merged or closed the ask is about nothing, whenever it was made.
+// One test for the scan's two settled-PR rules and the portfolio sweep, so
+// the sweep opens no card those rules close.
+export function treatsPrAsOpen(fields, prRef) {
+  const text = `${fields?.title ?? ""} ${fields?.body ?? ""}`;
+  if (/\bmerged\b/i.test(text)) return false;
+  if (fields?.mergeAsk) return true;
+  const number = parsePrRef(prRef)?.number;
+  return Boolean(number) && new RegExp(`#${number}\\b[^.\\n]{0,50}\\b(?:is\\s+(?:up|open|ready)|to\\s+merge|merge\\s+it)`, "i").test(text);
+}
+
 // A merge card (a "ready" card or an agent's merge ask) about a PR already
 // verified merged: never opened again.
 export function mergeCardBlocked(ledger, fields) {

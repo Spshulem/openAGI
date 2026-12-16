@@ -20,7 +20,7 @@ import { resolveDataDir } from "../data-dir.js";
 import { readNodeConfig } from "../cli-client.js";
 import { readOrCreateIdentity } from "../node-registry.js";
 import { appendSharedThreadMessages } from "../shared-conversations.js";
-import { isSelfThread, isSupervisorOwnPrompt, isWatchOnlyThread, CARD_EXCLUSIONS, DEFAULTS, MODES, SUPERVISOR_PREFIX, THREAD_KINDS, UI_APPS, clampTail, deliveryOutcome, withDeliveryOutcome, clampTailLines, clampText, clampTextLines, linkUiHosts, openChatFor, parsePaseoThreadKey, parseWorkbenchThreadKey, parsePrRef, prUrlForRef, redactSecrets, requiresRecordingProof, resolveFleetConfig, runCommand, shortHash, uiTargetFor, prRefKey, UNCERTAIN_DELIVERY_RE } from "./contracts.js";
+import { isSelfThread, isSupervisorOwnPrompt, isWatchOnlyThread, CARD_EXCLUSIONS, DEFAULTS, MODES, SUPERVISOR_PREFIX, THREAD_KINDS, UI_APPS, clampTail, deliveryOutcome, withDeliveryOutcome, clampTailLines, clampText, clampTextLines, linkUiHosts, openChatFor, parsePaseoThreadKey, parseWorkbenchThreadKey, parsePrRef, prUrlForRef, redactSecrets, requiresRecordingProof, resolveFleetConfig, runCommand, shortHash, uiTargetFor, prRefKey, UNCERTAIN_DELIVERY_RE, SETTLED_PR_ASK_MAX_AGE_MS, STALE_AGENT_ASK_MAX_AGE_MS } from "./contracts.js";
 import { WATCH_GROUPS, classifyThread, deliberateStop, liveWatch, mergeThreads, prReadiness, threadHealth, watchOf } from "./classify.js";
 import { dependencyResolvedByLine, diagnoseAgentBlocker, estimateExpectedCheckIn, replyClearedDependencyWithoutRelapse } from "./watchdog.js";
 import { extractBlockerSignals, findUnblockingSiblings, planBlockerUnblock } from "./blocker-unblock.js";
@@ -57,7 +57,7 @@ import { isOwnerPrincipal } from "../owner-authority.js";
 import { RequestsLedgerStore } from "./requests-ledger.js";
 import { FRESHNESS_REASONS, SourceHealth, buildFreshness, markCardEvidence, prEvidence } from "./freshness.js";
 import { UsageMeter } from "./usage-meter.js";
-import { hasFollowupChoice, mergeCardBlocked, reconcileTerminalRead, terminalEntry, terminalPrView } from "./terminal-prs.js";
+import { hasFollowupChoice, mergeCardBlocked, reconcileTerminalRead, terminalEntry, terminalPrView, treatsPrAsOpen } from "./terminal-prs.js";
 import { buildBugDispatchMessage, collapseDuplicateSearchRows, collectArchiveThreads, computeSearchRankingAdjustment, mergeThreadsWithArchives, routeCustomerIssue, searchFleet } from "./search.js";
 import { FleetSessionIndex, toSearchState } from "./session-index.js";
 import { DEADLINE_MARGIN_MS, UI_INPUT_LATCH, createAppController, createUiDriver, identityToken, restartMaxMs, uiIdentity } from "./ui-delivery.js";
@@ -646,22 +646,14 @@ export function settledAsk(question, { thread = null, pr = null, prMissing = fal
         }
       }
     }
-    const textHay = `${question.title ?? ""} ${question.body ?? ""}`;
-    const treatsPrAsOpen = Boolean(
-      !/\bmerged\b/i.test(textHay)
-      && (
-        question.mergeAsk
-        || (prNum && new RegExp(`#${prNum}\\b[^.\\n]{0,50}\\b(?:is\\s+(?:up|open|ready)|to\\s+merge|merge\\s+it)`, "i").test(textHay))
-      )
-    );
     const recentAgentAt = Date.parse(thread?.lastAgentAt ?? question.agentAskedAt ?? "");
     const staleMergedGhost = Number.isFinite(now)
       && Number.isFinite(settledAt)
-      && (now - settledAt) > 48 * 3600_000
-      && (!Number.isFinite(recentAgentAt) || (now - recentAgentAt) > 48 * 3600_000);
+      && (now - settledAt) > SETTLED_PR_ASK_MAX_AGE_MS
+      && (!Number.isFinite(recentAgentAt) || (now - recentAgentAt) > SETTLED_PR_ASK_MAX_AGE_MS);
     const after = question.kind === "ready"
       || question.kind === "session-error"
-      || treatsPrAsOpen
+      || treatsPrAsOpen(question, pr.ref)
       || staleMergedGhost
       || !Number.isFinite(settledAt)
       || !Number.isFinite(askedAt)
@@ -1404,7 +1396,6 @@ function ownerReply(text) {
 const RETRY_DELIVERY = "Owner fixed the blocker (login, provider auth or disk). Retry: continue where you stopped.";
 const SWITCHED_FAST_DELIVERY = "Owner switched Speed from Ultrafast to Fast (priority) because Codex promax auth/quota was unavailable. Retry: continue where you stopped.";
 const SWITCHED_NORMAL_DELIVERY = "Owner switched Speed from Ultrafast to Normal (default) because Codex promax auth/quota was unavailable. Retry: continue where you stopped.";
-const STALE_AGENT_ASK_MAX_AGE_MS = 7 * 24 * 60 * 60_000;
 const STALE_CODING_AGENT_ASK_MAX_AGE_MS = 24 * 60 * 60_000;
 const STALE_PROMPT_TRIAGE_MAX_AGE_MS = 48 * 60 * 60_000;
 const AUTO_MODEL_FAILOVER_COOLDOWN_MS = 30 * 60_000;
@@ -4186,20 +4177,13 @@ export class FleetSupervisor {
                 || (replyText && isExternallyMergedCompleteWithoutDeployAsk(replyText));
               if (!nonDeploy) keepPostMerge = true;
             } else if (!q.mergeAsk) {
-              const prNum = parsePrRef(settled.ref)?.number;
-              const textHay = `${q.title ?? ""} ${q.body ?? ""}`;
-              const treatsPrAsOpen = Boolean(
-                !/\bmerged\b/i.test(textHay)
-                && prNum
-                && new RegExp(`#${prNum}\\b[^.\\n]{0,50}\\b(?:is\\s+(?:up|open|ready)|to\\s+merge|merge\\s+it)`, "i").test(textHay)
-              );
               const settledMs = Date.parse(settled.mergedAt ?? "");
               const askedMs = Date.parse(q.agentAskedAt ?? known?.lastAgentAt ?? q.createdAt ?? "");
               const recentAgentMs = Date.parse(known?.lastAgentAt ?? q.agentAskedAt ?? "");
               const staleMergedGhost = Number.isFinite(settledMs)
                 && (nowMs - settledMs) > STALE_PROMPT_TRIAGE_MAX_AGE_MS
                 && (!Number.isFinite(recentAgentMs) || (nowMs - recentAgentMs) > STALE_PROMPT_TRIAGE_MAX_AGE_MS);
-              if (!treatsPrAsOpen && !staleMergedGhost && Number.isFinite(settledMs) && Number.isFinite(askedMs) && askedMs > settledMs) {
+              if (!treatsPrAsOpen(q, settled.ref) && !staleMergedGhost && Number.isFinite(settledMs) && Number.isFinite(askedMs) && askedMs > settledMs) {
                 keepPostMerge = true;
               }
             }
@@ -10512,6 +10496,7 @@ Command preview: ${card.command ?? "(not supplied)"}`,
       }),
       allQuestions,
       dismissedAgentTurns: this.store?.state?.dismissedAgentTurns,
+      consideredAsks: this.store?.state?.consideredAsks,
       ownerDirective: (target) => this.ownerDirective(target),
       awaitingReviewIds: heldIds,
       followupReminderHours,
