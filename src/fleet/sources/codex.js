@@ -22,6 +22,11 @@ const HEARTBEAT_PATTERN = /<heartbeat>|<automation_id>/;
 // their status tables quote other chats' asks.
 const EXEC_SOURCE = "exec";
 const CHAT_CHECKER_PATTERN = /\bchecking the user['’]s existing agent chats\b/i;
+
+// Full-fleet inventory can contain thousands of rows. Yield between bounded
+// batches so the OpenAGI HTTP/SSE loop remains responsive while the read-only
+// scan continues.
+const yieldToEventLoop = () => new Promise((resolve) => setImmediate(resolve));
 // request_user_input titles are sometimes an encrypted blob ("gAAAAAB...").
 const FERNET_PATTERN = /^gAAAAA[A-Za-z0-9_=-]{20,}$/;
 const BASE64_PATTERN = /^[A-Za-z0-9+/_-]{80,}={0,2}$/;
@@ -903,7 +908,8 @@ export async function listCodexThreads(config, options = {}) {
       const rows = readThreadRows(db, cutoff, pageSize, after, only);
       const attachments = readPrAttachments(db, rows.map((row) => String(row.id)));
       const context = { config, now, attachments, history, tailBytes: options.tailBytes ?? TAIL_BYTES };
-      for (const row of rows) {
+      for (const [rowIndex, row] of rows.entries()) {
+        if (rowIndex > 0 && rowIndex % 32 === 0) await yieldToEventLoop();
         const thread = buildThread(row, context);
         // The catalog query lets settings-only writes through; the last turn decides.
         if (Date.parse(thread.lastActivityAt ?? "") < cutoff) continue;
@@ -934,7 +940,8 @@ export async function listCodexThreads(config, options = {}) {
     // every thread the supervisor retained.
     let shared = { names: new Set(), labels: new Map() };
     try { shared = readSharedTitles(db, limits); } catch { /* older schema */ }
-    for (const thread of built) {
+    for (const [threadIndex, thread] of built.entries()) {
+      if (threadIndex > 0 && threadIndex % 32 === 0) await yieldToEventLoop();
       // Another thread labelled by its first message can show our name too.
       const name = identityToken(thread.title);
       if (shared.names.has(name) || [...(shared.labels.get(name) ?? [])].some((id) => id !== thread.id)) thread.meta.codexTitleShared = true;
