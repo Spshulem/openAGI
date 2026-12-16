@@ -1451,7 +1451,11 @@ struct FleetConversationView: View {
 
     private func loadSettings() async {
         let targetKey = activeThread.key
-        guard targetKey.hasPrefix("paseo:") else {
+        // OpenAGI native coding chats expose the same model/effort/speed
+        // settings contract as Paseo sessions. Keep both paths live so the
+        // iPhone picker is available when the conversation is hosted by the
+        // OpenAGI proxy rather than a Paseo agent.
+        guard targetKey.hasPrefix("paseo:") || targetKey.hasPrefix("coding:") else {
             sessionSettings = nil
             return
         }
