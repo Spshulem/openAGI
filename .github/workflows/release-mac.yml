@@ -34,7 +34,7 @@ jobs:
   native-tests:
     permissions:
       contents: read
-    runs-on: macos-26
+    runs-on: xcode-27
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
@@ -86,7 +86,7 @@ jobs:
   build-and-publish:
     needs: native-tests
     if: github.event_name != 'pull_request' && !inputs.verify_only
-    runs-on: macos-26   # FoundationModels requires the macOS 26 SDK.
+    runs-on: xcode-27   # Same hosted Apple toolchain as the native tests.
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
@@ -149,7 +149,7 @@ jobs:
           path: |
             mac/.build
             ~/Library/Developer/Xcode/DerivedData
-          key: spm-${{ runner.os }}-${{ hashFiles('mac/Package.resolved', 'mac/Package.swift') }}
+          key: spm-xcode27-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('mac/Package.resolved', 'mac/Package.swift') }}
 
       - name: Install create-dmg
         run: brew install create-dmg
