@@ -728,6 +728,26 @@ final class CodingWorkspaceClient: ObservableObject {
     }
   }
 
+  /// Refresh one live chat without replacing the whole coding sidebar. Paseo
+  /// remains the writer; this read keeps its status and transcript visible in
+  /// OpenAGI while a source-owned turn is running.
+  @discardableResult
+  func refreshChat(chatId: String) async -> CodingChat? {
+    do {
+      let res = try await request(CodingChatDetailResponse.self, path: "/coding/api/chats/\(chatId)")
+      fetchedChatsById[chatId] = res.chat
+      if let idx = chats.firstIndex(where: { $0.chatId == chatId }) {
+        chats[idx] = res.chat
+      }
+      await loadEvents(chatId: chatId)
+      return res.chat
+    } catch {
+      // Keep the last readable transcript if the source is being archived or
+      // promoted during this refresh. The next sidebar refresh reconciles it.
+      return chat(for: chatId)
+    }
+  }
+
   private func nextEventsGeneration(for chatId: String) -> Int {
     let next = (eventsRequestGenerationByChat[chatId] ?? 0) + 1
     eventsRequestGenerationByChat[chatId] = next

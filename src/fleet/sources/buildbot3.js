@@ -7,7 +7,11 @@ import fs from "node:fs";
 import { clampText, readTail, redactSecrets, runCommand, toIso } from "../contracts.js";
 
 const PROBE_TIMEOUT_MS = 40_000;
-const LB_TIMEOUT_MS = 5_000;
+// The authenticated model catalog can scan account state before replying. On
+// BuildBot3 that read has been observed to take about 74s under load. A five
+// second probe falsely marked a healthy pool degraded while the catalog was
+// still returning the current model list.
+const LB_TIMEOUT_MS = 80_000;
 const WATCHED_TIMERS = Object.freeze(["lb-health", "lb-guard", "bb-ci-warm"]);
 // "( |$)" keeps bb-verify-sweep and bb-verify-docker.py out of the run list.
 const TOOL = /bin\/bb-(quick|verify)(?=\s|$)/;

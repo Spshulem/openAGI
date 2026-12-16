@@ -399,6 +399,8 @@ struct CodingWorkspaceView: View {
         }
         .padding(12)
 
+        CodingLiveStatusBar(chat: chat, events: client.eventsByChat[chat.chatId] ?? [])
+
         if let banner = chat.historyOnlyBannerMessage {
           HStack(spacing: 10) {
             Image(systemName: "clock.arrow.circlepath")
@@ -518,7 +520,7 @@ struct CodingWorkspaceView: View {
           codingReplyComposer(for: chat)
         }
       }
-      .task(id: "\(chat.chatId):\(chat.lastSeq):\(highlightedChatId == chat.chatId ? (highlightedEventId ?? "") : "")") {
+      .task(id: "\(chat.chatId):\(highlightedChatId == chat.chatId ? (highlightedEventId ?? "") : "")") {
         if let targetId = highlightedEventId, highlightedChatId == chat.chatId {
           let loaded = await client.loadEventsContaining(chatId: chat.chatId, targetEventId: targetId)
           if loaded && selectedChatId == chat.chatId && highlightedChatId == chat.chatId && highlightedEventId == targetId {
@@ -526,6 +528,21 @@ struct CodingWorkspaceView: View {
           }
         } else {
           await client.loadEvents(chatId: chat.chatId)
+        }
+
+        // Paseo remains the trigger/source owner. Polling only reads the
+        // linked chat and event tail so the user can see live progress and
+        // tool activity without taking over or replaying a request.
+        while !Task.isCancelled {
+          guard let current = client.chat(for: chat.chatId) else { break }
+          let status = current.status.lowercased()
+          let live = current.executionState == .linkedLive
+            || ["running", "busy", "initializing", "waiting"].contains(status)
+          guard live else { break }
+          try? await Task.sleep(for: .seconds(2))
+          if Task.isCancelled { break }
+          let refreshed = await client.refreshChat(chatId: chat.chatId)
+          if refreshed == nil { break }
         }
       }
     } else {
@@ -618,6 +635,74 @@ struct CodingWorkspaceView: View {
     }
   }
 
+}
+
+private struct CodingLiveStatusBar: View {
+  let chat: CodingChat
+  let events: [CodingEvent]
+
+  private var isLive: Bool {
+    chat.executionState == .linkedLive
+      || ["running", "busy", "initializing", "waiting"].contains(chat.status.lowercased())
+  }
+
+  private var lastActivity: Date? {
+    guard let raw = events.last?.ts ?? chat.updatedAt else { return nil }
+    let formatter = ISO8601DateFormatter()
+    formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+    return formatter.date(from: raw) ?? ISO8601DateFormatter().date(from: raw)
+  }
+
+  private var lastTool: CodingToolCallSummary? {
+    events.reversed().compactMap { $0.toolCalls?.last }.first
+  }
+
+  var body: some View {
+    HStack(spacing: 10) {
+      Label(isLive ? "Live" : chat.status.capitalized, systemImage: isLive ? "dot.radiowaves.left.and.right" : "circle")
+        .font(.caption.weight(.semibold))
+        .foregroundStyle(isLive ? Color.green : Color.secondary)
+      if let provider = chat.provider, !provider.isEmpty {
+        Text(provider.capitalized)
+          .font(.caption2)
+          .foregroundStyle(.secondary)
+      }
+      if let model = chat.model, !model.isEmpty {
+        Text(model)
+          .font(.caption2.monospaced())
+          .foregroundStyle(.secondary)
+          .lineLimit(1)
+      }
+      if isLive, let lastActivity {
+        Text(lastActivity, style: .timer)
+          .font(.caption2.monospacedDigit())
+          .foregroundStyle(.secondary)
+          .help("Time since the latest live activity")
+      } else if let lastActivity {
+        HStack(spacing: 3) {
+          Text("Last activity")
+          Text(lastActivity, style: .relative)
+        }
+        .font(.caption2)
+        .foregroundStyle(.secondary)
+      }
+      if let lastTool, let name = lastTool.name, !name.isEmpty {
+        Label("Tool: \(name)", systemImage: "terminal")
+          .font(.caption2)
+          .foregroundStyle(.secondary)
+          .lineLimit(1)
+      }
+      Spacer(minLength: 0)
+      if chat.executionState == .linkedLive {
+        Text("Paseo source")
+          .font(.caption2)
+          .foregroundStyle(.orange)
+      }
+    }
+    .padding(.horizontal, 12)
+    .padding(.vertical, 6)
+    .background(Color.secondary.opacity(0.06))
+  }
 }
 
 private struct MacCodingToolCallsView: View {

@@ -111,6 +111,46 @@ test("the Supervisor's own follow-through is not an owner decision; a held failo
   assert.equal(isSupervisorFollowThrough(q("agent-ask")), false);
 });
 
+test("ordinary recovery asks stay agent-owned while genuine owner gates remain in Needs You", () => {
+  const recovery = (title, body, options = ["Retry", "Later"], meta = {}) => ({
+    status: "open", kind: "agent-ask", title, body, options, meta
+  });
+
+  assert.equal(needsOwnerDecision(recovery(
+    "Repair Bubblewrap sandbox",
+    "The shell failed with a namespace error. Repair the workspace and resume the session."
+  )), false, "shell/sandbox repair is recoverable");
+  assert.equal(needsOwnerDecision(recovery(
+    "Provider/model switch after failure",
+    "The selected model is unavailable. Switch to a supported model and retry.",
+    ["Switch model", "Try another provider", "Retry"],
+    { errorKind: "model-limit" }
+  )), false, "a supported model/provider fallback is recoverable");
+  assert.equal(needsOwnerDecision(recovery(
+    "Proxy auth recovery",
+    "The provider has no available account for this model. Switch model or provider and retry.",
+    ["Switch model", "Try another provider", "Retry"],
+    { errorKind: "provider-auth" }
+  )), false, "provider auth with a recorded fallback is recoverable");
+
+  assert.equal(needsOwnerDecision(recovery(
+    "Approve refund",
+    "A refund will be issued to the customer.",
+    ["Approve", "Decline"]
+  )), true, "refund approval remains an owner gate");
+  assert.equal(needsOwnerDecision(recovery(
+    "Choose QA host",
+    "Which approved build host should run device QA?",
+    ["BuildBot3", "Mac"]
+  )), true, "host selection remains an explicit owner choice");
+  assert.equal(needsOwnerDecision({
+    status: "open", kind: "ready", title: "PR ready", body: "Checks passed", options: ["Merge"]
+  }), true, "ready cards remain visible");
+  assert.equal(needsOwnerDecision({
+    status: "open", kind: "prompt", title: "Allow shell command", body: "Permission required", options: ["Allow", "Deny"]
+  }), true, "permission prompts remain visible");
+});
+
 test("the count, the questions and the cards agree: only genuine decisions count", async (t) => {
   const { supervisor } = fixture(t);
   const seeded = seed(supervisor.store);

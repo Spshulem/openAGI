@@ -5023,8 +5023,8 @@ struct SupervisorWorkspaceView: View {
     case "low", "minimal": return "Low"
     case "medium", "med", "default", "normal": return "Medium"
     case "high": return "High"
-    case "xhigh", "extra_high", "extra-high": return "Extra High"
-    case "max": return "Max"
+    case "xhigh", "extra_high", "extra-high": return "Max"
+    case "max", "ultra": return "Ultra"
     default: return id.prefix(1).uppercased() + id.dropFirst()
     }
   }
@@ -5789,7 +5789,7 @@ struct SupervisorWorkspaceView: View {
       .menuStyle(.borderlessButton)
       .fixedSize()
       .disabled(isUpdating)
-      .help("Reasoning effort (Low / Medium / High / Max)")
+      .help("Reasoning effort (Low / Medium / High / Max / Ultra)")
 
       // Access / Permission Mode Picker
       Menu {

@@ -374,6 +374,45 @@ export { isSupervisorFollowThrough };
 // error it cannot classify stays the owner's.
 const RETRIED_ERROR_KINDS = new Set(["overloaded", "network"]);
 
+// These are operational questions the Supervisor can resolve from the live
+// session and its supported choices. They must not occupy Needs You as if the
+// owner had to choose a product or release outcome. The explicit-action guard
+// below keeps genuine owner gates (refunds, deployment, credentials, host
+// selection, and external sends) visible.
+const AGENT_RECOVERY_ACTION_RE = /\b(?:repair|fix|retry|re-?run|resume|restart|reconnect|reconcile|diagnos(?:e|is)|investigate|audit|verify|rebuild|rebase|recover|unblock|switch|fallback|continue)\b/i;
+const AGENT_RECOVERY_FAILURE_RE = /\b(?:broken|failed|failure|error|failing|unavailable|unknown provider|model_not_found|unsupported model|timed out|timeout|overloaded|capacity|crash(?:ed)?|stalled|blocked|denied|permission denied|sandbox|bubblewrap|shell|terminal|workspace|provider|model|proxy|load balancer|ci|environment|network|api)\b/i;
+const OWNER_RECOVERY_GATE_RE = /\b(?:refund|reimburse|chargeback|credential|password|api[- ]?key|secret|token|sign[ -]?in|log[ -]?in|sso|oauth|2fa|two[- ]?factor|passkey|customer|external|production|prod(?:uction)?|deploy(?:ment)?|release|publish|submit|send|spend|budget|billing|delete|destroy|choose\s+(?:a|an|the|which)|which\s+(?:host|machine|device|provider|model|option|approach)|approved\s+(?:build\s+)?host|qa\s+host)\b/i;
+
+function hasAutomaticRecoveryPath(question) {
+  if (!question) return false;
+  if (question.meta?.recoveryOwner === "supervisor"
+    || question.meta?.fallbackAvailable === true
+    || question.meta?.autoResume === true
+    || question.meta?.autoRetry === true) return true;
+  const options = Array.isArray(question.options) ? question.options.map((item) => String(item ?? "")).join(" ") : "";
+  return /\b(?:switch\s+(?:model|provider|to\s+fast)|try\s+another\s+provider|retry|re-?run|resume|keep\s+going|fix\s+ci)\b/i.test(options);
+}
+
+function isAgentOwnedRecovery(question, { kind = question?.kind ?? null } = {}) {
+  if (!question || kind !== "agent-ask") return false;
+  if (question.risky || question.mergeAsk || question.meta?.ownerGate || question.meta?.wall
+    || question.meta?.ownerBlocker || question.ownerBlocker || isFailoverHold(question)) return false;
+  const text = [question.title, question.body, question.askContext, question.originalMessage].filter(Boolean).join("\n");
+  if (!text) return false;
+  // A provider-auth card with a recorded alternate model/provider/speed path
+  // is recoverable by the Supervisor. A card without that metadata remains a
+  // real sign-in or credential blocker and stays visible below.
+  if (question.meta?.errorKind === "provider-auth" && hasAutomaticRecoveryPath(question)) {
+    return !OWNER_RECOVERY_GATE_RE.test(text) || /\b(?:switch\s+(?:model|provider|to\s+fast)|try\s+another\s+provider)\b/i.test(text);
+  }
+  if (OWNER_RECOVERY_GATE_RE.test(text)) return false;
+  if (question.meta?.errorKind && ["model-limit", "overloaded", "network"].includes(String(question.meta.errorKind))) {
+    return hasAutomaticRecoveryPath(question);
+  }
+  if (question.kind === "session-error") return false;
+  return AGENT_RECOVERY_ACTION_RE.test(text) && AGENT_RECOVERY_FAILURE_RE.test(text);
+}
+
 // Routine recovery, owned by the agent and the Supervisor, not the owner:
 // - a PR whose checks failed or that needs a rebase (card kind ci_failed):
 //   the agent fixes or rebases and re-verifies, and the Supervisor nudges it
@@ -390,9 +429,13 @@ export function isRoutineRecovery(question, { kind = question?.kind ?? null } = 
   // A red or conflicting head still needs CI or rebase work even when
   // the author asked to merge. The scan routes it back through PR recovery.
   if (kind === "ci_failed") return !hasFollowupChoice(question);
+  if (isAgentOwnedRecovery(question, { kind })) return true;
   if (question.kind === "session-error") {
     const error = classifyErrorText([question.body, question.askContext].filter(Boolean).join("\n"));
-    return RETRIED_ERROR_KINDS.has(error?.kind);
+    if (RETRIED_ERROR_KINDS.has(error?.kind)) return true;
+    // Model/provider failures are agent-owned only when a supported fallback
+    // or retry route is recorded. A bare auth/login failure remains visible.
+    if (["model-limit", "provider-auth"].includes(error?.kind)) return hasAutomaticRecoveryPath(question);
   }
   return false;
 }
