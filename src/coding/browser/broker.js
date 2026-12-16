@@ -20,7 +20,7 @@ import path from "node:path";
 import { assertBrowserNotUsedForGmail } from "../auth-broker.js";
 import { WriterLeaseManager } from "../leases.js";
 import { redactCodingText, stripSecretFields } from "../redact.js";
-import { CdpBrowserEngine, HttpBrowserDriver, assertAgentExpressionSafe } from "./cdp-engine.js";
+import { CdpBrowserEngine, assertAgentExpressionSafe } from "./cdp-engine.js";
 import { PreviewProxy, validateLoopbackPreviewUrl } from "./preview-proxy.js";
 import { BrowserProfileVault, normalizeOrigin } from "./profiles.js";
 
@@ -97,7 +97,11 @@ export class BrowserSessionBroker {
     this.now = now;
     this.leaseManager = leaseManager ?? new WriterLeaseManager({ dir: path.join(dataDir, "coding", "leases"), now });
     this.vault = vault ?? new BrowserProfileVault({ dataDir, now });
-    this.engine = engine ?? new CdpBrowserEngine({ driver: new HttpBrowserDriver() });
+    // Prefer a real Chromium/CDP session so OAuth, JavaScript applications,
+    // screencast input, and Private Login behave like a browser. CdpBrowserEngine
+    // retains its deterministic HTTP driver as the fallback when this host has
+    // no browser binary (including CI).
+    this.engine = engine ?? new CdpBrowserEngine();
     this.steelAdapter = steelAdapter;
     this.previewProxy = previewProxy ?? new PreviewProxy();
     this.onEvent = onEvent;

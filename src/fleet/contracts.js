@@ -263,7 +263,10 @@ export const DEFAULT_REVIEW_CODEX_MODEL = "gpt-6-luna";
 export const PRIVATE_KEEP_ALIVE_TIMEOUT_MS = 90_000;
 export const REVIEW_PROVIDERS = Object.freeze(["codex", "claude"]);
 // The Codex try leaves the Claude fallback its own full timeout.
-export const DEFAULT_REVIEW_CODEX_TIMEOUT_MS = 180_000;
+// A 15-question evidence review can include long thread tails and PR context.
+// Keep it bounded, but leave enough time for the live Codex pool to answer
+// instead of falling through to an unauthenticated Claude CLI.
+export const DEFAULT_REVIEW_CODEX_TIMEOUT_MS = 300_000;
 export const DEFAULT_REVIEW_MS = 30 * MIN;
 // Sonnet took about 3 minutes on 13 questions, mostly thinking.
 export const DEFAULT_REVIEW_TIMEOUT_MS = 360_000;

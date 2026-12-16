@@ -58,13 +58,20 @@ final class CodingBrowserTakeoverController: ObservableObject {
     defer { isLoading = false }
     do {
       var sessionPath = "/coding/api/browser/sessions"
-      if let chatId, !chatId.isEmpty {
-        sessionPath += "?chatId=\(chatId)"
-      } else if let projectId, !projectId.isEmpty {
+      // Browser sessions are shared at project scope. When a chat is selected,
+      // include every session in that project so a login or takeover is visible
+      // from sibling chats as well as the owning chat.
+      if let projectId, !projectId.isEmpty {
         sessionPath += "?projectId=\(projectId)"
+      } else if let chatId, !chatId.isEmpty {
+        sessionPath += "?chatId=\(chatId)"
+      }
+      var profilePath = "/coding/api/browser/profiles"
+      if let projectId, !projectId.isEmpty {
+        profilePath += "?projectId=\(projectId)"
       }
       async let sessRes = request(CodingBrowserSessionsResponse.self, path: sessionPath)
-      async let profRes = request(CodingBrowserProfilesResponse.self, path: "/coding/api/browser/profiles")
+      async let profRes = request(CodingBrowserProfilesResponse.self, path: profilePath)
       let (s, p) = try await (sessRes, profRes)
       sessions = s.sessions
       profiles = p.profiles

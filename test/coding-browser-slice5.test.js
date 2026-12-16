@@ -21,7 +21,7 @@ import { GoogleClient, registerGoogleTools } from "../src/integrations/google.js
 import { HashBagEmbedder } from "../src/embeddings.js";
 import { CodingAuthBroker } from "../src/coding/auth-broker.js";
 import { BrowserSessionBroker } from "../src/coding/browser/broker.js";
-import { HttpBrowserDriver } from "../src/coding/browser/cdp-engine.js";
+import { CdpBrowserEngine, HttpBrowserDriver, createCdpPageHandle } from "../src/coding/browser/cdp-engine.js";
 import { validateLoopbackPreviewUrl } from "../src/coding/browser/preview-proxy.js";
 import { SteelCdpAdapter, validateSteelConfig } from "../src/coding/browser/steel-adapter.js";
 import { BROWSER_RELAY_PROTOCOL } from "../src/coding/browser/relay.js";
@@ -150,6 +150,9 @@ async function createTestHub(t, { googleFetchImpl = null, steelAdapter = null } 
   const capturedEvents = [];
   const broker = new BrowserSessionBroker({
     dataDir: dir,
+    // Keep this acceptance suite deterministic; production defaults to real
+    // Chromium/CDP and falls back to HTTP only when no browser is installed.
+    engine: new CdpBrowserEngine({ driver: new HttpBrowserDriver() }),
     steelAdapter,
     onEvent: (name, payload) => capturedEvents.push({ name, payload })
   });
@@ -189,6 +192,38 @@ function authHeaders(token, nodeId = null) {
     "content-type": "application/json"
   };
 }
+
+test("real CDP browser uploads files through the selected file input, while HTTP fallback refuses", async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "openagi-browser-upload-"));
+  const filePath = path.join(dir, "demo.mp4");
+  fs.writeFileSync(filePath, "demo");
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+
+  const calls = [];
+  const client = {
+    on() { return () => {}; },
+    async send(method, params) {
+      calls.push({ method, params });
+      if (method === "DOM.getDocument") return { root: { nodeId: 1 } };
+      if (method === "DOM.querySelector") return { nodeId: 2 };
+      return {};
+    },
+    async close() {}
+  };
+  const page = createCdpPageHandle({ client, cdpSessionId: "cdp-test" });
+  await assert.doesNotReject(() => page.upload({ selector: "#video", filePaths: [filePath] }));
+  const setFiles = calls.find((call) => call.method === "DOM.setFileInputFiles");
+  assert.deepEqual(setFiles?.params, { nodeId: 2, files: [filePath] });
+  await page.close();
+
+  const http = new HttpBrowserDriver();
+  const fallback = await http.launchSession({ sessionId: "bsess_upload_fallback" });
+  await assert.rejects(
+    () => fallback.upload({ filePaths: [filePath] }),
+    (error) => error.status === 501 && error.code === "upload_requires_browser"
+  );
+  await fallback.close();
+});
 
 test("AT-13 + AT-14 + AT-15 + AT-16: full Phone+Web takeover, Private Login blindfold, scoped profile reuse, ephemeral QA default, loopback preview proxy, and audit/revoke/logout", async (t) => {
   const demo = await startSyntheticDemoApp();

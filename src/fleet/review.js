@@ -18,7 +18,7 @@ import { conflictsWithDecisionSource, decisionSource } from "./decision-context.
 
 export const REVIEW_CATEGORIES = Object.freeze(["live", "stale", "junk", "duplicate", "done-elsewhere"]);
 const CLOSE_CATEGORIES = new Set(["stale", "junk", "duplicate", "done-elsewhere"]);
-// One call stays well under the timeout; the rest wait for the next review.
+// One call stays bounded; the rest wait for the next review.
 const MAX_QUESTIONS = 15;
 // The most questions one review call sends (the usage meter reads it).
 export const REVIEW_MAX_QUESTIONS = MAX_QUESTIONS;
@@ -755,7 +755,7 @@ export function createReviewRunner({ config, run = runCommand, env = process.env
   const provider = planOnly ? "codex" : reviewProvider(config, read);
   const claudeModel = (provider === "claude" ? review.model : review.fallbackModel) ?? DEFAULT_REVIEW_MODEL;
   const codexModel = planOnly ? planReviewModel(config, env)
-    : provider === "codex" ? (review.model ?? DEFAULT_REVIEW_CODEX_MODEL) : null;
+    : provider === "codex" ? (review.model ?? planReviewModel(config, env) ?? DEFAULT_REVIEW_CODEX_MODEL) : null;
   const runClaude = createClaudeReview({ config, run, env, model: claudeModel });
   const codex = codexModel ? createLockedCodexExec({ config, run, env, now, tempPrefix: "openagi-review-" }) : null;
   const codexTimeoutMs = review.codexTimeoutMs ?? DEFAULT_REVIEW_CODEX_TIMEOUT_MS;

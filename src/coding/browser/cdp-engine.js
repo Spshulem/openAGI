@@ -259,6 +259,18 @@ export function createCdpPageHandle({
   });
 
   const cdpSend = (method, params = {}) => client.send(method, params, { sessionId: cdpSessionId });
+  const elementLookup = ({ selector = null, name = null } = {}) => {
+    const selectorLiteral = JSON.stringify(typeof selector === "string" && selector.trim() ? selector.trim() : null);
+    const nameLiteral = JSON.stringify(typeof name === "string" && name.trim() ? name.trim() : null);
+    return `(() => {
+      const selector = ${selectorLiteral};
+      const name = ${nameLiteral};
+      if (selector) return document.querySelector(selector);
+      if (!name) return document.activeElement && document.activeElement !== document.body ? document.activeElement : null;
+      return Array.from(document.querySelectorAll("input, textarea, select, [contenteditable=\"true\"]"))
+        .find((candidate) => candidate.name === name || candidate.id === name) || null;
+    })()`;
+  };
 
   return {
     engineKind: "cdp",
@@ -303,10 +315,13 @@ export function createCdpPageHandle({
     async click({ x = 10, y = 10, selector = null } = {}) {
       if (selector) {
         const safeSel = JSON.stringify(String(selector));
-        await cdpSend("Runtime.evaluate", {
+        const result = await cdpSend("Runtime.evaluate", {
           expression: `(() => { const el = document.querySelector(${safeSel}); if (el) el.click(); return Boolean(el); })()`,
           returnByValue: true
         });
+        if (result?.result?.value !== true) {
+          throw new BrowserEngineError("element_not_found", "The requested browser element was not found.", { status: 400 });
+        }
       } else {
         await cdpSend("Input.dispatchMouseEvent", { type: "mousePressed", x, y, button: "left", clickCount: 1 });
         await cdpSend("Input.dispatchMouseEvent", { type: "mouseReleased", x, y, button: "left", clickCount: 1 });
@@ -322,19 +337,39 @@ export function createCdpPageHandle({
       }
       return { ok: true };
     },
-    async type({ text = "" } = {}) {
-      for (const ch of String(text)) {
-        await cdpSend("Input.dispatchKeyEvent", { type: "char", text: ch });
-      }
-      return { ok: true };
-    },
-    async fill({ selector, value = "" } = {}) {
-      const safeSel = JSON.stringify(String(selector ?? ""));
-      const safeVal = JSON.stringify(String(value));
-      await cdpSend("Runtime.evaluate", {
-        expression: `(() => { const el = document.querySelector(${safeSel}); if (!el) return false; el.value = ${safeVal}; el.dispatchEvent(new Event("input", { bubbles: true })); el.dispatchEvent(new Event("change", { bubbles: true })); return true; })()`,
+    async type({ selector = null, name = null, text = "" } = {}) {
+      const focus = await cdpSend("Runtime.evaluate", {
+        expression: `(() => { const el = ${elementLookup({ selector, name })}; if (!el) return false; el.focus(); return true; })()`,
         returnByValue: true
       });
+      if (focus?.result?.value !== true) {
+        throw new BrowserEngineError("element_not_found", "The requested browser input was not found.", { status: 400 });
+      }
+      await cdpSend("Input.insertText", { text: String(text) });
+      return { ok: true };
+    },
+    async fill({ selector = null, name = null, value = "" } = {}) {
+      const safeVal = JSON.stringify(String(value));
+      const result = await cdpSend("Runtime.evaluate", {
+        expression: `(() => {
+          const el = ${elementLookup({ selector, name })};
+          if (!el) return false;
+          el.focus();
+          if (el.isContentEditable) el.textContent = ${safeVal};
+          else {
+            const proto = el instanceof HTMLTextAreaElement ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
+            const setter = Object.getOwnPropertyDescriptor(proto, "value")?.set;
+            if (setter) setter.call(el, ${safeVal}); else el.value = ${safeVal};
+          }
+          el.dispatchEvent(new Event("input", { bubbles: true }));
+          el.dispatchEvent(new Event("change", { bubbles: true }));
+          return true;
+        })()`,
+        returnByValue: true
+      });
+      if (result?.result?.value !== true) {
+        throw new BrowserEngineError("element_not_found", "The requested browser input was not found.", { status: 400 });
+      }
       return { ok: true };
     },
     async pressKey({ key = "Enter" } = {}) {
@@ -351,8 +386,32 @@ export function createCdpPageHandle({
       const res = await cdpSend("Runtime.evaluate", { expression: String(expression), returnByValue: true });
       return { value: res?.result?.value ?? null };
     },
-    async upload() {
-      return { ok: true };
+    async upload({ selector = "input[type=file]", filePaths = [], files = [] } = {}) {
+      const requested = Array.isArray(filePaths) && filePaths.length > 0 ? filePaths : files;
+      if (!Array.isArray(requested) || requested.length === 0) {
+        throw new BrowserEngineError("upload_files_required", "Browser upload requires at least one local file.", { status: 400 });
+      }
+      const resolvedFiles = requested.map((raw) => {
+        if (typeof raw !== "string" || !raw.trim()) {
+          throw new BrowserEngineError("upload_file_invalid", "Browser upload file paths must be non-empty strings.", { status: 400 });
+        }
+        const filePath = path.resolve(raw.trim());
+        try {
+          if (!fs.statSync(filePath).isFile()) throw new Error("not a file");
+        } catch {
+          throw new BrowserEngineError("upload_file_unavailable", "One or more browser upload files are unavailable.", { status: 400 });
+        }
+        return filePath;
+      });
+
+      await cdpSend("DOM.enable");
+      const document = await cdpSend("DOM.getDocument", { depth: 0 });
+      const rootNodeId = document?.root?.nodeId;
+      if (!rootNodeId) throw new BrowserEngineError("upload_document_unavailable", "The browser document was unavailable for upload.", { status: 502 });
+      const target = await cdpSend("DOM.querySelector", { nodeId: rootNodeId, selector: String(selector || "input[type=file]") });
+      if (!target?.nodeId) throw new BrowserEngineError("upload_target_not_found", "The browser file input was not found.", { status: 400 });
+      await cdpSend("DOM.setFileInputFiles", { nodeId: target.nodeId, files: resolvedFiles });
+      return { ok: true, fileCount: resolvedFiles.length };
     },
     async logs() {
       return { console: [...consoleLogs], network: [...networkLogs] };
@@ -679,7 +738,11 @@ export class HttpBrowserDriver {
       },
       async upload() {
         if (closed) throw new BrowserEngineError("session_closed", "Browser session is closed.", { status: 410 });
-        return { ok: true };
+        throw new BrowserEngineError(
+          "upload_requires_browser",
+          "File uploads require a real Chromium/CDP browser session; the HTTP fallback cannot upload files.",
+          { status: 501 }
+        );
       },
       async evaluate({ expression = "", mode = "agent" } = {}) {
         if (closed) throw new BrowserEngineError("session_closed", "Browser session is closed.", { status: 410 });
