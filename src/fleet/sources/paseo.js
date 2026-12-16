@@ -703,6 +703,11 @@ export function paseoThread(agent, serverId, entries = [], historyKnown = true, 
     })
   );
   const interruptedTurn = directInterruptedTurn ?? (precomputedValid ? precomputedInterruptedTurn : null);
+  const resolvedLastToolName = lastToolName ?? [...entries].reverse().find((entry) =>
+    ["tool_call", "tool_use", "tool_result"].includes(entry?.item?.type)
+  )?.item?.name ?? [...entries].reverse().find((entry) =>
+    ["tool_call", "tool_use", "tool_result"].includes(entry?.item?.type)
+  )?.item?.tool ?? null;
   const aliases = [];
   const rawSource = String(agent.labels?.["migration.source"] ?? "").trim().toLowerCase();
   const sourceId = agent.labels?.["migration.sourceId"];
@@ -802,7 +807,7 @@ export function paseoThread(agent, serverId, entries = [], historyKnown = true, 
       model: clampText(redactSecrets(agent.model ?? ""), 100) || null,
       ...(agent.activeTurn?.startedAt ? { turnStartedAt: agent.activeTurn.startedAt } : {}),
       ...(agent.activeTurn?.turnId ? { activeTurnId: clampText(redactSecrets(agent.activeTurn.turnId), 120) } : {}),
-      ...(lastToolName ? { lastTool: clampText(redactSecrets(lastToolName), 100) } : {}),
+      ...(resolvedLastToolName ? { lastTool: clampText(redactSecrets(resolvedLastToolName), 100) } : {}),
       settings: {
         model: clampText(redactSecrets(agent.model ?? ""), 100) || null,
         reasoningEffort: clampText(redactSecrets(agent.effectiveThinkingOptionId ?? agent.thinkingOptionId ?? ""), 80) || null,
