@@ -13,7 +13,7 @@ import { fetchAvailableModels, latestCatalogModel } from "../model-upgrades.js";
 //   3. Smart theme classifier: assigns unlabelled sessions to project workstreams.
 
 import crypto from "node:crypto";
-import { clampTail, clampText, PRIVATE_KEEP_ALIVE_TIMEOUT_MS, redactSecrets } from "./contracts.js";
+import { clampTail, clampText, PRIVATE_KEEP_ALIVE_TIMEOUT_MS, redactSecrets, stripCharterHeader } from "./contracts.js";
 import { deniedModel } from "../model-router.js";
 
 export const DEFAULT_DECISIONS_URL = "https://api.openai.com/v1/decisions";
@@ -279,7 +279,7 @@ export function createDecisionsKeepAliveGate({
           : null,
         planned_nudge: clampText(redactSecrets(decision?.message ?? ""), 280),
         newly_completed_workflow: decision?.playbook === "workflow-finished",
-        initial_goal: thread?.meta?.firstUserText ? clampText(redactSecrets(thread.meta.firstUserText), 300) : null,
+        initial_goal: stripCharterHeader(thread?.meta?.firstUserText).trim() ? clampText(redactSecrets(stripCharterHeader(thread.meta.firstUserText)), 300) : null,
         interrupted_mid_work: Boolean(thread?.meta?.interruptedTool || thread?.agentStatus === "aborted"),
         last_owner_message: clampTail(redactSecrets(thread?.lastUserText ?? ""), 360),
         last_agent_message: clampTail(

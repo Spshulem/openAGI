@@ -1155,6 +1155,16 @@ export function analyzePrecedentConsensus(ranked = [], allPrecedents = [], query
   };
 }
 
+// A precedent written from a closed question ("Owner answered ..." / "Owner
+// directive: ...") is the owner's only when that answer's recorded actor was
+// the owner. Records written before answers carried an actor came from every
+// answered question, the Supervisor's own automatic replies included, so they
+// cannot be told apart: they stay in the file but nothing reads them as the
+// owner's. Built-in, configured, mined and learned records name their source.
+export function isUnattributedAnswerPrecedent(precedent) {
+  return Boolean(precedent) && !precedent.builtIn && !precedent.source && precedent.actor !== "owner";
+}
+
 const PURE_REVIEWER_BLOCKER_RE = /\b(?:non[- ]?author\s+(?:github\s+)?identity|configure\s+(?:a\s+)?non[- ]?author|no\s+ownership\s+rule\s+or\s+instruction\s+names\s+a\s+reviewer|(?:choose|pick|name|assign|request)\s+(?:a\s+|an\s+|another\s+)?(?:human\s+)?reviewer|needs?\s+(?:an?\s+)?(?:approving\s+)?(?:human|second|third[- ]?party|non[- ]?author)\s+review(?:er)?)\b/i;
 const ASKS_FOR_MERGE_OR_RELEASE_NOW_RE = /\b(?:merge|release|deploy|ship|publish|promote)\b/i;
 
@@ -1336,6 +1346,7 @@ export class OwnerPrecedentStore {
           : (Array.isArray(existing?.decisionIds) ? existing.decisionIds.slice(-50) : undefined),
         vetoCount: Number.isInteger(item.vetoCount) ? Math.max(0, item.vetoCount) : (existing?.vetoCount ?? 0),
         builtIn: Boolean(existing?.builtIn || item.builtIn),
+        ...(item.actor === "owner" ? { actor: "owner" } : {}),
         updatedAt: typeof item.updatedAt === "string" ? item.updatedAt : new Date(this.now()).toISOString()
       });
     }
@@ -1356,10 +1367,18 @@ export class OwnerPrecedentStore {
     writeJsonAtomic(this.file, this.state);
   }
 
-  list({ includeVetoed = false, limit = 100 } = {}) {
+  // includeUnattributed: also the answer records with no owner actor, which
+  // every other reader ignores (isUnattributedAnswerPrecedent).
+  list({ includeVetoed = false, includeUnattributed = false, limit = 100 } = {}) {
     return this.state.precedents
       .filter((p) => includeVetoed || (p.vetoCount ?? 0) === 0)
+      .filter((p) => includeUnattributed || !isUnattributedAnswerPrecedent(p))
       .slice(-Math.max(1, Math.min(MAX_PRECEDENTS, limit)));
+  }
+
+  // How many stored answer records are ignored for lack of an owner actor.
+  unattributedCount() {
+    return this.state.precedents.filter(isUnattributedAnswerPrecedent).length;
   }
 
   applications(limit = 30) {
@@ -1368,11 +1387,14 @@ export class OwnerPrecedentStore {
 
   // Ingests answered questions from FleetStore (`state.questions`) so historical
   // owner answers immediately become retrievable precedents without duplicates.
+  // Only answers recorded as the owner's: one the Supervisor gave (a standing
+  // rule, a chat turn), the system's, or one with no recorded actor is skipped.
   backfillFromFleetStore(fleetStore) {
     const questions = Array.isArray(fleetStore?.state?.questions) ? fleetStore.state.questions : [];
     let added = 0;
     for (const q of questions) {
       if (!q || q.status !== "answered" || !q.answer) continue;
+      if (q.answeredBy !== "owner") continue;
       // Composed answers to a multi-question ask are never precedents.
       if (q.noPrecedent === true) continue;
       if (["dismiss", "later", "skip", "open thread", "got it"].includes(String(q.answer).toLowerCase())) continue;
@@ -1409,8 +1431,12 @@ export class OwnerPrecedentStore {
     project = null,
     at = null,
     decisionId = null,
+    actor = "owner",
     save = true
   } = {}) {
+    // Named for the owner and kept to the owner: a caller that knows another
+    // actor gave the answer passes it, and nothing is recorded.
+    if (actor !== "owner") return null;
     const nowIso = typeof at === "string" && Number.isFinite(Date.parse(at)) ? at : new Date(this.now()).toISOString();
     const candidateCheck = checkHardRedLine({
       kind: question?.kind,
@@ -1443,16 +1469,22 @@ export class OwnerPrecedentStore {
       const prevIds = Array.isArray(existing.decisionIds)
         ? existing.decisionIds.filter((d) => typeof d === "string" && d.trim())
         : [];
-      if (cleanDecisionId && prevIds.includes(cleanDecisionId)) {
+      if (cleanDecisionId && prevIds.includes(cleanDecisionId) && existing.actor === "owner") {
         return null;
       }
-      existing.approvalCount = (existing.approvalCount ?? 1) + 1;
-      const prevTs = Array.isArray(existing.approvalTimestamps)
+      // An unattributed record the owner now gives the same answer to becomes
+      // the owner's from this answer on: its earlier count is not carried over.
+      const adopted = existing.actor !== "owner";
+      existing.actor = "owner";
+      existing.approvalCount = adopted ? 1 : (existing.approvalCount ?? 1) + 1;
+      const prevTs = !adopted && Array.isArray(existing.approvalTimestamps)
         ? existing.approvalTimestamps.filter((ts) => typeof ts === "string" && Number.isFinite(Date.parse(ts)))
         : [];
       existing.approvalTimestamps = [...prevTs, nowIso].slice(-20);
       if (cleanDecisionId) {
-        existing.decisionIds = [...prevIds, cleanDecisionId].slice(-50);
+        existing.decisionIds = [...(adopted ? [] : prevIds), cleanDecisionId].slice(-50);
+      } else if (adopted) {
+        delete existing.decisionIds;
       }
       existing.updatedAt = nowIso;
       if (save) this._save();
@@ -1476,6 +1508,7 @@ export class OwnerPrecedentStore {
       ...(cleanDecisionId ? { decisionIds: [cleanDecisionId] } : {}),
       vetoCount: 0,
       builtIn: false,
+      actor: "owner",
       updatedAt: nowIso
     };
     this.state.precedents = [...this.state.precedents, entry].slice(-MAX_PRECEDENTS);
@@ -2322,6 +2355,8 @@ export class OwnerPrecedentStore {
     );
     const ranked = this.state.precedents
       .filter((p) => (p.vetoCount ?? 0) === 0 && !p.advisoryOnly && p.action === "answer" && p.answer)
+      // Never repeat an answer that cannot be shown to be the owner's.
+      .filter((p) => !isUnattributedAnswerPrecedent(p))
       .filter((p) => (isPromptQuestion ? true : !isPermissionOnlyPrecedent(p)))
       .map((p) => {
         const lexScore = lexicalSimilarity(queryText, `${p.patternSummary} ${p.ownerRule}`);

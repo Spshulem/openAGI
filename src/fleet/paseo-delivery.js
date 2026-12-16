@@ -1325,7 +1325,7 @@ export async function deliverPaseo(args = {}) {
   return receipt.files && result?.status === "sent" ? { ...result, uploadedFiles: receipt.files } : result;
 }
 
-async function deliverPaseoOnce({ config, thread, text, store, actionId, base, factory, ownerChoice = null, expectedPermissionId = null, images = null, recoverDisconnected = true, queue = false, holdOnPermission = false, noPermissionReply = false, files = null, blobs = null, receiptHolder = null } = {}) {
+async function deliverPaseoOnce({ config, thread, text, store, actionId, base, factory, ownerChoice = null, expectedPermissionId = null, images = null, recoverDisconnected = true, queue = false, holdOnPermission = false, noPermissionReply = false, supervisorOwnAnswer = false, files = null, blobs = null, receiptHolder = null } = {}) {
   const blocked = detail => ({ status: "blocked", route: "paseo-send", actionId, detail });
   const ownerInitiated = OWNER_PLAYBOOKS.has(base?.playbook);
   const silentStuckRecovery = !ownerInitiated
@@ -1528,7 +1528,11 @@ async function deliverPaseoOnce({ config, thread, text, store, actionId, base, f
             }, markPromptDispatched);
             return { status: "sent", route: "paseo-send", actionId, detail: "Dismissed Paseo question directly" };
           }
-          const parsedAnswers = buildQuestionPermissionAnswers(targetPerm, text, ownerChoice);
+          // The agent reads a question's answer as the user's own pick, with
+          // no sentence around it. An answer the Supervisor gave on its own
+          // goes in as the whole message, which says who answered; never as
+          // the bare choice.
+          const parsedAnswers = buildQuestionPermissionAnswers(targetPerm, text, supervisorOwnAnswer ? null : ownerChoice);
           if (parsedAnswers.error) return blocked(parsedAnswers.error);
           await respondPaseoPermission(api, ref, thread.id, String(targetPerm.id), {
             behavior: "allow",

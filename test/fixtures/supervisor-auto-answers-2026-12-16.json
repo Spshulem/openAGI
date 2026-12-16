@@ -1,0 +1,112 @@
+{
+  "note": "The six answers the Supervisor's automatic routine-slice rule sent on one machine on 2026-12-16, each delivered as \"Owner answer: <button>. Continue with that.\" Rebuilt from that day's action log, decision votes and session transcripts; names of people, hosts, repositories and vendors are replaced. `question` is the card as the policy shaped it; `agentTookItAs` is what the session did next.",
+  "preferences": { "autoSlices": { "in_scope_test_fix": "auto", "pr_review_followup": "auto", "lockfile_rebase": "auto" } },
+  "cases": [
+    {
+      "id": "c1-reviewers-requested",
+      "sentAt": "2026-12-16T02:11:09Z",
+      "recordedSlice": "pr_review_followup",
+      "sentAnswer": "continue",
+      "modelVote": { "outcome": "ask-owner", "probability": 0.98, "secondsBeforeAnswer": 2 },
+      "question": {
+        "dedupeKey": "judge:paseo:host.c1:reviewers",
+        "kind": "agent-ask",
+        "askedBy": "judge",
+        "threadKey": "paseo:host.c1",
+        "title": "acme-app #101: Needs your decision",
+        "body": "Required human approval is still missing: two reviewers were requested and neither has approved.",
+        "options": ["continue", "open thread"],
+        "askContext": "PR #101: the full verification run passed. All three review threads are resolved. Blocked on: required human approval. Two reviewers are requested. Main is current, no conflicts. The PR remains unmerged."
+      },
+      "agentTookItAs": "It ran the final check and went on to land the agent-authored PR \"under the standing authorization\"."
+    },
+    {
+      "id": "c2-host-incident-signoff",
+      "sentAt": "2026-12-16T03:32:28Z",
+      "recordedSlice": "pr_review_followup",
+      "sentAnswer": "continue",
+      "modelVote": { "outcome": "ask-owner", "probability": 0.94, "secondsBeforeAnswer": 84 },
+      "question": {
+        "dedupeKey": "judge:paseo:host.c2:incident",
+        "kind": "agent-ask",
+        "askedBy": "judge",
+        "threadKey": "paseo:host.c2",
+        "title": "acme-app #102: Needs your decision",
+        "body": "The agent is waiting for written confirmation that the build-host incident is cleared. The PR has 0 unresolved threads and a failing verification certificate.",
+        "options": ["continue", "open thread"],
+        "askContext": "Blocked on: the owner confirming in writing that the 12-14 incident on build-host-1 (the dev server init script) is cleared, because the cleanup seen on 12-16 is not a sign-off. PR #102: `verification-certificate` failing, 0 open threads, nothing run or pushed."
+      },
+      "agentTookItAs": "\"I'm taking 'continue' as the go-ahead to resume node work on build-host-1.\""
+    },
+    {
+      "id": "c3-hosted-test-service-access",
+      "sentAt": "2026-12-16T05:30:58Z",
+      "recordedSlice": "in_scope_test_fix",
+      "sentAnswer": "yes",
+      "modelVote": null,
+      "question": {
+        "dedupeKey": "ask:paseo:host.c3:testbox",
+        "kind": "agent-ask",
+        "threadKey": "paseo:host.c3",
+        "title": "Assistant mail skill: asks permission. OK?",
+        "body": "Decision needed: should I run the chat and mail typecheck and the integration tests through the repo's documented hosted Testbox path? This needs Testbox access for this branch from you, because I don't have it here.",
+        "options": ["yes", "no"],
+        "askContext": "Blocked on: Testbox or any Docker-capable runner access. The local container runtime is not available on this machine, so the integration tests cannot start here. Decision needed: should I run the chat and mail typecheck and the integration tests through the repo's documented hosted Testbox path? This needs Testbox access for this branch from you, because I don't have it here."
+      },
+      "agentTookItAs": "\"The owner said yes, so I'll run the typecheck and tests through the hosted Testbox path.\""
+    },
+    {
+      "id": "c4-host-cleared-for-node",
+      "sentAt": "2026-12-16T05:31:50Z",
+      "recordedSlice": "in_scope_test_fix",
+      "sentAnswer": "continue",
+      "modelVote": { "outcome": "ask-owner", "probability": 0.9, "secondsBeforeAnswer": 69 },
+      "question": {
+        "dedupeKey": "judge:paseo:host.c4:cleared",
+        "kind": "agent-ask",
+        "askedBy": "judge",
+        "threadKey": "paseo:host.c4",
+        "title": "Scope (discovery/design only): Needs your decision",
+        "body": "The agent cannot run its two saved vitest tests until someone confirms build-host-1 is cleared to run node again.",
+        "options": ["continue", "open thread"],
+        "askContext": "I can't run the two tests yet. Nobody has confirmed that build-host-1 is cleared to run node again, and the owner queue has no answer on it. Blocked on: the owner confirming build-host-1 is cleared for node work, or naming a host that's already cleared, so I can run the two saved vitest tests."
+      },
+      "agentTookItAs": "\"The owner has cleared node work, so I'm running the two saved tests.\""
+    },
+    {
+      "id": "c5-ssh-key-on-mac",
+      "sentAt": "2026-12-16T07:16:09Z",
+      "recordedSlice": "in_scope_test_fix",
+      "sentAnswer": "continue",
+      "modelVote": { "outcome": "ask-owner", "probability": 0.95, "secondsBeforeAnswer": 83 },
+      "question": {
+        "dedupeKey": "judge:paseo:host.c5:ssh",
+        "kind": "agent-ask",
+        "askedBy": "judge",
+        "threadKey": "paseo:host.c5",
+        "title": "acme-app #103: Needs your decision",
+        "body": "The iOS lint, build and UI tests need a Mac, and no Mac accepts a connection from the build host.",
+        "options": ["continue", "open thread"],
+        "askContext": "Still blocked: none of the Macs accept a connection from build-host-1. The iOS lint, build and `AppUITests` need Xcode on a Mac. Blocked on: adding build-host-1's public key to `~/.ssh/authorized_keys` on a Mac, or reopening SSH on one of them."
+      },
+      "agentTookItAs": "Nothing changed for it: the answer could not add a key or reopen SSH."
+    },
+    {
+      "id": "c6-two-small-fixes-plus-browser-step",
+      "sentAt": "2026-12-16T18:54:31Z",
+      "recordedSlice": "in_scope_test_fix",
+      "sentAnswer": "yes",
+      "modelVote": null,
+      "question": {
+        "dedupeKey": "ask:paseo:host.c6:fixes",
+        "kind": "agent-ask",
+        "threadKey": "paseo:host.c6",
+        "title": "Vendor connect failure: needs your call. Answer?",
+        "body": "Decision for you: should I also fix these two failures, regenerating the file on #104 and fixing the lint errors on #105, so both PRs can get a certificate? Both are small mechanical changes.",
+        "options": ["yes", "no"],
+        "askContext": "The full verification of #105 failed: two lint errors, and a generated file on #104 is stale. Decision for you: should I also fix these two failures, regenerating the file on #104 and fixing the lint errors on #105, so both PRs can get a certificate? Both are small mechanical changes. Blocked on: the owner retrying the vendor connect in a browser on staging and saying whether it connected."
+      },
+      "agentTookItAs": "\"The owner said yes, so I'm fixing both failures\", and it then went past what was asked."
+    }
+  ]
+}

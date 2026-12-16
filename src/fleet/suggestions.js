@@ -210,7 +210,8 @@ export class SuggestionManager {
     return fix;
   }
 
-  async respond(id, choice, { auto = false, fixId = null, clarification = null } = {}) {
+  // actor: who picked the choice ({ by, via }); an automatic fix is the system's.
+  async respond(id, choice, { auto = false, fixId = null, clarification = null, actor = null } = {}) {
     const suggestion = this.store.suggestions().find((s) => s.id === id);
     if (!suggestion) return null;
     const picked = String(choice ?? "").toLowerCase();
@@ -234,7 +235,7 @@ export class SuggestionManager {
       this.store.saveSuggestion({ ...suggestion, status: picked === "never" ? "never" : "snoozed",
         snoozedUntil: picked === "not now" ? new Date(this.now() + 7 * DAY_MS).toISOString() : null, updatedAt: new Date(this.now()).toISOString() });
     }
-    for (const q of this.store.openQuestions().filter((q) => q.kind === "suggestion" && q.meta?.suggestionId === id)) this.store.answerQuestion(q.id, choice);
+    for (const q of this.store.openQuestions().filter((q) => q.kind === "suggestion" && q.meta?.suggestionId === id)) this.store.answerQuestion(q.id, choice, auto ? { by: "system", via: "suggestion-auto-fix" } : actor);
     return { suggestion: this.store.suggestions().find((s) => s.id === id), fix };
   }
 

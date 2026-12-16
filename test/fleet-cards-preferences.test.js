@@ -407,6 +407,9 @@ test("automatic routine slices persist answered questions, deduplicate across sc
         title: "Re-run failing unit tests in scope?",
         body: "Unit test flake in test suite.",
         options: ["yes", "no"],
+        // The agent's own structured yes/no: the only buttons the automatic
+        // rule presses (a policy-written "yes" is never pressed).
+        meta: { agentOptions: "true" },
         agentAskedAt: new Date(t0).toISOString()
       }
     };
@@ -472,6 +475,7 @@ test("automatic routine slices persist answered questions, deduplicate across sc
         title: "Run lint suite again?",
         body: "ESLint check failed.",
         options: ["yes", "no"],
+        meta: { agentOptions: "true" },
         agentAskedAt: new Date(t0 + 6 * 60_000).toISOString()
       }
     }], {
@@ -509,6 +513,7 @@ test("automatic routine slices persist answered questions, deduplicate across sc
         title: "Re-run vitest suite?",
         body: "Flaky test in suite.",
         options: ["yes", "no"],
+        meta: { agentOptions: "true" },
         agentAskedAt: new Date(t0 + 8 * 60_000).toISOString()
       }
     };
@@ -2153,7 +2158,7 @@ test("automatic routine slices never answer a watch-only session", async () => {
     const t0 = Date.now() - 10 * 60_000;
     const decision = { action: "ask-user", threadKey: thread.key, playbook: null, question: {
       dedupeKey: "ask:paseo:t-watch:msg1", kind: "agent-ask", threadKey: thread.key, title: "Re-run failing unit tests in scope?",
-      body: "Unit test flake in test suite.", options: ["yes", "no"], agentAskedAt: new Date(t0).toISOString() } };
+      body: "Unit test flake in test suite.", options: ["yes", "no"], meta: { agentOptions: "true" }, agentAskedAt: new Date(t0).toISOString() } };
     await supervisor.act([decision], { mode: "auto", byKey: new Map([[thread.key, thread]]), manager: null, started: t0 + 60_000,
       config: supervisor.config, items: [{ thread }], skipReview: true });
     assert.equal(deliveries.length, 0, "no autonomous answer to a watch-only session");

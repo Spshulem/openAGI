@@ -838,6 +838,9 @@ function agentAskIntent(ctx) {
   const excerpt = ownerExcerpt(ask.context ? `${ask.text}: ${ask.context}` : ask.text || thread.lastAgentText, ctx.limits.bodyMax);
   // A sealed Codex ask brings its own key: its shown text is a stand-in.
   const askMeta = {
+    // The buttons are the agent's own (its structured question's options),
+    // not written here: the only prose-ask buttons an automatic rule may press.
+    ...(ask.structured && thread.meta?.pendingQuestion?.options?.length ? { agentOptions: "true" } : {}),
     ...(thread.meta?.hasPlanArtifact ? { hasPlanArtifact: "true" } : {}),
     ...(ask.wall ? { wall: "true", ownerBlocker: "true" } : {}),
     ...(ask.ownerBlocker ? { ownerBlocker: "true" } : {}),

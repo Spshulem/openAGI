@@ -61,6 +61,7 @@ import { attachCodingBrowserRelay } from "./coding/browser/relay.js";
 import { createHubProactiveGuard, isProactiveSupervisorText, latestProactiveMessageAtMs } from "./fleet/proactive-gate.js";
 import { classifyParallelTurnWithDecisions } from "./fleet/decisions-gate.js";
 import { DEFAULTS as FLEET_DEFAULTS, isThreadKey } from "./fleet/contracts.js";
+import { answerActorForInitiator } from "./fleet/store.js";
 import { isQuietHour, resolveQuietTimeZone } from "./fleet/notify.js";
 import { renderFleetPage } from "./fleet/page.js";
 import { readAccountabilityReport, startSupervisorPulse } from "./fleet/accountability.js";
@@ -7001,7 +7002,12 @@ async function applyOutreachAction(runtime, item, action, note, { actor = null }
           return;
         }
       }
-      const r = await runtime.fleetSupervisor?.answerQuestion(ref.id, action, action === "Answer question" ? { clarification: note } : undefined);
+      // Recorded as whoever the server verified this request came from: a
+      // client it could not verify as the owner is not kept as the owner's answer.
+      const r = await runtime.fleetSupervisor?.answerQuestion(ref.id, action, {
+        ...(action === "Answer question" ? { clarification: note } : {}),
+        actor: answerActorForInitiator(actor?.by, actor?.via)
+      });
       if (!r) throw new Error("fleet question not answerable");
       if (r.nonResolving && r.plan) return { nonResolving: true, plan: r.plan };
       // Blocked, failed, or "open thread": the agent has no answer yet, so

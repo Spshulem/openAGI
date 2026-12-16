@@ -6,7 +6,7 @@
 // exact same truth across all projects — and ensures no unmuted `needs-human`
 // thread can silently vanish without an active decision item.
 
-import { SETTLED_PR_ASK_MAX_AGE_MS, STALE_AGENT_ASK_MAX_AGE_MS, clampText, isSelfThread, parsePrRef, prUrlForRef, redactSecrets } from "./contracts.js";
+import { SETTLED_PR_ASK_MAX_AGE_MS, STALE_AGENT_ASK_MAX_AGE_MS, clampText, isSelfThread, parsePrRef, prUrlForRef, redactSecrets, stripCharterHeader } from "./contracts.js";
 import { isReviewerWork, needsOwnerDecision } from "./cards.js";
 import { buildDecisionView } from "./decision-view.js";
 import { decisionSource, isClosedOrContradictoryDecision, isDecisionRecap } from "./decision-context.js";
@@ -1473,8 +1473,10 @@ export function buildCanonicalPortfolio({
     const ref = prRef ?? thread?.pr?.ref ?? thread?.prRefs?.[0] ?? null;
     const raw = (tk ? awGoalByThread.get(tk) : null)
       ?? (ref ? awGoalByPrRef.get(String(ref).trim().toLowerCase()) : null)
-      ?? (typeof thread?.firstUserText === "string" && thread.firstUserText.trim() ? thread.firstUserText.trim() : null)
-      ?? (typeof thread?.meta?.firstUserText === "string" && thread.meta.firstUserText.trim() ? thread.meta.firstUserText.trim() : null)
+      // A first request stored with the charter header still on it is no
+      // goal: the header is this code's own words about the project.
+      ?? (stripCharterHeader(thread?.firstUserText).trim() || null)
+      ?? (stripCharterHeader(thread?.meta?.firstUserText).trim() || null)
       ?? (typeof bucket?.charter?.objective === "string" && bucket.charter.objective.trim() ? bucket.charter.objective.trim() : null)
       ?? configuredMetaByBucket.get(bucket?.id)?.goal
       ?? null;

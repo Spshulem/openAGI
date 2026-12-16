@@ -71,7 +71,8 @@ test("OwnerPrecedentStore backfills FleetStore history, routes AppFolio to build
       options: ["Rerun shard", "Wait"],
       contextSnapshot: { repo: "buildbetter-app/buildbetter", workspace: "buildbetter" }
     });
-    fleetStore.answerQuestion(q.id, "Rerun shard");
+    // Recorded as the owner's own answer: the only kind the backfill imports.
+    fleetStore.answerQuestion(q.id, "Rerun shard", { by: "owner" });
 
     // Merge question must NEVER be backfilled as an autonomous precedent.
     const mergeQ = fleetStore.upsertQuestion({
@@ -83,7 +84,7 @@ test("OwnerPrecedentStore backfills FleetStore history, routes AppFolio to build
       body: "All checks passed.",
       options: ["Merge PR", "Skip"]
     });
-    fleetStore.answerQuestion(mergeQ.id, "Merge PR");
+    fleetStore.answerQuestion(mergeQ.id, "Merge PR", { by: "owner" });
 
     const precStore = new OwnerPrecedentStore({ dir: fleetDir });
     const backfilled = precStore.backfillFromFleetStore(fleetStore);

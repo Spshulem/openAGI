@@ -147,7 +147,7 @@ export function registerVoiceTools(registry, supervisor) {
         const current = (await supervisor.suggestions()).find((s) => s.id === args.suggestionId);
         if (current?.fingerprint !== args.fingerprint) throw new Error("Suggestion changed; read it back again.");
       }
-      return supervisor.respondSuggestion(args.suggestionId, args.choice, { clarification: args.clarification });
+      return supervisor.respondSuggestion(args.suggestionId, args.choice, { clarification: args.clarification, actor: { by: "supervisor-chat", via: "suggestion_respond" } });
     } });
   if (typeof supervisor.recordFeedback === "function") registry.register({ name: "feedback_record", source: SOURCE,
     description: "Record the owner's feedback on the supervisor ('I don't like that', 'fix that', 'explain this'). Stores it only; nothing changes or runs. intent: explain, change, fix, create-pr, spawn-fixer or dismiss. target defaults to what the owner is looking at.",

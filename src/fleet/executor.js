@@ -16,6 +16,7 @@ import { readWriterLocks } from "./sources/codex.js";
 import { classifyErrorText } from "./errors.js";
 import { DEADLINE_MARGIN_MS, UI_LOCK, flattenMessage, uiIdentity } from "./ui-delivery.js";
 import { filesFingerprint } from "./handoff-blobs.js";
+import { isSupervisorOwnAnswer } from "./store.js";
 
 export const MESSAGE_PREFIX = `${SUPERVISOR_PREFIX} `;
 
@@ -758,7 +759,7 @@ export function createExecutor({ config, run, paseoDelivery = deliverPaseo, work
 
   // typedOnly: a risky ask's owner answer, which only ever goes typed into
   // the app; a block there returns as is, never by a background route.
-  async function deliver({ thread, message, route, dryRun = false, actionId = null, playbook = null, spentMs = 0, deadlineAt = null, fallbackFrom = null, queue = false, typedOnly = false, ownerChoice = null, expectedPermissionId = null, images = null, recoverDisconnected = true, holdOnPermission = false, noPermissionReply = false, files = null, originThreadKey = null, prRef = null } = {}) {
+  async function deliver({ thread, message, route, dryRun = false, actionId = null, playbook = null, spentMs = 0, deadlineAt = null, fallbackFrom = null, queue = false, typedOnly = false, ownerChoice = null, expectedPermissionId = null, images = null, recoverDisconnected = true, holdOnPermission = false, noPermissionReply = false, files = null, originThreadKey = null, prRef = null, actor = null } = {}) {
     const blocked = (detail) => {
       if (actionId) journal(actionId, { status: "blocked", detail });
       return { status: "blocked", route: ROUTES.includes(route) ? route : null, detail, actionId };
@@ -790,12 +791,15 @@ export function createExecutor({ config, run, paseoDelivery = deliverPaseo, work
 
     const imagesHash = step.paseo ? paseoImagesHash(images) : null;
     const filesHash = filesFingerprint(handoffFiles);
-    const base = { threadKey: thread.key, route, playbook, messageHash: shortHash(text), ...(imagesHash ? { imagesHash } : {}), ...(filesHash ? { filesHash } : {}), ...(fallbackFrom ? { fallbackFrom } : {}) };
+    // actor: who gave the answer this send carries ({ by, via }). The
+    // "owner-answer" playbook is how an answer is delivered, not proof the
+    // owner gave it, so the journal row says who did.
+    const base = { threadKey: thread.key, route, playbook, messageHash: shortHash(text), ...(imagesHash ? { imagesHash } : {}), ...(filesHash ? { filesHash } : {}), ...(fallbackFrom ? { fallbackFrom } : {}), ...(actor ? { answeredBy: actor.by ?? null, ...(actor.via ? { answeredVia: actor.via } : {}) } : {}) };
     if (step.paseo) {
       if (Number.isFinite(deadlineAt) && deadlineAt - Date.now() < 25000) return blocked("Not enough time to confirm Paseo delivery");
       active.add(thread.key);
       try {
-        const result = await paseoDelivery({ config, thread, text, store, actionId, base, ownerChoice, expectedPermissionId, images, recoverDisconnected, queue, holdOnPermission, ...(noPermissionReply ? { noPermissionReply: true } : {}), ...(handoffFiles ? { files: handoffFiles, blobs: handoffBlobs } : {}) });
+        const result = await paseoDelivery({ config, thread, text, store, actionId, base, ownerChoice, expectedPermissionId, images, recoverDisconnected, queue, holdOnPermission, ...(noPermissionReply ? { noPermissionReply: true } : {}), ...(isSupervisorOwnAnswer(actor) ? { supervisorOwnAnswer: true } : {}), ...(handoffFiles ? { files: handoffFiles, blobs: handoffBlobs } : {}) });
         const id = journal(actionId, { ...base, status: result.status, detail: result.detail, finishedAt: new Date().toISOString() });
         return { ...result, actionId: id };
       }
