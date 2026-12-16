@@ -10694,7 +10694,15 @@ Command preview: ${card.command ?? "(not supplied)"}`,
     let tracked = 0;
     for (const request of requestLedger.items ?? []) {
       if (!request?.id || !autoTrackRequest(request.text)) continue;
-      if (request.ownerOverride?.status === "dismissed" || request.ownerDirective === "hold") continue;
+      const terminal = request.outcomeVerified === true
+        || request.stage === "done"
+        || request.status === "done"
+        || ["done", "dismissed"].includes(request.ownerOverride?.status)
+        || ["hold", "handled"].includes(request.ownerDirective);
+      if (terminal) continue;
+      const scopeText = (request.scopeTurns?.length
+        ? request.scopeTurns.map(turn => turn?.text).filter(Boolean).join("\n")
+        : request.text).trim();
       const matchingWork = existingWork.some((work) => {
         if (!work || work.archivedAt) return false;
         if (work.dedupeKey === `request:${request.id}`) return true;
@@ -10704,17 +10712,39 @@ Command preview: ${card.command ?? "(not supplied)"}`,
         }
         return requestWordOverlap(request.text, work.goal) >= 4;
       });
+      const exactRequestWork = existingWork.find((work) => work?.dedupeKey === `request:${request.id}`) ?? null;
+      const receiptRequired = /\b(?:upload|record|submit|publish|send|deliver|notify|deploy|install|release|external|video|receipt)\b/i.test(scopeText);
+      if (exactRequestWork) {
+        // Reconcile later scope turns into the same durable commitment rather
+        // than silently keeping the original, narrower acceptance contract.
+        try {
+          this.activeWork.trackWork({
+            id: exactRequestWork.id,
+            goal: scopeText,
+            doneCriteria: receiptRequired
+              ? "Direct external outcome receipt, destination and readback verified against the exact request scope."
+              : "Direct outcome evidence and owner-visible follow-up verified against the exact request scope.",
+            acceptanceCriteria: receiptRequired
+              ? "A direct receipt or reproducible result exists; assistant prose alone is insufficient."
+              : "A direct result or test/readback exists; assistant prose alone is insufficient.",
+            nextAction: request.statusReason || "Inspect the owning session and verify the result against a direct receipt.",
+            state: ["blocked", "retrying", "unblocking"].includes(request.status) || request.stage === "waiting_on_you" ? "blocked" : "active",
+            threadKey: request.threadKey ?? undefined,
+            prRef: request.prRef ?? undefined
+          });
+        } catch { /* retain the previous contract if a historical row is malformed */ }
+        continue;
+      }
       if (matchingWork) continue;
 
       const blocked = ["blocked", "retrying", "unblocking"].includes(request.status)
         || request.stage === "waiting_on_you";
-      const receiptRequired = /\b(?:upload|record|submit|publish|send|deliver|notify|deploy|install|release|external|video|receipt)\b/i.test(request.text);
       try {
         this.activeWork.trackWork({
           dedupeKey: `request:${request.id}`,
           project: request.project,
           theme: request.theme,
-          goal: request.text,
+          goal: scopeText,
           originalAsk: request.text,
           doneCriteria: receiptRequired
             ? "Direct external outcome receipt, destination and readback verified against the exact request."

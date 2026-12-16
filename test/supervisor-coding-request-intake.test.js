@@ -87,3 +87,35 @@ test("coding intake cache refreshes only when the chat sequence changes", () => 
   supervisor.getSupervisorChatMessages();
   assert.equal(reads, 2);
 });
+
+test("coding intake skips terminal requests and widens an existing contract to later scope turns", () => {
+  const supervisor = new FleetSupervisor({
+    dataDir: tempDir({ after() {} }),
+    runtime: { codingStore: { listAllChats: () => [], readAllEvents: () => [] } },
+    config: { paseo: { enabled: false } },
+    deps: { getSupervisorChatMessages: () => [] }
+  });
+  const calls = [];
+  supervisor.getSupervisorChatMessages = () => [{ role: "user", text: "ignored" }];
+  supervisor.getPortfolio = () => ({});
+  supervisor.getState = () => ({});
+  supervisor._activeWork = {
+    projectAllItems: () => [{ id: "tw_existing", dedupeKey: "request:req_open", goal: "Build the panel", state: "active" }],
+    trackWork: (input) => calls.push(input)
+  };
+  supervisor.syncWorkBlockers = () => {};
+  supervisor.emitFleet = () => {};
+  supervisor.requestsLedger.reconcile = () => ({ items: [
+    { id: "req_done", text: "Upload the old video", stage: "done", status: "done" },
+    { id: "req_open", text: "Build the panel", scopeTurns: [
+      { text: "Build the panel" },
+      { text: "Also upload the demo video and record the external receipt" }
+    ], stage: "moving_forward", status: "moving_forward", statusReason: "Verify the result" }
+  ] });
+
+  supervisor.reconcileOwnerRequestIntake({ now: Date.parse("2026-12-16T00:00:00Z") });
+  assert.equal(calls.length, 1);
+  assert.match(calls[0].goal, /upload the demo video/i);
+  assert.match(calls[0].doneCriteria, /external outcome receipt/i);
+  assert.match(calls[0].acceptanceCriteria, /direct receipt/i);
+});

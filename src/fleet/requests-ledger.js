@@ -1042,6 +1042,7 @@ function findAssistantReplyForUserIdx(rawList, userIdx, usedReplyIndices = null)
   const msg = rawList[userIdx];
   const msgId = msg?.id ?? null;
   const msgReqId = msg?.requestId ?? msg?.metadata?.requestId ?? null;
+  const conversationKey = messageConversationKey(msg);
   const replyParts = [];
   let replyAt = null;
 
@@ -1050,6 +1051,7 @@ function findAssistantReplyForUserIdx(rawList, userIdx, usedReplyIndices = null)
     for (let k = userIdx + 1; k < Math.min(rawList.length, userIdx + 12); k += 1) {
       const cand = rawList[k];
       if (!cand || cand.role !== "assistant") continue;
+      if (messageConversationKey(cand) !== conversationKey) continue;
       const replyTo = cand.metadata?.replyToMessageId ?? cand.metadata?.inReplyTo ?? cand.replyToMessageId ?? null;
       const candReqId = cand.requestId ?? cand.metadata?.requestId ?? null;
       const exactMatch = (msgId && replyTo && replyTo === msgId) || (msgReqId && candReqId && candReqId === msgReqId);
@@ -1071,6 +1073,7 @@ function findAssistantReplyForUserIdx(rawList, userIdx, usedReplyIndices = null)
       if (usedReplyIndices?.has(k)) continue;
       const cand = rawList[k];
       if (!cand || cand.role !== "assistant") continue;
+      if (messageConversationKey(cand) !== conversationKey) continue;
       const replyTo = cand.metadata?.replyToMessageId ?? cand.metadata?.inReplyTo ?? cand.replyToMessageId ?? null;
       if (replyTo && msgId && replyTo !== msgId) continue;
       const rText = messageText(cand);
@@ -1086,6 +1089,18 @@ function findAssistantReplyForUserIdx(rawList, userIdx, usedReplyIndices = null)
     replyText: replyParts.join("\n\n"),
     replyAt
   };
+}
+
+// Combined Supervisor intake contains the main conversation and native coding
+// chats. Confirmation and consolidation must remain inside their source chat.
+function messageConversationKey(message) {
+  return String(
+    message?.metadata?.chatId
+    ?? message?.metadata?.conversationId
+    ?? message?.conversationId
+    ?? message?.chatId
+    ?? "devices:supervisor:main"
+  );
 }
 
 function buildSuggestedActions({ stage, status, questionId, handoffConfirmed, summary, project, prRef, threadKey, deliveryUncertain = false, dispatchKnown = false }) {
@@ -1383,6 +1398,7 @@ function findConsolidationTarget(itemB, livingThreads, overrideMap) {
   // Search newest-updated living threads first
   for (let i = livingThreads.length - 1; i >= 0; i -= 1) {
     const itemA = livingThreads[i];
+    if (itemA.conversationKey !== itemB.conversationKey) continue;
     // Independent asks from one source turn can never absorb one another.
     if (itemA.rootMessageId && itemA.rootMessageId === itemB.rootMessageId) continue;
     const bReplyTo = itemB._entry.replyToMessageId;
@@ -1586,6 +1602,7 @@ export function buildOwnerRequestsLedger({
       for (let cIdx = idx + 1; cIdx < rawList.length; cIdx += 1) {
         const later = rawList[cIdx];
         if (!later || later.role !== "user") continue;
+        if (messageConversationKey(later) !== messageConversationKey(msg)) continue;
         const laterText = messageText(later).trim();
         if (!laterText) continue;
         const laterIso = messageTimestampIso(later);
@@ -1650,7 +1667,8 @@ export function buildOwnerRequestsLedger({
       confirmationReplyText,
       confirmationReplyAt,
       attemptMessageIds: msgId ? [msgId] : [],
-      attempts: 1
+      attempts: 1,
+      conversationKey: messageConversationKey(msg)
     };
 
     const prev = paired[paired.length - 1];
@@ -1660,6 +1678,7 @@ export function buildOwnerRequestsLedger({
         ...entry,
         sourceMessageId: prev.sourceMessageId,
         createdAt: prev.createdAt,
+        conversationKey: prev.conversationKey,
         attemptMessageIds: [...prev.attemptMessageIds, ...entry.attemptMessageIds],
         attempts: prev.attempts + 1
       };
@@ -1876,6 +1895,7 @@ export function buildOwnerRequestsLedger({
       _explicitOwnerPrRef: prFromReq.prRef,
       _sourceThreadKey: sourceThreadKey,
       _replyNeedsOwner: replyNeedsOwner,
+      conversationKey: entry.conversationKey,
       _mergedIds: [...requestIds]
     };
   });
@@ -1903,7 +1923,7 @@ export function buildOwnerRequestsLedger({
     if (!checkControl && !legacyUnproven && !changedAcceptance && cap.stage === "done" && (toMs(cap.updatedAt) ?? 0) < cutoffMs && (!override || ["done", "dismissed"].includes(override.status))) continue;
     for (const child of ids) recoveredChildIds.add(child);
     const scopeTurns = cap.scopeTurns?.length ? cap.scopeTurns : [{ id: cap.id, text: cap.text ?? cap.summary ?? "", at: cap.createdAt }];
-    const entry = { text: scopeTurns.at(-1)?.text ?? "", createdAt: cap.scopeUpdatedAt ?? cap.createdAt, replyText: cap.lastReply ?? "", ownerConfirmedAfter: cap.ownerConfirmedAfter === true, isSplit: cap.isSplit === true };
+    const entry = { text: scopeTurns.at(-1)?.text ?? "", createdAt: cap.scopeUpdatedAt ?? cap.createdAt, replyText: cap.lastReply ?? "", ownerConfirmedAfter: cap.ownerConfirmedAfter === true, isSplit: cap.isSplit === true, conversationKey: cap.conversationKey ?? "devices:supervisor:main" };
     const matchedThread = cap.threadKey ? threadsByKey.get(cap.threadKey) ?? null : null;
     const matchedActiveWork = activeWorkItems.find(item => exactScopeMatches(scopeTurns.at(-1)?.text, item)) ?? null;
     const currentWatch = followThroughWatches.filter(watch => watch?.threadKey && watch.originMessageId
@@ -1952,6 +1972,7 @@ export function buildOwnerRequestsLedger({
       _matchedThread: matchedThread, _matchedActiveWork: matchedActiveWork,
       _matchQuality: sourceThreadKey ? "receipt" : cap.matchQuality ?? null, _mergedIds: [...ids],
       _sourceThreadKey: sourceThreadKey,
+      conversationKey: entry.conversationKey,
       _explicitOwnerPrRef: cap.explicitOwnerPrRef ?? null
     });
   }
@@ -2110,6 +2131,7 @@ export function buildOwnerRequestsLedger({
     }
     targetA._entry = itemB._entry;
     targetA._replyNeedsOwner = itemB._replyNeedsOwner;
+    targetA.conversationKey = itemB.conversationKey;
   }
 
   // Strip internal fields and build final suggestedActions

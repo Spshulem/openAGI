@@ -260,21 +260,22 @@ export function createNotifier({
     // they never ping the phone.
     const isDecision = needsOwnerDecision(latest) && classifyAsk(latest) === "decision";
     const outreachId = latest.outreachId ?? postOutreach(latest);
-    const outreachItem = outreachId ? runtime?.outreach?.get?.(outreachId) : null;
-    const nextRetryAt = Date.parse(String(outreachItem?.delivery?.nextRetryAt ?? ""));
-    if (Number.isFinite(nextRetryAt) && nextRetryAt > at?.getTime?.()) {
-      return { outreachId, pushed: false, skipped: "delivery-backoff" };
-    }
     if (outreachId) {
       if (latest.outreachId) {
         try { runtime?.outreach?.reopen?.(outreachId); } catch { /* best-effort */ }
       }
       refreshOutreach(outreachId, latest);
     }
+    const outreachItem = outreachId ? runtime?.outreach?.get?.(outreachId) : null;
+    const nextRetryAt = Date.parse(String(outreachItem?.delivery?.nextRetryAt ?? ""));
+    if (Number.isFinite(nextRetryAt) && nextRetryAt > at?.getTime?.()) {
+      return { outreachId, pushed: false, skipped: "delivery-backoff" };
+    }
     const quietProject = store?.preferences?.()?.cadence === "quiet_until_ready"
       && ["normal", "low"].includes(latest.meta?.projectPriority);
     const result = !isDecision ? skip("not-a-decision") : quietProject ? skip("quiet-project") : (allowPush ? await push(latest, at, { isFollowupReminder }) : skip("suggestion-cap"));
-    if (outreachId && typeof runtime?.outreach?.recordDelivery === "function") {
+    if (outreachId && typeof runtime?.outreach?.recordDelivery === "function"
+      && !["already-pushed", "already-reminded"].includes(result.skipped)) {
       const skipReason = result.skipped ?? null;
       const accepted = result.pushed === true;
       const retryable = ["no-endpoint", "push-failed", "no-fetch", "suggestion-cap"].includes(skipReason);
