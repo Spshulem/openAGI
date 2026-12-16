@@ -198,6 +198,12 @@ export function sharedThreadHistory(store, thread, { before, limit, conversation
   };
 }
 
+// What this hub keeps of a check-in's metadata beyond its kind and decision
+// keys. A paired node asks before it writes a check-in with a model: only a
+// hub that keeps "composedBy" can keep such a check-in out of what the
+// owner's next bare "yes" is read as answering.
+export const CHECKIN_MARKS_KEPT = Object.freeze(["composedBy"]);
+
 export function appendSharedThreadMessages(
   store,
   thread,
@@ -239,6 +245,9 @@ export function appendSharedThreadMessages(
           ...(Array.isArray(item.proactiveMeta.decisionKeys)
             ? { decisionKeys: item.proactiveMeta.decisionKeys.filter((k) => typeof k === "string").slice(0, 12).map((k) => k.slice(0, 160)) }
             : {}),
+          // Who worded a check-in: the next owner turn reads it to decide
+          // whether a bare "yes" may count as assent to this message.
+          ...(["agent", "template"].includes(item.proactiveMeta.composedBy) ? { composedBy: item.proactiveMeta.composedBy } : {}),
           ...(item.proactiveMeta.agentReviewed === true ? { agentReviewed: true } : {})
         }
       : null;

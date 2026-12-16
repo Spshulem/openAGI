@@ -72,5 +72,12 @@ test('foreground stays on GPT-6; scheduled work uses Luna regardless of delivery
     assert.equal(router.resolve(agentTurnTask({ channel, origin: 'cron' })), 'gpt-5.6-luna');
     assert.equal(router.resolve(agentTurnTask({ channel, metadata: { scheduledJobId: 'fixture' } })), 'gpt-5.6-luna');
   }
-  for (const task of Object.keys(TASK_PROFILES).filter(task => task !== 'chat')) assert.equal(router.resolve(task), 'gpt-5.6-luna');
+  // The Supervisor's check-in review is the one scheduled turn on the main
+  // model: it writes what the owner reads. Only its own origin selects it.
+  for (const task of Object.keys(TASK_PROFILES).filter(task => !['chat', 'supervisor'].includes(task))) assert.equal(router.resolve(task), 'gpt-5.6-luna');
+  assert.equal(router.resolve('supervisor'), 'gpt-6-astra');
+  const checkinTurn = { channel: 'cron', origin: 'supervisor-checkin', metadata: { scheduledJobId: 'supervisor-checkin' } };
+  assert.equal(agentTurnTask(checkinTurn), 'supervisor');
+  assert.equal(router.resolve(agentTurnTask(checkinTurn)), 'gpt-6-astra');
+  assert.equal(router.resolve(agentTurnTask({ channel: 'cron', origin: 'cron', metadata: { scheduledJobId: 'supervisor-checkin' } })), 'gpt-5.6-luna', 'a job id alone does not select the main model');
 });

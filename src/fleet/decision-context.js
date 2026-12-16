@@ -215,6 +215,13 @@ const INTERNAL_ID_RES = [
   /`?\bwks_[0-9a-f]{6,}\b`?/gi
 ];
 
+// The internal identifiers found in a text, for callers that must refuse
+// one rather than silently remove it.
+export function findInternalIds(text) {
+  const raw = String(text ?? "");
+  return INTERNAL_ID_RES.flatMap((re) => raw.match(re) ?? []);
+}
+
 export function stripInternalIds(text) {
   let out = String(text ?? "");
   for (const re of INTERNAL_ID_RES) out = out.replace(re, "");
@@ -279,17 +286,31 @@ export function parseAgentSuppliedContext(text) {
   };
   const out = {};
   let current = null;
+  let afterBlank = false;
+  // Set once the recommendation's own paragraph has ended.
+  let pastRecommendation = false;
   for (const line of block.split(/\n/)) {
     // The block ends where the agent restates its earlier questions.
-    if (/^\s*(?:\*\*)?original\s+questions?\b/i.test(line)) break;
+    if (/^\s*(?:\*\*)?(?:original\s+questions?|restating|to\s+restate|my\s+(?:original\s+)?question)\b/i.test(line)) break;
     const trimmed = line.replace(/^\s*(?:[-*•]|\d+[.)])?\s*\**/, "").trim();
-    if (!trimmed) continue;
+    if (!trimmed) { afterBlank = true; continue; }
     const m = /^([A-Za-z][A-Za-z /']{1,40}?)\**\s*[:\-—]\s*(.*)$/.exec(trimmed);
     const field = m ? Object.keys(labels).find((name) => labels[name].test(m[1].trim())) : null;
+    // A recommendation that has its text ends at a blank line: an unlabeled
+    // paragraph after it is the agent talking again (often its question
+    // restated), not more recommendation. A heading with its text on the
+    // next paragraph has none yet, and labeled parts written after the
+    // recommendation are still read.
+    if (!field && afterBlank && current === "recommendation" && /[\p{L}\p{N}]/u.test(out.recommendation ?? "")) {
+      current = null;
+      pastRecommendation = true;
+    }
+    afterBlank = false;
     if (field) {
       // The first value in the block wins: an agent that restates its
-      // original ask afterwards ("Blocked on: …") must not overwrite it.
-      if (field !== "options" && out[field] !== undefined) { current = null; continue; }
+      // original ask afterwards ("Blocked on: …") must not overwrite it,
+      // and options listed again in a restated question are not added twice.
+      if (out[field] !== undefined && (field !== "options" || pastRecommendation)) { current = null; continue; }
       current = field;
       if (field === "options") {
         out.options = out.options ?? [];
@@ -892,7 +913,7 @@ function optionConsequence(label, ctx) {
   return null;
 }
 
-function humanOption(label) {
+export function humanOption(label) {
   const raw = String(label ?? "").trim();
   return raw ? raw[0].toUpperCase() + raw.slice(1) : raw;
 }
@@ -1125,15 +1146,23 @@ export function buildDecisionContext({
     contextText: [question?.body, agentSummary, ...(recentMessages ?? []).map((m) => m?.text ?? "")].filter(Boolean).join("\n")
   };
   let options;
+  // Whose options these are. The agent's own: its context block, its card,
+  // a choice list it wrote, or labels found word for word in its message.
+  // Anything else was worded by the Supervisor (review labels, defaults).
+  let optionsSource = "supervisor";
   const originalOptions = question?.originalMessage && !originalContext?.options?.length
     ? realDecisionOptions(question.options).filter((o) => !/^(?:approve|hold|yes|no|proceed|stop|answer question|got it)$/i.test(o)) : [];
   if (supplied?.options?.length && !originalOptions.length) {
     options = supplied.options.map((opt) => ({ label: opt.label, consequence: opt.consequence ?? optionConsequence(opt.label, consequenceCtx) }));
+    optionsSource = "agent";
   } else if (followUp?.choices?.length) {
     options = followUp.choices.map((c) => ({ label: c.label, consequence: optionConsequence(c.label, consequenceCtx) }));
   } else {
     const fromQuestion = activeItem?.options?.length ? activeItem.options : realDecisionOptions(question?.options);
     const raw = fromQuestion.length ? fromQuestion : agentListedOptions(agentSummary, recentMessages);
+    const agentWords = [question?.originalMessage, latestAgentText(agentSummary, recentMessages)].filter(Boolean).join("\n").toLowerCase();
+    if (raw.length && (activeItem?.options?.length || !fromQuestion.length
+      || raw.every((opt) => agentWords.includes(String(opt).trim().toLowerCase())))) optionsSource = "agent";
     options = raw.map((opt) => {
       const text = String(opt).replace(/^\d+[.)]\s*/, "");
       const parts = /^(.{1,80}?)\s+(?:—|–|:|→)\s+(.+)$/.exec(text);
@@ -1148,6 +1177,7 @@ export function buildDecisionContext({
       { label: "Done", consequence: "The agent continues once you have done it." },
       { label: "Not now", consequence: "It stays blocked; nothing changes." }
     ];
+    optionsSource = "supervisor";
   }
   const sourceRecommendation = question?.originalMessage?.match(/^\s*(?:[-*]\s*)?\**(?:my )?recommendation\**[: —-]+\s*(.+)$/im)?.[1];
   const recordedRecommendation = originalContext?.recommendation || prose(sourceRecommendation, 600) || supplied?.recommendation;
@@ -1204,6 +1234,7 @@ export function buildDecisionContext({
     details: [verified.length ? `Verified: ${verified.join(" ")}` : null, changed ? `Changed: ${changed}` : null, blocked ? `Blocked: ${blocked}` : null].filter(Boolean).join("\n") || null,
     decision,
     options,
+    optionsSource: options.length ? optionsSource : null,
     recommendation: rec,
     recommendationSource: recordedRecommendation ? "agent" : rec ? "supervisor" : null,
     sources,
@@ -1241,54 +1272,115 @@ const PART_LABELS = {
   plain_context: "plain-English explanation of any referenced tool, form, workspace, or ID (what it is, who/what needs access or action, why it serves the goal, and which agent is asking)"
 };
 
+// Whole sentences that fit the budget, in order; "" when not even the first
+// does. A sentence is never cut: the caller says the part is long instead.
+function shortenAtSentence(text, budget) {
+  let out = "";
+  for (const sentence of splitSentences(text)) {
+    const next = out ? `${out} ${sentence}` : sentence;
+    if (next.length > budget) break;
+    out = next;
+  }
+  return out;
+}
+
+const LONG_PART = "(long; open the source to read it)";
+
+// Shares a character budget between parts, in priority order. A part that
+// fits its share is kept whole and its unused room passes to the others.
+function shortenParts(parts, budget) {
+  const shares = parts.reduce((sum, part) => sum + (part.text ? part.share : 0), 0) || 1;
+  const allot = parts.map((part) => (part.text ? Math.floor((budget * part.share) / shares) : 0));
+  const out = parts.map(() => null);
+  let spare = 0;
+  parts.forEach((part, i) => {
+    if (!part.text || part.text.length > allot[i]) return;
+    out[i] = part.text;
+    spare += allot[i] - part.text.length;
+  });
+  parts.forEach((part, i) => {
+    if (out[i] !== null) return;
+    if (!part.text) { out[i] = ""; return; }
+    const cap = allot[i] + spare;
+    out[i] = shortenAtSentence(part.text, cap) || (LONG_PART.length <= cap ? LONG_PART : "");
+    spare = cap - out[i].length;
+  });
+  return out;
+}
+
 // Plain-English rendering. `markdown` adds bold labels and links; the plain
 // form is for outreach summaries and phone pushes.
 export function renderDecisionContext(ctx, { markdown = false, compact = false, maxChars = null, preserveDecision = false } = {}) {
   if (!ctx) return "";
-  if (Number.isFinite(maxChars) && maxChars > 0) {
-    // Budget the earlier parts so the decision, options and recommendation
-    // (part 4) always fit: they are what the owner acts on.
-    const full = renderDecisionContext(ctx, { markdown, compact });
-    if (full.length <= maxChars) return full;
-    const per = Math.max(80, Math.floor(maxChars * 0.12));
-    const cut = (v) => (v ? clampText(v, per) : v);
-    const shortCtx = { ...ctx, goal: cut(ctx.goal), assignment: cut(ctx.assignment), status: cut(ctx.status) };
-    const shorter = renderDecisionContext(shortCtx, { markdown, compact: true });
-    if (shorter.length <= maxChars) return shorter;
-    const lines = shorter.split("\n");
-    const four = lines.findIndex((l) => /^4\. /.test(l));
-    const head = lines.slice(0, four).join("\n");
-    const tail = lines.slice(four).join("\n");
-    const room = Math.max(0, maxChars - tail.length - 1);
-    if (room > 40) return `${clampText(head, room)}\n${tail}`;
-    // The decision and its options must never be cut: a caller that needs
-    // them whole gets null and shows the decision in full or defers it.
-    return preserveDecision ? null : clampText(tail, maxChars);
-  }
   const b = (s) => (markdown ? `**${s}**` : s);
+  const name = ctx.itemName ?? "";
+  // A title that already ends its sentence ("…re…") takes no second mark.
+  const nameLead = name ? `${name}${/[.!?…]$/.test(name) ? "" : "."} ` : "";
+  const labels = {
+    goal: `1. ${b("Goal:")} ${nameLead}`,
+    assignment: `2. ${b("You asked the agent to:")} `,
+    status: `3. ${b("Where it stands:")} `
+  };
   // Only what is known is shown: an empty part is left out rather than
   // filled with "not recoverable" boilerplate (ctx.missing still records it).
-  const lines = [];
-  const what = ctx.itemName ? `${ctx.itemName}. ` : "";
-  if (ctx.goal || ctx.itemName) lines.push(`1. ${b("Goal:")} ${what}${ctx.goal ?? ""}`.trimEnd());
-  if (ctx.assignment && !similar(ctx.assignment, ctx.goal ?? "")) lines.push(`2. ${b("You asked the agent to:")} ${ctx.assignment}`);
-  if (ctx.status) lines.push(`3. ${b("Where it stands:")} ${compact ? clampText(ctx.status, 220) : ctx.status}`);
+  const headLines = (texts, { nameLine = true } = {}) => [
+    texts.goal || (nameLine && name) ? `${labels.goal}${texts.goal}`.trimEnd() : null,
+    texts.assignment ? `${labels.assignment}${texts.assignment}` : null,
+    texts.status ? `${labels.status}${texts.status}` : null
+  ].filter(Boolean);
+  // A goal that only repeats the item's name is the name printed twice.
+  const goal = ctx.goal && !(name && similar(ctx.goal, name)) ? ctx.goal : "";
+  const assignment = ctx.assignment && !similar(ctx.assignment, ctx.goal ?? "") ? ctx.assignment : "";
+  const status = ctx.status ?? "";
+
+  const tailLines = [];
   const optText = (o) => `${o.label}${o.consequence ? ` (${o.consequence.replace(/\.$/, "")})` : ""}`;
   const opts = ctx.groups?.length
     ? ctx.groups.map((g, i) => `(${i + 1}) ${g.label}: ${g.options.map(optText).join(" or ")}`).join(" ")
     : ctx.options.map(optText).join("; ");
   const rec = ctx.recommendation ? (/^recommend/i.test(ctx.recommendation) ? ctx.recommendation : `Recommendation: ${ctx.recommendation}`) : null;
   // Tradeoffs are shown when the source states them, and said to be missing
-  // otherwise, never invented.
+  // otherwise, never invented. Only options the agent itself wrote are the
+  // agent's omission.
   const noTradeoffs = ctx.options.length > 0 && !ctx.options.some((o) => o.consequence);
-  const four = [ctx.decision, opts ? `Options: ${opts.replace(/\.$/, "")}.` : null, noTradeoffs ? "Tradeoffs: not stated by the agent." : null, rec].filter(Boolean).join(" ");
-  if (four) lines.push(`4. ${b("Decision now:")} ${four}`);
+  const tradeoffs = noTradeoffs ? (ctx.optionsSource === "agent" ? "Tradeoffs: not stated by the agent." : "Tradeoffs: not stated.") : null;
+  const four = [ctx.decision, opts ? `Options: ${opts.replace(/\.$/, "")}.` : null, tradeoffs, rec].filter(Boolean).join(" ");
+  if (four) tailLines.push(`4. ${b("Decision now:")} ${four}`);
   if (ctx.sources.length) {
-    lines.push(markdown
+    tailLines.push(markdown
       ? `Sources: ${ctx.sources.map((s) => `[${s.label}](${s.url})`).join(" · ")}`
       : `Sources: ${ctx.sources.map((s) => `${s.label} ${s.url}`).join(" · ")}`);
   }
-  return lines.join("\n");
+  // A long "Where it stands" keeps its leading whole sentences: one cut in
+  // the middle reads as a broken message.
+  const compactStatus = !compact || status.length <= 220
+    ? status
+    : shortenAtSentence(status, 220) || splitSentences(status)[0] || status;
+  const full = [...headLines({ goal, assignment, status: compactStatus }), ...tailLines].join("\n");
+  if (!(Number.isFinite(maxChars) && maxChars > 0) || full.length <= maxChars) return full;
+
+  // Over budget: the decision, options and recommendation (part 4) always
+  // fit, because they are what the owner acts on. Parts 1-3 share what is
+  // left, each on its own line and ending on a whole sentence. "Where it
+  // stands" gets half and is the last line given up.
+  const tail = tailLines.join("\n");
+  const room = maxChars - tail.length - (tail ? 1 : 0);
+  for (const kept of [["status", "goal", "assignment"], ["status", "goal"], ["status"]]) {
+    const nameLine = kept.includes("goal");
+    const want = { goal: nameLine ? goal : "", assignment: kept.includes("assignment") ? assignment : "", status };
+    const shown = Object.keys(labels).filter((key) => want[key] || (key === "goal" && nameLine && name));
+    if (!shown.length) break;
+    const budget = room - shown.reduce((sum, key) => sum + labels[key].length, 0) - (shown.length - 1);
+    if (budget < 0) continue;
+    const [shortStatus, shortGoal, shortAssignment] = shortenParts([
+      { text: want.status, share: 2 }, { text: want.goal, share: 1 }, { text: want.assignment, share: 1 }
+    ], budget);
+    if ((want.status && !shortStatus) || (want.assignment && !shortAssignment)) continue;
+    return [...headLines({ goal: shortGoal, assignment: shortAssignment, status: shortStatus }, { nameLine }), ...tailLines].join("\n");
+  }
+  // The decision and its options must never be cut: a caller that needs
+  // them whole gets null and shows the decision in full or defers it.
+  return preserveDecision ? null : clampText(tail, maxChars);
 }
 
 // Text for compact copies (outreach, glasses, phone feeds): the four parts
@@ -1320,7 +1412,7 @@ export function buildContextRequestMessage(ctx, { ownerName = null } = {}) {
     "Options:",
     "- <option> — <consequence>",
     "Recommendation: <your recommendation and why>",
-    `Then end your reply by restating your original question and its options unchanged, so it stays open for ${owner}.`,
+    `Then end your reply with a line "Original question:" followed by your original question and its options unchanged, so it stays open for ${owner}.`,
     `This is not an approval of anything pending. Keep waiting for ${ownerPossessive} answer.`
   ].join("\n");
 }

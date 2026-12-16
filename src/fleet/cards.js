@@ -3142,6 +3142,7 @@ export function buildSupervisorDeck(
       cadence: prefs.cadence,
       checkinCooldownMinutes: prefs.checkinCooldownMinutes,
       checkinFormat: prefs.checkinFormat,
+      checkinComposer: prefs.checkinComposer ?? "agent",
       defaultAgentLocation: prefs.defaultAgentLocation ?? "openagi",
       defaultAgentHost: prefs.defaultAgentHost ?? null,
       defaultProvider: prefs.defaultProvider,

@@ -474,6 +474,16 @@ export function isConversationalAssentOrChoice(intent, previousAssistantText) {
   return CONVERSATIONAL_ASSENT_RE.test(value);
 }
 
+// Nothing but assent or a pick from a list: "yes", "go ahead", "sounds good",
+// "lgtm", "option 1". It says that something should happen, never what, so
+// what it authorizes depends wholly on the text it answers.
+export function isBareAssent(intent) {
+  const value = String(intent ?? "").trim();
+  if (!value || value.length > 120 || CONVERSATIONAL_REFUSAL_RE.test(value)) return false;
+  const spoken = matchConfirmation(value);
+  return (spoken?.decision === "approve" && spoken.code === null) || CONVERSATIONAL_ASSENT_RE.test(value);
+}
+
 // Principle-based Supervisor Auto-Approve check: allows natural owner directives
 // (including pronouns like "have them run that", conversational "yes" to a
 // question, or typos) in the Supervisor chat while still blocking passive

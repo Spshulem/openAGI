@@ -7,6 +7,7 @@ import test from "node:test";
 import { FleetSupervisor } from "../src/fleet/supervisor.js";
 import { FleetStore } from "../src/fleet/store.js";
 import { createHubProactiveGuard } from "../src/fleet/proactive-gate.js";
+import { echoAskRow, echoCheckinTurn, scanThenCheckin } from "./support/checkin-turn.js";
 
 function withTempDir(fn) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "openagi-checkin-dedupe-"));
@@ -105,6 +106,10 @@ test("proactive Supervisor check-ins: silent on unchanged blockers, count/reorde
     const runtime = createMockSharedRuntime();
     let currentThreads = [];
     let currentPrs = new Map();
+    // Every step is a scan followed by the scheduled check-in run, as in
+    // production; the review turn is a stub that restates each decision.
+    const reviews = [];
+    const scan = async () => (await scanThenCheckin(sup)).snapshot;
 
     const sup = new FleetSupervisor({
       dataDir: dir,
@@ -126,6 +131,7 @@ test("proactive Supervisor check-ins: silent on unchanged blockers, count/reorde
       },
       deps: {
         now: () => nowMs,
+        checkinTurn: echoCheckinTurn({ calls: reviews }),
         fetchImpl: async (url, init) => {
           if (String(url) === buzzEndpoint) {
             buzzPushes.push(JSON.parse(init.body));
@@ -163,7 +169,7 @@ test("proactive Supervisor check-ins: silent on unchanged blockers, count/reorde
     // and both stay visible in Needs You.
     // -------------------------------------------------------------------------
     currentThreads = [blockerA(), blockerB()];
-    const snap1 = await sup._tick("timer");
+    const snap1 = await scan();
     assert.equal(snap1.at, "2026-11-22T18:00:00.000Z");
 
     let chatMsgs = runtime.getSupervisorMessages();
@@ -184,10 +190,11 @@ test("proactive Supervisor check-ins: silent on unchanged blockers, count/reorde
     // -------------------------------------------------------------------------
     for (let i = 1; i <= 3; i += 1) {
       nowMs += 30_000;
-      const snapNext = await sup._tick("timer");
+      const snapNext = await scan();
       assert.equal(snapNext.at, new Date(nowMs).toISOString(), "internal scan still advances");
     }
     assert.equal(runtime.getSupervisorMessages().length, 1, "consecutive unchanged scans send 0 new chat messages");
+    assert.equal(reviews.length, 1, "and ask for no further review");
     assert.equal(buzzPushes.length, 2, "consecutive unchanged scans send 0 new pushes");
     assert.equal(sup.getState().questions.filter((q) => q.kind !== "completed").length, 2, "both remain visible in Needs You");
 
@@ -231,7 +238,7 @@ test("proactive Supervisor check-ins: silent on unchanged blockers, count/reorde
       currentThreads = wave % 2 === 1
         ? [blockerB(), blockerA(), runningWorker, ...passiveCompleted]
         : [runningWorker, ...passiveCompleted, blockerA(), blockerB()];
-      await sup._tick("timer");
+      await scan();
     }
 
     assert.equal(runtime.getSupervisorMessages().length, 1, "count churn, running churn, review polish, and reordering emit 0 messages");
@@ -245,18 +252,19 @@ test("proactive Supervisor check-ins: silent on unchanged blockers, count/reorde
     // -------------------------------------------------------------------------
     nowMs += 60_000;
     currentThreads = [blockerB()]; // blockerA absent on this scan -> resolved
-    await sup._tick("timer");
+    await scan();
     assert.equal(sup.store.question(oldAlphaId).status, "resolved");
 
     // Advance 90 minutes (past 60m REOPEN_MS, inside 24h TTL) and bring blockerA back
     nowMs += 90 * 60_000;
     currentThreads = [blockerB(), blockerA("2026-11-22T19:35:00.000Z")];
-    await sup._tick("timer");
+    await scan();
 
     const reissuedAlpha = sup.store.openQuestions().find((q) => q.threadKey === "paseo:srv_local.sess_alpha" && q.kind !== "completed");
     assert.ok(reissuedAlpha, "reissued blockerA is open and visible in Needs You");
     assert.notEqual(reissuedAlpha.id, oldAlphaId, "blockerA received a brand-new fq_* question ID");
     assert.equal(runtime.getSupervisorMessages().length, 1, "reissued question ID for same decision sends 0 chat messages");
+    assert.equal(reviews.length, 1, "count churn, reordering and id churn start no review");
     assert.equal(buzzPushes.length, 2, "reissued question ID for same decision sends 0 BuzzKit pushes");
 
     // -------------------------------------------------------------------------
@@ -272,11 +280,12 @@ test("proactive Supervisor check-ins: silent on unchanged blockers, count/reorde
       agentText: "**Single owner action:** On BuildBot2, run `sudo xcodebuild -license accept`."
     });
     currentThreads = [blockerA("2026-11-22T19:35:00.000Z"), blockerB(), blockerC];
-    await sup._tick("timer");
+    await scan();
 
     chatMsgs = runtime.getSupervisorMessages();
     assert.equal(chatMsgs.length, 2, "genuinely new blocker emits exactly 1 delta message");
     assert.match(chatMsgs[1].content, /one decision needs you/i);
+    assert.deepEqual(reviews.at(-1).candidates.map((c) => c.handle), ["D1"], "only the new decision was put to the review");
     assert.match(chatMsgs[1].content, /\*\*New: /);
     assert.doesNotMatch(chatMsgs[1].content.replace(/\]\(\/fleet\?q=[^)]+\)/g, "]"), /\bfq_[0-9a-z]+/i, "check-ins never show internal question ids");
     assert.match(chatMsgs[1].content, /xcodebuild -license accept|bb-recorder/i);
@@ -286,7 +295,7 @@ test("proactive Supervisor check-ins: silent on unchanged blockers, count/reorde
 
     // Next scan with A, B, C all still unanswered -> silent!
     nowMs += 60_000;
-    await sup._tick("timer");
+    await scan();
     assert.equal(runtime.getSupervisorMessages().length, 2);
 
     // -------------------------------------------------------------------------
@@ -302,7 +311,7 @@ test("proactive Supervisor check-ins: silent on unchanged blockers, count/reorde
       agentText: "**Blocked on:** production TLS certificate expired on relay; approve rotating cert now?\n- rotate production cert\n- hold"
     });
     currentThreads = [blockerA("2026-11-22T19:35:00.000Z"), blockerBMutated, blockerC];
-    await sup._tick("timer");
+    await scan();
 
     chatMsgs = runtime.getSupervisorMessages();
     assert.equal(chatMsgs.length, 3, "materially changed blocker emits exactly 1 delta message");
@@ -313,7 +322,7 @@ test("proactive Supervisor check-ins: silent on unchanged blockers, count/reorde
 
     // Subsequent scan stays silent again
     nowMs += 60_000;
-    await sup._tick("timer");
+    await scan();
     assert.equal(runtime.getSupervisorMessages().length, 3);
     assert.equal(
       sup.store.openQuestions().filter((q) => q.kind !== "completed").length,
@@ -368,6 +377,8 @@ test("legacy state.json upgrade seeds surfacedDecisions from already-notified op
       config: { enabled: true, mode: "auto", proactiveSupervisorChat: true, notify: { timeZone: "UTC" }, paseo: { enabled: true, only: true }, review: { enabled: false } },
       deps: {
         now: () => Date.parse("2026-11-22T18:15:00.000Z"),
+        // Each node words the decision its own way.
+        checkinTurn: echoCheckinTurn({ rows: (candidate) => { const { key: _key, ...row } = echoAskRow(candidate); row.item.what = `Worded on ${subDir}.`; return row; } }),
         listPaseoThreads: async () => [
           makePaseoAskThread({
             id: "sess_shared",
@@ -384,13 +395,14 @@ test("legacy state.json upgrade seeds surfacedDecisions from already-notified op
     const node1 = makeNodeSupervisor("node1");
     const node2 = makeNodeSupervisor("node2");
     for (const node of [node1, node2]) node.store.upsertProject({ name: "OpenAGI", priority: "high", matchers: ["Spshulem/openAGI"] });
-    await node1._tick("timer");
-    await node2._tick("timer");
+    await scanThenCheckin(node1);
+    await scanThenCheckin(node2);
     assert.equal(
       sharedRuntime.getSupervisorMessages().length,
       1,
       "deterministic delta messageId deduplicates identical delta across two worker nodes"
     );
+    assert.match(sharedRuntime.getSupervisorMessages()[0].content, /Worded on node1\./, "the first node's wording stands");
   });
 });
 
@@ -401,12 +413,13 @@ test("quiet owner gets one urgent project decision with its source message; lowe
     const ask = (id, title, text) => makePaseoAskThread({
       id, title, repo: "acme/product", updatedAt: "2026-11-22T17:59:00Z", agentText: text
     });
+    const reviews = [];
     const ads = ask("ads", "Campaign creative", "**Blocked on:** your decision on the Friday launch.\n- Run the two approved ads\n- Wait for the third cut");
     const docs = ask("docs", "Documentation", "**Blocked on:** your decision about the guide.\n- Publish the guide now\n- Include the new screenshots first");
     const sup = new FleetSupervisor({ dataDir: dir, runtime,
       config: { enabled: true, mode: "observe", proactiveSupervisorChat: true,
         proactiveCooldownMs: 3600000, paseo: {enabled:true, only:true}, review:{enabled:false} },
-      deps: { now: () => now, listPaseoThreads: async () => [ads, docs], fetchPrStates: async () => new Map() }
+      deps: { now: () => now, checkinTurn: echoCheckinTurn({ calls: reviews }), listPaseoThreads: async () => [ads, docs], fetchPrStates: async () => new Map() }
     });
     sup.store.upsertProject({ name: "Paid Ads", priority: "p0" });
     sup.store.upsertProject({ name: "Docs", priority: "p3", pinned: true });
@@ -420,7 +433,7 @@ test("quiet owner gets one urgent project decision with its source message; lowe
       now: () => now
     });
     sup.store.recordProactiveChatAt(now - 5000);
-    await sup._tick("timer");
+    await scanThenCheckin(sup);
     const state = sup.getState();
     const urgent = state.cards.find(c => c.threadKey === ads.key && c.needsYou);
     const quiet = state.cards.find(c => c.threadKey === docs.key && c.needsYou);
@@ -430,7 +443,9 @@ test("quiet owner gets one urgent project decision with its source message; lowe
     assert.equal(runtime.getSupervisorMessages().length, 1);
     assert.match(runtime.getSupervisorMessages()[0].content, /Friday launch|approved ads/);
     assert.doesNotMatch(runtime.getSupervisorMessages()[0].content, /guide|screenshots/);
+    assert.deepEqual(reviews.map((turn) => turn.candidates.length), [1], "the lower-priority decision never reached the review");
     await sup.maybePostProactiveSupervisorDigest({started:now});
     assert.equal(runtime.getSupervisorMessages().length, 1, "same decision is not posted twice");
+    assert.equal(reviews.length, 1, "and not reviewed twice");
   });
 });

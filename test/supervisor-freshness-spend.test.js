@@ -805,6 +805,8 @@ test("a scan's usage includes the model calls of its proactive digest and follow
   // Diagnosis is not due (it has its own metered models, tested apart).
   const { supervisor } = fixture(t, { read: () => new Map(), clock: () => now, deps: { diagnoseModels: { explain: async () => { throw new Error("not used"); }, duplicate: async () => false } } });
   supervisor.store.saveDiagnosis({ dailyDay: localDay(NOW), hourlyAt: new Date(NOW).toISOString() });
+  // The scan posts the check-in itself only with the template composer.
+  supervisor.updatePreferences({ checkinComposer: "template" });
   let digests = 0;
   // The digest runs after the snapshot is first saved; its review is spend of this scan.
   supervisor.maybePostProactiveSupervisorDigest = async () => {
@@ -818,6 +820,22 @@ test("a scan's usage includes the model calls of its proactive digest and follow
   now += 5 * MIN;
   const second = await supervisor.tick();
   assert.equal(second.usage.modelCalls, 0, "never attributed to the next scan");
+});
+
+test("with the agent composer a scan never runs the check-in: the scheduled job does", async (t) => {
+  const { supervisor } = fixture(t, { read: () => new Map(), clock: () => NOW, deps: { diagnoseModels: { explain: async () => { throw new Error("not used"); }, duplicate: async () => false } } });
+  supervisor.store.saveDiagnosis({ dailyDay: localDay(NOW), hourlyAt: new Date(NOW).toISOString() });
+  assert.equal(supervisor.checkinComposer(), "agent");
+  let digests = 0;
+  supervisor.maybePostProactiveSupervisorDigest = async () => {
+    digests += 1;
+    return null;
+  };
+  const scan = await supervisor.tick();
+  assert.equal(digests, 0, "a scan does not wait on a review turn");
+  assert.equal(scan.usage.modelCalls, 0);
+  await supervisor.runScheduledCheckin();
+  assert.equal(digests, 1, "the Supervisor check-in job is what runs it");
 });
 
 test("a verdict made during a GitHub pause is reconsidered once the PR reads live, then not again", async (t) => {

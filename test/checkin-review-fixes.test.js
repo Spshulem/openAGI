@@ -8,6 +8,7 @@ import test from "node:test";
 import { writeNodeConfig } from "../src/cli-client.js";
 import { FleetStore, actionableDecisionMaterialHash } from "../src/fleet/store.js";
 import { FleetSupervisor } from "../src/fleet/supervisor.js";
+import { echoCheckinTurn, hubKeepsMarkReply } from "./support/checkin-turn.js";
 
 const NOW = Date.parse("2026-11-22T18:00:00.000Z");
 const tmp = (t) => { const d = fs.mkdtempSync(path.join(os.tmpdir(), "checkin-rev-")); t.after(() => fs.rmSync(d, { recursive: true, force: true })); return d; };
@@ -20,6 +21,15 @@ function chatRuntime() {
     appendMessage(id, m) { const s = this.sessions.get(id) ?? { id, messages: [] }; this.sessions.set(id, s); s.messages.push({ id: m.id, content: m.content ?? m.text }); msgs.push({ ...m, text: m.text ?? m.content }); return s; }
   };
   return { msgs, runtime: { events: { emit() {} }, agentHost: { store } } };
+}
+
+// The check-in's guardrails hold whoever words the items: the Supervisor's
+// review turn (stubbed, restating each decision) or the fixed form.
+const COMPOSERS = ["agent", "template"];
+function checkinSupervisor(composer, options) {
+  const sup = new FleetSupervisor({ ...options, deps: { ...(composer === "agent" ? { checkinTurn: echoCheckinTurn() } : {}), ...options.deps } });
+  if (composer === "template") sup.updatePreferences({ checkinComposer: "template" });
+  return sup;
 }
 
 test("grouped decisions: a different session's blocker is material, a count change is not", () => {
@@ -66,10 +76,12 @@ test("a recurring report gets a new message id after its cooldown instead of bei
   assert.equal(msgs.length, 2, "both occurrences reach the chat");
 });
 
+// The fixed form can run long; an item the review words is held to its own
+// limit before it gets here (test/agent-written-checkin.test.js).
 test("check-in shows only what fits and marks only shown decisions surfaced", async (t) => {
   const dir = tmp(t);
   const { msgs, runtime } = chatRuntime();
-  const sup = new FleetSupervisor({ dataDir: dir, runtime, config: { enabled: true, mode: "auto", proactiveSupervisorChat: true }, deps: { now: () => NOW } });
+  const sup = checkinSupervisor("template", { dataDir: dir, runtime, config: { enabled: true, mode: "auto", proactiveSupervisorChat: true }, deps: { now: () => NOW } });
   const long = "detail ".repeat(140);
   for (let i = 0; i < 5; i += 1) {
     const reply = `DECISION CONTEXT\nGoal: Goal ${i} ${long}\nAssigned: Task ${i} ${long}\nVerified: Checked ${i} ${long}\nBlocked: Needs owner ${i} ${long}\nDecision: Pick ${i}?\nOptions:\n- go — ships ${long}\n- hold — waits\nRecommendation: go`;
@@ -89,17 +101,24 @@ test("check-in shows only what fits and marks only shown decisions surfaced", as
   assert.equal(deltas.length, 5 - shown, "deferred decisions stay pending for the next check-in");
 });
 
-test("on a paired node, a hub failure keeps decisions pending and the hub is retried", async (t) => {
+for (const composer of COMPOSERS) test(`on a paired node, a hub failure keeps decisions pending and the hub is retried (${composer} composer)`, async (t) => {
   const dir = tmp(t);
   writeNodeConfig({ remote: "http://100.64.0.9:43210", token: null, nodeToken: "n", ownerProxyToken: "p", nodeEnrollmentConfirmed: true }, dir);
   let nowMs = NOW;
   let hubUp = false;
   const hubCalls = [];
   const { runtime } = chatRuntime();
-  const sup = new FleetSupervisor({
+  const sup = checkinSupervisor(composer, {
     dataDir: dir, runtime,
     config: { enabled: true, mode: "auto", proactiveSupervisorChat: true },
-    deps: { now: () => nowMs, supervisorChatFetch: async (url) => { hubCalls.push(url); return { ok: hubUp, status: hubUp ? 200 : 503 }; } }
+    deps: { now: () => nowMs, supervisorChatFetch: async (url, init) => {
+      // Appends are what is counted; the node's question about the composer
+      // mark gets a current hub's answer while the hub is up.
+      const asked = hubKeepsMarkReply(init);
+      if (asked) return hubUp ? asked : { ok: false, status: 503 };
+      hubCalls.push(url);
+      return { ok: hubUp, status: hubUp ? 200 : 503 };
+    } }
   });
   sup.store.upsertQuestion({ dedupeKey: "ask:hub", kind: "agent-ask", meta: { priority: "P1" }, threadKey: "paseo:s.h", title: "Publish the release notes?", options: ["publish", "hold"],
     contextSnapshot: { threadTitle: "Release notes", recentMessages: [{ role: "user", text: "Draft the v0.0.85 release notes for the blog" }, { role: "assistant", text: "Notes drafted and reviewed. Publishing needs your approval. Publish them, or hold?" }] } });
@@ -126,11 +145,11 @@ test("a reworded merge ask at the same head is not a new decision; a new head is
 // Spencer's acceptance (2026-11-23): a check-in surfaces only the top 3-4
 // verified decisions that need him; none if none qualify; no counts, backlog,
 // raw ids, FYIs, routine recovery or unchanged repeats; one line on why.
-test("check-in: at most four verified decisions, merges first, nothing else", async (t) => {
+for (const composer of COMPOSERS) test(`check-in: at most four verified decisions, merges first, nothing else (${composer} composer)`, async (t) => {
   const dir = tmp(t);
   const { msgs, runtime } = chatRuntime();
   let nowMs = NOW;
-  const sup = new FleetSupervisor({ dataDir: dir, runtime, config: { enabled: true, mode: "auto", proactiveSupervisorChat: true }, deps: { now: () => nowMs } });
+  const sup = checkinSupervisor(composer, { dataDir: dir, runtime, config: { enabled: true, mode: "auto", proactiveSupervisorChat: true }, deps: { now: () => nowMs } });
   const ctx = (i, text) => ({ threadTitle: `Workstream ${i}`, recentMessages: [{ role: "user", text: `Please finish workstream ${i} end to end` }, { role: "assistant", text }] });
   for (let i = 0; i < 5; i += 1) {
     sup.store.upsertQuestion({ dedupeKey: `ask:${i}`, kind: "agent-ask", meta: { priority: "P1" }, threadKey: `paseo:s.${i}`, title: `Workstream ${i}: pick a path?`, options: ["go", "hold"],
@@ -150,7 +169,11 @@ test("check-in: at most four verified decisions, merges first, nothing else", as
   const shown = text.match(/\*\*(?:New|Changed): [^*]+\*\*/g) ?? [];
   assert.equal(shown.length, 4, "never more than four");
   assert.match(shown[0], /Merge train/, "the merge decision comes first");
-  assert.match(text, /^\*\*Supervisor check-in: 4 decisions need you\.\*\*\n_Picked because/);
+  // Code writes the header either way. The form explains its own selection;
+  // a reviewed check-in goes straight to the first item.
+  assert.match(text, composer === "template"
+    ? /^\*\*Supervisor check-in: 4 decisions need you\.\*\*\n_Picked because/
+    : /^\*\*Supervisor check-in: 4 decisions need you\.\*\*\n\n\*\*New: /);
   assert.doesNotMatch(text.replace(/\]\(\/fleet\?q=[^)]+\)/g, "]"), /\bfq_[0-9a-f]{6,}|Decisions waiting|Sessions running|tracked goals|more new|Docs refresh|hit an error|Nudges can't get through|Proceed\?/);
 
   // The two not shown are announced next; nothing shown is repeated.
@@ -199,10 +222,10 @@ test("a past decision named in an update does not override the current question"
 // multi-part ask and a generic yes/no duplicate from the same session, plus a
 // session error. The check-in groups the real sub-decisions with the
 // recommendation, drops the duplicate and the error, and has no counts.
-test("check-in replay: grouped sub-decisions, no duplicate generic ask, no session error, no counts", async (t) => {
+for (const composer of COMPOSERS) test(`check-in replay: grouped sub-decisions, no duplicate generic ask, no session error, no counts (${composer} composer)`, async (t) => {
   const dir = tmp(t);
   const { msgs, runtime } = chatRuntime();
-  const sup = new FleetSupervisor({ dataDir: dir, runtime, config: { enabled: true, mode: "auto", proactiveSupervisorChat: true }, deps: { now: () => NOW } });
+  const sup = checkinSupervisor(composer, { dataDir: dir, runtime, config: { enabled: true, mode: "auto", proactiveSupervisorChat: true }, deps: { now: () => NOW } });
   const agent = "…eady say the email is only used to match accounts.\n\n**Decisions I need from you:**\n1. **The video:** will you record the narrated walkthrough and give me a public link? Or should I put screenshots in a public folder? If so, tell me where.\n2. **App Home:** should I add the welcome message so reviewers see it? Or leave the warning?\n\nOnce I have both answers, I'll update the video field and get the submission ready.";
   const snap = { threadTitle: "Marketplace submission", recentMessages: [{ role: "user", text: "Fix the marketplace submission and get it ready to resubmit" }, { role: "assistant", text: agent }], agentSummary: agent };
   sup.store.upsertQuestion({ dedupeKey: "ask:rich", kind: "agent-ask", meta: { priority: "P1" }, threadKey: "paseo:s.mkt", title: "Marketplace: choose video and App Home", body: agent, options: ["record narrated video", "use public screenshots", "add welcome message", "leave warning"], contextSnapshot: snap });
@@ -212,7 +235,12 @@ test("check-in replay: grouped sub-decisions, no duplicate generic ask, no sessi
   assert.equal(msgs.length, 1);
   const text = msgs[0].text;
   assert.equal((text.match(/\*\*New: /g) ?? []).length, 1, "only the real decision");
-  assert.match(text, /\(1\) The video: Record narrated video or Use public screenshots \(2\) App Home: Add welcome message or Leave warning/);
+  if (composer === "template") {
+    assert.match(text, /\(1\) The video: Record narrated video or Use public screenshots \(2\) App Home: Add welcome message or Leave warning/);
+  } else {
+    // The review's item keeps the same grouping, one option per line.
+    assert.match(text, /The video:\n- \*\*Record narrated video\*\*: [^\n]+\n- \*\*Use public screenshots\*\*: [^\n]+\nApp Home:\n- \*\*Add welcome message\*\*: [^\n]+\n- \*\*Leave warning\*\*: /);
+  }
   assert.match(text, /Where it stands:\*\* Once I have both answers, I'll update the video field/);
   assert.doesNotMatch(text.replace(/\]\(\/fleet\?q=[^)]+\)/g, "]"), /…eady|Decisions I need from you|needs your call|session hit an error|Got it|waiting on you|\bfq_/);
 });
@@ -231,12 +259,14 @@ test("a negated or completed owner action never becomes a 'Do this yourself' dec
   // Through the check-in path: nothing is announced.
   const dir = tmp(t);
   const { msgs, runtime } = chatRuntime();
-  const sup = new FleetSupervisor({ dataDir: dir, runtime, config: { enabled: true, mode: "auto", proactiveSupervisorChat: true }, deps: { now: () => NOW } });
+  const reviews = [];
+  const sup = new FleetSupervisor({ dataDir: dir, runtime, config: { enabled: true, mode: "auto", proactiveSupervisorChat: true }, deps: { now: () => NOW, checkinTurn: echoCheckinTurn({ calls: reviews }) } });
   sup.store.upsertQuestion({ dedupeKey: "ask:noaction", kind: "agent-ask", threadKey: "paseo:s.o", title: "Rollout: needs your call. Answer?", options: [],
     contextSnapshot: { threadTitle: "Rollout", recentMessages: [{ role: "user", text: "Roll out the new cache layer" }, { role: "assistant", text: "The rollout is complete. No owner action required; monitoring continues automatically." }] } });
   const res = await sup.maybePostProactiveSupervisorDigest({ started: NOW });
   assert.equal(res.posted, false);
   assert.equal(msgs.length, 0);
+  assert.equal(reviews.length, 0, "not a candidate, so no review is asked about it");
 });
 
 // #366 review P2 (2nd round): bulleted status evidence stays in "Where it
@@ -259,16 +289,21 @@ test("bulleted results stay in where-it-stands; only choice lists are dropped", 
 test("tradeoffs are said to be missing when the source states none", async () => {
   const { buildDecisionContext, renderDecisionContext } = await import("../src/fleet/decision-context.js");
   const ctx = buildDecisionContext({ question: { kind: "agent-ask", threadKey: "paseo:s.t", title: "Pick a vendor?", options: ["vendor a", "vendor b"] }, recentMessages: [{ role: "user", text: "Choose a vendor for the pilot" }, { role: "assistant", text: "Both vendors pass the security review. Pick a vendor?" }] });
-  assert.match(renderDecisionContext(ctx), /Options: Vendor a; Vendor b\. Tradeoffs: not stated by the agent\./);
+  // The agent never wrote these labels, so the gap is not put on the agent.
+  assert.equal(ctx.optionsSource, "supervisor");
+  assert.match(renderDecisionContext(ctx), /Options: Vendor a; Vendor b\. Tradeoffs: not stated\.(?! by)/);
+  const own = buildDecisionContext({ question: { kind: "agent-ask", threadKey: "paseo:s.t", title: "Pick a vendor?", options: [] }, recentMessages: [{ role: "user", text: "Choose a vendor for the pilot" }, { role: "assistant", text: "Both vendors pass the security review. Which one?\n- Vendor a\n- Vendor b" }] });
+  assert.equal(own.optionsSource, "agent");
+  assert.match(renderDecisionContext(own), /Options: Vendor a; Vendor b\. Tradeoffs: not stated by the agent\./);
 });
 
 // #366 review P2 (3rd round): a decision's options are never cut to fit the
 // per-decision budget; the decision is shown whole or deferred, never
 // marked surfaced with a missing choice.
-test("a five-option decision with long tradeoffs keeps every option, or is deferred", async (t) => {
+for (const composer of COMPOSERS) test(`a five-option decision with long tradeoffs keeps every option, or is deferred (${composer} composer)`, async (t) => {
   const dir = tmp(t);
   const { msgs, runtime } = chatRuntime();
-  const sup = new FleetSupervisor({ dataDir: dir, runtime, config: { enabled: true, mode: "auto", proactiveSupervisorChat: true }, deps: { now: () => NOW } });
+  const sup = checkinSupervisor(composer, { dataDir: dir, runtime, config: { enabled: true, mode: "auto", proactiveSupervisorChat: true }, deps: { now: () => NOW } });
   const why = "because this changes how every regional cluster is rolled and who gets paged overnight during the change window";
   const reply = ["DECISION CONTEXT", "Goal: Roll out the new storage engine to every region", "Assigned: Plan and run the rollout", "Verified: Canary in one region is healthy for 48h", "Blocked: The rollout order needs Spencer's call", "Decision: Which rollout plan should we use?", "Options:",
     ...["Option one all regions at once", "Option two east first", "Option three west first", "Option four canary per region", "Option five final staged weekly"].map((o) => `- ${o} — ${why}`), "Recommendation: Option four canary per region"].join("\n");
@@ -276,7 +311,9 @@ test("a five-option decision with long tradeoffs keeps every option, or is defer
     contextSnapshot: { threadTitle: "Storage rollout", recentMessages: [{ role: "user", text: "Roll out the new storage engine everywhere" }, { role: "assistant", text: reply }], agentSummary: reply } });
   const res = await sup.maybePostProactiveSupervisorDigest({ started: NOW });
   if (res.posted) {
-    assert.match(msgs[0].text, /Option five final staged weekly/, "the fifth option is not cut off");
+    for (const option of ["Option one all regions at once", "Option two east first", "Option three west first", "Option four canary per region", "Option five final staged weekly"]) {
+      assert.ok(msgs[0].text.includes(option), `${option} is not cut off`);
+    }
   } else {
     assert.equal(res.reason, "decision-too-long");
     assert.equal(sup.store.diffSurfacedDecisions(sup.store.openQuestions(), { now: NOW }).deltas.length, 1, "deferred, not marked surfaced");
@@ -286,21 +323,21 @@ test("a five-option decision with long tradeoffs keeps every option, or is defer
 // Live 2026-11-25: the hub's serialized agent review outlasted the node's
 // request, the node wrote its own copy of the check-in and re-posted it on
 // later ticks. A check-in the hub did not confirm is never written locally.
-test("on a paired node, a check-in the hub did not confirm is never written to the node's own chat", async (t) => {
+for (const composer of COMPOSERS) test(`on a paired node, a check-in the hub did not confirm is never written to the node's own chat (${composer} composer)`, async (t) => {
   const dir = tmp(t);
   writeNodeConfig({ remote: "http://100.64.0.9:43210", token: null, nodeToken: "n", ownerProxyToken: "p", nodeEnrollmentConfirmed: true }, dir);
   let nowMs = NOW;
   let hub = "timeout";
   const { msgs, runtime } = chatRuntime();
-  const sup = new FleetSupervisor({
+  const sup = checkinSupervisor(composer, {
     dataDir: dir, runtime,
     config: { enabled: true, mode: "auto", proactiveSupervisorChat: true },
     deps: {
       now: () => nowMs,
-      supervisorChatFetch: async () => {
+      supervisorChatFetch: async (_url, init) => {
         if (hub === "timeout") throw Object.assign(new Error("aborted"), { name: "AbortError" });
         if (hub === "down") return { ok: false, status: 502 };
-        return { ok: true, status: 200, json: async () => ({ ok: true }) };
+        return hubKeepsMarkReply(init) ?? { ok: true, status: 200, json: async () => ({ ok: true }) };
       }
     }
   });

@@ -60,6 +60,15 @@ export function isProactiveCheckinMessage(message) {
   return true;
 }
 
+// A decision check-in specifically ("Supervisor check-in: N decisions need
+// you"), by its stored kind or, for a copy that lost its metadata, by the
+// header code always writes.
+export function isDecisionCheckinMessage(message) {
+  if (!isProactiveSupervisorMessage(message)) return false;
+  const kind = message.metadata?.proactiveMeta?.kind ?? message.proactiveMeta?.kind ?? null;
+  return kind === "proactive_supervisor_delta" || /^\s*\*\*Supervisor check-in\b/i.test(String(message.content ?? message.text ?? ""));
+}
+
 export function latestProactiveMessageAtMs(messages = [], { nowMs = Date.now() } = {}) {
   if (!Array.isArray(messages) || !messages.length) return 0;
   let latest = 0;
@@ -365,19 +374,24 @@ export function createHubProactiveGuard({
   let evalChain = Promise.resolve();
   const recentFingerprints = new Map();
   const recentDecisionTokens = new Map();
+  // Which of the tracked fingerprints and tokens reached the chat, as
+  // opposed to being voted down: a duplicate of a posted check-in is already
+  // in front of the owner, a duplicate of a suppressed one is not.
+  const posted = new Set();
 
+  const forget = (map, key) => { map.delete(key); posted.delete(key); };
   const prune = (nowMs) => {
     for (const [k, at] of recentFingerprints) {
-      if (nowMs - at >= HUB_DEDUPE_TTL_MS) recentFingerprints.delete(k);
+      if (nowMs - at >= HUB_DEDUPE_TTL_MS) forget(recentFingerprints, k);
     }
     for (const [k, at] of recentDecisionTokens) {
-      if (nowMs - at >= HUB_DEDUPE_TTL_MS) recentDecisionTokens.delete(k);
+      if (nowMs - at >= HUB_DEDUPE_TTL_MS) forget(recentDecisionTokens, k);
     }
     while (recentFingerprints.size > MAX_TRACKED_KEYS) {
-      recentFingerprints.delete(recentFingerprints.keys().next().value);
+      forget(recentFingerprints, recentFingerprints.keys().next().value);
     }
     while (recentDecisionTokens.size > MAX_TRACKED_KEYS) {
-      recentDecisionTokens.delete(recentDecisionTokens.keys().next().value);
+      forget(recentDecisionTokens, recentDecisionTokens.keys().next().value);
     }
   };
 
@@ -456,7 +470,7 @@ export function createHubProactiveGuard({
 
     const fp = contentFingerprint(cleanText);
     if (recentFingerprints.has(fp)) {
-      return { send: false, reason: "hub_deduped" };
+      return { send: false, reason: "hub_deduped", ...(posted.has(fp) ? { alreadyPosted: true } : {}) };
     }
     const cleanKeys = Array.isArray(decisionKeys)
       ? decisionKeys.map((k) => String(k ?? "").trim()).filter(Boolean)
@@ -468,7 +482,7 @@ export function createHubProactiveGuard({
       ? decisionTokens.map((t) => String(t ?? "").trim()).filter(Boolean)
       : cleanKeys;
     if (cleanTokens.length > 0 && cleanTokens.every((t) => recentDecisionTokens.has(t))) {
-      return { send: false, reason: "hub_decisions_deduped" };
+      return { send: false, reason: "hub_decisions_deduped", ...(cleanTokens.every((t) => posted.has(t)) ? { alreadyPosted: true } : {}) };
     }
 
     const externalLastPosted = Number(getLastPostedAtMs?.()) || 0;
@@ -533,9 +547,11 @@ export function createHubProactiveGuard({
       lastPostedAtMs = nowMs;
       try { onPosted?.(nowMs); } catch { /* best-effort */ }
     }
+    const finalFp = contentFingerprint(finalText);
     recentFingerprints.set(fp, nowMs);
-    recentFingerprints.set(contentFingerprint(finalText), nowMs);
+    recentFingerprints.set(finalFp, nowMs);
     for (const t of cleanTokens) recentDecisionTokens.set(t, nowMs);
+    for (const key of [fp, finalFp, ...cleanTokens]) posted.add(key);
     return { send: true, text: finalText, agentReviewed, modelCalled, ...(persistResult != null ? { persistResult } : {}) };
   };
 
@@ -561,6 +577,7 @@ export function createHubProactiveGuard({
       lastReviewFailureAtMs = 0;
       recentFingerprints.clear();
       recentDecisionTokens.clear();
+      posted.clear();
     }
   };
 }

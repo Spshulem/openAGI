@@ -78,6 +78,7 @@ import { createId, nowIso, summarizeText } from "./utils.js";
 import { registerLocalFileHandoffTool } from "./fleet/local-file-handoff.js";
 import { MediaStore } from "./media-store.js";
 import { buildChiefOfStaffBriefPrompt, isPortfolioBriefJob, scheduledPortfolioCadence } from "./fleet/brief.js";
+import { CHECKIN_INTERVAL_MS, CHECKIN_JOB_ID, CHECKIN_JOB_KIND, CHECKIN_JOB_NAME, CHECKIN_JOB_TIMEOUT_MS, DEFAULT_CHECKIN_PROMPT, isSupervisorCheckinJob } from "./fleet/checkin-compose.js";
 
 const AUTOPILOT_DEFAULT_PROMPT = `Autopilot pulse. Look at what's recent — sessions, memory, scheduled jobs, MCP tools you have access to.
 Decide if anything needs action right now: a follow-up to send, a memory to record, a schedule to set, a check to run.
@@ -629,6 +630,22 @@ export class AbiRuntime {
         task: "task-sweep",
         intervalMs: sweepMin * 60 * 1000
       });
+      // The Supervisor's check-in, as a schedule the owner can see, edit,
+      // pause and run: its stored prompt is the instruction for the review
+      // of open decisions. Added without replace, so an edited prompt and a
+      // paused state survive a restart. A run with nothing to review asks
+      // no model (FleetSupervisor.runScheduledCheckin).
+      if (typeof this.fleetSupervisor?.runScheduledCheckin === "function") {
+        this.cron.addJob({
+          id: CHECKIN_JOB_ID,
+          name: CHECKIN_JOB_NAME,
+          enabled: true,
+          task: "prompt",
+          intervalMs: CHECKIN_INTERVAL_MS,
+          timeoutMs: CHECKIN_JOB_TIMEOUT_MS,
+          input: { kind: CHECKIN_JOB_KIND, prompt: DEFAULT_CHECKIN_PROMPT }
+        });
+      }
       // Daily deterministic cleanup drains legacy duplicate/dead suggestions
       // in bounded reversible passes. BacklogTriage caps and budget-bounds the
       // daily LLM judgement phase so a legacy queue drains without an
@@ -1057,6 +1074,9 @@ export class AbiRuntime {
         ...job.input,
         receivedAt: nowIso()
       });
+    }
+    if (job.task === "prompt" && isSupervisorCheckinJob(job)) {
+      return this.runSupervisorCheckinJob(job);
     }
     if (job.task === "prompt") {
       return this.runScheduledPrompt(job);
@@ -1587,6 +1607,17 @@ export class AbiRuntime {
     });
     result.autopilot = true;
     return result;
+  }
+
+  // The "Supervisor check-in" job. Not an ordinary scheduled prompt: the
+  // fleet supervisor picks the decisions and runs the review, the check-in
+  // it posts is the delivery, and a review that fails is held and later
+  // replaced by a labelled automatic summary there. So no result is sent to
+  // chat from here and no failure notice either.
+  async runSupervisorCheckinJob(job) {
+    const fleet = this.fleetSupervisor;
+    if (typeof fleet?.runScheduledCheckin !== "function") return { skipped: true, reason: "no-fleet-supervisor" };
+    return fleet.runScheduledCheckin({ job });
   }
 
   async runScheduledPrompt(job) {

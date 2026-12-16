@@ -320,6 +320,22 @@ export function parseAutoSlicesEnv(raw) {
   return Object.fromEntries(keys.map((key) => [key, enabled.has(key) ? "auto" : "ask"]));
 }
 
+// Who words a Supervisor check-in: "agent" (a read-only Supervisor turn
+// reads the evidence and writes each item) or "template" (code fills the
+// four-part form, as before).
+export const CHECKIN_COMPOSERS = Object.freeze(["agent", "template"]);
+
+// The composer in force. OPENAGI_SUPERVISOR_CHECKIN_COMPOSER, when set to a
+// valid value, holds whatever is stored: it is the operator's switch, and
+// the stored preference (which the first save fills with the default) must
+// not be able to mask it. Read here, never saved, so removing the variable
+// returns to the owner's own choice.
+export function effectiveCheckinComposer(preferences, env = process.env) {
+  const forced = String(env?.OPENAGI_SUPERVISOR_CHECKIN_COMPOSER ?? "").trim().toLowerCase();
+  if (CHECKIN_COMPOSERS.includes(forced)) return forced;
+  return preferences?.checkinComposer === "template" ? "template" : "agent";
+}
+
 export function defaultPreferences(env = process.env) {
   const rawAuto = String(env?.OPENAGI_SUPERVISOR_AUTO_APPROVE ?? "").trim().toLowerCase();
   const autoApprove = !["0", "false", "no", "off", "ask"].includes(rawAuto);
@@ -352,6 +368,7 @@ export function defaultPreferences(env = process.env) {
     cadence,
     checkinCooldownMinutes: null,
     checkinFormat: null,
+    checkinComposer: "agent",
     defaultAgentLocation,
     defaultAgentHost: null,
     defaultProvider: "claude",
@@ -407,6 +424,7 @@ export function normalizePreferences(raw) {
   const checkinFormat = typeof raw.checkinFormat === "string" && raw.checkinFormat.trim()
     ? clampTextLines(redactSecrets(raw.checkinFormat.trim()), 600)
     : null;
+  const checkinComposer = CHECKIN_COMPOSERS.includes(raw.checkinComposer) ? raw.checkinComposer : base.checkinComposer;
   const rawAgentLocation = typeof raw.defaultAgentLocation === "string" ? raw.defaultAgentLocation.trim().toLowerCase() : "";
   const defaultAgentLocation = AGENT_LOCATIONS.includes(rawAgentLocation) ? rawAgentLocation : base.defaultAgentLocation;
   const defaultAgentHost = typeof raw.defaultAgentHost === "string" && raw.defaultAgentHost.trim()
@@ -520,6 +538,7 @@ export function normalizePreferences(raw) {
     cadence,
     checkinCooldownMinutes,
     checkinFormat,
+    checkinComposer,
     defaultAgentLocation,
     defaultAgentHost,
     defaultProvider,
@@ -930,6 +949,7 @@ export function applyPreferencePatch(rawPrefs, patch = {}, { now = Date.now() } 
   } else if (typeof patch.checkinFormat === "string" && patch.checkinFormat.trim()) {
     prefs.checkinFormat = clampTextLines(redactSecrets(patch.checkinFormat.trim()), 600);
   }
+  if (CHECKIN_COMPOSERS.includes(patch.checkinComposer)) prefs.checkinComposer = patch.checkinComposer;
   if (typeof patch.defaultAgentLocation === "string") {
     const cleanLocation = patch.defaultAgentLocation.trim().toLowerCase();
     if (AGENT_LOCATIONS.includes(cleanLocation)) {

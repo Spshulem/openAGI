@@ -6,6 +6,7 @@ import { randomBytes } from "node:crypto";
 import { MODES, THREAD_KEY_PATTERN, clampText, redactSecrets, withDeliveryOutcome } from "./contracts.js";
 import { AGENT_LOCATIONS } from "./preferences.js";
 import { answerActorForInitiator } from "./store.js";
+import { CHECKIN_JOB_ID } from "./checkin-compose.js";
 import { FIX_AREAS } from "./feedback.js";
 import { DEADLINE_MARGIN_MS } from "./ui-delivery.js";
 import { SupervisorWalkthrough, WalkthroughError } from "./walkthrough.js";
@@ -1600,6 +1601,30 @@ export function createFleetRoute({ supervisor, pendingActions, dataDir, actAnswe
         const note = typeof body?.note === "string" ? body.note.slice(0, 200) : null;
         const entry = await supervisor.setSessionLifecycleTag(key, tag, { note, updatedBy: resolvedActor });
         return ok({ tag: entry, state: state() });
+      }
+      // The "Supervisor check-in" schedule lives with the supervisor that
+      // runs it. A main that only mirrors this computer reads and changes it
+      // here, through the two schedule tools the owner's chat uses locally,
+      // so both places apply the same checks.
+      if (parts.length === 1 && parts[0] === "checkin-job") {
+        const tools = resolveRuntime()?.tools;
+        const read = tools?.get?.("list_cron_jobs");
+        const write = tools?.get?.("update_cron_job");
+        if (!read || !write) return fail(503, "Schedules are not available on this computer.");
+        if (method === "GET") {
+          const [job] = await read.handler({ id: CHECKIN_JOB_ID }, { __confirmed: true });
+          return job ? ok({ job }) : fail(404, "The Supervisor check-in schedule is not on this computer.");
+        }
+        if (method !== "POST") return fail(405, "Use GET or POST.");
+        if (resolvedActor !== "owner") return fail(403, "Only the owner may change the check-in schedule.");
+        const body = await readObject(readBody);
+        if (!body) return fail(400, "Send a JSON object: { prompt?, enabled?, intervalSeconds?, runNow? }.");
+        const change = Object.fromEntries(["prompt", "enabled", "intervalSeconds", "runNow"].filter((name) => body[name] !== undefined).map((name) => [name, body[name]]));
+        try {
+          return ok({ job: await write.handler({ id: CHECKIN_JOB_ID, ...change }, { __confirmed: true }) });
+        } catch (error) {
+          return fail(400, clampText(redactSecrets(String(error?.message ?? "Could not change the check-in schedule.")), 220));
+        }
       }
       if (parts.length === 1 && parts[0] === "preferences") {
         if (method !== "POST") return fail(405, "Use POST.");

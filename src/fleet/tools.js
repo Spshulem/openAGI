@@ -33,9 +33,10 @@ import {
   selectBatchTargetCards
 } from "./coordinator.js";
 import { ACTIVE_WORK_TOOL_NAMES, registerActiveWorkTools } from "./active-work.js";
+import { CHECKIN_SUBMIT_TOOL } from "./checkin-compose.js";
 import { buildCanonicalPortfolio } from "./portfolio.js";
 import { CHARTER_CADENCES, CHARTER_MODES, extractCharterInput } from "./project-charters.js";
-import { AGENT_LOCATIONS, AUTO_APPROVE_CATEGORIES, AUTO_APPROVE_CATEGORY_MODES } from "./preferences.js";
+import { AGENT_LOCATIONS, AUTO_APPROVE_CATEGORIES, AUTO_APPROVE_CATEGORY_MODES, CHECKIN_COMPOSERS } from "./preferences.js";
 import { PASEO_FAILOVER_OWNERS, normalizeProviderPriority, priorityEntries, priorityModelMap } from "./provider-priority.js";
 import { registerVoiceTools } from "./voice-tools.js";
 import { MAX_OWNER_TEXT, sha256Hex } from "./handoff-blobs.js";
@@ -66,7 +67,7 @@ const TOOL_NAMES = [
   "fleet_session_settings", "fleet_update_session_settings",
   "fleet_switch_provider", "fleet_precedents",
   "fleet_cleanup_candidates", "fleet_request_closeout", "fleet_archive_session", "fleet_session_lifecycle", "fleet_pr_audit", "fleet_deliver_secret",
-  "fleet_requests",
+  "fleet_requests", CHECKIN_SUBMIT_TOOL,
   ...ACTIVE_WORK_TOOL_NAMES
 ];
 const APPS = { conductor: "Conductor", codex: "Codex" };
@@ -246,6 +247,7 @@ function statusFrom(state, now, { midScan = false, supervisor = null } = {}) {
         cadence: state.preferences.cadence ?? "balanced",
         checkinCooldownMinutes: state.preferences.checkinCooldownMinutes ?? null,
         checkinFormat: state.preferences.checkinFormat ?? null,
+        checkinComposer: state.preferences.checkinComposer ?? "agent",
         defaultAgentLocation: state.preferences.defaultAgentLocation ?? "openagi",
         defaultAgentHost: state.preferences.defaultAgentHost ?? null,
         defaultProvider: state.preferences.defaultProvider ?? "claude",
@@ -679,6 +681,7 @@ export function registerFleetTools(registry, supervisor, options = {}) {
         cadence: { type: "string", enum: ["off", "quiet_until_ready", "balanced", "detailed"] },
         checkinCooldownMinutes: { type: ["integer", "null"], minimum: 0, maximum: 1440, description: "Minimum minutes between proactive Supervisor check-ins (null resets to cadence default)." },
         checkinFormat: { type: ["string", "null"], maxLength: 600, description: "Owner's preferred format/instructions for proactive status updates (empty/null clears)." },
+        checkinComposer: { type: "string", enum: [...CHECKIN_COMPOSERS], description: "Who words Supervisor check-ins: 'agent' (default; a read-only Supervisor review reads each decision's evidence and writes it, on the 'Supervisor check-in' schedule) or 'template' (the fixed four-part form, posted by the fleet scan). The environment variable OPENAGI_SUPERVISOR_CHECKIN_COMPOSER, when set on the fleet computer, holds this setting; fleet_status shows the one in force." },
         defaultAgentLocation: { type: "string", enum: [...AGENT_LOCATIONS], description: "Default runtime location for newly spawned coding sessions ('openagi' = OpenAGI native direct coding agents [default], 'paseo' = Paseo sessions)." },
         defaultAgentHost: { type: ["string", "null"], maxLength: 120, description: "Optional default host node ID (or 'local', null = auto/local) for newly spawned coding agents." },
         defaultProvider: { type: "string", enum: ["claude", "codex", "antigravity", "auto"] },
@@ -730,7 +733,17 @@ export function registerFleetTools(registry, supervisor, options = {}) {
         by: actorMeta.by,
         ...(actorMeta.via ? { via: actorMeta.via } : {})
       });
-      return { status: "updated", preferences };
+      // The saved composer is not the one in force while the environment of
+      // the computer that runs check-ins holds another: said here, or the
+      // owner is told of a switch that did not happen.
+      const composer = args.patch?.checkinComposer ?? null;
+      const inForce = !composer ? null
+        : typeof supervisor.checkinComposer === "function" ? supervisor.checkinComposer() : supervisor.getState?.()?.preferences?.checkinComposer ?? null;
+      return {
+        status: "updated",
+        preferences,
+        ...(inForce && inForce !== composer ? { note: `Saved, but check-ins are still worded by '${inForce}': OPENAGI_SUPERVISOR_CHECKIN_COMPOSER is set on the computer that runs them and holds until it is removed.` } : {})
+      };
     } });
   if (typeof supervisor.getPortfolio === "function") registry.register({ name: "fleet_portfolio", source: SOURCE, sideEffects: false, untrustedOutput: true,
     description: "Read the single canonical Supervisor portfolio view across ALL active projects, unifying live Paseo sessions, open Needs You questions, orphaned needs-human threads, and Active Work goals with case-normalized project buckets. Always call this when the owner asks for status across projects or what needs attention.",
@@ -3099,6 +3112,11 @@ function fleetPreferenceTarget(args = {}) {
   } else if (typeof args?.checkinFormat === "string" && args.checkinFormat.trim()) {
     patch.checkinFormat = clip(args.checkinFormat.trim(), 600);
     labels.push("checkinFormat=custom");
+  }
+  if (typeof args?.checkinComposer === "string") {
+    if (!CHECKIN_COMPOSERS.includes(args.checkinComposer)) throw new Error("Invalid checkinComposer: use 'agent' or 'template'.");
+    patch.checkinComposer = args.checkinComposer;
+    labels.push(`checkinComposer=${patch.checkinComposer}`);
   }
   if (typeof args?.defaultAgentLocation === "string" && args.defaultAgentLocation.trim()) {
     const loc = args.defaultAgentLocation.trim().toLowerCase();
