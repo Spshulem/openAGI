@@ -518,6 +518,9 @@ export function resolveFleetConfig(env = process.env, overrides = {}) {
     },
     bb3Host: overrides.bb3Host ?? (String(env.OPENAGI_FLEET_BB3_HOST ?? "").trim() || DEFAULT_BB3_HOST),
     lbUrl: overrides.lbUrl ?? (String(env.OPENAGI_FLEET_LB_URL ?? "").trim() || DEFAULT_LB_URL),
+    // Private cli-proxy deployments require the same pool credential as the
+    // model client for their authenticated model-catalog fallback probe.
+    lbApiKey: overrides.lbApiKey ?? (String(env.CODEX_LB_API_KEY ?? env.ANTHROPIC_AUTH_TOKEN ?? env.OPENAI_API_KEY ?? "").trim() || null),
     managerRef: overrides.managerRef ?? (String(env.OPENAGI_FLEET_BB3_MANAGER ?? "").trim() || DEFAULT_MANAGER_REF),
     relayModel: overrides.relayModel ?? (String(env.OPENAGI_FLEET_RELAY_MODEL ?? "").trim() || DEFAULT_RELAY_MODEL),
     publicUrl: overrides.publicUrl ?? (String(env.OPENAGI_PUBLIC_URL ?? "").trim() || null),

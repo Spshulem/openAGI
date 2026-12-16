@@ -329,6 +329,28 @@ test("checkLb reports health from /health and the last lb-watch line", async () 
   assert.equal(lb.watchLine, "2026-09-26T08:05:54Z healthy=no 93 req since start, v1.24.0, problems: report is 406 min old; lb-health timer dead?");
 });
 
+test("checkLb falls back to an authenticated cli-proxy model catalog", async () => {
+  const urls = [];
+  const fetchImpl = async (url, init) => {
+    urls.push({ url, authorization: init.headers?.Authorization ?? null });
+    if (url.endsWith("/health")) return fakeResponse(404);
+    return {
+      ok: true,
+      status: 200,
+      headers: new Headers(),
+      json: async () => ({ data: [{ id: "gpt-6.3-astra" }, { id: "claude-opus-5-5" }] }),
+      text: async () => ""
+    };
+  };
+  const lb = await checkLb(config({ lbUrl: "http://100.117.20.46:8318", lbApiKey: "pool-key" }), { fetchImpl, readFile: () => "", now: NOW });
+  assert.deepEqual(urls, [
+    { url: "http://100.117.20.46:8318/health", authorization: "Bearer pool-key" },
+    { url: "http://100.117.20.46:8318/v1/models", authorization: "Bearer pool-key" }
+  ]);
+  assert.equal(lb.healthy, true);
+  assert.equal(lb.detail, "200 models=2");
+});
+
 test("checkLb marks errors, bad statuses, and timeouts unhealthy", async () => {
   const readFile = () => { throw new Error("ENOENT"); };
   const bad = await checkLb(config(), { fetchImpl: async () => fakeResponse(503), readFile, now: NOW });

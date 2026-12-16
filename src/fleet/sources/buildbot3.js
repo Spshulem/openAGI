@@ -318,12 +318,27 @@ export async function checkLb(config, {
   const base = String(config.lbUrl ?? "").trim().replace(/\/+$/, "");
   if (!base) return { healthy: null, detail: "not configured", watchLine: null, checkedAt: toIso(now) };
   const url = `${base}/health`;
+  const headers = config?.lbApiKey ? { Authorization: `Bearer ${config.lbApiKey}` } : undefined;
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(new Error("timed out")), timeoutMs);
   let healthy;
   let detail;
   try {
-    const response = await fetchImpl(url, { method: "GET", signal: controller.signal });
+    let response = await fetchImpl(url, { method: "GET", signal: controller.signal, ...(headers ? { headers } : {}) });
+    // cli-proxy-api does not expose codex-lb's legacy /health route. Its
+    // authenticated model catalog is the equivalent liveness/readiness
+    // signal and also proves that the supervisor can see current models.
+    if (response.status === 404) {
+      const catalogUrl = `${base}/v1/models`;
+      response = await fetchImpl(catalogUrl, { method: "GET", signal: controller.signal, ...(headers ? { headers } : {}) });
+      const catalog = response.ok ? await response.json().catch(() => null) : null;
+      healthy = response.ok && Array.isArray(catalog?.data) && catalog.data.length > 0;
+      const version = response.headers?.get?.("x-app-version");
+      detail = healthy
+        ? `${response.status} models=${catalog.data.length}${version ? ` v${clampText(version, 20)}` : ""}`
+        : `HTTP ${response.status}`;
+      return { healthy, detail, watchLine: lastWatchLine(config, readFile), checkedAt: toIso(now) };
+    }
     const version = response.headers?.get?.("x-app-version");
     healthy = Boolean(response.ok);
     detail = response.ok ? `${response.status}${version ? ` v${clampText(version, 20)}` : ""}` : `HTTP ${response.status}`;
