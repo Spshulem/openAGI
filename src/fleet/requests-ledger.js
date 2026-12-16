@@ -10,7 +10,7 @@
 
 import path from "node:path";
 import { ensureDir, readJsonFile, writeJsonAtomic } from "../file-utils.js";
-import { clampText, parsePrRef, prUrlForRef, redactSecrets, shortHash } from "./contracts.js";
+import { clampText, parsePrRef, prUrlForRef, redactSecrets, requiresRecordingProof, shortHash } from "./contracts.js";
 import { DEFAULT_PROJECT_ALIASES, normalizeProjectAlias } from "./project-normalize.js";
 import { inferSessionTheme } from "./themes.js";
 import { directiveReason } from "./owner-directives.js";
@@ -800,6 +800,20 @@ function scopeWords(text) {
   return distinctiveWords(withoutLinks).filter(word => !["verified", "confirm", "validate", "complete", "already"].includes(word));
 }
 
+// Text can describe an upload, but cannot prove what a reviewer received.
+// Require an explicitly verified matching goal or an owner disposition.
+function requiresArtifactReceipt(scope) {
+  const clauses = String(scope ?? "").split(/\r?\n|(?<=[.!?])\s+|;\s*/);
+  return requiresRecordingProof(scope) || clauses.some(clause => {
+    const text = clause.trim();
+    return text && !/^(?:do not|don't|don’t|never|no|without)\b/i.test(text)
+      && (
+        /\b(?:upload|submit|resubmit|publish|post|ship|deliver|host|share)\b[^\n.!?]{0,100}\b(?:demo|video|recording|artifact|file|asset|app|application|build|release|store|marketplace|listing|screenshot|screenshots|link|url|document|bundle|package)\b/i.test(text)
+        || /\b(?:upload|submit|resubmit|publish|post|ship|deliver|host|share)\b\s+(?:it|this|that|the|a|an|my|our|new|updated)\b/i.test(text)
+      );
+  });
+}
+
 function completionEvidenceCoversScope(scope, reply) {
   const evidence = new Set(scopeWords(reply));
   return scope.split(/\r?\n/).filter(line => line.trim() && !SCOPE_CORRECTION_RE.test(line.trim())).every(line => {
@@ -1028,6 +1042,7 @@ function findAssistantReplyForUserIdx(rawList, userIdx, usedReplyIndices = null)
   const msg = rawList[userIdx];
   const msgId = msg?.id ?? null;
   const msgReqId = msg?.requestId ?? msg?.metadata?.requestId ?? null;
+  const conversationKey = messageConversationKey(msg);
   const replyParts = [];
   let replyAt = null;
 
@@ -1036,6 +1051,7 @@ function findAssistantReplyForUserIdx(rawList, userIdx, usedReplyIndices = null)
     for (let k = userIdx + 1; k < Math.min(rawList.length, userIdx + 12); k += 1) {
       const cand = rawList[k];
       if (!cand || cand.role !== "assistant") continue;
+      if (messageConversationKey(cand) !== conversationKey) continue;
       const replyTo = cand.metadata?.replyToMessageId ?? cand.metadata?.inReplyTo ?? cand.replyToMessageId ?? null;
       const candReqId = cand.requestId ?? cand.metadata?.requestId ?? null;
       const exactMatch = (msgId && replyTo && replyTo === msgId) || (msgReqId && candReqId && candReqId === msgReqId);
@@ -1057,6 +1073,7 @@ function findAssistantReplyForUserIdx(rawList, userIdx, usedReplyIndices = null)
       if (usedReplyIndices?.has(k)) continue;
       const cand = rawList[k];
       if (!cand || cand.role !== "assistant") continue;
+      if (messageConversationKey(cand) !== conversationKey) continue;
       const replyTo = cand.metadata?.replyToMessageId ?? cand.metadata?.inReplyTo ?? cand.replyToMessageId ?? null;
       if (replyTo && msgId && replyTo !== msgId) continue;
       const rText = messageText(cand);
@@ -1072,6 +1089,18 @@ function findAssistantReplyForUserIdx(rawList, userIdx, usedReplyIndices = null)
     replyText: replyParts.join("\n\n"),
     replyAt
   };
+}
+
+// Combined Supervisor intake contains the main conversation and native coding
+// chats. Confirmation and consolidation must remain inside their source chat.
+function messageConversationKey(message) {
+  return String(
+    message?.metadata?.chatId
+    ?? message?.metadata?.conversationId
+    ?? message?.conversationId
+    ?? message?.chatId
+    ?? "devices:supervisor:main"
+  );
 }
 
 function buildSuggestedActions({ stage, status, questionId, handoffConfirmed, summary, project, prRef, threadKey, deliveryUncertain = false, dispatchKnown = false }) {
@@ -1206,7 +1235,8 @@ function evaluateLifecycle({
   const affirmativeScope = scopeText.split(/\r?\n|;\s*|(?<=[.!?])\s+/)
     .filter(clause => !/^(?:for (?:both|all)(?: [^,:]+)?[:,]\s*)?(?:do not|don['’]t|never|no)\s+/i.test(clause.trim()))
     .join("\n");
-  const verifiedDirectly = replyConfirmsCompletion(effectiveReplyText)
+  const verifiedDirectly = !requiresArtifactReceipt(affirmativeScope)
+    && replyConfirmsCompletion(effectiveReplyText)
     && DIRECT_VERIFICATION_RE.test(effectiveReplyText)
     && DIRECT_RESULT_RE.test(effectiveReplyText)
     && completionEvidenceCoversScope(affirmativeScope, effectiveReplyText)
@@ -1283,6 +1313,10 @@ function evaluateLifecycle({
     stage = "moving_forward";
     status = "moving_forward";
     statusReason = "Linked PR merged — requested outcome still needs verification";
+  } else if (!handoffConfirmed && FAILED_HANDOFF_RE.test(effectiveReplyText)) {
+    stage = "moving_forward";
+    status = "retrying";
+    statusReason = clampText(`Handoff failed — needs retry after checking delivery. ${summarizeReply(effectiveReplyText)}`, 160);
   } else if (entry.ownerConfirmedAfter) {
     stage = "moving_forward";
     status = handoffConfirmed ? "moving_forward" : "retrying";
@@ -1364,6 +1398,7 @@ function findConsolidationTarget(itemB, livingThreads, overrideMap) {
   // Search newest-updated living threads first
   for (let i = livingThreads.length - 1; i >= 0; i -= 1) {
     const itemA = livingThreads[i];
+    if (itemA.conversationKey !== itemB.conversationKey) continue;
     // Independent asks from one source turn can never absorb one another.
     if (itemA.rootMessageId && itemA.rootMessageId === itemB.rootMessageId) continue;
     const bReplyTo = itemB._entry.replyToMessageId;
@@ -1567,6 +1602,7 @@ export function buildOwnerRequestsLedger({
       for (let cIdx = idx + 1; cIdx < rawList.length; cIdx += 1) {
         const later = rawList[cIdx];
         if (!later || later.role !== "user") continue;
+        if (messageConversationKey(later) !== messageConversationKey(msg)) continue;
         const laterText = messageText(later).trim();
         if (!laterText) continue;
         const laterIso = messageTimestampIso(later);
@@ -1631,7 +1667,8 @@ export function buildOwnerRequestsLedger({
       confirmationReplyText,
       confirmationReplyAt,
       attemptMessageIds: msgId ? [msgId] : [],
-      attempts: 1
+      attempts: 1,
+      conversationKey: messageConversationKey(msg)
     };
 
     const prev = paired[paired.length - 1];
@@ -1641,6 +1678,7 @@ export function buildOwnerRequestsLedger({
         ...entry,
         sourceMessageId: prev.sourceMessageId,
         createdAt: prev.createdAt,
+        conversationKey: prev.conversationKey,
         attemptMessageIds: [...prev.attemptMessageIds, ...entry.attemptMessageIds],
         attempts: prev.attempts + 1
       };
@@ -1751,6 +1789,7 @@ export function buildOwnerRequestsLedger({
     const threadTitle = matchedThread?.title ? clampText(redactSecrets(matchedThread.title), 120) : null;
 
     const matchedQuestion = openQuestions.find((q) => {
+      if (q.kind === "work-blocker") return Boolean(matchedActiveWork?.id && q.meta?.workId === matchedActiveWork.id && exactScopeMatches(entry.text, matchedActiveWork));
       if (threadKey && (q.threadKey === threadKey || (Array.isArray(q.threadKeys) && q.threadKeys.includes(threadKey)))) {
         return true;
       }
@@ -1856,6 +1895,7 @@ export function buildOwnerRequestsLedger({
       _explicitOwnerPrRef: prFromReq.prRef,
       _sourceThreadKey: sourceThreadKey,
       _replyNeedsOwner: replyNeedsOwner,
+      conversationKey: entry.conversationKey,
       _mergedIds: [...requestIds]
     };
   });
@@ -1871,6 +1911,7 @@ export function buildOwnerRequestsLedger({
     if (!cap?.id || liveIds.has(cap.id)) continue;
     const override = resolveBestOverride(ids, overrideMap);
     const legacyUnproven = ["auto_thread_done", "auto_superseded", "auto_verified_stale"].includes(cap.closedBy)
+      || (cap.closedBy === "auto_shipped" && requiresArtifactReceipt([cap.text, ...(cap.scopeTurns ?? []).map(t => t.text)].join("\n")))
       || (["auto_pr_merged", "auto_shipped", "auto_active_work"].includes(cap.closedBy) && !cap.scopeTurns);
     const changedAcceptance = cap.acceptanceEvidence?.kind === "verified_goal" && activeWorkItems.some(item =>
       item.id === cap.acceptanceEvidence.ref && (item.outcomeVerified !== true || (
@@ -1882,7 +1923,7 @@ export function buildOwnerRequestsLedger({
     if (!checkControl && !legacyUnproven && !changedAcceptance && cap.stage === "done" && (toMs(cap.updatedAt) ?? 0) < cutoffMs && (!override || ["done", "dismissed"].includes(override.status))) continue;
     for (const child of ids) recoveredChildIds.add(child);
     const scopeTurns = cap.scopeTurns?.length ? cap.scopeTurns : [{ id: cap.id, text: cap.text ?? cap.summary ?? "", at: cap.createdAt }];
-    const entry = { text: scopeTurns.at(-1)?.text ?? "", createdAt: cap.scopeUpdatedAt ?? cap.createdAt, replyText: cap.lastReply ?? "", ownerConfirmedAfter: cap.ownerConfirmedAfter === true, isSplit: cap.isSplit === true };
+    const entry = { text: scopeTurns.at(-1)?.text ?? "", createdAt: cap.scopeUpdatedAt ?? cap.createdAt, replyText: cap.lastReply ?? "", ownerConfirmedAfter: cap.ownerConfirmedAfter === true, isSplit: cap.isSplit === true, conversationKey: cap.conversationKey ?? "devices:supervisor:main" };
     const matchedThread = cap.threadKey ? threadsByKey.get(cap.threadKey) ?? null : null;
     const matchedActiveWork = activeWorkItems.find(item => exactScopeMatches(scopeTurns.at(-1)?.text, item)) ?? null;
     const currentWatch = followThroughWatches.filter(watch => watch?.threadKey && watch.originMessageId
@@ -1892,6 +1933,7 @@ export function buildOwnerRequestsLedger({
     const receiptKeys = new Set([...(cap.deliveryThreads ?? []), ...currentWatch.map(watch => watch.threadKey)]);
     const sourceThreadKey = receiptKeys.size === 1 ? [...receiptKeys][0] : (cap.matchQuality === "receipt" ? cap.threadKey : null);
     const questionId = openQuestions.find(q => q.id === cap.questionId
+      || (matchedActiveWork?.id && q.kind === "work-blocker" && q.meta?.workId === matchedActiveWork.id)
       || (sourceThreadKey && q.threadKey === sourceThreadKey))?.id ?? null;
     const refresh = checkControl || override || cap.stage !== "done" || legacyUnproven || changedAcceptance;
     const lifecycle = refresh ? evaluateLifecycle({
@@ -1930,6 +1972,7 @@ export function buildOwnerRequestsLedger({
       _matchedThread: matchedThread, _matchedActiveWork: matchedActiveWork,
       _matchQuality: sourceThreadKey ? "receipt" : cap.matchQuality ?? null, _mergedIds: [...ids],
       _sourceThreadKey: sourceThreadKey,
+      conversationKey: entry.conversationKey,
       _explicitOwnerPrRef: cap.explicitOwnerPrRef ?? null
     });
   }
@@ -2088,6 +2131,7 @@ export function buildOwnerRequestsLedger({
     }
     targetA._entry = itemB._entry;
     targetA._replyNeedsOwner = itemB._replyNeedsOwner;
+    targetA.conversationKey = itemB.conversationKey;
   }
 
   // Strip internal fields and build final suggestedActions
@@ -2323,7 +2367,7 @@ export class RequestsLedgerStore {
 
   // Fill only missing receipts. No dispatch, approvals or outcome inference
   // from old assistant prose. Never resurrect a dismissed or merged child.
-  recoverOwnerHistory(messages, { now = Date.now(), ownerDirective = null } = {}) {
+  recoverOwnerHistory(messages, { now = Date.now(), ownerDirective = null, windowDays = 90 } = {}) {
     const { captured, overrides, retired = [] } = this._read();
     const known = new Set([...Object.keys(overrides), ...retired]);
     const sources = new Set();
@@ -2382,7 +2426,7 @@ export class RequestsLedgerStore {
         && (adjacent.has(row.id) || parentIds.some(id => hasSourceMessage(row, id)))));
     const missing = [];
     buildOwnerRequestsLedger({
-      messages: pending, captured: related, retryParents, now, ownerDirective, windowDays: 30,
+      messages: pending, captured: related, retryParents, now, ownerDirective, windowDays,
       recordCaptured: rows => {
         // The display page is bounded; persistence needs every derived row.
         for (const item of rows) {

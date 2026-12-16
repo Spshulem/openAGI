@@ -10,6 +10,8 @@
 // It never edits config. Each suggestion reaches the owner once (outreach),
 // and the latest result is cached for the model settings screen.
 
+import { providerTransport } from "./provider-transport.js";
+import { inferProviderFamilyFromModel } from "./fleet/proxy-health.js";
 import fs from "node:fs";
 import path from "node:path";
 import { writeJsonAtomic, readJsonFile } from "./file-utils.js";
@@ -128,13 +130,13 @@ export function configuredModels(env = process.env) {
     const value = String(env[key] ?? "").trim() || fallback;
     if (value) out.push({ provider, key, model: value, explicit: Boolean(String(env[key] ?? "").trim()) });
   };
-  if (env.OPENAI_API_KEY) {
+  if (providerTransport("openai", env).apiKey) {
     add("openai", "OPENAI_MODEL", DEFAULT_OPENAI_MODEL);
     add("openai", "OPENAI_MODEL_MINI");
     add("openai", "OPENAI_MODEL_NANO");
     for (const key of Object.keys(env).filter((k) => k.startsWith("OPENAI_MODEL_TASK_")).sort()) add("openai", key);
   }
-  if (env.ANTHROPIC_API_KEY) {
+  if (providerTransport("anthropic", env).apiKey) {
     add("anthropic", "ANTHROPIC_MODEL", DEFAULT_ANTHROPIC_MODEL);
     add("anthropic", "ANTHROPIC_MODEL_MINI");
     add("anthropic", "ANTHROPIC_MODEL_NANO");
@@ -182,28 +184,30 @@ export function suggestModelUpgrades({ configured = [], available = {}, env = pr
   return suggestions;
 }
 
-const CATALOGS = {
-  openai: { keyEnv: "OPENAI_API_KEY", url: (env) => `${String(env.OPENAI_BASE_URL || "https://api.openai.com/v1").replace(/\/+$/, "")}/models`,
-    headers: (key) => ({ authorization: `Bearer ${key}` }) },
-  anthropic: { keyEnv: "ANTHROPIC_API_KEY", url: (env) => `${String(env.ANTHROPIC_BASE_URL || "https://api.anthropic.com/v1").replace(/\/+$/, "")}/models?limit=1000`,
-    headers: (key) => ({ "x-api-key": key, "anthropic-version": "2023-06-01" }) }
-};
-
 export async function fetchAvailableModels(provider, { env = process.env, fetchImpl = globalThis.fetch, timeoutMs = 15_000 } = {}) {
-  const spec = CATALOGS[provider];
-  const key = env[spec.keyEnv];
+  const { baseUrl, apiKey: key, proxy } = providerTransport(provider, env);
+  const bearer = proxy || provider === "openai";
+  const url = baseUrl + (bearer ? "/models" : "/models?limit=1000");
+  const headers = bearer ? { authorization: 'Bearer ' + key } : { "x-api-key": key, "anthropic-version": "2023-06-01" };
   if (!key) return { ok: false, error: "not configured" };
   // Same guard as inference: an OpenRouter key aimed at api.openai.com fails
   // here, before the credential leaves the machine.
   if (provider === "openai") {
-    try { validateOpenAIKey(key, env.OPENAI_BASE_URL); } catch (error) { return { ok: false, error: error.message }; }
+    try { validateOpenAIKey(key, baseUrl); } catch (error) { return { ok: false, error: error.message }; }
   }
   try {
-    const response = await fetchImpl(spec.url(env), { method: "GET", headers: { accept: "application/json", ...spec.headers(key) }, signal: AbortSignal.timeout(timeoutMs) });
+    const response = await fetchImpl(url, { method: "GET", redirect: "error", headers: { accept: "application/json", ...headers }, signal: AbortSignal.timeout(timeoutMs) });
     if (!response.ok) return { ok: false, error: `HTTP ${response.status}` };
     const json = await response.json();
-    const ids = (Array.isArray(json?.data) ? json.data : []).map((m) => m?.id).filter((id) => typeof id === "string");
-    return ids.length ? { ok: true, ids } : { ok: false, error: "empty model list" };
+    const rows = Array.isArray(json?.data) ? json.data : Array.isArray(json?.models) ? json.models : [];
+    const ids = new Set();
+    for (const row of rows) {
+      const id = (typeof row === "string" ? row : row?.id);
+      if (typeof id !== "string" || !/^[a-z0-9][a-z0-9._:/-]{0,119}$/i.test(id)) continue;
+      if (proxy && inferProviderFamilyFromModel(id, row?.owned_by ?? row?.provider) !== (provider === "openai" ? "codex" : "claude")) continue;
+      ids.add(id);
+    }
+    return ids.size ? { ok: true, ids: [...ids] } : { ok: false, error: "empty model list" };
   } catch (error) {
     return { ok: false, error: String(error?.message ?? error).slice(0, 160) };
   }

@@ -41,6 +41,36 @@ function fixture(t) {
   return dir;
 }
 
+test("a fresh observer cannot certify coverage after losing its request ledger and watches", t => {
+  const dir = fixture(t);
+  write(dir, "fleet-watchdog/supervisor.json", { version: 1, startedAt: age(HOUR), observedAt: age(MIN) });
+  const rows = ["held", "stopped", "muted", "watch", "owned", "merged", "provider", "idle"].map(name => ({
+    key: "codex:" + name, state: name === "provider" ? "infra-blocked" : name === "idle" ? "idle-no-pr" : "stopped",
+    title: "private title", pr: name === "merged" ? { state: "MERGED" } : null
+  }));
+  write(dir, "fleet/state.json", { version: 1, snapshot: snapshot(now, rows, { mode: "observe" }),
+    muted: { "codex:muted": at(now + HOUR) }, followThroughWatches: [{ threadKey: "codex:watch", status: "watching" }] });
+  write(dir, "fleet/active-work.json", { items: [
+    { owner: { threadKey: "codex:owned" }, state: "blocked", nextCheckAt: at(now + HOUR) }
+  ], rechecks: [] });
+  write(dir, "fleet/goal-contracts.json", { contracts: { "codex:stopped": { ownerStoppedContinuation: true } } });
+  write(dir, "fleet/owner-directives.json", { rows: [
+    { kind: "quiet", at: now, source: "receipt", scope: { type: "thread", key: "codex:held" } }
+  ] });
+  const { report, recovery } = collectAccountability(dir, { now });
+  assert.equal(report.scan.snapshot.status, "fresh");
+  assert.equal(report.status, "attention");
+  assert.equal(recovery, null);
+  assert.deepEqual(report.coverage, { mode: "observe", stopped: 3, infrastructure: 1, withoutFollowUp: 2,
+    mergedWithoutFollowUp: 1, projectsWithGoals: 0, capturedRequests: 0 });
+  assert.ok(report.findings.includes("interruptedWithoutFollowUp"));
+  assert.ok(report.findings.includes("noOwnerRequestsObserved"));
+  assert.ok(!collectAccountability(dir, { now, scope: "fleet" }).report.findings.includes("noOwnerRequestsObserved"));
+  assert.doesNotMatch(JSON.stringify(report), /private title|codex:held|codex:merged/);
+  write(dir, "fleet/state.json", { version: 1, snapshot: snapshot() });
+  assert.equal(collectAccountability(dir, { now }).report.status, "healthy");
+});
+
 test("missed work checks are visible even with a fresh scan, no one-shot rechecks and a running owner", t => {
   const dir = fixture(t);
   const base = { state: "active", nextCheckAt: age(HOUR), lastEvaluatedAt: age(3 * HOUR),

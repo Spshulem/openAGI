@@ -27,6 +27,8 @@ test("a PR targeting another open PR tracks the parent even without a child comm
     ...pr, repository, parentBranch: { associatedPullRequests: { nodes } }, ...extra
   }, config());
   const child = read([parent]);
+  assert.equal(child.defaultBranch, "main");
+  assert.notEqual(child.fingerprint, read([parent], { repository: { ...repository, defaultBranchRef: { name: "release" } } }).fingerprint);
   assert.equal(child.stackParent, BBAPP + "#6877");
   assert.notEqual(child.fingerprint, read([]).fingerprint);
   assert.notEqual(child.fingerprint, read([], { baseRefName: "main" }).fingerprint);

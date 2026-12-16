@@ -168,6 +168,12 @@ export function readOrCreateIdentity(dataDir = resolveDataDir()) {
   return identity;
 }
 
+function workerOnlyError(code, message) {
+  const error = new Error(message);
+  error.code = code;
+  return error;
+}
+
 export class NodeRegistry {
   constructor({ dir } = {}) {
     this.dir = dir ?? path.join(resolveDataDir(), "nodes");
@@ -199,7 +205,8 @@ export class NodeRegistry {
   }
 
   enroll(nodeId, token, {
-    now = Date.now(), platform = null, name = null, capabilities = [], ownerProxyToken = null, enrolledVia = null
+    now = Date.now(), platform = null, name = null, capabilities = [], ownerProxyToken = null, enrolledVia = null,
+    workerOnly = false
   } = {}) {
     if (typeof nodeId !== "string" || !/^[a-zA-Z0-9:_-]{1,240}$/.test(nodeId)) {
       throw new Error("nodeId is required and malformed");
@@ -214,6 +221,12 @@ export class NodeRegistry {
         || !/^[a-zA-Z0-9_-]{43}$/.test(ownerProxyToken) || ownerProxyToken === token)) {
       throw new Error("ownerProxyToken must be a distinct 32-byte base64url credential");
     }
+    // A worker-only computer was paired without owner authority. Its
+    // enrollment never carries an owner-proxy grant, and it cannot be
+    // converted in place either way: revoke it and pair again.
+    if (workerOnly === true && ownerProxyToken !== null) {
+      throw workerOnlyError("WORKER_ONLY_NODE", "a worker-only node cannot hold an owner-proxy credential");
+    }
     // Granted only by the owner-authenticated enrollment endpoint. The
     // operational worker token can never mint or substitute for this grant.
     const proxyGrant = ownerProxyToken === null ? {} : {
@@ -226,6 +239,14 @@ export class NodeRegistry {
       const actual = Buffer.from(tokenHash, "hex");
       const expected = Buffer.from(existing.tokenHash ?? "", "hex");
       if (actual.length === expected.length && crypto.timingSafeEqual(actual, expected)) {
+        if (existing.workerOnly === true && ownerProxyToken !== null) {
+          throw workerOnlyError("WORKER_ONLY_NODE",
+            "this node is paired worker-only; remove it and pair it again to grant owner access");
+        }
+        if (workerOnly === true && existing.workerOnly !== true) {
+          throw workerOnlyError("WORKER_ONLY_CONVERSION",
+            "this node already has a full pairing; remove it before pairing it worker-only");
+        }
         if (ownerProxyToken !== null) {
           Object.assign(existing, proxyGrant);
           writeJsonAtomic(this.storePath, store);
@@ -249,7 +270,8 @@ export class NodeRegistry {
       ...(normalizedPlatform ? { platform: normalizedPlatform } : {}),
       ...(normalizedName ? { name: normalizedName } : {}),
       ...(normalizedPlatform ? { capabilities: sanitizeNodeCapabilities(capabilities) } : {}),
-      ...(typeof enrolledVia === "string" && /^[a-zA-Z0-9:_-]{1,240}$/.test(enrolledVia) ? { enrolledVia } : {})
+      ...(typeof enrolledVia === "string" && /^[a-zA-Z0-9:_-]{1,240}$/.test(enrolledVia) ? { enrolledVia } : {}),
+      ...(workerOnly === true ? { workerOnly: true } : {})
     };
     writeJsonAtomic(this.storePath, store);
     return { created: true };
@@ -290,7 +312,7 @@ export class NodeRegistry {
     if (typeof nodeId !== "string" || !nodeId) return null;
     const store = this._read();
     const credential = store.credentials[nodeId];
-    if (!credential) return null;
+    if (!credential || credential.workerOnly === true) return null;
     const ownerProxyToken = crypto.randomBytes(32).toString("base64url");
     credential.ownerProxyTokenHash = crypto.createHash("sha256").update(ownerProxyToken, "utf8").digest("hex");
     writeJsonAtomic(this.storePath, store);

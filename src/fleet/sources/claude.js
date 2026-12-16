@@ -1,3 +1,4 @@
+import { scheduledRunLabel } from "../../scheduled-message.js";
 // Claude Code threads from transcript tails (~/.claude/projects/<slug>/<id>.jsonl)
 // plus the live peer registry (~/.claude/sessions/<pid>.json). Read-only.
 // Conductor sessions also write transcripts here; mergeThreads folds them
@@ -106,7 +107,7 @@ export function readLivePeers(config, { isPidAlive = defaultIsPidAlive } = {}) {
 }
 
 // Stat every transcript first so only recent files are tail-read.
-function recentTranscripts(projectsDir, cutoffMs) {
+function recentTranscripts(projectsDir, cutoffMs, only = null) {
   const byId = new Map();
   let dirs = [];
   try {
@@ -123,11 +124,12 @@ function recentTranscripts(projectsDir, cutoffMs) {
     try { entries = fs.readdirSync(dirPath, { withFileTypes: true }); } catch { continue; }
     for (const entry of entries) {
       if (!entry.isFile() || !entry.name.endsWith(".jsonl")) continue;
+      const id = entry.name.slice(0, -".jsonl".length);
+      if (only && !only.has(id)) continue;
       const file = path.join(dirPath, entry.name);
       let mtimeMs;
       try { mtimeMs = fs.statSync(file).mtimeMs; } catch { continue; }
       if (mtimeMs < cutoffMs) continue;
-      const id = entry.name.slice(0, -".jsonl".length);
       // A relocated session can leave a copy under an older slug; keep the newest.
       const current = byId.get(id);
       if (!current || current.mtimeMs < mtimeMs) byId.set(id, { id, file, mtimeMs });
@@ -144,6 +146,7 @@ function blockText(content) {
 }
 
 export function isOwnerText(row, text) {
+  if (scheduledRunLabel(text)) return false;
   if (NON_OWNER_ORIGINS.has(row.origin?.kind)) return false;
   if (NON_OWNER_TURNS.has(row.turnOrigin)) return false;
   if (row.promptSource === "system") return false;
@@ -444,18 +447,20 @@ function buildThread({ id, file, mtimeMs }, summary, { config, now, peers }) {
 
 export async function listClaudeThreads(config, options = {}) {
   if (!config?.paths?.claudeHome) return [];
+  const only = Array.isArray(options.only) ? new Set(options.only) : null;
+  if (only?.size === 0) return [];
   const { now = Date.now(), isPidAlive = defaultIsPidAlive, tailBytes = DEFAULT_TAIL_BYTES } = options;
   const cutoff = now - config.lookbackHours * 3_600_000;
   // Excluded transcripts (tmp, relay, too short) do not count toward the
   // cap, so keep reading until enough in-scope threads are found.
-  const files = recentTranscripts(path.join(config.paths.claudeHome, "projects"), cutoff)
+  const files = recentTranscripts(path.join(config.paths.claudeHome, "projects"), cutoff, only)
     .sort((a, b) => b.mtimeMs - a.mtimeMs || a.id.localeCompare(b.id));
   if (!files.length) return [];
   const peers = options.peers ?? readLivePeers(config, { isPidAlive });
   const threads = [];
   let inScope = 0;
   for (const entry of files) {
-    if (inScope >= config.limits.maxThreads) break;
+    if (!only && inScope >= config.limits.maxThreads) break;
     try {
       const summary = summarizeTranscript(parseJsonLines(readTail(entry.file, tailBytes)));
       summary.firstUserText = firstPromptOf(entry, summary, tailBytes, options.firstPrompts ?? firstPrompts);

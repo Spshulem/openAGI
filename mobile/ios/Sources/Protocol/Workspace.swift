@@ -18,6 +18,9 @@ public struct ModelSettings: Decodable, Sendable, Equatable {
     public struct KeyProvider: Decodable, Sendable, Equatable {
         public let configured: Bool
         public let model: String?
+        public var source: String? = nil
+        public var models: [String]? = nil
+        public var issue: String? = nil
     }
     public struct OnDevice: Decodable, Sendable, Equatable {
         public let available: Bool
@@ -28,12 +31,44 @@ public struct ModelSettings: Decodable, Sendable, Equatable {
         public let email: String?
     }
     public struct CliProvider: Decodable, Sendable, Equatable {
+        public struct Choice: Decodable, Sendable, Equatable, Identifiable {
+            public let id: String
+            public let label: String?
+        }
         public let available: Bool
         public let model: String?
+        public let models: [Choice]
 
         public init(available: Bool, model: String? = nil) {
             self.available = available
             self.model = model
+            models = []
+        }
+
+        private enum CodingKeys: CodingKey { case available, model, models }
+
+        public init(from decoder: Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            available = c.lenient(Bool.self, .available) ?? false
+            model = c.lenient(String.self, .model)
+            models = c.lenientList(Choice.self, .models)
+        }
+
+        // Preserve a manual pin with an older hub but never mix proxy-only
+        // models into the subscription choices.
+        public func choices(defaultID: String, defaultLabel: String) -> [Choice] {
+            guard available else { return [] }
+            var seen = Set<String>()
+            var result: [Choice] = []
+            func add(_ raw: String?, label: String?) {
+                guard let id = raw?.trimmingCharacters(in: .whitespacesAndNewlines),
+                      !id.isEmpty, seen.insert(id).inserted else { return }
+                result.append(Choice(id: id, label: label))
+            }
+            add(defaultID, label: defaultLabel)
+            for choice in models { add(choice.id, label: choice.label) }
+            add(model, label: nil)
+            return result
         }
     }
     public struct Providers: Decodable, Sendable, Equatable {
@@ -43,6 +78,7 @@ public struct ModelSettings: Decodable, Sendable, Equatable {
         public let chatgpt: ChatGPT?
         public let claudeCli: CliProvider?
         public let codexCli: CliProvider?
+        public var antigravityCli: CliProvider? = nil
 
         public init(anthropic: KeyProvider, openai: KeyProvider, onDevice: OnDevice? = nil,
                     chatgpt: ChatGPT? = nil, claudeCli: CliProvider? = nil, codexCli: CliProvider? = nil) {
@@ -107,6 +143,13 @@ public enum LiveModelCatalog {
         return status?.providers.first { $0.id.caseInsensitiveCompare(poolID) == .orderedSame }
     }
 
+    // An explicit (even empty) hub catalog wins over a different fleet
+    // computer's list. Only older hubs need the fleet fallback.
+    public static func choices(_ account: ModelSettings.KeyProvider?, in status: LoadBalancerStatus?, pool: String) -> [String] {
+        var seen = Set<String>()
+        return (account?.models ?? models(in: status, for: pool)).filter { !$0.isEmpty && seen.insert($0).inserted }
+    }
+
     public static func label(for model: String) -> String {
         let id = model.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !id.isEmpty else { return "Model" }
@@ -137,12 +180,12 @@ public enum LiveModelCatalog {
     // models use the Anthropic-compatible proxy. Antigravity has no equivalent
     // settings route yet, so it remains visible as fleet-only until a direct
     // transport is available.
-    public static func settingsUpdate(for model: String, pool: String) -> ModelSettingsUpdate? {
+    public static func settingsUpdate(for model: String, pool: String, source: String? = nil) -> ModelSettingsUpdate? {
         let model = model.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !model.isEmpty else { return nil }
         switch pool.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
-        case "claude": return ModelSettingsUpdate(preference: "anthropic", anthropicModel: model)
-        case "codex": return ModelSettingsUpdate(preference: "openai", openaiModel: model)
+        case "claude": return ModelSettingsUpdate(preference: "anthropic", modelSource: source, anthropicModel: model)
+        case "codex": return ModelSettingsUpdate(preference: "openai", modelSource: source, openaiModel: model)
         default: return nil
         }
     }
@@ -161,6 +204,19 @@ public enum LiveModelCatalog {
 }
 
 public struct ModelSettingsUpdate: Encodable, Sendable, Equatable {
+    // A successful HTTP response alone doesn't establish that a model switch took.
+    // CLI aliases are saved as aliases even when the active runtime reports a resolved name.
+    public func unconfirmedSelection(in saved: ModelSettings) -> String? {
+        switch preference {
+        case "codex-cli": return codexCliModel == saved.providers.codexCli?.model ? nil : codexCliModel
+        case "claude-cli": return claudeCliModel == saved.providers.claudeCli?.model ? nil : claudeCliModel
+        case "openai": return openaiModel == saved.active.model ? nil : openaiModel
+        case "anthropic": return anthropicModel == saved.active.model ? nil : anthropicModel
+        default: return nil
+        }
+    }
+
+    public var modelSource: String?
     public var preference: String?
     public var anthropicKey: String?
     public var openaiKey: String?
@@ -172,11 +228,12 @@ public struct ModelSettingsUpdate: Encodable, Sendable, Equatable {
     public var wordOfModel: Bool?
     public var clear: [String]?
 
-    public init(preference: String? = nil, anthropicKey: String? = nil, openaiKey: String? = nil,
+    public init(preference: String? = nil, modelSource: String? = nil, anthropicKey: String? = nil, openaiKey: String? = nil,
                 anthropicModel: String? = nil, openaiModel: String? = nil,
                 claudeCliModel: String? = nil, codexCliModel: String? = nil,
                 apiFallback: String? = nil, wordOfModel: Bool? = nil, clear: [String]? = nil) {
         self.preference = preference
+        self.modelSource = modelSource
         self.anthropicKey = anthropicKey
         self.openaiKey = openaiKey
         self.anthropicModel = anthropicModel
@@ -276,5 +333,20 @@ public enum SkillName {
         let lowered = text.lowercased().map { $0.isLetter || $0.isNumber ? String($0) : "-" }.joined()
         let collapsed = lowered.split(separator: "-", omittingEmptySubsequences: true).joined(separator: "-")
         return String(collapsed.prefix(63))
+    }
+}
+
+// Older hubs return the full scheduler envelope as a user message.
+// Keep its original text for history and copy; only abbreviate the view.
+enum ScheduledMessageDisplay {
+    private static let header = try? NSRegularExpression(
+        pattern: #"^\s*(?:<paseo-system\b[^>]*>\s*)?(?:Schedule "([^"\r\n]{1,256})" fired \(id=[\w-]+, run=[\w-]+\)\.(?=\s|$)|\[Scheduled run "([^"\r\n]{1,256})", [^\r\n]*\. Now: [^\r\n]*Do the task now and reply with the result\.\])"#
+    )
+
+    static func label(_ raw: String) -> String? {
+        let start = String(raw.prefix(1024)) as NSString
+        guard let m = header?.firstMatch(in: start as String, range: NSRange(location: 0, length: start.length)) else { return nil }
+        let name = start.substring(with: m.range(at: m.range(at: 1).location == NSNotFound ? 2 : 1))
+        return "Scheduled run · " + (name.count > 80 ? String(name.prefix(79)) + "…" : name)
     }
 }

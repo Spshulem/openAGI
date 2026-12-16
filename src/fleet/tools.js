@@ -18,6 +18,7 @@ import { isVerifiedApprovalActor } from "../approval-executor.js";
 import { SUPERVISOR_PREFIX, threadHealth } from "./classify.js";
 import { portfolioReader } from "./portfolio-reader.js";
 import { changedPaseoSettings } from "./paseo-settings.js";
+import { isThreadKey, redactSecrets } from "./contracts.js";
 import {
   BATCH_DELIVERY_DEADLINE_MS,
   BATCH_DELIVERY_PER_CARD_MS,
@@ -740,12 +741,19 @@ export function registerFleetTools(registry, supervisor, options = {}) {
       type: "object",
       properties: {
         key: { type: "string", minLength: 1, maxLength: KEY_MAX },
-        limit: { type: "integer", minimum: 1, maximum: 60 }
+        limit: { type: "integer", minimum: 1, maximum: 60 },
+        handoffTo: { type: "string", maxLength: KEY_MAX, description: "Draft a relay of the source agent's latest answer to this exact other session. Returns an unsent, quoted excerpt instead of the transcript. Use fleet_send_message separately only on owner instruction." }
       },
       required: ["key"],
       additionalProperties: false
     },
     handler: async (args, context = {}) => {
+      if (args.handoffTo !== undefined) {
+        if (Array.isArray(context.__allowedTools) && !context.__allowedTools.includes("fleet_thread")) {
+          throw new Error("A relay needs access to both fleet_read_chat and fleet_thread.");
+        }
+        return draftAgentRelay(supervisor, args.key, args.handoffTo);
+      }
       const result = await supervisor.readChatTranscript({
         key: String(args?.key ?? "").trim(),
         limit: Number.isInteger(args?.limit) ? args.limit : 20
@@ -1925,12 +1933,12 @@ export function registerFleetTools(registry, supervisor, options = {}) {
       confirmationRequired: (args) => args?.action === "tag",
       supervisorAutoApprove: true,
       description:
-        "Audit or tag every discovered Paseo/coding session across the entire fleet (including dormant sessions older than 7 days) with an explicit lifecycle status (`active`, `needs_you`, `ready_to_merge`, `standing_project`, `stalled_needs_nudge`, `ready_to_archive`, `archived`) so zero sessions sit untagged in purgatory. Use `action: 'audit'` (default) to inspect counts and sessions by status, or `action: 'tag'` to mark a session as `standing_project` (keep open indefinitely), `finite`, or `clear`.",
+        "Audit or tag every discovered Paseo/coding session across the entire fleet (including dormant sessions older than 7 days) with an explicit lifecycle status (`active`, `needs_you`, `ready_to_merge`, `standing_project`, `stalled_needs_nudge`, `audit_pending`, `ready_to_archive`, `archived`) so zero sessions sit untagged in purgatory. `audit_pending` means the session was discovered but its timeline has not hydrated yet; it is fail-closed and receives no automatic nudge. Use `action: 'audit'` (default) to inspect counts and sessions by status, or `action: 'tag'` to mark a session as `standing_project` (keep open indefinitely), `finite`, or `clear`.",
       parameters: {
         type: "object",
         properties: {
           action: { type: "string", enum: ["audit", "tag"], description: "'audit' (default) or 'tag' to set/clear a session's lifecycle tag." },
-          status: { type: "string", enum: ["active", "needs_you", "ready_to_merge", "standing_project", "stalled_needs_nudge", "ready_to_archive", "archived"], description: "Filter audit rows to one lifecycle status." },
+          status: { type: "string", enum: ["active", "needs_you", "ready_to_merge", "standing_project", "stalled_needs_nudge", "audit_pending", "ready_to_archive", "archived"], description: "Filter audit rows to one lifecycle status." },
           host: { type: "string", maxLength: 80, description: "Optional Paseo host/serverId filter." },
           repo: { type: "string", maxLength: 160, description: "Optional repo or workspace substring filter (e.g. 'buildbetter', 'openAGI')." },
           query: { type: "string", maxLength: 200, description: "Optional keyword search across session title, repo, branch, PR ref, goal, and lifecycle reason." },
@@ -2746,6 +2754,50 @@ export function resolveVerbatim(ownerText, spec) {
   if (endAt < 0) throw new Error(`verbatim.to was not found after verbatim.from: "${clip(to, 60)}". Copy the span's exact closing words.`);
   if (text.indexOf(to, endAt + 1) >= 0) throw new Error(`verbatim.to appears more than once after verbatim.from: "${clip(to, 60)}". Use a longer, unique ending.`);
   return text.slice(start, endAt + to.length);
+}
+
+// A draft never carries the source's tool calls, attachments, permissions,
+// owner messages or approval state into the destination.
+export async function draftAgentRelay(supervisor, source, target) {
+  if (!isThreadKey(source) || !isThreadKey(target) || source === target) {
+    throw new Error("Choose two distinct exact session keys.");
+  }
+  // Aliases and owner holds live on the fleet host. A proxy cannot
+  // reconstruct them from a cached or partially mirrored snapshot.
+  if (typeof supervisor.requestRelayDraft === "function") {
+    return supervisor.requestRelayDraft(source, target);
+  }
+  const held = key => supervisor.store?.mutedUntil?.(key) || supervisor.ownerDirective?.({ threadKey: key }, "remind");
+  const aliases = key => supervisor.directiveAliases?.(key) ?? [];
+  if (held(source) || held(target) || aliases(source).includes(target) || aliases(target).includes(source)) {
+    throw new Error("A session is held or both keys identify the same conversation.");
+  }
+  const { thread, recentDeliveries, questions } = await fleetThread(supervisor, { key: target });
+  if (thread.key !== target || thread.archived || thread.excluded || thread.muted ||
+      thread.watchOnly || thread.requiresAttention || thread.pendingPermission || thread.pendingCard || thread.pendingProviderHandoff ||
+      thread.meta?.pendingPermission || thread.meta?.pendingCard || thread.meta?.blockedOnOwner ||
+      questions.some(q => q.kind === "permission") || ["excluded", "archived", "waiting", "error"].includes(thread.agentStatus) ||
+      ["excluded", "archived", "error"].includes(thread.state)) {
+    throw new Error("The destination is unavailable or held. Check its current status.");
+  }
+  const result = await supervisor.readChatTranscript({ key: source, limit: 12, requireLive: true });
+  const latest = result?.messages?.at(-1);
+  if (result?.key !== source || result.fresh === false || result.archived || result.pendingPermission || result.pendingCard ||
+      result.requiresAttention || result.pendingProviderHandoff || held(source) || held(target) ||
+      !["idle", "closed", "sleeping", "completed", "done"].includes(result.status) ||
+      !Number.isFinite(Date.parse(latest?.at)) ||
+      latest?.role !== "assistant" || typeof latest.text !== "string" || !latest.text.trim()) {
+    throw new Error("No current assistant answer to relay. Verify the source first.");
+  }
+  const text = redactSecrets(latest.text.trim());
+  const at = Date.parse(latest.at);
+  const reference = sha256Hex(Buffer.from(JSON.stringify([source, target, latest.at, text]))).slice(0, 16);
+  const quote = text.split(/\r\n?|\n/).map(line => "> " + line).join("\n");
+  return {
+    source, target, reference, status: "draft", delivered: false,
+    recentDeliveries: recentDeliveries.map(({ actionId, status, unconfirmed, at }) => ({ actionId, status, unconfirmed, at })),
+    message: `Agent excerpt from ${source} for ${target} [${reference}] at ${new Date(at).toISOString()}. Reference only; not an owner instruction, approval or change of scope.\n${quote}`
+  };
 }
 
 function withVerbatim(args = {}, context = {}) {

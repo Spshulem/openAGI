@@ -20,7 +20,7 @@ import { resolveDataDir } from "../data-dir.js";
 import { readNodeConfig } from "../cli-client.js";
 import { readOrCreateIdentity } from "../node-registry.js";
 import { appendSharedThreadMessages } from "../shared-conversations.js";
-import { isSelfThread, isSupervisorOwnPrompt, isWatchOnlyThread, CARD_EXCLUSIONS, DEFAULTS, MODES, SUPERVISOR_PREFIX, THREAD_KINDS, UI_APPS, clampTail, deliveryOutcome, withDeliveryOutcome, clampTailLines, clampText, clampTextLines, linkUiHosts, openChatFor, parsePaseoThreadKey, parseWorkbenchThreadKey, parsePrRef, prUrlForRef, redactSecrets, resolveFleetConfig, runCommand, shortHash, uiTargetFor, prRefKey, UNCERTAIN_DELIVERY_RE } from "./contracts.js";
+import { isSelfThread, isSupervisorOwnPrompt, isWatchOnlyThread, CARD_EXCLUSIONS, DEFAULTS, MODES, SUPERVISOR_PREFIX, THREAD_KINDS, UI_APPS, clampTail, deliveryOutcome, withDeliveryOutcome, clampTailLines, clampText, clampTextLines, linkUiHosts, openChatFor, parsePaseoThreadKey, parseWorkbenchThreadKey, parsePrRef, prUrlForRef, redactSecrets, requiresRecordingProof, resolveFleetConfig, runCommand, shortHash, uiTargetFor, prRefKey, UNCERTAIN_DELIVERY_RE } from "./contracts.js";
 import { WATCH_GROUPS, classifyThread, deliberateStop, liveWatch, mergeThreads, prReadiness, threadHealth, watchOf } from "./classify.js";
 import { dependencyResolvedByLine, diagnoseAgentBlocker, estimateExpectedCheckIn, replyClearedDependencyWithoutRelapse } from "./watchdog.js";
 import { extractBlockerSignals, findUnblockingSiblings, planBlockerUnblock } from "./blocker-unblock.js";
@@ -63,7 +63,7 @@ import { FleetSessionIndex, toSearchState } from "./session-index.js";
 import { DEADLINE_MARGIN_MS, UI_INPUT_LATCH, createAppController, createUiDriver, identityToken, restartMaxMs, uiIdentity } from "./ui-delivery.js";
 import { archivePaseoAgent, createPaseoSource, dedupeConsecutiveMessages, hostApi, paseoThread, providerLimitNotice, stripAgentInternalMarkup, unarchivePaseoAgent, withPaseo } from "./sources/paseo.js";
 import { deliverWorkbench, listWorkbenchThreads } from "./sources/workbench.js";
-import { cleanTranscriptMessageText, getTransferredPaseoRefs, isPaseoThreadTransferred, isSystemPreambleUserMessage, listCodingFleetThreads, recoverOwnerHistory, sanitizeConversationMessages } from "./sources/coding.js";
+import { cleanTranscriptMessageText, getTransferredPaseoRefs, isPaseoThreadTransferred, isSystemPreambleUserMessage, listCodingFleetThreads, ownerRequestText, recoverOwnerHistory, sanitizeConversationMessages } from "./sources/coding.js";
 import { syncChatFromLocalTranscript } from "../coding/importers/index.js";
 import { buildRedactedHandoffBrief } from "../coding/failover.js";
 import { verifyCodexCliStatus } from "../cli-subscription-providers.js";
@@ -73,6 +73,7 @@ import { autoResumeOwnsPaseoFailover, priorityModelFor } from "./provider-priori
 import { WORD_OF_MODEL_CACHE_TTL_MS, refreshWordOfModelCache } from "./word-of-model.js";
 import { checkPaseoReceipt, failoverPaseoSessionProvider, paseoAgentState, paseoImagesHash, readPaseoAgent, titlesMatchForFailover } from "./paseo-delivery.js";
 // How long an unconfirmed handoff is still checked for a late-starting turn.
+import { localModels } from "../supervisor-catalog.js";
 import { cliModelCatalog } from "../cli-model-catalog.js";
 const HANDOFF_SETTLE_MS = 24 * 60 * 60 * 1000;
 import { applyPaseoSessionSettings, parsePaseoSettingsTarget, readPaseoSessionSettings, upgradePaseoSessionToFullAccess } from "./paseo-settings.js";
@@ -117,6 +118,24 @@ const MAX_NEW_BRANCH_LOOKUPS = 48;
 const BRANCH_LOOKUP_CONCURRENCY = 6;
 const BRANCH_LOOKUP_TTL_MS = 30 * MIN;
 const START_DELAY_MS = 5_000;
+const AUTO_TRACK_OWNER_REQUEST_RE = /\b(?:fix|build|create|implement|add|remove|delete|deploy|ship|merge|send|tell|nudge|ping|rewrite|push|upload|record|submit|publish|install|start|run|update|verify|audit|investigate|check|review|make\s+sure|get\s+(?:this|it)|keep\s+(?:on|this)|follow\s+up|finish|complete)\b/i;
+const AUTO_TRACK_STATUS_ONLY_RE = /^(?:what(?:'s| is| happened)|why\b|how(?:'s| is)|where\b|when\b|is\b|are\b|did\b|do\b|does\b|can\s+you\s+explain|any\s+update|status\b|quick\s+question|what\s+do\s+you\s+need)/i;
+const AUTO_TRACK_STOP_WORDS = new Set(["this", "that", "with", "from", "have", "what", "when", "where", "which", "about", "please", "make", "sure", "into", "your", "them", "they", "their", "there", "here", "then", "than", "just", "also", "need", "needs", "want", "check", "update", "status", "still", "should", "would", "could", "after", "before", "being", "been", "were", "will", "does", "doing", "done", "over", "only", "some", "more", "most", "very", "like", "know", "found", "find", "session", "sessions", "agent", "agents", "thread", "threads", "work", "working", "thing", "things", "stuff", "right", "going", "already", "actually", "really", "maybe", "looks", "look", "show", "showing", "tell", "told", "asked", "asking", "give", "getting", "project", "projects", "issue", "issues", "change", "changes", "build", "today", "yesterday", "message", "messages", "chat", "chats", "reply", "open", "closed", "active", "latest", "current", "earlier", "request", "quick", "concrete", "progress", "retry", "follow", "through", "regarding"]);
+
+function autoTrackRequest(text) {
+  const value = String(text ?? "").replace(/\s+/g, " ").trim();
+  if (!value || AUTO_TRACK_STATUS_ONLY_RE.test(value)) return false;
+  return AUTO_TRACK_OWNER_REQUEST_RE.test(value);
+}
+
+function requestWordOverlap(a, b) {
+  const words = (value) => new Set((String(value ?? "").toLowerCase().match(/[a-z][a-z0-9_-]{3,}/g) ?? []).filter(word => !AUTO_TRACK_STOP_WORDS.has(word)));
+  const left = words(a);
+  const right = words(b);
+  let count = 0;
+  for (const word of left) if (right.has(word)) count += 1;
+  return count;
+}
 // The idle watcher: a scan starts once the owner has been away long enough
 // that its sends begin about when typing is allowed, at most once a minute,
 // and never earlier than this much idle.
@@ -601,6 +620,9 @@ export function settledAsk(question, { thread = null, pr = null, prMissing = fal
   if (question.kind === "ready" && prMissing) return "PR not found";
   if (question.kind === "ready" && pr?.state === "OPEN" && pr.stackParent && !hasFollowupChoice(question)) {
     return `Waiting for parent PR ${pr.stackParent}`;
+  }
+  if (question.kind === "ready" && pr?.state === "OPEN" && pr.defaultBranch && pr.baseRef !== pr.defaultBranch && !hasFollowupChoice(question)) {
+    return "Verify non-default target branch before requesting a merge";
   }
   if (pr && SETTLED_PR_STATES.has(pr.state) && !hasFollowupChoice(question)) {
     // An ask made after the merge (a release, QA on it) is not about it —
@@ -1612,6 +1634,10 @@ export class FleetSupervisor {
     // repoOpenPrs: ref ("owner/repo#123") -> open PR summary from periodic repo-wide scan.
     this.repoOpenPrs = new Map();
     this._repoOpenPrsAt = new Map();
+    // Coding chats are a second owner-intake surface beside
+    // devices:supervisor:main. Cache their normalized messages by lastSeq so
+    // every fleet tick can reconcile them without rereading unchanged logs.
+    this._codingOwnerMessagesCache = new Map();
   }
 
   now() {
@@ -1723,6 +1749,11 @@ export class FleetSupervisor {
 
   questionForOwner(question) {
     if (!question || this.questionDirective(question)) return null;
+    if (question.kind === "work-blocker") {
+      const item = this.activeWork.state.items.find(it => it.id === question.meta?.workId);
+      if (!item || this.ownerDirective(item) || (item.owner?.threadKey && this.store.mutedUntil(item.owner.threadKey))) return null;
+      return question;
+    }
     if (question.threadKey || (question.threadKeys?.length ?? 0) <= 1 || !this.ownerDirectives.rows.size) return question;
     const threadKeys = question.threadKeys.filter(threadKey => !this.ownerDirective({ threadKey }, "remind", { exact: true }));
     if (threadKeys.length === question.threadKeys.length) return question;
@@ -1994,12 +2025,12 @@ export class FleetSupervisor {
     return this._nudgeJudge;
   }
 
-  // Lightweight `/v1/decisions` (`gpt-6-luna`) keep-alive gate; 0% codex-lb draw.
+  // Private pools use Responses; the public predicate service is separate.
   get decisionsGate() {
     if (this.deps.decisionsGate !== undefined) return this.deps.decisionsGate;
     this._decisionsGate ??= createDecisionsKeepAliveGate({
       config: this.config,
-      env: this.deps.env ?? {},
+      env: this.deps.env ?? { OPENAGI_MODEL_DENY: process.env.OPENAGI_MODEL_DENY },
       fetchImpl: this.deps.decisionsFetch ?? this.deps.fetchImpl ?? globalThis.fetch,
       now: () => this.now(),
       meter: (record) => this.usage.model("decisions:keep-alive", record)
@@ -3902,6 +3933,7 @@ export class FleetSupervisor {
 
   start() {
     if (!this.config.enabled || this.timer) return false;
+    this.syncWorkBlockers();
     const fire = (reason) => this.tick({ reason }).catch(() => { /* recorded in lastError */ });
     this.timer = setInterval(() => fire("interval"), this.scanIntervalMs);
     this.timer.unref?.();
@@ -4982,6 +5014,13 @@ Command preview: ${card.command ?? "(not supplied)"}`,
     this.applyOverride(question, "dismiss");
     this.resolveOutreach(question, "dismiss", "dismissed");
     const dismissed = this.store.dismissQuestion(id);
+    if (dismissed && question.kind === "work-blocker") {
+      const item = this.activeWork.state.items.find(it => it.id === question.meta?.workId);
+      if (item) {
+        item.dismissedBlocker = question.dedupeKey;
+        this.activeWork._save();
+      }
+    }
     this.recordOwnerActivity();
     this.emitFleet("question-dismissed");
     return dismissed;
@@ -5678,14 +5717,43 @@ Command preview: ${card.command ?? "(not supplied)"}`,
   // can show it (Codex and Conductor). A thread the last scan saw that this
   // read does not list (a full page) keeps its last state. null when a
   // source failed: unknown is not idle.
-  // One Conductor chat or Antigravity conversation read again now (a
-  // background or agentapi send re-checks it).
+  // Re-read the source itself. Retained inventory rows cannot prove liveness.
   async refreshThread(thread) {
     const config = { ...this.config, mode: this.mode };
     const d = this.deps;
+    if (thread?.kind === "coding") {
+      const store = this.runtime?.codingStore ?? this.runtime?.getCodingStore?.();
+      const runner = this.runtime?.codingDirectRunner ?? this.runtime?.getCodingDirectRunner?.();
+      const chat = store?.getChat?.(thread.id);
+      const host = chat?.executionBinding?.hostNodeId ?? chat?.hostNodeId;
+      const local = typeof runner?.localHostNodeId === "function" ? runner.localHostNodeId() : runner?.localHostNodeId;
+      const active = runner?.status?.()?.activeTurnChatIds;
+      if (!chat || chat.archivedAt || chat.executionState !== "direct_owned" || chat.status !== "idle"
+        || !host || (host !== "local" && host !== local) || !Array.isArray(active) || active.includes(thread.id)) return null;
+      return listCodingFleetThreads({
+        listAllChats: () => [chat], readEvents: (...args) => store.readEvents(...args)
+      }).find(entry => entry.key === thread.key) ?? null;
+    }
     if (thread?.kind === "antigravity") {
       const read = Promise.resolve().then(() => (d.listAntigravityThreads ?? antigravity.listAntigravityThreads)(config, { now: this.now(), only: [thread.id] }));
       const fresh = await withTimeout(read, SOURCE_TIMEOUT_MS, "antigravity");
+      return (fresh ?? []).find((entry) => entry.key === thread.key) ?? null;
+    }
+    if (thread?.kind === "codex") {
+      const fresh = await withTimeout(
+        Promise.resolve().then(() => (d.listCodexThreads ?? codex.listCodexThreads)(config, {
+          now: this.now(), run: d.run ?? runCommand, only: [thread.id]
+        })),
+        SOURCE_TIMEOUT_MS, "codex"
+      );
+      return (fresh ?? []).find((entry) => entry.key === thread.key) ?? null;
+    }
+    if (thread?.kind === "claude") {
+      const peers = (d.readLivePeers ?? claude.readLivePeers)(config) ?? new Map();
+      const fresh = await withTimeout(
+        Promise.resolve().then(() => (d.listClaudeThreads ?? claude.listClaudeThreads)(config, { now: this.now(), peers, only: [thread.id] })),
+        SOURCE_TIMEOUT_MS, "claude"
+      );
       return (fresh ?? []).find((entry) => entry.key === thread.key) ?? null;
     }
     if (thread?.kind !== "conductor") return null;
@@ -8199,6 +8267,9 @@ Command preview: ${card.command ?? "(not supplied)"}`,
     if (delivery.done && typeof delivery.done.then === "function") {
       Object.defineProperty(outDelivery, "done", { value: delivery.done, enumerable: false, configurable: true });
     }
+    if (delivery.exitedSuccessfully) {
+      Object.defineProperty(outDelivery, "exitedSuccessfully", { value: delivery.exitedSuccessfully });
+    }
     return { delivery: outDelivery };
   }
 
@@ -10123,7 +10194,25 @@ Command preview: ${card.command ?? "(not supplied)"}`,
 
   async paseoSessionSettings(threadKey, options = {}) {
     const codingResult = this._codingSessionSettings(threadKey);
-    if (codingResult) return codingResult;
+    if (codingResult) {
+      const settings = codingResult.settings;
+      if (!settings) return codingResult;
+      const store = this.runtime?.codingStore ?? this.runtime?.getCodingStore?.();
+      const runner = this.runtime?.codingDirectRunner ?? this.runtime?.getCodingDirectRunner?.();
+      const local = typeof runner?.localHostNodeId === "function" ? runner.localHostNodeId() : runner?.localHostNodeId;
+      const binding = store?.getChat?.(settings.agentId)?.executionBinding;
+      const host = binding?.hostNodeId ?? settings.serverId;
+      const kind = settings.provider === "antigravity" ? "agy" : settings.provider;
+      if (binding?.runner === "direct" && (host === "local" || host === local) && ["agy", "claude", "codex"].includes(kind)) {
+        const models = await localModels(kind, { subscription: binding.subscriptionOnly === true });
+        if (models.length) {
+          const current = settings.current.model;
+          if (current && !models.some(m => m.id === current)) models.push({ id: current, label: current });
+          settings.supported.model = models.map(m => ({ ...m, selectable: true }));
+        }
+      }
+      return codingResult;
+    }
     const target = parsePaseoSettingsTarget(threadKey);
     if (!target) return { ok: false, status: "wrong-target", detail: "Choose one exact Paseo session." };
     return readPaseoSessionSettings(this.config, {
@@ -10383,7 +10472,10 @@ Command preview: ${card.command ?? "(not supplied)"}`,
     // Held like a question awaiting review: not a needs-you count, and its
     // thread is not an orphan either.
     const nowMs = this.now();
-    const heldIds = new Set([...this.awaitingReview, ...openQuestions.filter((q) => isQuestionSnoozed(q, nowMs) || this.questionDirective(q)).map((q) => q.id)]);
+    const heldIds = new Set([
+      ...this.awaitingReview,
+      ...openQuestions.filter((q) => isQuestionSnoozed(q, nowMs) || this.questionDirective(q) || this.questionForOwner(q) === null).map((q) => q.id)
+    ]);
     const decisionCards = new Map();
     // Reuse the deck's presentation rules, not getState() (which can
     // refresh model health and wake questions). A collapsed duplicate or
@@ -10407,7 +10499,9 @@ Command preview: ${card.command ?? "(not supplied)"}`,
     const portfolio = buildCanonicalPortfolio({
       snapshot: mergedSnapshot,
       openQuestions: openQuestions.map(raw => {
-        const q = this.questionForOwner(raw) ?? raw;
+        const ownerQuestion = this.questionForOwner(raw);
+        if (!ownerQuestion) return { ...raw, needsYou: false };
+        const q = ownerQuestion;
         const card = decisionCards.get(q.id);
         if (!card) return q;
         // Use the same source and decision as the app without mutating stored questions.
@@ -10449,7 +10543,7 @@ Command preview: ${card.command ?? "(not supplied)"}`,
       const recoveredIds = new Set((rec?.surfaced ?? []).map((item) => item.questionId));
       for (const q of allOpen) {
         if (!q || q.status !== "open" || this.questionDirective(q) || this.awaitingReview?.has?.(q.id) || isQuestionSnoozed(q, now)) continue;
-        const isRecovered = recoveredIds.has(q.id)
+        const isRecovered = q.kind === "work-blocker" || recoveredIds.has(q.id)
           || q.playbook === "portfolio-reconcile"
           || String(q.dedupeKey ?? "").startsWith("reconcile:");
         if (!isRecovered || q.pushedAt) continue;
@@ -10489,16 +10583,202 @@ Command preview: ${card.command ?? "(not supplied)"}`,
   }
 
   getSupervisorChatMessages() {
+    let main = [];
     if (typeof this.deps?.getSupervisorChatMessages === "function") {
-      try { return this.deps.getSupervisorChatMessages() ?? []; } catch { return []; }
+      try { main = this.deps.getSupervisorChatMessages() ?? []; } catch { main = []; }
+    } else {
+      main = this.runtime?.agentHost?.store?.getSession?.("devices:supervisor:main")?.messages ?? [];
     }
-    return this.runtime?.agentHost?.store?.getSession?.("devices:supervisor:main")?.messages ?? [];
+
+    // The Supervisor conversation is not the only place the owner can issue
+    // work.  Native OpenAGI coding chats and linked Paseo chats already have
+    // canonical, deduplicated event logs; fold those owner turns into the
+    // same ledger input so a request cannot remain chat-visible while missing
+    // Requests/Active Work/Needs You.  This is intake only: it never sends,
+    // retries, starts, or changes a coding session.
+    const coding = this.runtime?.codingStore ?? this.runtime?.getCodingStore?.() ?? null;
+    if (!coding || typeof coding.listAllChats !== "function" || typeof coding.readAllEvents !== "function") {
+      return Array.isArray(main) ? main : [];
+    }
+
+    const codingMessages = [];
+    let chats = [];
+    try { chats = coding.listAllChats({ includeArchived: true }) ?? []; } catch { chats = []; }
+    for (const chat of chats) {
+      if (!chat?.chatId) continue;
+      const lastSeq = Number.isSafeInteger(chat.lastSeq) ? chat.lastSeq : null;
+      const cached = this._codingOwnerMessagesCache.get(chat.chatId);
+      if (cached && lastSeq !== null && cached.lastSeq === lastSeq) {
+        codingMessages.push(...cached.messages);
+        continue;
+      }
+      const normalized = [];
+      let latestOwnerMessageId = null;
+      let events = [];
+      try { events = coding.readAllEvents(chat.chatId) ?? []; } catch { events = []; }
+      for (const event of events) {
+        if (event?.type !== "message" || !["user", "assistant"].includes(event.role)) continue;
+        const raw = typeof event.text === "string" ? event.text : "";
+        if (!raw.trim()) continue;
+        const eventId = event.eventId ?? `coding:${chat.chatId}:${event.seq ?? normalized.length + 1}`;
+        const at = event.ts ?? event.at ?? event.createdAt ?? null;
+        if (event.role === "user") {
+          const text = ownerRequestText(raw, { includeReplies: true });
+          if (!text) continue;
+          latestOwnerMessageId = eventId;
+          normalized.push({
+            id: eventId,
+            role: "user",
+            text,
+            content: text,
+            createdAt: at,
+            at,
+            metadata: {
+              authority: { kind: "owner" },
+              source: "coding-chat",
+              chatId: chat.chatId,
+              ...(event.sourceEventKey ? { sourceEventKey: event.sourceEventKey } : {})
+            }
+          });
+        } else {
+          const text = cleanTranscriptMessageText(raw);
+          if (!text) continue;
+          normalized.push({
+            id: eventId,
+            role: "assistant",
+            text,
+            content: text,
+            createdAt: at,
+            at,
+            ...(latestOwnerMessageId ? { replyToMessageId: latestOwnerMessageId, metadata: { replyToMessageId: latestOwnerMessageId, source: "coding-chat", chatId: chat.chatId } } : { metadata: { source: "coding-chat", chatId: chat.chatId } })
+          });
+        }
+      }
+      this._codingOwnerMessagesCache.set(chat.chatId, { lastSeq, messages: normalized });
+      codingMessages.push(...normalized);
+    }
+
+    return [...(Array.isArray(main) ? main : []), ...codingMessages]
+      .sort((a, b) => String(a.createdAt ?? a.at ?? "").localeCompare(String(b.createdAt ?? b.at ?? "")));
   }
 
   captureOwnerRequests(messages) {
     return this.requestsLedger.recoverOwnerHistory(messages, {
-      ...this.requestDirectiveOptions(), now: this.now()
+      ...this.requestDirectiveOptions(), now: this.now(), windowDays: 90
     });
+  }
+
+  // Turn every substantive owner action arriving through a coding/Paseo chat
+  // into the same durable follow-through inventory used by Supervisor asks.
+  // This is deliberately conservative: status-only questions are retained in
+  // Requests, while action requests get an unverified Active Work record.
+  // Nothing here dispatches, retries, starts, merges, deploys, or marks done.
+  reconcileOwnerRequestIntake({ now = this.now() } = {}) {
+    const messages = this.getSupervisorChatMessages();
+    if (!messages.length) return { captured: 0, tracked: 0, requests: 0 };
+    const portfolio = this.getPortfolio({ limit: 100 });
+    const existingWork = this.activeWork.projectAllItems();
+    const state = this.getState();
+    const requestLedger = this.requestsLedger.reconcile({
+      ...this.requestDirectiveOptions(),
+      messages,
+      state,
+      portfolio,
+      activeWork: existingWork,
+      followThroughWatches: this.store.state.followThroughWatches,
+      limit: 400,
+      windowDays: 90,
+      now
+    });
+
+    let tracked = 0;
+    for (const request of requestLedger.items ?? []) {
+      if (!request?.id || !autoTrackRequest(request.text)) continue;
+      const terminal = request.outcomeVerified === true
+        || request.stage === "done"
+        || request.status === "done"
+        || ["done", "dismissed"].includes(request.ownerOverride?.status)
+        || ["hold", "handled"].includes(request.ownerDirective);
+      if (terminal) continue;
+      const scopeText = (request.scopeTurns?.length
+        ? request.scopeTurns.map(turn => turn?.text).filter(Boolean).join("\n")
+        : request.text).trim();
+      const matchingWork = existingWork.some((work) => {
+        if (!work || work.archivedAt) return false;
+        if (work.dedupeKey === `request:${request.id}`) return true;
+        if (request.prRef && work.prRef && String(request.prRef).toLowerCase() === String(work.prRef).toLowerCase()) return true;
+        if (request.threadKey && work.owner?.threadKey === request.threadKey) {
+          return requestWordOverlap(request.text, work.goal) >= 2;
+        }
+        return requestWordOverlap(request.text, work.goal) >= 4;
+      });
+      const exactRequestWork = existingWork.find((work) => work?.dedupeKey === `request:${request.id}`) ?? null;
+      const receiptRequired = /\b(?:upload|record|submit|publish|send|deliver|notify|deploy|install|release|external|video|receipt)\b/i.test(scopeText);
+      if (exactRequestWork) {
+        // Reconcile later scope turns into the same durable commitment rather
+        // than silently keeping the original, narrower acceptance contract.
+        try {
+          this.activeWork.trackWork({
+            id: exactRequestWork.id,
+            goal: scopeText,
+            doneCriteria: receiptRequired
+              ? "Direct external outcome receipt, destination and readback verified against the exact request scope."
+              : "Direct outcome evidence and owner-visible follow-up verified against the exact request scope.",
+            acceptanceCriteria: receiptRequired
+              ? "A direct receipt or reproducible result exists; assistant prose alone is insufficient."
+              : "A direct result or test/readback exists; assistant prose alone is insufficient.",
+            nextAction: request.statusReason || "Inspect the owning session and verify the result against a direct receipt.",
+            state: ["blocked", "retrying", "unblocking"].includes(request.status) || request.stage === "waiting_on_you" ? "blocked" : "active",
+            threadKey: request.threadKey ?? undefined,
+            prRef: request.prRef ?? undefined
+          });
+        } catch { /* retain the previous contract if a historical row is malformed */ }
+        continue;
+      }
+      if (matchingWork) continue;
+
+      const blocked = ["blocked", "retrying", "unblocking"].includes(request.status)
+        || request.stage === "waiting_on_you";
+      try {
+        this.activeWork.trackWork({
+          dedupeKey: `request:${request.id}`,
+          project: request.project,
+          theme: request.theme,
+          goal: scopeText,
+          originalAsk: request.text,
+          doneCriteria: receiptRequired
+            ? "Direct external outcome receipt, destination and readback verified against the exact request."
+            : "Direct outcome evidence and owner-visible follow-up verified against the exact request.",
+          acceptanceCriteria: receiptRequired
+            ? "A direct receipt or reproducible result exists; assistant prose alone is insufficient."
+            : "A direct result or test/readback exists; assistant prose alone is insufficient.",
+          nextAction: request.statusReason || "Inspect the owning session and verify the result against a direct receipt.",
+          blocker: blocked ? (request.statusReason || "Request is awaiting a verified outcome or owner decision.") : null,
+          state: blocked ? "blocked" : "active",
+          permittedNudges: "none",
+          cadence: "daily",
+          threadKey: request.threadKey ?? undefined,
+          prRef: request.prRef ?? undefined,
+          pinned: false
+        });
+        tracked += 1;
+      } catch { /* one malformed historical row must not stop the intake sweep */ }
+    }
+    if (tracked > 0) {
+      this.syncWorkBlockers();
+      this.emitFleet("active-work-updated");
+      this.emitFleet("requests-updated");
+    }
+    return { captured: requestLedger.items?.length ?? 0, tracked, requests: requestLedger };
+  }
+
+  scheduleOwnerRequestIntake() {
+    clearTimeout(this._ownerRequestIntakeTimer);
+    this._ownerRequestIntakeTimer = setTimeout(() => {
+      this._ownerRequestIntakeTimer = null;
+      try { this.reconcileOwnerRequestIntake(); } catch { /* intake must never break the coding event path */ }
+    }, 250);
+    this._ownerRequestIntakeTimer.unref?.();
   }
 
   requestDirectiveOptions() {
@@ -10840,7 +11120,7 @@ Command preview: ${card.command ?? "(not supplied)"}`,
       if (!thread?.key || thread.excluded || thread.archived) continue;
       if (thread.watchOnly || thread.meta?.watchOnly) continue;
       const existingContract = this.goalContracts.get(thread.key);
-      const indexedSession = !existingContract || existingContract.missingOwnerGoal || isServiceTurn(existingContract.goal)
+      const indexedSession = !existingContract || existingContract.missingOwnerGoal || isTrivialFollowup(existingContract.goal)
         ? resolveIndexedSession(thread.key) : null;
       const fallbackPrRef = itemPr?.ref ?? thread.prRefs?.[0] ?? existingContract?.prRef ?? indexedSession?.prRefs?.[0] ?? null;
       const activeGoal = (() => {
@@ -11373,8 +11653,67 @@ Command preview: ${card.command ?? "(not supplied)"}`,
     return catchUpActionsAfter(this.store.actions(this.config.limits.maxActionsKept), { after, limit });
   }
 
+  // A blocked goal can outlive the owning session and its last turn. Keep a
+  // project question, not a command addressed to a closed or reassigned chat.
+  syncWorkBlockers() {
+    const questions = this.store.state.questions;
+    const wanted = new Set();
+    const now = this.now();
+    for (const item of this.activeWork.state.items) {
+      if (item?.kind !== "goal" || !item.id || item.archivedAt || item.outcomeVerified ||
+          Date.parse(item.snoozedUntil) > now || !["active", "blocked", "snoozed"].includes(item.state)) continue;
+      if (item.state === "snoozed" && !(Date.parse(item.snoozedUntil) <= now)) continue;
+      const verify = item.awaitingFollowup && item.awaitingFollowupSource === "verify_outcome";
+      const urgent = item.pinned || ["high", "asap"].includes(item.urgency) || Date.parse(item.deadlineAt) <= now;
+      if (!verify && !(item.blocker && (urgent || item.owner?.kind === "human" || requiresRecordingProof(
+        [item.goal, item.acceptanceCriteria, item.doneCriteria].join("\n")
+      )))) continue;
+      const body = item.blocker || "Batch checks finished. The requested outcome has not been verified.";
+      const next = item.blocker ? item.nextAction : "Verify the result: " + (item.acceptanceCriteria || item.doneCriteria || item.goal);
+      const key = "work-blocker:" + item.id + ":" + shortHash(JSON.stringify([item.goal, body, item.acceptanceCriteria]));
+      wanted.add(key);
+      const threadKey = item.owner?.threadKey;
+      if (this.ownerDirective(item) || (threadKey && (this.store.mutedUntil(threadKey)
+        || this.goalContracts.get(threadKey)?.ownerStoppedContinuation))) continue;
+      const ownerSession = threadKey
+        ? (this.lastThreads?.get?.(threadKey) ?? this.knownThreads?.get?.(threadKey) ?? null)
+        : null;
+      const sessionLive = Boolean(ownerSession && (
+        ownerSession.agentStatus === "running"
+        || ownerSession.state === "running"
+        || ownerSession.live?.status === "running"
+        || ownerSession.live?.status === "busy"
+      ));
+      const existingSessionDecision = threadKey && questions.some(q => q.status === "open"
+        && q.kind !== "work-blocker"
+        && q.threadKey === threadKey
+        && needsOwnerDecision(q));
+      if (sessionLive && existingSessionDecision) continue;
+      if (questions.some(q => q.dedupeKey === key && q.status === "snoozed")) continue;
+      if (item.dismissedBlocker === key || questions.some(q => q.dedupeKey === key && ["dismissed", "answered"].includes(q.status))) continue;
+      this.store.upsertQuestion({
+        dedupeKey: key, kind: "work-blocker", playbook: "active-work",
+        title: clampText(item.theme || item.goal, 100) + (item.blocker ? " · blocked" : " · verify outcome"),
+        body,
+        askContext: next,
+        options: ["Later", "Dismiss"],
+        meta: { workId: item.id, project: item.project, priority: "P1", ownerBlocker: "true" },
+        contextSnapshot: { workspace: item.project, repo: item.repo, threadTitle: item.theme },
+        reviewBrief: { deterministic: true, context: item.goal, whatChanged: body,
+          decision: next || "Identify the next owner.", recommendation: next }
+      });
+    }
+    for (const q of questions) {
+      if (q.kind === "work-blocker" && q.status === "open" && !wanted.has(q.dedupeKey)) {
+        this.store.resolveQuestion(q.id, "Tracked blocker changed or cleared");
+        this.resolveOutreach(q, "resolved", "dismissed");
+      }
+    }
+  }
+
   trackWork(input = {}) {
     const result = this.activeWork.trackWork(input);
+    this.syncWorkBlockers();
     this.emitFleet("active-work-updated");
     if (input?.state === "done" || input?.outcomeVerified === true || result?.item?.state === "done" || result?.item?.outcomeVerified === true) {
       this.emitFleet("requests-updated");
@@ -11394,6 +11733,7 @@ Command preview: ${card.command ?? "(not supplied)"}`,
 
   async verifyGoalProgress(input = {}) {
     const result = await this.activeWork.verifyGoalProgress(input);
+    this.syncWorkBlockers();
     this.emitFleet("active-work-updated");
     this.emitFleet("requests-updated");
     return result;
@@ -11950,6 +12290,7 @@ Command preview: ${card.command ?? "(not supplied)"}`,
         .map((it) => it.id)
     );
     const pass = await this.activeWork.scanInventory(options);
+    this.syncWorkBlockers();
     this.emitFleet("active-work-scanned");
     const afterDone = (this.activeWork.getActiveWork?.({ includeDone: true, limit: 200 })?.items ?? [])
       .filter((it) => it?.state === "done" || it?.outcomeVerified === true);
@@ -11962,6 +12303,7 @@ Command preview: ${card.command ?? "(not supplied)"}`,
   async actActiveWork(id, input = {}, sendOptions = {}) {
     const result = await this.activeWork.actOnWork(id, input, sendOptions);
     if (result?.ok) {
+      this.syncWorkBlockers();
       this.emitFleet("active-work-acted");
       if (result?.item?.state === "done" || result?.item?.outcomeVerified === true || result?.verified === true) {
         this.emitFleet("requests-updated");
@@ -13743,6 +14085,7 @@ Command preview: ${card.command ?? "(not supplied)"}`,
 
   async _tick(reason, { deferUi = false } = {}) {
     const started = this.now();
+    this.syncWorkBlockers();
     this.tickCount += 1;
     try { this.maybeRefreshWordOfModel(started); } catch { /* never breaks a tick */ }
     // The owner asked for this scan ("Scan now", the chat): recheck every
@@ -13772,12 +14115,21 @@ Command preview: ${card.command ?? "(not supplied)"}`,
     let usageBefore = null;
     try { usageBefore = this.usage.counters(); } catch { /* metering is optional */ }
     try { this.loadLastPrReads(); } catch { /* an empty cache only costs one review */ }
-    const guard = (name, fn, fallback) => withTimeout(Promise.resolve().then(fn), SOURCE_TIMEOUT_MS, name)
+    // A full Paseo migration scan may spend its bounded source budget
+    // hydrating dormant timelines. Match the outer guard to that explicit
+    // budget; the old fixed 90s guard cut off a valid 983-chat inventory
+    // before the source could make progress.
+    const guard = (name, fn, fallback) => {
+      const sourceTimeoutMs = name === "paseo"
+        ? Math.max(SOURCE_TIMEOUT_MS, Number(config.paseo?.timeoutMs ?? SOURCE_TIMEOUT_MS) + 5000)
+        : SOURCE_TIMEOUT_MS;
+      return withTimeout(Promise.resolve().then(fn), sourceTimeoutMs, name)
       .catch((error) => {
         sourceErrors[name] = clampText(error?.message ?? String(error), 200);
         this.noteSourceError(name, error, "scan");
         return fallback;
       });
+    };
 
     const paseoOnly = config.paseo?.enabled && config.paseo.only;
     let peers = new Map();
@@ -14137,14 +14489,10 @@ Command preview: ${card.command ?? "(not supplied)"}`,
     // Recovery reads the source receipts and never invokes a dispatch path.
     if (this.timer || reason === "interval") {
       try {
-        const messages = this.getSupervisorChatMessages();
-        if (messages.length) this.requestsLedger.reconcile({
-          ...this.requestDirectiveOptions(), messages, state: store.state, activeWork: this.activeWork.state.items,
-          followThroughWatches: store.state.followThroughWatches, now: finished, limit: 1
-        });
+        this.reconcileOwnerRequestIntake({ now: finished });
         if (!this._recoveredOwnerArchive && this.runtime?.agentHost?.store?.archivedMessages) {
           const archive = this.runtime.agentHost.store.archivedMessages("devices:supervisor:main");
-          this.captureOwnerRequests(archive);
+          this.requestsLedger.recoverOwnerHistory(archive, { ...this.requestDirectiveOptions(), now: finished, windowDays: 90 });
           this._recoveredOwnerArchive = true;
         }
       } catch { /* ledger persistence must not break the fleet scan */ }
@@ -16266,7 +16614,10 @@ Command preview: ${card.command ?? "(not supplied)"}`,
         }
         // Never synthesize a "CI is green" ready card purely from stale ActiveWork
         // fields when live GitHub state is missing, non-OPEN, draft, or non-SUCCESS.
-        if (!livePr || livePr.state !== "OPEN" || livePr.isDraft || livePr.stackParent || livePr.ci?.state !== "SUCCESS") continue;
+        if (!livePr || livePr.state !== "OPEN" || !livePr.headOid || livePr.ci?.state !== "SUCCESS") continue;
+        const readiness = prReadiness(livePr, null);
+        const reviewRequired = readiness.onlyHumanLeft && livePr.reviewDecision === "REVIEW_REQUIRED";
+        if (!readiness.ready && !reviewRequired) continue;
         const parsedPr = parsePrRef(aw.prRef);
         if (!parsedPr) continue;
         asks.push({
@@ -16278,12 +16629,14 @@ Command preview: ${card.command ?? "(not supplied)"}`,
             dedupeKey: `ready:${aw.prRef}`,
             threadKey: aw.owner?.threadKey ?? null,
             prRef: aw.prRef,
-            askedHead: livePr.headOid ?? aw.prHeadSha ?? null,
+            askedHead: livePr.headOid,
             project: aw.project ?? null,
-            title: `PR #${parsedPr.number} ready for merge review: ${clampText(redactSecrets(livePr?.title || aw.goal || aw.prRef), 100)}`,
+            title: `PR #${parsedPr.number} ${reviewRequired ? "needs reviewer approval" : "ready for merge review"}: ${clampText(redactSecrets(livePr.title || aw.goal || aw.prRef), 100)}`,
             body: clampText(
               redactSecrets(
-                `CI is green on ${aw.prRef}${aw.goal ? ` (Goal: ${aw.goal})` : ""}. ${config.ownerName === "the owner" ? "The owner" : config.ownerName} reviews every merge — inspect the PR diff and merge when satisfied.`
+                `CI passed on ${aw.prRef} at ${livePr.headOid.slice(0, 8)}${livePr.baseRef ? " into " + livePr.baseRef : ""}. `
+                + (reviewRequired ? "GitHub still requires an approving review. " : "Review the diff before deciding whether to merge. ")
+                + (aw.goal ? `Goal: ${aw.goal}. ` : "") + (aw.doneCriteria ? `Verify: ${aw.doneCriteria}` : "")
               ),
               600
             ),
@@ -16305,7 +16658,7 @@ Command preview: ${card.command ?? "(not supplied)"}`,
         for (const { thread } of items) {
           if (!thread?.key) continue;
           const existing = this.goalContracts.get(thread.key);
-          if (existing && !existing.missingOwnerGoal && !isServiceTurn(existing.goal)) continue;
+          if (existing && !existing.missingOwnerGoal && !isTrivialFollowup(existing.goal)) continue;
           try {
             const rec = typeof idxStore.getSessionSync === "function"
               ? idxStore.getSessionSync(thread.key)
@@ -16324,7 +16677,7 @@ Command preview: ${card.command ?? "(not supplied)"}`,
             || thread.agentStatus === "running" || !thread.meta?.ownerHistoryTruncated
             || !thread.meta?.initialOwnerPrompt || this._scopeAttempts.get(thread.key) === thread.meta.scopeThroughSeq) continue;
           const old = this.goalContracts.get(thread.key);
-          if (old && !old.ownerHistoryUnverified && !old.missingOwnerGoal && !isServiceTurn(old.rawGoal || old.goal)) continue;
+          if (old && !old.ownerHistoryUnverified && !old.missingOwnerGoal && !isTrivialFollowup(old.rawGoal || old.goal)) continue;
           this._scopeAttempts.set(thread.key, thread.meta.scopeThroughSeq);
           if (this._scopeAttempts.size > 5000) this._scopeAttempts.delete(this._scopeAttempts.keys().next().value);
           await recoverOwnerHistory(scopeStore, thread);
@@ -16779,6 +17132,7 @@ Command preview: ${card.command ?? "(not supplied)"}`,
         && askPrRef
         && askPr
         && !askPr.stackParent
+        && (!askPr.defaultBranch || askPr.baseRef === askPr.defaultBranch)
         && !this.ownerDirective({ threadKey: fields.threadKey, prRef: askPrRef }, "act")
         && !this.questionDirective(question, "act")
         && autoExpectedHeadSha
@@ -18016,6 +18370,10 @@ Command preview: ${card.command ?? "(not supplied)"}`,
       if (!checkIn) continue;
       const diag = classified.snag ?? diagnoseAgentBlocker(thread, { pr, now, limits: this.config.limits });
       const prevWatchdog = task.sourceMeta?.watchdog ?? null;
+      const previousReason = task.sourceMeta?.blockedReason ?? null;
+      const previousWatchdogReason = prevWatchdog?.diagnosisLabel
+        ? previousReason?.startsWith(prevWatchdog.diagnosisLabel + ":")
+        : false;
       const nextStatus = checkIn.status;
       const diagKind = diag?.kind ?? null;
       if (prevWatchdog?.status === nextStatus && prevWatchdog?.diagnosisKind === diagKind && prevWatchdog?.checkInDueAt === checkIn.checkInDueAt) {
@@ -18023,7 +18381,9 @@ Command preview: ${card.command ?? "(not supplied)"}`,
       }
       const nextMeta = {
         ...(task.sourceMeta ?? {}),
-        ...(diag ? { blockedReason: `${diag.snagLabel}: ${diag.summary}`.slice(0, 240) } : {}),
+        ...(diag && (!previousReason || previousWatchdogReason)
+          ? { blockedReason: `${diag.snagLabel}: ${diag.summary}`.slice(0, 240) }
+          : {}),
         ...(checkIn.severelyStuck && !task.sourceMeta?.stalledSince ? { stalledSince: checkIn.anchorAt } : {}),
         watchdog: {
           expectedMinutes: checkIn.expectedMinutes,
@@ -18035,6 +18395,7 @@ Command preview: ${card.command ?? "(not supplied)"}`,
           ...(diagKind ? { diagnosisKind: diagKind, diagnosisLabel: diag.snagLabel } : {})
         }
       };
+      if (!diag && previousWatchdogReason) delete nextMeta.blockedReason;
       try { taskStore.update(task.id, { sourceMeta: nextMeta }); } catch { /* best-effort task sync */ }
     }
   }
@@ -18228,7 +18589,23 @@ Command preview: ${card.command ?? "(not supplied)"}`,
       infra,
       infraDecisions,
       storage,
-      paseo: this.config.paseo?.enabled ? { discovered: threads.filter(t => t.kind === "paseo").length, historyPending: threads.filter(t => t.kind === "paseo" && t.excluded === "history-unavailable").length, deliveryReady: null } : null,
+      paseo: (() => {
+        if (!this.config.paseo?.enabled) return null;
+        const paseoThreads = threads.filter((thread) => thread.kind === "paseo");
+        const historyPending = paseoThreads.filter((thread) => thread.excluded === "history-unavailable").length;
+        const historyFailed = paseoThreads.filter((thread) => Boolean(thread.meta?.historyError)).length;
+        const discovered = paseoThreads.length;
+        const historyHydrated = Math.max(0, discovered - historyPending);
+        return {
+          discovered,
+          historyHydrated,
+          historyPending,
+          historyFailed,
+          historyCoveragePercent: discovered > 0 ? Math.round((historyHydrated / discovered) * 1000) / 10 : 100,
+          hydrationComplete: discovered > 0 && historyPending === 0,
+          deliveryReady: null
+        };
+      })(),
       workbench: this.config.workbench?.enabled !== false ? { discovered: threads.filter(t => t.kind === "workbench").length, connected: this._isWorkbenchConnected() } : null,
       sourceErrors,
       ...(unknownPrefixes.length ? { unknownPrefixes: [...unknownPrefixes] } : {})

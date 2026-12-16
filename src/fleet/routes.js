@@ -595,10 +595,9 @@ export function createFleetRoute({ supervisor, pendingActions, dataDir, actAnswe
         if (typeof supervisor?.loadBalancer === "function") {
           try {
             const remoteLb = await supervisor.loadBalancer({ forceRefresh });
-            if (remoteLb && typeof remoteLb === "object") return ok(remoteLb);
-          } catch {
-            // Fall through to local inspection if the remote fleet worker is unreachable or older.
-          }
+            if (Array.isArray(remoteLb?.providers) || Array.isArray(remoteLb?.accounts)) return ok(remoteLb);
+          } catch { /* Local accounts cannot establish the remote host's availability. */ }
+          return fail(503, "The fleet computer could not provide its load balancer status. Check its connection and refresh.");
         }
         return ok(await collectLoadBalancerStatus({
           env: supervisor?.deps?.env ?? process.env,
@@ -823,9 +822,16 @@ export function createFleetRoute({ supervisor, pendingActions, dataDir, actAnswe
             return fail(400, "Pass project up to 120 characters.");
           }
           if (typeof getSupervisorChatMessages === "function" || typeof supervisor.getRequests !== "function") {
-            const messages = typeof getSupervisorChatMessages === "function"
-              ? (getSupervisorChatMessages() ?? [])
-              : (typeof supervisor.getSupervisorChatMessages === "function" ? supervisor.getSupervisorChatMessages() : []);
+            // Prefer the Supervisor's canonical intake, which combines the
+            // main conversation with owner turns from every OpenAGI/Paseo
+            // coding chat. The injected main-chat reader is only the legacy
+            // fallback used by lightweight workers and tests.
+            let messages = typeof supervisor.getSupervisorChatMessages === "function"
+              ? (supervisor.getSupervisorChatMessages() ?? [])
+              : [];
+            if (!messages.length && typeof getSupervisorChatMessages === "function") {
+              messages = getSupervisorChatMessages() ?? [];
+            }
             const rawState = supervisor.getState();
             const organization = rawState?.organization
               ?? (typeof supervisor.getOrganization === "function" ? supervisor.getOrganization() : null)
@@ -2181,6 +2187,11 @@ export function createFleetRoute({ supervisor, pendingActions, dataDir, actAnswe
           const limit = Number(url?.searchParams?.get("limit") ?? 20);
           if (!Number.isInteger(limit) || limit < 1 || limit > 60) return fail(400, "limit must be 1-60.");
           try {
+            if (url?.searchParams?.has("handoffTo")) {
+              const { draftAgentRelay } = await import("./tools.js");
+              const draft = await draftAgentRelay(supervisor, threadKey, url.searchParams.get("handoffTo"));
+              return ok({ draft });
+            }
             const transcript = await supervisor.readChatTranscript({ key: threadKey, limit });
             return ok({ transcript });
           } catch (err) {

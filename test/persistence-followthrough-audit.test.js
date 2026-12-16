@@ -612,6 +612,69 @@ test("upsert_goal re-upsert reuses the task goal and open continuation and updat
   });
 });
 
+test("an empty cursor holds the pending task for verification instead of completing it or replaying it", async () => {
+  await withTempDir(async dir => {
+    const { tasks, registry } = goalToolHarness(dir);
+    const goal = await registry.tools.get("upsert_goal").handler({
+      project: "Example", goal: "Record a narrated demo", doneCriteria: "Reviewer playback confirmed",
+      cursor: { total: 1, processed: 0, remaining: 1 }
+    });
+    const verify = registry.tools.get("verify_goal_progress");
+    const args = { id: goal.activeWorkItem.id, evidenceSummary: "Generated a URL", cursor: { remaining: 0 } };
+    const result = await verify.handler(args);
+    assert.equal(result.accomplished, false);
+    assert.equal(result.readyForOwnerSignoff, true);
+    assert.equal(result.item.outcomeVerified, false);
+    assert.equal(tasks.get(goal.continuationTaskId).status, "blocked");
+    assert.equal(tasks.agentPickNext(), null);
+    const final = await verify.handler({ ...args, ownerConfirmedDone: true }, { __confirmed: true });
+    assert.equal(final.accomplished, true);
+    assert.equal(tasks.get(goal.continuationTaskId).status, "completed");
+  });
+});
+
+for (const fleet of [true, false]) {
+  test(`goal verification survives lease expiry and releases only its own hold (fleet: ${fleet})`, async () => {
+    await withTempDir(async dir => {
+      const { tasks: fleetTasks, sup } = fleet ? goalToolHarness(dir) : { tasks: null, sup: null };
+      const tasks = fleetTasks ?? new TaskStore({ dataDir: path.join(dir, "tasks") });
+      const registry = new ToolRegistry();
+      registerCoreTools(registry, { dataDir: dir, tasks, fleetSupervisor: sup });
+      const goal = await registry.tools.get("upsert_goal").handler({
+        project: "Example", goal: "Verify playback", doneCriteria: "Audio heard", cursor: { remaining: 1 }
+      });
+      const id = fleet ? goal.activeWorkItem.id : goal.taskGoalId;
+      const verify = remaining => registry.tools.get("verify_goal_progress").handler({
+        id, evidenceSummary: "Reviewing delivery", cursor: { remaining }
+      });
+      const claimed = tasks.agentClaimNext();
+      const expires = Date.parse(claimed.sourceMeta.agentLease.expiresAt);
+      await verify(1);
+      assert.equal(tasks.get(claimed.id).status, "in_progress");
+      assert.equal(tasks.agentPickNext(), null);
+      await verify(0);
+      assert.equal(tasks.get(claimed.id).status, "in_progress");
+      assert.deepEqual(tasks.get(claimed.id).sourceMeta.agentLease, claimed.sourceMeta.agentLease);
+      assert.equal(tasks.agentPickNext({ now: expires + 1 }), null);
+      assert.equal(tasks.get(claimed.id).status, "blocked");
+      await verify(1);
+      assert.equal(tasks.agentPickNext()?.id, claimed.id);
+      const upsert = registry.tools.get("upsert_goal");
+      await upsert.handler({ project: "Example", goal: "Verify playback", doneCriteria: "Audio heard", cursor: { remaining: 2 } });
+      assert.equal(tasks.agentPickNext()?.id, claimed.id);
+      await verify(0);
+      assert.equal(tasks.agentPickNext(), null);
+      await verify(1);
+      assert.equal(tasks.get(claimed.id).sourceMeta.blockedReason, undefined);
+      assert.equal(tasks.agentPickNext()?.id, claimed.id);
+      tasks.update(claimed.id, { status: "blocked", sourceMeta: { ...tasks.get(claimed.id).sourceMeta, blockedReason: "Owner hold" } });
+      await verify(1);
+      assert.equal(tasks.agentPickNext(), null);
+      assert.equal(tasks.get(claimed.id).sourceMeta.blockedReason, "Owner hold");
+    });
+  });
+}
+
 test("owner-confirmed goal completion retires the queued continuation (#332 review [18])", async () => {
   await withTempDir(async (dir) => {
     const { tasks, registry } = goalToolHarness(dir);

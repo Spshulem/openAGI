@@ -619,6 +619,10 @@ test("listCodexThreads reads past excluded rows until it has maxThreads in-scope
   assert.deepEqual(threads.filter((thread) => !thread.excluded).map((thread) => thread.id), ["t-real-1", "t-real-2"]);
   assert.equal(new Set(threads.map((thread) => thread.id)).size, threads.length, "no row is read twice across pages");
   assert.equal(threads.some((thread) => thread.id === "t-dormant"), false);
+  const only = ["t-real-3", "t-real-3", "t-dormant", "missing' OR 1=1 --"];
+  const refresh = await listCodexThreads(config, { now: NOW, only, run: async () => ({ code: 1, stdout: "" }) });
+  assert.deepEqual(refresh.map(t => t.id), ["t-real-3"], "exact refresh ignores the cap, not turn age");
+  assert.deepEqual(await listCodexThreads(config, { now: NOW, only: [] }), []);
 });
 
 test("listCodexThreads exposes when an aborted turn was stopped", async (t) => {
@@ -1370,4 +1374,29 @@ test("answering a later item clears the legacy pending question for that call", 
   const reply = ev.user(cardReply([["call-later", 1, "no"]]), 5 * MIN);
   const summary = parseRolloutTail([ask, reply].map(JSON.stringify).join("\n"));
   assert.equal(summary.pendingQuestion, null);
+});
+
+test("a scheduled check never answers a question or becomes the user's assignment", async () => {
+  const { boundConversation, codexConversation } = await import("../src/fleet/conversation.js");
+  const { isServiceTurn } = await import("../src/fleet/goal-contract.js");
+  const { paseoThread } = await import("../src/fleet/sources/paseo.js");
+  const ask = "Check the model list on the hub";
+  const run = 'Schedule "Check migration" fired (id=deadbeef, run=ab4c-1256).\nDo the scheduled work\n<paseo-message kind="schedule"/>';
+  const lines = rollout([ev.user(ask, 10 * MIN), ev.ask("Which plan?", 9 * MIN), ev.user(run, 8 * MIN)]);
+  const parsed = parseRolloutTail(lines);
+  assert.equal(parsed.lastUser.text, ask);
+  assert.equal(parsed.pendingQuestion.text, "Which plan?");
+  assert.equal(isServiceTurn(run), true);
+  assert.equal(isServiceTurn("Please fix this:\n" + run), false);
+  const live = paseoThread({ id: "a", provider: "codex", status: "idle" }, "server",
+    [ask, run].map(text => ({ item: { type: "user_message", text } })));
+  assert.equal(live.lastUserText, ask);
+  const messages = codexConversation(lines);
+  const last = boundConversation(messages, false, null, { limit: 1 });
+  assert.equal(last.messages[0].actor, "Scheduler");
+  assert.equal(last.messages[0].text, "Scheduled run · Check migration");
+  assert.equal(boundConversation(messages, false, null, { before: last.oldestMessageId }).messages[0].text, ask);
+  assert.equal(messages.at(-1).text, run);
+  const assistant = { role: "assistant", text: run };
+  assert.equal(boundConversation([assistant]).messages[0].text, run);
 });

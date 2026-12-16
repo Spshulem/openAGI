@@ -1,4 +1,6 @@
 import fs from "node:fs";
+import { homedir, networkInterfaces } from "node:os";
+import { isIP } from "node:net";
 import path from "node:path";
 import { randomBytes } from "node:crypto";
 import { resolveDataDir } from "./data-dir.js";
@@ -31,8 +33,12 @@ export function readNodeConfig(dataDir = resolveDataDir()) {
   }
 }
 
+// workerOnly: this pairing never holds owner authority on the main (see
+// docs/MAIN-AND-NODES.md). It belongs to one main, is kept across rewrites
+// for that main, and is written only when set, so other pairings keep their
+// exact shape. workerOnlyEnforced records whether that main confirmed it.
 export function writeNodeConfig({ remote, token, nodeToken = undefined, nodeEnrollmentConfirmed = undefined,
-  ownerProxyToken = undefined }, dataDir = resolveDataDir()) {
+  ownerProxyToken = undefined, workerOnly = undefined, workerOnlyEnforced = undefined }, dataDir = resolveDataDir()) {
   const file = nodeConfigPath(dataDir);
   const existing = readNodeConfig(dataDir);
   const sameRemote = sameNormalizedRemote(existing?.remote, remote);
@@ -42,23 +48,38 @@ export function writeNodeConfig({ remote, token, nodeToken = undefined, nodeEnro
   const nextEnrollmentConfirmed = nodeEnrollmentConfirmed === undefined
     ? (sameRemote ? (existing?.nodeEnrollmentConfirmed ?? null) : null)
     : Boolean(nodeEnrollmentConfirmed);
+  const nextWorkerOnly = workerOnly === undefined
+    ? (sameRemote && existing?.workerOnly === true)
+    : workerOnly === true;
+  const nextEnforced = workerOnlyEnforced === undefined
+    ? (sameRemote && typeof existing?.workerOnlyEnforced === "boolean" ? existing.workerOnlyEnforced : null)
+    : Boolean(workerOnlyEnforced);
   writeJsonAtomic(file, {
     remote,
     // A confirmed node must never retain the main-wide enrollment credential,
     // including when `pair` is run again against the same main.
     token: nextEnrollmentConfirmed === true ? null : (token ?? null),
     nodeToken: nextNodeToken,
-    ownerProxyToken: ownerProxyToken === undefined ? (sameRemote ? existing?.ownerProxyToken ?? null : null) : ownerProxyToken,
-    nodeEnrollmentConfirmed: nextEnrollmentConfirmed
+    // A worker-only pairing stores no owner-proxy credential, whatever a
+    // caller passes.
+    ownerProxyToken: nextWorkerOnly
+      ? null
+      : (ownerProxyToken === undefined ? (sameRemote ? existing?.ownerProxyToken ?? null : null) : ownerProxyToken),
+    nodeEnrollmentConfirmed: nextEnrollmentConfirmed,
+    ...(nextWorkerOnly ? { workerOnly: true, workerOnlyEnforced: nextEnforced } : {})
   }, 0o600);
   return file;
 }
+
+export const WORKER_ONLY_OWNER_ACCESS_MESSAGE = "This device is paired worker-only, so it never holds owner access on the main. "
+  + "To give it owner access, run `openagi unpair`, then pair it again without --worker-only.";
 
 // Upgrade owner workspace access without taking an existing operational
 // enrollment offline. Main must accept before the saved grant is changed.
 export async function authorizeWorkerProxy({ dataDir, remote, token, allowInsecureRemote = false, fetchImpl } = {}) {
   const existing = readNodeConfig(dataDir);
   const nodeId = readStoredNodeId(dataDir);
+  if (existing?.workerOnly === true) return { ok: false, status: 0, code: "worker-only-node" };
   if (!existing?.nodeEnrollmentConfirmed || !existing.nodeToken || !nodeId || !sameNormalizedRemote(existing.remote, remote)) {
     return { ok: false, status: 0 };
   }
@@ -85,6 +106,9 @@ export async function reconnectWorker({
 } = {}) {
   const existing = readNodeConfig(dataDir);
   const nodeId = readStoredNodeId(dataDir);
+  if (existing?.workerOnly === true) {
+    return { ok: false, code: "worker-only-node", message: WORKER_ONLY_OWNER_ACCESS_MESSAGE };
+  }
   if (!existing?.remote || existing.nodeEnrollmentConfirmed !== true || !existing.nodeToken || !nodeId) {
     return { ok: false, code: "not-paired", message: "This device has no confirmed node pairing. Re-pair it once with the main owner to establish a scoped node credential." };
   }
@@ -256,12 +280,16 @@ export function resolveTarget({ remote, token, dataDir = resolveDataDir() } = {}
     // main confirms enrollment, so one-shot clients must keep using the
     // pairing credential during that short pending window.
     const scopedToken = cfg.nodeEnrollmentConfirmed === true ? cfg.nodeToken : null;
+    // A worker-only pairing secret exists only for the daemon's enrollment
+    // handshake; one-shot commands never borrow it.
+    const workerOnly = cfg.workerOnly === true;
     return {
       url: normalizeBase(cfg.remote),
-      token: token ?? scopedToken ?? cfg.token ?? null,
+      token: token ?? scopedToken ?? (workerOnly ? null : cfg.token) ?? null,
       nodeId: token ? null : (scopedToken ? nodeId : null),
       source: "node.json",
-      remote: true
+      remote: true,
+      ...(workerOnly ? { workerOnly: true, workerOnlyEnforced: cfg.workerOnlyEnforced ?? null } : {})
     };
   }
   // 4. local default. The token is usually only in <dataDir>/.env (the wizard
@@ -309,10 +337,33 @@ export async function restartLocalDaemon({
   };
 }
 
+// DaemonController sets HOST and PORT before boot, overriding stale state
+// left by a previous remote install. Source-only Macs still use their .env.
+export function usesMacAppListener(dataDir, { platform = process.platform, binary = process.execPath,
+  home = homedir(), exists = fs.existsSync } = {}) {
+  if (platform !== "darwin") return false;
+  if (binary.endsWith(".app/Contents/Resources/node/bin/node")) return true;
+  return path.resolve(dataDir) === path.join(home, ".openagi")
+    && ["/Applications", path.join(home, "Applications")].some(root =>
+      exists(path.join(root, "OpenAGI.app/Contents/Resources/node/bin/node")));
+}
+
+// A daemon may listen exclusively on this machine's Tailscale interface.
+// Never send the local owner token to a DNS name or another computer.
 function resolveLocalTarget({ token, dataDir }) {
+  const configured = readLocalSettings(dataDir);
+  const app = usesMacAppListener(dataDir);
+  const host = app ? "127.0.0.1" : process.env.HOST || configured.HOST || "127.0.0.1";
+  const port = process.env.PORT ?? (app ? "43210" : configured.PORT ?? "43210");
+  if (!/^\d{1,5}$/.test(port) || Number(port) < 1 || Number(port) > 65535) throw new Error("Invalid local daemon port.");
+  const local = ["localhost", "0.0.0.0", "::"].includes(host) ? "127.0.0.1" : host;
+  if (local !== "127.0.0.1" && local !== "::1" && (!isIP(local)
+      || !Object.values(networkInterfaces()).flat().some(row => row?.address === local))) {
+    throw new Error("The daemon bind address is not on this computer. Check HOST in the OpenAGI data directory.");
+  }
   return {
-    url: normalizeBase(`127.0.0.1:${DEFAULT_LOCAL_PORT()}`),
-    token: token ?? process.env.OPENAGI_AUTH_TOKEN ?? peekEnvToken(dataDir),
+    url: new URL(`http://${isIP(local) === 6 ? "[" + local + "]" : local}:${port}`).origin,
+    token: token ?? process.env.OPENAGI_AUTH_TOKEN ?? configured.OPENAGI_AUTH_TOKEN ?? null,
     source: "local",
     remote: false
   };
@@ -393,17 +444,15 @@ export function createRefreshingNodeClientProvider({
   };
 }
 
-function peekEnvToken(dataDir) {
+function readLocalSettings(dataDir) {
+  const settings = {};
   try {
     for (const raw of fs.readFileSync(path.join(dataDir, ".env"), "utf8").split(/\r?\n/)) {
-      const line = raw.trim();
-      if (line.startsWith("OPENAGI_AUTH_TOKEN=")) {
-        const v = line.slice("OPENAGI_AUTH_TOKEN=".length).trim().replace(/^['"]|['"]$/g, "");
-        return v || null;
-      }
+      const match = /^(HOST|OPENAGI_HOST|PORT|OPENAGI_AUTH_TOKEN)\s*=(.*)$/.exec(raw.trim());
+      if (match && !Object.hasOwn(settings, match[1])) settings[match[1]] = match[2].trim().replace(/^['"]|['"]$/g, "");
     }
   } catch { /* no env file */ }
-  return null;
+  return settings;
 }
 
 function readStoredNodeId(dataDir) {
@@ -479,6 +528,16 @@ export async function runDoctor(client) {
 
   const target = client.target;
   add("target", true, `${target.remote ? "remote main" : "local daemon"} → ${target.url} (via ${target.source})`);
+  if (target.workerOnly) {
+    if (target.workerOnlyEnforced === false) {
+      add("pairing", false, "worker-only: this node holds no owner credential, but the main does not enforce worker-only limits",
+        "Update the main, then run `openagi unpair` and pair again with `openagi pair --worker-only`.");
+    } else {
+      add("pairing", true, target.workerOnlyEnforced === true
+        ? "worker-only: node credential only (heartbeat and control work); no owner access on the main"
+        : "worker-only: waiting for the local daemon to finish enrollment with the main");
+    }
+  }
 
   const health = await client.health();
   if (!health.ok) {
@@ -649,4 +708,50 @@ export async function useCliProvider(client, choice, { replace = false } = {}) {
     };
   }
   return { ok: true, step: "done", provider: choice, model: test.json?.model ?? after.model, reply: String(test.json?.reply ?? "").slice(0, 200), state: after };
+}
+
+// The serving hub, not a paired worker's local .env, owns Supervisor chat.
+export async function liveModels(client, selected, { worker = false } = {}) {
+  if (worker) {
+    if (selected !== undefined) throw new Error("Use the owner client on main to select a model.");
+    const result = await client.request("GET", "/fleet/api/load-balancer?refresh=1");
+    if (!result.ok || !Array.isArray(result.json?.providers)) throw new Error("Worker pool discovery unavailable.");
+    return { active: { provider: "worker inventory only", model: "main default unknown" },
+      catalogs: result.json.providers.map(p => ({ provider: p.id, source: "worker pool", models: p.models ?? [], issue: result.json.catalogIssue })) };
+  }
+  const get = async () => {
+    const res = await client.request("GET", "/settings/models?catalog=1");
+    if (!res.ok || !res.json?.providers || !res.json.active) {
+      throw new Error("Cannot read Supervisor settings on this hub (HTTP " + res.status + "). Use an owner-authorized client.");
+    }
+    return res.json;
+  };
+  let view = await get();
+  function catalogs() {
+    const rows = [];
+    for (const provider of ["openai", "anthropic", "codexCli", "claudeCli", "antigravityCli"]) {
+      const entry = view.providers[provider];
+      if (!entry || !Array.isArray(entry.models)) continue;
+      const models = entry.models.map(m => typeof m === "string" ? m : m?.id).filter(id => typeof id === "string" && /^[a-z0-9][a-z0-9._:/-]{0,119}$/i.test(id));
+      rows.push({ provider, source: entry.source ?? "cli", models, issue: entry.issue });
+    }
+    return rows;
+  }
+  if (!catalogs().some(c => c.source === "proxy" || c.source === "api")) throw new Error("Update the serving hub to use live model discovery.");
+  if (selected !== undefined) {
+    const matches = catalogs().filter(c => ["openai", "anthropic"].includes(c.provider) &&
+      c.source === "proxy" && !c.issue && c.models.includes(selected));
+    if (matches.length !== 1) throw new Error("Expected one matching private pool model. Check openagi models --live.");
+    const preference = matches[0].provider;
+    if (view.preference !== preference || view.active.provider !== preference || view.active.model !== selected) {
+      const saved = await client.request("POST", "/settings/models", { preference, modelSource: "proxy", [preference + "Model"]: selected });
+      if (!saved.ok) throw new Error("Hub refused model selection (HTTP " + saved.status + "). Refresh the catalog.");
+      view = await get();
+    }
+    if (view.preference !== preference || view.active.provider !== preference || view.active.model !== selected ||
+        !view.active.configured || view.providers[preference]?.source !== "proxy" || !view.providers[preference].models?.includes(selected)) {
+      throw new Error("Hub did not confirm the selected proxy model. Check Supervisor settings.");
+    }
+  }
+  return { active: { provider: view.active.provider, model: view.active.model }, catalogs: catalogs() };
 }

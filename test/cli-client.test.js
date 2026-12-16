@@ -3,23 +3,67 @@
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
+import { listSessions } from "../src/cli-sessions.js";
 import path from "node:path";
 import test from "node:test";
 import {
-  authorizeWorkerProxy, resolveTarget, resolveUpdateTarget, normalizeBase, CliClient, runDoctor,
+  authorizeWorkerProxy, resolveTarget, resolveUpdateTarget, normalizeBase, CliClient, runDoctor, usesMacAppListener,
   writeNodeConfig, readNodeConfig, clearNodeConfig, revokeAndClearNodeConfig,
   restartLocalDaemon, createRefreshingNodeClientProvider
 } from "../src/cli-client.js";
 
 const cleanEnv = (t) => {
-  const saved = { r: process.env.OPENAGI_REMOTE, rt: process.env.OPENAGI_REMOTE_TOKEN, a: process.env.OPENAGI_AUTH_TOKEN, p: process.env.PORT };
+  const saved = { r: process.env.OPENAGI_REMOTE, rt: process.env.OPENAGI_REMOTE_TOKEN, a: process.env.OPENAGI_AUTH_TOKEN, p: process.env.PORT, h: process.env.HOST };
+  delete process.env.HOST;
   delete process.env.OPENAGI_REMOTE; delete process.env.OPENAGI_REMOTE_TOKEN; delete process.env.OPENAGI_AUTH_TOKEN; delete process.env.PORT;
   t.after(() => {
-    for (const [k, v] of [["OPENAGI_REMOTE", saved.r], ["OPENAGI_REMOTE_TOKEN", saved.rt], ["OPENAGI_AUTH_TOKEN", saved.a], ["PORT", saved.p]]) {
+    for (const [k, v] of [["OPENAGI_REMOTE", saved.r], ["OPENAGI_REMOTE_TOKEN", saved.rt], ["OPENAGI_AUTH_TOKEN", saved.a], ["PORT", saved.p], ["HOST", saved.h]]) {
       if (v === undefined) delete process.env[k]; else process.env[k] = v;
     }
   });
 };
+
+test("the local CLI honors the bound local IP and port without sending local credentials off host", t => {
+  cleanEnv(t);
+  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "openagi-bound-"));
+  t.after(() => fs.rmSync(dataDir, { recursive: true, force: true }));
+  const save = host => fs.writeFileSync(path.join(dataDir, ".env"), 'HOST="' + host + '"\nPORT = 43876\nOPENAGI_AUTH_TOKEN=fake\n');
+  save("::1");
+  assert.equal(resolveTarget({ dataDir }).url, "http://[::1]:43876");
+  save("0.0.0.0");
+  assert.equal(resolveTarget({ dataDir }).url, "http://127.0.0.1:43876");
+  save("203.0.113.87");
+  assert.throws(() => resolveTarget({ dataDir }), /not on this computer/);
+  save("not-local.example.com");
+  assert.throws(() => resolveTarget({ dataDir }), /not on this computer/);
+  process.env.HOST = "127.0.0.1";
+  assert.equal(resolveTarget({ dataDir }).url, "http://127.0.0.1:43876");
+});
+
+test("session listing includes later pages, sorts before limiting, and rejects a drifting inventory", async () => {
+  const client = { request: async (method, route) => {
+    assert.equal(method, "GET");
+    const offset = Number(new URL(route, "http://localhost").searchParams.get("offset"));
+    return { ok: true, json: { offset, totalMatching: 2, hasMore: !offset, nextOffset: 1,
+      sessions: [{ key: "codex:" + offset, lastActivityAt: "2026-01-0" + (1 + offset), title: "Test\ncase",
+        snippet: "private transcript", goal: "private instructions" }] } };
+  } };
+  const result = await listSessions(client, { limit: 1 });
+  assert.equal(result.total, 2);
+  assert.equal(result.sessions[0].key, "codex:1");
+  assert.equal(result.sessions[0].title, "Test case");
+  assert.doesNotMatch(JSON.stringify(result), /private/);
+  assert.equal((await listSessions(client, { query: "codex:0" })).total, 1);
+  await assert.rejects(listSessions({ request: () => client.request("GET", "/") }), /changed during pagination/);
+});
+
+test("the Mac bundle overrides old .env addresses without changing standalone source daemons", () => {
+  const options = { home: "/Users/me", binary: "/usr/local/bin/node", platform: "darwin", exists: () => true };
+  assert.equal(usesMacAppListener("/Users/me/.openagi", options), true);
+  assert.equal(usesMacAppListener("/Users/me/dev-data", options), false);
+  assert.equal(usesMacAppListener("/Users/me/.openagi", { ...options, exists: () => false }), false);
+  assert.equal(usesMacAppListener("/Users/me/.openagi", { ...options, platform: "linux" }), false);
+});
 
 test("normalizeBase fills scheme + daemon port", () => {
   assert.equal(normalizeBase("node.example.test"), "http://node.example.test:43210");
@@ -520,4 +564,37 @@ test("a rejected proxy upgrade preserves the worker enrollment and an accepted u
   assert.equal(readNodeConfig(dir).nodeToken, before.nodeToken);
   assert.equal(readNodeConfig(dir).ownerProxyToken, grant);
   assert.equal(readNodeConfig(dir).token, null);
+});
+
+test("live model CLI never writes for API-only IDs or retries an unconfirmed change", async () => {
+  const { liveModels } = await import("../src/cli-client.js");
+  const writes = [];
+  const view = { preference: "openai", active: { provider: "openai", model: "gpt-old", configured: true },
+    providers: { openai: { source: "proxy", models: ["gpt-new"] },
+      anthropic: { source: "api", models: ["claude-external"] }, chatgpt: { email: "private" } } };
+  const client = { request: async (method, route, body) => {
+    if (method === "POST") writes.push(body);
+    return { ok: true, json: view };
+  } };
+  assert.doesNotMatch(JSON.stringify(await liveModels(client)), /private/);
+  await assert.rejects(liveModels(client, "claude-external"), /private pool/);
+  await assert.rejects(liveModels(client, "gpt-new"), /did not confirm/);
+  assert.deepEqual(writes, [{ preference: "openai", modelSource: "proxy", openaiModel: "gpt-new" }]);
+  view.active.model = "gpt-new";
+  assert.equal((await liveModels(client, "gpt-new")).active.model, "gpt-new");
+  assert.equal(writes.length, 1);
+});
+
+test("worker model reads stay on the local capability and cannot write a Supervisor preference", async () => {
+  const { liveModels } = await import("../src/cli-client.js");
+  const calls = [];
+  const client = { request: async (method, route) => {
+    calls.push([method, route]);
+    return { ok: true, json: { providers: [{ id: "codex", models: ["gpt-worker"] }] } };
+  } };
+  const summary = await liveModels(client, undefined, { worker: true });
+  assert.equal(summary.catalogs[0].source, "worker pool");
+  assert.equal(summary.active.model, "main default unknown");
+  await assert.rejects(liveModels(client, "gpt-worker", { worker: true }), /owner client/);
+  assert.deepEqual(calls, [["GET", "/fleet/api/load-balancer?refresh=1"]]);
 });

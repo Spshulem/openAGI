@@ -25,6 +25,15 @@ import { foldTerminalOutcome, mergeCardBlocked, terminalEntry } from './terminal
 const THREAD_ROUTE = new RegExp(String.raw`^\/fleet\/api\/(state|scan|reconcile|walkthrough|mode|send|owner-directive|delivery-hold|handoff-files|screen|click|feedback|diagnose|load-balancer|hooks\/turn-settled|search|search\/(index|reindex)|workspaces|hierarchy|portfolio|requests|requests\/[A-Za-z0-9_-]{1,80}\/status|ask-supervisor|catch-up\/actions|active-work|active-work\/scan|active-work\/[A-Za-z0-9_-]{1,80}\/(act|verify)|cleanup\/(candidates|closeout|archive)|secrets\/deliver|projects|projects\/[A-Za-z0-9_.%-]{1,120}|themes\/sync|dispatch|repo-status|prs\/audit|preferences|route|tasks\/claim|sessions\/(start|lifecycle|tag)|cards\/batch|cards\/[A-Za-z0-9:%_-]{1,160}\/(?:act|admin-merge)|suggestions|suggestions\/[A-Za-z0-9_-]{1,80}|fixes|fixes\/[A-Za-z0-9_-]{1,80}\/(stop|revise)|apps\/(conductor|codex)\/(open|quit|restart|running)|questions\/[A-Za-z0-9_-]{1,80}|actions\/[A-Za-z0-9_-]{1,80}\/send|threads\/(?:${THREAD_KIND_PATTERN})(:|%3A)[A-Za-z0-9_.-]{1,120}(\/(push|mute|unmute|transcript|organize|archive|unarchive|settings|failover))?)$`);
 const LIGHTWEIGHT_REMOTE_ROUTES = /^\/fleet\/api\/(owner-directive|delivery-hold|load-balancer|hierarchy|search|workspaces|portfolio|requests(?:\/[A-Za-z0-9_-]{1,80}\/status)?|ask-supervisor|prs\/audit|repo-status|diagnose|cleanup\/candidates|projects(?:\/[A-Za-z0-9_.%-]{1,120})?|threads\/[^/]+\/(?:transcript|organize|settings)|hooks\/turn-settled)$/;
 
+// Exactly the fleet requests main may send this computer's capability. A
+// worker-only fleet computer serves this same set locally
+// (main-data-router.js), so both reach one FleetSupervisor.
+export function isFleetCapabilityRequest(method, path) {
+  if (typeof path !== 'string' || !THREAD_ROUTE.test(path)) return false;
+  if (method === 'GET' || method === 'POST') return true;
+  return method === 'DELETE' && /^\/fleet\/api\/projects\/[A-Za-z0-9_.%-]{1,120}$/.test(path);
+}
+
 export function createFleetCapability(supervisor) {
   const route = createFleetRoute({ supervisor });
   return {
@@ -35,10 +44,9 @@ export function createFleetCapability(supervisor) {
     // so time queued before this Mac picked it up counts): app sends end
     // inside it.
     async invoke(operation, payload, { expiresAt = null } = {}) {
-      const allowDelete = payload.method === 'DELETE' && /^\/fleet\/api\/projects\/[A-Za-z0-9_.%-]{1,120}$/.test(payload.path);
-      if (operation !== 'request' || !payload || typeof payload.path !== 'string'
-          || !THREAD_ROUTE.test(payload.path)
-          || (!['GET', 'POST'].includes(payload.method) && !allowDelete)) throw new Error('Unsupported fleet request');
+      if (operation !== 'request' || !payload || !isFleetCapabilityRequest(payload.method, payload.path)) {
+        throw new Error('Unsupported fleet request');
+      }
       const deadlineAt = Date.parse(expiresAt ?? '');
       const url = new URL(payload.path, 'http://localhost');
       if (payload.path === '/fleet/api/diagnose') for (const key of ['window', 'area']) {
@@ -125,8 +133,9 @@ export function createFleetCapability(supervisor) {
         if (payload.body?.minIdleMinutes !== undefined) url.searchParams.set('minIdleMinutes', String(payload.body.minIdleMinutes));
         if (payload.body?.limit !== undefined) url.searchParams.set('limit', String(payload.body.limit));
       }
-      if (/^\/fleet\/api\/threads\/[^/]+\/transcript$/.test(payload.path) && payload.body?.limit !== undefined) {
-        url.searchParams.set('limit', String(payload.body.limit));
+      if (/^\/fleet\/api\/threads\/[^/]+\/transcript$/.test(payload.path)) {
+        if (payload.body?.limit !== undefined) url.searchParams.set('limit', String(payload.body.limit));
+        if (typeof payload.body?.handoffTo === 'string') url.searchParams.set('handoffTo', payload.body.handoffTo);
       }
       if (/^\/fleet\/api\/threads\/[^/]+$/.test(payload.path) && payload.method === 'GET') {
         if (payload.body?.limit !== undefined && payload.body?.limit !== null) url.searchParams.set('limit', String(payload.body.limit));
@@ -591,7 +600,9 @@ export class RemoteFleetSupervisor {
       const effectiveTimeoutMs = resolveFleetRequestTimeoutMs(method, path, body, timeoutMs);
       // The thread already carries its questions and conversation. Serializing the
       // entire fleet on every chat poll can exhaust the node result budget.
-      const isLightweight = LIGHTWEIGHT_REMOTE_ROUTES.test(path)
+      const hostInventory = method === 'GET'
+        && (path === '/fleet/api/load-balancer' || path === '/fleet/api/sessions/lifecycle');
+      const isLightweight = hostInventory || LIGHTWEIGHT_REMOTE_ROUTES.test(path)
         || (method === 'GET' && /^\/fleet\/api\/threads\/[^/]+$/.test(path));
       const payload = {
         method,
@@ -608,7 +619,9 @@ export class RemoteFleetSupervisor {
       } catch (primaryErr) {
         const primaryMsg = String(primaryErr?.message ?? '');
         const primaryOffline = /selected node is not connected|no poll in|not connected/i.test(primaryMsg);
-        const failoverSafe = primaryOffline && (
+        // Pool credentials and paginated session inventories belong to one
+        // computer. A healthy peer is not evidence about the selected host.
+        const failoverSafe = primaryOffline && !hostInventory && (
           method === 'GET'
           || path === '/fleet/api/send'
           || path === '/fleet/api/sessions/start'
@@ -1087,6 +1100,7 @@ export class RemoteFleetSupervisor {
   async diagnose(options = {}) { return this.request('GET', '/fleet/api/diagnose', options); }
   async loadBalancer(options = {}) {
     const forceRefresh = Boolean(options?.forceRefresh ?? options?.refresh);
+    if (forceRefresh) this._lbCache = null;
     const now = Date.now();
     const age = this._lbCache ? (now - this._lbCache.at) : Infinity;
     if (!forceRefresh && this._lbCache && age < 20_000) {
@@ -1096,10 +1110,15 @@ export class RemoteFleetSupervisor {
       if (!this._lbRefreshPromise || forceRefresh) {
         const p = this.request('GET', '/fleet/api/load-balancer', { refresh: forceRefresh })
           .then((body) => {
-            if (body && typeof body === 'object') {
+            if (!Array.isArray(body?.providers) && !Array.isArray(body?.accounts)) throw new Error('Invalid fleet load balancer response');
+            if (this._lbRefreshPromise === p) {
               this._lbCache = { at: Date.now(), body };
             }
             return body;
+          })
+          .catch((error) => {
+            if (this._lbRefreshPromise === p) this._lbCache = null;
+            throw error;
           })
           .finally(() => {
             if (this._lbRefreshPromise === p) this._lbRefreshPromise = null;
@@ -1349,14 +1368,16 @@ export class RemoteFleetSupervisor {
     const item = (active?.items ?? []).find((it) => it.id === cleanId) ?? null;
     if (!item) throw new Error(`No tracked goal with id "${cleanId}".`);
     const remaining = Number.isInteger(cursor?.remaining) ? cursor.remaining : null;
-    const accomplished = remaining === 0 || item.outcomeVerified === true;
+    const accomplished = item.outcomeVerified === true;
+    const readyForOwnerSignoff = !accomplished && remaining === 0;
     return {
       ok: true,
       id: cleanId,
       accomplished,
-      continueRequired: !accomplished,
+      readyForOwnerSignoff,
+      continueRequired: !accomplished && !readyForOwnerSignoff,
       confidence: accomplished ? 1 : 0,
-      note: accomplished
+      note: accomplished || readyForOwnerSignoff
         ? 'All tracked batches satisfied; ready for owner verification (`confirm_done`).'
         : 'Definition of Done is not yet satisfied; continue next batch.',
       item
@@ -1686,6 +1707,14 @@ export class RemoteFleetSupervisor {
     const combined = refusedLater(combineBatchResults(remoteRes, localRes));
     if (combined?.succeeded > 0) this.noteOwnerAck();
     return combined;
+  }
+  async requestRelayDraft(source, target) {
+    const path = `/fleet/api/threads/${encodeURIComponent(source)}/transcript`;
+    const { draft } = await this.request('GET', path, { handoffTo: target });
+    if (draft?.status !== 'draft' || draft.delivered !== false || draft.source !== source || draft.target !== target) {
+      throw new Error('The fleet host did not verify the requested relay. Update the host before retrying.');
+    }
+    return draft;
   }
   async readChatTranscript({ key, limit = 20 } = {}) {
     const cleanKey = typeof key === 'string' ? key.trim() : '';

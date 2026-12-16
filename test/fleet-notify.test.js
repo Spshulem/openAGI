@@ -103,6 +103,33 @@ test("buzzkit push posts once with a deep link and never exposes the endpoint", 
   assert.doesNotMatch(leaks, /secret-device-id-123/);
 });
 
+test("deduplicated delivery preserves acceptance and backoff still refreshes local outreach", async (t) => {
+  const base = setup(t, { push: "buzzkit" });
+  const outreach = new OutreachStore({ dir: path.join(base.home, "outreach") });
+  const notifier = createNotifier({
+    config: base.config,
+    store: base.store,
+    runtime: { outreach },
+    fetchImpl: async (url, init) => { base.fetches.push({ url, init }); return { ok: true, status: 200 }; },
+    now: () => NOON,
+    log: () => {}
+  });
+  const first = await notifier.notifyQuestion(base.question);
+  assert.equal(outreach.get(first.outreachId).delivery.status, "accepted");
+  assert.equal(outreach.get(first.outreachId).delivery.attempts, 1);
+  const again = await notifier.notifyQuestion(base.store.question(base.question.id));
+  assert.equal(again.skipped, "already-pushed");
+  assert.equal(outreach.get(first.outreachId).delivery.status, "accepted");
+  assert.equal(outreach.get(first.outreachId).delivery.attempts, 1);
+
+  outreach.recordDelivery(first.outreachId, { status: "failed", reason: "push-failed", at: NOON, retryAfterMs: 900_000 });
+  const changed = base.store.upsertQuestion({ dedupeKey: "ready:o/r#6522", threadKey: "codex:t1", prRef: "o/r#6522", title: "Updated decision", body: "New local copy", options: ["merge"] });
+  const held = await notifier.notifyQuestion(changed);
+  assert.equal(held.skipped, "delivery-backoff");
+  assert.equal(outreach.get(first.outreachId).title, "Updated decision");
+  assert.equal(outreach.get(first.outreachId).delivery.status, "failed");
+});
+
 test("no url is sent without a public url", async (t) => {
   const { fetches, notifier, question } = setup(t, { push: "buzzkit" });
   await notifier.notifyQuestion(question);

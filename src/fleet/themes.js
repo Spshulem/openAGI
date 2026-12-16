@@ -1564,6 +1564,53 @@ export async function dispatchManagerGoal(
     });
   };
 
+  // An exec launch is not a delivery receipt. Tie this exact dispatch to
+  // its child action; a late exit must never overwrite a reassigned goal.
+  const recordExistingDispatch = (persisted, sent, threadKey, reason) => {
+    const child = sent?.delivery;
+    const pending = child?.status === "sent" && typeof child.done?.then === "function";
+    const delivery = pending
+      ? { ...child, status: "queued", detail: "Background delivery started; awaiting a receipt." }
+      : child;
+    const status = delivery?.status ?? "blocked";
+    const accepted = status === "sent" || status === "queued";
+    if (!accepted) recordDeliveryFailure(persisted, sent);
+    else if (!pending) recordRecoveredOwner(persisted, sent);
+    const action = supervisor.store?.recordAction?.({
+      kind: "dispatch-goal", playbook: "manager-dispatch", threadKey,
+      status: accepted ? status : "blocked", by: "owner", reason: clampText(reason, 240),
+      ...(pending ? { deliveryActionId: child.actionId, goalId: persisted.item.id } : {})
+    });
+    if (pending) {
+      const { id, updatedAt, goal } = persisted.item;
+      const settle = reached => {
+        const receipt = child.actionId && supervisor.store?.action?.(child.actionId);
+        if (receipt && receipt.threadKey !== threadKey) return;
+        // A detached writer is still running. Do not assume it succeeded.
+        if (reached === true && receipt?.running) return;
+        const failed = reached !== true || receipt?.status === "failed";
+        const detail = failed
+          ? (/writer-locked/i.test(receipt?.detail ?? "")
+            ? "Writer locked. Check the existing turn and its receipt before any retry."
+            : "Background delivery unconfirmed. Check the existing turn before any retry.")
+          : "Background delivery confirmed; outcome not yet verified.";
+        if (action?.id) supervisor.store?.updateAction?.(action.id, { status: failed ? "failed" : "sent", detail });
+        const current = supervisor.activeWork?.state?.items?.find(x => x.id === id);
+        if (failed && current?.owner?.threadKey === threadKey && current.goal === goal && current.updatedAt === updatedAt
+            && current.state === "active" && !current.outcomeVerified && !current.archivedAt) {
+          recordDeliveryFailure(persisted, { delivery: { detail } });
+        }
+        supervisor.emitFleet?.("goal-dispatched");
+      };
+      void Promise.resolve(child.exitedSuccessfully ?? child.done).then(settle, () => settle(false)).catch(() => {
+        // A persistence failure must not cause a second send.
+        supervisor.emitFleet?.("active-work-updated");
+      });
+    }
+    return { ok: accepted, status: status === "queued" ? "queued_existing" : (accepted ? "routed_existing" : "blocked"),
+      message: delivery?.detail ?? null, delivery: delivery ?? null };
+  };
+
   // Explicit session override (e.g. confirming a previewed chat from UI).
   if (targetKey && normalizedMode !== "preview" && normalizedMode !== "force_new") {
     const cleanKey = String(targetKey).trim();
@@ -1593,25 +1640,11 @@ export async function dispatchManagerGoal(
     }
     const persisted = persistDispatchOutcome({ projectName: project || known?.workspace || "General", threadKey: cleanKey, ownerLabel: knownTitle, workflowStage: "implementing", nextAction: "Existing owner acknowledges the request" });
     const sent = await supervisor.sendOwnerMessage(cleanKey, formatManagerDirective(cleanGoal, project || "Project"), { deadlineAt, queue: true, images, goalId: persisted?.item?.id ?? null });
-    const deliveryStatus = sent?.delivery?.status ?? "blocked";
-    const ok = deliveryStatus === "sent" || deliveryStatus === "queued";
-    if (!ok) recordDeliveryFailure(persisted, sent);
-    else recordRecoveredOwner(persisted, sent);
-    supervisor?.store?.recordAction?.({
-      kind: "dispatch-goal",
-      playbook: "manager-dispatch",
-      threadKey: cleanKey,
-      status: ok ? deliveryStatus : "blocked",
-      by: "owner",
-      reason: clampText(`manager goal routed to ${cleanKey}: ${cleanGoal}`, 240)
-    });
+    const result = recordExistingDispatch(persisted, sent, cleanKey, `manager goal routed to ${cleanKey}: ${cleanGoal}`);
     return {
-      ok,
-      status: deliveryStatus === "queued" ? "queued_existing" : (ok ? "routed_existing" : "blocked"),
-      message: sent?.delivery?.detail ?? null,
+      ...result,
       project: project ? { id: String(project).toLowerCase(), name: String(project) } : null,
-      matchedSession: { key: cleanKey, title: knownTitle, state: knownState },
-      delivery: sent?.delivery ?? null
+      matchedSession: { key: cleanKey, title: knownTitle, state: knownState }
     };
   }
 
@@ -2061,30 +2094,16 @@ export async function dispatchManagerGoal(
       nextAction: "Existing owner acknowledges the request"
     });
     const sent = await supervisor.sendOwnerMessage(best.session.key, directive, { deadlineAt, queue: true, images, goalId: persisted?.item?.id ?? null });
-    const deliveryStatus = sent?.delivery?.status ?? "blocked";
-    const delivered = deliveryStatus === "sent" || deliveryStatus === "queued";
-    if (!delivered) recordDeliveryFailure(persisted, sent);
-    else recordRecoveredOwner(persisted, sent);
-    supervisor?.store?.recordAction?.({
-      kind: "dispatch-goal",
-      playbook: "manager-dispatch",
-      threadKey: best.session.key,
-      status: delivered ? deliveryStatus : "blocked",
-      by: "owner",
-      reason: clampText(`routed manager goal to existing ${targetProject.name} session "${best.session.title}" (conf=${matchedSummary.confidence})`, 240)
-    });
+    const result = recordExistingDispatch(persisted, sent, best.session.key, `routed manager goal to existing ${targetProject.name} session "${best.session.title}" (conf=${matchedSummary.confidence})`);
     supervisor?.emitFleet?.("goal-dispatched");
     return {
-      ok: delivered,
-      status: deliveryStatus === "queued" ? "queued_existing" : (delivered ? "routed_existing" : "blocked"),
-      message: sent?.delivery?.detail ?? null,
+      ...result,
       project: projectSummary,
       inferredTheme: best.session.theme || inferredTheme.name,
       candidatesChecked: allSessions.length,
       matchedSession: matchedSummary,
       alternatives,
-      newSessionTarget,
-      delivery: sent?.delivery ?? null
+      newSessionTarget
     };
   }
 
@@ -2267,30 +2286,16 @@ export async function dispatchManagerGoal(
           nextAction: "Existing owner acknowledges the request"
         });
         const sent = await supervisor.sendOwnerMessage(safetyThread.key, directive, { deadlineAt, queue: true, images, goalId: persistedReuse?.item?.id ?? null });
-        const deliveryStatus = sent?.delivery?.status ?? "blocked";
-        const delivered = deliveryStatus === "sent" || deliveryStatus === "queued";
-        if (!delivered) recordDeliveryFailure(persistedReuse, sent);
-        else recordRecoveredOwner(persistedReuse, sent);
-        supervisor?.store?.recordAction?.({
-          kind: "dispatch-goal",
-          playbook: "manager-dispatch",
-          threadKey: safetyThread.key,
-          status: delivered ? deliveryStatus : "blocked",
-          by: "owner",
-          reason: clampText(`routed manager goal to existing ${targetProject.name} session "${safetyEntry.session.title}" (${safetyReuseHit.reason || "safety reuse"})`, 240)
-        });
+        const result = recordExistingDispatch(persistedReuse, sent, safetyThread.key, `routed manager goal to existing ${targetProject.name} session "${safetyEntry.session.title}" (${safetyReuseHit.reason || "safety reuse"})`);
         supervisor?.emitFleet?.("goal-dispatched");
         return {
-          ok: delivered,
-          status: deliveryStatus === "queued" ? "queued_existing" : (delivered ? "routed_existing" : "blocked"),
-          message: sent?.delivery?.detail ?? null,
+          ...result,
           project: projectSummary,
           inferredTheme: safetyEntry.session.theme,
           candidatesChecked: allSessions.length,
           matchedSession: matchedSummary,
           alternatives: [],
-          newSessionTarget,
-          delivery: sent?.delivery ?? null
+          newSessionTarget
         };
       }
     }

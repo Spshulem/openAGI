@@ -1,3 +1,5 @@
+import { decisionsKey } from "./provider-transport.js";
+import { scheduledRunLabel } from "./scheduled-message.js";
 import os from "node:os";
 import { LOCAL_FILES_CAPABILITY, createLocalFilesCapability } from "./local-files-capability.js";
 import { renderPhonePairingPage } from "./phone-pairing-page.js";
@@ -43,8 +45,7 @@ import { createCodingRoute } from "./coding/routes.js";
 import { CODING_IMPORT_CAPABILITY_ID, createCodingImportCapability } from "./coding/remote-import.js";
 import { createCodexWriterLockReader } from "./coding/importers/codex.js";
 import { readLiveClaudePeers } from "./coding/importers/claude.js";
-import { runImport as runCodingImport, shouldAutoImportHistory } from "./coding/importers/index.js";
-import { batchPaseoTakeover } from "./coding/takeover.js";
+import { syncCodingHistory, shouldAutoImportHistory } from "./coding/importers/index.js";
 import { readExhaustedLoadBalancerProviders } from "./fleet/lb-status.js";
 import { CODING_DIFF_CAPABILITY_ID, createCodingDiffCapability } from "./coding/git-diff.js";
 import { WriterLeaseManager } from "./coding/leases.js";
@@ -76,6 +77,11 @@ import { createRequire } from "node:module";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 
 const PACKAGE_VERSION = createRequire(import.meta.url)("../package.json").version;
+// Everything a worker-only node credential may do on a main (all POST).
+const WORKER_ONLY_NODE_ROUTES = new Set([
+  "/nodes/heartbeat", "/nodes/control/poll", "/nodes/control/result",
+  "/nodes/history/poll", "/nodes/history/result", "/nodes/revoke"
+]);
 import {
   buildSetCookie,
   checkAuth,
@@ -90,7 +96,8 @@ import { createCompanionRoutes, connectionsPage } from "./companion-routes.js";
 import { inferToneScore } from "./outcome-store.js";
 import { hasConfiguredModel, isFirstRun, renderWizard, renderAdvancedWizard, saveEnv } from "./setup-wizard.js";
 import { readModelUpgradeCache } from "./model-upgrades.js";
-import { isUnmeteredProxyBaseUrl } from "./model-provider.js";
+import { providerTransport } from "./provider-transport.js";
+import { localModels, providerCatalog } from "./supervisor-catalog.js";
 import {
   NodeRegistry,
   readOrCreateIdentity,
@@ -220,8 +227,6 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
   const modelSettings = () => {
     const active = runtime.agentHost?.modelProvider;
     const inner = unwrapProvider(active);
-    const sharedPrivateProxy = isUnmeteredProxyBaseUrl(process.env.OPENAI_BASE_URL ?? process.env.ANTHROPIC_BASE_URL)
-      && Boolean(String(process.env.ANTHROPIC_AUTH_TOKEN ?? process.env.CODEX_LB_API_KEY ?? "").trim());
     return {
       onboardingPending: !hasConfiguredModel(),
       preference: (process.env.OPENAGI_PROVIDER ?? "auto").toLowerCase(),
@@ -233,8 +238,8 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
         offlineFallback: active?.constructor?.name === "OfflineFallbackProvider"
       },
       providers: {
-        anthropic: { configured: Boolean(process.env.ANTHROPIC_API_KEY), model: process.env.ANTHROPIC_MODEL ?? null },
-        openai: { configured: Boolean(process.env.OPENAI_API_KEY) || sharedPrivateProxy, model: process.env.OPENAI_MODEL ?? null },
+        anthropic: { configured: Boolean(providerTransport("anthropic").apiKey), model: process.env.ANTHROPIC_MODEL ?? null },
+        openai: { configured: Boolean(providerTransport("openai").apiKey), model: process.env.OPENAI_MODEL ?? null },
         onDevice: { available: isMobileProfile() || process.platform === "darwin", connected: Boolean(deviceModelHub.connected && deviceModelHub.info && deviceModelHub.info.model !== "unavailable") },
         local: { configured: Boolean(process.env.OPENAGI_LOCAL_MODEL), model: process.env.OPENAGI_LOCAL_MODEL ?? null, baseUrl: process.env.OPENAGI_LOCAL_BASE_URL ?? "http://localhost:11434/v1" },
         chatgpt: (() => { try { const st = chatgptStatus({ dataDir }); return { signedIn: st.signedIn && st.planEnabled, email: st.email ?? null }; } catch { return { signedIn: false, email: null }; } })(),
@@ -669,6 +674,10 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
   // that need a main and a node with different configuration in one process.
   const serviceProbe = options.serviceProbe ?? new ServiceProbe(options.serviceProbeOptions);
   const getServiceEnv = () => options.serviceEnv ?? process.env;
+  // This computer runs the coding fleet itself. Main reaches this exact
+  // FleetSupervisor over the node control channel ("fleet-supervisor").
+  const hostsFleetSupervisor = () => process.env.OPENAGI_FLEET_SUPERVISOR === "1"
+    && !process.env.OPENAGI_FLEET_NODE && Boolean(runtime.fleetSupervisor);
   const allowInsecureNodeRelay = options.allowInsecureNodeRelay === true
     || String(process.env.OPENAGI_ALLOW_INSECURE_NODE_RELAY ?? "").toLowerCase() === "true"
     || process.env.OPENAGI_ALLOW_INSECURE_NODE_RELAY === "1";
@@ -913,7 +922,14 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
   events.on("computer-use", (data) => broadcast("computer-use", data));
   events.on("outreach", (data) => broadcast("outreach", data));
   events.on("outreach-resolved", (data) => broadcast("outreach-resolved", data));
-  events.on("coding-event", (data) => broadcast("coding-event", data));
+  events.on("coding-event", (data) => {
+    broadcast("coding-event", data);
+    // Coding/Paseo owner turns must enter the durable Requests/Active Work
+    // intake immediately, even when the owner never opens the Fleet page.
+    if (data?.type === "message" && data?.event?.role === "user") {
+      runtime.fleetSupervisor?.scheduleOwnerRequestIntake?.();
+    }
+  });
   events.on("coding-queue", (data) => broadcast("coding-queue", data));
   events.on("coding-approval", (data) => broadcast("coding-approval", data));
   events.on("outreach-updated", (data) => broadcast("outreach-updated", data));
@@ -1491,7 +1507,7 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
       });
       providers.set("self-update", selfUpdateCapability);
     }
-    if (process.env.OPENAGI_FLEET_SUPERVISOR === "1" && !process.env.OPENAGI_FLEET_NODE && runtime.fleetSupervisor) {
+    if (hostsFleetSupervisor()) {
       providers.set("fleet-supervisor", createFleetCapability(runtime.fleetSupervisor));
     }
     // Owner-approved file handoff from this computer (local-files-capability.js):
@@ -1600,9 +1616,12 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
     // safely retry with the same token after a restart instead of becoming
     // permanently locked out of its stable node id.
     if (pairing.nodeToken && pairing.nodeEnrollmentConfirmed === true) return pairing.nodeToken;
+    // A worker-only pairing never creates, stores, or sends an owner-proxy
+    // credential; main records the enrollment without that grant.
+    const workerOnly = pairing.workerOnly === true;
     const nodeToken = pairing.nodeToken ?? randomBytes(32).toString("base64url");
-    const ownerProxyToken = pairing.ownerProxyToken ?? randomBytes(32).toString("base64url");
-    if (pairing.nodeToken !== nodeToken || pairing.ownerProxyToken !== ownerProxyToken
+    const ownerProxyToken = workerOnly ? null : (pairing.ownerProxyToken ?? randomBytes(32).toString("base64url"));
+    if (pairing.nodeToken !== nodeToken || (pairing.ownerProxyToken ?? null) !== ownerProxyToken
         || pairing.nodeEnrollmentConfirmed !== false) {
       writeNodeConfig({ remote: pairing.remote, token: pairing.token,
         nodeToken, ownerProxyToken, nodeEnrollmentConfirmed: false }, dataDir);
@@ -1619,7 +1638,9 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
           "content-type": "application/json",
           ...(pairing.token ? { authorization: `Bearer ${pairing.token}` } : {})
         },
-        body: JSON.stringify({ nodeId: identity.nodeId, nodeToken, ownerProxyToken }),
+        body: JSON.stringify(workerOnly
+          ? { nodeId: identity.nodeId, nodeToken, workerOnly: true }
+          : { nodeId: identity.nodeId, nodeToken, ownerProxyToken }),
         redirect: "manual",
         signal: enrollmentController.signal
       });
@@ -1632,15 +1653,23 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
     // wire. Never overwrite the repaired pairing with that late response.
     const current = readNodeConfig(dataDir);
     if (current?.remote !== pairing.remote || current.nodeToken !== nodeToken
-        || current.ownerProxyToken !== ownerProxyToken || current.token !== pairing.token) {
+        || (current.ownerProxyToken ?? null) !== ownerProxyToken || current.token !== pairing.token
+        || (current.workerOnly === true) !== workerOnly) {
       throw new Error("pairing changed during enrollment");
+    }
+    // An older main ignores workerOnly: the node still holds no owner
+    // credential, but that main does not narrow what this one accepts.
+    const workerOnlyEnforced = workerOnly ? body.workerOnly === true : undefined;
+    if (workerOnly && !workerOnlyEnforced) {
+      console.warn("[openagi] worker-only pairing confirmed, but the main does not enforce worker-only limits; update the main, then unpair and pair again");
     }
     writeNodeConfig({
       remote: pairing.remote,
       token: null,
       nodeToken,
       ownerProxyToken,
-      nodeEnrollmentConfirmed: true
+      nodeEnrollmentConfirmed: true,
+      ...(workerOnly ? { workerOnly: true, workerOnlyEnforced } : {})
     }, dataDir);
     return nodeToken;
   };
@@ -1718,12 +1747,22 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
       const workbenchOwnerProxy = workbenchSyncRequest && Boolean(requestNodeId)
         && ![MOBILE_PLATFORM, EVEN_G2_PLATFORM].includes(requestEnrollment?.platform)
         && nodeRegistry.authenticateOwnerProxy(requestNodeId, scopedBearer);
+      // A worker-only computer was paired without owner authority. Its
+      // credential heartbeats, fetches and answers its own control and
+      // history work, and revokes itself. No chat, task, memory, roster,
+      // integration, or reconnect route accepts it.
+      const workerOnlyRouteAllowed = requestEnrollment?.workerOnly !== true
+        || (method === "POST" && WORKER_ONLY_NODE_ROUTES.has(pathname));
       // On an authenticated main, operational node routes accept ONLY the
       // credential enrolled for this stable node id. A main-wide dashboard
       // token must never let one paired node poll another node's control queue.
       const nodeScopedAuth = ownerProxyRoute || ((nodeScopedRoute || nodeClientRoute || mobileNodeRoute)
-        ? g2NodeRouteAllowed && mobileRouteAllowed && nodeRegistry.authenticate(requestNodeId, scopedBearer)
+        ? g2NodeRouteAllowed && mobileRouteAllowed && workerOnlyRouteAllowed && nodeRegistry.authenticate(requestNodeId, scopedBearer)
         : false);
+      // Name the limit only to the holder of that node's own credential.
+      const nodeCredentialRefusal = !workerOnlyRouteAllowed && nodeRegistry.authenticate(requestNodeId, scopedBearer)
+        ? "this computer is paired worker-only; its credential is limited to heartbeat and control routes"
+        : "missing or invalid scoped node credential";
       // Even Hub runs the G2 client in a phone webview whose Origin is not the
       // daemon's origin. Bypass only the browser-origin check, and only after
       // the request has proven its G2 scoped bearer credential (and, when
@@ -1797,7 +1836,8 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
         ownerAuthenticated: gatewayOwnerAuthenticated,
         ownerBearerAuthenticated: gatewayOwnerBearerAuthenticated,
         localActor: gatewayLocalActor,
-        allowInsecureRemote: allowInsecureNodeRelay
+        allowInsecureRemote: allowInsecureNodeRelay,
+        fleetHost: hostsFleetSupervisor()
       })) return;
 
       // Auth gate. Webhooks self-validate, /health stays open, setup routes
@@ -1806,13 +1846,13 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
       const setupBypass = setupActive && setupRoutes;
       if (!isPublicRoute(pathname) && !setupBypass) {
         const auth = nodeScopedRoute
-          ? { ok: Boolean(requestNodeId && nodeScopedAuth), reason: "missing or invalid scoped node credential" }
+          ? { ok: Boolean(requestNodeId && nodeScopedAuth), reason: nodeCredentialRefusal }
           : g2CodeRequest && requestNodeId
             ? { ok: g2CodeIssuer, reason: "this computer is not authorized by the main owner to request glasses codes" }
           : workbenchSyncRequest && requestNodeId
             ? { ok: workbenchOwnerProxy, reason: "this computer is not authorized by the main owner to sync Workbench auth" }
           : (nodeClientRoute || mobileNodeRoute || ownerProxyRoute) && requestNodeId
-            ? { ok: nodeScopedAuth, reason: "missing or invalid scoped node credential" }
+            ? { ok: nodeScopedAuth, reason: nodeCredentialRefusal }
             : checkAuth(req, url, getAuthToken());
         if (!auth.ok) {
           // Browsers (Accept: text/html) get the login form on ANY failed GET,
@@ -2289,10 +2329,14 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
           return sendJson(res, 400, { error: "nodeId and nodeToken are required" });
         }
         try {
-          const enrollment = nodeRegistry.enroll(body.nodeId, body.nodeToken, { ownerProxyToken: body.ownerProxyToken ?? null });
-          return sendJson(res, 200, { nodeId: body.nodeId, enrolled: true, created: enrollment.created });
+          // workerOnly: the computer asked to be paired without any owner
+          // authority. The answer echoes it so the node knows this main
+          // enforces the narrower credential.
+          const workerOnly = body.workerOnly === true;
+          const enrollment = nodeRegistry.enroll(body.nodeId, body.nodeToken, { ownerProxyToken: body.ownerProxyToken ?? null, workerOnly });
+          return sendJson(res, 200, { nodeId: body.nodeId, enrolled: true, created: enrollment.created, ...(workerOnly ? { workerOnly: true } : {}) });
         } catch (error) {
-          if (error.code === "NODE_ALREADY_ENROLLED") {
+          if (["NODE_ALREADY_ENROLLED", "WORKER_ONLY_NODE", "WORKER_ONLY_CONVERSION"].includes(error.code)) {
             return sendJson(res, 409, { error: error.message });
           }
           return sendJson(res, 400, { error: error.message });
@@ -2309,7 +2353,10 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
       }
       if (isNodeReconnectRequestRoute(method, pathname)) {
         const result = nodeReconnect.create(requestNodeId);
-        if (!result.ok) return sendJson(res, result.code === "unknown_node" ? 404 : 409, { error: result.code, message: result.message });
+        if (!result.ok) {
+          const status = result.code === "unknown_node" ? 404 : result.code === "worker_only_node" ? 403 : 409;
+          return sendJson(res, status, { error: result.code, message: result.message });
+        }
         return sendJson(res, result.created ? 201 : 200, result.request);
       }
       if (method === "GET" && pathname === "/nodes/reconnect/requests") {
@@ -2842,6 +2889,16 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
             .map((e) => row(e, { status: statusFor(e.lastSeenAt, now), statusAsOf: nowIso }));
           return respond([selfRow("main"), ...others], {
             pairedTo: null, stale: false, cachedAt: null, unreachableReason: null,
+            services: await localServicesPromise
+          });
+        }
+        if (pairing.workerOnly === true) {
+          // The main's roster is owner data; a worker-only credential is not
+          // offered it. Show the pairing itself, not a false outage.
+          const mainRow = row({ role: "main", url: pairing.remote, lastSeenAt: null }, { status: "unknown", statusAsOf: nowIso });
+          mainRow.name ??= hostLabel(pairing.remote);
+          return respond([mainRow, selfRow("node")], {
+            pairedTo: pairing.remote, workerOnly: true, stale: false, cachedAt: null, unreachableReason: null,
             services: await localServicesPromise
           });
         }
@@ -4244,6 +4301,16 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
           if (preference !== undefined && !MODEL_PREFERENCES.includes(preference)) {
             return sendJson(res, 400, { error: "invalid_preference", allowed: MODEL_PREFERENCES });
           }
+          if (body.modelSource !== undefined) {
+            if (!["openai", "anthropic"].includes(preference) ||
+                Object.keys(body).some(k => !["preference", "modelSource", preference + "Model"].includes(k))) {
+              return sendJson(res, 400, { error: "invalid_selection" });
+            }
+            const catalog = await providerCatalog(preference);
+            if (catalog.source !== body.modelSource || !catalog.models.includes(body[preference + "Model"])) {
+              return sendJson(res, 409, { error: "catalog_changed", message: "Refresh models on the hub before switching." });
+            }
+          }
           const fallback = body.apiFallback;
           if (fallback !== undefined) {
             if (!["none", "openai", "anthropic"].includes(fallback) ||
@@ -4301,8 +4368,28 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
           saveEnv({ dataDir, values, clear });
           await rebuildModelProvider();
         }
-        const cli = await setupCliStatus();
         const settings = modelSettings();
+        // Only an explicit catalog refresh launches capability probes. Routine
+        // status polling and key saves must not start CLIs or contact vendors.
+        const discover = method === "GET" && url.searchParams.get("catalog") === "1";
+        const [cli, openai, anthropic, agy] = await Promise.all([
+          setupCliStatus(), discover && providerCatalog("openai"), discover && providerCatalog("anthropic"),
+          discover && localModels("agy")
+        ]);
+        if (discover) {
+          Object.assign(settings.providers.openai, openai);
+          Object.assign(settings.providers.anthropic, anthropic);
+          settings.providers.antigravityCli = { available: !!agy.length, models: agy };
+          await Promise.all(["claude", "codex"].map(async kind => {
+            const status = cli[kind + "Cli"];
+            if (!status.available) return;
+            const live = await localModels(kind, { subscription: true });
+            if (live.length) {
+              const defaults = status.models.filter(m => ["auto", "default"].includes(m.id));
+              status.models = [...new Map([...defaults, ...live].map(m => [m.id, m])).values()];
+            }
+          }));
+        }
         return sendJson(res, 200, { ...settings, providers: { ...settings.providers, ...cli } });
       }
       // Re-run the newer-model check now (same as the daily job).
@@ -5187,7 +5274,7 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
         // KeepAlive / Mac DaemonController) respawns with the new code.
         // Pass ?all=1 or { includeNodes: true } to also fan out updates to
         // every online enrolled Linux worker node before restarting Main.
-        const body = await readJsonBody(req).catch(() => ({}));
+        const body = await readJsonLimited(req, 8 * 1024).catch(() => ({}));
         const includeNodes = url.searchParams.get("all") === "1"
           || url.searchParams.get("all") === "true"
           || body?.includeNodes === true
@@ -6255,7 +6342,6 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
               }
             };
             let deltaSyncInFlight = false;
-            let lastDeltaSyncMs = Date.now() - 15 * 60_000;
             const runPaseoDeltaSync = async () => {
               if (closing || deltaSyncInFlight) return;
               const activeSources = deltaSources.filter(sourceRootPresent);
@@ -6263,36 +6349,14 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
               const storeNow = runtime.getCodingStore?.();
               if (!storeNow) return;
               deltaSyncInFlight = true;
-              const sinceIso = new Date(Math.max(0, lastDeltaSyncMs - 5 * 60_000)).toISOString();
-              const startedMs = Date.now();
               try {
-                const localId = localIdentity?.nodeId ?? "local";
-                const job = await runCodingImport({
-                  store: storeNow,
-                  hostNodeId: localId,
-                  sources: activeSources,
-                  selection: { since: sinceIso, includeArchived: false, includeSubagents: false }
+                // History sync never transfers execution or schedule ownership.
+                await syncCodingHistory({
+                  store: storeNow, hostNodeId: localIdentity?.nodeId ?? "local", sources: activeSources
                 });
-                lastDeltaSyncMs = startedMs;
-                if (activeSources.includes("paseo") && (job?.counts?.newChats ?? 0) > 0) {
-                  const hasTransferred = storeNow.listChats?.({ includeArchived: true, limit: 500 })
-                    ?.some((c) => c?.executionState === "direct_owned" && c?.executionBinding?.transferredFrom === "paseo");
-                  if (hasTransferred) {
-                    batchPaseoTakeover({
-                      store: storeNow,
-                      directRunner: getCodingDirectRunner(),
-                      chatQueue: getCodingChatQueue(),
-                      fleetSupervisor: runtime.fleetSupervisor ?? null,
-                      paseoHome: paseoHomeDir,
-                      cronJobsPath: path.join(dataDir, "cron", "jobs.json"),
-                      hostNodeId: localId,
-                      localHostNodeId: localId,
-                      includeSchedules: false,
-                      enableDirectRunner: true
-                    });
-                  }
-                }
-              } catch { /* non-fatal background sync */ } finally {
+              } catch (error) {
+                if (error?.code !== "import_busy") console.warn("[openagi] coding history sync failed; retrying from the previous checkpoint");
+              } finally {
                 deltaSyncInFlight = false;
               }
             };
@@ -6484,7 +6548,7 @@ export function createDefaultParallelClassifier({ runtime = null, env = process.
       return { parallel: false, reason: null };
     }
     const fleetDecisions = runtime?.fleetSupervisor?.config?.decisions ?? null;
-    const apiKey = String(fleetDecisions?.apiKey ?? env?.OPENAI_API_KEY ?? "").trim();
+    const apiKey = decisionsKey(fleetDecisions, env);
     if (!apiKey) {
       return { parallel: false, reason: null };
     }
@@ -9182,6 +9246,7 @@ function renderMessageMedia(msg) {
   return figures.length ? '<div class="md-media-grid">' + figures.join("") + '</div>' : "";
 }
 
+${scheduledRunLabel.toString()}
 function appendMessage(msg, autoscroll = true, { pending = false } = {}) {
   const thread = $("thread");
   if (!thread) return;
@@ -9192,7 +9257,8 @@ function appendMessage(msg, autoscroll = true, { pending = false } = {}) {
     ? "OpenAGI approval"
     : msg.role === "assistant" && msg.metadata?.model ? \`\${msg.metadata.model} · \${msg.metadata.provider ?? ""}\` : msg.role === "user" && /^browser(?:-|$)/.test(msg.from ?? "") ? "You" : msg.from ?? "";
   // Assistant replies render markdown; user messages stay literal.
-  const body = msg.role === "assistant" && !runtimeApproval ? renderMarkdown(msg.content ?? "") : escapeHtml(msg.content ?? "");
+  const schedule = msg.role === "user" && scheduledRunLabel(msg.content);
+  const body = msg.role === "assistant" && !runtimeApproval ? renderMarkdown(msg.content ?? "") : escapeHtml(schedule || msg.content || "");
   const mediaHtml = !runtimeApproval ? renderMessageMedia(msg) : "";
   const context = msg.role === "user" ? screenContextChip(msg.metadata) : "";
   const pendingNote = pending
@@ -10223,7 +10289,15 @@ async function renderNodesOnce({ showLoading = true } = {}) {
   // The default experience when a main is down is this banner, not the table,
   // so it has to say three things plainly: we could not reach it, why, and
   // how old the rows below actually are.
-  const banner = data.stale
+  const banner = data.workerOnly
+    ? \`<div class="card">
+         <div class="name">Worker-only pairing</div>
+         <div class="desc">
+           This computer holds only its node credential for <code>\${escapeHtml(self.pairedTo ?? "")}</code>.
+           It runs work the main sends it and cannot read the main's computers or act for you there. Open the main's dashboard to see every computer.
+         </div>
+       </div>\`
+    : data.stale
     ? \`<div class="card warn-banner">
          <div class="name warn">Can't reach the main — showing what I last knew</div>
          <div class="desc">

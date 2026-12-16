@@ -10,6 +10,7 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { readJsonFile, writeJsonAtomic } from "../../file-utils.js";
 import { redactCodingText } from "../redact.js";
 import { createCanonicalId, normalizeProjectSlug, provenanceKey } from "../store.js";
 import { scanPaseoSource, unwrapAntigravityPluginSessionId } from "./paseo.js";
@@ -253,6 +254,7 @@ function heuristicKeyFor(candidate) {
 }
 
 async function scanSelectedSources({
+  sinceBySource = {},
   hostNodeId = "local",
   sources = undefined,
   selection = {},
@@ -265,7 +267,7 @@ async function scanSelectedSources({
   isDirectory = undefined
 } = {}) {
   const activeSources = normalizeSources(sources);
-  const sinceMs = selection.since ? (Date.parse(selection.since) || 0) : 0;
+  const defaultSince = selection.since ? (Date.parse(selection.since) || 0) : 0;
   const includeArchived = selection.includeArchived !== false;
   const includeSubagents = selection.includeSubagents !== false;
   const includeThinking = selection.includeThinking === true;
@@ -284,7 +286,7 @@ async function scanSelectedSources({
       timelineFetcher,
       includeArchived,
       includeThinking,
-      sinceMs
+      sinceMs: sinceBySource.paseo ?? defaultSince
     }));
   }
   if (activeSources.includes("codex")) {
@@ -292,7 +294,7 @@ async function scanSelectedSources({
       codexHome: roots.codexHome ?? (process.env.CODEX_HOME || path.join(home, ".codex")),
       hostNodeId,
       includeArchived,
-      sinceMs,
+      sinceMs: sinceBySource.codex ?? defaultSince,
       writerLocks,
       codexBinaryAvailable,
       isDirectory
@@ -302,7 +304,7 @@ async function scanSelectedSources({
     scans.push(await scanClaudeSource({
       claudeHome: roots.claudeHome ?? (process.env.CLAUDE_CONFIG_DIR || path.join(home, ".claude")),
       hostNodeId,
-      sinceMs,
+      sinceMs: sinceBySource.claude ?? defaultSince,
       includeSubagents,
       includeThinking,
       claudeBinaryAvailable,
@@ -332,7 +334,7 @@ async function scanSelectedSources({
       hostNodeId,
       includeArchived,
       includeThinking,
-      sinceMs
+      sinceMs: sinceBySource.conductor ?? defaultSince
     }));
   }
   if (activeSources.includes("antigravity")) {
@@ -351,7 +353,7 @@ async function scanSelectedSources({
       hostNodeId,
       includeArchived,
       includeThinking,
-      sinceMs
+      sinceMs: sinceBySource.antigravity ?? defaultSince
     }));
   }
   if (activeSources.includes("opencode")) {
@@ -370,7 +372,7 @@ async function scanSelectedSources({
       hostNodeId,
       includeArchived,
       includeThinking,
-      sinceMs
+      sinceMs: sinceBySource.opencode ?? defaultSince
     }));
   }
   if (activeSources.includes("cursor")) {
@@ -392,7 +394,7 @@ async function scanSelectedSources({
       hostNodeId,
       includeArchived,
       includeThinking,
-      sinceMs
+      sinceMs: sinceBySource.cursor ?? defaultSince
     }));
   }
 
@@ -667,7 +669,56 @@ export function reconcileRemotePreviewWithStore(preview, { store, hostNodeId } =
   };
 }
 
-export async function runImport({
+// One store has one shared provenance and watermark transaction. Never let a
+// periodic sync interleave with a manual import while either yields to the UI.
+const importing = new WeakSet();
+
+export async function runImport(options = {}) {
+  const { store } = options;
+  if (!store) throw new Error("runImport requires a CodingStore.");
+  if (importing.has(store)) {
+    throw Object.assign(new Error("An import is already running."), { code: "import_busy", status: 409 });
+  }
+  importing.add(store);
+  try { return await importIntoStore(options); }
+  finally { importing.delete(store); }
+}
+
+// Checkpoint scan *starts*, not finishes: a source may change during the scan.
+// New sources retain the old 20-minute lookback. Previously seen sources catch
+// up after downtime with overlap, without crawling unbounded private history.
+export async function syncCodingHistory({ store, hostNodeId = "local", sources, roots, now = Date.now() }) {
+  const active = SUPPORTED_SOURCES.filter(source => sources?.includes(source));
+  if (!active.length || importing.has(store)) return null;
+  const file = path.join(store.dir, "history-sync.json");
+  const previous = readJsonFile(file, null, { quarantine: false });
+  const cursors = previous?.version === 1 && previous.hostNodeId === hostNodeId ? { ...previous.cursors } : {};
+  const sinceBySource = {};
+  let initialize = false;
+  for (const source of active) {
+    const cursor = cursors[source];
+    if (!Number.isSafeInteger(cursor) || cursor <= 0 || cursor > now) {
+      cursors[source] = now - 15 * 60_000;
+      initialize = true;
+    }
+    sinceBySource[source] = Math.max(0, now - 9 * 86_400_000, cursors[source] - 5 * 60_000);
+  }
+  const persist = () => writeJsonAtomic(file, { version: 1, hostNodeId, cursors });
+  if (initialize) persist(); // A failed first scan must retry the same window.
+  const since = new Date(Math.min(...Object.values(sinceBySource))).toISOString();
+  const job = await runImport({
+    store, hostNodeId, sources: active, roots, sinceBySource,
+    selection: { since, includeArchived: false, includeSubagents: false }
+  });
+  for (const source of active) {
+    if (job.sourceStatus?.[source]?.available === true) cursors[source] = now;
+  }
+  persist();
+  return job;
+}
+
+async function importIntoStore({
+  sinceBySource,
   store,
   hostNodeId = "local",
   sources = undefined,
@@ -681,8 +732,6 @@ export async function runImport({
   isDirectory = undefined,
   jobId = null
 } = {}) {
-  if (!store) throw new Error("runImport requires a CodingStore.");
-
   const job = store.saveImportJob({
     jobId: jobId ?? createCanonicalId("imp"),
     hostNodeId,
@@ -707,6 +756,7 @@ export async function runImport({
 
   try {
   scanned = await scanSelectedSources({
+    sinceBySource,
     hostNodeId,
     sources,
     selection,
@@ -1014,6 +1064,7 @@ export async function runImport({
 
   const finishedJob = store.saveImportJob({
     ...job,
+    sourceStatus: scanned.sourceStatus,
     status: "completed",
     counts: {
       newChats,

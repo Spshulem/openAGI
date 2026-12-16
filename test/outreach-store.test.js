@@ -135,3 +135,22 @@ test("update rewords only an open item in place, with a new seq and an outreach-
   assert.equal(reloaded.list().length, 2);
   assert.equal(reloaded.get(a.id).title, "5 stuck");
 });
+
+test("recordDelivery persists notification acceptance and bounded retry evidence", () => {
+  const dir = tmpDir();
+  const s = new OutreachStore({ dir });
+  const item = s.append({ type: "fleet-question", title: "Needs you" });
+  const at = new Date("2026-12-15T12:00:00.000Z");
+  const failed = s.recordDelivery(item.id, { status: "failed", reason: "push-failed", at, retryAfterMs: 900_000 });
+  assert.equal(failed.status, "failed");
+  assert.equal(failed.attempts, 1);
+  assert.equal(failed.reason, "push-failed");
+  assert.equal(failed.nextRetryAt, "2026-12-15T12:15:00.000Z");
+  const accepted = s.recordDelivery(item.id, { status: "accepted", reason: "accepted", at });
+  assert.equal(accepted.status, "accepted");
+  assert.equal(accepted.attempts, 2);
+  assert.equal(accepted.nextRetryAt, null);
+  const reloaded = new OutreachStore({ dir });
+  assert.equal(reloaded.get(item.id).delivery.status, "accepted");
+  assert.equal(reloaded.get(item.id).delivery.attempts, 2);
+});

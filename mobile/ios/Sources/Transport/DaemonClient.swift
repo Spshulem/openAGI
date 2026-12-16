@@ -1795,8 +1795,11 @@ extension DaemonClient {
 
     private struct Wrapped<T: Decodable>: Decodable { let skills: T?; let jobs: T? }
 
-    public func modelSettings() async throws -> ModelSettings {
-        try await json(ModelSettings.self, path: "/settings/models", method: "GET")
+    public func modelSettings(catalog: Bool = false) async throws -> ModelSettings {
+        let items = catalog ? [URLQueryItem(name: "catalog", value: "1")] : []
+        let request = try authorizedRequest(path: "/settings/models", method: "GET", queryItems: items)
+        let (data, _) = try await perform(request)
+        return try Self.decodeJSON(ModelSettings.self, from: data)
     }
 
     public func updateModelSettings(_ update: ModelSettingsUpdate) async throws -> ModelSettings {

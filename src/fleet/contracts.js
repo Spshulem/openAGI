@@ -1,3 +1,4 @@
+import { decisionsKey, privateKeepAlive } from "../provider-transport.js";
 // Shared shapes, defaults, and small helpers for the fleet supervisor.
 // Every fleet module imports from here so the units agree on names and
 // limits. Keep this file dependency-free apart from node built-ins.
@@ -14,6 +15,15 @@ export const THREAD_KINDS = Object.freeze(["codex", "claude", "conductor", "anti
 // broker's and the phone's allowlists): "kind:id", the id as sources mint it.
 export const THREAD_KIND_PATTERN = THREAD_KINDS.join("|");
 export const VERIFY_DISPATCH_OUTCOME = "Check the owning session for fresh evidence against the requested outcome.";
+export function requiresRecordingProof(scope) {
+  const clauses = String(scope ?? "").split(/\r?\n|(?<=[.!?])\s+|;\s*/);
+  return clauses.some(clause => {
+    const text = clause.trim();
+    if (!text || /^(?:do not|don't|don’t|never|no|without)\b/i.test(text)) return false;
+    return /\b(?:record|capture|film|create|make|produce|upload|host|share)\b[^\n.!?]{0,100}\b(?:demo|walkthrough|video|screencast|recording)\b/i.test(text)
+      || /\b(?:need(?:s)?|require(?:d|s)?|deliverable|one)\b[^\n.!?]{0,80}\bnarrated (?:demo|video|walkthrough|recording)\b/i.test(text);
+  });
+}
 export const THREAD_KEY_PATTERN = new RegExp(`^(?:${THREAD_KIND_PATTERN}):[A-Za-z0-9_.-]{1,120}$`);
 
 export function isThreadKey(key) {
@@ -75,7 +85,7 @@ export const SUPERVISOR_PREFIX = "[OpenAGI supervisor]";
 
 export function blockedDispatchNextStep(detail) {
   if (/\barchived\b/i.test(detail)) return "Find the active successor for this exact assignment. Do not retry the archived session.";
-  if (/\bin flight\b|\buncertain\b|\bunconfirmed\b/i.test(detail)) return "Check the existing turn and queue for a receipt before any retry.";
+  if (/\bin flight\b|\buncertain\b|\bunconfirmed\b|\bwriter[- ]locked\b/i.test(detail)) return "Check the existing turn and queue for a receipt before any retry.";
   if (/not seen since restart/i.test(detail)) return "Refresh the session inventory and verify the target before retrying.";
   return "Retry delivery to the existing owner";
 }
@@ -211,6 +221,9 @@ export const DEFAULT_RELAY_MODEL = "claude-haiku-4-5-20251001";
 // pins one.
 export const DEFAULT_REVIEW_MODEL = "claude-sonnet-5";
 export const DEFAULT_REVIEW_CODEX_MODEL = "gpt-6-luna";
+// A private Responses call can include an upstream account failover. The
+// public binary predicate endpoint has a much shorter latency budget.
+export const PRIVATE_KEEP_ALIVE_TIMEOUT_MS = 90_000;
 export const REVIEW_PROVIDERS = Object.freeze(["codex", "claude"]);
 // The Codex try leaves the Claude fallback its own full timeout.
 export const DEFAULT_REVIEW_CODEX_TIMEOUT_MS = 180_000;
@@ -535,17 +548,20 @@ export function resolveFleetConfig(env = process.env, overrides = {}) {
       timeoutMs: overrides.judge?.timeoutMs ?? 40_000
     },
     // Lightweight `/v1/decisions` (`gpt-6-luna`) keep-alive gate & goal matcher.
-    // Uses OPENAI_API_KEY directly (0% codex-lb quota draw, output_tokens: 0).
+    // Never reuse the load balancer key as a public API key.
     decisions: (() => {
-      const apiKey = String(overrides.decisions?.apiKey ?? env.OPENAI_API_KEY ?? "").trim();
+      const apiKey = decisionsKey(overrides.decisions, env);
+      const pool = !apiKey && !overrides.decisions?.url ? privateKeepAlive(env) : null;
+      const requested = Boolean(apiKey || pool || env.OPENAI_API_KEY);
       return {
-        enabled: overrides.decisions?.enabled ?? (Boolean(apiKey) && !envOff(env.OPENAGI_FLEET_DECISIONS)),
+        enabled: overrides.decisions?.enabled ?? (requested && !envOff(env.OPENAGI_FLEET_DECISIONS)),
+        ...(pool ? { keepAliveProxy: pool } : requested && !apiKey ? { transportUnavailable: true } : {}),
         apiKey,
         url: overrides.decisions?.url ?? (String(env.OPENAGI_DECISIONS_URL ?? "").trim() || "https://api.openai.com/v1/decisions"),
-        model: overrides.decisions?.model ?? (String(env.OPENAGI_DECISIONS_MODEL ?? "").trim() || DEFAULT_REVIEW_CODEX_MODEL),
+        model: overrides.decisions?.model ?? (String(env.OPENAGI_DECISIONS_MODEL ?? "").trim() || (pool ? null : DEFAULT_REVIEW_CODEX_MODEL)),
         threshold: typeof overrides.decisions?.threshold === "number" ? overrides.decisions.threshold : 0.5,
         needsOwnerThreshold: typeof overrides.decisions?.needsOwnerThreshold === "number" ? overrides.decisions.needsOwnerThreshold : 0.6,
-        timeoutMs: overrides.decisions?.timeoutMs ?? envNumber(env.OPENAGI_DECISIONS_TIMEOUT_MS, 8_000)
+        timeoutMs: overrides.decisions?.timeoutMs ?? envNumber(env.OPENAGI_DECISIONS_TIMEOUT_MS, pool ? PRIVATE_KEEP_ALIVE_TIMEOUT_MS : 8_000)
       };
     })(),
     // Disk space: safe cleanup, archive to the SD card, and asks. On with
@@ -584,6 +600,17 @@ export function resolveFleetConfig(env = process.env, overrides = {}) {
         enabled: overrides.paseo?.enabled ?? envFlag(env.OPENAGI_FLEET_PASEO),
         only: overrides.paseo?.only ?? envFlag(env.OPENAGI_FLEET_PASEO_ONLY),
         pollMs: Math.max(15000, envNumber(env.OPENAGI_PASEO_POLL_MS, 30000)),
+        // Large migrated fleets need a longer source budget than the normal
+        // one-host probe. The source still bounds each timeline read and the
+        // per-scan history budget, so raising this does not make one chat
+        // capable of starving the inventory.
+        timeoutMs: Math.max(60000, Math.min(300000, envNumber(env.OPENAGI_PASEO_TIMEOUT_MS, 180000))),
+        historyTimeoutMs: Math.max(250, Math.min(15000, envNumber(env.OPENAGI_PASEO_HISTORY_TIMEOUT_MS, 3000))),
+        // A full fleet scan must eventually hydrate every discovered session.
+        // Keep the per-tick work bounded, but allow large migrations to raise
+        // the ceiling without changing source behavior or making one scan
+        // unbounded by default.
+        historyPerScan: Math.max(1, Math.min(80, envNumber(env.OPENAGI_PASEO_HISTORY_PER_SCAN, 48))),
         url: env.OPENAGI_PASEO_URL || localPaseo.url,
         localServerId: localPaseo.serverId,
         password: env.OPENAGI_PASEO_PASSWORD ?? localPaseo.password,

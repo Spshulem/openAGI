@@ -1662,3 +1662,45 @@ test("resume_owner retries a long blocked dispatch with the complete ask before 
     ctx.cleanup();
   }
 });
+
+test("background manager dispatches reconcile the child receipt and never resend a failed turn", async t => {
+  const dataDir = makeTempDir();
+  t.after(() => fs.rmSync(dataDir, { recursive: true, force: true }));
+  const sup = new FleetSupervisor({ dataDir, config: { paseo: { enabled: false } } });
+  const targetKey = "codex:work";
+  const requests = [];
+  sup.sendOwnerMessage = async key => {
+    const action = sup.store.recordAction({ threadKey: key, playbook: "owner-message", running: true, status: "sent" });
+    let finish;
+    const done = new Promise(resolve => { finish = resolve; });
+    requests.push({ id: action.id, finish });
+    return { delivery: { status: "sent", route: "codex-exec", done, actionId: action.id } };
+  };
+  const send = async goal => {
+    const result = await sup.dispatchGoal({ project: "Test", goal, targetKey, mode: "execute" });
+    assert.equal(result.status, "queued_existing");
+    const action = sup.store.actions().find(x => x.deliveryActionId === requests.at(-1).id);
+    assert.equal(action.status, "queued");
+    return { ...requests.at(-1), action };
+  };
+  const locked = await send("Verify the build");
+  const good = await send("Check the docs");
+  const moved = await send("Validate the archive");
+  sup.trackWork({ id: moved.action.goalId, project: "Test", goal: "Validate the archive", threadKey: "codex:other" });
+  for (const req of [good, moved, locked]) {
+    const ok = req === good;
+    sup.store.updateAction(req.id, { status: ok ? "done" : "failed", running: false, detail: ok ? "ok" : "writer-locked" });
+    req.finish(ok);
+  }
+  await new Promise(resolve => setImmediate(resolve));
+  const work = req => sup.activeWork.state.items.find(x => x.id === req.action.goalId);
+  assert.equal(sup.store.action(locked.action.id).status, "failed");
+  assert.equal(work(locked).state, "blocked");
+  assert.match(work(locked).nextAction, /receipt before any retry/);
+  assert.equal(work(locked).permittedNudges, "none");
+  assert.equal(sup.store.action(good.action.id).status, "sent");
+  assert.equal(work(good).outcomeVerified, false);
+  assert.equal(work(moved).owner.threadKey, "codex:other");
+  assert.equal(work(moved).state, "active");
+  assert.equal(requests.length, 3);
+});

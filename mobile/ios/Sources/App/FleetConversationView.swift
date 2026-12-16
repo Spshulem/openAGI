@@ -726,7 +726,7 @@ struct FleetConversationView: View {
                 id: stableID,
                 actor: actorText,
                 isOwner: isOwner,
-                text: message.text,
+                text: isOwner ? ScheduledMessageDisplay.label(message.text) ?? message.text : message.text,
                 at: message.at,
                 showsHeader: showsHeader,
                 spacingBefore: spacingBefore
@@ -761,7 +761,7 @@ struct FleetConversationView: View {
                 id: "fallback-\(index)-\(message.id)",
                 actor: actorText,
                 isOwner: isOwner,
-                text: message.text,
+                text: isOwner ? ScheduledMessageDisplay.label(message.text) ?? message.text : message.text,
                 at: message.at,
                 showsHeader: !sameConsecutive,
                 spacingBefore: spacingBefore

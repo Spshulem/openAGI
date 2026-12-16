@@ -41,6 +41,14 @@ export class OutreachStore {
       needsDecision: Boolean(needsDecision),
       actions: Array.isArray(actions) ? actions : [],
       status: "unseen",
+      delivery: {
+        status: "pending",
+        attempts: 0,
+        lastAttemptAt: null,
+        acceptedAt: null,
+        nextRetryAt: null,
+        reason: null
+      },
       decision: null,
       error: null,
       createdAt: nowIso(),
@@ -138,6 +146,31 @@ export class OutreachStore {
     this.snapshot();
     this.runtime?.events?.emit?.("outreach-updated", i);
     return i;
+  }
+
+  // Durable notification readback. HTTP acceptance is recorded as accepted;
+  // the store never pretends that a remote push was displayed on a phone.
+  // Unavailable/failed paths stay visible in the feed and carry a bounded
+  // retry time so a missing endpoint cannot become a silent drop or a spam
+  // loop.
+  recordDelivery(id, { status = "pending", reason = null, at = new Date(), retryAfterMs = null } = {}) {
+    const item = this.items.get(id);
+    if (!item) return null;
+    const now = at instanceof Date ? at : new Date(at);
+    const current = item.delivery ?? { attempts: 0 };
+    const nextStatus = String(status ?? "pending");
+    const attempted = ["accepted", "failed", "blocked"].includes(nextStatus);
+    item.delivery = {
+      ...current,
+      status: nextStatus,
+      attempts: Number(current.attempts ?? 0) + (attempted ? 1 : 0),
+      lastAttemptAt: attempted ? now.toISOString() : (current.lastAttemptAt ?? null),
+      acceptedAt: nextStatus === "accepted" ? now.toISOString() : (current.acceptedAt ?? null),
+      nextRetryAt: retryAfterMs === null ? (nextStatus === "accepted" ? null : (current.nextRetryAt ?? null)) : new Date(now.getTime() + Math.max(0, Number(retryAfterMs) || 0)).toISOString(),
+      reason: reason ? String(reason).slice(0, 180) : null
+    };
+    this.snapshot();
+    return item.delivery;
   }
 
   snapshot() {

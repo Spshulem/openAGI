@@ -6,6 +6,7 @@
 //   - batchActCards: rapid multi-card triage with per-card safety preflight
 
 import { githubThrottle, throttledGh } from "./github-throttle.js";
+import { workCheckDue } from "./work-check.js";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -916,6 +917,8 @@ export async function readChatTranscript(supervisor, { key, limit = 20, requireL
             wakeable: !agent.archivedAt,
             live: true,
             fresh: true,
+            requiresAttention: agent.requiresAttention === true,
+            pendingProviderHandoff: Boolean(agent.pendingProviderHandoff),
             pendingCard: freshThread.meta?.pendingCard ?? null,
             pendingPermission: freshThread.meta?.pendingPermission ?? null,
             messageCount: messages.length,
@@ -947,6 +950,7 @@ export async function readChatTranscript(supervisor, { key, limit = 20, requireL
     if (thread) mergeDiscoveredIntoKnown(supervisor, thread);
   }
   if (!thread) {
+    if (requireLive) throw new Error("No current session status available for this transcript.");
     const conv = await supervisor?.threadConversation?.(cleanKey);
     if (!conv) throw new Error(`No session found with key "${clampText(cleanKey, 120)}". Call fleet_workspaces or fleet_search first.`);
     return {
@@ -964,7 +968,24 @@ export async function readChatTranscript(supervisor, { key, limit = 20, requireL
     };
   }
 
-  const conv = await readThreadConversation(thread, supervisor.config);
+  let liveThread = thread;
+  if (requireLive) {
+    liveThread = await supervisor.refreshThread?.(thread);
+    if (!liveThread || liveThread.key !== cleanKey || liveThread.kind !== thread.kind || liveThread.writerLocked) {
+      throw new Error("The source session could not be refreshed.");
+    }
+  }
+  const codingStore = liveThread.kind === "coding"
+    ? supervisor.runtime?.codingStore ?? supervisor.runtime?.getCodingStore?.() : null;
+  if (requireLive && liveThread.kind === "coding" && !codingStore?.readEvents) {
+    throw new Error("Current coding transcript unavailable.");
+  }
+  const conv = await readThreadConversation(liveThread, supervisor.config, {
+    codingStore, requireLive
+  });
+  if (requireLive && (conv?.unavailableReason || conv?.queuedTurns?.length || !conv?.messages?.length)) {
+    throw new Error("Current transcript unavailable or a turn is queued.");
+  }
   const messages = (conv?.messages ?? []).slice(-maxMessages).map((m) => ({
     role: m.role,
     text: redactSecrets(String(m.text ?? "")).slice(-3000),
@@ -978,7 +999,14 @@ export async function readChatTranscript(supervisor, { key, limit = 20, requireL
     repo: thread.repo ?? null,
     prRefs: thread.prRefs ?? [],
     cwd: thread.meta?.paseoCwd ?? thread.cwd ?? null,
-    status: normalizeSessionState(thread),
+    status: normalizeSessionState(liveThread),
+    ...(requireLive ? {
+      fresh: true,
+      requiresAttention: Boolean(liveThread.requiresAttention || liveThread.meta?.blockedOnOwner),
+      pendingPermission: Boolean(liveThread.meta?.pendingPermission),
+      pendingCard: Boolean(liveThread.meta?.pendingCard),
+      pendingProviderHandoff: Boolean(liveThread.meta?.pendingProviderHandoff)
+    } : {}),
     wakeable: !isThreadArchived(thread),
     ...(paseoLiveFallback ? { live: false, fresh: false } : {}),
     messageCount: messages.length,
@@ -1207,16 +1235,26 @@ export async function inspectRepoStatus(supervisor, { repo = null, workspace = n
   for (const thread of [...(supervisor?.knownThreads ?? []), ...(supervisor?.lastThreads ?? [])].map(([, value]) => value)) {
     for (const ref of thread?.prRefs ?? []) addTrackedRef(ref);
   }
-  for (const item of supervisor?.activeWork?.state?.items ?? []) addTrackedRef(item?.prRef);
+  const dueNumbers = new Set();
+  const now = supervisor?.now?.() ?? Date.now();
+  for (const item of supervisor?.activeWork?.state?.items ?? []) {
+    addTrackedRef(item?.prRef);
+    if (!workCheckDue(item, now)) continue;
+    const pr = parsePrRef(item.prRef);
+    if (pr?.repo.toLowerCase() === resolvedRepo.toLowerCase()) dueNumbers.add(pr.number);
+  }
   const represented = new Set([
     ...(Array.isArray(rawOpen) ? rawOpen : []).map((pr) => `${resolvedRepo}#${pr.number}`),
     ...(Array.isArray(rawMerged) ? rawMerged : []).map((pr) => `${resolvedRepo}#${pr.number}`)
   ]);
   const trackedPrs = [];
-  const trackedCandidates = [...trackedRefs.entries()]
+  const backlog = [...trackedRefs.entries()]
     .filter(([ref]) => !represented.has(ref))
-    .sort(([, a], [, b]) => (Date.parse(a.reconciledAt ?? "") || 0) - (Date.parse(b.reconciledAt ?? "") || 0))
-    .slice(0, 8);
+    .sort(([, a], [, b]) => (Date.parse(a.reconciledAt ?? "") || 0) - (Date.parse(b.reconciledAt ?? "") || 0));
+  // A goal's deadline needs its own PR read. Give due checks up to half
+  // the existing budget so a failing lookup cannot starve ordinary reads.
+  const due = backlog.filter(([, pr]) => dueNumbers.has(pr.number)).slice(0, 4);
+  const trackedCandidates = [...due, ...backlog.filter(entry => !due.includes(entry))].slice(0, 8);
   await Promise.all(trackedCandidates.map(async ([ref, number]) => {
     try {
       const viewed = await runImpl(

@@ -8,6 +8,7 @@
 //   - ready_to_merge      : open non-draft green PR awaiting review/merge
 //   - standing_project    : explicitly ongoing workspace/coordinator/steward/self chat
 //   - stalled_needs_nudge : interrupted/aborted, errored, red/conflicting PR, or active unverified goal
+//   - audit_pending        : discovered, but its timeline has not hydrated yet
 //   - ready_to_archive    : superseded failover, verified close-out, merged-PR idle, or dormant >7d with no open work
 //   - archived            : already archived
 
@@ -16,6 +17,7 @@ import { needsOwnerDecision } from "./cards.js";
 import { prReadiness } from "./classify.js";
 import { evaluateCloseoutForThread } from "./cleanup.js";
 import { resolveCloseoutChecklist } from "./preferences.js";
+import { indexedPrEvidence } from "./session-index.js";
 
 export const SESSION_LIFECYCLE_STATUSES = Object.freeze([
   "active",
@@ -23,6 +25,7 @@ export const SESSION_LIFECYCLE_STATUSES = Object.freeze([
   "ready_to_merge",
   "standing_project",
   "stalled_needs_nudge",
+  "audit_pending",
   "ready_to_archive",
   "archived"
 ]);
@@ -57,6 +60,13 @@ export function classifySessionLifecycle(
   const key = String(thread?.key ?? "");
   if (thread?.archived || thread?.state === "archived") {
     return { status: "archived", reason: "already archived", recommendedAction: "none" };
+  }
+
+  // Discovery without a readable timeline is coverage work, not evidence of
+  // failure. Keep it visible in the full-fleet audit while fail-closed for
+  // nudges, resumes, close-out, and archive recommendations.
+  if (thread?.excluded === "history-unavailable" || thread?.meta?.historyKnown === false) {
+    return { status: "audit_pending", reason: "timeline hydration pending; no automatic action", recommendedAction: "hydrate" };
   }
 
   const normalizedTag = String(ownerTag?.tag ?? ownerTag ?? "").trim().toLowerCase();
@@ -194,6 +204,13 @@ export function classifySessionLifecycle(
     };
   }
 
+  // Paseo marks a session closed after its turn is over. Once its timeline is
+  // known and there is no open PR, goal, or owner decision, classify it as a
+  // close-out candidate instead of manufacturing a "stuck" state.
+  if (thread?.excluded === "closed" && !openPrEntry && !unknownPr && !goalOpen) {
+    return { status: "ready_to_archive", reason: "Paseo session is closed with no open work", recommendedAction: "closeout_and_archive" };
+  }
+
   // 6. Stalled / interrupted / errored / failing open PR / unverified active goal -> needs nudge, not purgatory.
   if (
     agentStatus === "aborted"
@@ -223,6 +240,10 @@ export function classifySessionLifecycle(
       reason,
       recommendedAction: "nudge_or_resume"
     };
+  }
+
+  if (thread.unverifiedIndexLink) {
+    return { status: "stalled_needs_nudge", reason: "verify historical PR association before closing", recommendedAction: "review_or_tag" };
   }
 
   // 7. Verified close-out (revalidated for post-closeout activity, queued
@@ -327,12 +348,14 @@ export function buildSessionLifecycleAudit(
   for (const idx of indexedRows) {
     if (!idx?.key || !byKey.has(idx.key)) continue;
     const existing = byKey.get(idx.key);
+    const indexed = indexedPrEvidence(idx, supervisor?.allDiscoveredThreads?.get(idx.key));
     const mergedRefs = [...new Set([
       ...(Array.isArray(existing.prRefs) ? existing.prRefs : []),
-      ...(Array.isArray(idx.prRefs) ? idx.prRefs : [])
+      ...indexed.refs
     ].filter(Boolean))];
     byKey.set(idx.key, {
       ...existing,
+      unverifiedIndexLink: indexed.uncertain,
       repo: existing.repo || idx.repo || null,
       branch: existing.branch || idx.branch || null,
       workspace: existing.workspace || idx.workspace || null,
@@ -718,8 +741,9 @@ export function buildSessionLifecycleAudit(
     ["stalled_needs_nudge", 2],
     ["active", 3],
     ["standing_project", 4],
-    ["ready_to_archive", 5],
-    ["archived", 6]
+    ["audit_pending", 5],
+    ["ready_to_archive", 6],
+    ["archived", 7]
   ]);
   rows.sort((a, b) =>
     ((order.get(a.lifecycleStatus) ?? 9) - (order.get(b.lifecycleStatus) ?? 9))

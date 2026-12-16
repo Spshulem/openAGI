@@ -376,6 +376,7 @@ export function normalizePr(repo, node, config) {
     headRef: node.headRefName ?? "",
     headOid,
     baseRef: node.baseRefName ?? "",
+    defaultBranch: node.repository?.defaultBranchRef?.name ?? null,
     stackParent: stackParent(node),
     mergeState: node.mergeStateStatus ?? null,
     mergeable: node.mergeable ?? null,
@@ -530,7 +531,7 @@ export function prFingerprint(node) {
   const unresolved = Array.isArray(threads) ? threads.filter((thread) => thread && !thread.isResolved).length : null;
   return JSON.stringify([
     node.state ?? null, Boolean(node.isDraft), node.headRefOid ?? null, node.updatedAt ?? null,
-    node.baseRefName ?? null, stackParent(node),
+    node.baseRefName ?? null, node.repository?.defaultBranchRef?.name ?? null, stackParent(node),
     node.mergeable ?? null, node.mergeStateStatus ?? null, node.reviewDecision ?? null,
     rollup, checks, unresolved, node.reviewThreads?.pageInfo?.hasNextPage === true, node.comments?.totalCount ?? null
   ]);

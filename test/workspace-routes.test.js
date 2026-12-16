@@ -7,7 +7,7 @@ import { _resetDataDirCache } from "../src/data-dir.js";
 import { createDurableRuntime, createHostedInterface } from "../src/index.js";
 import { isMobileRouteAllowed } from "../src/mobile-node.js";
 
-const ENV_KEYS = ["CODEX_CLI_BIN", "CODEX_HOME", "OPENAGI_FALLBACK_PROVIDERS", "OPENAGI_DATA_DIR", "OPENAGI_PROVIDER", "ANTHROPIC_API_KEY", "OPENAI_API_KEY", "ANTHROPIC_MODEL", "OPENAI_MODEL", "OPENAGI_PROFILE"];
+const ENV_KEYS = ["OPENAI_BASE_URL", "ANTHROPIC_BASE_URL", "ANTHROPIC_AUTH_TOKEN", "CODEX_LB_API_KEY", "CODEX_CLI_BIN", "CODEX_HOME", "OPENAGI_FALLBACK_PROVIDERS", "OPENAGI_DATA_DIR", "OPENAGI_PROVIDER", "ANTHROPIC_API_KEY", "OPENAI_API_KEY", "ANTHROPIC_MODEL", "OPENAI_MODEL", "OPENAGI_PROFILE"];
 
 async function withApp(t, options = {}) {
   const saved = Object.fromEntries(ENV_KEYS.map((key) => [key, process.env[key]]));
@@ -228,4 +228,40 @@ test("phone node: offline copy and ChatGPT routes allowed; phone-side import sta
   for (const [method, route] of [["POST", "/mirror/import"], ["GET", "/mirror/offline"], ["POST", "/mirror/offline/sent"]]) {
     assert.equal(isMobileRouteAllowed(method, route), false, `${method} ${route}`);
   }
+});
+
+test("Supervisor uses its own refreshed catalog and refuses a disappeared choice before saving", async t => {
+  const { createServer } = await import("node:http");
+  let models = ["gpt-8.4-astra", "claude-future-8"];
+  const pool = createServer((req, res) => {
+    if (req.url !== "/v1/models" || req.headers.authorization !== "Bearer pool-only") {
+      res.writeHead(401).end();
+      return;
+    }
+    res.end(JSON.stringify({ data: models.map(id => ({ id })) }));
+  });
+  await new Promise(resolve => pool.listen(0, "127.0.0.1", resolve));
+  t.after(() => pool.close());
+  const { call, runtime } = await withApp(t);
+  process.env.OPENAI_BASE_URL = "http://127.0.0.1:" + pool.address().port;
+  process.env.CODEX_LB_API_KEY = "pool-only";
+  process.env.OPENAI_API_KEY = "other-account";
+  const load = async () => (await call("GET", "/settings/models?catalog=1")).body;
+  const view = await load();
+  assert.deepEqual(view.providers.openai.models, ["gpt-8.4-astra"]);
+  assert.deepEqual(view.providers.anthropic.models, ["claude-future-8"]);
+  assert.equal(view.providers.openai.source, "proxy");
+  assert.doesNotMatch(JSON.stringify(view), /pool-only|other-account/);
+  const choose = model => call("POST", "/settings/models", { preference: "openai", modelSource: "proxy", openaiModel: model });
+  models = ["gpt-8.5-astra"];
+  assert.equal((await choose("gpt-8.4-astra")).status, 409);
+  assert.equal(process.env.OPENAI_MODEL, undefined);
+  assert.deepEqual((await load()).providers.openai.models, models);
+  const saved = await choose("gpt-8.5-astra");
+  assert.equal(saved.body.active.model, models[0]);
+  assert.equal(saved.body.active.provider, "openai");
+  const active = runtime.agentHost.modelProvider;
+  const primary = active.primary ?? active;
+  assert.equal(primary.baseUrl, process.env.OPENAI_BASE_URL + "/v1");
+  assert.equal(primary.apiKey, "pool-only");
 });
