@@ -683,7 +683,7 @@ function detectInterruptedTurn(agent, entries) {
   return lastInterrupt;
 }
 
-export function paseoThread(agent, serverId, entries = [], historyKnown = true, { planArtifactPath = null, workspaceMeta = null, sleepingActive = false, silentStuck = false, lastProgressAt = null, interruptedTurn: precomputedInterruptedTurn = null } = {}) {
+export function paseoThread(agent, serverId, entries = [], historyKnown = true, { planArtifactPath = null, workspaceMeta = null, sleepingActive = false, silentStuck = false, lastProgressAt = null, historyError = null, interruptedTurn: precomputedInterruptedTurn = null } = {}) {
   const messages = entries.filter(e => ["user_message", "assistant_message"].includes(e.item?.type));
   const users = messages.filter(e => e.item.type === "user_message" && !scheduledRunLabel(e.item.text) && !INTERRUPTED_USER_RE.test(String(e.item.text ?? "").trim()));
   const owner = users.findLast(e => !e.item.text?.startsWith(SUPERVISOR_PREFIX));
@@ -830,6 +830,7 @@ export function paseoThread(agent, serverId, entries = [], historyKnown = true, 
       ...(pendingPermission ? { pendingPermission } : {}),
       ...(pendingPermissions.length > 1 ? { pendingPermissions } : {}),
       lastSupervisorAt: supervisor?.timestamp ?? null, historyKnown,
+      ...(historyError ? { historyError: clampText(redactSecrets(String(historyError)), 200) } : {}),
       conversation }
   };
 }
@@ -975,13 +976,22 @@ export function createPaseoSource({ factory, now: clock = null } = {}) {
             && a.persistence.metadata.asyncQuestions.some((q) => q && typeof q === "object" && q.resolution == null))
       );
       const candidates = inventory.filter(({ agent: a, key }) => !a.archivedAt
-        && (["idle", "error"].includes(a.status) || isRecentSleeping(a) || isSilentRunning(a) || isRunningNeedsErrorProbe(a, key) || hasPendingLiveAsk(a))
+        // Every dormant/closed chat is eventually hydrated. Active turns keep
+        // Paseo's existing refresh cadence so a new turn is not re-read twice
+        // in adjacent scans and cannot race its own timeline update.
+        && (["idle", "error"].includes(a.status)
+          || a.status === "closed"
+          || isRecentSleeping(a)
+          || isSilentRunning(a)
+          || isRunningNeedsErrorProbe(a, key)
+          || hasPendingLiveAsk(a))
         && cache.get(key)?.stamp !== a.updatedAt
         && !isHistoryFailureCoolingDown(a, key)).sort((a, b) =>
           (Number(hasPendingLiveAsk(b.agent)) - Number(hasPendingLiveAsk(a.agent)))
+          || (Number(isBusy(b.agent)) - Number(isBusy(a.agent)))
+          || (Number(Boolean(b.agent.requiresAttention)) - Number(Boolean(a.agent.requiresAttention)))
           || (Number(isDeprioritizedClosed(a.agent)) - Number(isDeprioritizedClosed(b.agent)))
           || ((cache.get(a.key)?.attempted ?? 0) - (cache.get(b.key)?.attempted ?? 0))
-          || (Number(Boolean(b.agent.requiresAttention)) - Number(Boolean(a.agent.requiresAttention)))
           || ((Date.parse(b.agent.updatedAt ?? "") || 0) - (Date.parse(a.agent.updatedAt ?? "") || 0)));
       const totalTimeoutMs = meta.timeoutMs ?? config.paseo.timeoutMs ?? 60000;
       const perHistoryMs = config.paseo.historyTimeoutMs ?? 3000;
@@ -1105,6 +1115,7 @@ export function createPaseoSource({ factory, now: clock = null } = {}) {
           sleepingActive,
           silentStuck,
           lastProgressAt: lastProgressMs > 0 ? new Date(lastProgressMs).toISOString() : null,
+          historyError: !known && history?.failedStamp === a.updatedAt ? history.lastError ?? null : null,
           interruptedTurn: known ? history?.interruptedTurn ?? null : null
         });
         row.meta.isLocalHost = Boolean(selfIsLocal && id === directory.self?.serverId);

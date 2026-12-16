@@ -21,11 +21,28 @@ function mock(agents, { remote = [], failHistory = false } = {}) {
 }
 test("Paseo is opt-in and has host-scoped identity without local filesystem paths", () => {
   assert.equal(resolveFleetConfig({}).paseo.enabled, false);
+  assert.equal(resolveFleetConfig({ OPENAGI_FLEET_PASEO: "1", OPENAGI_PASEO_TIMEOUT_MS: "190000", OPENAGI_PASEO_HISTORY_TIMEOUT_MS: "4000" }).paseo.timeoutMs, 190000);
+  assert.equal(resolveFleetConfig({ OPENAGI_FLEET_PASEO: "1", OPENAGI_PASEO_TIMEOUT_MS: "190000", OPENAGI_PASEO_HISTORY_TIMEOUT_MS: "4000" }).paseo.historyTimeoutMs, 4000);
+  assert.equal(resolveFleetConfig({ OPENAGI_FLEET_PASEO: "1", OPENAGI_PASEO_HISTORY_PER_SCAN: "80" }).paseo.historyPerScan, 80);
   const a = paseoThread(agent("same"), "a"), b = paseoThread(agent("same"), "b");
   assert.notEqual(a.key, b.key);
   assert.equal(a.cwd, null);
   assert.equal(openChatFor(a).app, "paseo");
   assert.equal(openChatFor(a).serverId, "a");
+});
+test("full-fleet hydration includes dormant historical chats after active chats", async () => {
+  const m = mock([
+    agent("old", { status: "idle", updatedAt: "2020-01-01T00:00:00Z" }),
+    agent("active", { status: "running", activeTurn: { startedAt: "2026-01-01T00:00:00Z" }, updatedAt: "2026-01-01T00:00:00Z" })
+  ]);
+  const source = createPaseoSource(m);
+  const rows = await source({ paseo: { enabled: true, historyPerScan: 1 } });
+  assert.equal(rows.length, 2);
+  assert.equal(rows.find((row) => row.id === "active")?.excluded, null);
+  assert.equal(rows.find((row) => row.id === "old")?.excluded, "history-unavailable");
+  const next = await source({ paseo: { enabled: true, historyPerScan: 1 } });
+  assert.equal(next.find((row) => row.id === "old")?.excluded, null);
+  assert.deepEqual(m.reads, ["active", "old"]);
 });
 test("pagination includes background chats; bounded history makes fair progress and caches", async () => {
   const m = mock([agent("a"), agent("b"), agent("c")]);

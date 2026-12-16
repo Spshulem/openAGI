@@ -14115,12 +14115,21 @@ Command preview: ${card.command ?? "(not supplied)"}`,
     let usageBefore = null;
     try { usageBefore = this.usage.counters(); } catch { /* metering is optional */ }
     try { this.loadLastPrReads(); } catch { /* an empty cache only costs one review */ }
-    const guard = (name, fn, fallback) => withTimeout(Promise.resolve().then(fn), SOURCE_TIMEOUT_MS, name)
+    // A full Paseo migration scan may spend its bounded source budget
+    // hydrating dormant timelines. Match the outer guard to that explicit
+    // budget; the old fixed 90s guard cut off a valid 983-chat inventory
+    // before the source could make progress.
+    const guard = (name, fn, fallback) => {
+      const sourceTimeoutMs = name === "paseo"
+        ? Math.max(SOURCE_TIMEOUT_MS, Number(config.paseo?.timeoutMs ?? SOURCE_TIMEOUT_MS) + 5000)
+        : SOURCE_TIMEOUT_MS;
+      return withTimeout(Promise.resolve().then(fn), sourceTimeoutMs, name)
       .catch((error) => {
         sourceErrors[name] = clampText(error?.message ?? String(error), 200);
         this.noteSourceError(name, error, "scan");
         return fallback;
       });
+    };
 
     const paseoOnly = config.paseo?.enabled && config.paseo.only;
     let peers = new Map();
@@ -18580,7 +18589,23 @@ Command preview: ${card.command ?? "(not supplied)"}`,
       infra,
       infraDecisions,
       storage,
-      paseo: this.config.paseo?.enabled ? { discovered: threads.filter(t => t.kind === "paseo").length, historyPending: threads.filter(t => t.kind === "paseo" && t.excluded === "history-unavailable").length, deliveryReady: null } : null,
+      paseo: (() => {
+        if (!this.config.paseo?.enabled) return null;
+        const paseoThreads = threads.filter((thread) => thread.kind === "paseo");
+        const historyPending = paseoThreads.filter((thread) => thread.excluded === "history-unavailable").length;
+        const historyFailed = paseoThreads.filter((thread) => Boolean(thread.meta?.historyError)).length;
+        const discovered = paseoThreads.length;
+        const historyHydrated = Math.max(0, discovered - historyPending);
+        return {
+          discovered,
+          historyHydrated,
+          historyPending,
+          historyFailed,
+          historyCoveragePercent: discovered > 0 ? Math.round((historyHydrated / discovered) * 1000) / 10 : 100,
+          hydrationComplete: discovered > 0 && historyPending === 0,
+          deliveryReady: null
+        };
+      })(),
       workbench: this.config.workbench?.enabled !== false ? { discovered: threads.filter(t => t.kind === "workbench").length, connected: this._isWorkbenchConnected() } : null,
       sourceErrors,
       ...(unknownPrefixes.length ? { unknownPrefixes: [...unknownPrefixes] } : {})
