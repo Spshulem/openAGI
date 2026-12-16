@@ -918,6 +918,7 @@ struct FleetConversationView: View {
                     ScrollView(.horizontal, showsIndicators: false) {
                         HStack(spacing: 6) {
                             modelPickerControl
+                            serviceTierPickerControl
                             effortPickerControl
                             permissionPickerControl
                             if updatingSetting || loadingSettings {
@@ -1088,6 +1089,44 @@ struct FleetConversationView: View {
         .disabled(!canEdit && choices.isEmpty && currentID == nil)
         .accessibilityLabel("Reasoning effort: \(label)")
         .accessibilityIdentifier("conversation-effort-picker")
+    }
+
+    @ViewBuilder
+    private var serviceTierPickerControl: some View {
+        let choices = sessionSettings?.supported.serviceTier.filter(\.selectable) ?? []
+        let currentID = sessionSettings?.current.serviceTier
+        let label = FleetSessionSettingsFormat.serviceTierLabel(currentID, choices: sessionSettings?.supported.serviceTier ?? [])
+        let canEdit = !choices.isEmpty && (sessionSettings?.canMutate ?? false) && !updatingSetting
+
+        Menu {
+            if choices.isEmpty {
+                Text(sessionSettings?.unavailable["serviceTier"] ?? "Speed choices unavailable for this session.")
+            } else {
+                ForEach(choices) { choice in
+                    Button {
+                        Task {
+                            await applySetting(
+                                FleetSessionSettingsUpdate(
+                                    serviceTier: choice.id,
+                                    targetFingerprint: sessionSettings?.targetFingerprint
+                                )
+                            )
+                        }
+                    } label: {
+                        if choice.id == currentID {
+                            Label(FleetSessionSettingsFormat.displayChoiceLabel(choice, kind: "serviceTier"), systemImage: "checkmark")
+                        } else {
+                            Text(FleetSessionSettingsFormat.displayChoiceLabel(choice, kind: "serviceTier"))
+                        }
+                    }
+                }
+            }
+        } label: {
+            composerSettingPill(icon: "bolt.fill", text: label, active: currentID != nil, interactive: canEdit)
+        }
+        .disabled(!canEdit && choices.isEmpty && currentID == nil)
+        .accessibilityLabel("Speed: \(label)")
+        .accessibilityIdentifier("conversation-speed-picker")
     }
 
     @ViewBuilder

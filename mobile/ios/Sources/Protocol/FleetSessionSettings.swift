@@ -272,6 +272,24 @@ public enum FleetSessionSettingsFormat {
             .capitalized
     }
 
+    public static func serviceTierLabel(
+        _ raw: String?,
+        choices: [FleetSessionSettingChoice] = []
+    ) -> String {
+        guard let id = trimmed(raw) else { return "Speed" }
+        switch id.lowercased() {
+        case "default", "normal": return "Normal"
+        case "flex": return "Flex"
+        case "priority", "fast": return "Fast"
+        case "ultrafast", "ultra-fast", "ultra": return "Ultrafast"
+        default:
+            if let match = choices.first(where: { $0.id == id }) { return match.label }
+            return id.replacingOccurrences(of: "_", with: " ")
+                .replacingOccurrences(of: "-", with: " ")
+                .capitalized
+        }
+    }
+
     public static func permissionSymbol(_ raw: String?) -> String {
         let label = permissionLabel(raw).lowercased()
         if label.contains("full") { return "lock.open" }
@@ -286,6 +304,8 @@ public enum FleetSessionSettingsFormat {
             return effortLabel(choice.id, choices: [choice])
         case "permissions":
             return permissionLabel(choice.id, choices: [choice])
+        case "serviceTier":
+            return serviceTierLabel(choice.id, choices: [choice])
         default:
             return compactModelName(choice.label)
         }
