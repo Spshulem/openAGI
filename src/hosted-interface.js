@@ -6763,6 +6763,7 @@ export function isWorkbenchPluginCorsRoute(pathname) {
     pathname === "/settings/models" ||
     pathname === "/coding/api/search" ||
     pathname === "/integrations/workbench/status" ||
+    pathname === "/integrations/workbench/auth" ||
     pathname.startsWith("/fleet/api/") ||
     pathname.startsWith("/conversations/supervisor/")
   );

@@ -2,9 +2,11 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertCircle,
   ArrowUpRight,
+  BookOpen,
   Bot,
   Check,
   CheckCircle2,
+  Download,
   FolderGit2,
   GitPullRequest,
   Link2,
@@ -16,7 +18,9 @@ import {
   Search,
   Send,
   ShieldCheck,
-  Square
+  Square,
+  Trash2,
+  Upload
 } from "lucide-react";
 import {
   AgentReadinessBanner,
@@ -62,8 +66,11 @@ import {
   type WorkbenchSessionView
 } from "./workbench-fleet";
 import type {
+  CharterData,
   ChatMessage,
+  ContractData,
   FleetThread,
+  PrecedentData,
   SupervisorCard,
   SupervisorMode,
   SupervisorOption,
@@ -72,7 +79,7 @@ import type {
   ThreadTranscriptMessage
 } from "./types";
 
-type TabKey = "needs-you" | "threads" | "chat";
+type TabKey = "needs-you" | "threads" | "chat" | "memory";
 
 type PendingConfirm = {
   card: SupervisorCard;
@@ -145,17 +152,48 @@ function modeLabel(mode: SupervisorMode): string {
   return MODES.find((m) => m.id === mode)?.label ?? "Propose";
 }
 
+function normContractStatus(raw: unknown): ContractData["status"] {
+  if (
+    raw === "active" ||
+    raw === "awaiting_owner_gate" ||
+    raw === "blocked_on_owner" ||
+    raw === "verified_done"
+  ) {
+    return raw;
+  }
+  return "active";
+}
+
+function normCharterMode(raw: unknown): CharterData["mode"] {
+  if (raw === "observe" || raw === "propose" || raw === "auto" || raw === "off") return raw;
+  return "propose";
+}
+
+function stringList(raw: unknown): string[] {
+  return Array.isArray(raw)
+    ? raw.map((x) => String(x ?? "").trim()).filter(Boolean)
+    : [];
+}
+
 export function SupervisorPage(): React.JSX.Element {
   const go = useGo();
   const wb = useWorkbenchFleet();
   const [searchParams] = useSearchParams();
   const { connection } = useOpenAGIConnection();
-  const modeKv = useKv<SupervisorMode>("supervisor-mode");
+  const modeKv = useKv<SupervisorMode>("supervisor-mode", { scope: "workspace", benchId: null });
+  const legacyModeKv = useKv<SupervisorMode>("supervisor-mode");
   const mode: SupervisorMode =
     modeKv.value === "observe" || modeKv.value === "auto" || modeKv.value === "propose"
       ? modeKv.value
-      : "propose";
+      : legacyModeKv.value === "observe" ||
+          legacyModeKv.value === "auto" ||
+          legacyModeKv.value === "propose"
+        ? legacyModeKv.value
+        : "propose";
   const proposalsCol = useCollection<ProposalData>("proposals", { benchId: null, limit: 50 });
+  const precedentsCol = useCollection<PrecedentData>("precedents", { benchId: null, limit: 100 });
+  const contractsCol = useCollection<ContractData>("contracts", { benchId: null, limit: 100 });
+  const chartersCol = useCollection<CharterData>("charters", { benchId: null, limit: 100 });
   const openProposals = useMemo(
     () => proposalsCol.records.filter((r) => r.data.status === "open"),
     [proposalsCol.records]
@@ -166,6 +204,11 @@ export function SupervisorPage(): React.JSX.Element {
   const [sseLive, setSseLive] = useState(false);
   const [scanning, setScanning] = useState(false);
   const [modeSaving, setModeSaving] = useState(false);
+  const [importingMemory, setImportingMemory] = useState(false);
+  const [newRuleText, setNewRuleText] = useState("");
+  const [newRuleRepo, setNewRuleRepo] = useState("");
+  const [savingRule, setSavingRule] = useState(false);
+  const jsonInputRef = useRef<HTMLInputElement | null>(null);
   const [actingCardId, setActingCardId] = useState<string | null>(null);
   const [resolvingInboxId, setResolvingInboxId] = useState<string | null>(null);
   const [resolvingProposalId, setResolvingProposalId] = useState<string | null>(null);
@@ -195,7 +238,7 @@ export function SupervisorPage(): React.JSX.Element {
 
   useEffect(() => {
     const reqTab = searchParams.get("tab");
-    if (reqTab === "needs-you" || reqTab === "threads" || reqTab === "chat") {
+    if (reqTab === "needs-you" || reqTab === "threads" || reqTab === "chat" || reqTab === "memory") {
       setTab(reqTab);
     }
     const reqThread = searchParams.get("thread");
@@ -213,7 +256,7 @@ export function SupervisorPage(): React.JSX.Element {
       if (qIdx === -1) return;
       const params = new URLSearchParams(rawHash.slice(qIdx + 1));
       const reqTab = params.get("tab");
-      if (reqTab === "needs-you" || reqTab === "threads" || reqTab === "chat") {
+      if (reqTab === "needs-you" || reqTab === "threads" || reqTab === "chat" || reqTab === "memory") {
         setTab(reqTab);
       }
       const reqThread = params.get("thread");
@@ -597,9 +640,223 @@ export function SupervisorPage(): React.JSX.Element {
     }
   };
 
+  const importMemoryPayload = useCallback(
+    async (payload: {
+      precedents?: Record<string, unknown>[];
+      contracts?: Record<string, unknown>[];
+      charters?: Record<string, unknown>[];
+      source: string;
+    }): Promise<void> => {
+      const nowIso = new Date().toISOString();
+      const seenPrec = new Set(
+        precedentsCol.records.map((r) => r.data.external_id).filter((x): x is string => Boolean(x))
+      );
+      const seenContract = new Set(
+        contractsCol.records.map((r) => r.data.external_id).filter((x): x is string => Boolean(x))
+      );
+      const seenCharter = new Set(
+        chartersCol.records.map((r) => r.data.external_id).filter((x): x is string => Boolean(x))
+      );
+
+      let addedPrec = 0;
+      let addedContracts = 0;
+      let addedCharters = 0;
+
+      for (const raw of payload.precedents ?? []) {
+        const rule = String(
+          raw.ownerRule ?? raw.rule ?? raw.patternSummary ?? raw.answer ?? ""
+        ).trim();
+        if (!rule) continue;
+        const extId = raw.id ? String(raw.id) : `prec:${rule.slice(0, 80)}`;
+        if (seenPrec.has(extId)) continue;
+        seenPrec.add(extId);
+        await precedentsCol.insert({
+          external_id: extId,
+          category: String(raw.category || "owner_rule"),
+          repo: raw.repo ? String(raw.repo) : "*",
+          project: raw.project ? String(raw.project) : "*",
+          pattern_summary: raw.patternSummary ? String(raw.patternSummary) : null,
+          rule,
+          action: raw.action ? String(raw.action) : null,
+          answer: raw.answer ? String(raw.answer) : null,
+          directive: raw.directive ? String(raw.directive) : null,
+          approval_count: Number.isFinite(Number(raw.approvalCount)) ? Number(raw.approvalCount) : 0,
+          advisory_only: Boolean(raw.advisoryOnly),
+          source: payload.source,
+          created_at: nowIso
+        });
+        addedPrec += 1;
+      }
+
+      for (const raw of payload.contracts ?? []) {
+        const threadKey = String(raw.threadKey ?? raw.thread_key ?? raw.id ?? "").trim();
+        const goal = String(raw.goal ?? raw.title ?? "").trim();
+        if (!threadKey || !goal) continue;
+        const extId = `contract:${threadKey}`;
+        if (seenContract.has(extId)) continue;
+        seenContract.add(extId);
+        await contractsCol.insert({
+          external_id: extId,
+          thread_key: threadKey,
+          title: raw.title ? String(raw.title) : null,
+          repo: raw.repo ? String(raw.repo) : null,
+          pr_ref: raw.prRef ? String(raw.prRef) : raw.pr_ref ? String(raw.pr_ref) : null,
+          goal,
+          done_criteria: raw.doneCriteria
+            ? String(raw.doneCriteria)
+            : raw.done_criteria
+              ? String(raw.done_criteria)
+              : null,
+          workflow_kind: raw.workflowKind
+            ? String(raw.workflowKind)
+            : raw.workflow_kind
+              ? String(raw.workflow_kind)
+              : null,
+          current_stage: raw.currentStage
+            ? String(raw.currentStage)
+            : raw.current_stage
+              ? String(raw.current_stage)
+              : null,
+          status: normContractStatus(raw.status),
+          source: payload.source,
+          created_at: nowIso
+        });
+        addedContracts += 1;
+      }
+
+      for (const raw of payload.charters ?? []) {
+        const c =
+          raw.charter && typeof raw.charter === "object"
+            ? (raw.charter as Record<string, unknown>)
+            : raw;
+        const project = String(raw.project ?? raw.name ?? c.project ?? "").trim();
+        if (!project) continue;
+        const extId = `charter:${project.toLowerCase()}`;
+        if (seenCharter.has(extId)) continue;
+        seenCharter.add(extId);
+        await chartersCol.insert({
+          external_id: extId,
+          project,
+          repo: raw.repo ? String(raw.repo) : null,
+          mode: normCharterMode(c.mode),
+          cadence: c.cadence ? String(c.cadence) : null,
+          objective: c.objective ? String(c.objective) : null,
+          strategy: c.strategy ? String(c.strategy) : null,
+          success_criteria: stringList(c.successCriteria ?? c.success_criteria),
+          safe_autonomy: stringList(c.safeAutonomy ?? c.safe_autonomy),
+          approval_gates: stringList(c.approvalGates ?? c.approval_gates),
+          source: payload.source,
+          created_at: nowIso
+        });
+        addedCharters += 1;
+      }
+
+      const total = addedPrec + addedContracts + addedCharters;
+      notify.success(
+        total === 0
+          ? "Already up to date — no new items to import."
+          : `Imported ${addedPrec} precedents, ${addedContracts} contracts, and ${addedCharters} charters.`
+      );
+    },
+    [precedentsCol, contractsCol, chartersCol]
+  );
+
+  const handleImportFromOpenAGI = async (): Promise<void> => {
+    if (!client || !oaConnected) {
+      notify.error("Connect an OpenAGI daemon first to import live memory.");
+      return;
+    }
+    setImportingMemory(true);
+    try {
+      const [precedents, contracts, projects] = await Promise.all([
+        client.getPrecedents(200),
+        client.getGoalContracts(200),
+        client.getProjects()
+      ]);
+      const charteredProjects = projects.filter((p) => p && typeof p.charter === "object" && p.charter);
+      await importMemoryPayload({
+        precedents,
+        contracts,
+        charters: charteredProjects,
+        source: "openagi-live"
+      });
+    } catch (err) {
+      notify.error(err instanceof Error ? err.message : "Could not import from OpenAGI.");
+    } finally {
+      setImportingMemory(false);
+    }
+  };
+
+  const handleImportJsonFile = async (e: React.ChangeEvent<HTMLInputElement>): Promise<void> => {
+    const file = e.target.files?.[0];
+    e.target.value = "";
+    if (!file) return;
+    setImportingMemory(true);
+    try {
+      const raw = JSON.parse(await file.text()) as Record<string, unknown>;
+      const precedents = Array.isArray(raw.precedents)
+        ? (raw.precedents as Record<string, unknown>[])
+        : Array.isArray(raw)
+          ? (raw as Record<string, unknown>[])
+          : [];
+      const contracts = Array.isArray(raw.contracts)
+        ? (raw.contracts as Record<string, unknown>[])
+        : raw.contracts && typeof raw.contracts === "object"
+          ? Object.values(raw.contracts as Record<string, Record<string, unknown>>)
+          : [];
+      const charters = Array.isArray(raw.charters)
+        ? (raw.charters as Record<string, unknown>[])
+        : Array.isArray(raw.projects)
+          ? (raw.projects as Record<string, unknown>[]).filter((p) => p && typeof p.charter === "object" && p.charter)
+          : [];
+      await importMemoryPayload({
+        precedents,
+        contracts,
+        charters,
+        source: `file:${file.name}`
+      });
+    } catch (err) {
+      notify.error(err instanceof Error ? err.message : "Could not parse JSON file.");
+    } finally {
+      setImportingMemory(false);
+    }
+  };
+
+  const handleAddRule = async (): Promise<void> => {
+    const rule = newRuleText.trim();
+    if (!rule) return;
+    setSavingRule(true);
+    try {
+      await precedentsCol.insert({
+        external_id: null,
+        category: "owner_rule",
+        repo: newRuleRepo.trim() || "*",
+        project: "*",
+        pattern_summary: null,
+        rule,
+        action: null,
+        answer: null,
+        directive: null,
+        approval_count: 1,
+        advisory_only: false,
+        source: "manual",
+        created_at: new Date().toISOString()
+      });
+      setNewRuleText("");
+      setNewRuleRepo("");
+      notify.success("Saved Supervisor precedent rule.");
+    } catch (err) {
+      notify.error(err instanceof Error ? err.message : "Could not save rule.");
+    } finally {
+      setSavingRule(false);
+    }
+  };
+
   const needsYouTotal =
     wb.openInbox.length + openProposals.length + wb.attentionSessions.length + oaCards.length;
   const sessionsTotal = wb.sessions.length + oaThreads.length;
+  const memoryTotal =
+    precedentsCol.records.length + contractsCol.records.length + chartersCol.records.length;
   const supWorking =
     wb.supervisorThread?.status === "working" || wb.supervisorThread?.status === "waiting";
 
@@ -736,6 +993,16 @@ export function SupervisorPage(): React.JSX.Element {
                   <FolderGit2 className="size-3.5" />
                   <span>Sessions</span>
                   {sessionsTotal > 0 && <Count>{sessionsTotal}</Count>}
+                </span>
+              )
+            },
+            {
+              value: "memory",
+              label: (
+                <span className="inline-flex items-center gap-1.5">
+                  <BookOpen className="size-3.5" />
+                  <span>Memory</span>
+                  {memoryTotal > 0 && <Count>{memoryTotal}</Count>}
                 </span>
               )
             }
@@ -1260,7 +1527,7 @@ export function SupervisorPage(): React.JSX.Element {
             )}
           </div>
         </div>
-      ) : (
+      ) : tab === "threads" ? (
         /* Sessions tab: Workbench sessions + optional OpenAGI fleet threads */
         <div style={{ minHeight: 0, flex: 1, overflow: "hidden", padding: 20 }}>
           <div
@@ -1574,6 +1841,222 @@ export function SupervisorPage(): React.JSX.Element {
             </div>
           </div>
         </div>
+      ) : (
+        /* Memory tab: Precedents, Goal Contracts & Project Charters */
+        <div style={{ minHeight: 0, flex: 1, overflowY: "auto", padding: 20 }}>
+          <div style={{ maxWidth: 860, margin: "0 auto", display: "flex", flexDirection: "column", gap: 18 }}>
+            <div className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-subtle bg-card p-4">
+              <div className="min-w-0">
+                <h2 className="text-[14px] font-semibold text-fg-primary">
+                  Supervisor Memory &amp; OpenAGI Migration
+                </h2>
+                <p className="mt-0.5 text-[12px] text-fg-secondary">
+                  Precedents and project charters are injected into Supervisor turns ({modeLabel(mode)} mode) and guide autonomous follow-ups.
+                </p>
+              </div>
+              <div className="flex flex-wrap items-center gap-2">
+                <input
+                  ref={jsonInputRef}
+                  type="file"
+                  accept=".json,application/json"
+                  className="hidden"
+                  onChange={(e) => void handleImportJsonFile(e)}
+                />
+                <Button
+                  size="sm"
+                  variant="outline"
+                  disabled={importingMemory}
+                  onClick={() => jsonInputRef.current?.click()}
+                >
+                  <Upload className="size-3.5" />
+                  <span>Import JSON file</span>
+                </Button>
+                <Button
+                  size="sm"
+                  disabled={importingMemory || !oaConnected}
+                  onClick={() => void handleImportFromOpenAGI()}
+                >
+                  {importingMemory ? (
+                    <Loader2 className="size-3.5 animate-spin" />
+                  ) : (
+                    <Download className="size-3.5" />
+                  )}
+                  <span>Import from OpenAGI</span>
+                </Button>
+              </div>
+            </div>
+
+            {/* Precedents */}
+            <section className="flex flex-col gap-3 rounded-lg border border-subtle bg-card p-4">
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-2">
+                  <h3 className="text-[13px] font-semibold text-fg-primary">Owner Precedents</h3>
+                  <Count>{precedentsCol.records.length}</Count>
+                </div>
+              </div>
+              <div className="flex flex-wrap gap-2">
+                <Input
+                  value={newRuleText}
+                  onChange={(e) => setNewRuleText(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter") {
+                      e.preventDefault();
+                      void handleAddRule();
+                    }
+                  }}
+                  placeholder="Add an owner rule (e.g. Always run typecheck before opening a PR)…"
+                  className="min-w-[240px] flex-1"
+                />
+                <Input
+                  value={newRuleRepo}
+                  onChange={(e) => setNewRuleRepo(e.target.value)}
+                  placeholder="Repo scope (*)"
+                  style={{ width: 170 }}
+                />
+                <Button
+                  size="sm"
+                  disabled={savingRule || !newRuleText.trim()}
+                  onClick={() => void handleAddRule()}
+                >
+                  {savingRule ? <Loader2 className="size-3.5 animate-spin" /> : <Plus className="size-3.5" />}
+                  <span>Add rule</span>
+                </Button>
+              </div>
+              {precedentsCol.records.length === 0 ? (
+                <div className="text-[12.5px] text-fg-tertiary">
+                  No precedents yet. Add a rule above or import <code>~/.openagi/fleet/precedents.json</code>.
+                </div>
+              ) : (
+                <div className="flex flex-col gap-2">
+                  {precedentsCol.records.map((rec) => (
+                    <div
+                      key={rec.id}
+                      className="flex items-start justify-between gap-3 rounded-md border border-subtle bg-page p-3"
+                    >
+                      <div className="min-w-0 flex-1">
+                        <div className="mb-1 flex flex-wrap gap-1.5">
+                          <Tag>{rec.data.category}</Tag>
+                          {rec.data.repo && rec.data.repo !== "*" && <Tag>{rec.data.repo}</Tag>}
+                          {rec.data.advisory_only && <Tag>Advisory</Tag>}
+                        </div>
+                        <div className="text-[13px] text-fg-primary">{rec.data.rule}</div>
+                        {rec.data.directive && (
+                          <div className="mt-1 text-[12px] text-fg-secondary">
+                            Directive: {rec.data.directive}
+                          </div>
+                        )}
+                      </div>
+                      <Button
+                        size="icon-sm"
+                        variant="ghost"
+                        title="Remove precedent"
+                        onClick={() => void precedentsCol.delete(rec.id)}
+                      >
+                        <Trash2 className="size-3.5" />
+                      </Button>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </section>
+
+            {/* Goal Contracts */}
+            <section className="flex flex-col gap-3 rounded-lg border border-subtle bg-card p-4">
+              <div className="flex items-center gap-2">
+                <h3 className="text-[13px] font-semibold text-fg-primary">Goal Contracts</h3>
+                <Count>{contractsCol.records.length}</Count>
+              </div>
+              {contractsCol.records.length === 0 ? (
+                <div className="text-[12.5px] text-fg-tertiary">
+                  No contracts imported yet. Import from OpenAGI or load <code>~/.openagi/fleet/goal-contracts.json</code>.
+                </div>
+              ) : (
+                <div className="flex flex-col gap-2">
+                  {contractsCol.records.map((rec) => (
+                    <div
+                      key={rec.id}
+                      className="flex items-start justify-between gap-3 rounded-md border border-subtle bg-page p-3"
+                    >
+                      <div className="min-w-0 flex-1">
+                        <div className="mb-1 flex flex-wrap gap-1.5">
+                          <Tag accent>{rec.data.status}</Tag>
+                          {rec.data.repo && <Tag>{rec.data.repo}</Tag>}
+                          {rec.data.pr_ref && <Tag>{rec.data.pr_ref}</Tag>}
+                        </div>
+                        <div className="text-[13px] font-medium text-fg-primary">
+                          {rec.data.title || rec.data.goal}
+                        </div>
+                        {rec.data.title && (
+                          <div className="mt-0.5 text-[12px] text-fg-secondary">{rec.data.goal}</div>
+                        )}
+                        {rec.data.done_criteria && (
+                          <div className="mt-0.5 text-[11.5px] text-fg-tertiary">
+                            Done: {rec.data.done_criteria}
+                          </div>
+                        )}
+                      </div>
+                      <Button
+                        size="icon-sm"
+                        variant="ghost"
+                        title="Remove contract"
+                        onClick={() => void contractsCol.delete(rec.id)}
+                      >
+                        <Trash2 className="size-3.5" />
+                      </Button>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </section>
+
+            {/* Project Charters */}
+            <section className="flex flex-col gap-3 rounded-lg border border-subtle bg-card p-4">
+              <div className="flex items-center gap-2">
+                <h3 className="text-[13px] font-semibold text-fg-primary">Project Charters</h3>
+                <Count>{chartersCol.records.length}</Count>
+              </div>
+              {chartersCol.records.length === 0 ? (
+                <div className="text-[12.5px] text-fg-tertiary">
+                  No project charters yet. Use <strong>Import from OpenAGI</strong> while connected to pull active project charters.
+                </div>
+              ) : (
+                <div className="flex flex-col gap-2">
+                  {chartersCol.records.map((rec) => (
+                    <div
+                      key={rec.id}
+                      className="flex items-start justify-between gap-3 rounded-md border border-subtle bg-page p-3"
+                    >
+                      <div className="min-w-0 flex-1">
+                        <div className="mb-1 flex flex-wrap gap-1.5">
+                          <Tag accent>{rec.data.mode}</Tag>
+                          {rec.data.cadence && <Tag>{rec.data.cadence}</Tag>}
+                          {rec.data.repo && <Tag>{rec.data.repo}</Tag>}
+                        </div>
+                        <div className="text-[13px] font-medium text-fg-primary">{rec.data.project}</div>
+                        {rec.data.objective && (
+                          <div className="mt-0.5 text-[12px] text-fg-secondary">{rec.data.objective}</div>
+                        )}
+                        {rec.data.safe_autonomy && rec.data.safe_autonomy.length > 0 && (
+                          <div className="mt-0.5 text-[11.5px] text-fg-tertiary">
+                            Safe autonomy: {rec.data.safe_autonomy.join("; ")}
+                          </div>
+                        )}
+                      </div>
+                      <Button
+                        size="icon-sm"
+                        variant="ghost"
+                        title="Remove charter"
+                        onClick={() => void chartersCol.delete(rec.id)}
+                      >
+                        <Trash2 className="size-3.5" />
+                      </Button>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </section>
+          </div>
+        </div>
       )}
 
       {/* Confirmation dialog for risky / merge / destructive OpenAGI card actions */}
@@ -1639,14 +2122,19 @@ export function SupervisorPage(): React.JSX.Element {
 export function SupervisorRowLine(): React.JSX.Element {
   const me = useMe();
   const { data: threads } = useManagerThreads(me);
-  const modeKv = useKv<SupervisorMode>("supervisor-mode");
+  const modeKv = useKv<SupervisorMode>("supervisor-mode", { scope: "workspace", benchId: null });
+  const legacyModeKv = useKv<SupervisorMode>("supervisor-mode");
   const supThread = threads?.find((t) => t.agent_role === "supervisor");
   if (supThread?.status === "working") return <>Looking…</>;
   if (supThread?.status === "waiting") return <>Waiting on you</>;
   const mode: SupervisorMode =
     modeKv.value === "observe" || modeKv.value === "auto" || modeKv.value === "propose"
       ? modeKv.value
-      : "propose";
+      : legacyModeKv.value === "observe" ||
+          legacyModeKv.value === "auto" ||
+          legacyModeKv.value === "propose"
+        ? legacyModeKv.value
+        : "propose";
   return <>{`${modeLabel(mode)} · Fleet triage & oversight`}</>;
 }
 

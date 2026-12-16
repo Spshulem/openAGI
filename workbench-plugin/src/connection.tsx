@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useState } from "react";
 import { notify, useKv, useSettings } from "@workbench/plugin";
 import { Button, Input, SettingsGroup, SettingsRow } from "@workbench/plugin/ui";
-import { validateOpenAGIUrl } from "./client";
+import { OpenAGIClient, validateOpenAGIUrl } from "./client";
 import type { OpenAGIConnection, PluginSettings } from "./types";
 
 const DEFAULT_URL = "http://127.0.0.1:43210";
@@ -44,6 +44,8 @@ export function ConnectionForm({ onSaved }: { onSaved?: () => void }): React.JSX
   const [urlInput, setUrlInput] = useState(connection.url);
   const [tokenInput, setTokenInput] = useState(connection.token);
   const [saving, setSaving] = useState(false);
+  const [testing, setTesting] = useState(false);
+  const [testResult, setTestResult] = useState<{ ok: boolean; message: string } | null>(null);
 
   useEffect(() => {
     setUrlInput(connection.url);
@@ -84,11 +86,39 @@ export function ConnectionForm({ onSaved }: { onSaved?: () => void }): React.JSX
     }
   };
 
+  const handleTest = async (): Promise<void> => {
+    const targetUrl = (urlInput.trim() || defaultUrl).trim();
+    try {
+      validateOpenAGIUrl(targetUrl);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : "Invalid OpenAGI URL.";
+      setTestResult({ ok: false, message: msg });
+      notify.error(msg);
+      return;
+    }
+    setTesting(true);
+    setTestResult(null);
+    try {
+      const probe = new OpenAGIClient({ url: targetUrl, token: tokenInput.trim() });
+      const res = await probe.testConnection();
+      const msg = `Connected (${res.mode} mode · ${res.threads} threads · ${res.cards} cards)`;
+      setTestResult({ ok: true, message: msg });
+      notify.success(msg);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : "Could not reach OpenAGI daemon.";
+      setTestResult({ ok: false, message: msg });
+      notify.error(msg);
+    } finally {
+      setTesting(false);
+    }
+  };
+
   const handleDisconnect = async (): Promise<void> => {
     setSaving(true);
     try {
       await disconnect();
       setTokenInput("");
+      setTestResult(null);
       notify.success("Disconnected optional OpenAGI sync. Supervisor stays active on Local CLI.");
       onSaved?.();
     } catch (err) {
@@ -101,8 +131,10 @@ export function ConnectionForm({ onSaved }: { onSaved?: () => void }): React.JSX
   return (
     <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
       <p style={{ margin: 0, fontSize: 12, color: "var(--fg-secondary)", lineHeight: 1.5 }}>
-        Supervisor runs locally on Workbench&apos;s CLI runner by default. Connect an OpenAGI daemon
-        only if you also want cross-machine Paseo, Claude/Codex, and iMessage fleet sync.
+        Supervisor runs locally on Workbench&apos;s CLI runner by default. Pair an OpenAGI daemon
+        only to pull cross-machine Paseo/Codex/Claude fleet cards or import existing precedents and
+        contracts. For remote execution on BuildBot or another host, run{" "}
+        <code>workbench-runner login &amp;&amp; workbench-runner</code> on that box.
       </p>
       <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
         <label style={{ fontSize: 12, fontWeight: 500, color: "var(--fg-secondary)" }}>
@@ -131,15 +163,32 @@ export function ConnectionForm({ onSaved }: { onSaved?: () => void }): React.JSX
           Stored privately in your personal Workbench key-value storage (never shared with teammates).
         </span>
       </div>
+      {testResult && (
+        <div
+          style={{
+            fontSize: 11.5,
+            padding: "6px 10px",
+            borderRadius: 6,
+            border: "1px solid var(--border)",
+            color: testResult.ok ? "var(--fg-primary)" : "var(--fg-warning)",
+            background: "var(--surface-hover)"
+          }}
+        >
+          {testResult.message}
+        </div>
+      )}
       <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
-        {connection.enabled ? (
-          <Button size="sm" variant="outline" disabled={saving} onClick={() => void handleDisconnect()}>
-            Disconnect OpenAGI
+        <div style={{ display: "flex", gap: 8 }}>
+          {connection.enabled && (
+            <Button size="sm" variant="outline" disabled={saving || testing} onClick={() => void handleDisconnect()}>
+              Disconnect
+            </Button>
+          )}
+          <Button size="sm" variant="outline" disabled={saving || testing} onClick={() => void handleTest()}>
+            {testing ? "Testing…" : "Test connection"}
           </Button>
-        ) : (
-          <span />
-        )}
-        <Button size="sm" disabled={saving} onClick={() => void handleSave()}>
+        </div>
+        <Button size="sm" disabled={saving || testing} onClick={() => void handleSave()}>
           {saving ? "Saving…" : "Connect & Save"}
         </Button>
       </div>

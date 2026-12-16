@@ -1,0 +1,31 @@
+{
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["project", "mode", "created_at"],
+  "properties": {
+    "external_id": { "type": ["string", "null"] },
+    "project": { "type": "string" },
+    "repo": { "type": ["string", "null"] },
+    "mode": {
+      "type": "string",
+      "enum": ["observe", "propose", "auto", "off"]
+    },
+    "cadence": { "type": ["string", "null"] },
+    "objective": { "type": ["string", "null"] },
+    "strategy": { "type": ["string", "null"] },
+    "success_criteria": {
+      "type": "array",
+      "items": { "type": "string" }
+    },
+    "safe_autonomy": {
+      "type": "array",
+      "items": { "type": "string" }
+    },
+    "approval_gates": {
+      "type": "array",
+      "items": { "type": "string" }
+    },
+    "source": { "type": ["string", "null"] },
+    "created_at": { "type": "string" }
+  }
+}

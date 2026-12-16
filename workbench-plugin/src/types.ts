@@ -131,3 +131,49 @@ export type OpenAGISearchHit = {
   badge?: string | null;
   updatedAt?: string | null;
 };
+
+export type PrecedentData = {
+  external_id?: string | null;
+  category: string;
+  repo?: string | null;
+  project?: string | null;
+  pattern_summary?: string | null;
+  rule: string;
+  action?: string | null;
+  answer?: string | null;
+  directive?: string | null;
+  approval_count?: number;
+  advisory_only?: boolean;
+  source?: string | null;
+  created_at: string;
+};
+
+export type ContractData = {
+  external_id?: string | null;
+  thread_key: string;
+  title?: string | null;
+  repo?: string | null;
+  pr_ref?: string | null;
+  goal: string;
+  done_criteria?: string | null;
+  workflow_kind?: string | null;
+  current_stage?: string | null;
+  status: "active" | "awaiting_owner_gate" | "blocked_on_owner" | "verified_done";
+  source?: string | null;
+  created_at: string;
+};
+
+export type CharterData = {
+  external_id?: string | null;
+  project: string;
+  repo?: string | null;
+  mode: "observe" | "propose" | "auto" | "off";
+  cadence?: string | null;
+  objective?: string | null;
+  strategy?: string | null;
+  success_criteria?: string[];
+  safe_autonomy?: string[];
+  approval_gates?: string[];
+  source?: string | null;
+  created_at: string;
+};

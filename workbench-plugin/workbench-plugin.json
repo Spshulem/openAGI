@@ -1,9 +1,9 @@
 {
   "id": "supervisor",
-  "version": "2.1.0",
+  "version": "2.2.0",
   "name": "Supervisor",
   "publisher": "OpenAGI",
-  "description": "Independent Fleet Supervisor for Workbench (lives right below Manager under Home when enabled): oversees every bench and project, watches for stalled or errored sessions, surfaces needs-you proposals, and runs on your local CLI runner (with optional OpenAGI fleet sync).",
+  "description": "Independent Fleet Supervisor for Workbench (lives right below Manager under Home when enabled): oversees every bench and project, watches for stalled or errored sessions, surfaces needs-you proposals, stores imported OpenAGI precedents/contracts/charters, wakes autonomously in Auto mode, and runs on your local CLI runner (with optional OpenAGI fleet sync).",
   "requires": {
     "workbench": ">=1.0.0 <2"
   },
@@ -43,6 +43,21 @@
       "scope": "workspace",
       "schema": "schemas/proposal.json",
       "indexes": ["status", "session_id", "owner_id"]
+    },
+    "precedents": {
+      "scope": "workspace",
+      "schema": "schemas/precedent.json",
+      "indexes": ["category", "repo", "external_id"]
+    },
+    "contracts": {
+      "scope": "workspace",
+      "schema": "schemas/contract.json",
+      "indexes": ["status", "repo", "external_id"]
+    },
+    "charters": {
+      "scope": "workspace",
+      "schema": "schemas/charter.json",
+      "indexes": ["project", "mode", "external_id"]
     }
   },
   "agent": {
@@ -89,6 +104,63 @@
             "nudge_text": { "type": "string" }
           },
           "required": ["id", "resolution"]
+        }
+      },
+      "list_precedents": {
+        "description": "List Supervisor owner precedents (rules learned from OpenAGI or added in Workbench).",
+        "op": "handler",
+        "input": {
+          "type": "object",
+          "properties": {
+            "category": { "type": "string" },
+            "repo": { "type": "string" },
+            "limit": { "type": "integer", "minimum": 1, "maximum": 100 }
+          }
+        }
+      },
+      "save_precedent": {
+        "description": "Record a durable Supervisor owner rule / precedent so future triage turns follow it.",
+        "op": "handler",
+        "input": {
+          "type": "object",
+          "properties": {
+            "rule": { "type": "string", "description": "Clear actionable rule or owner preference." },
+            "category": { "type": "string" },
+            "repo": { "type": "string" },
+            "project": { "type": "string" },
+            "action": { "type": "string" },
+            "answer": { "type": "string" },
+            "directive": { "type": "string" },
+            "advisory_only": { "type": "boolean" }
+          },
+          "required": ["rule"]
+        }
+      },
+      "list_contracts": {
+        "description": "List active or imported goal contracts across sessions/projects.",
+        "op": "handler",
+        "input": {
+          "type": "object",
+          "properties": {
+            "status": {
+              "type": "string",
+              "enum": ["active", "awaiting_owner_gate", "blocked_on_owner", "verified_done"]
+            },
+            "repo": { "type": "string" },
+            "limit": { "type": "integer", "minimum": 1, "maximum": 100 }
+          }
+        }
+      },
+      "list_charters": {
+        "description": "List project charters (objectives, safe autonomy boundaries, approval gates).",
+        "op": "handler",
+        "input": {
+          "type": "object",
+          "properties": {
+            "project": { "type": "string" },
+            "mode": { "type": "string", "enum": ["observe", "propose", "auto", "off"] },
+            "limit": { "type": "integer", "minimum": 1, "maximum": 100 }
+          }
         }
       }
     }

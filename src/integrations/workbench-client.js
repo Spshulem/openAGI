@@ -191,6 +191,30 @@ function extractSupabaseSessionFromRunnerFile(raw) {
   return null;
 }
 
+function extractWorkbenchServerAuthFromRunnerFile(raw) {
+  if (!raw || typeof raw !== "object") return null;
+  const check = (obj, key) => {
+    if (!obj || typeof obj !== "object") return null;
+    if (typeof obj.access_token === "string" && obj.access_token.trim()) return null;
+    if (typeof obj.token === "string" && obj.token.trim() && typeof obj.server === "string" && obj.server.trim()) {
+      return { key, session: obj };
+    }
+    return null;
+  };
+  const direct = check(raw, null);
+  if (direct) return direct;
+  const authVal = raw["workbench.auth"];
+  if (authVal !== undefined) {
+    let parsed = authVal;
+    if (typeof authVal === "string") {
+      try { parsed = JSON.parse(authVal); } catch { parsed = null; }
+    }
+    const found = check(parsed, "workbench.auth");
+    if (found) return found;
+  }
+  return null;
+}
+
 function resolveWorkbenchHome(env = process.env) {
   const explicit = String(env?.WORKBENCH_HOME ?? "").trim();
   return explicit ? path.resolve(explicit) : path.join(os.homedir(), ".workbench");
@@ -205,11 +229,13 @@ export class WorkbenchClient {
     this.timeoutMs = Number.isFinite(Number(options.timeoutMs)) && Number(options.timeoutMs) > 0
       ? Number(options.timeoutMs)
       : DEFAULT_TIMEOUT_MS;
+    this._explicitTransport = options.transport ?? null;
     this._explicitUrl = options.url ?? null;
     this._explicitAnonKey = options.anonKey ?? null;
     this._explicitAuthFile = options.authFile ?? null;
     this._explicitLiveAuthFile = options.liveAuthFile ?? null;
     this._refreshPromise = null;
+    this._cachedServerMe = null;
   }
 
   get liveAuthPath() {
@@ -219,7 +245,15 @@ export class WorkbenchClient {
     return path.join(this.dataDir, "workbench-live-auth.json");
   }
 
+  get _allowHostWorkbenchHome() {
+    return Boolean(
+      this.env?.WORKBENCH_HOME
+      || !(process.env.NODE_TEST_CONTEXT || process.env.OPENAGI_TEST_ISOLATION === "1")
+    );
+  }
+
   get fallbackDesktopLiveAuthPath() {
+    if (!this._allowHostWorkbenchHome) return null;
     return path.join(resolveWorkbenchHome(this.env), "live-auth.json");
   }
 
@@ -231,11 +265,12 @@ export class WorkbenchClient {
     if (this._explicitAuthFile) return this._explicitAuthFile;
     const fromEnv = String(this.env?.OPENAGI_WORKBENCH_AUTH_FILE ?? "").trim();
     if (fromEnv) return path.resolve(fromEnv);
+    if (!this._allowHostWorkbenchHome) return path.join(this.dataDir, "workbench-runner-auth.json");
     return path.join(resolveWorkbenchHome(this.env), "auth.json");
   }
 
   _readLiveAuthRecord() {
-    const candidates = [this.liveAuthPath, this.fallbackDesktopLiveAuthPath];
+    const candidates = [this.liveAuthPath, this.fallbackDesktopLiveAuthPath].filter(Boolean);
     let best = null;
     for (const file of candidates) {
       const rec = readJsonSafe(file);
@@ -257,9 +292,52 @@ export class WorkbenchClient {
     return null;
   }
 
+  _readServerRunnerAuthRecord() {
+    for (const file of [this.runnerAuthPath, this.managedAuthPath]) {
+      const raw = readJsonSafe(file);
+      const found = extractWorkbenchServerAuthFromRunnerFile(raw);
+      if (found) return { file, raw, storageKey: found.key, session: found.session };
+    }
+    return null;
+  }
+
   _resolveEndpoint() {
     const runner = this._readRunnerAuthRecord();
+    const serverRunner = this._readServerRunnerAuthRecord();
     const live = this._readLiveAuthRecord()?.rec;
+    const explicitTransport = String(this._explicitTransport ?? this.env?.OPENAGI_WORKBENCH_TRANSPORT ?? "").trim().toLowerCase();
+    const explicitServerEnvUrl = String(this.env?.OPENAGI_WORKBENCH_SERVER_URL ?? this.env?.WORKBENCH_SERVER_URL ?? "").trim() || null;
+    const hasExplicitSupabaseEnv = Boolean(
+      this._explicitAnonKey
+      || this.env?.OPENAGI_WORKBENCH_SUPABASE_URL
+      || this.env?.WORKBENCH_SUPABASE_URL
+      || this.env?.VITE_SUPABASE_URL
+    );
+
+    let transport = "supabase";
+    if (explicitTransport === "server" || explicitTransport === "supabase") {
+      transport = explicitTransport;
+    } else if (explicitServerEnvUrl || this.env?.OPENAGI_WORKBENCH_TOKEN) {
+      transport = "server";
+    } else if (hasExplicitSupabaseEnv) {
+      transport = "supabase";
+    } else if (live?.transport === "server" || (live?.url && live?.accessToken && !live?.anonKey)) {
+      transport = "server";
+    } else if (serverRunner && !runner) {
+      transport = "server";
+    }
+
+    if (transport === "server") {
+      const url = String(
+        this._explicitUrl
+        ?? explicitServerEnvUrl
+        ?? serverRunner?.session?.server
+        ?? live?.url
+        ?? ""
+      ).trim().replace(/\/+$/, "");
+      return { transport: "server", url: url || null, anonKey: null };
+    }
+
     const url = String(
       this._explicitUrl
       ?? this.env?.OPENAGI_WORKBENCH_SUPABASE_URL
@@ -280,12 +358,20 @@ export class WorkbenchClient {
       ?? live?.key
       ?? ""
     ).trim();
-    return { url: url || null, anonKey: anonKey || null };
+    return { transport: "supabase", url: url || null, anonKey: anonKey || null };
   }
 
   get configured() {
-    const { url, anonKey } = this._resolveEndpoint();
+    const { transport, url, anonKey } = this._resolveEndpoint();
     if (!url || !isValidSupabaseUrl(url)) return false;
+    if (transport === "server") {
+      if (this._readServerRunnerAuthRecord()) return true;
+      if (String(this.env?.OPENAGI_WORKBENCH_TOKEN ?? "").trim()) return true;
+      if (this.env?.OPENAGI_WORKBENCH_EMAIL && this.env?.OPENAGI_WORKBENCH_PASSWORD) return true;
+      const live = this._readLiveAuthRecord()?.rec;
+      if (live?.accessToken) return true;
+      return false;
+    }
     const serviceKey = String(this.env?.OPENAGI_WORKBENCH_SERVICE_ROLE_KEY ?? "").trim();
     const userId = String(this.env?.OPENAGI_WORKBENCH_USER_ID ?? "").trim();
     if (serviceKey && userId) return true;
@@ -298,10 +384,11 @@ export class WorkbenchClient {
   }
 
   status() {
-    const { url, anonKey } = this._resolveEndpoint();
+    const { transport, url, anonKey } = this._resolveEndpoint();
     const serviceKey = String(this.env?.OPENAGI_WORKBENCH_SERVICE_ROLE_KEY ?? "").trim();
     const serviceUserId = String(this.env?.OPENAGI_WORKBENCH_USER_ID ?? "").trim();
     const runner = this._readRunnerAuthRecord();
+    const serverRunner = this._readServerRunnerAuthRecord();
     const live = this._readLiveAuthRecord();
     const nowMs = this.now();
 
@@ -311,7 +398,33 @@ export class WorkbenchClient {
     let expiresAt = null;
     let expired = false;
 
-    if (runner) {
+    if (transport === "server") {
+      const serverTokenEnv = String(this.env?.OPENAGI_WORKBENCH_TOKEN ?? "").trim();
+      if (serverRunner) {
+        mode = "server-runner-session";
+        userId = serverRunner.session.user_id ?? jwtUserId(serverRunner.session.token);
+        email = serverRunner.session.email ?? null;
+        const expMs = serverRunner.session.expires_at ? Date.parse(String(serverRunner.session.expires_at)) : null;
+        expiresAt = expMs && Number.isFinite(expMs) ? new Date(expMs).toISOString() : null;
+        expired = Boolean(expMs && Number.isFinite(expMs) && expMs <= nowMs);
+      } else if (serverTokenEnv) {
+        mode = "server-token";
+        userId = this._cachedServerMe?.user?.id ?? (serviceUserId || jwtUserId(serverTokenEnv));
+        email = this._cachedServerMe?.user?.email ?? null;
+      } else if (this.env?.OPENAGI_WORKBENCH_EMAIL && this.env?.OPENAGI_WORKBENCH_PASSWORD) {
+        mode = "password";
+        email = String(this.env.OPENAGI_WORKBENCH_EMAIL).trim();
+      } else if (live?.rec) {
+        mode = "desktop-live-token";
+        userId = live.rec.userId ?? jwtUserId(live.rec.accessToken);
+        email = live.rec.email ?? null;
+        const expMs = live.rec.expiresAt
+          ? (typeof live.rec.expiresAt === "number" ? live.rec.expiresAt : Date.parse(live.rec.expiresAt))
+          : jwtExpiresAtMs(live.rec.accessToken);
+        expiresAt = expMs && Number.isFinite(expMs) ? new Date(expMs).toISOString() : null;
+        expired = Boolean(expMs && Number.isFinite(expMs) && expMs <= nowMs);
+      }
+    } else if (runner) {
       mode = "runner-session";
       userId = runner.session.user?.id ?? jwtUserId(runner.session.access_token);
       email = runner.session.user?.email ?? null;
@@ -338,6 +451,7 @@ export class WorkbenchClient {
     }
 
     return {
+      transport,
       configured: this.configured,
       connected: this.configured && !expired,
       mode,
@@ -351,24 +465,32 @@ export class WorkbenchClient {
     };
   }
 
-  saveLiveAuth({ url, anonKey, key, accessToken, userId = null, email = null, expiresAt = null } = {}) {
+  saveLiveAuth({ transport = null, url, anonKey, key, accessToken, userId = null, email = null, expiresAt = null } = {}) {
     const cleanUrl = String(url ?? "").trim().replace(/\/+$/, "");
     const cleanKey = String(anonKey ?? key ?? "").trim();
     const cleanToken = String(accessToken ?? "").trim();
+    const cleanTransport = String(transport ?? "").trim().toLowerCase();
+    const isServer = cleanTransport === "server" || (!cleanKey && Boolean(cleanUrl));
     if (!cleanUrl || !isValidSupabaseUrl(cleanUrl)) {
-      throw new WorkbenchError("Valid HTTPS or loopback Workbench Supabase URL is required.", 400);
+      throw new WorkbenchError(
+        isServer
+          ? "Valid HTTPS or loopback Workbench server URL is required."
+          : "Valid HTTPS or loopback Workbench Supabase URL is required.",
+        400
+      );
     }
-    if (!cleanKey) throw new WorkbenchError("Workbench Supabase anon key is required.", 400);
+    if (!isServer && !cleanKey) throw new WorkbenchError("Workbench Supabase anon key is required.", 400);
     if (!cleanToken) throw new WorkbenchError("Workbench access token is required.", 400);
-    const resolvedUserId = String(userId ?? "").trim() || jwtUserId(cleanToken);
-    if (!resolvedUserId) throw new WorkbenchError("Could not determine Workbench user id from token.", 400);
+    const resolvedUserId = String(userId ?? "").trim() || jwtUserId(cleanToken) || null;
+    if (!isServer && !resolvedUserId) throw new WorkbenchError("Could not determine Workbench user id from token.", 400);
     const expMs = expiresAt
       ? (typeof expiresAt === "number" ? (expiresAt < 1e12 ? expiresAt * 1000 : expiresAt) : Date.parse(String(expiresAt)))
       : jwtExpiresAtMs(cleanToken);
     const payload = {
       version: 1,
+      transport: isServer ? "server" : "supabase",
       url: cleanUrl,
-      anonKey: cleanKey,
+      anonKey: cleanKey || null,
       accessToken: cleanToken,
       userId: resolvedUserId,
       email: (typeof email === "string" && email.trim() ? email.trim() : null) ?? jwtEmail(cleanToken),
@@ -376,6 +498,7 @@ export class WorkbenchClient {
       updatedAt: new Date(this.now()).toISOString()
     };
     writeJsonAtomic(this.liveAuthPath, payload, 0o600);
+    this._cachedServerMe = null;
     return this.status();
   }
 
@@ -383,6 +506,7 @@ export class WorkbenchClient {
     try {
       if (fs.existsSync(this.liveAuthPath)) fs.unlinkSync(this.liveAuthPath);
     } catch { /* ignore */ }
+    this._cachedServerMe = null;
     return this.status();
   }
 
@@ -467,13 +591,108 @@ export class WorkbenchClient {
     };
   }
 
+  async _fetchServerMe(url, token) {
+    if (this._cachedServerMe && this._cachedServerMe.url === url && this._cachedServerMe.token === token) {
+      return this._cachedServerMe.user;
+    }
+    const { data } = await this._fetchJson(`${url}/auth/me`, {
+      method: "GET",
+      headers: { authorization: `Bearer ${token}`, accept: "application/json" }
+    });
+    const user = data?.user ?? null;
+    if (!user?.id) {
+      throw new WorkbenchError("Workbench /auth/me did not return a user id.", 401);
+    }
+    this._cachedServerMe = { url, token, user };
+    return user;
+  }
+
+  async _signInToServer(url, email, password) {
+    const { data } = await this._fetchJson(`${url}/auth/signin`, {
+      method: "POST",
+      headers: { "content-type": "application/json", accept: "application/json" },
+      body: { email, password }
+    });
+    if (!data?.token || !data?.user?.id) {
+      throw new WorkbenchError("Workbench server password sign-in returned no token.", 401);
+    }
+    const stored = {
+      "workbench.auth": JSON.stringify({
+        token: data.token,
+        user_id: data.user.id,
+        email: data.user.email ?? email,
+        expires_at: data.expires_at ?? null,
+        server: url
+      })
+    };
+    writeJsonAtomic(this.managedAuthPath, stored, 0o600);
+    return {
+      transport: "server",
+      url,
+      apiKey: null,
+      accessToken: data.token,
+      userId: data.user.id
+    };
+  }
+
   async resolveAuth({ forceRefresh = false } = {}) {
-    const { url, anonKey } = this._resolveEndpoint();
+    const { transport, url, anonKey } = this._resolveEndpoint();
     if (!url || !isValidSupabaseUrl(url)) {
-      throw new WorkbenchError("Workbench is not configured yet. Open Workbench with the OpenAGI plugin enabled, or run `workbench-runner login` and set OPENAGI_WORKBENCH_SUPABASE_URL + OPENAGI_WORKBENCH_SUPABASE_ANON_KEY.", 503);
+      throw new WorkbenchError("Workbench is not configured yet. Open Workbench with the OpenAGI plugin enabled, or run `workbench-runner login` and set OPENAGI_WORKBENCH_SERVER_URL or OPENAGI_WORKBENCH_SUPABASE_URL.", 503);
     }
 
     const nowMs = this.now();
+    if (transport === "server") {
+      const serverRunner = this._readServerRunnerAuthRecord();
+      if (serverRunner) {
+        const expMs = serverRunner.session.expires_at ? Date.parse(String(serverRunner.session.expires_at)) : null;
+        if (expMs && Number.isFinite(expMs) && expMs <= nowMs) {
+          if (this.env?.OPENAGI_WORKBENCH_EMAIL && this.env?.OPENAGI_WORKBENCH_PASSWORD) {
+            return await this._signInToServer(
+              url,
+              String(this.env.OPENAGI_WORKBENCH_EMAIL).trim(),
+              String(this.env.OPENAGI_WORKBENCH_PASSWORD)
+            );
+          }
+          throw new WorkbenchError("Workbench runner session expired. Run `workbench-runner login` again.", 401);
+        }
+        const tok = serverRunner.session.token;
+        let uid = serverRunner.session.user_id ?? jwtUserId(tok) ?? null;
+        if (!uid) uid = (await this._fetchServerMe(url, tok)).id;
+        return { transport: "server", url, apiKey: null, accessToken: tok, userId: uid };
+      }
+
+      const envToken = String(this.env?.OPENAGI_WORKBENCH_TOKEN ?? "").trim();
+      if (envToken) {
+        let uid = String(this.env?.OPENAGI_WORKBENCH_USER_ID ?? "").trim() || jwtUserId(envToken) || null;
+        if (!uid) uid = (await this._fetchServerMe(url, envToken)).id;
+        return { transport: "server", url, apiKey: null, accessToken: envToken, userId: uid };
+      }
+
+      if (this.env?.OPENAGI_WORKBENCH_EMAIL && this.env?.OPENAGI_WORKBENCH_PASSWORD) {
+        return await this._signInToServer(
+          url,
+          String(this.env.OPENAGI_WORKBENCH_EMAIL).trim(),
+          String(this.env.OPENAGI_WORKBENCH_PASSWORD)
+        );
+      }
+
+      const live = this._readLiveAuthRecord()?.rec;
+      if (live?.accessToken) {
+        const expMs = live.expiresAt
+          ? (typeof live.expiresAt === "number" ? live.expiresAt : Date.parse(live.expiresAt))
+          : jwtExpiresAtMs(live.accessToken);
+        if (expMs && Number.isFinite(expMs) && expMs <= nowMs) {
+          throw new WorkbenchError("Workbench desktop session token expired. Open or focus Workbench to sync a fresh token, or run `workbench-runner login`.", 401);
+        }
+        let uid = live.userId ?? jwtUserId(live.accessToken) ?? null;
+        if (!uid) uid = (await this._fetchServerMe(url, live.accessToken)).id;
+        return { transport: "server", url, apiKey: null, accessToken: live.accessToken, userId: uid };
+      }
+
+      throw new WorkbenchError("Workbench server is not authenticated yet. Run `workbench-runner login` or pass OPENAGI_WORKBENCH_TOKEN.", 503);
+    }
+
     // 1. Independent auto-refreshing runner/managed session file.
     const runner = anonKey ? this._readRunnerAuthRecord() : null;
     if (runner) {
@@ -485,6 +704,7 @@ export class WorkbenchClient {
         return await this._refreshRunnerSession(url, anonKey, runner);
       }
       return {
+        transport: "supabase",
         url,
         apiKey: anonKey,
         accessToken: runner.session.access_token,
@@ -494,12 +714,13 @@ export class WorkbenchClient {
 
     // 2. Password sign-in (cached to managedAuthPath after first login).
     if (anonKey && this.env?.OPENAGI_WORKBENCH_EMAIL && this.env?.OPENAGI_WORKBENCH_PASSWORD) {
-      return await this._signInWithPassword(
+      const res = await this._signInWithPassword(
         url,
         anonKey,
         String(this.env.OPENAGI_WORKBENCH_EMAIL).trim(),
         String(this.env.OPENAGI_WORKBENCH_PASSWORD)
       );
+      return { transport: "supabase", ...res };
     }
 
     // 3. Live desktop token synced by Workbench.app (never calls refresh!).
@@ -512,6 +733,7 @@ export class WorkbenchClient {
         throw new WorkbenchError("Workbench desktop session token expired. Open or focus Workbench to sync a fresh token, or run `workbench-runner login` for 24/7 headless access.", 401);
       }
       return {
+        transport: "supabase",
         url,
         apiKey: anonKey,
         accessToken: live.accessToken,
@@ -523,10 +745,30 @@ export class WorkbenchClient {
     const serviceKey = String(this.env?.OPENAGI_WORKBENCH_SERVICE_ROLE_KEY ?? "").trim();
     const serviceUserId = String(this.env?.OPENAGI_WORKBENCH_USER_ID ?? "").trim();
     if (serviceKey && serviceUserId) {
-      return { url, apiKey: serviceKey, accessToken: serviceKey, userId: serviceUserId };
+      return { transport: "supabase", url, apiKey: serviceKey, accessToken: serviceKey, userId: serviceUserId };
     }
 
     throw new WorkbenchError("Workbench is not authenticated yet. Open Workbench with the OpenAGI Supervisor plugin enabled (it syncs auth automatically) or configure `~/.workbench/auth.json`.", 503);
+  }
+
+  get _isServerTransport() {
+    return this._resolveEndpoint().transport === "server";
+  }
+
+  async serverReq(pathname, { method = "GET", query = {}, body = undefined, timeoutMs = this.timeoutMs } = {}) {
+    const auth = await this.resolveAuth();
+    const cleanPath = String(pathname ?? "").startsWith("/") ? String(pathname) : `/${pathname}`;
+    const target = new URL(cleanPath, `${auth.url}/`);
+    for (const [k, v] of Object.entries(query ?? {})) {
+      if (v !== undefined && v !== null) target.searchParams.set(k, String(v));
+    }
+    const headers = {
+      authorization: `Bearer ${auth.accessToken}`,
+      accept: "application/json"
+    };
+    if (body !== undefined) headers["content-type"] = "application/json";
+    const res = await this._fetchJson(target.toString(), { method, headers, body, timeoutMs });
+    return { data: res.data, headers: res.headers, userId: auth.userId };
   }
 
   async rest(tableOrRpc, { method = "GET", query = {}, body = undefined, prefer = null, single = false, rpc = false, timeoutMs = this.timeoutMs } = {}) {
@@ -562,10 +804,15 @@ export class WorkbenchClient {
   // ---------- Directory & Resolution ----------
 
   async loadDirectory() {
-    const [benchesRes, profilesRes] = await Promise.all([
-      this.rest("benches", { query: { select: "*", archived_at: "is.null", order: "position.asc" } }),
-      this.rest("profiles", { query: { select: "*" } })
-    ]);
+    const [benchesRes, profilesRes] = this._isServerTransport
+      ? await Promise.all([
+          this.serverReq("/benches"),
+          this.serverReq("/profiles")
+        ])
+      : await Promise.all([
+          this.rest("benches", { query: { select: "*", archived_at: "is.null", order: "position.asc" } }),
+          this.rest("profiles", { query: { select: "*" } })
+        ]);
     const benches = Array.isArray(benchesRes.data) ? benchesRes.data : [];
     const people = Array.isArray(profilesRes.data) ? profilesRes.data : [];
     const peopleById = new Map(people.map((p) => [p.id, p]));
@@ -601,6 +848,59 @@ export class WorkbenchClient {
   }
 
   async resolveItem(dir, { itemId = null, ref = null, bench = null, number = null, title = null } = {}) {
+    if (this._isServerTransport) {
+      if (itemId) {
+        try {
+          const { data: row } = await this.serverReq(`/items/${encodeURIComponent(itemId)}`);
+          if (row) return row;
+        } catch (err) {
+          if (err instanceof WorkbenchError && err.status === 404) {
+            throw new WorkbenchError(`No Workbench item with id ${itemId}.`, 404);
+          }
+          throw err;
+        }
+        throw new WorkbenchError(`No Workbench item with id ${itemId}.`, 404);
+      }
+      const parsedRef = [ref, title, bench].map((x) => (x ? parseWorkbenchRef(x) : null)).find(Boolean);
+      if (parsedRef) {
+        const b = dir.benches.find((x) => String(x.key ?? "").toUpperCase() === parsedRef.key);
+        if (!b) {
+          throw new WorkbenchError(`No bench with key ${parsedRef.key}. Available: ${dir.benches.map((x) => x.key).join(", ")}`, 404);
+        }
+        const { data } = await this.serverReq("/items", { query: { bench_id: b.id, number: parsedRef.item } });
+        const row = (Array.isArray(data) ? data : []).find((i) => i.bench_id === b.id && Number(i.number) === parsedRef.item);
+        if (!row) throw new WorkbenchError(`No item ${formatWorkbenchRef(b, parsedRef.item)}.`, 404);
+        return row;
+      }
+      const b = this.findBench(dir, bench);
+      if (b === null) {
+        throw new WorkbenchError(`No bench "${bench}". Available: ${dir.benches.map((x) => `${x.name} (${x.key})`).join(", ")}`, 404);
+      }
+      if (!(number != null && Number.isInteger(Number(number))) && !title) {
+        throw new WorkbenchError("Specify an item ref (e.g. BLD-14), itemId, bench+number, or title.", 400);
+      }
+      const { data } = await this.serverReq("/items", {
+        query: {
+          ...(b ? { bench_id: b.id } : {}),
+          ...(number != null && Number.isInteger(Number(number)) ? { number: Number(number) } : {})
+        }
+      });
+      const needle = title ? String(title).trim().toLowerCase() : null;
+      const rows = (Array.isArray(data) ? data : [])
+        .filter((i) => {
+          if (b && i.bench_id !== b.id) return false;
+          if (number != null && Number.isInteger(Number(number)) && Number(i.number) !== Number(number)) return false;
+          if (needle && !String(i.title ?? "").toLowerCase().includes(needle)) return false;
+          return true;
+        })
+        .slice(0, 6);
+      if (!rows.length) throw new WorkbenchError("No matching Workbench item found.", 404);
+      if (rows.length > 1) {
+        const list = rows.map((i) => `${formatWorkbenchRef(dir.bench(i.bench_id), i.number)} "${i.title}"`).join("; ");
+        throw new WorkbenchError(`Multiple items match — specify one: ${list}`, 409);
+      }
+      return rows[0];
+    }
     if (itemId) {
       const { data } = await this.rest("items", { query: { select: "*", id: `eq.${itemId}`, limit: 1 } });
       const row = Array.isArray(data) ? data[0] : data;
@@ -643,12 +943,22 @@ export class WorkbenchClient {
 
   async overview() {
     const dir = await this.loadDirectory();
-    const [itemsRes, liveSessionsRes, inboxRes, runnersRes] = await Promise.all([
-      this.rest("items", { query: { select: "*", order: "updated_at.desc", limit: 200 } }),
-      this.rest("sessions", { query: { select: "*", scope: "eq.item", status: "in.(working,waiting,error)", order: "updated_at.desc", limit: 60 } }),
-      this.rest("inbox_items", { query: { select: "*", user_id: `eq.${dir.userId}`, status: "eq.open", order: "created_at.desc", limit: 50 } }),
-      this.rest("runners", { query: { select: "id,name,platform,version,started_at,last_seen,paused,active", user_id: `eq.${dir.userId}`, order: "last_seen.desc", limit: 5 } }).catch(() => ({ data: [] }))
-    ]);
+    const [itemsRes, liveSessionsRes, inboxRes, runnersRes] = this._isServerTransport
+      ? await Promise.all([
+          this.serverReq("/items"),
+          this.serverReq("/sessions/query", {
+            method: "POST",
+            body: { scope: "item", statuses: ["working", "waiting", "error"], limit: 60 }
+          }),
+          this.serverReq("/inbox", { query: { with_done: false, limit: 50 } }),
+          this.serverReq("/runners", { query: { user_id: dir.userId, limit: 5 } }).catch(() => ({ data: [] }))
+        ])
+      : await Promise.all([
+          this.rest("items", { query: { select: "*", order: "updated_at.desc", limit: 200 } }),
+          this.rest("sessions", { query: { select: "*", scope: "eq.item", status: "in.(working,waiting,error)", order: "updated_at.desc", limit: 60 } }),
+          this.rest("inbox_items", { query: { select: "*", user_id: `eq.${dir.userId}`, status: "eq.open", order: "created_at.desc", limit: 50 } }),
+          this.rest("runners", { query: { select: "id,name,platform,version,started_at,last_seen,paused,active", user_id: `eq.${dir.userId}`, order: "last_seen.desc", limit: 5 } }).catch(() => ({ data: [] }))
+        ]);
     const items = Array.isArray(itemsRes.data) ? itemsRes.data : [];
     const itemsById = new Map(items.map((i) => [i.id, i]));
     const liveSessions = Array.isArray(liveSessionsRes.data) ? liveSessionsRes.data : [];
@@ -726,27 +1036,47 @@ export class WorkbenchClient {
     if (b === null) {
       throw new WorkbenchError(`No bench "${bench}". Available: ${dir.benches.map((x) => `${x.name} (${x.key})`).join(", ")}`, 404);
     }
-    const q = { select: "*", order: "updated_at.desc", limit: Math.min(100, Math.max(1, Number(limit) || 30)) };
-    if (b) q.bench_id = `eq.${b.id}`;
-    if (stage) q.stage = `ilike.${String(stage).trim()}`;
-    if (query) q.title = `ilike.*${String(query).trim()}*`;
-    if (owner) {
-      const p = this.findPerson(dir, owner);
-      if (!p) throw new WorkbenchError(`No person named "${owner}".`, 404);
-      q.owner_id = `eq.${p.id}`;
+    const maxLimit = Math.min(100, Math.max(1, Number(limit) || 30));
+    let rows;
+    if (this._isServerTransport) {
+      const ownerPerson = owner ? this.findPerson(dir, owner) : null;
+      if (owner && !ownerPerson) throw new WorkbenchError(`No person named "${owner}".`, 404);
+      const { data } = await this.serverReq("/items", { query: b ? { bench_id: b.id } : {} });
+      const stageNeedle = stage ? String(stage).trim().toLowerCase() : null;
+      const qNeedle = query ? String(query).trim().toLowerCase() : null;
+      rows = (Array.isArray(data) ? data : [])
+        .filter((i) => {
+          if (b && i.bench_id !== b.id) return false;
+          if (stageNeedle && String(i.stage ?? "").toLowerCase() !== stageNeedle) return false;
+          if (ownerPerson && i.owner_id !== ownerPerson.id) return false;
+          if (qNeedle && !String(i.title ?? "").toLowerCase().includes(qNeedle)) return false;
+          return true;
+        })
+        .sort((a, c) => String(c.updated_at ?? "").localeCompare(String(a.updated_at ?? "")))
+        .slice(0, maxLimit);
+    } else {
+      const q = { select: "*", order: "updated_at.desc", limit: maxLimit };
+      if (b) q.bench_id = `eq.${b.id}`;
+      if (stage) q.stage = `ilike.${String(stage).trim()}`;
+      if (query) q.title = `ilike.*${String(query).trim()}*`;
+      if (owner) {
+        const p = this.findPerson(dir, owner);
+        if (!p) throw new WorkbenchError(`No person named "${owner}".`, 404);
+        q.owner_id = `eq.${p.id}`;
+      }
+      if (initiative) {
+        const { data: inits } = await this.rest("initiatives", {
+          query: { select: "id,name,bench_id", archived_at: "is.null" }
+        });
+        const needle = String(initiative).trim().toLowerCase();
+        const match = (inits ?? []).find((x) => String(x.name ?? "").toLowerCase() === needle)
+          ?? (inits ?? []).find((x) => String(x.name ?? "").toLowerCase().includes(needle));
+        if (!match) throw new WorkbenchError(`No initiative matching "${initiative}".`, 404);
+        q.initiative_id = `eq.${match.id}`;
+      }
+      const { data } = await this.rest("items", { query: q });
+      rows = Array.isArray(data) ? data : [];
     }
-    if (initiative) {
-      const { data: inits } = await this.rest("initiatives", {
-        query: { select: "id,name,bench_id", archived_at: "is.null" }
-      });
-      const needle = String(initiative).trim().toLowerCase();
-      const match = (inits ?? []).find((x) => String(x.name ?? "").toLowerCase() === needle)
-        ?? (inits ?? []).find((x) => String(x.name ?? "").toLowerCase().includes(needle));
-      if (!match) throw new WorkbenchError(`No initiative matching "${initiative}".`, 404);
-      q.initiative_id = `eq.${match.id}`;
-    }
-    const { data } = await this.rest("items", { query: q });
-    const rows = Array.isArray(data) ? data : [];
     const nowMs = this.now();
     return {
       count: rows.length,
@@ -778,13 +1108,21 @@ export class WorkbenchClient {
     const item = await this.resolveItem(dir, target);
     const bench = dir.bench(item.bench_id);
     const pack = packMeta(bench?.pack);
-    const [membersRes, sessionsRes, artifactsRes, tasksRes, eventsRes] = await Promise.all([
-      this.rest("item_members", { query: { select: "*", item_id: `eq.${item.id}` } }),
-      this.rest("sessions", { query: { select: "*", item_id: `eq.${item.id}`, order: "updated_at.desc", limit: 20 } }),
-      this.rest("artifacts", { query: { select: "*", item_id: `eq.${item.id}` } }),
-      this.rest("tasks", { query: { select: "*", item_id: `eq.${item.id}`, order: "number.asc", limit: 80 } }).catch(() => ({ data: [] })),
-      this.rest("events", { query: { select: "*", item_id: `eq.${item.id}`, order: "created_at.desc", limit: 20 } })
-    ]);
+    const [membersRes, sessionsRes, artifactsRes, tasksRes, eventsRes] = this._isServerTransport
+      ? await Promise.all([
+          this.serverReq(`/items/${encodeURIComponent(item.id)}/members`).catch(() => ({ data: [] })),
+          this.serverReq("/sessions/query", { method: "POST", body: { item_id: item.id, limit: 20 } }),
+          this.serverReq(`/items/${encodeURIComponent(item.id)}/artifacts`).catch(() => ({ data: [] })),
+          Promise.resolve({ data: [] }),
+          this.serverReq("/events", { query: { item_id: item.id, filter: "all", limit: 20 } }).catch(() => ({ data: [] }))
+        ])
+      : await Promise.all([
+          this.rest("item_members", { query: { select: "*", item_id: `eq.${item.id}` } }),
+          this.rest("sessions", { query: { select: "*", item_id: `eq.${item.id}`, order: "updated_at.desc", limit: 20 } }),
+          this.rest("artifacts", { query: { select: "*", item_id: `eq.${item.id}` } }),
+          this.rest("tasks", { query: { select: "*", item_id: `eq.${item.id}`, order: "number.asc", limit: 80 } }).catch(() => ({ data: [] })),
+          this.rest("events", { query: { select: "*", item_id: `eq.${item.id}`, order: "created_at.desc", limit: 20 } })
+        ]);
     const artifacts = Array.isArray(artifactsRes.data) ? artifactsRes.data : [];
     const mainPage = artifacts.find((a) => a.is_main) ?? null;
     const bodyMd = String(mainPage?.body_md ?? "");
@@ -855,28 +1193,52 @@ export class WorkbenchClient {
 
   async listSessions({ bench = null, itemId = null, status = null, onlyMine = false, limit = 60 } = {}) {
     const dir = await this.loadDirectory();
-    const q = {
-      select: "*",
-      scope: "eq.item",
-      order: "updated_at.desc",
-      limit: Math.min(200, Math.max(1, Number(limit) || 60))
-    };
-    if (itemId) q.item_id = `eq.${itemId}`;
-    if (status) q.status = `eq.${String(status).trim()}`;
-    if (onlyMine) q.owner_id = `eq.${dir.userId}`;
-    const { data: sessionsRaw } = await this.rest("sessions", { query: q });
-    const sessions = Array.isArray(sessionsRaw) ? sessionsRaw : [];
-    const itemIds = [...new Set(sessions.map((s) => s.item_id).filter(Boolean))];
+    const maxLimit = Math.min(200, Math.max(1, Number(limit) || 60));
+    let sessions = [];
     let items = [];
     let prArtifacts = [];
-    if (itemIds.length) {
-      const inClause = `in.(${itemIds.join(",")})`;
-      const [itemsRes, prRes] = await Promise.all([
-        this.rest("items", { query: { select: "*", id: inClause } }),
-        this.rest("artifacts", { query: { select: "id,item_id,kind,title,status,url,meta", item_id: inClause, kind: "eq.git.pr" } }).catch(() => ({ data: [] }))
-      ]);
-      items = Array.isArray(itemsRes.data) ? itemsRes.data : [];
-      prArtifacts = Array.isArray(prRes.data) ? prRes.data : [];
+    if (this._isServerTransport) {
+      const q = { scope: "item", limit: maxLimit };
+      if (itemId) q.item_id = itemId;
+      if (status) q.statuses = Array.isArray(status) ? status.map((s) => String(s).trim()) : [String(status).trim()];
+      if (onlyMine) q.owner_id = dir.userId;
+      const { data: sessionsRaw } = await this.serverReq("/sessions/query", { method: "POST", body: q });
+      sessions = Array.isArray(sessionsRaw) ? sessionsRaw : [];
+      if (sessions.length) {
+        const itemIds = [...new Set(sessions.map((s) => s.item_id).filter(Boolean))];
+        const [itemsRes, ...prLists] = await Promise.all([
+          this.serverReq("/items").catch(() => ({ data: [] })),
+          ...itemIds.slice(0, 30).map((id) =>
+            this.serverReq(`/items/${encodeURIComponent(id)}/artifacts`, { query: { kind: "git.pr" } })
+              .then((r) => (Array.isArray(r.data) ? r.data : []))
+              .catch(() => [])
+          )
+        ]);
+        items = Array.isArray(itemsRes.data) ? itemsRes.data : [];
+        prArtifacts = prLists.flat();
+      }
+    } else {
+      const q = {
+        select: "*",
+        scope: "eq.item",
+        order: "updated_at.desc",
+        limit: maxLimit
+      };
+      if (itemId) q.item_id = `eq.${itemId}`;
+      if (status) q.status = `eq.${String(status).trim()}`;
+      if (onlyMine) q.owner_id = `eq.${dir.userId}`;
+      const { data: sessionsRaw } = await this.rest("sessions", { query: q });
+      sessions = Array.isArray(sessionsRaw) ? sessionsRaw : [];
+      const itemIds = [...new Set(sessions.map((s) => s.item_id).filter(Boolean))];
+      if (itemIds.length) {
+        const inClause = `in.(${itemIds.join(",")})`;
+        const [itemsRes, prRes] = await Promise.all([
+          this.rest("items", { query: { select: "*", id: inClause } }),
+          this.rest("artifacts", { query: { select: "id,item_id,kind,title,status,url,meta", item_id: inClause, kind: "eq.git.pr" } }).catch(() => ({ data: [] }))
+        ]);
+        items = Array.isArray(itemsRes.data) ? itemsRes.data : [];
+        prArtifacts = Array.isArray(prRes.data) ? prRes.data : [];
+      }
     }
     const itemsById = new Map(items.map((i) => [i.id, i]));
     const prByItem = new Map();
@@ -900,29 +1262,61 @@ export class WorkbenchClient {
     const cleanId = String(sessionId ?? "").replace(/^workbench:/, "").trim();
     if (!cleanId) throw new WorkbenchError("Session id is required.", 400);
     const dir = await this.loadDirectory();
-    const [sessionRes, messagesRes, jobsRes, inboxRes] = await Promise.all([
-      this.rest("sessions", { query: { select: "*", id: `eq.${cleanId}`, limit: 1 } }),
-      this.rest("messages", {
-        query: {
-          select: "*",
-          session_id: `eq.${cleanId}`,
-          kind: "in.(text,plan,card,page_edit,git,approval,decision,notice)",
-          order: "created_at.desc",
-          limit: Math.min(80, Math.max(1, Number(limit) || 30))
-        }
-      }),
-      this.rest("jobs", { query: { select: "*", session_id: `eq.${cleanId}`, order: "started_at.desc", limit: 10 } }).catch(() => ({ data: [] })),
-      this.rest("inbox_items", { query: { select: "*", session_id: `eq.${cleanId}`, status: "eq.open", order: "created_at.desc", limit: 10 } }).catch(() => ({ data: [] }))
-    ]);
-    const session = Array.isArray(sessionRes.data) ? sessionRes.data[0] : sessionRes.data;
-    if (!session) throw new WorkbenchError(`Workbench session "${cleanId}" not found.`, 404);
+    const maxLimit = Math.min(80, Math.max(1, Number(limit) || 30));
+    let session = null;
     let item = null;
-    if (session.item_id) {
-      const itemRes = await this.rest("items", { query: { select: "*", id: `eq.${session.item_id}`, limit: 1 } }).catch(() => ({ data: [] }));
-      item = Array.isArray(itemRes.data) ? itemRes.data[0] : itemRes.data;
+    let rows = [];
+    let jobsList = [];
+    let openInboxRows = [];
+
+    if (this._isServerTransport) {
+      const [sessionRes, messagesRes, inboxRes] = await Promise.all([
+        this.serverReq(`/sessions/${encodeURIComponent(cleanId)}`).catch((err) => {
+          if (err instanceof WorkbenchError && err.status === 404) return { data: null };
+          throw err;
+        }),
+        this.serverReq(`/sessions/${encodeURIComponent(cleanId)}/messages`, {
+          query: {
+            kinds: "text,plan,card,page_edit,git,approval,decision,notice",
+            limit: maxLimit
+          }
+        }).catch(() => ({ data: { messages: [] } })),
+        this.serverReq("/inbox", { query: { with_done: false, limit: 20 } }).catch(() => ({ data: [] }))
+      ]);
+      session = sessionRes.data;
+      if (!session) throw new WorkbenchError(`Workbench session "${cleanId}" not found.`, 404);
+      if (session.item_id) {
+        item = (await this.serverReq(`/items/${encodeURIComponent(session.item_id)}`).catch(() => ({ data: null }))).data;
+      }
+      // workbench-server returns messages oldest-first already.
+      rows = Array.isArray(messagesRes.data?.messages) ? messagesRes.data.messages : [];
+      openInboxRows = (Array.isArray(inboxRes.data) ? inboxRes.data : []).filter((d) => d.session_id === session.id);
+    } else {
+      const [sessionRes, messagesRes, jobsRes, inboxRes] = await Promise.all([
+        this.rest("sessions", { query: { select: "*", id: `eq.${cleanId}`, limit: 1 } }),
+        this.rest("messages", {
+          query: {
+            select: "*",
+            session_id: `eq.${cleanId}`,
+            kind: "in.(text,plan,card,page_edit,git,approval,decision,notice)",
+            order: "created_at.desc",
+            limit: maxLimit
+          }
+        }),
+        this.rest("jobs", { query: { select: "*", session_id: `eq.${cleanId}`, order: "started_at.desc", limit: 10 } }).catch(() => ({ data: [] })),
+        this.rest("inbox_items", { query: { select: "*", session_id: `eq.${cleanId}`, status: "eq.open", order: "created_at.desc", limit: 10 } }).catch(() => ({ data: [] }))
+      ]);
+      session = Array.isArray(sessionRes.data) ? sessionRes.data[0] : sessionRes.data;
+      if (!session) throw new WorkbenchError(`Workbench session "${cleanId}" not found.`, 404);
+      if (session.item_id) {
+        const itemRes = await this.rest("items", { query: { select: "*", id: `eq.${session.item_id}`, limit: 1 } }).catch(() => ({ data: [] }));
+        item = Array.isArray(itemRes.data) ? itemRes.data[0] : itemRes.data;
+      }
+      rows = (Array.isArray(messagesRes.data) ? messagesRes.data : []).slice().reverse();
+      jobsList = jobsRes.data ?? [];
+      openInboxRows = inboxRes.data ?? [];
     }
     const bench = item ? dir.bench(item.bench_id) : null;
-    const rows = (Array.isArray(messagesRes.data) ? messagesRes.data : []).slice().reverse();
     const messages = rows.map((m) => {
       const b = m.body && typeof m.body === "object" ? m.body : {};
       let text = "";
@@ -967,14 +1361,14 @@ export class WorkbenchClient {
       draftChanged: session.draft_changed ?? [],
       waitingOn: session.waiting_on ?? null,
       updatedAt: session.updated_at,
-      openDecisions: (inboxRes.data ?? []).map((d) => ({
+      openDecisions: openInboxRows.map((d) => ({
         id: d.id,
         kind: d.kind,
         title: d.title,
         options: (d.body?.options ?? []).map((o) => o?.label).filter(Boolean),
         context: d.body?.context ?? null
       })),
-      jobs: (jobsRes.data ?? []).map((j) => ({
+      jobs: jobsList.map((j) => ({
         id: j.id,
         label: j.label,
         command: j.command,
@@ -988,20 +1382,33 @@ export class WorkbenchClient {
 
   async listDecisions({ includeDone = false, limit = 30 } = {}) {
     const dir = await this.loadDirectory();
-    const q = {
-      select: "*",
-      user_id: `eq.${dir.userId}`,
-      order: "created_at.desc",
-      limit: Math.min(60, Math.max(1, Number(limit) || 30))
-    };
-    if (!includeDone) q.status = "eq.open";
-    const { data } = await this.rest("inbox_items", { query: q });
-    const rows = Array.isArray(data) ? data : [];
-    const itemIds = [...new Set(rows.map((r) => r.item_id).filter(Boolean))];
+    const maxLimit = Math.min(60, Math.max(1, Number(limit) || 30));
+    let rows = [];
     let itemsById = new Map();
-    if (itemIds.length) {
-      const { data: items } = await this.rest("items", { query: { select: "*", id: `in.(${itemIds.join(",")})` } });
-      itemsById = new Map((items ?? []).map((i) => [i.id, i]));
+    if (this._isServerTransport) {
+      const { data } = await this.serverReq("/inbox", {
+        query: { with_done: Boolean(includeDone), limit: maxLimit }
+      });
+      rows = Array.isArray(data) ? data : [];
+      if (rows.some((r) => r.item_id)) {
+        const { data: items } = await this.serverReq("/items").catch(() => ({ data: [] }));
+        itemsById = new Map((Array.isArray(items) ? items : []).map((i) => [i.id, i]));
+      }
+    } else {
+      const q = {
+        select: "*",
+        user_id: `eq.${dir.userId}`,
+        order: "created_at.desc",
+        limit: maxLimit
+      };
+      if (!includeDone) q.status = "eq.open";
+      const { data } = await this.rest("inbox_items", { query: q });
+      rows = Array.isArray(data) ? data : [];
+      const itemIds = [...new Set(rows.map((r) => r.item_id).filter(Boolean))];
+      if (itemIds.length) {
+        const { data: items } = await this.rest("items", { query: { select: "*", id: `in.(${itemIds.join(",")})` } });
+        itemsById = new Map((items ?? []).map((i) => [i.id, i]));
+      }
     }
     return {
       count: rows.length,
@@ -1031,14 +1438,19 @@ export class WorkbenchClient {
     const dir = await this.loadDirectory();
     const item = await this.resolveItem(dir, target);
     const bench = dir.bench(item.bench_id);
-    const { data } = await this.rest("events", {
-      query: {
-        select: "*",
-        item_id: `eq.${item.id}`,
-        order: "created_at.desc",
-        limit: Math.min(80, Math.max(5, Number(limit) || 40))
-      }
-    });
+    const maxLimit = Math.min(80, Math.max(5, Number(limit) || 40));
+    const { data } = this._isServerTransport
+      ? await this.serverReq("/events", {
+          query: { item_id: item.id, filter: "all", limit: maxLimit }
+        })
+      : await this.rest("events", {
+          query: {
+            select: "*",
+            item_id: `eq.${item.id}`,
+            order: "created_at.desc",
+            limit: maxLimit
+          }
+        });
     const rows = (Array.isArray(data) ? data : []).slice().reverse();
     return {
       itemId: item.id,
@@ -1062,6 +1474,15 @@ export class WorkbenchClient {
     const dir = await this.loadDirectory();
     const item = await this.resolveItem(dir, target);
     const bench = dir.bench(item.bench_id);
+    if (this._isServerTransport) {
+      return {
+        itemId: item.id,
+        itemRef: formatWorkbenchRef(bench, item.number),
+        title: item.title,
+        lists: [],
+        tasks: []
+      };
+    }
     const [listsRes, tasksRes] = await Promise.all([
       this.rest("artifacts", { query: { select: "id,title", item_id: `eq.${item.id}`, kind: "eq.tasks" } }).catch(() => ({ data: [] })),
       this.rest("tasks", { query: { select: "*", item_id: `eq.${item.id}`, order: "number.asc", limit: 150 } })
@@ -1089,6 +1510,9 @@ export class WorkbenchClient {
   }
 
   async listInitiatives({ bench = null } = {}) {
+    if (this._isServerTransport) {
+      return { count: 0, initiatives: [] };
+    }
     const dir = await this.loadDirectory();
     const b = this.findBench(dir, bench);
     if (b === null) throw new WorkbenchError(`No bench "${bench}".`, 404);
@@ -1129,6 +1553,9 @@ export class WorkbenchClient {
   }
 
   async listSchedules({ bench = null } = {}) {
+    if (this._isServerTransport) {
+      return { count: 0, schedules: [] };
+    }
     const dir = await this.loadDirectory();
     const b = this.findBench(dir, bench);
     if (b === null) throw new WorkbenchError(`No bench "${bench}".`, 404);
@@ -1155,9 +1582,11 @@ export class WorkbenchClient {
 
   async listRunners() {
     const auth = await this.resolveAuth();
-    const { data } = await this.rest("runners", {
-      query: { select: "id,name,platform,version,started_at,last_seen,paused,active", user_id: `eq.${auth.userId}`, order: "last_seen.desc", limit: 10 }
-    });
+    const { data } = this._isServerTransport
+      ? await this.serverReq("/runners", { query: { user_id: auth.userId, limit: 10 } })
+      : await this.rest("runners", {
+          query: { select: "id,name,platform,version,started_at,last_seen,paused,active", user_id: `eq.${auth.userId}`, order: "last_seen.desc", limit: 10 }
+        });
     const nowMs = this.now();
     return {
       runners: (data ?? []).map((r) => ({
@@ -1175,38 +1604,69 @@ export class WorkbenchClient {
     if (!cleanId) throw new WorkbenchError("Session id is required.", 400);
     if (!cleanText) throw new WorkbenchError("Message text cannot be empty.", 400);
     const dir = await this.loadDirectory();
-    const { data: rows } = await this.rest("sessions", { query: { select: "*", id: `eq.${cleanId}`, limit: 1 } });
-    const session = Array.isArray(rows) ? rows[0] : rows;
+    let session = null;
+    let msg = null;
+    if (this._isServerTransport) {
+      const sRes = await this.serverReq(`/sessions/${encodeURIComponent(cleanId)}`).catch((err) => {
+        if (err instanceof WorkbenchError && err.status === 404) return { data: null };
+        throw err;
+      });
+      session = sRes.data;
+    } else {
+      const { data: rows } = await this.rest("sessions", { query: { select: "*", id: `eq.${cleanId}`, limit: 1 } });
+      session = Array.isArray(rows) ? rows[0] : rows;
+    }
     if (!session || session.scope !== "item") {
       throw new WorkbenchError(`Workbench session "${cleanId}" not found.`, 404);
     }
     if (session.owner_id !== dir.userId) {
       throw new WorkbenchError(`That Workbench session belongs to ${dir.name(session.owner_id)}; only the session owner can message it.`, 403);
     }
-    const { data: inserted } = await this.rest("messages", {
-      method: "POST",
-      body: {
-        session_id: session.id,
-        author_type: "user",
-        author_id: dir.userId,
-        kind: "text",
-        body: { text: cleanText, via },
-        delivered: false
-      }
-    });
-    const msg = Array.isArray(inserted) ? inserted[0] : inserted;
+    if (this._isServerTransport) {
+      const { data: inserted } = await this.serverReq(`/sessions/${encodeURIComponent(session.id)}/messages`, {
+        method: "POST",
+        body: {
+          author_type: "user",
+          author_id: dir.userId,
+          kind: "text",
+          body: { text: cleanText, via },
+          delivered: false
+        }
+      });
+      msg = inserted;
+    } else {
+      const { data: inserted } = await this.rest("messages", {
+        method: "POST",
+        body: {
+          session_id: session.id,
+          author_type: "user",
+          author_id: dir.userId,
+          kind: "text",
+          body: { text: cleanText, via },
+          delivered: false
+        }
+      });
+      msg = Array.isArray(inserted) ? inserted[0] : inserted;
+    }
     let delivered = Boolean(msg?.delivered);
     let sessionStatus = session.status;
     if (confirmDelivery && msg?.id && confirmMs > 0) {
       const deadline = Date.now() + confirmMs;
       while (Date.now() < deadline && !delivered) {
         await new Promise((r) => setTimeout(r, 450));
-        const [mRes, sRes] = await Promise.all([
-          this.rest("messages", { query: { select: "id,delivered", id: `eq.${msg.id}`, limit: 1 } }).catch(() => ({ data: [] })),
-          this.rest("sessions", { query: { select: "id,status", id: `eq.${session.id}`, limit: 1 } }).catch(() => ({ data: [] }))
-        ]);
-        const mRow = Array.isArray(mRes.data) ? mRes.data[0] : mRes.data;
-        const sRow = Array.isArray(sRes.data) ? sRes.data[0] : sRes.data;
+        const [mRow, sRow] = this._isServerTransport
+          ? await Promise.all([
+              this.serverReq(`/messages/${encodeURIComponent(msg.id)}`).then((r) => r.data).catch(() => null),
+              this.serverReq(`/sessions/${encodeURIComponent(session.id)}`).then((r) => r.data).catch(() => null)
+            ])
+          : await Promise.all([
+              this.rest("messages", { query: { select: "id,delivered", id: `eq.${msg.id}`, limit: 1 } })
+                .then((r) => (Array.isArray(r.data) ? r.data[0] : r.data))
+                .catch(() => null),
+              this.rest("sessions", { query: { select: "id,status", id: `eq.${session.id}`, limit: 1 } })
+                .then((r) => (Array.isArray(r.data) ? r.data[0] : r.data))
+                .catch(() => null)
+            ]);
         if (mRow?.delivered) delivered = true;
         if (sRow?.status) sessionStatus = sRow.status;
         if (delivered || sessionStatus === "working") break;
@@ -1239,25 +1699,31 @@ export class WorkbenchClient {
     if (!chosen) {
       throw new WorkbenchError(`Unknown Workbench agent "${agent}". Available: ${pack.agents.map((a) => a.name).join(", ")}`, 400);
     }
-    const { data: pages } = await this.rest("artifacts", {
-      query: { select: "id,version", item_id: `eq.${item.id}`, is_main: "eq.true", limit: 1 }
-    });
-    const page = Array.isArray(pages) ? pages[0] : pages;
+    let page = null;
+    if (this._isServerTransport) {
+      const { data: arts } = await this.serverReq(`/items/${encodeURIComponent(item.id)}/artifacts`).catch(() => ({ data: [] }));
+      page = (Array.isArray(arts) ? arts : []).find((a) => a.is_main) ?? null;
+    } else {
+      const { data: pages } = await this.rest("artifacts", {
+        query: { select: "id,version", item_id: `eq.${item.id}`, is_main: "eq.true", limit: 1 }
+      });
+      page = Array.isArray(pages) ? pages[0] : pages;
+    }
     const me = dir.person(dir.userId);
     const handle = String(me?.github_login ?? me?.name ?? "me").toLowerCase().replace(/[^a-z0-9]+/g, "-") || "me";
     const short = Math.random().toString(36).slice(2, 6);
-    const { data: created } = await this.rest("sessions", {
-      method: "POST",
-      body: {
-        item_id: item.id,
-        owner_id: dir.userId,
-        agent_role: chosen.id,
-        title: String(sessionTitle ?? "").trim() || "Untitled",
-        target_artifact_id: page?.id ?? null,
-        base_page_version: page?.version ?? null,
-        branch: item.branch ? `${item.branch}--${handle}-${short}` : null
-      }
-    });
+    const sessionPayload = {
+      item_id: item.id,
+      owner_id: dir.userId,
+      agent_role: chosen.id,
+      title: String(sessionTitle ?? "").trim() || "Untitled",
+      target_artifact_id: page?.id ?? null,
+      base_page_version: page?.version ?? null,
+      branch: item.branch ? `${item.branch}--${handle}-${short}` : null
+    };
+    const { data: created } = this._isServerTransport
+      ? await this.serverReq("/sessions", { method: "POST", body: sessionPayload })
+      : await this.rest("sessions", { method: "POST", body: sessionPayload });
     const session = Array.isArray(created) ? created[0] : created;
     if (!session?.id) throw new WorkbenchError("Failed to create Workbench session.", 500);
     const sent = await this.sendMessage(session.id, cleanMessage, { confirmDelivery: true, confirmMs: 3000 });
@@ -1279,10 +1745,19 @@ export class WorkbenchClient {
     const cleanChoice = String(choice ?? "").trim();
     if (!cleanId) throw new WorkbenchError("Decision inbox id is required.", 400);
     const auth = await this.resolveAuth();
-    const { data: rows } = await this.rest("inbox_items", {
-      query: { select: "*", id: `eq.${cleanId}`, user_id: `eq.${auth.userId}`, limit: 1 }
-    });
-    const row = Array.isArray(rows) ? rows[0] : rows;
+    let row = null;
+    if (this._isServerTransport) {
+      const { data } = await this.serverReq(`/inbox/${encodeURIComponent(cleanId)}`).catch((err) => {
+        if (err instanceof WorkbenchError && err.status === 404) return { data: null };
+        throw err;
+      });
+      row = data;
+    } else {
+      const { data: rows } = await this.rest("inbox_items", {
+        query: { select: "*", id: `eq.${cleanId}`, user_id: `eq.${auth.userId}`, limit: 1 }
+      });
+      row = Array.isArray(rows) ? rows[0] : rows;
+    }
     if (!row) throw new WorkbenchError(`No decision "${cleanId}" in your Workbench inbox.`, 404);
     if (row.status !== "open") {
       return { ok: true, alreadyAnswered: true, id: row.id, title: row.title, choice: row.body?.choice ?? "done" };
@@ -1294,11 +1769,18 @@ export class WorkbenchClient {
     if (options.length && !pick) {
       throw new WorkbenchError(`Choice "${cleanChoice}" does not match offered options: ${options.join(" | ")}`, 400);
     }
-    await this.rest("inbox_items", {
-      method: "PATCH",
-      query: { id: `eq.${row.id}` },
-      body: { status: "done", body: { ...(row.body ?? {}), choice: pick ?? cleanChoice } }
-    });
+    if (this._isServerTransport) {
+      await this.serverReq(`/inbox/${encodeURIComponent(row.id)}/resolve`, {
+        method: "POST",
+        body: { choice: pick ?? cleanChoice }
+      });
+    } else {
+      await this.rest("inbox_items", {
+        method: "PATCH",
+        query: { id: `eq.${row.id}` },
+        body: { status: "done", body: { ...(row.body ?? {}), choice: pick ?? cleanChoice } }
+      });
+    }
     return {
       ok: true,
       id: row.id,
@@ -1315,18 +1797,18 @@ export class WorkbenchClient {
     const dir = await this.loadDirectory();
     const item = await this.resolveItem(dir, { itemId, ref, bench, number, title });
     const b = dir.bench(item.bench_id);
-    const { data } = await this.rest("events", {
-      method: "POST",
-      body: {
-        item_id: item.id,
-        parent_id: replyTo || null,
-        actor_type: "user",
-        actor_id: dir.userId,
-        kind: replyTo ? "reply" : "post",
-        summary: cleanText,
-        payload: { text: cleanText, ask: Boolean(ask) && !replyTo, mentions: [] }
-      }
-    });
+    const eventBody = {
+      item_id: item.id,
+      parent_id: replyTo || null,
+      actor_type: "user",
+      actor_id: dir.userId,
+      kind: replyTo ? "reply" : "post",
+      summary: cleanText,
+      payload: { text: cleanText, ask: Boolean(ask) && !replyTo, mentions: [] }
+    };
+    const { data } = this._isServerTransport
+      ? await this.serverReq("/events", { method: "POST", body: eventBody })
+      : await this.rest("events", { method: "POST", body: eventBody });
     const created = Array.isArray(data) ? data[0] : data;
     return {
       ok: true,
@@ -1349,20 +1831,39 @@ export class WorkbenchClient {
     if (!resolvedType) throw new WorkbenchError(`Invalid type "${type}". Allowed: ${pack.itemTypes.join(", ")}`, 400);
     const who = owner ? this.findPerson(dir, owner) : dir.person(dir.userId);
     if (!who) throw new WorkbenchError(`No person named "${owner}".`, 404);
-    const { data: item } = await this.rest("create_item", {
-      method: "POST",
-      rpc: true,
-      body: {
-        p_bench: b.id,
-        p_title: cleanTitle,
-        p_type: resolvedType,
-        p_stage: pack.stages[0],
-        p_owner: who.id,
-        p_page_title: pack.pageTitle,
-        p_page_body: `# ${cleanTitle}\n\n## Summary\n\n`,
-        p_branch_prefix: pack.usesGit ? pack.branchPrefix : null
-      }
-    });
+    let item = null;
+    if (this._isServerTransport) {
+      const { data } = await this.serverReq("/items", {
+        method: "POST",
+        body: {
+          bench_id: b.id,
+          title: cleanTitle,
+          type: resolvedType,
+          stage: pack.stages[0],
+          owner_id: who.id,
+          page_title: pack.pageTitle,
+          page_body: `# ${cleanTitle}\n\n## Summary\n\n`,
+          branch_prefix: pack.usesGit ? pack.branchPrefix : null
+        }
+      });
+      item = data;
+    } else {
+      const { data } = await this.rest("create_item", {
+        method: "POST",
+        rpc: true,
+        body: {
+          p_bench: b.id,
+          p_title: cleanTitle,
+          p_type: resolvedType,
+          p_stage: pack.stages[0],
+          p_owner: who.id,
+          p_page_title: pack.pageTitle,
+          p_page_body: `# ${cleanTitle}\n\n## Summary\n\n`,
+          p_branch_prefix: pack.usesGit ? pack.branchPrefix : null
+        }
+      });
+      item = data;
+    }
     let leadSessionId = null;
     if (startLead && item?.id) {
       try {
@@ -1391,12 +1892,19 @@ export class WorkbenchClient {
     if (targetStage === item.stage) {
       return { ok: true, itemRef: formatWorkbenchRef(b, item.number), stage: targetStage, unchanged: true };
     }
-    const { data } = await this.rest("items", {
-      method: "PATCH",
-      query: { id: `eq.${item.id}` },
-      body: { stage: targetStage }
-    });
-    if (!Array.isArray(data) || !data.length) throw new WorkbenchError("Permission denied updating this item.", 403);
+    if (this._isServerTransport) {
+      await this.serverReq(`/items/${encodeURIComponent(item.id)}`, {
+        method: "PATCH",
+        body: { stage: targetStage }
+      });
+    } else {
+      const { data } = await this.rest("items", {
+        method: "PATCH",
+        query: { id: `eq.${item.id}` },
+        body: { stage: targetStage }
+      });
+      if (!Array.isArray(data) || !data.length) throw new WorkbenchError("Permission denied updating this item.", 403);
+    }
     return {
       ok: true,
       itemRef: formatWorkbenchRef(b, item.number),
@@ -1406,6 +1914,9 @@ export class WorkbenchClient {
   }
 
   async manageTask({ action, itemId = null, ref = null, bench = null, number = null, title = null, taskId = null, taskNumber = null, text = null, description = null, status = null, agent = null, listTitle = null, comment = null } = {}) {
+    if (this._isServerTransport) {
+      throw new WorkbenchError("Task mutations use the tickets/tasks plugin on workbench-server.", 501);
+    }
     const dir = await this.loadDirectory();
     const item = await this.resolveItem(dir, { itemId, ref, bench, number, title });
     const b = dir.bench(item.bench_id);
@@ -1490,6 +2001,9 @@ export class WorkbenchClient {
   }
 
   async manageInitiative({ action, bench = null, name = null, goal = null, itemId = null, ref = null, number = null, title = null, initiative = null } = {}) {
+    if (this._isServerTransport) {
+      throw new WorkbenchError("Initiatives use the initiatives plugin on workbench-server.", 501);
+    }
     const dir = await this.loadDirectory();
     if (action === "create") {
       const b = this.findBench(dir, bench);
@@ -1528,32 +2042,55 @@ export class WorkbenchClient {
       if (!cleanName || !/^[A-Z][A-Z0-9]{1,5}$/.test(cleanKey)) {
         throw new WorkbenchError("Bench name and key (2-6 alphanumeric chars starting with a letter) are required.", 400);
       }
-      const { data } = await this.rest("create_bench", {
-        method: "POST",
-        rpc: true,
-        body: {
-          p_name: cleanName,
-          p_key: cleanKey,
-          p_icon: icon || "Hammer",
-          p_pack: template || "build",
-          p_repo_url: repoUrl ?? null
-        }
-      });
+      const { data } = this._isServerTransport
+        ? await this.serverReq("/benches", {
+            method: "POST",
+            body: {
+              name: cleanName,
+              key: cleanKey,
+              icon: icon || "Hammer",
+              pack: template || "build",
+              repo_url: repoUrl ?? null
+            }
+          })
+        : await this.rest("create_bench", {
+            method: "POST",
+            rpc: true,
+            body: {
+              p_name: cleanName,
+              p_key: cleanKey,
+              p_icon: icon || "Hammer",
+              p_pack: template || "build",
+              p_repo_url: repoUrl ?? null
+            }
+          });
       return { ok: true, action: "create", bench: data };
     }
     const existing = this.findBench(dir, bench);
     if (!existing) throw new WorkbenchError(`No bench "${bench}".`, 404);
-    await this.rest("update_bench", {
-      method: "POST",
-      rpc: true,
-      body: {
-        p_bench: existing.id,
-        p_name: name ?? null,
-        p_key: key ? String(key).trim().toUpperCase() : null,
-        p_icon: icon ?? null,
-        p_repo_url: repoUrl ?? null
-      }
-    });
+    if (this._isServerTransport) {
+      await this.serverReq(`/benches/${encodeURIComponent(existing.id)}`, {
+        method: "PATCH",
+        body: {
+          name: name ?? null,
+          key: key ? String(key).trim().toUpperCase() : null,
+          icon: icon ?? null,
+          repo_url: repoUrl ?? null
+        }
+      });
+    } else {
+      await this.rest("update_bench", {
+        method: "POST",
+        rpc: true,
+        body: {
+          p_bench: existing.id,
+          p_name: name ?? null,
+          p_key: key ? String(key).trim().toUpperCase() : null,
+          p_icon: icon ?? null,
+          p_repo_url: repoUrl ?? null
+        }
+      });
+    }
     return { ok: true, action: "update", bench: name ?? existing.name };
   }
 
@@ -1562,10 +2099,15 @@ export class WorkbenchClient {
       throw new WorkbenchError(`Unsupported Workbench runner method "${method}".`, 400);
     }
     const auth = await this.resolveAuth();
-    const { data: inserted } = await this.rest("runner_requests", {
-      method: "POST",
-      body: { user_id: auth.userId, method, args: Array.isArray(args) ? args : [] }
-    });
+    const { data: inserted } = this._isServerTransport
+      ? await this.serverReq("/runner-requests", {
+          method: "POST",
+          body: { user_id: auth.userId, method, args: Array.isArray(args) ? args : [] }
+        })
+      : await this.rest("runner_requests", {
+          method: "POST",
+          body: { user_id: auth.userId, method, args: Array.isArray(args) ? args : [] }
+        });
     const reqRow = Array.isArray(inserted) ? inserted[0] : inserted;
     if (!reqRow?.id) throw new WorkbenchError("Failed to enqueue Workbench runner request.", 500);
     const maxWait = Number.isFinite(Number(timeoutMs)) && Number(timeoutMs) > 0
@@ -1576,20 +2118,30 @@ export class WorkbenchClient {
     while (Date.now() < deadline) {
       await new Promise((r) => setTimeout(r, waitMs));
       waitMs = Math.min(Math.round(waitMs * 1.5), 1000);
-      const { data: rows } = await this.rest("runner_requests", {
-        query: { select: "status,result,error", id: `eq.${reqRow.id}`, limit: 1 }
-      });
+      const { data: rows } = this._isServerTransport
+        ? await this.serverReq(`/runner-requests/${encodeURIComponent(reqRow.id)}`)
+        : await this.rest("runner_requests", {
+            query: { select: "status,result,error", id: `eq.${reqRow.id}`, limit: 1 }
+          });
       const row = Array.isArray(rows) ? rows[0] : rows;
       if (row?.status === "done" || row?.status === "error") {
-        await this.rest("runner_requests", { method: "DELETE", query: { id: `eq.${reqRow.id}` } }).catch(() => {});
+        if (this._isServerTransport) {
+          await this.serverReq(`/runner-requests/${encodeURIComponent(reqRow.id)}`, { method: "DELETE" }).catch(() => {});
+        } else {
+          await this.rest("runner_requests", { method: "DELETE", query: { id: `eq.${reqRow.id}` } }).catch(() => {});
+        }
         if (row.status === "error") throw new WorkbenchError(row.error || `Runner method "${method}" failed.`, 500);
         return row.result;
       }
     }
-    await this.rest("runner_requests", {
-      method: "DELETE",
-      query: { id: `eq.${reqRow.id}`, status: "eq.pending" }
-    }).catch(() => {});
+    if (this._isServerTransport) {
+      await this.serverReq(`/runner-requests/${encodeURIComponent(reqRow.id)}`, { method: "DELETE" }).catch(() => {});
+    } else {
+      await this.rest("runner_requests", {
+        method: "DELETE",
+        query: { id: `eq.${reqRow.id}`, status: "eq.pending" }
+      }).catch(() => {});
+    }
     throw new WorkbenchError(`Workbench runner did not answer "${method}" in time. Make sure Workbench.app or workbench-runner is online.`, 504);
   }
 }

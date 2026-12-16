@@ -1,5 +1,11 @@
 # Supervisor
 
+## 2.2.0
+
+- **Supervisor Memory & OpenAGI Migration (`Memory` tab + agent tools):** Adds durable workspace collections for **Precedents** (`schemas/precedent.json`), **Goal Contracts** (`schemas/contract.json`), and **Project Charters** (`schemas/charter.json`), with one-click **Import from OpenAGI** and offline **Import JSON file** (`precedents.json` / `goal-contracts.json`) support plus `supervisor__list_precedents`, `supervisor__save_precedent`, `supervisor__list_contracts`, and `supervisor__list_charters`.
+- **Autonomous `Auto` Mode Loop & `wb.turn` Context:** In **Auto** mode, `server.mjs` wakes the owner's independent `agent_role: "supervisor"` thread via `wb.agents.wakeRole` (15-minute cooldown per owner) on newly detected failures/stalls or open proposals, and `wb.turn` injects active precedents & charters into Supervisor turns only (leaving Manager and project sessions untouched).
+- **Stage 2 Local & Self-Hosted Sync:** Adds Connection **Test** feedback + setup guidance for local CLI, OpenAGI daemon, and BuildBot / remote `workbench-runner` boxes, backed by `workbench-server` HTTP transport in OpenAGI's `WorkbenchClient`.
+
 ## 2.1.0
 
 - **Independent Supervisor row directly beneath Manager:** Leaves built-in **Manager** untouched and registers Supervisor in Home's `home.row` slot right underneath Manager (both desktop Home sidebar and mobile Home → Agents), cleanly disappearing when turned off.

@@ -17,7 +17,8 @@ test("isWorkbenchPluginCorsRoute allows only supervisor/workbench plugin routes"
     "/tasks/t1/complete",
     "/settings/models",
     "/coding/api/search",
-    "/integrations/workbench/status"
+    "/integrations/workbench/status",
+    "/integrations/workbench/auth"
   ]) {
     assert.equal(isWorkbenchPluginCorsRoute(ok), true, `expected ${ok} to be allowed`);
   }
@@ -26,7 +27,6 @@ test("isWorkbenchPluginCorsRoute allows only supervisor/workbench plugin routes"
     "/",
     "/setup/save",
     "/settings/env",
-    "/integrations/workbench/auth",
     "/integrations/workbench/disconnect",
     "/nodes/enroll/exchange",
     "/conversations/other/messages"

@@ -311,3 +311,76 @@ test("/integrations/workbench/* enforces inbound trust boundary (rejects unauth 
     else process.env.OPENAGI_AUTH_TOKEN = prevToken;
   }
 });
+
+test("listWorkbenchThreads works over local/self-hosted workbench-server transport", async () => {
+  const dir = tmpDir();
+  const futureIso = new Date(Date.now() + 3600_000).toISOString();
+  const wbClient = new WorkbenchClient({
+    dataDir: dir,
+    authFile: path.join(dir, "no-runner.json"),
+    fetchImpl: async (url, init = {}) => {
+      const u = new URL(String(url));
+      const method = init.method || "GET";
+      if (u.pathname === "/benches") {
+        return jsonResponse([{ id: "b1", key: "BLD", slug: "build", name: "Build", pack: "build", repo_url: "https://github.com/buildbetter-app/workbench" }]);
+      }
+      if (u.pathname === "/profiles") {
+        return jsonResponse([{ id: "usr-local", name: "Shooby" }]);
+      }
+      if (u.pathname === "/sessions/query" && method === "POST") {
+        return jsonResponse([{
+          id: "sess-srv-1",
+          item_id: "it-srv-1",
+          scope: "item",
+          owner_id: "usr-local",
+          title: "Server sync",
+          status: "waiting",
+          agent_role: "builder",
+          branch: "wb/9-sync",
+          status_note: "Waiting on decision",
+          updated_at: futureIso
+        }]);
+      }
+      if (u.pathname === "/items") {
+        return jsonResponse([{ id: "it-srv-1", bench_id: "b1", number: 9, title: "Sync fleet", stage: "Building", branch: "wb/9-sync", updated_at: futureIso }]);
+      }
+      if (u.pathname === "/items/it-srv-1/artifacts") {
+        return jsonResponse([]);
+      }
+      if (u.pathname === "/inbox") {
+        return jsonResponse([{
+          id: "inb-srv-1",
+          user_id: "usr-local",
+          session_id: "sess-srv-1",
+          item_id: "it-srv-1",
+          kind: "decision",
+          title: "Enable Stage 3?",
+          status: "open",
+          body: { options: ["Yes", "No"] },
+          created_at: futureIso
+        }]);
+      }
+      if (u.pathname === "/sessions/sess-srv-1/messages") {
+        return jsonResponse({
+          messages: [
+            { id: "m1", session_id: "sess-srv-1", author_type: "user", author_id: "usr-local", kind: "text", body: { text: "Sync fleet" }, created_at: "2026-12-16T01:00:00Z" },
+            { id: "m2", session_id: "sess-srv-1", author_type: "agent", author_id: null, kind: "text", body: { text: "Should I enable Stage 3?" }, created_at: "2026-12-16T01:01:00Z" }
+          ]
+        });
+      }
+      return jsonResponse([]);
+    }
+  });
+  wbClient.saveLiveAuth({
+    transport: "server",
+    url: "http://127.0.0.1:8787",
+    accessToken: "local-token-123",
+    userId: "usr-local"
+  });
+
+  const threads = await listWorkbenchThreads({}, { client: wbClient });
+  assert.equal(threads.length, 1);
+  assert.equal(threads[0].key, "workbench:sess-srv-1");
+  assert.equal(threads[0].meta?.pendingCard?.headline, "Enable Stage 3?");
+  assert.equal(threads[0].meta?.conversation?.length, 2);
+});

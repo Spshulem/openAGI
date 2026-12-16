@@ -221,6 +221,53 @@ export class OpenAGIClient {
     return this.request("POST", `/tasks/${encodeURIComponent(id)}/complete`, {});
   }
 
+  async getPrecedents(limit = 200): Promise<Record<string, unknown>[]> {
+    try {
+      const res = await this.request<{ precedents?: Record<string, unknown>[] }>(
+        "GET",
+        `/fleet/api/precedents?limit=${limit}`
+      );
+      if (Array.isArray(res?.precedents)) return res.precedents;
+    } catch {
+      // Fallback for daemons that only expose /fleet/api/precedents/habits
+    }
+    const habitsRes = await this.request<{ habits?: Record<string, unknown>[] }>(
+      "GET",
+      "/fleet/api/precedents/habits"
+    ).catch(() => ({ habits: [] }));
+    return Array.isArray(habitsRes?.habits) ? habitsRes.habits : [];
+  }
+
+  async getGoalContracts(limit = 200): Promise<Record<string, unknown>[]> {
+    const res = await this.request<{ contracts?: Record<string, unknown>[] | Record<string, Record<string, unknown>> }>(
+      "GET",
+      `/fleet/api/goals?limit=${limit}`
+    ).catch(() => ({ contracts: [] }));
+    if (Array.isArray(res?.contracts)) return res.contracts;
+    if (res?.contracts && typeof res.contracts === "object") {
+      return Object.values(res.contracts);
+    }
+    return [];
+  }
+
+  async getProjects(): Promise<Record<string, unknown>[]> {
+    const res = await this.request<{ organization?: { projects?: Record<string, unknown>[] } }>(
+      "GET",
+      "/fleet/api/projects"
+    ).catch(() => ({ organization: undefined }));
+    const projects = res?.organization?.projects;
+    return Array.isArray(projects) ? projects : [];
+  }
+
+  async testConnection(): Promise<{ mode: SupervisorMode; threads: number; cards: number }> {
+    const state = await this.getState();
+    return {
+      mode: state.mode,
+      threads: state.threads.length,
+      cards: state.cards.length
+    };
+  }
+
   private async quickSearchLocal(
     terms: string[],
     limit: number,
