@@ -388,6 +388,16 @@ test("an in-progress long scan does not present its last snapshot as an outage",
   assert.equal(stopped.sources.find((source) => source.id === "supervisor").status, "stale");
 });
 
+test("a completed long scan keeps live sources current from its completion evidence", () => {
+  const now = NOW + 7 * MIN;
+  const sourceReadAt = new Date(NOW).toISOString();
+  const scanFinishedAt = new Date(now - 30_000).toISOString();
+  const health = { codex: { status: "live", lastSuccessAt: sourceReadAt, lastAttemptAt: sourceReadAt } };
+  const freshness = buildFreshness(health, { now, lastTickAt: scanFinishedAt, scanIntervalMs: MIN, running: false });
+  assert.equal(freshness.status, "live");
+  assert.equal(freshness.sources.find((source) => source.id === "codex").status, "live");
+});
+
 test("supervisor marks an offline Paseo host and forgets it once it answers again", async (t) => {
   const { supervisor } = fixture(t, { read: () => new Map(), clock: () => NOW });
   supervisor.config.paseo = { enabled: true };
