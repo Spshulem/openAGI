@@ -1933,12 +1933,12 @@ export function registerFleetTools(registry, supervisor, options = {}) {
       confirmationRequired: (args) => args?.action === "tag",
       supervisorAutoApprove: true,
       description:
-        "Audit or tag every discovered Paseo/coding session across the entire fleet (including dormant sessions older than 7 days) with an explicit lifecycle status (`active`, `needs_you`, `ready_to_merge`, `standing_project`, `stalled_needs_nudge`, `ready_to_archive`, `archived`) so zero sessions sit untagged in purgatory. Use `action: 'audit'` (default) to inspect counts and sessions by status, or `action: 'tag'` to mark a session as `standing_project` (keep open indefinitely), `finite`, or `clear`.",
+        "Audit or tag every discovered Paseo/coding session across the entire fleet (including dormant sessions older than 7 days) with an explicit lifecycle status (`active`, `needs_you`, `ready_to_merge`, `standing_project`, `stalled_needs_nudge`, `audit_pending`, `ready_to_archive`, `archived`) so zero sessions sit untagged in purgatory. `audit_pending` means the session was discovered but its timeline has not hydrated yet; it is fail-closed and receives no automatic nudge. Use `action: 'audit'` (default) to inspect counts and sessions by status, or `action: 'tag'` to mark a session as `standing_project` (keep open indefinitely), `finite`, or `clear`.",
       parameters: {
         type: "object",
         properties: {
           action: { type: "string", enum: ["audit", "tag"], description: "'audit' (default) or 'tag' to set/clear a session's lifecycle tag." },
-          status: { type: "string", enum: ["active", "needs_you", "ready_to_merge", "standing_project", "stalled_needs_nudge", "ready_to_archive", "archived"], description: "Filter audit rows to one lifecycle status." },
+          status: { type: "string", enum: ["active", "needs_you", "ready_to_merge", "standing_project", "stalled_needs_nudge", "audit_pending", "ready_to_archive", "archived"], description: "Filter audit rows to one lifecycle status." },
           host: { type: "string", maxLength: 80, description: "Optional Paseo host/serverId filter." },
           repo: { type: "string", maxLength: 160, description: "Optional repo or workspace substring filter (e.g. 'buildbetter', 'openAGI')." },
           query: { type: "string", maxLength: 200, description: "Optional keyword search across session title, repo, branch, PR ref, goal, and lifecycle reason." },

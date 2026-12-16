@@ -755,6 +755,21 @@ test("session lifecycle audit classifies every unarchived session with zero purg
   assert.equal(partialPrAudit.counts.stalled_needs_nudge, 1);
 });
 
+test("history-unavailable sessions remain audit-pending and cannot become stuck nudges", () => {
+  const result = classifySessionLifecycle({
+    key: "paseo:srv.pending",
+    excluded: "history-unavailable",
+    agentStatus: "idle",
+    meta: { historyKnown: false },
+    lastActivityAt: "2020-01-01T00:00:00Z"
+  });
+  assert.deepEqual(result, {
+    status: "audit_pending",
+    reason: "timeline hydration pending; no automatic action",
+    recommendedAction: "hydrate"
+  });
+});
+
 test("Auto tick auto-approves already-open safe CodexBash prompts and filters passive wait-only cards", async (t) => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "auto-perm-tick-"));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));

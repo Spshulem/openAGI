@@ -600,6 +600,17 @@ export function resolveFleetConfig(env = process.env, overrides = {}) {
         enabled: overrides.paseo?.enabled ?? envFlag(env.OPENAGI_FLEET_PASEO),
         only: overrides.paseo?.only ?? envFlag(env.OPENAGI_FLEET_PASEO_ONLY),
         pollMs: Math.max(15000, envNumber(env.OPENAGI_PASEO_POLL_MS, 30000)),
+        // Large migrated fleets need a longer source budget than the normal
+        // one-host probe. The source still bounds each timeline read and the
+        // per-scan history budget, so raising this does not make one chat
+        // capable of starving the inventory.
+        timeoutMs: Math.max(60000, Math.min(300000, envNumber(env.OPENAGI_PASEO_TIMEOUT_MS, 180000))),
+        historyTimeoutMs: Math.max(250, Math.min(15000, envNumber(env.OPENAGI_PASEO_HISTORY_TIMEOUT_MS, 3000))),
+        // A full fleet scan must eventually hydrate every discovered session.
+        // Keep the per-tick work bounded, but allow large migrations to raise
+        // the ceiling without changing source behavior or making one scan
+        // unbounded by default.
+        historyPerScan: Math.max(1, Math.min(80, envNumber(env.OPENAGI_PASEO_HISTORY_PER_SCAN, 48))),
         url: env.OPENAGI_PASEO_URL || localPaseo.url,
         localServerId: localPaseo.serverId,
         password: env.OPENAGI_PASEO_PASSWORD ?? localPaseo.password,
