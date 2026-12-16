@@ -464,7 +464,9 @@ export async function listClaudeThreads(config, options = {}) {
   let inScope = 0;
   for (const [entryIndex, entry] of files.entries()) {
     if (!only && inScope >= config.limits.maxThreads) break;
-    if (entryIndex > 0 && entryIndex % 2 === 0) await yieldToEventLoop();
+    // Transcript tails are read synchronously. Yield between every file so
+    // the daemon remains responsive while a dense first inventory is built.
+    await yieldToEventLoop();
     try {
       const summary = summarizeTranscript(parseJsonLines(readTail(entry.file, tailBytes)));
       summary.firstUserText = firstPromptOf(entry, summary, tailBytes, options.firstPrompts ?? firstPrompts);

@@ -874,6 +874,9 @@ async function readCardedRows(db, history, after, { config, now, cutoff, pageSiz
     }));
     after = rows.length < pageSize ? null : rows.at(-1);
   }
+  // Attachment lookup can scan a large migrated table. Give the HTTP server a
+  // chance to answer before doing that synchronous SQLite read.
+  await yieldToEventLoop();
   const attachments = readPrAttachments(db, carded.map((row) => String(row.id)));
   const out = [];
   for (const [index, row] of carded.entries()) {
@@ -915,7 +918,10 @@ export async function listCodexThreads(config, options = {}) {
       const attachments = readPrAttachments(db, rows.map((row) => String(row.id)));
       const context = { config, now, attachments, history, tailBytes: options.tailBytes ?? TAIL_BYTES };
       for (const [rowIndex, row] of rows.entries()) {
-        if (rowIndex > 0 && rowIndex % 4 === 0) await yieldToEventLoop();
+        // Rollout tails and history projection reads are synchronous. Yield
+        // for every row so a large first inventory never starves /health or
+        // the mobile supervisor while the catalog is being built.
+        await yieldToEventLoop();
         const thread = buildThread(row, context);
         // The catalog query lets settings-only writes through; the last turn decides.
         if (Date.parse(thread.lastActivityAt ?? "") < cutoff) continue;
@@ -944,6 +950,7 @@ export async function listCodexThreads(config, options = {}) {
     if (unread) built.push(...await readCardedRows(db, history, unread, { config, now, cutoff, pageSize, tailBytes: options.tailBytes ?? TAIL_BYTES, cardScanned }));
     // A failed title scan marks nothing shared; identity checks still see
     // every thread the supervisor retained.
+    await yieldToEventLoop();
     let shared = { names: new Set(), labels: new Map() };
     try { shared = readSharedTitles(db, limits); } catch { /* older schema */ }
     for (const [threadIndex, thread] of built.entries()) {
