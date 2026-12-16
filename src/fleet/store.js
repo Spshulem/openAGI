@@ -87,6 +87,37 @@ const FIXES_KEPT = 100;
 const SELF_SESSIONS_KEPT = 50;
 // The owner closed these; the same ask stays quiet for a TTL.
 const OWNER_CLOSED = new Set(["answered", "dismissed"]);
+// Who gave a question's answer. "answered" alone does not say the owner
+// did: the Supervisor answers under a standing rule (answeredVia names it)
+// and from its chat turns, and the system closes its own bookkeeping cards.
+// A caller that names no actor leaves it unknown (null), never the owner.
+export const ANSWER_ACTORS = Object.freeze(["owner", "supervisor-rule", "supervisor-chat", "system"]);
+
+// Card and HTTP callers name their server-verified initiator ("owner",
+// "session:<id>", "agent:<id>", "client:<name>", "api-token"). A session or
+// an agent is a model acting. A client or token the server could not verify
+// as the owner is recorded as it named itself: unknown, never the owner.
+// No initiator at all is an in-process owner surface, as actCard reads it.
+export function answerActorForInitiator(by, via = null) {
+  const who = String(by ?? "").trim();
+  if (!who || who === "owner") return { by: "owner", via: via ?? null };
+  if (/^(?:session|agent):/.test(who)) return { by: "supervisor-chat", via: who };
+  return { by: null, via: who };
+}
+
+export function answerActorFields(actor) {
+  const by = typeof actor === "string" ? actor : actor?.by;
+  const via = actor && typeof actor === "object" ? clampText(actor.via ?? "", 120) || null : null;
+  return { answeredBy: ANSWER_ACTORS.includes(by) ? by : null, answeredVia: via };
+}
+
+// An answer the Supervisor gave with no act of the owner's behind it: a
+// standing rule's, or a chat turn's that ran on a standing auto-approval
+// (actor.standing names its category) instead of the owner approving the
+// call. The agent is told so wherever it reads the answer.
+export function isSupervisorOwnAnswer(actor) {
+  return actor?.by === "supervisor-rule" || (actor?.by === "supervisor-chat" && Boolean(actor.standing));
+}
 // A review close is the model's guess, so it holds only this long; then the
 // same ask comes back as a new question, reviewed again before it pings.
 const REVIEW_HOLD_MS = 6 * 60 * 60 * 1000;
@@ -1127,13 +1158,14 @@ export class FleetStore {
     return { ...question };
   }
 
-  answerQuestion(id, answer) {
+  // actor: who gave the answer ({ by, via }, see ANSWER_ACTORS).
+  answerQuestion(id, answer, actor = null) {
     const text = clampText(answer, this.limits.bodyMax);
     if (!text) return null;
     // A new answer replaces whatever happened to the last one.
     const question = this._findQuestion(id);
     if (question?.deliveryNote) { delete question.deliveryNote; delete question.deliveryNoteAt; }
-    return this._closeQuestion(id, "answered", text);
+    return this._closeQuestion(id, "answered", text, answerActorFields(actor));
   }
 
   markQuestionDelivered(id, threadKey) {
@@ -1188,10 +1220,10 @@ export class FleetStore {
   // typedOnly: a risky ask's, sent only typed into the app. messageMax: an
   // owner's reply keeps all its words. The kept message keeps its line
   // breaks, as an immediate send would.
-  queueAnswer(id, answer, message, { typedOnly = false, messageMax = this.limits.bodyMax } = {}) {
+  queueAnswer(id, answer, message, { typedOnly = false, messageMax = this.limits.bodyMax, actor = null } = {}) {
     const text = clampText(answer, this.limits.bodyMax);
     if (!text) return null;
-    return this._closeQuestion(id, "answered", text, { pendingDelivery: { message: clampTextLines(message, Math.max(this.limits.bodyMax, messageMax)), since: iso(this.now()),
+    return this._closeQuestion(id, "answered", text, { ...answerActorFields(actor), pendingDelivery: { message: clampTextLines(message, Math.max(this.limits.bodyMax, messageMax)), since: iso(this.now()),
       ...(typedOnly ? { typedOnly: true } : {}) } });
   }
 
@@ -1278,7 +1310,7 @@ export class FleetStore {
       this._reconsider(question);
       // Put back with a fresh day, so an answer that failed near the end of
       // the old one does not expire on the next read.
-      Object.assign(question, { status: "open", answer: null, answeredAt: null, outreachId: null, reopenedAt: null, updatedAt: iso(this.now()), liveSince: iso(this.now()), expiresAt: iso(this.now() + QUESTION_TTL_MS) });
+      Object.assign(question, { status: "open", answer: null, answeredAt: null, answeredBy: null, answeredVia: null, outreachId: null, reopenedAt: null, updatedAt: iso(this.now()), liveSince: iso(this.now()), expiresAt: iso(this.now() + QUESTION_TTL_MS) });
       if (asked) question.lastAskedAt = iso(this.now());
     }
     if (question.deliveredThreadKeys) question.deliveredThreadKeys = question.deliveredThreadKeys.filter((key) => !undeliveredKeys.includes(key));

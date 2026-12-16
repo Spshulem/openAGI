@@ -267,6 +267,12 @@ export const SAFE_SLICES = Object.freeze({
 
 const RISKY_SLICE_EXCLUSION = /\b(?:prod(?:uction)?|releas(?:e|es|ed|ing)|deploy(?:s|ed|ing|ment)?|delet(?:e|es|ed|ing|ion)|destroy|wipe|drop table|migration|schema|merg(?:e|es|ed|ing)|force[- ]push|rewrite (?:git )?history|billing|secret|credential|auth(?:entication|orization)? token)\b|--admin\b/i;
 
+// Spend and access asks are never a routine slice. On 2026-12-16 "should I
+// run the typecheck and tests through the hosted test service? This needs
+// access for this branch from you" matched the test slice, because no word
+// above names a cost or an access grant.
+const SPEND_OR_ACCESS_EXCLUSION = /\b(?:paid|pay(?:ing|ment)?|spend(?:ing)?|costs?|credits?|purchas(?:e|es|ed|ing)|subscription|pricing|budget|invoice|top[- ]?up|upgrade (?:the |your )?plan|metered|quota)\b|\$\s?\d|\b(?:grant|give|request|get|needs?|requires?|without|lack(?:s|ing)?)\b[^.?!\n]{0,40}\baccess\b|\baccess\b[^.?!\n]{0,40}\bfrom you\b|\b(?:hosted|cloud|remote|external|third[- ]party|docker-capable)\s+(?:ci\s+)?(?:runners?|test (?:service|box)|machines?)\b|\brunner access\b/i;
+
 export const AFFIRMATIVE_ANSWERS = new Set([
   "yes", "approve", "approved", "allow", "allow once", "continue", "keep going", "proceed", "retry", "run", "ok", "okay"
 ]);
@@ -542,11 +548,41 @@ export function classifyQuestionSlice(question) {
   if (question.mergeAsk || question.risky) return null;
   if (["ready", "storage", "self-fix", "suggestion"].includes(question.kind)) return null;
   const text = [question.title, question.body, question.askContext, question.card].filter(Boolean).join("\n");
-  if (!text || RISKY_SLICE_EXCLUSION.test(text)) return null;
+  if (!text || RISKY_SLICE_EXCLUSION.test(text) || SPEND_OR_ACCESS_EXCLUSION.test(text)) return null;
   for (const [key, spec] of Object.entries(SAFE_SLICES)) {
     if (spec.pattern.test(text)) return key;
   }
   return null;
+}
+
+// The options the agent itself put on its ask. A question card carries its
+// own labels; a structured ask is marked by the policy. Every other button
+// was written by code ("yes"/"no" under a prose ask, "continue" under a
+// "Needs your decision" card), so the agent never offered it.
+function agentOfferedOptions(question) {
+  const options = (Array.isArray(question?.options) ? question.options : []).filter((option) => typeof option === "string");
+  if (question?.kind === "agent-card") {
+    const labels = new Set((Array.isArray(question.meta?.labels) ? question.meta.labels : []).map((label) => String(label).trim().toLowerCase()));
+    return options.filter((option) => labels.has(option.trim().toLowerCase()));
+  }
+  if (question?.kind === "agent-ask" && question.meta?.agentOptions === "true") return options;
+  return [];
+}
+
+// Whether the automatic rule for a routine slice may answer this question,
+// and with what. It only repeats a choice the agent offered. It never
+// answers a card raised because a model voted that the owner is needed
+// (askedBy "judge"): on 2026-12-16 it pressed "continue" on four of those
+// within 90 seconds of the vote, and agents read that as the owner clearing
+// a host and approving a merge.
+export function autoSliceAnswer(question, rawPrefs) {
+  const slice = classifyQuestionSlice(question);
+  if (!slice) return { slice: null, choice: null, reason: "not a routine slice" };
+  if (normalizePreferences(rawPrefs).autoSlices?.[slice] !== "auto") return { slice, choice: null, reason: "slice is not automatic" };
+  if (question.askedBy === "judge") return { slice, choice: null, reason: "raised by a model vote that the owner is needed" };
+  const choice = pickAffirmativeOption(agentOfferedOptions(question));
+  if (!choice) return { slice, choice: null, reason: "no affirmative option offered by the agent" };
+  return { slice, choice, reason: null };
 }
 
 // Reconciles consistent trailing owner-approval streaks learned from historical

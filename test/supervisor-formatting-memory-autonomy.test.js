@@ -678,7 +678,7 @@ test("Codex PR #442 fixes: refined approval binds to exact target, chronological
         title: "May I run rm -rf /var/lib/postgresql before npm test?",
         body: "May I run rm -rf /var/lib/postgresql before npm test?",
         options: ["yes", "no"],
-        meta: { app: "paseo", cardId: "aq-rm-pg" }
+        meta: { app: "paseo", cardId: "aq-rm-pg", labels: ["yes", "no"] }
       }
     }],
     {
@@ -718,7 +718,7 @@ test("Codex PR #442 fixes: refined approval binds to exact target, chronological
         title: "Re-run failing unit tests in scope?",
         body: "Unit test flake in test suite.",
         options: ["yes", "no"],
-        meta: { app: "paseo", cardId: "aq-test" }
+        meta: { app: "paseo", cardId: "aq-test", labels: ["yes", "no"] }
       }
     }],
     {
@@ -751,7 +751,7 @@ test("Codex PR #442 fixes: refined approval binds to exact target, chronological
     title: "Re-run failing unit tests in scope?",
     body: "Unit test flake in test suite.",
     options: ["yes", "no"],
-    meta: { app: "paseo", cardId: "aq-snoozed" }
+    meta: { app: "paseo", cardId: "aq-snoozed", labels: ["yes", "no"] }
   });
   supRedline.store.snoozeQuestion(snoozedQ.id, nowMs + 3600_000);
   await supRedline.act(
@@ -766,7 +766,7 @@ test("Codex PR #442 fixes: refined approval binds to exact target, chronological
         title: "Re-run failing unit tests in scope?",
         body: "Unit test flake in test suite.",
         options: ["yes", "no"],
-        meta: { app: "paseo", cardId: "aq-snoozed" }
+        meta: { app: "paseo", cardId: "aq-snoozed", labels: ["yes", "no"] }
       }
     }],
     {
@@ -782,6 +782,8 @@ test("Codex PR #442 fixes: refined approval binds to exact target, chronological
   assert.equal(answerDeliveries().length, 0, "autoSlices respects active snooze on agent-card");
 
   // 4c. Positive control: a safe, local, un-snoozed CI agent-card DOES deliver through the injected executor!
+  // (Every card here carries its own labels, as a real question card does:
+  // the automatic rule only presses a button the agent itself offered.)
   await supRedline.act(
     [{
       action: "ask-user",
@@ -794,7 +796,7 @@ test("Codex PR #442 fixes: refined approval binds to exact target, chronological
         title: "Re-run failing unit tests in scope?",
         body: "Unit test flake in test suite.",
         options: ["yes", "no"],
-        meta: { app: "paseo", cardId: "aq-safe-ok" }
+        meta: { app: "paseo", cardId: "aq-safe-ok", labels: ["yes", "no"] }
       }
     }],
     {
@@ -923,7 +925,8 @@ test("Codex PR #442 fixes: refined approval binds to exact target, chronological
     body: "Unit test flake in test suite.",
     options: ["yes", "no"]
   });
-  sup8.store.answerQuestion(answeredQ.id, "yes");
+  // The owner's own answer: only those are backfilled as precedents.
+  sup8.store.answerQuestion(answeredQ.id, "yes", { by: "owner" });
   for (let restart = 0; restart < 3; restart += 1) {
     const restarted = new FleetSupervisor({ dataDir: supDir8, runtime: { memory: mem8 }, enableWatcher: false });
     restarted.precedentMemory.list(); // triggers lazy backfillFromFleetStore

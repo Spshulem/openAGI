@@ -3,7 +3,7 @@ import { scheduledRunLabel } from "../../scheduled-message.js";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { SUPERVISOR_PREFIX, clampTailLines, clampText, cleanCardItem, redactSecrets, parsePrRef } from "../contracts.js";
+import { SUPERVISOR_PREFIX, clampTailLines, clampText, cleanCardItem, redactSecrets, parsePrRef, stripCharterHeader } from "../contracts.js";
 import { classifyErrorText } from "../errors.js";
 
 export function stripAgentInternalMarkup(raw) {
@@ -818,7 +818,9 @@ export function paseoThread(agent, serverId, entries = [], historyKnown = true, 
       ...(isBackgroundSubagent ? { isSubagent: true } : {}),
       ...(silentStuck ? { silentStuck: true } : {}),
       ...(interruptedTurn ? { abortReason: interruptedTurn.abortReason, abortedAt: interruptedTurn.abortedAt, interruptedTool: true } : {}),
-      ...(firstOwner?.item?.text ? { firstUserText: clampText(stripAgentInternalMarkup(redactSecrets(firstOwner.item.text)), 400) } : {}),
+      // Without the charter header a Supervisor send opens with: the first
+      // request is what was asked, and it feeds the session's goal.
+      ...(stripCharterHeader(firstOwner?.item?.text).trim() ? { firstUserText: clampText(stripAgentInternalMarkup(redactSecrets(stripCharterHeader(firstOwner.item.text))), 400) } : {}),
       requiresAttention: Boolean(agent.requiresAttention), attentionReason: agent.attentionReason ?? null,
       ...(Object.keys(agentLabels).length ? { agentLabels } : {}),
       ...(agentLabels.theme ? { theme: agentLabels.theme } : {}),

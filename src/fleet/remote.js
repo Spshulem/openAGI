@@ -22,6 +22,19 @@ import { INLINE_TEXT_MAX, filesFingerprint, longTextFileName, longTextPointer, u
 import { ageFreshness, markCardEvidence, prEvidence } from './freshness.js';
 import { foldTerminalOutcome, mergeCardBlocked, terminalEntry } from './terminal-prs.js';
 
+// How an answer's actor crosses the link to the fleet computer. The owner's
+// goes as the initiator its route already takes from a main. A chat turn's
+// goes in the body, where it can only lower an answer to the Supervisor's
+// own (standing: it ran on an auto-approval, so the agent is told as much).
+// Anything else is sent unnamed and recorded as unknown.
+const RELAY_OWNER = Object.freeze({ by: 'owner', via: null });
+
+function relayAnswerActor(actor) {
+  if (actor?.by === 'owner') return { options: { actor: 'owner', actorVia: actor.via ?? null }, body: {} };
+  if (actor?.by === 'supervisor-chat') return { options: {}, body: { answerActor: { by: 'supervisor-chat', ...(actor.via ? { via: actor.via } : {}), ...(actor.standing ? { standing: actor.standing } : {}) } } };
+  return { options: {}, body: {} };
+}
+
 const THREAD_ROUTE = new RegExp(String.raw`^\/fleet\/api\/(state|scan|reconcile|walkthrough|mode|send|owner-directive|delivery-hold|handoff-files|screen|click|feedback|diagnose|load-balancer|hooks\/turn-settled|search|search\/(index|reindex)|workspaces|hierarchy|portfolio|requests|requests\/[A-Za-z0-9_-]{1,80}\/status|ask-supervisor|catch-up\/actions|active-work|active-work\/scan|active-work\/[A-Za-z0-9_-]{1,80}\/(act|verify)|cleanup\/(candidates|closeout|archive)|secrets\/deliver|projects|projects\/[A-Za-z0-9_.%-]{1,120}|themes\/sync|dispatch|repo-status|prs\/audit|preferences|route|tasks\/claim|sessions\/(start|lifecycle|tag)|cards\/batch|cards\/[A-Za-z0-9:%_-]{1,160}\/(?:act|admin-merge)|suggestions|suggestions\/[A-Za-z0-9_-]{1,80}|fixes|fixes\/[A-Za-z0-9_-]{1,80}\/(stop|revise)|apps\/(conductor|codex)\/(open|quit|restart|running)|questions\/[A-Za-z0-9_-]{1,80}|actions\/[A-Za-z0-9_-]{1,80}\/send|threads\/(?:${THREAD_KIND_PATTERN})(:|%3A)[A-Za-z0-9_.-]{1,120}(\/(push|mute|unmute|transcript|organize|archive|unarchive|settings|failover))?)$`);
 const LIGHTWEIGHT_REMOTE_ROUTES = /^\/fleet\/api\/(owner-directive|delivery-hold|load-balancer|hierarchy|search|workspaces|portfolio|requests(?:\/[A-Za-z0-9_-]{1,80}\/status)?|ask-supervisor|prs\/audit|repo-status|diagnose|cleanup\/candidates|projects(?:\/[A-Za-z0-9_.%-]{1,120})?|threads\/[^/]+\/(?:transcript|organize|settings)|hooks\/turn-settled)$/;
 
@@ -892,9 +905,12 @@ export class RemoteFleetSupervisor {
     await this.request('POST', '/fleet/api/mode', { mode, ...(syncAutoApprove === false ? { syncAutoApprove: false } : {}) });
     return this.state.mode;
   }
-  async answerQuestion(id, answer, { clarification = null } = {}) {
+  // actor: who gives the answer ({ by, via }); unnamed, the owner, as on the
+  // fleet computer itself. Its route records it (relayAnswerActor).
+  async answerQuestion(id, answer, { clarification = null, actor = RELAY_OWNER } = {}) {
+    const relay = relayAnswerActor(actor);
     if (this.selfFixHub?.store.question(id)) {
-      const out = this.selfFixHub.answer(id, answer);
+      const out = this.selfFixHub.answer(id, answer, actor);
       this.noteOwnerAck();
       return out;
     }
@@ -906,7 +922,7 @@ export class RemoteFleetSupervisor {
     }
     let res;
     try {
-      res = await this.request('POST', `/fleet/api/questions/${id}`, { answer, ...(clarification != null ? { clarification } : {}) });
+      res = await this.request('POST', `/fleet/api/questions/${id}`, { answer, ...(clarification != null ? { clarification } : {}), ...relay.body }, relay.options);
     } catch (error) {
       return this.answerNotTaken(id, answer, error);
     }
@@ -941,10 +957,11 @@ export class RemoteFleetSupervisor {
     }
   }
   // Brings back a question the computer's review closed.
-  async replyQuestion(id, reply) {
+  async replyQuestion(id, reply, { actor = RELAY_OWNER } = {}) {
+    const relay = relayAnswerActor(actor);
     let res;
     try {
-      res = await this.request('POST', `/fleet/api/questions/${id}`, { reply });
+      res = await this.request('POST', `/fleet/api/questions/${id}`, { reply, ...relay.body }, relay.options);
     } catch (error) {
       return this.answerNotTaken(id, reply, error, 'reply');
     }
@@ -986,7 +1003,7 @@ export class RemoteFleetSupervisor {
     return (await this.request('POST', '/fleet/api/owner-directive', body, { actor: 'owner' }))?.receipt ?? null;
   }
 
-  async sendOwnerMessage(threadKey, message, { queue = undefined, images = null, idempotencyKey = null, files = null, exactThread = false } = {}) {
+  async sendOwnerMessage(threadKey, message, { queue = undefined, images = null, idempotencyKey = null, files = null, exactThread = false, actor = null } = {}) {
     // Text longer than a chat message crosses the link as a file, in chunks,
     // and the message becomes the same pointer the fleet computer would
     // write; nothing is cut or split.
@@ -1004,13 +1021,14 @@ export class RemoteFleetSupervisor {
     // chat's host is offline.
     // exactThread: the fleet computer sends to this chat or refuses; it never
     // follows a provider failover to a replacement (a local-file handoff).
-    const body = { threadKey, message, ...(typeof queue === 'boolean' ? { queue } : {}), ...(hasImages ? { images } : {}), ...(fileRefs ? { files: fileRefs } : {}), ...(idempotencyKey ? { idempotencyKey } : {}), ...(exactThread === true ? { exactThread: true } : {}) };
+    const relay = relayAnswerActor(actor);
+    const body = { threadKey, message, ...(typeof queue === 'boolean' ? { queue } : {}), ...(hasImages ? { images } : {}), ...(fileRefs ? { files: fileRefs } : {}), ...(idempotencyKey ? { idempotencyKey } : {}), ...(exactThread === true ? { exactThread: true } : {}), ...relay.body };
     const startedAt = Date.now();
     const known = new Set((Array.isArray(this.state.actions) ? this.state.actions : []).map((action) => action?.id).filter(Boolean));
     const attempts = [];
     for (let attempt = 1; ; attempt += 1) {
       try {
-        const result = await this.request('POST', '/fleet/api/send', body);
+        const result = await this.request('POST', '/fleet/api/send', body, relay.options);
         const delivery = result?.delivery ?? null;
         this.recordAttempt({ method: 'POST', path: '/fleet/api/send', status: 200, reached: true, kind: delivery?.status === 'sent' ? 'ok' : 'delivery-' + String(delivery?.status ?? 'unknown'), message: delivery?.detail ?? '' });
         return attempts.length && delivery ? { ...result, delivery: { ...delivery, attempts: [...attempts, attemptSummary(attempt, null)] } } : result;
@@ -2341,14 +2359,14 @@ export class SelfFixHub {
     await this.dispatch(command.operation, command.payload).then(() => this.store.clearFixCommand("stop:" + id)).catch(() => {});
     return stopped;
   }
-  async answer(id, answer) {
+  async answer(id, answer, actor = null) {
     const question = this.store.question(id);
     if (!question || question.status !== "open" || !question.options.includes(answer)) return null;
-    if (question.kind !== "self-fix") return { question: this.store.answerQuestion(id, answer), delivery: { status: "sent", detail: "Acknowledged" } };
+    if (question.kind !== "self-fix") return { question: this.store.answerQuestion(id, answer, actor), delivery: { status: "sent", detail: "Acknowledged" } };
     const fixId = question.meta?.fixId;
     if (answer === "Request changes") return { question, delivery: { status: "blocked", detail: "Use self_fix_revise or POST fixes/" + fixId + "/revise with your change instructions." } };
     if (answer === "Close PR") await this.dispatch("close", { id: fixId });
-    return { question: this.store.answerQuestion(id, answer), delivery: { status: "sent", detail: answer === "Review PR" ? question.prRef : "PR closed" } };
+    return { question: this.store.answerQuestion(id, answer, actor), delivery: { status: "sent", detail: answer === "Review PR" ? question.prRef : "PR closed" } };
   }
 }
 

@@ -100,6 +100,35 @@ export function isSupervisorOwnPrompt(text) {
   return SUPERVISOR_OWN_PROMPTS.some((pattern) => pattern.test(head));
 }
 
+// The charter header is context the Supervisor's code puts in front of a
+// message for the worker (sendOwnerMessage: "[Project Charter: ...]", its
+// field lines, a blank line, then the message). It is not part of what was
+// said, so an answer, a session's first request and a goal are recorded
+// without it. A long charter's header is the title and its fields on one
+// line (formatCharterHeaderForWorker clamps it to one); the message still
+// starts after the blank line. A header with no line after it (no message,
+// or one an earlier clamp flattened onto the header's line, so where it
+// starts cannot be found) leaves "".
+const CHARTER_TITLE_RE = /^\[Project Charter:[^\]\n]*\]/;
+const CHARTER_FIELD_RE = /^(?:Goal|Success criteria|Strategy|Metrics|Safe autonomy|Approval gates|Hard approval gates):/;
+
+export function stripCharterHeader(text) {
+  const raw = String(text ?? "");
+  const lead = raw.match(/^\s*(?:\[OpenAGI supervisor\]\s*)?/i)[0];
+  const rest = raw.slice(lead.length);
+  const title = rest.match(CHARTER_TITLE_RE);
+  if (!title) return raw;
+  const lines = rest.slice(title[0].length).split("\n");
+  // Only fields follow the title on its own line; other words there were
+  // typed by someone, so this is no header and nothing is taken off.
+  const onTitleLine = lines[0].trim();
+  if (onTitleLine && !CHARTER_FIELD_RE.test(onTitleLine)) return raw;
+  let index = 1;
+  while (index < lines.length && CHARTER_FIELD_RE.test(lines[index].trim())) index += 1;
+  const message = lines.slice(index).join("\n").trim();
+  return message ? `${lead.trim() ? `${lead.trim()} ` : ""}${message}` : "";
+}
+
 const MIN = 60_000;
 
 // A failed send that may still have landed: the chat's previous delivery

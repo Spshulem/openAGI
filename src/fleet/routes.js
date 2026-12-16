@@ -5,6 +5,7 @@
 import { randomBytes } from "node:crypto";
 import { MODES, THREAD_KEY_PATTERN, clampText, redactSecrets, withDeliveryOutcome } from "./contracts.js";
 import { AGENT_LOCATIONS } from "./preferences.js";
+import { answerActorForInitiator } from "./store.js";
 import { FIX_AREAS } from "./feedback.js";
 import { DEADLINE_MARGIN_MS } from "./ui-delivery.js";
 import { SupervisorWalkthrough, WalkthroughError } from "./walkthrough.js";
@@ -266,6 +267,15 @@ function safeActiveWorkError(err, fallback) {
   return fail(400, String(err?.message ?? fallback).slice(0, 220));
 }
 
+// A relaying main names a chat-turn answer in the body. It can only lower an
+// answer to the Supervisor's own; nothing in a body raises one to the owner's.
+function chatTurnAnswerActor(body) {
+  const named = body?.answerActor;
+  if (named?.by !== "supervisor-chat") return null;
+  const standing = typeof named.standing === "string" && /^[a-z_]{1,40}$/.test(named.standing) ? named.standing : null;
+  return { by: "supervisor-chat", via: typeof named.via === "string" ? named.via.slice(0, 120) : null, ...(standing ? { standing } : {}) };
+}
+
 async function readObject(readBody) {
   try {
     const body = await readBody();
@@ -394,9 +404,10 @@ export function createFleetRoute({ supervisor, pendingActions, dataDir, actAnswe
       .some((s) => typeof s === "string" && s.trim().length > 0);
   }
 
-  async function handleQuestion(id, readBody, sendOptions) {
+  async function handleQuestion(id, readBody, requestOptions) {
     const body = await readObject(readBody);
     if (!body) return fail(400, "Send a JSON object: { answer }, { reply }, { dismiss: true } or { reopen: true }.");
+    const sendOptions = { ...requestOptions, actor: chatTurnAnswerActor(body) ?? requestOptions.actor };
     // Brings back a question the supervisor's review closed.
     if (body.reopen === true) {
       if (typeof supervisor.reopenReviewed !== "function") return fail(503, "Reopening is not available.");
@@ -570,6 +581,8 @@ export function createFleetRoute({ supervisor, pendingActions, dataDir, actAnswe
       ? (actor.via ?? actorVia ?? null)
       : (actorVia ?? null);
     const sendOptions = { deadlineAt };
+    // Who an answer given through this request is recorded as.
+    const answerActor = answerActorForInitiator(resolvedActor, resolvedActorVia);
     if (!pathname.startsWith(PREFIX)) return null;
     const parts = pathname.slice(PREFIX.length).split("/");
     try {
@@ -651,7 +664,7 @@ export function createFleetRoute({ supervisor, pendingActions, dataDir, actAnswe
         const body = await readObject(readBody);
         try {
           const result = await supervisor.respondSuggestion(parts[1], body?.choice, {
-            ...(typeof body?.fixId === "string" ? { fixId: body.fixId } : {}), clarification: body?.clarification });
+            ...(typeof body?.fixId === "string" ? { fixId: body.fixId } : {}), clarification: body?.clarification, actor: answerActor });
           return result ? ok(result) : fail(404, "No suggestion with that id.");
         } catch { return fail(409, "Suggestion could not be applied. Check its choice, self-fix mode, locks and daily cap."); }
       }
@@ -1517,7 +1530,8 @@ export function createFleetRoute({ supervisor, pendingActions, dataDir, actAnswe
             op, filter, cardIds, value, ...sendOptions,
             ...(perCardTimeoutMs != null ? { perCardTimeoutMs } : {}),
             actor: resolvedActor,
-            ...(resolvedActorVia ? { actorVia: resolvedActorVia } : {})
+            ...(resolvedActorVia ? { actorVia: resolvedActorVia } : {}),
+            ...(chatTurnAnswerActor(body) ? { answerActor: chatTurnAnswerActor(body) } : {})
           });
           return ok({ result, state: state() });
         } catch (err) {
@@ -1743,7 +1757,8 @@ export function createFleetRoute({ supervisor, pendingActions, dataDir, actAnswe
             ...(typeof body.idempotencyKey === "string" ? { idempotencyKey: body.idempotencyKey } : {}),
             ...sendOptions,
             actor: resolvedActor,
-            ...(resolvedActorVia ? { actorVia: resolvedActorVia } : {})
+            ...(resolvedActorVia ? { actorVia: resolvedActorVia } : {}),
+            ...(chatTurnAnswerActor(body) ? { answerActor: chatTurnAnswerActor(body) } : {})
           });
           if (outcome?.kind === "stale") {
             logCardActRejection({ route: "cards.act", cardId, op, status: 409, code: "stale", reason: outcome.reason ?? "resolved", detail: outcome.detail, actor: resolvedActor, actorVia: resolvedActorVia });
@@ -1880,7 +1895,7 @@ export function createFleetRoute({ supervisor, pendingActions, dataDir, actAnswe
       if ((parts.length === 2 || (parts.length === 3 && parts[2] === "answer")) && parts[0] === "questions") {
         if (method !== "POST") return fail(405, "Use POST.");
         if (!ID_PATTERN.test(parts[1])) return fail(400, "Bad question id.");
-        return await handleQuestion(parts[1], readBody, sendOptions);
+        return await handleQuestion(parts[1], readBody, { ...sendOptions, actor: answerActor });
       }
       // One chunk of a file the owner explicitly selected on a paired device,
       // for one chat. Content-addressed: the file is usable only once its
@@ -1971,11 +1986,14 @@ export function createFleetRoute({ supervisor, pendingActions, dataDir, actAnswe
           ...(files?.length ? { files } : {}),
           ...(idempotencyKey ? { idempotencyKey } : {}),
           ...(canLinkQuestion ? { questionId, questionAnswer: message } : {}),
+          actor: chatTurnAnswerActor(body) ?? answerActor,
           // Pinned to this chat (a local-file handoff relayed by the main):
           // refused rather than redirected after a provider failover.
           ...(body?.exactThread === true ? { exactThread: true } : {})
         };
-        if (resolvedActor === "owner") {
+        // Not a send a main relays: the main's own route read it for
+        // directives before relaying, and a chat tool's send is never read.
+        if (resolvedActor === "owner" && !remote) {
           const capture = await supervisor.captureOwnerDirectiveTurn?.({
             text: rawMessage, threadKey, source: `fleet-send:${idempotencyKey ?? randomBytes(12).toString("hex")}`
           });
@@ -1992,7 +2010,7 @@ export function createFleetRoute({ supervisor, pendingActions, dataDir, actAnswe
         if (canLinkQuestion && (deliveryStatus === "sent" || (deliveryStatus === "queued" && !isOfflineHandoffHold))) {
           const openQ = supervisor.store?.question?.(questionId) ?? null;
           if (openQ && openQ.status === "open" && openQ.threadKey === threadKey && openQ.kind !== "prompt") {
-            const answered = supervisor.store.answerQuestion(questionId, message);
+            const answered = supervisor.store.answerQuestion(questionId, message, extraOpts.actor);
             try { supervisor.resolveOutreach?.(openQ, "reply", "acted"); } catch { /* best-effort */ }
             const donePromise = result?.delivery?.done;
             if (donePromise && typeof donePromise.then === "function" && typeof supervisor.reopenIfUndelivered === "function") {

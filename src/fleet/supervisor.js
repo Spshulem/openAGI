@@ -20,7 +20,7 @@ import { resolveDataDir } from "../data-dir.js";
 import { readNodeConfig } from "../cli-client.js";
 import { readOrCreateIdentity } from "../node-registry.js";
 import { appendSharedThreadMessages } from "../shared-conversations.js";
-import { isSelfThread, isSupervisorOwnPrompt, isWatchOnlyThread, CARD_EXCLUSIONS, DEFAULTS, MODES, SUPERVISOR_PREFIX, THREAD_KINDS, UI_APPS, clampTail, deliveryOutcome, withDeliveryOutcome, clampTailLines, clampText, clampTextLines, linkUiHosts, openChatFor, parsePaseoThreadKey, parseWorkbenchThreadKey, parsePrRef, prUrlForRef, redactSecrets, requiresRecordingProof, resolveFleetConfig, runCommand, shortHash, uiTargetFor, prRefKey, UNCERTAIN_DELIVERY_RE, SETTLED_PR_ASK_MAX_AGE_MS, STALE_AGENT_ASK_MAX_AGE_MS } from "./contracts.js";
+import { isSelfThread, isSupervisorOwnPrompt, isWatchOnlyThread, CARD_EXCLUSIONS, DEFAULTS, MODES, SUPERVISOR_PREFIX, THREAD_KINDS, UI_APPS, clampTail, deliveryOutcome, withDeliveryOutcome, clampTailLines, clampText, clampTextLines, linkUiHosts, openChatFor, parsePaseoThreadKey, parseWorkbenchThreadKey, parsePrRef, prUrlForRef, redactSecrets, requiresRecordingProof, resolveFleetConfig, runCommand, shortHash, uiTargetFor, prRefKey, UNCERTAIN_DELIVERY_RE, SETTLED_PR_ASK_MAX_AGE_MS, STALE_AGENT_ASK_MAX_AGE_MS, stripCharterHeader } from "./contracts.js";
 import { WATCH_GROUPS, classifyThread, deliberateStop, liveWatch, mergeThreads, prReadiness, threadHealth, watchOf } from "./classify.js";
 import { dependencyResolvedByLine, diagnoseAgentBlocker, estimateExpectedCheckIn, replyClearedDependencyWithoutRelapse } from "./watchdog.js";
 import { extractBlockerSignals, findUnblockingSiblings, planBlockerUnblock } from "./blocker-unblock.js";
@@ -33,7 +33,7 @@ import { BUNDLED_PLAYBOOKS_DIR, loadOwnerNotes, loadPlaybooks, renderTemplate, u
 import { agentAskKey, asksToMergePr, chooseRoute, classifyDeliveryFailure, decideInfra, decideThread, dedupeDecisions, deliveryFailureLabel, infraHealth, ownerActiveUntil, ownerDrivenUntil, ownerLabel, repeatsLastSend, sharedBlocker } from "./policy.js";
 import { REVIEW_MAX_QUESTIONS, createReviewRunner, questionPrRefs, reviewContext, reviewFingerprint, reviewQuestions } from "./review.js";
 import { StorageManager } from "./storage.js";
-import { FleetStore, formatSnoozeEnd, isQuestionSnoozed, questionLinksOf, snoozeUntilFor } from "./store.js";
+import { FleetStore, answerActorForInitiator, formatSnoozeEnd, isQuestionSnoozed, questionLinksOf, snoozeUntilFor } from "./store.js";
 import { SuggestionManager, createDiagnoseModels, diagnoseDue, runDiagnosis } from "./suggestions.js";
 import { localDay } from "./diagnose.js";
 import { buildCatchUpSummary, summaryCards, buildOwnerDecision, buildSupervisorDeck, computeBlockingImpact, deriveActorLabel, deriveBoardLabels, deriveCardProject, deriveSubchannel, extractExplicitQuestionPrRef, hasConflictingNamedRepoPr, isReviewerWork, needsOwnerDecision, noticeHoldScope, ownerInterruptionTier, prOnlyInRecoveryContext, resolveCanonicalCardProject } from "./cards.js";
@@ -42,7 +42,7 @@ import { MergeAttempts, mergeAttemptKey } from "./merge-attempts.js";
 import { HANDOFF_RETRY_MS, HandoffQueue, handoffStaleReason } from "./handoff-queue.js";
 import { HandoffWatchStore, evaluateHandoffWatch, formatCharterHeaderForWorker } from "./handoff-watch.js";
 import { throttleFor } from "./github-throttle.js";
-import { AFFIRMATIVE_ANSWERS, applyPreferencePatch, classifyQuestionSlice, effectiveCheckinCooldownMs, isSuppressedByQuietCadence, isSuppressedFromProactiveChat, pickAffirmativeOption, recordAutonomousSliceAction, recordPreferenceSignal, syncLearnedMergeHabitsToPreferences } from "./preferences.js";
+import { AFFIRMATIVE_ANSWERS, applyPreferencePatch, classifyQuestionSlice, effectiveCheckinCooldownMs, isSuppressedByQuietCadence, isSuppressedFromProactiveChat, SAFE_SLICES, autoSliceAnswer, recordAutonomousSliceAction, recordPreferenceSignal, syncLearnedMergeHabitsToPreferences } from "./preferences.js";
 import { dedupeDecisionDeltas, reviewProactiveUpdateWithAgent } from "./proactive-gate.js";
 import { batchActCards, inspectRepoStatus, listWorkspaces, readChatTranscript, startNativeCodingSession, startPaseoSession, startSession } from "./coordinator.js";
 import { archiveSessions, listCleanupCandidates, requestSessionCloseout, summarizeCleanupForStatus } from "./cleanup.js";
@@ -1385,6 +1385,46 @@ function ownerDelivery(answer) {
   // Options are fixed strings chosen by policy, never agent text.
   return `Owner answer: ${answer}. Continue with that.`;
 }
+
+// What an agent reads when a standing rule answered, not the owner. It must
+// never read as the owner's word: on 2026-12-16 agents took an automatic
+// "Owner answer: continue" as the owner clearing a host and approving a merge.
+// basis: which standing rule ("the owner's standing setting for routine ...").
+export function supervisorRuleDelivery(answer, basis) {
+  return `Supervisor automatic reply: ${answer}. This is the Supervisor answering on its own under ${basis}; the owner has not personally answered. If this needs the owner's own decision or approval, do not act on it: say "Blocked on:" and what you need from the owner.`;
+}
+
+function precedentBasis(match) {
+  return `the standing precedent rule ${match?.precedentId ?? "on record"} for asks like this`;
+}
+
+function autoSliceBasis(slice) {
+  return `the owner's standing setting for routine "${SAFE_SLICES[slice]?.label ?? slice}" items`;
+}
+
+// The sentence an agent reads around an answer given through answerQuestion.
+// The owner's own, and one the owner approved in a chat turn, keep their
+// wording. One a chat turn gave on a standing auto-approval (actor.standing:
+// a scheduled run, an "auto" category) is the Supervisor's on its own, and
+// says so (see isSupervisorOwnAnswer, which the delivery goes by).
+function answerDelivery(answer, actor) {
+  return actor?.by === "supervisor-chat" && actor.standing
+    ? supervisorRuleDelivery(answer, `the owner's standing auto-approval setting "${actor.standing}", in a Supervisor chat turn`)
+    : ownerDelivery(answer);
+}
+
+// What is kept of a sent message (the answer it gave, the directive to
+// follow up on): the message, never the charter header put before it.
+function durableMessageText(text) {
+  return stripCharterHeader(text).trim() || "[message delivered]";
+}
+
+// The owner's own surfaces (a card tap, a typed reply, the HTTP and relay
+// routes) call answerQuestion, replyQuestion, answerWithCustomText and
+// sendOwnerMessage without naming an actor. A chat tool and the automatic
+// rules name themselves, so nothing they send is recorded as the owner's.
+const OWNER_ACTOR = Object.freeze({ by: "owner", via: null });
+
 
 // The owner's own words, typed or spoken: a reply to a question.
 function ownerReply(text) {
@@ -4528,6 +4568,8 @@ Command preview: ${card.command ?? "(not supplied)"}`,
         total: all.length,
         minedHabits: this.historyMiner.listHabits().length,
         manualLearnedCount: all.filter((p) => p?.source === "manual_message_learner").length,
+        // Answer records kept on disk but ignored: no owner actor on record.
+        ignoredUnattributed: this.precedentMemory.unattributedCount(),
         recentApplications: this.precedentMemory.applications(5)
       };
     }, null);
@@ -5641,7 +5683,9 @@ Command preview: ${card.command ?? "(not supplied)"}`,
       // Failed tries are bounded too, like the send loop's.
       if (tries >= budget * 2) continue;
       tries += 1;
-      const delivery = await this.executor.deliver({ thread, message: pending.message, route, playbook: "owner-answer", ...(pending.typedOnly ? { typedOnly: true } : {}) });
+      // actor: the row of this later send says who gave the answer, as the
+      // question does; a rule's kept answer is not journaled as unnamed.
+      const delivery = await this.executor.deliver({ thread, message: pending.message, route, playbook: "owner-answer", ...(pending.typedOnly ? { typedOnly: true } : {}), actor: { by: question.answeredBy ?? null, via: question.answeredVia ?? null } });
       if ((delivery.route ?? route) === "computer-use") this.noteUiResult(thread, delivery);
       this.store.recordNudge(thread.key, { playbook: "owner-answer", route: delivery.route ?? route, status: delivery.status === "sent" ? "owner-answer" : delivery.status, detail: delivery.detail ?? null, ...certaintyOf(delivery) });
       if (route === "computer-use" && UI_STALLED.test(String(delivery.detail ?? ""))) contacted.uiStalled = true;
@@ -6210,8 +6254,12 @@ Command preview: ${card.command ?? "(not supplied)"}`,
     return null;
   }
 
-  async answerQuestion(id, answer, { deadlineAt = null, clarification = null, confirmed = false } = {}) {
+  // actor: who gives this answer. Unnamed, it is the owner's (see OWNER_ACTOR).
+  async answerQuestion(id, answer, { deadlineAt = null, clarification = null, confirmed = false, actor = OWNER_ACTOR } = {}) {
     const startedAt = Date.now();
+    // Preference streaks, decision memory and precedents learn only from
+    // answers the owner gave.
+    const ownerAnswered = actor?.by === "owner";
     if (this.answering.has(id)) return null;
     const question = this.store.question(id);
     if (!question || question.status !== "open") return null;
@@ -6222,7 +6270,7 @@ Command preview: ${card.command ?? "(not supplied)"}`,
     try {
       this.activeWork?.recordOwnerAck?.({ threadKey: question.threadKey ?? null, prRef: question.prRef ?? null });
     } catch { /* non-fatal */ }
-    if (question.kind === "self-fix" && (question.options ?? []).includes(answer)) return this.selfFixHub.answer(id, answer);
+    if (question.kind === "self-fix" && (question.options ?? []).includes(answer)) return this.selfFixHub.answer(id, answer, actor);
     const isAgentCardDismiss = question.kind === "agent-card" && String(answer ?? "").trim().toLowerCase() === "dismiss";
     if (answer === "dismiss" || isAgentCardDismiss) {
       let delivery = null;
@@ -6274,7 +6322,7 @@ Command preview: ${card.command ?? "(not supplied)"}`,
       return { question: this.store.question(id), delivery: { status: "blocked", route: null, outcome: "refused", detail } };
     }
     if (question.kind === "suggestion") {
-      const result = await this.respondSuggestion(question.meta?.suggestionId, answer, { clarification });
+      const result = await this.respondSuggestion(question.meta?.suggestionId, answer, { clarification, actor });
       return result ? { question: this.store.question(id), delivery: null, fix: result.fix,
         ...(result.nonResolving ? { nonResolving: true, plan: result.plan } : {}) } : null;
     }
@@ -6349,13 +6397,13 @@ Command preview: ${card.command ?? "(not supplied)"}`,
       // the thread (the card the question was raised for: its stateId).
       if (question.kind === "prompt" && question.threadKey && !["later", "opened"].includes(answer)) {
         if (String(question.threadKey).startsWith("workbench:")) {
-          const sent = await this.deliverToAsker(question, answer, ownerDelivery(answer), { deadlineAt, startedAt, settling, ownerChoice: answer, progress });
+          const sent = await this.deliverToAsker(question, answer, answerDelivery(answer, actor), { deadlineAt, startedAt, settling, ownerChoice: answer, progress, actor });
           delivery = sent.delivery;
           if (delivery.status !== "sent") return { question: this.noteUndeliveredAnswer(id, answer, delivery), delivery };
         } else if (String(question.threadKey).startsWith("paseo:")) {
           const isAllowAndFullAccess = /^allow\s*&\s*full\s+access$/i.test(String(answer).trim());
           const permChoice = isAllowAndFullAccess ? "Allow" : answer;
-          const sent = await this.deliverToAsker(question, permChoice, ownerDelivery(permChoice), { deadlineAt, startedAt, settling, ownerChoice: permChoice, progress });
+          const sent = await this.deliverToAsker(question, permChoice, answerDelivery(permChoice, actor), { deadlineAt, startedAt, settling, ownerChoice: permChoice, progress, actor });
           delivery = sent.delivery;
           if (delivery.status !== "sent") return { question: this.noteUndeliveredAnswer(id, answer, delivery), delivery };
           if (isAllowAndFullAccess) {
@@ -6503,7 +6551,8 @@ Command preview: ${card.command ?? "(not supplied)"}`,
                   settling,
                   ownerChoice: null,
                   progress,
-                  queueIfBusy: true
+                  queueIfBusy: true,
+                  actor
                 }).catch(() => {});
               }
               recoveredCount += 1;
@@ -6566,16 +6615,16 @@ Command preview: ${card.command ?? "(not supplied)"}`,
             ? (switchedTier === "priority" ? SWITCHED_FAST_DELIVERY : SWITCHED_NORMAL_DELIVERY)
             : isSessionErrorRetry
               ? SESSION_ERROR_RETRY_PROMPT
-              : (retry ? RETRY_DELIVERY : ownerDelivery(deliveredChoice));
-        const sent = await this.deliverToAsker(question, answer, message, { deadlineAt, startedAt, settling, ownerChoice: retry ? null : deliveredChoice, progress, queueIfBusy: true });
+              : (retry ? RETRY_DELIVERY : answerDelivery(deliveredChoice, actor));
+        const sent = await this.deliverToAsker(question, answer, message, { deadlineAt, startedAt, settling, ownerChoice: retry ? null : deliveredChoice, progress, queueIfBusy: true, actor });
         if (sent.queuedBehindTurn) {
           // Answered now; the queued message stays linked to this card and
           // puts it back if it never reaches the agent (#384).
-          const answered = this.store.answerQuestion(id, answer);
+          const answered = this.store.answerQuestion(id, answer, actor);
           this.resolveOutreach(question, answer, "acted");
           this.applyOverride(question, answer);
           this.recordOwnerActivity();
-          this.store.savePreferences(recordPreferenceSignal(this.store.preferences(), { type: "answer", question, answer, now: this.now() }));
+          if (ownerAnswered) this.store.savePreferences(recordPreferenceSignal(this.store.preferences(), { type: "answer", question, answer, now: this.now() }));
           this.emitFleet("question-answered");
           return { question: answered ?? this.store.question(id), delivery: sent.delivery };
         }
@@ -6583,7 +6632,7 @@ Command preview: ${card.command ?? "(not supplied)"}`,
           this.resolveOutreach(question, answer, "acted");
           this.applyOverride(question, answer);
           this.recordOwnerActivity();
-          this.store.savePreferences(recordPreferenceSignal(this.store.preferences(), { type: "answer", question, answer, now: this.now() }));
+          if (ownerAnswered) this.store.savePreferences(recordPreferenceSignal(this.store.preferences(), { type: "answer", question, answer, now: this.now() }));
           return { question: sent.queued, delivery: sent.delivery };
         }
         delivery = sent.delivery;
@@ -6604,11 +6653,11 @@ Command preview: ${card.command ?? "(not supplied)"}`,
         return { question: agentBound ? this.noteUndeliveredAnswer(id, answer, delivery) : this.store.question(id), delivery };
       }
       if (answer === "open thread") return { question, delivery: { status: "blocked", route: null, detail: "Answer in the original thread, then scan again." } };
-      const answered = this.store.answerQuestion(id, answer);
+      const answered = this.store.answerQuestion(id, answer, actor);
       this.recordOwnerActivity();
-      this.store.savePreferences(recordPreferenceSignal(this.store.preferences(), { type: "answer", question, answer, now: this.now() }));
+      if (ownerAnswered) this.store.savePreferences(recordPreferenceSignal(this.store.preferences(), { type: "answer", question, answer, now: this.now() }));
       try {
-        if (typeof this.runtime?.memory?.remember === "function") {
+        if (ownerAnswered && typeof this.runtime?.memory?.remember === "function") {
           const slice = classifyQuestionSlice(question);
           const normalizedAnswer = String(answer ?? "").trim().toLowerCase();
           const affirmative = AFFIRMATIVE_ANSWERS.has(normalizedAnswer);
@@ -6647,7 +6696,8 @@ Command preview: ${card.command ?? "(not supplied)"}`,
           answer,
           repo: question.contextSnapshot?.repo ?? null,
           project: question.project ?? question.contextSnapshot?.workspace ?? null,
-          at: new Date(this.now()).toISOString()
+          at: new Date(this.now()).toISOString(),
+          actor: actor?.by ?? null
         });
       } catch { /* precedent learning never blocks owner answer */ }
       this.resolveOutreach(question, answer, "acted");
@@ -6832,7 +6882,9 @@ Command preview: ${card.command ?? "(not supplied)"}`,
   // progress: filled in for the caller's error handling. dispatching while
   // the executor has the message (a throw then may have sent it), delivery
   // once it reports.
-  async deliverToAsker(question, answer, message, { deadlineAt = null, startedAt = Date.now(), settling = [], queueMax, ownerChoice = null, progress = {}, queueIfBusy = false } = {}) {
+  // actor: who gave the answer ({ by, via }); kept on the journal rows and
+  // on a question this closes while its words wait to be typed.
+  async deliverToAsker(question, answer, message, { deadlineAt = null, startedAt = Date.now(), settling = [], queueMax, ownerChoice = null, progress = {}, queueIfBusy = false, actor = null } = {}) {
     if (this.isStaleGoalGateQuestion(question)) {
       return {
         delivery: {
@@ -6866,12 +6918,13 @@ Command preview: ${card.command ?? "(not supplied)"}`,
     // archived, send failed or unconfirmed), the card comes back (#384).
     // Plain prose in the queue: never read as the answer to a prompt that
     // opens meanwhile (the drain holds while one is open).
+    const actorFields = actor ? { answeredBy: actor.by ?? null, ...(actor.via ? { answeredVia: actor.via } : {}) } : {};
     const queueAnswer = (why) => {
       const queued = this.store.enqueueOwnerMessage({ threadKey: thread.key, message, source: "owner-answer", questionId: question.id, questionAnswer: answer });
       const detail = queued
         ? `${why}; your answer is queued and goes to it once the agent is free.`
         : `${why} and your answer could not be queued (queue full or disk write failed); nothing was sent.`;
-      const action = this.store.recordAction({ threadKey: thread.key, playbook: "owner-answer", questionId: question.id, status: queued ? "queued" : "blocked", route: "paseo-queue", detail });
+      const action = this.store.recordAction({ threadKey: thread.key, playbook: "owner-answer", questionId: question.id, status: queued ? "queued" : "blocked", route: "paseo-queue", detail, ...actorFields });
       if (!queued) return { delivery: { status: "blocked", route: "paseo-queue", actionId: action?.id ?? null, detail } };
       this.scheduleQueuedOwnerMessageDrain();
       return { queuedBehindTurn: true, delivery: { status: "queued", queued: true, queueId: queued.id ?? null, route: "paseo-queue", actionId: action?.id ?? null, detail } };
@@ -6885,7 +6938,7 @@ Command preview: ${card.command ?? "(not supplied)"}`,
       delivery = { status: "blocked", route: null, detail };
     } else {
       progress.dispatching = true;
-      delivery = await this.executor.deliver({ thread, message, route, playbook: "owner-answer", spentMs: Date.now() - startedAt, deadlineAt, ownerChoice, expectedPermissionId, ...(queueBehindTurn ? { queue: true } : {}), ...(risky ? { typedOnly: true } : {}) });
+      delivery = await this.executor.deliver({ thread, message, route, playbook: "owner-answer", spentMs: Date.now() - startedAt, deadlineAt, ownerChoice, expectedPermissionId, actor, ...(queueBehindTurn ? { queue: true } : {}), ...(risky ? { typedOnly: true } : {}) });
       progress.dispatching = false;
       progress.delivery = delivery;
       if (queueBehindTurn && delivery?.status === "busy") return queueAnswer("The agent is mid-turn");
@@ -6897,7 +6950,7 @@ Command preview: ${card.command ?? "(not supplied)"}`,
     const waits = typingWaits(thread, route, deliveryState, delivery) || (risky && !route && typesLater(thread, deliveryState));
     if (thread && delivery.status !== "sent" && waits) {
       // A tick may have closed the question meanwhile; only a stored answer is "saved".
-      const queued = this.store.queueAnswer(question.id, answer, message, { typedOnly: risky, ...(queueMax ? { messageMax: queueMax } : {}) });
+      const queued = this.store.queueAnswer(question.id, answer, message, { typedOnly: risky, actor, ...(queueMax ? { messageMax: queueMax } : {}) });
       if (queued) return { queued, delivery: { status: "queued", route: null, detail: `Saved. It goes to the agent once the Mac can type (${delivery.detail}).` } };
     }
     return { delivery };
@@ -6912,7 +6965,7 @@ Command preview: ${card.command ?? "(not supplied)"}`,
   // when every item has been delivered. Owner precedents are not recorded
   // from these answers, and nothing here merges, deploys or approves a
   // permission: the agent is told so in the reply.
-  async answerQuestionItems(question, card, { items = null, skip = null, deadlineAt = null } = {}) {
+  async answerQuestionItems(question, card, { items = null, skip = null, deadlineAt = null, actor = null } = {}) {
     // One submission per ask at a time: a second device's concurrent send
     // waits its turn instead of passing the same state check.
     if (this.answering.has(question.id)) {
@@ -6920,13 +6973,13 @@ Command preview: ${card.command ?? "(not supplied)"}`,
     }
     this.answering.add(question.id);
     try {
-      return await this._answerQuestionItems(question, card, { items, skip, deadlineAt });
+      return await this._answerQuestionItems(question, card, { items, skip, deadlineAt, actor });
     } finally {
       this.answering.delete(question.id);
     }
   }
 
-  async _answerQuestionItems(question, card, { items = null, skip = null, deadlineAt = null } = {}) {
+  async _answerQuestionItems(question, card, { items = null, skip = null, deadlineAt = null, actor = null } = {}) {
     const all = Array.isArray(card?.questionItems) ? card.questionItems : [];
     // Only items still open (unanswered, skipped, failed) can be answered or
     // skipped: a stale device can't resend or downgrade a delivered or
@@ -6965,7 +7018,7 @@ Command preview: ${card.command ?? "(not supplied)"}`,
     // handoff; the same attempt (queued, unconfirmed) keeps one identity.
     const attempt = Math.max(0, ...composed.answered.map((itemId) => Number(saved?.[itemId]?.attempts) || 0));
     const handoffKey = `items:${question.id}:${shortHash(composed.text)}:${attempt}`;
-    const sent = await this.sendOwnerMessage(targetKey, composed.text, { deadlineAt, idempotencyKey: handoffKey, questionId: question.id, questionAnswer: composed.text, questionItemIds: composed.answered });
+    const sent = await this.sendOwnerMessage(targetKey, composed.text, { deadlineAt, idempotencyKey: handoffKey, questionId: question.id, questionAnswer: composed.text, questionItemIds: composed.answered, actor });
     const delivery = sent?.delivery ?? null;
     // "sent" with a background turn still starting (delivery.done), or
     // accepted but unconfirmed: not delivered yet, and never resent.
@@ -6987,11 +7040,11 @@ Command preview: ${card.command ?? "(not supplied)"}`,
     this.store.recordQuestionItemAnswers(question.id, updates, { defs: all.map(({ state: _state, ...item }) => item), total: card?.questionItemsSummary?.totalQuestions ?? null });
     if (status !== "failed") this.recordOwnerActivity();
     if (pendingBackground) {
-      const link = { questionId: question.id, itemIds: composed.answered, questionAnswer: composed.text };
+      const link = { questionId: question.id, itemIds: composed.answered, questionAnswer: composed.text, actor };
       delivery.done.then((reached) => this.settleQuestionItems(link, reached ? "delivered" : "failed", reached ? null : "The agent's turn did not start; nothing reached it. The answer is kept to retry."))
         .catch(() => this.settleQuestionItems(link, "failed", "The agent's turn did not start; the answer is kept to retry."));
     }
-    this.closeQuestionIfAllItemsDelivered(question.id, composed.text);
+    this.closeQuestionIfAllItemsDelivered(question.id, composed.text, actor);
     const states = this.questionItemStates(question.id, all);
     this.emitFleet("card-items-answered");
     return {
@@ -7018,7 +7071,7 @@ Command preview: ${card.command ?? "(not supplied)"}`,
     }
     if (!Object.keys(updates).length) return;
     this.store.recordQuestionItemAnswers(question.id, updates);
-    this.closeQuestionIfAllItemsDelivered(question.id, link.questionAnswer ?? null);
+    this.closeQuestionIfAllItemsDelivered(question.id, link.questionAnswer ?? null, link.actor ?? null);
     this.emitFleet(status === "delivered" ? "card-items-delivered" : "card-items-undelivered");
   }
 
@@ -7069,7 +7122,7 @@ Command preview: ${card.command ?? "(not supplied)"}`,
 
   // Closes a multi-question ask only once every item's answer was delivered
   // (not merely queued). Marked so it never becomes an owner precedent.
-  closeQuestionIfAllItemsDelivered(questionId, answerText) {
+  closeQuestionIfAllItemsDelivered(questionId, answerText, actor = null) {
     const question = this.store.question(questionId);
     if (!question || question.status !== "open") return false;
     // Read from the ask's own questions and answers, saved once answering
@@ -7089,7 +7142,7 @@ Command preview: ${card.command ?? "(not supplied)"}`,
     // not answer the rest.
     if (saved.summary?.truncated) return false;
     this.store.markQuestionNoPrecedent(questionId);
-    this.store.answerQuestion(questionId, answerText || `${items.length} questions answered`);
+    this.store.answerQuestion(questionId, answerText || `${items.length} questions answered`, actor);
     this.resolveOutreach(question, "reply", "acted");
     return true;
   }
@@ -7099,8 +7152,9 @@ Command preview: ${card.command ?? "(not supplied)"}`,
     return withItemState(items.map(({ state: _state, ...item }) => item), saved).items;
   }
 
-  async replyQuestion(id, reply, { deadlineAt = null } = {}) {
+  async replyQuestion(id, reply, { deadlineAt = null, actor = OWNER_ACTOR } = {}) {
     const startedAt = Date.now();
+    const ownerAnswered = actor?.by === "owner";
     const text = String(reply ?? "").trim();
     if (!text || text.length > REPLY_MAX || this.answering.has(id)) return null;
     const question = this.store.question(id);
@@ -7125,12 +7179,12 @@ Command preview: ${card.command ?? "(not supplied)"}`,
     try {
       const settling = [];
       const message = ownerReply(text);
-      const sent = await this.deliverToAsker(question, text, message, { deadlineAt, startedAt, settling, queueMax: message.length, progress, queueIfBusy: true });
+      const sent = await this.deliverToAsker(question, text, message, { deadlineAt, startedAt, settling, queueMax: message.length, progress, queueIfBusy: true, actor });
       if (sent.queuedBehindTurn) {
-        const answered = this.store.answerQuestion(id, text);
+        const answered = this.store.answerQuestion(id, text, actor);
         this.resolveOutreach(question, "reply", "acted");
         this.recordOwnerActivity();
-        this.store.savePreferences(recordPreferenceSignal(this.store.preferences(), { type: "answer", question, answer: text, now: this.now() }));
+        if (ownerAnswered) this.store.savePreferences(recordPreferenceSignal(this.store.preferences(), { type: "answer", question, answer: text, now: this.now() }));
         this.emitFleet("question-answered");
         return { question: answered ?? this.store.question(id), delivery: sent.delivery };
       }
@@ -7139,22 +7193,23 @@ Command preview: ${card.command ?? "(not supplied)"}`,
       if (sent.queued) {
         this.resolveOutreach(question, "reply", "acted");
         this.recordOwnerActivity();
-        this.store.savePreferences(recordPreferenceSignal(this.store.preferences(), { type: "answer", question, answer: text, now: this.now() }));
+        if (ownerAnswered) this.store.savePreferences(recordPreferenceSignal(this.store.preferences(), { type: "answer", question, answer: text, now: this.now() }));
         return { question: sent.queued, delivery: sent.delivery };
       }
       if (sent.delivery.status !== "sent") {
         return { question: this.noteUndeliveredAnswer(id, text, sent.delivery, "reply"), delivery: sent.delivery };
       }
-      const answered = this.store.answerQuestion(id, text);
+      const answered = this.store.answerQuestion(id, text, actor);
       this.recordOwnerActivity();
-      this.store.savePreferences(recordPreferenceSignal(this.store.preferences(), { type: "answer", question, answer: text, now: this.now() }));
+      if (ownerAnswered) this.store.savePreferences(recordPreferenceSignal(this.store.preferences(), { type: "answer", question, answer: text, now: this.now() }));
       try {
         this.precedentMemory.recordOwnerDecision({
           question,
           directive: text,
           repo: question.contextSnapshot?.repo ?? null,
           project: question.project ?? question.contextSnapshot?.workspace ?? null,
-          at: new Date(this.now()).toISOString()
+          at: new Date(this.now()).toISOString(),
+          actor: actor?.by ?? null
         });
       } catch { /* precedent learning never blocks owner reply */ }
       this.resolveOutreach(question, "reply", "acted");
@@ -7176,7 +7231,8 @@ Command preview: ${card.command ?? "(not supplied)"}`,
 
   async answerWithCustomText(id, rawText, options = {}) {
     const startedAt = Date.now();
-    const { deadlineAt = null, images = null, fallbackThreadKey = null } = options ?? {};
+    const { deadlineAt = null, images = null, fallbackThreadKey = null, actor = OWNER_ACTOR } = options ?? {};
+    const ownerAnswered = actor?.by === "owner";
     const text = String(rawText ?? "").trim();
     if (!text || text.length > REPLY_MAX || this.answering.has(id)) return null;
     const question = this.store.question(id);
@@ -7231,10 +7287,10 @@ Command preview: ${card.command ?? "(not supplied)"}`,
           question.contextSnapshot?.lastAgentAt ?? question.lastAskedAt ?? question.createdAt ?? this.now()
         );
       }
-      const answered = this.store.answerQuestion(id, text);
+      const answered = this.store.answerQuestion(id, text, actor);
       this.resolveOutreach(question, "reply", "acted");
       this.recordOwnerActivity();
-      this.store.savePreferences(recordPreferenceSignal(this.store.preferences(), { type: "answer", question, answer: text, now: this.now() }));
+      if (ownerAnswered) this.store.savePreferences(recordPreferenceSignal(this.store.preferences(), { type: "answer", question, answer: text, now: this.now() }));
       this.emitFleet("question-answered");
       return {
         ok: true,
@@ -7249,7 +7305,8 @@ Command preview: ${card.command ?? "(not supplied)"}`,
     if (question.kind === "suggestion" && Array.isArray(question.options) && question.options.includes("Answer question")) {
       const result = await this.answerQuestion(id, "Answer question", {
         deadlineAt,
-        clarification: text.slice(0, 2000)
+        clarification: text.slice(0, 2000),
+        actor
       });
       if (!result) return null;
       return {
@@ -7266,7 +7323,7 @@ Command preview: ${card.command ?? "(not supplied)"}`,
 
     if (targetThreadKey) {
       if (!hasImages && question.threadKey && canReplyTo(question)) {
-        const replied = await this.replyQuestion(id, text, { deadlineAt });
+        const replied = await this.replyQuestion(id, text, { deadlineAt, actor });
         if (!replied) return null;
         const deliveryStatus = replied.delivery?.status ?? "done";
         const ok = !replied.delivery || ["sent", "queued"].includes(deliveryStatus);
@@ -7288,14 +7345,15 @@ Command preview: ${card.command ?? "(not supplied)"}`,
             deadlineAt,
             questionId: question.id,
             questionAnswer: text,
-            images
+            images,
+            actor
           });
           const deliveredOk = ["sent", "queued"].includes(sent?.delivery?.status);
           if (deliveredOk) {
-            const answered = this.store.answerQuestion(id, text);
+            const answered = this.store.answerQuestion(id, text, actor);
             this.resolveOutreach(question, "reply", "acted");
             this.recordOwnerActivity();
-            this.store.savePreferences(recordPreferenceSignal(this.store.preferences(), { type: "answer", question, answer: text, now: this.now() }));
+            if (ownerAnswered) this.store.savePreferences(recordPreferenceSignal(this.store.preferences(), { type: "answer", question, answer: text, now: this.now() }));
             this.emitFleet("question-answered");
             return {
               ok: true,
@@ -7326,13 +7384,14 @@ Command preview: ${card.command ?? "(not supplied)"}`,
           settling,
           queueMax: message.length,
           progress,
-          queueIfBusy: true
+          queueIfBusy: true,
+          actor
         });
         if (sent.queuedBehindTurn) {
-          const answered = this.store.answerQuestion(id, text);
+          const answered = this.store.answerQuestion(id, text, actor);
           this.resolveOutreach(question, "reply", "acted");
           this.recordOwnerActivity();
-          this.store.savePreferences(recordPreferenceSignal(this.store.preferences(), { type: "answer", question, answer: text, now: this.now() }));
+          if (ownerAnswered) this.store.savePreferences(recordPreferenceSignal(this.store.preferences(), { type: "answer", question, answer: text, now: this.now() }));
           this.emitFleet("question-answered");
           return {
             ok: true,
@@ -7346,7 +7405,7 @@ Command preview: ${card.command ?? "(not supplied)"}`,
         if (sent.queued) {
           this.resolveOutreach(question, "reply", "acted");
           this.recordOwnerActivity();
-          this.store.savePreferences(recordPreferenceSignal(this.store.preferences(), { type: "answer", question, answer: text, now: this.now() }));
+          if (ownerAnswered) this.store.savePreferences(recordPreferenceSignal(this.store.preferences(), { type: "answer", question, answer: text, now: this.now() }));
           this.emitFleet("question-answered");
           return {
             ok: true,
@@ -7358,16 +7417,17 @@ Command preview: ${card.command ?? "(not supplied)"}`,
           };
         }
         if (sent.delivery?.status === "sent") {
-          const answered = this.store.answerQuestion(id, text);
+          const answered = this.store.answerQuestion(id, text, actor);
           this.recordOwnerActivity();
-          this.store.savePreferences(recordPreferenceSignal(this.store.preferences(), { type: "answer", question, answer: text, now: this.now() }));
+          if (ownerAnswered) this.store.savePreferences(recordPreferenceSignal(this.store.preferences(), { type: "answer", question, answer: text, now: this.now() }));
           try {
             this.precedentMemory.recordOwnerDecision({
               question,
               directive: text,
               repo: question.contextSnapshot?.repo ?? null,
               project: question.project ?? question.contextSnapshot?.workspace ?? null,
-              at: new Date(this.now()).toISOString()
+              at: new Date(this.now()).toISOString(),
+              actor: actor?.by ?? null
             });
           } catch { /* precedent learning never blocks owner reply */ }
           this.resolveOutreach(question, "reply", "acted");
@@ -7408,10 +7468,10 @@ Command preview: ${card.command ?? "(not supplied)"}`,
     }
 
     // No threadKey linked: record the owner's custom text answer and close cleanly.
-    const answered = this.store.answerQuestion(id, text);
+    const answered = this.store.answerQuestion(id, text, actor);
     this.resolveOutreach(question, "reply", "acted");
     this.recordOwnerActivity();
-    this.store.savePreferences(recordPreferenceSignal(this.store.preferences(), { type: "answer", question, answer: text, now: this.now() }));
+    if (ownerAnswered) this.store.savePreferences(recordPreferenceSignal(this.store.preferences(), { type: "answer", question, answer: text, now: this.now() }));
     this.emitFleet("question-answered");
     return {
       ok: true,
@@ -7590,6 +7650,9 @@ Command preview: ${card.command ?? "(not supplied)"}`,
     text = prepared.text;
     opts = { ...(opts ?? {}), files: prepared.files };
     if (!text) return { delivery: { status: "blocked", route: null, detail: "empty message" } };
+    // Words a Supervisor chat turn wrote: watched for a reply like any
+    // handoff, but neither the owner's goal nor the owner's follow-up habit.
+    const supervisorWrote = Boolean(opts?.actor?.by && opts.actor.by !== "owner");
     const recordManualFollowupIfEligible = (result) => {
       if (isSupervisorInternal) {
         return;
@@ -7604,7 +7667,7 @@ Command preview: ${card.command ?? "(not supplied)"}`,
               threadKey: priorThread?.key ?? cleanKey,
               projectName: matchedProject?.name ?? priorThread?.project ?? null,
               charterMode: matchedProject?.charter?.mode ?? null,
-              ownerGoal: raw,
+              ownerGoal: supervisorWrote ? "" : raw,
               baselineLastAgentAt: priorThread?.lastAgentAt ?? null,
               baselineMsgHash: priorAgentTextBeforeSend ? shortHash(priorAgentTextBeforeSend) : null,
               originMessageId: opts?.originMessageId ?? opts?.replyToMessageId ?? null,
@@ -7615,6 +7678,7 @@ Command preview: ${card.command ?? "(not supplied)"}`,
         }
       }
       if (deliveryStatus !== "sent" && deliveryStatus !== "queued") return;
+      if (supervisorWrote) return;
       try {
         let priorAgentText = priorAgentTextBeforeSend;
         if (!priorAgentText && cleanKey.startsWith("coding:")) {
@@ -7728,7 +7792,9 @@ Command preview: ${card.command ?? "(not supplied)"}`,
     return { status: "blocked", detail: "OpenAGI native coding runner is unavailable for this chat." };
   }
 
-  resolveAnsweredQuestionsOnThread(threadKeys, answerText, { questionId = null, excludeQuestionId = null, resumeOnlyAlerts = false } = {}) {
+  // actor: who wrote the message that answers them ({ by, via }); unnamed
+  // stays unknown, since most sends here are composed by code.
+  resolveAnsweredQuestionsOnThread(threadKeys, answerText, { questionId = null, excludeQuestionId = null, resumeOnlyAlerts = false, actor = null } = {}) {
     const keys = new Set(
       (Array.isArray(threadKeys) ? threadKeys : [threadKeys])
         .map((k) => String(k ?? "").trim())
@@ -7757,18 +7823,18 @@ Command preview: ${card.command ?? "(not supplied)"}`,
           || (q.risky === true && q.kind === "approval");
         if (isHardGate) continue;
       }
-      this.store.answerQuestion(q.id, answerText);
+      this.store.answerQuestion(q.id, answerText, actor);
       this.resolveOutreach(q, "reply", "acted");
       resolved.push(q.id);
     }
     return resolved;
   }
 
-  async _deliverOwnerMessage(threadKey, text, { deadlineAt = null, queue = null, images = null, files = null, recoverDisconnected = false, goalId = null, ownerChoice = null, key = null, resume = false, questionId = null, questionAnswer = null, questionItemIds = null, exactThread = false, noDurableHold = false, sensitive = false, originMessageId = null, replyToMessageId = null, threadRootId = null, originTextSnippet = null } = {}) {
+  async _deliverOwnerMessage(threadKey, text, { deadlineAt = null, queue = null, images = null, files = null, recoverDisconnected = false, goalId = null, ownerChoice = null, key = null, resume = false, questionId = null, questionAnswer = null, questionItemIds = null, exactThread = false, noDurableHold = false, sensitive = false, originMessageId = null, replyToMessageId = null, threadRootId = null, originTextSnippet = null, actor = null } = {}) {
     const held = (questionId ? this.questionDirective(this.store.question(questionId), "act") : null) ?? this.ownerDirective({ threadKey }, "act");
     if (held) return { delivery: { status: "blocked", route: null, detail: directiveReason(held.kind) } };
     const blockDurableText = noDurableHold === true || sensitive === true;
-    const safeDurableText = sensitive === true ? "[sensitive owner handoff delivered — content redacted]" : text;
+    const safeDurableText = sensitive === true ? "[sensitive owner handoff delivered — content redacted]" : durableMessageText(text);
     const startedAt = Date.now();
     // Capture the approval/send-start boundary before awaiting delivery so any
     // owner cancellation written while the initial attempt is in flight makes
@@ -7857,7 +7923,7 @@ Command preview: ${card.command ?? "(not supplied)"}`,
             this.resolveAnsweredQuestionsOnThread(
               [effectiveKey, threadKey, linkedPaseoRef, transferredPaseoRef, redirectedFrom],
               safeDurableText,
-              { questionId, resumeOnlyAlerts: resume }
+              { questionId, resumeOnlyAlerts: resume, actor }
             );
             const action = this.store.recordAction({
               threadKey: effectiveKey,
@@ -7890,7 +7956,7 @@ Command preview: ${card.command ?? "(not supplied)"}`,
           this.resolveAnsweredQuestionsOnThread(
             [effectiveKey, threadKey, linkedPaseoRef, transferredPaseoRef, redirectedFrom],
             safeDurableText,
-            { questionId, resumeOnlyAlerts: resume }
+            { questionId, resumeOnlyAlerts: resume, actor }
           );
           const action = this.store.recordAction({
             threadKey: effectiveKey,
@@ -8127,7 +8193,8 @@ Command preview: ${card.command ?? "(not supplied)"}`,
         {
           questionId: hasAsyncDeliveryDone ? null : questionId,
           excludeQuestionId: hasAsyncDeliveryDone ? questionId : null,
-          resumeOnlyAlerts: resume
+          resumeOnlyAlerts: resume,
+          actor
         }
       );
       // A send that recovered into a replacement session is verified on the
@@ -8306,7 +8373,7 @@ Command preview: ${card.command ?? "(not supplied)"}`,
       this.settleItemsForHandoff(entry.key);
       for (const q of this.store.openQuestions()) {
         if (q.kind === "undelivered-handoff" && q.threadKey === entry.threadKey) {
-          this.store.answerQuestion(q.id, "Delivered");
+          this.store.answerQuestion(q.id, "Delivered", { by: "system", via: "handoff-delivered" });
           this.resolveOutreach(q, "delivered", "acted");
         }
       }
@@ -8704,7 +8771,7 @@ Command preview: ${card.command ?? "(not supplied)"}`,
           this.handoffs.update(k, { status: "delivered", deliveredAt: new Date(this.now()).toISOString(), deliveredActionId: delivery.actionId ?? null, detail: delivery.detail ?? "sent" });
         }
         this.store.markCompletionReviewed(thread.key, started);
-        this.registerFollowThroughWatch(thread, entry.message, { source: "owner-queued", goalId: entry.goalId ?? null });
+        this.registerFollowThroughWatch(thread, durableMessageText(entry.message), { source: "owner-queued", goalId: entry.goalId ?? null });
         for (const link of questionLinksOf(entry)) {
           if (Array.isArray(link.itemIds) && link.itemIds.length) this.settleQuestionItems(link, "delivered", delivery?.detail ?? null);
         }
@@ -12999,7 +13066,7 @@ Command preview: ${card.command ?? "(not supplied)"}`,
     return { ...result, ...(delivery ? { delivery } : {}), ...(outcome ? { outcome } : {}) };
   }
 
-  async _actCard(cardId, { op = "primary", value = null, confirmed = false, clarification = null, instructions = null, images = null, deadlineAt = null, items = null, skip = null, actor = null, actorVia = null } = {}) {
+  async _actCard(cardId, { op = "primary", value = null, confirmed = false, clarification = null, instructions = null, images = null, deadlineAt = null, items = null, skip = null, actor = null, actorVia = null, answerActor = null } = {}) {
     const id = String(cardId ?? "").trim();
     if (!id) return null;
     const cardActorBy = (typeof actor === "object" && actor !== null ? actor.by : actor) || "owner";
@@ -13008,6 +13075,9 @@ Command preview: ${card.command ?? "(not supplied)"}`,
       ? cardActorViaRaw.trim().replace(/[\r\n\t]+/g, " ").slice(0, 80)
       : null;
     const prefActorOpts = { by: cardActorBy, ...(cardActorVia ? { via: cardActorVia } : {}) };
+    // Who gives an answer this card action records. A chat tool names itself
+    // (answerActor): its turn runs as the owner, but the model chose the words.
+    const cardAnswerActor = answerActor ?? answerActorForInitiator(cardActorBy, cardActorVia);
 
     if (op === "veto") {
       const preferences = this.updatePreferences({
@@ -13081,7 +13151,7 @@ Command preview: ${card.command ?? "(not supplied)"}`,
         return { ok: false, kind: "answer", status: "blocked", detail: "Answer each question on its own; a blanket answer is not sent." };
       }
       if (effectiveOp === "answer_items") {
-        return this.answerQuestionItems(question, card, { items, skip, deadlineAt });
+        return this.answerQuestionItems(question, card, { items, skip, deadlineAt, actor: cardAnswerActor });
       }
     } else if (effectiveOp === "answer_items" || effectiveOp === "review_items") {
       return { ok: false, kind: effectiveOp, status: "blocked", detail: "This card has a single question." };
@@ -13193,7 +13263,7 @@ Command preview: ${card.command ?? "(not supplied)"}`,
           this.recordPrOutcome(mergeOutcome.prRef ?? prRef, this.mergeOutcomeRecord(mergeOutcome, mergeOutcome.headRefOid ?? mergeOutcome.headSha ?? null), { via: "live-action" });
           const markOption = (question.options ?? []).find((opt) => /^(?:merged|yes|done)$/i.test(opt)) ?? null;
           if (markOption) {
-            this.store.answerQuestion(question.id, markOption);
+            this.store.answerQuestion(question.id, markOption, cardAnswerActor);
           } else {
             this.store.resolveQuestion(question.id, mergeOutcome.adminMerged ? `admin merged ${prRef}` : `merged ${prRef}`);
           }
@@ -13368,7 +13438,8 @@ Command preview: ${card.command ?? "(not supplied)"}`,
       if (question.kind === "suggestion" && (question.options ?? []).includes("Answer question")) {
         const result = await this.answerQuestion(question.id, "Answer question", {
           deadlineAt,
-          clarification: replyText.slice(0, 2000)
+          clarification: replyText.slice(0, 2000),
+          actor: cardAnswerActor
         });
         if (!result) return { ok: false, kind: "reply", status: "closed", detail: "Question already closed." };
         return {
@@ -13382,6 +13453,7 @@ Command preview: ${card.command ?? "(not supplied)"}`,
       const result = await this.answerWithCustomText(question.id, replyText, {
         deadlineAt,
         fallbackThreadKey: card?.threadKey ?? null,
+        actor: cardAnswerActor,
         ...(hasImages ? { images } : {})
       });
       if (!result) return { ok: false, kind: "reply", status: "closed", detail: "Question already closed." };
@@ -13396,7 +13468,7 @@ Command preview: ${card.command ?? "(not supplied)"}`,
 
     const answerOption = effectiveValue ?? (question.options ?? []).find((opt) => opt !== "dismiss") ?? null;
     if (!answerOption) return { ok: false, kind: "answer", status: "blocked", detail: "No answer option available." };
-    const result = await this.answerQuestion(question.id, answerOption, { deadlineAt, clarification });
+    const result = await this.answerQuestion(question.id, answerOption, { deadlineAt, clarification, actor: cardAnswerActor });
     if (!result) return { ok: false, kind: "answer", status: "closed", detail: "Question already closed." };
     return {
       ok: !result.delivery || ["sent", "queued"].includes(result.delivery.status),
@@ -17000,9 +17072,11 @@ Command preview: ${card.command ?? "(not supplied)"}`,
         }
         continue;
       }
-      // Progressive preference slices: ONLY when the owner explicitly made a
-      // safe routine slice automatic (never merges, risky asks, remote-owned
-      // Paseo hosts when manageRemoteHosts is off, or Hard Red Lines) and mode is auto.
+      // Progressive preference slices: a routine slice set to "auto" (the
+      // default for all three, so not necessarily the owner's own choice) is
+      // answered with a choice the agent itself offered. Never merges, risky
+      // asks, cards a model raised for the owner, remote-owned Paseo hosts
+      // when manageRemoteHosts is off, or Hard Red Lines; only in auto mode.
       if (
         this.mode === "auto"
         && ["agent-ask", "agent-card"].includes(fields.kind)
@@ -17013,10 +17087,9 @@ Command preview: ${card.command ?? "(not supplied)"}`,
         && !store.mutedUntil(fields.threadKey)
         && allowsAutonomousPaseoAction(byKey.get(fields.threadKey) ?? askThread, config, this.runtime)
       ) {
-        const slice = classifyQuestionSlice(fields);
         const prefs = store.preferences();
-        const sliceAuto = Boolean(slice && prefs.autoSlices?.[slice] === "auto");
-        const sliceRedLine = sliceAuto
+        const { slice, choice: sliceChoice } = autoSliceAnswer(fields, prefs);
+        const sliceRedLine = sliceChoice
           ? checkHardRedLine({
               kind: fields.kind,
               mergeAsk: fields.mergeAsk,
@@ -17027,7 +17100,7 @@ Command preview: ${card.command ?? "(not supplied)"}`,
               askContext: fields.askContext ?? askThread?.lastAgentText ?? null
             })
           : null;
-        const autoChoice = sliceAuto && !sliceRedLine?.blocked ? pickAffirmativeOption(fields.options) : null;
+        const autoChoice = sliceChoice && !sliceRedLine?.blocked ? sliceChoice : null;
         // Never an automatic answer to a watch-only session: its asks stay
         // the owner's (the owner's own answers still go through).
         const candidate = autoChoice ? byKey.get(fields.threadKey) : null;
@@ -17035,13 +17108,17 @@ Command preview: ${card.command ?? "(not supplied)"}`,
         const route = targetThread ? chooseRoute(targetThread, "auto", this.lastDelivery) : null;
         const uiKey = route === "computer-use" && targetThread ? uiTargetFor(targetThread)?.targetKey ?? null : null;
         if (autoChoice && targetThread && route && sends < config.limits.maxSendsPerTick && !(deferUi && route === "computer-use") && !(uiKey && typedInto.has(uiKey))) {
-          const delivery = await this.executor.deliver({ thread: targetThread, message: ownerDelivery(autoChoice), route, playbook: "owner-answer" });
+          const sliceActor = { by: "supervisor-rule", via: `auto-slice:${slice}` };
+          // ownerChoice picks the button of an open permission prompt. A
+          // question card is answered with the whole sentence instead (the
+          // delivery sees the actor), so the agent reads who answered.
+          const delivery = await this.executor.deliver({ thread: targetThread, message: supervisorRuleDelivery(autoChoice, autoSliceBasis(slice)), route, playbook: "owner-answer", ownerChoice: autoChoice, actor: sliceActor });
           if (delivery.status === "sent") {
             sends += 1;
             attempted.add(targetThread.key);
             autoAnsweredThreads.add(targetThread.key);
             if (uiKey) typedInto.add(uiKey);
-            store.answerQuestion(question.id, autoChoice);
+            store.answerQuestion(question.id, autoChoice, sliceActor);
             this.resolveOutreach(question, autoChoice, "acted");
             store.recordNudge(targetThread.key, { playbook: "owner-answer", route: delivery.route ?? route, status: "owner-answer" });
             const { prefs: updatedPrefs, record: autoRecord } = recordAutonomousSliceAction(prefs, {
@@ -17058,6 +17135,9 @@ Command preview: ${card.command ?? "(not supplied)"}`,
               route: delivery.route ?? route,
               status: "sent",
               reason: clampText(`autonomous preference (${slice}): ${fields.title}`, 240),
+              questionId: question.id,
+              answeredBy: sliceActor.by,
+              answeredVia: sliceActor.via,
               at
             });
             if (delivery.done) {
@@ -17307,7 +17387,7 @@ Command preview: ${card.command ?? "(not supplied)"}`,
           : "";
         const precResponse = precMatch?.matched
           ? (precMatch.action === "answer" && precMatch.answer
-              ? { choice: precMatch.answer, message: fields.kind === "prompt" ? precMatch.answer : ownerDelivery(precMatch.answer) }
+              ? { choice: precMatch.answer, message: fields.kind === "prompt" ? precMatch.answer : supervisorRuleDelivery(precMatch.answer, precedentBasis(precMatch)) }
               : (precDirective
                   ? { choice: precDirective, message: precMatch.directive }
                   : null))
@@ -17326,10 +17406,12 @@ Command preview: ${card.command ?? "(not supplied)"}`,
           );
           if (!ownerPreempted && targetThread && route && !(deferUi && route === "computer-use") && !(uiKey && typedInto.has(uiKey))) {
             const settling = [];
+            const precActor = { by: "supervisor-rule", via: `precedent:${precMatch.precedentId}` };
             const sent = await this.deliverToAsker(liveQ, precResponse.choice, precResponse.message, {
               startedAt: started,
               ownerChoice: precResponse.choice,
-              settling
+              settling,
+              actor: precActor
             });
             if (sent?.delivery?.status === "sent") {
               sends += 1;
@@ -17337,7 +17419,7 @@ Command preview: ${card.command ?? "(not supplied)"}`,
               autoAnsweredThreads.add(targetThread.key);
               this._lastTickAutoResolved.push(clampText(precMatch.summary, 110));
               if (uiKey) typedInto.add(uiKey);
-              const answered = store.answerQuestion(liveQ.id, precResponse.choice);
+              const answered = store.answerQuestion(liveQ.id, precResponse.choice, precActor);
               this.resolveOutreach(liveQ, precResponse.choice, "acted");
               this.precedentMemory.recordApplication({
                 precedentId: precMatch.precedentId,
@@ -17353,6 +17435,9 @@ Command preview: ${card.command ?? "(not supplied)"}`,
                 route: sent.delivery.route ?? route,
                 status: "sent",
                 reason: clampText(precMatch.summary, 240),
+                questionId: liveQ.id,
+                answeredBy: precActor.by,
+                answeredVia: precActor.via,
                 at
               });
               if (settling.length) {
@@ -17465,7 +17550,7 @@ Command preview: ${card.command ?? "(not supplied)"}`,
           : "";
         const precResponse = precMatch?.matched
           ? (precMatch.action === "answer" && precMatch.answer
-              ? { choice: precMatch.answer, message: openQ.kind === "prompt" ? precMatch.answer : ownerDelivery(precMatch.answer) }
+              ? { choice: precMatch.answer, message: openQ.kind === "prompt" ? precMatch.answer : supervisorRuleDelivery(precMatch.answer, precedentBasis(precMatch)) }
               : (openDirective
                   ? { choice: openDirective, message: precMatch.directive }
                   : null))
@@ -17482,10 +17567,12 @@ Command preview: ${card.command ?? "(not supplied)"}`,
           continue;
         }
         const settling = [];
+        const precActor = { by: "supervisor-rule", via: `precedent:${precMatch.precedentId}` };
         const sent = await this.deliverToAsker(liveOpenQ, precResponse.choice, precResponse.message, {
           startedAt: started,
           ownerChoice: precResponse.choice,
-          settling
+          settling,
+          actor: precActor
         });
         if (sent?.delivery?.status === "sent") {
           sends += 1;
@@ -17493,7 +17580,7 @@ Command preview: ${card.command ?? "(not supplied)"}`,
           autoAnsweredThreads.add(targetThread.key);
           this._lastTickAutoResolved.push(clampText(precMatch.summary, 110));
           if (uiKey) typedInto.add(uiKey);
-          const answered = store.answerQuestion(liveOpenQ.id, precResponse.choice);
+          const answered = store.answerQuestion(liveOpenQ.id, precResponse.choice, precActor);
           this.resolveOutreach(liveOpenQ, precResponse.choice, "acted");
           this.precedentMemory.recordApplication({
             precedentId: precMatch.precedentId,
@@ -17509,6 +17596,9 @@ Command preview: ${card.command ?? "(not supplied)"}`,
             route: sent.delivery.route ?? route,
             status: "sent",
             reason: clampText(precMatch.summary, 240),
+            questionId: liveOpenQ.id,
+            answeredBy: precActor.by,
+            answeredVia: precActor.via,
             at
           });
           if (settling.length) {
@@ -18424,7 +18514,8 @@ Command preview: ${card.command ?? "(not supplied)"}`,
           ? `${lastNudgeEntry.playbook || "nudge"} (${lastNudgeEntry.status || "recorded"})${lastNudgeEntry.detail ? `: ${lastNudgeEntry.detail}` : ""}`
           : null);
       const lastActionSummary = rawLastActionSummary ? clampText(redactSecrets(rawLastActionSummary), 180) : null;
-      const rawFirstUser = thread.firstUserText ?? thread.meta?.firstUserText ?? null;
+      // A first request a source read with the charter header still on it is not shown as one.
+      const rawFirstUser = stripCharterHeader(thread.firstUserText ?? thread.meta?.firstUserText).trim() || null;
       const firstUserText = rawFirstUser ? clampText(redactSecrets(String(rawFirstUser)), 180) : null;
       const planBlocked = thread.kind === "coding" && (this.deps.env ?? process.env).OPENAGI_DIRECT_CODEX_CHATGPT_ONLY === "1"
         && ["provider-auth", "logged-out", "usage-limit", "session-limit", "model-limit"].includes(thread.error?.kind);

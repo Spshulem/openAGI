@@ -383,7 +383,7 @@ test("POST questions/:id { reply } sends the owner's words and returns the deliv
   const route = createFleetRoute({ supervisor: sup });
   const res = await route("POST", "/fleet/api/questions/fq_open1", url("/fleet/api/questions/fq_open1"), body({ reply: "  Wait for review, then merge.  " }));
   assert.equal(res.status, 200);
-  assert.deepEqual(sup.calls.find((c) => c[0] === "replyQuestion"), ["replyQuestion", "fq_open1", "Wait for review, then merge.", { deadlineAt: null }]);
+  assert.deepEqual(sup.calls.find((c) => c[0] === "replyQuestion"), ["replyQuestion", "fq_open1", "Wait for review, then merge.", { deadlineAt: null, actor: { by: null, via: "api-client" } }]);
   assert.equal(res.body.delivery.status, "sent");
   assert.equal(res.body.question.status, "answered");
   assert.equal(res.body.state.questions.length, 0);
@@ -452,6 +452,6 @@ test("POST questions/:id { reply } on a suggestion clarification question routes
     "answerQuestion",
     "fq_sug1",
     "Answer question",
-    { deadlineAt: null, clarification: "Yes, cap at 60s." }
+    { deadlineAt: null, actor: { by: null, via: "api-client" }, clarification: "Yes, cap at 60s." }
   ]);
 });
