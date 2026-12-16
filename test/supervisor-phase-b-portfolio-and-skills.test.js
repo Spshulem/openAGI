@@ -24,6 +24,9 @@ test("Phase B.1: buildCanonicalPortfolio merges case-variant projects and detect
   assert.equal(normalizeProjectKey("openAGI"), "openagi");
 
   const portfolio = buildCanonicalPortfolio({
+    // The scan's own time: an ask the agent left over a week ago is stale,
+    // not orphaned, so the wall clock must not age this one.
+    now: Date.parse("2026-11-30T01:00:00.000Z"),
     snapshot: {
       at: "2026-11-30T01:00:00.000Z",
       threads: [

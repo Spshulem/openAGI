@@ -117,6 +117,14 @@ export const DELIVERED_NOTHING_RE = /scan again before sending|^Paseo chat is ac
 // How long the Supervisor waits after a failure streak's last failed send
 // before it resumes sending on its own.
 export const UNDELIVERED_RETRY_MS = 2 * 60 * 60_000;
+// When a scan closes an open ask as stale. One definition for the scan and
+// for the portfolio sweep: a sweep that opened asks past these limits made
+// cards the next scan closed, every scan.
+// An agent's ask it has not followed up on in this long.
+export const STALE_AGENT_ASK_MAX_AGE_MS = 7 * 24 * 60 * MIN;
+// An ask on a merged or closed PR that neither the PR nor the agent has
+// touched in this long.
+export const SETTLED_PR_ASK_MAX_AGE_MS = 48 * 60 * MIN;
 
 export const DEFAULTS = Object.freeze({
   selfFix: Object.freeze({ mode: "propose", concurrency: 1, dailyCap: 3, wallMs: 2 * 60 * MIN, tokenCap: 6_000_000, rounds: 3, replayRetries: 1, reviewWaitMs: 25 * MIN }),

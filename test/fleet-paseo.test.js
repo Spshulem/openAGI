@@ -120,7 +120,7 @@ test("registered hosts preserve distinct same-ID chats; unavailable hosts fail c
                   agent: id === "remote-lim-1" ? remoteLim : remoteAskAgent,
                   entries: id === "remote-lim-1"
                     ? [{ item: { type: "assistant_message", text: "Working." }, timestamp: "2026-01-01T00:00:00Z" }]
-                    : [{ item: { type: "assistant_message", text: "Should I run the production migration?" }, timestamp: "2026-01-02T00:00:00Z" }]
+                    : [{ item: { type: "assistant_message", text: "Should I run the production migration?" }, timestamp: recentIso }]
                 })
               }
             })

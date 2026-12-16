@@ -6,11 +6,12 @@
 // exact same truth across all projects — and ensures no unmuted `needs-human`
 // thread can silently vanish without an active decision item.
 
-import { clampText, isSelfThread, parsePrRef, prUrlForRef, redactSecrets } from "./contracts.js";
+import { SETTLED_PR_ASK_MAX_AGE_MS, STALE_AGENT_ASK_MAX_AGE_MS, clampText, isSelfThread, parsePrRef, prUrlForRef, redactSecrets } from "./contracts.js";
 import { isReviewerWork, needsOwnerDecision } from "./cards.js";
 import { buildDecisionView } from "./decision-view.js";
 import { decisionSource, isClosedOrContradictoryDecision, isDecisionRecap } from "./decision-context.js";
 import { buildChiefOfStaffBriefPrompt } from "./brief.js";
+import { hasFollowupChoice, terminalEntry, terminalKey, treatsPrAsOpen } from "./terminal-prs.js";
 
 const SHIPPED_WINDOW_MS = 24 * 60 * 60 * 1000;
 const STALE_ACTIVITY_MS = 2 * 60 * 60 * 1000;
@@ -212,13 +213,39 @@ function isQuestionAllMuted(q, muted, now) {
   return keys.length > 0 && keys.every((k) => isMutedThread(muted, k, now));
 }
 
-function isThreadSettledOrHeld(thread, { allQuestions = [], dismissedAgentTurns, now = Date.now(), followupReminderHours = null } = {}) {
+// A review close that cites a merged or closed PR says nothing about an ask
+// the agent made after that PR closed.
+function reviewCitesEarlierPrClose(reason, thread, agentMs) {
+  const reasonText = String(reason ?? "");
+  const closedForMergedPr = /\b(?:merged|closed)\b/i.test(reasonText)
+    && !/\b(?:owner|user)\s+(?:replied|answered|already\s+answered|chose|approved|decided|confirmed)\b/i.test(reasonText);
+  const prIsClosed = thread.pr?.state === "MERGED" || thread.pr?.state === "CLOSED";
+  const prClosedMs = toMs(thread.pr?.mergedAt) ?? toMs(thread.pr?.closedAt);
+  return closedForMergedPr && prIsClosed && prClosedMs !== null && agentMs !== null && agentMs > prClosedMs;
+}
+
+// The store's record of this session's last closed ask (consideredAsks)
+// still stands: the agent has not spoken since the message it covered and
+// its PR has no new commit. However the ask ended (the owner, the review, a
+// rule, expiry), the same message is not put to the owner a second time.
+function consideredSinceLastChange(thread, considered, agentMs) {
+  if (!considered || !Number.isFinite(considered.at)) return false;
+  if (agentMs !== null && agentMs > considered.at) return false;
+  const head = String(thread.pr?.headOid ?? thread.pr?.head ?? "").slice(0, 10);
+  // Only within one PR: the head of another PR the ask named is no commit
+  // on this one.
+  if (considered.head && head && considered.prRef === terminalKey(thread.pr.ref) && considered.head !== head) return false;
+  return !(considered.outcome === "review" && reviewCitesEarlierPrClose(considered.reason, thread, agentMs ?? considered.at));
+}
+
+function isThreadSettledOrHeld(thread, { allQuestions = [], dismissedAgentTurns, consideredAsks, now = Date.now(), followupReminderHours = null } = {}) {
   if (thread.state === "needs-human" && !thread.pr?.ref && !thread.prRefs?.length
     && thread.lastAgentAt && dismissedAgentTurns?.[thread.key]?.at === toMs(thread.lastAgentAt)) return true;
   const agentMs = toMs(thread.lastAgentAt) ?? toMs(thread.lastActivityAt);
   const userMs = toMs(thread.lastOwnerAt) ?? toMs(thread.lastUserAt);
   // If the owner replied AFTER the latest agent ask, the agent isn't waiting on us.
   if (agentMs !== null && userMs !== null && userMs > agentMs) return true;
+  if (consideredSinceLastChange(thread, consideredAsks?.[thread.key], agentMs)) return true;
 
   const coversThread = (q) => q && (q.threadKey === thread.key || (Array.isArray(q.threadKeys) && q.threadKeys.includes(thread.key)));
 
@@ -262,17 +289,55 @@ function isThreadSettledOrHeld(thread, { allQuestions = [], dismissedAgentTurns,
     if (reviewedMs === null) return false;
     const effectiveAgentMs = agentMs ?? toMs(q.agentAskedAt);
     if (effectiveAgentMs !== null && effectiveAgentMs > reviewedMs) return false;
-    const reasonText = String(q.reviewReason ?? q.resolveReason ?? "");
-    const closedForMergedPr = /\b(?:merged|closed)\b/i.test(reasonText)
-      && !/\b(?:owner|user)\s+(?:replied|answered|already\s+answered|chose|approved|decided|confirmed)\b/i.test(reasonText);
-    const prIsClosed = thread.pr?.state === "MERGED" || thread.pr?.state === "CLOSED";
-    const prClosedMs = toMs(thread.pr?.mergedAt) ?? toMs(thread.pr?.closedAt);
-    if (closedForMergedPr && prIsClosed && prClosedMs !== null && effectiveAgentMs !== null && effectiveAgentMs > prClosedMs) {
-      return false;
-    }
+    if (reviewCitesEarlierPrClose(q.reviewReason ?? q.resolveReason, thread, effectiveAgentMs)) return false;
     return (now - reviewedMs) < 24 * 60 * 60 * 1000;
   });
   return validReviewHold;
+}
+
+// The card the sweep opens for a needs-human thread no question covers.
+function recoveredAsk(thread) {
+  const isReady = thread.state === "ready-needs-human";
+  const askText = clampText(redactSecrets(thread.lastAgentText ?? thread.lastAgentTail ?? ""), 900);
+  return {
+    kind: isReady ? "ready" : "agent-ask",
+    title: clampText(
+      `${thread.title || thread.workspace || thread.key}: ${thread.reason || (isReady ? "ready for owner decision" : "needs owner decision")}`,
+      140
+    ),
+    body: askText || `Thread is waiting on your decision (${thread.reason || thread.state}).`,
+    options: isReady ? ["merge", "open thread", "dismiss"] : ["open thread", "dismiss"],
+    askContext: askText || null
+  };
+}
+
+// Whether the next scan's own rules would close that card as stale
+// (supervisor.js: the stale-ask pass, settledAsk and reapGhostQuestions).
+// The sweep opened such a card every scan and the scan closed it minutes
+// later, so the thread is owed neither a card nor a place among the
+// orphaned decisions.
+function isStaleAsk(thread, ask, { terminalPrs = null, now = Date.now() } = {}) {
+  const lastAgentMs = toMs(thread.lastAgentAt);
+  if (ask.kind === "agent-ask" && lastAgentMs !== null && now - lastAgentMs > STALE_AGENT_ASK_MAX_AGE_MS) return true;
+  // A choice of what to do next outlives the PR it came with: both
+  // settled-PR rules leave such an ask open.
+  if (!thread.pr || hasFollowupChoice(ask)) return false;
+  // A stored thread row says its PR closed but not when; the ledger of
+  // verified PR outcomes does.
+  const settled = terminalPrs && !Array.isArray(terminalPrs) ? terminalEntry(terminalPrs, thread.pr.ref) : null;
+  const state = String(settled?.state ?? thread.pr.state ?? "").toUpperCase();
+  if (!["MERGED", "CLOSED"].includes(state)) return false;
+  const prClosedMs = toMs(thread.pr.mergedAt) ?? toMs(thread.pr.closedAt) ?? toMs(settled?.mergedAt) ?? toMs(settled?.closedAt);
+  // When closure time is unknown, preserve the decision rather than
+  // suppressing fresh work on a reused chat.
+  if (prClosedMs === null) return false;
+  // Whenever it was asked: a merge card for that PR, any ask on a PR closed
+  // unmerged, and an ask whose words take the PR for still open.
+  if (ask.kind === "ready" || state === "CLOSED" || treatsPrAsOpen(ask, thread.pr.ref)) return true;
+  // The agent did not ask again after its PR merged.
+  if (!lastAgentMs || lastAgentMs <= prClosedMs) return true;
+  // It did, but neither the PR nor the agent has moved since.
+  return now - prClosedMs > SETTLED_PR_ASK_MAX_AGE_MS && now - lastAgentMs > SETTLED_PR_ASK_MAX_AGE_MS;
 }
 
 const PRIORITY_RANK = Object.freeze({ asap: 3, critical: 3, high: 2, normal: 1 });
@@ -1217,6 +1282,7 @@ export function buildCanonicalPortfolio({
   openQuestions = [],
   allQuestions = null,
   dismissedAgentTurns = null,
+  consideredAsks = null,
   ownerDirective = null,
   awaitingReviewIds = null,
   followupReminderHours = null,
@@ -1631,7 +1697,8 @@ export function buildCanonicalPortfolio({
         qList.length === 0
         && !heldThreadKeys.has(t.key)
         && !threadMuted
-        && !isThreadSettledOrHeld(t, { allQuestions: historyQuestions, dismissedAgentTurns, now, followupReminderHours })
+        && !isThreadSettledOrHeld(t, { allQuestions: historyQuestions, dismissedAgentTurns, consideredAsks, now, followupReminderHours })
+        && !isStaleAsk(t, recoveredAsk(t), { terminalPrs, now: nowMs })
       ) {
         bucket.counts.orphanedNeedsHuman += 1;
         const orphanGoal = resolveGoalContext(bucket, { thread: t, prRef: threadPrRef });
@@ -2110,7 +2177,9 @@ export function buildCanonicalPortfolio({
  * thread with an unanswered agent ask MUST have an open decision question.
  *
  * Skips threads whose owner already answered/dismissed a question AFTER the
- * thread's latest agent message so intentional dismissals are respected.
+ * thread's latest agent message so intentional dismissals are respected, and
+ * threads whose ask was already considered and closed (consideredAsks) or
+ * that the next scan would close as stale: one card per agent message.
  */
 export function reconcileOrphanedDecisions(supervisor, { now = Date.now() } = {}) {
   const store = supervisor?.store;
@@ -2150,41 +2219,22 @@ export function reconcileOrphanedDecisions(supervisor, { now = Date.now() } = {}
     checked += 1;
     if (openThreadKeys.has(thread.key)) continue;
 
-    if (isThreadSettledOrHeld(thread, { allQuestions, dismissedAgentTurns: store.state?.dismissedAgentTurns, now, followupReminderHours })) continue;
-    // Never surface a stale post-merge card from portfolio reconciliation when
-    // the thread's only attached PR has a known merged/closed timestamp and the
-    // agent did not ask again after it closed. When closure time is unknown,
-    // preserve the decision rather than suppressing fresh work on a reused chat.
-    if (thread.pr && ["MERGED", "CLOSED"].includes(String(thread.pr.state ?? "").toUpperCase())) {
-      const prClosedMs = toMs(thread.pr.mergedAt) ?? toMs(thread.pr.closedAt);
-      const lastAgentMs = toMs(thread.lastAgentAt);
-      if (prClosedMs !== null && (!lastAgentMs || lastAgentMs <= prClosedMs)) continue;
-    }
+    if (isThreadSettledOrHeld(thread, { allQuestions, dismissedAgentTurns: store.state?.dismissedAgentTurns, consideredAsks: store.state?.consideredAsks, now, followupReminderHours })) continue;
+    const ask = recoveredAsk(thread);
+    if (isStaleAsk(thread, ask, { terminalPrs: store.state?.terminalPrs, now })) continue;
 
     const agentMs = toMs(thread.lastAgentAt) ?? toMs(thread.lastActivityAt);
-    const askText = clampText(redactSecrets(thread.lastAgentText ?? thread.lastAgentTail ?? ""), 900);
     const originalMessage = !thread.lastAgentPreviewOnly ? thread.lastAgentFull ?? null : null;
     const prRef = thread.pr?.ref ?? thread.prRefs?.[0] ?? null;
-    const isReady = thread.state === "ready-needs-human";
     const stamp = agentMs ? String(agentMs) : String(Math.floor(now / 3_600_000));
     const dedupeKey = `reconcile:${thread.key}:${stamp}`;
-    const title = clampText(
-      `${thread.title || thread.workspace || thread.key}: ${thread.reason || (isReady ? "ready for owner decision" : "needs owner decision")}`,
-      140
-    );
-    const body = askText || `Thread is waiting on your decision (${thread.reason || thread.state}).`;
-    const options = isReady ? ["merge", "open thread", "dismiss"] : ["open thread", "dismiss"];
 
     const q = store.upsertQuestion({
       dedupeKey,
-      kind: isReady ? "ready" : "agent-ask",
+      ...ask,
       threadKey: thread.key,
       prRef,
-      title,
-      body,
-      options,
       playbook: "portfolio-reconcile",
-      askContext: askText || null,
       originalMessage,
       agentAskedAt: thread.lastAgentAt ?? null
     });
