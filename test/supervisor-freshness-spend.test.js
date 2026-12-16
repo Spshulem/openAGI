@@ -374,6 +374,20 @@ test("each pause reason stays distinct, and one source pausing never marks anoth
   assert.equal(markCardEvidence({ kind: "blocker", kindLabel: "Owner blocker", prRef: REF }, evidence).readyLive, undefined);
 });
 
+test("an in-progress long scan does not present its last snapshot as an outage", () => {
+  const now = NOW + 10 * MIN;
+  const lastTickAt = new Date(NOW).toISOString();
+  const health = { codex: { status: "live", lastSuccessAt: lastTickAt, lastAttemptAt: lastTickAt } };
+  const running = buildFreshness(health, { now, lastTickAt, scanIntervalMs: MIN, running: true });
+  assert.equal(running.status, "live");
+  assert.equal(running.sources.find((source) => source.id === "supervisor").status, "live");
+  assert.equal(running.sources.find((source) => source.id === "supervisor").detail, "Scan in progress.");
+
+  const stopped = buildFreshness(health, { now, lastTickAt, scanIntervalMs: MIN, running: false });
+  assert.equal(stopped.status, "stale");
+  assert.equal(stopped.sources.find((source) => source.id === "supervisor").status, "stale");
+});
+
 test("supervisor marks an offline Paseo host and forgets it once it answers again", async (t) => {
   const { supervisor } = fixture(t, { read: () => new Map(), clock: () => NOW });
   supervisor.config.paseo = { enabled: true };

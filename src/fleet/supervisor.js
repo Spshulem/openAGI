@@ -4196,7 +4196,7 @@ export class FleetSupervisor {
     const store = this._store;
     const snapshot = store?.snapshot ?? null;
     const freshness = buildFreshness(store?.state?.sourceHealth, {
-      now, lastTickAt: snapshot?.at, scanIntervalMs: this.scanIntervalMs, enabled: Boolean(this.config.enabled)
+      now, lastTickAt: snapshot?.at, scanIntervalMs: this.scanIntervalMs, enabled: Boolean(this.config.enabled), running: Boolean(this.running)
     });
     const questions = store?.activityQuestions(now).filter((question) => {
       if (this.awaitingReview.has(question.id) || isQuestionSnoozed(question, now)) return false;
@@ -4576,7 +4576,7 @@ Command preview: ${card.command ?? "(not supplied)"}`,
     try { this.loadLastPrReads(); } catch { /* an unknown read time reads "not rechecked" */ }
     const freshness = part("freshness", () => {
       if (this.config.enabled) this.noteModelHealth({ fromRead: true });
-      return buildFreshness(store.sourceHealthState(), { now: this.now(), lastTickAt: lastTickIso, scanIntervalMs: this.scanIntervalMs, enabled: Boolean(this.config.enabled) });
+      return buildFreshness(store.sourceHealthState(), { now: this.now(), lastTickAt: lastTickIso, scanIntervalMs: this.scanIntervalMs, enabled: Boolean(this.config.enabled), running: Boolean(this.running) });
     }, null);
     // Per card: GitHub paused for everyone, or this card's own PR left
     // unread by a partial read. asOf is that PR's own last read.
@@ -11238,7 +11238,7 @@ Command preview: ${card.command ?? "(not supplied)"}`,
     // The same freshness the state shows: a portfolio read from old
     // evidence says so (no model or API call; cached state only).
     try {
-      portfolio.freshness = buildFreshness(this.store.sourceHealthState(), { now: this.now(), lastTickAt: this.lastTickAt ?? snap?.at ?? null, scanIntervalMs: this.scanIntervalMs, enabled: Boolean(this.config.enabled) });
+      portfolio.freshness = buildFreshness(this.store.sourceHealthState(), { now: this.now(), lastTickAt: this.lastTickAt ?? snap?.at ?? null, scanIntervalMs: this.scanIntervalMs, enabled: Boolean(this.config.enabled), running: Boolean(this.running) });
     } catch { portfolio.freshness = null; }
     return portfolio;
   }

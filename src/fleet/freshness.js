@@ -115,7 +115,7 @@ export class SourceHealth {
 // The view for the state route, the portfolio and every UI. staleAfterMs:
 // how old a "live" source's last success may be before it reads stale (the
 // scan stopped, or the source was not asked).
-export function buildFreshness(health, { now = Date.now(), lastTickAt = null, scanIntervalMs = 60_000, enabled = true } = {}) {
+export function buildFreshness(health, { now = Date.now(), lastTickAt = null, scanIntervalMs = 60_000, enabled = true, running = false } = {}) {
   const staleAfterMs = Math.max(3 * scanIntervalMs, 5 * 60_000);
   const sources = [];
   for (const [id, entry] of Object.entries(health ?? {})) {
@@ -124,7 +124,7 @@ export function buildFreshness(health, { now = Date.now(), lastTickAt = null, sc
     let reason = entry.reason ?? null;
     const successMs = toMs(entry.lastSuccessAt);
     const limit = Number.isFinite(entry.staleAfterMs) ? Math.max(staleAfterMs, entry.staleAfterMs) : staleAfterMs;
-    if (status === "live" && (successMs === null || now - successMs > limit)) {
+    if (status === "live" && !running && (successMs === null || now - successMs > limit)) {
       status = "stale";
       reason = FRESHNESS_REASONS.SCAN_STALE;
     }
@@ -145,7 +145,12 @@ export function buildFreshness(health, { now = Date.now(), lastTickAt = null, sc
     });
   }
   const tickMs = toMs(lastTickAt);
-  const scanStale = enabled && (tickMs === null || now - tickMs > staleAfterMs);
+  // A full scan can exceed the normal freshness window when the Paseo
+  // inventory is large. While that scan is still running, the last completed
+  // snapshot is the current working snapshot; showing a stale banner here
+  // makes a healthy, in-progress scan look like an outage. The independent
+  // watchdog still reports a stalled scan when the running pulse stops.
+  const scanStale = enabled && !running && (tickMs === null || now - tickMs > staleAfterMs);
   if (enabled) {
     sources.push({
       id: "supervisor",
@@ -157,7 +162,7 @@ export function buildFreshness(health, { now = Date.now(), lastTickAt = null, sc
       lastAttemptAt: lastTickAt ?? null,
       nextRetryAt: tickMs === null ? null : iso(tickMs + scanIntervalMs),
       since: null,
-      detail: scanStale ? (tickMs === null ? "No scan has finished yet." : `Last scan finished ${hhmm(lastTickAt)}.`) : null
+      detail: scanStale ? (tickMs === null ? "No scan has finished yet." : `Last scan finished ${hhmm(lastTickAt)}.`) : (running ? "Scan in progress." : null)
     });
   }
   const order = { paused: 0, offline: 1, error: 2, stale: 3, unknown: 4, live: 5 };
