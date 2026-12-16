@@ -1,0 +1,18 @@
+{
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["session_id", "owner_id", "title", "summary", "kind", "status", "created_at"],
+  "properties": {
+    "session_id": { "type": "string" },
+    "item_id": { "type": ["string", "null"] },
+    "bench_id": { "type": ["string", "null"] },
+    "owner_id": { "type": "string" },
+    "title": { "type": "string" },
+    "summary": { "type": "string" },
+    "kind": { "type": "string", "enum": ["stalled", "error", "decision", "handoff"] },
+    "status": { "type": "string", "enum": ["open", "accepted", "dismissed"] },
+    "suggested_action": { "type": "string" },
+    "created_at": { "type": "string" },
+    "resolved_at": { "type": ["string", "null"] }
+  }
+}

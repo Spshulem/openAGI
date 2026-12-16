@@ -11,6 +11,11 @@ export type PluginReach = {
     app: boolean;
     /** The benches its bench slots and surfaces apply on. */
     benches: 'all' | readonly string[];
+    /**
+     * With `benches: 'all'`: benches it doesn't apply on after all, because each turned off the
+     * all-benches install that would reach it (ENG-11551).
+     */
+    except?: readonly string[];
     rank: number;
 };
 /**
@@ -31,6 +36,8 @@ export declare function subscribePlugins(listener: () => void): () => void;
  * pack lists the plugin or the plugin is on by default.
  */
 export declare function pluginEnabled(plugin: PluginDef, scope: PluginScope): boolean;
+/** A sideloaded plugin is on for a bench when one of its installs reaches it. */
+export declare function reachesBench(reach: PluginReach, scope: PluginScope): boolean;
 /**
  * Whether the plugin with this id is on for a bench. A plugin that isn't registered has no
  * `onByDefault`, so only the bench's switch or its pack turns it on.
@@ -49,7 +56,9 @@ export type SlotEntry<K extends SlotName> = {
 /**
  * What the plugins add to `slot`: built-ins in registration order, then sideloaded plugins by
  * rank. Bench slots take the bench's scope and leave out plugins that are off there; app slots
- * (`settings.group`) take none, and leave out sideloaded plugins installed only on benches.
+ * (`settings.group`) take none, and leave out sideloaded plugins installed only on benches. The
+ * `harness` slot keeps them: a harness's name and setup help apply wherever it runs, and the
+ * pickers leave out the benches it isn't on (`harnessAllowed`).
  */
 export declare function slotEntries<K extends SlotName>(slot: K, scope?: PluginScope): SlotEntry<K>[];
 /** The values plugins add to `slot`, without who added them. */

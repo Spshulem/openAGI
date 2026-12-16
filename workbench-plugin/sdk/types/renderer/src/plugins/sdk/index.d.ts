@@ -10,8 +10,18 @@ export type { WidthRange as Layout } from '../../lib/width-range';
 export { SidebarButton } from '../../components/shell/PageSidebar';
 /** A session's messages as a chat, the way the Manager's thread and scheduled runs show them. */
 export { Thread as SessionChat } from '../../routes/ManagerPage';
+export { Composer as SessionComposer } from '../../routes/SessionView';
+export { stopSession } from '../../lib/stop';
+export { AgentReadinessBanner } from '../../components/harness/AgentReadinessBanner';
+export { RoleBadge } from '../../components/wb/labels';
+export { useBenchSessions, useBenches, useInbox, useManagerThreads, useMyManager, useResolveInbox } from '../../lib/queries';
 export * from './data';
 export * from './desktop';
+/**
+ * A link to an address in the app (`to`, like `/b/build/3/tickets`), and the address's `?search`
+ * as `[params, setParams]`, from the app's router: a plugin can't bundle its own.
+ */
+export { Link, useSearchParams } from 'react-router';
 /** Go to an address in the app, like `/b/build/3` (an item's `path`). */
 export declare function useGo(): (to: string) => void;
 /** A short message in the corner of the window, as the app shows them. */
@@ -28,6 +38,8 @@ export { cn, PROSE } from '../../lib/utils';
 /** Agents' glyphs, and tickets as pips and statuses, as the rest of Workbench shows them. */
 export { agentKind, specialistKind, ticketPips, TICKET_STATUSES, type AgentKind } from '../../lib/wb';
 export { openTickets } from '../../lib/projectArtifacts';
+/** A ticket's ID anywhere in Workbench: BLD-14-T3 (the bench's key, the project's and its own number). */
+export { ticketRef } from '../../../../shared/refs';
 export type { WbStatus } from '../../lib/wb';
 /**
  * Plugin storage (ENG-11481): collections, key-value entries, files and settings. A sideloaded

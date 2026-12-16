@@ -131,16 +131,6 @@ export interface ItemsApi {
     setExternalRef(id: string, ref: string): Promise<void>;
     /** Delete an item. */
     delete(id: string): Promise<void>;
-    /** Record an item's PR (rpc git_record_pr); returns the rpc's boolean. */
-    recordPr(args: {
-        itemId: string;
-        url: string;
-        number: number;
-        state: string;
-        status: string;
-        meta: Record<string, unknown>;
-        stage: string | null;
-    }): Promise<boolean>;
     /** Record a session's merge into the project branch (rpc git_record_merge). */
     recordMerge(args: {
         sessionId: string;
@@ -150,11 +140,6 @@ export interface ItemsApi {
         pushed: boolean;
         stage: string | null;
     }): Promise<void>;
-    /**
-     * Record PR feedback keys on an item (pr_feedback, ignoring ones already there); returns
-     * only the keys that were new.
-     */
-    recordPrFeedback(itemId: string, keys: string[]): Promise<string[]>;
     /** Who owns an item. Throws when not found. */
     getOwnerId(id: string): Promise<string>;
     /** The id of the item on a bench with exactly this title; null when there's none. */

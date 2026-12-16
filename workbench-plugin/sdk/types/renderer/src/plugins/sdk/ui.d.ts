@@ -6,10 +6,11 @@ export { Button } from '../../components/ui/button';
 export { Input } from '../../components/ui/input';
 export { Textarea } from '../../components/ui/textarea';
 export { Switch } from '../../components/ui/switch';
+export { SegmentedTabs } from '../../components/ui/segmented-tabs';
 export { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from '../../components/ui/dialog';
 export { DropdownMenu, DropdownMenuContent, DropdownMenuGroup, DropdownMenuItem, DropdownMenuLabel, DropdownMenuSeparator, DropdownMenuSub, DropdownMenuSubContent, DropdownMenuSubTrigger, DropdownMenuTrigger } from '../../components/ui/dropdown-menu';
 export { EmptyState, PersonAvatar, StatusDot } from '../../components/bits';
-export { AgentAvatar, Count, GroupHeader, Person, StatusSquare, Tag, TicketPips } from '../../components/wb';
+export { AgentAvatar, Chip, Count, CountChip, GroupHeader, Person, StatusSquare, Tag, TicketPips } from '../../components/wb';
 /** Pieces of the project's Details panel, for an `item.section`. */
 export { EmptyBox, PanelSection, PropertyValue } from '../../components/wb/panel';
 export { PluginChip } from '../../components/wb/labels';

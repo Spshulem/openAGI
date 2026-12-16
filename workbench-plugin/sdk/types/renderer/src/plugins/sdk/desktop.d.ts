@@ -1,7 +1,7 @@
 import type { ProcessStats, RunningAgent } from '../../../../shared/agents';
 import type { WorkbenchApi } from '../../../../shared/desktop-api';
 export type { ProcessStats, RunningAgent };
-type Desktop = Pick<WorkbenchApi, 'agents' | 'stopAll' | 'interrupt' | 'runSchedule' | 'assignTask' | 'mergeSession' | 'openPr' | 'refreshPr' | 'branchChanges'>;
+type Desktop = Pick<WorkbenchApi, 'agents' | 'stopAll' | 'interrupt' | 'assignTask' | 'mergeSession' | 'branchChanges'>;
 /** The desktop app's calls, or null outside it. */
 export declare const desktop: Desktop | null;
 /** True inside the desktop app (agents can run here). */

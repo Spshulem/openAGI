@@ -1,6 +1,9 @@
 import type { BenchColor } from './benchColors';
 import type { FieldValue } from './fields';
 import type { PackPatch } from './api/server-types/PackPatch';
+import type { Ticket as ServerTicket } from './api/server-types/Ticket';
+import type { TicketActivity as ServerTicketActivity } from './api/server-types/TicketActivity';
+import type { BenchWorkspace } from './api/server-types/BenchWorkspace';
 export type { BenchField, FieldValue, ItemEntry } from './fields';
 export type Profile = {
     id: string;
@@ -33,7 +36,7 @@ export type Bench = {
     color: BenchColor;
     /** The pack this bench is an instance of (see shared/packs). */
     pack: string;
-    /** Git provider: the bench's default repository and the branch items ship into. */
+    /** Git workspace: the bench's default repository and the branch items ship into. */
     repo_url: string | null;
     default_branch: string;
     position: number;
@@ -57,6 +60,17 @@ export type Bench = {
      * with `effectivePack(bench)` (shared/packPatch), which merges them in.
      */
     pack_patches?: PackPatch[];
+    /**
+     * The plugin that provides its tickets (the `tickets` capability): the `tickets` plugin, or
+     * one standing in for it. Null or absent: the bench has no tickets, so the app shows none and
+     * its agents get no ticket tools.
+     */
+    tickets?: string | null;
+    /**
+     * The plugin that provides its workspace and the runner driver it uses (ENG-11533,
+     * docs/workspace.md): `git` where the git plugin is on. Null or absent: plain folders.
+     */
+    workspace?: BenchWorkspace | null;
 };
 /** A bench's own switch for one built-in plugin (`Bench.plugins`). */
 export type BenchPluginSetting = {
@@ -91,45 +105,6 @@ export type Item = {
     created_at: string;
     updated_at: string;
 };
-/** A long command an agent handed to the runner (start_job), with its progress. */
-export type Job = {
-    id: string;
-    session_id: string;
-    item_id: string | null;
-    owner_id: string;
-    label: string;
-    command: string;
-    status: 'running' | 'passed' | 'failed' | 'stopped';
-    exit_code: number | null;
-    /** The last lines of its output, refreshed while it runs. */
-    tail: string;
-    log_path: string | null;
-    pid: number | null;
-    started_at: string;
-    ended_at: string | null;
-};
-/** An agent that runs on an interval for a bench, on its owner's app. */
-export type Schedule = {
-    id: string;
-    bench_id: string;
-    item_id: string | null;
-    owner_id: string;
-    title: string;
-    /** What the agent does each run. */
-    prompt: string;
-    every_minutes: number;
-    enabled: boolean;
-    next_run_at: string;
-    last_run_at: string | null;
-    last_session_id: string | null;
-    created_at: string;
-    updated_at: string;
-    /**
-     * Where its runs work on a runner with sandboxes: 'fresh' (a sandbox of their own, destroyed
-     * when the run ends; the default) or 'project' (the project's sandbox; schedules on a project).
-     */
-    sandbox?: 'fresh' | 'project';
-};
 export type ItemMember = {
     item_id: string;
     user_id: string;
@@ -163,8 +138,12 @@ export type Session = {
     id: string;
     /** The lead session that started this one as a helper (a builder on a task). */
     spawned_by?: string | null;
-    /** The specialist this session works as (Dex building a design task), not reviewing. */
+    /** The persona this session works or reviews as (Dex building a design task, or reviewing). */
     specialist_id?: string | null;
+    /** A reviewer: the session whose work it reviews (ENG-11513). */
+    follows?: string | null;
+    /** A helper a plugin started (a reviewer): that plugin's id. */
+    helper_plugin?: string | null;
     /** Null for Manager threads (scope 'manager'), which sit above every bench. */
     item_id: string;
     scope: 'item' | 'manager' | 'schedule';
@@ -275,41 +254,19 @@ export type ProposedEdit = {
     decided_by: string | null;
     created_at: string;
 };
-export type TaskStatus = 'backlog' | 'todo' | 'doing' | 'review' | 'done';
-/** A ticket in one of an item's task lists: assigned to a person, an agent on the team, or both. */
-export type Task = {
-    id: string;
-    item_id: string;
-    /** The task list (an artifact of kind 'tasks') it belongs to. */
-    list_id: string;
-    /** Its ticket number on the item: T1, T2… */
-    number: number;
-    /** What to build, why, and "Done when" criteria (markdown). */
-    description: string | null;
-    /** The agent session that made the last change, for the activity. */
-    updated_via_session?: string | null;
-    position: number;
-    text: string;
-    assignee_id: string | null;
-    /** An agent on the team that has it: 'lead', or a specialist's name ("Dex"). */
-    agent: string | null;
-    session_id: string | null;
-    status: TaskStatus;
-    created_by: string | null;
-    created_at: string;
-    done_at: string | null;
+/** A ticket's status, in the order work moves through it. */
+export type TicketStatus = 'backlog' | 'todo' | 'doing' | 'review' | 'done';
+/**
+ * One ticket on a project, from the bench's tickets provider (the `tickets` capability): a
+ * person, an agent on the team, or both can have it. Each provider maps its own tickets (the
+ * `tickets` plugin's records, Linear issues) to this.
+ */
+export type Ticket = Omit<ServerTicket, 'status'> & {
+    status: TicketStatus;
 };
 /** One entry in a ticket's activity: a change, an agent's note, a review verdict, a comment. */
-export type TaskActivity = {
-    id: string;
-    task_id: string;
-    item_id: string;
+export type TicketActivity = Omit<ServerTicketActivity, 'actor_type'> & {
     actor_type: 'user' | 'agent' | 'system';
-    actor_id: string | null;
-    session_id: string | null;
-    kind: 'created' | 'status' | 'assign' | 'comment' | 'note' | 'review';
-    body: Record<string, any>;
-    created_at: string;
 };
 export type InboxItem = {
     id: string;
@@ -372,11 +329,6 @@ export type GitResult = {
     action: 'nothing';
     into: string;
 } | {
-    action: 'pr';
-    url: string;
-    number: number;
-    existed: boolean;
-} | {
     action: 'error';
     message: string;
 };
@@ -406,42 +358,22 @@ export type SessionThread = {
     /** Your open decisions pointing at it. */
     asks: number;
 };
-/** An agent the organization defines once and calls into review loops. */
-export type Specialist = {
+/**
+ * Someone agents work or review as (Dex the designer, Tess the QA engineer): a specialist, kept
+ * by a plugin (Review team) and read by the core as a persona (`GET /personas`, ENG-11513).
+ */
+export type Persona = {
     id: string;
+    /** The plugin that keeps it. */
+    plugin_id: string;
     name: string;
     role: string;
     avatar: string;
     color: string;
     model: string;
     instructions: string;
-    /** Rounds it may go with another agent before a person has to let it continue. */
-    max_rounds: number;
-    /** The mark on its square avatar; picked in Settings › Specialists. */
+    /** The mark on its square avatar. */
     glyph: 'lead' | 'qa' | 'design' | 'copy' | 'security' | 'helper' | 'sales' | null;
     created_by: string | null;
     created_at: string;
-};
-/** One review loop between a working session and a specialist. */
-export type Review = {
-    id: string;
-    item_id: string;
-    owner_id: string;
-    specialist_id: string;
-    requester_session: string;
-    reviewer_session: string;
-    url: string | null;
-    focus: string;
-    round: number;
-    rounds_allowed: number;
-    status: 'reviewing' | 'changes' | 'approved' | 'paused' | 'stopped';
-    verdict: {
-        verdict: string;
-        summary: string;
-        issues: string[];
-        optional: string[];
-    } | null;
-    thread_id: string | null;
-    created_at: string;
-    updated_at: string;
 };

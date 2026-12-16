@@ -2,10 +2,10 @@
  * Builds the OpenAGI Supervisor Workbench plugin into dist/<id>-<version>.zip.
  *
  * Bundles src/index.tsx as a single ES module (client.js) keeping Workbench's
- * host-provided modules external (React and @workbench/plugin*), then zips it
- * alongside workbench-plugin.json and every file the manifest references.
+ * host-provided modules external (React and @workbench/plugin*), packages server.mjs
+ * alongside any schemas/notes, and zips everything together.
  */
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -54,6 +54,13 @@ const files = [{ name: "workbench-plugin.json", data: manifestText }];
 if (manifest.entries?.client) {
   const clientCode = await bundleClient(join(root, "src", "index.tsx"));
   files.push({ name: manifest.entries.client, data: clientCode });
+}
+
+if (manifest.entries?.server) {
+  const srcPath = join(root, "src", manifest.entries.server);
+  const rootPath = join(root, manifest.entries.server);
+  const serverPath = existsSync(srcPath) ? srcPath : rootPath;
+  files.push({ name: manifest.entries.server, data: readFileSync(serverPath) });
 }
 
 const named = [

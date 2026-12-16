@@ -1,3 +1,4 @@
+import type { ToolFor } from "./ToolFor";
 import type { ToolOp } from "./ToolOp";
 /**
  * One tool, normalized. Which fields it has depends on `op`.
@@ -51,4 +52,25 @@ export type ManifestTool = {
      * `set_field`: the value; null clears it.
      */
     value?: unknown;
+    /**
+     * Which sessions get it (ENG-11513): `agents` (the default: every agent but plugins'
+     * helpers), `helpers` (only the plugin's own helper sessions, such as its reviewers) or
+     * `all`.
+     */
+    in?: ToolFor;
+    /**
+     * A `handler` tool that needs the project branch published first (ENG-11532): the runner
+     * publishes it through the bench's workspace (git pushes it) before the call reaches the
+     * server code, which gets the result as `context.published`. A failed publish fails the
+     * call. Only for `handler` tools.
+     */
+    publish?: boolean;
+    /**
+     * A `handler` tool whose server code may ask the plugin's runner code to do part of the
+     * work on the session's runner (ENG-11547): it returns `{"ask_runner": args}`, the runner
+     * calls the runner code's step of the same name with `args` (on the session owner's
+     * runner, with their sign-ins), and calls the server code again with the step's result as
+     * `context.ran`. Only for `handler` tools, and the plugin needs `entries.runner`.
+     */
+    runner_step?: boolean;
 };

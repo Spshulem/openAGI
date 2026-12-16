@@ -3,6 +3,7 @@
  * provides it over the Tauri commands in desktop/src/lib.rs. Undefined in a plain browser.
  */
 import type { ProcessStats, RunningAgent } from './agents';
+import type { AuthResponse } from './api/server-types/AuthResponse';
 import type { BranchChanges, GitResult } from './types';
 import type { CloneProgress } from './repo';
 import type { SandboxMethod } from './sandboxes';
@@ -36,6 +37,47 @@ export type RunnerWhere = {
 export type LocalConfig = {
     repos: Record<string, string>;
     askBeforeCommands?: boolean;
+};
+export type LocalServerSession = {
+    serverUrl: string;
+    isNew: boolean;
+    auth: AuthResponse;
+};
+export type LocalServerStatus = {
+    running: boolean;
+    serverUrl: string | null;
+    initialized: boolean;
+    defaultName: string;
+};
+export type ImportableSession = {
+    id: string;
+    source: 'claude' | 'codex' | 'paseo' | 'conductor' | 'antigravity' | 'openagi' | string;
+    title: string;
+    cwd: string | null;
+    repoUrl: string | null;
+    branch: string | null;
+    harness: string | null;
+    harnessSessionId: string | null;
+    model: string | null;
+    resumable: boolean;
+    messageCount: number;
+    updatedAt: string;
+    filePath: string;
+    preview: string | null;
+};
+export type ImportedMessage = {
+    role: 'user' | 'assistant' | 'system' | string;
+    text: string;
+};
+export type ImportedSessionContent = {
+    resumable: boolean;
+    harness: string | null;
+    harnessSessionId: string | null;
+    model: string | null;
+    jsonlLines: string[];
+    markdownTranscript: string;
+    summary: string;
+    messages: ImportedMessage[];
 };
 export type WorkbenchApi = {
     /** The signed-in person, and the Workbench server (`url`) they're signed in to. */
@@ -78,7 +120,6 @@ export type WorkbenchApi = {
         stats: ProcessStats | null;
     }>;
     stopAll: () => Promise<number>;
-    runSchedule: (id: string) => Promise<void>;
     startLead: (itemId: string) => Promise<{
         ok: boolean;
         error?: string;
@@ -104,9 +145,13 @@ export type WorkbenchApi = {
     setAskBeforeCommands: (on: boolean) => Promise<LocalConfig>;
     clearRepo: (url: string) => Promise<LocalConfig>;
     mergeSession: (sessionId: string) => Promise<GitResult>;
-    openPr: (itemId: string) => Promise<GitResult>;
-    refreshPr: (itemId: string) => Promise<boolean>;
     branchChanges: (itemId: string) => Promise<BranchChanges>;
+    localServerStart: (displayName?: string | null) => Promise<LocalServerSession>;
+    localServerStatus: () => Promise<LocalServerStatus>;
+    localServerStop: () => Promise<void>;
+    importerScan: () => Promise<ImportableSession[]>;
+    importerScanSource: (source: string) => Promise<ImportableSession[]>;
+    importerReadSession: (source: string, filePath: string, cwd?: string | null, harness?: string | null, harnessSessionId?: string | null) => Promise<ImportedSessionContent>;
 };
 declare global {
     interface Window {

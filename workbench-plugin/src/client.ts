@@ -2,6 +2,7 @@ import type {
   ChatMessage,
   FleetThread,
   OpenAGIConnection,
+  OpenAGISearchHit,
   SupervisorCard,
   SupervisorMode,
   SupervisorState,
@@ -218,6 +219,175 @@ export class OpenAGIClient {
 
   async completeTask(id: string): Promise<unknown> {
     return this.request("POST", `/tasks/${encodeURIComponent(id)}/complete`, {});
+  }
+
+  private async quickSearchLocal(
+    terms: string[],
+    limit: number,
+    signal?: AbortSignal
+  ): Promise<OpenAGISearchHit[]> {
+    const req = async <T>(path: string): Promise<T> => {
+      const url = new URL(path, this.origin);
+      const res = await fetch(url.toString(), {
+        method: "GET",
+        headers: this.headers(),
+        signal
+      });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      return (await res.json()) as T;
+    };
+
+    const [fleetRes, taskRes] = await Promise.all([
+      req<Record<string, unknown>>("/fleet/api/state").catch(() => null),
+      req<Record<string, unknown>>("/tasks?queue=user").catch(() => null)
+    ]);
+    if (!fleetRes && !taskRes) {
+      throw new Error("Could not reach OpenAGI.");
+    }
+
+    const out: OpenAGISearchHit[] = [];
+    const matches = (fields: Array<string | null | undefined>): boolean => {
+      const hay = fields.filter(Boolean).join(" ").toLowerCase();
+      return terms.every((t) => hay.includes(t));
+    };
+
+    const cards = Array.isArray(fleetRes?.cards) ? (fleetRes!.cards as Record<string, unknown>[]) : [];
+    for (const c of cards) {
+      const id = String(c.id ?? "");
+      const title = String(c.title ?? c.headline ?? "Decision");
+      const summary = typeof c.summary === "string" ? c.summary : "";
+      const project = typeof c.project === "string" ? c.project : null;
+      const threadKey = typeof c.threadKey === "string" ? c.threadKey : "";
+      if (!matches([title, summary, project, String(c.branch ?? "")])) continue;
+      out.push({
+        id: `card:${id}`,
+        kind: "decision",
+        title,
+        subtitle: project ? `${project} · Needs you` : "Needs you",
+        snippet: summary || null,
+        path: threadKey
+          ? `/home?item=plugin:supervisor&tab=threads&thread=${encodeURIComponent(threadKey)}`
+          : "/home?item=plugin:supervisor&tab=needs-you",
+        badge: "Needs you",
+        updatedAt: null
+      });
+    }
+
+    const threads = Array.isArray(fleetRes?.threads)
+      ? (fleetRes!.threads as Record<string, unknown>[])
+      : [];
+    for (const t of threads) {
+      const key = String(t.key ?? "");
+      if (!key) continue;
+      const title = String(t.title ?? key);
+      const project = typeof t.project === "string" ? t.project : typeof t.workspace === "string" ? t.workspace : null;
+      const lastText = typeof t.lastAgentText === "string" ? t.lastAgentText : null;
+      const openChat = t.openChat as { workbenchPath?: string | null } | null | undefined;
+      if (
+        !matches([
+          title,
+          project,
+          String(t.repo ?? ""),
+          String(t.branch ?? ""),
+          String(t.kind ?? ""),
+          lastText
+        ])
+      ) {
+        continue;
+      }
+      out.push({
+        id: `thread:${key}`,
+        kind: "thread",
+        title,
+        subtitle: [project, t.branch, t.agentStatus].filter(Boolean).join(" · ") || "Agent thread",
+        snippet: lastText,
+        path: openChat?.workbenchPath || `/home?item=plugin:supervisor&tab=threads&thread=${encodeURIComponent(key)}`,
+        badge: typeof t.kind === "string" ? t.kind : "Fleet",
+        updatedAt: typeof t.lastActivityAt === "string" ? t.lastActivityAt : null
+      });
+    }
+
+    const tasks = Array.isArray(taskRes?.tasks) ? (taskRes!.tasks as Record<string, unknown>[]) : [];
+    for (const tk of tasks) {
+      const id = String(tk.id ?? "");
+      const title = String(tk.title ?? "");
+      if (!id || !matches([title, String(tk.status ?? "")])) continue;
+      out.push({
+        id: `task:${id}`,
+        kind: "task",
+        title,
+        subtitle: `Supervisor task · ${String(tk.status ?? "open")}`,
+        snippet: null,
+        path: "/home?item=plugin:supervisor&tab=chat",
+        badge: "Task",
+        updatedAt: typeof tk.updatedAt === "string" ? tk.updatedAt : null
+      });
+    }
+
+    return out.slice(0, limit);
+  }
+
+  /**
+   * Search OpenAGI & Paseo sessions:
+   * - `quick`: fast match over fleet threads, Needs You cards, and Supervisor tasks
+   * - `deep`: queries `/coding/api/search` (coding transcripts + Supervisor + fleet history),
+   *   falling back to local quick search if an older daemon lacks `/coding/api/search`.
+   */
+  async search(
+    query: string,
+    mode: "quick" | "deep",
+    limit = 20,
+    signal?: AbortSignal
+  ): Promise<OpenAGISearchHit[]> {
+    const trimmed = query.trim();
+    const terms = trimmed.toLowerCase().split(/\s+/).filter(Boolean);
+    if (terms.length === 0) return [];
+
+    if (mode === "deep") {
+      try {
+        const url = new URL("/coding/api/search", this.origin);
+        url.searchParams.set("q", trimmed);
+        url.searchParams.set("includeSupervisor", "1");
+        url.searchParams.set("limit", String(limit));
+        const res = await fetch(url.toString(), {
+          method: "GET",
+          headers: this.headers(),
+          signal
+        });
+        if (res.ok) {
+          const data = (await res.json()) as { hits?: Record<string, unknown>[] };
+          const rawHits = Array.isArray(data.hits) ? data.hits : [];
+          if (rawHits.length > 0) {
+            return rawHits.slice(0, limit).map((h, i) => {
+              const sourceKind = String(h.sourceKind ?? "openagi");
+              const threadKey = typeof h.threadKey === "string" ? h.threadKey : "";
+              const project = typeof h.project === "string" ? h.project : null;
+              const title = String(h.title ?? project ?? "OpenAGI session");
+              const path =
+                sourceKind === "supervisor"
+                  ? "/home?item=plugin:supervisor&tab=chat"
+                  : threadKey
+                    ? `/home?item=plugin:supervisor&tab=threads&thread=${encodeURIComponent(threadKey)}`
+                    : `/home?item=plugin:supervisor&tab=threads&q=${encodeURIComponent(trimmed)}`;
+              return {
+                id: String(h.eventId ?? h.messageId ?? `${sourceKind}:${i}:${title}`),
+                kind: sourceKind,
+                title,
+                subtitle: [project, h.role].filter(Boolean).join(" · ") || null,
+                snippet: typeof h.snippet === "string" ? h.snippet : null,
+                path,
+                badge: sourceKind,
+                updatedAt: typeof h.at === "string" ? h.at : typeof h.ts === "string" ? h.ts : null
+              };
+            });
+          }
+        }
+      } catch (err) {
+        if ((err as { name?: string })?.name === "AbortError") throw err;
+      }
+    }
+
+    return this.quickSearchLocal(terms, limit, signal);
   }
 
   /**

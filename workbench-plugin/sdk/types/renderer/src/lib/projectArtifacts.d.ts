@@ -3,9 +3,12 @@
  * order they're shown, and the project's artifacts sorted into the spec, folders of files by kind
  * ("Screenshots"), other pages and links. Pure, so it's tested without a screen.
  */
-import type { Artifact, Task } from '../../../shared/types';
+import type { Artifact } from '../../../shared/types';
 /** The tickets still open, most active first; the newest first among equals. */
-export declare function openTickets<T extends Pick<Task, 'status' | 'number'>>(tasks: readonly T[]): T[];
+export declare function openTickets<T extends {
+    status: string;
+    number: number | null;
+}>(tickets: readonly T[]): T[];
 /** The kinds files are grouped by, in the order their folders show. */
 export declare const FILE_GROUPS: readonly [{
     readonly id: "screenshots";

@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import { notify, useKv, useSettings } from "@workbench/plugin";
 import { Button, Input, SettingsGroup, SettingsRow } from "@workbench/plugin/ui";
 import { validateOpenAGIUrl } from "./client";
@@ -11,26 +11,36 @@ export function useOpenAGIConnection(): {
   connection: OpenAGIConnection;
   urlKv: ReturnType<typeof useKv<string>>;
   tokenKv: ReturnType<typeof useKv<string>>;
+  enabledKv: ReturnType<typeof useKv<string>>;
+  disconnect: () => Promise<void>;
   defaultUrl: string;
 } {
   const settings = useSettings<PluginSettings>();
   const urlKv = useKv<string>("openagi-url");
   const tokenKv = useKv<string>("openagi-token");
+  const enabledKv = useKv<string>("openagi-enabled");
   const defaultUrl = (settings.openagiUrl || DEFAULT_URL).trim();
   const url = (urlKv.value || defaultUrl).trim();
   const token = (tokenKv.value || "").trim();
   const pollIntervalSec = Math.max(5, Math.min(300, Number(settings.pollIntervalSec) || DEFAULT_POLL_SEC));
+  const enabled = enabledKv.value === "1" || Boolean(token) || Boolean(urlKv.value);
+
+  const disconnect = useCallback(async (): Promise<void> => {
+    await Promise.all([enabledKv.remove(), tokenKv.remove(), urlKv.remove()]);
+  }, [enabledKv, tokenKv, urlKv]);
 
   return {
-    connection: { url, token, pollIntervalSec },
+    connection: { url, token, pollIntervalSec, enabled },
     urlKv,
     tokenKv,
+    enabledKv,
+    disconnect,
     defaultUrl
   };
 }
 
 export function ConnectionForm({ onSaved }: { onSaved?: () => void }): React.JSX.Element {
-  const { connection, urlKv, tokenKv, defaultUrl } = useOpenAGIConnection();
+  const { connection, urlKv, tokenKv, enabledKv, disconnect, defaultUrl } = useOpenAGIConnection();
   const [urlInput, setUrlInput] = useState(connection.url);
   const [tokenInput, setTokenInput] = useState(connection.token);
   const [saving, setSaving] = useState(false);
@@ -64,7 +74,8 @@ export function ConnectionForm({ onSaved }: { onSaved?: () => void }): React.JSX
       } else {
         await tokenKv.set(trimmedToken);
       }
-      notify.success("Saved Supervisor connection.");
+      await enabledKv.set("1");
+      notify.success("Saved optional OpenAGI sync.");
       onSaved?.();
     } catch (err) {
       notify.error(err instanceof Error ? err.message : "Could not save OpenAGI settings.");
@@ -73,11 +84,29 @@ export function ConnectionForm({ onSaved }: { onSaved?: () => void }): React.JSX
     }
   };
 
+  const handleDisconnect = async (): Promise<void> => {
+    setSaving(true);
+    try {
+      await disconnect();
+      setTokenInput("");
+      notify.success("Disconnected optional OpenAGI sync. Supervisor stays active on Local CLI.");
+      onSaved?.();
+    } catch (err) {
+      notify.error(err instanceof Error ? err.message : "Could not disconnect OpenAGI.");
+    } finally {
+      setSaving(false);
+    }
+  };
+
   return (
     <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+      <p style={{ margin: 0, fontSize: 12, color: "var(--fg-secondary)", lineHeight: 1.5 }}>
+        Supervisor runs locally on Workbench&apos;s CLI runner by default. Connect an OpenAGI daemon
+        only if you also want cross-machine Paseo, Claude/Codex, and iMessage fleet sync.
+      </p>
       <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
         <label style={{ fontSize: 12, fontWeight: 500, color: "var(--fg-secondary)" }}>
-          OpenAGI URL
+          OpenAGI URL (optional)
         </label>
         <Input
           value={urlInput}
@@ -102,9 +131,16 @@ export function ConnectionForm({ onSaved }: { onSaved?: () => void }): React.JSX
           Stored privately in your personal Workbench key-value storage (never shared with teammates).
         </span>
       </div>
-      <div style={{ display: "flex", justifyContent: "flex-end", gap: 8 }}>
+      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
+        {connection.enabled ? (
+          <Button size="sm" variant="outline" disabled={saving} onClick={() => void handleDisconnect()}>
+            Disconnect OpenAGI
+          </Button>
+        ) : (
+          <span />
+        )}
         <Button size="sm" disabled={saving} onClick={() => void handleSave()}>
-          {saving ? "Saving…" : "Save connection"}
+          {saving ? "Saving…" : "Connect & Save"}
         </Button>
       </div>
     </div>
@@ -112,7 +148,7 @@ export function ConnectionForm({ onSaved }: { onSaved?: () => void }): React.JSX
 }
 
 export function OpenAGISettingsGroup(): React.JSX.Element {
-  const { connection, urlKv, tokenKv, defaultUrl } = useOpenAGIConnection();
+  const { connection, urlKv, tokenKv, enabledKv, disconnect, defaultUrl } = useOpenAGIConnection();
   const [urlInput, setUrlInput] = useState(connection.url);
   const [tokenInput, setTokenInput] = useState(connection.token);
   const [saving, setSaving] = useState(false);
@@ -140,7 +176,8 @@ export function OpenAGISettingsGroup(): React.JSX.Element {
       else await urlKv.set(trimmedUrl);
       if (!trimmedToken) await tokenKv.remove();
       else await tokenKv.set(trimmedToken);
-      notify.success("Supervisor connection updated.");
+      await enabledKv.set("1");
+      notify.success("OpenAGI fleet sync updated.");
     } catch (err) {
       notify.error(err instanceof Error ? err.message : "Could not save OpenAGI settings.");
     } finally {
@@ -149,10 +186,10 @@ export function OpenAGISettingsGroup(): React.JSX.Element {
   };
 
   return (
-    <SettingsGroup label="Supervisor">
+    <SettingsGroup label="Supervisor · Optional OpenAGI Fleet Sync">
       <SettingsRow
         title="Daemon URL"
-        hint="Loopback or HTTPS address for your OpenAGI server (personal override)."
+        hint="Supervisor uses Workbench's local CLI runner automatically. Optionally pair an OpenAGI server for external fleet sync."
       >
         <Input
           value={urlInput}
@@ -169,17 +206,35 @@ export function OpenAGISettingsGroup(): React.JSX.Element {
           type="password"
           value={tokenInput}
           onChange={(e) => setTokenInput(e.target.value)}
-          placeholder="Token"
+          placeholder="Optional token"
           style={{ width: 260 }}
         />
       </SettingsRow>
       <SettingsRow
-        title="Save personal connection"
-        hint={connection.token ? "Token configured" : "No token set yet"}
+        title="Optional fleet sync"
+        hint={
+          connection.enabled
+            ? connection.token
+              ? "OpenAGI sync enabled (token configured)"
+              : "OpenAGI sync enabled"
+            : "Local CLI mode (no OpenAGI daemon paired)"
+        }
       >
-        <Button size="sm" disabled={saving} onClick={() => void save()}>
-          {saving ? "Saving…" : "Save"}
-        </Button>
+        <div style={{ display: "flex", gap: 8 }}>
+          {connection.enabled && (
+            <Button
+              size="sm"
+              variant="outline"
+              disabled={saving}
+              onClick={() => void disconnect().then(() => notify.success("Disconnected OpenAGI."))}
+            >
+              Disconnect
+            </Button>
+          )}
+          <Button size="sm" disabled={saving} onClick={() => void save()}>
+            {saving ? "Saving…" : "Save"}
+          </Button>
+        </div>
       </SettingsRow>
     </SettingsGroup>
   );

@@ -44,4 +44,10 @@ export type PluginInstall = {
      * Its bundle is trusted (the starter set): it loads with sideloading off.
      */
     trusted: boolean;
+    /**
+     * For an `all_benches` install: the benches that turned it off for themselves
+     * (`PUT …/benches/{bench_id}`), of those the signed-in person can see. It doesn't reach
+     * them. Empty for other installs.
+     */
+    off_benches: Array<string>;
 };

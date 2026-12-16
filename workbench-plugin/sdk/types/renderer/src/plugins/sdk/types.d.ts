@@ -9,7 +9,6 @@ import type { LucideIcon } from 'lucide-react';
 import type { AgentDef, Pack } from '../../../../shared/packs';
 import type { FieldDef } from '../../../../shared/fields';
 import type { Artifact, Bench, Item, Message, Profile, Session } from '../../../../shared/types';
-import type { TranscriptReader } from '../../../../shared/transcript/types';
 /** Settings a plugin adds to a new item (git: the repository it builds). */
 export type NewItemSettings = {
     repo_url?: string | null;
@@ -118,68 +117,32 @@ export type HarnessEntry = {
         install: string;
         signIn: string;
     } | null;
-    /** Reads one line of the transcripts its harnesses write (`sessions.transcript_harness`). */
-    readTranscript: TranscriptReader;
+    /**
+     * The harness ids its manifest declares (filled in from `harness` in `workbench-plugin.json`).
+     * A harness id goes to the plugin that declares it before one that merely `owns` it (the ACP
+     * agents plugin owns every `acp:` id for the runners' own agents).
+     */
+    declared?: string[];
     /** A row after its harnesses in Settings' list of what a runner can run. */
     statusNote?: (runnerName: string, count: number) => {
         title: string;
         hint: ReactNode;
     };
 };
-/** A ticket's status, in the order work moves through it. */
-export type TicketStatus = 'backlog' | 'todo' | 'doing' | 'review' | 'done';
 /**
- * One ticket, as the `tickets` capability shows it to the app. Each provider maps its own
- * tickets (Workbench's `tasks` rows, Linear issues) to this.
+ * What a harness plugin's client code adds to the harnesses its manifest declares (`harness` in
+ * `workbench-plugin.json`, ENG-11534): its icon, a note on its rows, and a row after its
+ * harnesses in Settings. Everything else comes from the manifest.
  */
-export type Ticket = {
-    /** The provider's own id. */
-    id: string;
-    itemId: string;
-    /** How people name it on the project: 3 for T3. */
-    number: number | null;
-    title: string;
-    description: string | null;
-    status: TicketStatus;
-    /** The person who has it. */
-    assigneeId: string | null;
-    /** The agent on the team who has it: 'lead', or a specialist's name. */
-    agent: string | null;
-    /** The session working on it. */
-    sessionId: string | null;
-};
-/** A change to a ticket: left out stays as it is, null clears it. */
-export type TicketChange = {
-    status?: TicketStatus;
-    title?: string;
-    description?: string | null;
-    assigneeId?: string | null;
-    sessionId?: string | null;
-};
+export type HarnessUi = Partial<Pick<HarnessEntry, 'icon' | 'note' | 'statusNote'>>;
 /**
- * The `tickets` capability (docs/plugin-system.md, "The tickets capability"): list, create,
- * update and complete a project's tickets, with status and assignee. The app's own screens call
- * this, never a provider's tables; the runner has the same contract (`TicketsProvider` in
- * runner/src/tickets). Zero or one per bench: the first tickets plugin that's on there.
+ * Tickets (the `tickets` capability, docs/plugin-system.md): a bench has them when a plugin
+ * provides them there (`Bench.tickets`), and `rpc.tickets` reaches that plugin through the
+ * server, whichever it is. These are the shapes it uses.
  */
-export type TicketsProvider = {
-    /** A project's tickets, in order. */
-    list: (itemId: string) => Promise<Ticket[]>;
-    /** Every ticket's status on these projects, for summaries (the bench sidebar's progress). */
-    statuses: (itemIds: string[]) => Promise<{
-        itemId: string;
-        status: TicketStatus;
-    }[]>;
-    /** Add a ticket, made by `by` (the signed-in person's id). */
-    create: (itemId: string, ticket: {
-        title: string;
-        description?: string;
-    }, by: string) => Promise<Ticket>;
-    update: (ticketId: string, change: TicketChange) => Promise<void>;
-    complete: (ticketId: string) => Promise<void>;
-    /** The realtime table whose changes mean the tickets changed; it keys the app's queries. */
-    table: string;
-};
+export type { Ticket, TicketActivity, TicketStatus } from '../../../../shared/types';
+export type { NewTicket } from '../../../../shared/api/server-types/NewTicket';
+export type { TicketChange } from '../../../../shared/api/server-types/TicketChange';
 /** What a section of the project's Details panel gets. */
 export type ItemSectionProps = {
     bench: Bench;
@@ -211,10 +174,50 @@ export type PageFormat = {
         artifact: Artifact;
     }>;
 };
+export type PluginSearchMode = 'quick' | 'deep';
+export type PluginSearchHit = {
+    id: string;
+    kind: string;
+    title: string;
+    subtitle?: string | null;
+    snippet?: string | null;
+    path: string;
+    badge?: string | null;
+    updatedAt?: string | null;
+};
+export type AppSearchProvider = {
+    /** Group heading shown in ⌘K search (e.g. "Supervisor · OpenAGI"). */
+    label: string;
+    /**
+     * Headless component mounted while search is active; fetches results and calls `onResults`
+     * whenever results or loading status update.
+     */
+    /** Additional search provider integrated into ⌘K Quick & Deep search. */
+    Component: ComponentType<{
+        query: string;
+        mode: PluginSearchMode;
+        onResults: (state: {
+            hits: PluginSearchHit[];
+            loading: boolean;
+            error?: string | null;
+        }) => void;
+    }>;
+};
+/** A row pinned in Home's sidebar right beneath Manager, opening its own screen on Home. */
+export type HomeRow = {
+    /** Unique URL segment used in `/home?item=plugin:<key>` and `/p/<key>`. */
+    key: string;
+    label: string;
+    subtitle?: string;
+    icon: LucideIcon;
+    Component: ComponentType;
+    Line?: ComponentType;
+    Badge?: ComponentType;
+};
 /**
  * The slots: places in the app that any number of plugins add to, by name. Every slot but
- * `settings.group`, `app.page`, `app.rail` and `harness` belongs to a bench, and only plugins
- * switched on for that bench fill it.
+ * `settings.group`, `app.page`, `app.rail`, `app.search`, `home.row` and `harness` belongs to a
+ * bench, and only plugins switched on for that bench fill it.
  */
 export interface SlotTypes {
     /** A row in the Details panel's Project section, after the bench's fields (git: Repository). */
@@ -230,13 +233,20 @@ export interface SlotTypes {
     'project.tab': ProjectTab;
     /** A section of the Details panel, after People (Tickets). */
     'item.section': ComponentType<ItemSectionProps>;
+    /**
+     * Above the composer, in the project's chat and in a session on it, for everyone: live status
+     * worth seeing while it lasts (the `jobs` plugin's running background jobs). `session` is set
+     * in a session, to show only its own.
+     */
+    'item.strip': ComponentType<{
+        item: Item;
+        session?: Session;
+    }>;
     /** A section beside the main page, before its Details (Tickets: "Built from this spec"). */
     'page.aside': {
         title: string;
         Component: ComponentType;
     };
-    /** The bench's tickets provider (the `tickets` capability). The first one on wins. */
-    tickets: TicketsProvider;
     /** A row in Details → Artifacts, or null when this project has nothing to show there. */
     'item.artifactRow': (p: ItemView) => ArtifactRow | null;
     /** Pages of the bench's own, listed in its menu. */
@@ -250,6 +260,10 @@ export interface SlotTypes {
      * bench, and not on the phone. Build it from `railItem`, `RailMark` and `RailLabel`.
      */
     'app.rail': ComponentType;
+    /** Additional search provider integrated into ⌘K Quick & Deep search. */
+    'app.search': AppSearchProvider;
+    /** A row pinned on Home right beneath Manager (e.g. Supervisor). Not tied to a bench. */
+    'home.row': HomeRow;
     /** How documents of a format show (Slides). The first plugin on for the bench wins. */
     'page.format': PageFormat;
     /** Rows (dt/dd pairs) in the page's meta list. */
@@ -343,6 +357,11 @@ export type MessageRenderer = (p: {
 export interface SurfaceTypes {
     /** Home: the Manager, what needs you, and updates. */
     home: Record<never, never>;
+    /**
+     * The Manager's screen, on Home. A Manager replacement (the `manager` capability) fills it
+     * for the people it's installed for (ENG-11511).
+     */
+    manager: Record<never, never>;
     /** The project's Chat tab. */
     'project.chat': Record<never, never>;
 }
@@ -351,7 +370,7 @@ export type SurfaceName = keyof SurfaceTypes;
 export declare const APP_SURFACES: readonly SurfaceName[];
 /** Which plugins a bench has on: its own settings, else its pack's. */
 export type PluginScope = {
-    bench?: Pick<Bench, 'id' | 'plugins'> | null;
+    bench?: Pick<Bench, 'id' | 'plugins' | 'tickets'> | null;
     pack: Pick<Pack, 'plugins'>;
 };
 /** A plugin: its identity and what it adds. Built-in plugins are compiled into the app. */
@@ -394,6 +413,11 @@ export type PluginDef = {
     surfaces?: {
         [K in SurfaceName]?: ComponentType<SurfaceTypes[K]>;
     };
+    /**
+     * A harness plugin's look in the app (needs `provides:harness`). Its harnesses are what its
+     * manifest declares; the app makes its `harness` slot entry from both.
+     */
+    harness?: HarnessUi;
     /**
      * Fields it adds to items, like a pack's (docs/bench-fields.md). Made on a bench, by key, once
      * the plugin is on there; hidden everywhere while it's off, values kept.

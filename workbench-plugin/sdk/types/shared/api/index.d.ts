@@ -14,14 +14,14 @@ import type { PluginsApi } from './plugins';
 import type { ItemsApi } from './items';
 import type { PagesApi } from './pages';
 import type { SessionsApi } from './sessions';
-import type { TasksApi } from './tasks';
+import type { TicketsApi } from './tickets';
 import type { InboxApi } from './inbox';
 import type { NoticesApi } from './notices';
 import type { EventsApi } from './events';
-import type { ReviewsApi } from './reviews';
-import type { SchedulesApi } from './schedules';
+import type { PersonasApi } from './personas';
 import type { RunnersApi } from './runners';
 import type { FilesApi } from './files';
+import type { SearchApi } from './search';
 import type { TranscriptsApi } from './transcripts';
 export type Api = {
     auth: AuthApi;
@@ -35,14 +35,16 @@ export type Api = {
     items: ItemsApi;
     pages: PagesApi;
     sessions: SessionsApi;
-    tasks: TasksApi;
+    /** Tickets, through the bench's tickets provider (the `tickets` capability). */
+    tickets: TicketsApi;
     inbox: InboxApi;
     notices: NoticesApi;
     events: EventsApi;
-    reviews: ReviewsApi;
-    schedules: SchedulesApi;
+    /** Who agents work or review as (specialists), from plugins. */
+    personas: PersonasApi;
     runners: RunnersApi;
     files: FilesApi;
+    search: SearchApi;
     /** Agent transcripts on the server. */
     transcripts: TranscriptsApi;
 };
@@ -55,13 +57,13 @@ export type * from './plugins';
 export type * from './items';
 export type * from './pages';
 export type * from './sessions';
-export type * from './tasks';
+export type * from './tickets';
 export type * from './inbox';
 export type * from './notices';
 export type * from './events';
-export type * from './reviews';
-export type * from './schedules';
+export type * from './personas';
 export type * from './runners';
 export type * from './files';
+export type * from './search';
 export * from './transcripts';
 export type * from './types';

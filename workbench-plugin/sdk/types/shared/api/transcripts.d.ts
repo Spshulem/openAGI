@@ -73,7 +73,7 @@ export interface TranscriptsApi {
      * TranscriptGapError (resend from `expected`) or TranscriptNotWriterError. Returns the
      * server's new count.
      */
-    append(sessionId: string, fromLine: number, lines: string[]): Promise<number>;
+    append(sessionId: string, fromLine: number, lines: string[], harness?: string): Promise<number>;
     /** The session's side files. */
     listFiles(sessionId: string): Promise<TranscriptSideFile[]>;
     getFile(sessionId: string, path: string): Promise<Uint8Array>;

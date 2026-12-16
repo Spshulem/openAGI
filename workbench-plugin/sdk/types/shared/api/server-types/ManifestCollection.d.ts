@@ -1,3 +1,4 @@
+import type { CollectionEdit } from "./CollectionEdit";
 import type { CollectionScope } from "./CollectionScope";
 /**
  * One collection a plugin declares, normalized: every field is filled in.
@@ -26,4 +27,8 @@ export type ManifestCollection = {
      * Other plugins may read it, with `data.plugin:<id>.<collection>.read`.
      */
     export: boolean;
+    /**
+     * Who may change and delete its rows: `members` (left out) or `creator`.
+     */
+    edit?: CollectionEdit;
 };

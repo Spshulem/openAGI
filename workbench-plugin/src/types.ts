@@ -118,4 +118,16 @@ export type OpenAGIConnection = {
   url: string;
   token: string;
   pollIntervalSec: number;
+  enabled: boolean;
+};
+
+export type OpenAGISearchHit = {
+  id: string;
+  kind: string;
+  title: string;
+  subtitle?: string | null;
+  snippet?: string | null;
+  path: string;
+  badge?: string | null;
+  updatedAt?: string | null;
 };

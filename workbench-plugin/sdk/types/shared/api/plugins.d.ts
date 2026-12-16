@@ -33,7 +33,14 @@ import type { ConvertedResult } from './server-types/ConvertedResult';
 import type { ConvertedRow } from './server-types/ConvertedRow';
 import type { UpdateConversion } from './server-types/UpdateConversion';
 import type { RollbackPreview } from './server-types/RollbackPreview';
-export type { RollbackPreview, CollectionConversion, ConversionPage, ConversionRow, ConvertedResult, ConvertedRow, UpdateConversion, BundleDetail, BundleRelease, InstallUpdate, OfferedVersion, PluginSource, SourceRelease, SourceTagStyle, UpdatePreview, UpdateReason, CollectionScope, InstallData, PluginStorage, PluginStorageList, StoragePolicy, FieldFilter, KvEntry, PluginFile, PluginRecord, RecordPage, InstallMode, InstallTarget, InstallTargets, PluginBundle, PluginInstall, PluginManifest, PluginRequestBody, PluginRequestSent, UploadedBundle };
+import type { PluginRuntimeInfo } from './server-types/PluginRuntimeInfo';
+import type { PluginLogLine } from './server-types/PluginLogLine';
+import type { ServerCodeStatus } from './server-types/ServerCodeStatus';
+import type { ServerCodeState } from './server-types/ServerCodeState';
+import type { PluginRunnerStatus } from './server-types/PluginRunnerStatus';
+import type { ManagerProvider } from './server-types/ManagerProvider';
+import type { MyManager } from './server-types/MyManager';
+export type { ManagerProvider, MyManager, PluginRuntimeInfo, PluginLogLine, ServerCodeStatus, ServerCodeState, PluginRunnerStatus, RollbackPreview, CollectionConversion, ConversionPage, ConversionRow, ConvertedResult, ConvertedRow, UpdateConversion, BundleDetail, BundleRelease, InstallUpdate, OfferedVersion, PluginSource, SourceRelease, SourceTagStyle, UpdatePreview, UpdateReason, CollectionScope, InstallData, PluginStorage, PluginStorageList, StoragePolicy, FieldFilter, KvEntry, PluginFile, PluginRecord, RecordPage, InstallMode, InstallTarget, InstallTargets, PluginBundle, PluginInstall, PluginManifest, PluginRequestBody, PluginRequestSent, UploadedBundle };
 /** What `updateInstall` needs. */
 export type UpdateInstallArgs = {
     /** A version newer than the install's. */
@@ -248,6 +255,14 @@ export interface PluginsApi {
         deleteData?: boolean;
     }): Promise<void>;
     /**
+     * Where an install's runner code (ENG-11510) runs now (`GET /plugins/installs/{id}/runner-status`): one
+     * row per project, runner and person, with whether it's in a sandbox (`sandbox: 'none'` is
+     * unsandboxed, on the runner's machine) and its state.
+     */
+    runnerStatus(installId: string): Promise<PluginRunnerStatus[]>;
+    /** Your current Manager provider (`GET /me/manager`): plugin replacing Manager, or null. */
+    myManager(): Promise<MyManager>;
+    /**
      * Your own choice for an install for everyone (`PUT /plugins/installs/{id}/mine`): `true`
      * turns an Available one on for you, `false` turns a Default one off, `null` clears your
      * choice (Available is then off for you, Default on). Returns the install with `mine` set.
@@ -255,6 +270,16 @@ export interface PluginsApi {
      * you can't see it, and 403 for `true` while sideloading is off.
      */
     setMine(installId: string, enabled: boolean | null): Promise<PluginInstall>;
+    /**
+     * Turn an all-benches install off on one bench, or back on (`PUT
+     * /plugins/installs/{id}/benches/{bench_id}`, ENG-11551): it stops reaching that bench, for
+     * everyone there; other benches keep it. Its own switch (`changeInstall`) stays the workspace
+     * admins'. Returns the install with `off_benches` updated. Throws 400 for an install on another
+     * target, a Required one switched off, or the bench's last harness; 403 unless you're the
+     * bench's admin or a workspace admin (or for `true` while sideloading is off); 404 when you
+     * can't see the bench.
+     */
+    setBenchInstall(installId: string, benchId: string, enabled: boolean): Promise<PluginInstall>;
     /**
      * Suggest to admins: ask the admins who can install on a target to do it. Each gets an
      * `approval` inbox entry whose body is a `PluginRequestBody`. Throws 400 when you could
@@ -348,6 +373,21 @@ export interface PluginsApi {
     files: PluginFilesApi;
     /** What plugins store, and their limits (ENG-11482). */
     storage: PluginStorageApi;
+    /** Plugins' server code: its state, logs and secrets (ENG-11509). */
+    runtime: PluginRuntimeApi;
+}
+/**
+ * An install's server code (docs/plugins/authoring.md, "Server code"), for the install's admins:
+ * the people who may change it. Each throws 403 for others and 404 when you can't see it.
+ */
+export interface PluginRuntimeApi {
+    /** Its state, recent log lines (newest first, `limit` 1–500, 100 by default), webhook URL and secret names. */
+    info(installId: string, limit?: number): Promise<PluginRuntimeInfo>;
+    /** Stop its server code and start it again. */
+    restart(installId: string): Promise<void>;
+    /** Set a secret its code reads with `wb.secrets.get(name)`. Needs the `server.secrets` scope. */
+    setSecret(installId: string, name: string, value: string): Promise<void>;
+    deleteSecret(installId: string, name: string): Promise<void>;
 }
 /**
  * What plugins store and their limits (docs/plugin-system.md, "Limits"). Each plugin has a row

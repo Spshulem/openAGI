@@ -15,6 +15,12 @@ export declare const EVENTS: {
     readonly itemFieldsChanged: "item.fields_changed";
     /** An agent session started on an item. Payload: `{}`. */
     readonly sessionCreated: "session.created";
+    /**
+     * An item session's turn ended: its status left working or waiting. Not stored; plugins' server
+     * code and the bench's orchestration provider hear it. Payload: `{status, agent, title, owner_id,
+     * lead, spawned_by, reply}`.
+     */
+    readonly sessionTurnFinished: "session.turn_finished";
     /** Work on a task started (a session took it, or the lead started builders). Stage rules only. */
     readonly taskStarted: "task.started";
     /** A task was marked done. */

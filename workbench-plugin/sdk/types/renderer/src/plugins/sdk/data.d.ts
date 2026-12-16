@@ -8,8 +8,13 @@ import type { Api } from '../../../../shared/api';
 export { useMe } from '../../lib/auth';
 /** Everyone in the workspace, by id. */
 export { useProfiles as usePeople } from '../../lib/queries';
-/** A project's members, and the workspace's specialists (Dex, Tess…). */
-export { useItemMembers as useProjectMembers, useSpecialists } from '../../lib/queries';
+/** A project's members. */
+export { useItemMembers as useProjectMembers } from '../../lib/queries';
+/**
+ * Who agents work or review as (Dex, Tess…), from the plugin that keeps them (Review team).
+ * `useSpecialists` is the same, by its old name.
+ */
+export { usePersonas, usePersonas as useSpecialists } from '../../lib/queries';
 /** A bench's projects. */
 export { useItems } from '../../lib/queries';
 /** The open project: its bench, pack, item, artifacts, sessions, people and base path. */

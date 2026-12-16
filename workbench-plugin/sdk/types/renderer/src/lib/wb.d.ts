@@ -1,5 +1,5 @@
 /** Non-component pieces of the design language: status vocabulary, agent kinds, derived state. */
-import type { Task, TaskStatus } from '../../../shared/types';
+import type { TicketStatus } from '../../../shared/types';
 export type WbStatus = 'needs' | 'working' | 'blocked' | 'idle' | 'done';
 export declare const STATUS_LABEL: Record<WbStatus, string>;
 export type PipState = 'done' | 'failing' | 'doing' | 'todo';
@@ -24,10 +24,12 @@ export declare const SIDEBAR_WIDTH = "w-[300px]";
 /** The same width in px, for the medium-width sidebar drawer. */
 export declare const SIDEBAR_PX = 300;
 /** A project's tickets as pips. Review counts as in progress; "failing" needs a failing signal. */
-export declare function ticketPips(tasks: Pick<Task, 'status'>[]): PipState[];
+export declare function ticketPips(tickets: {
+    status: string;
+}[]): PipState[];
 /** A ticket's statuses, in the order the Tickets tab lists them. */
 export declare const TICKET_STATUSES: {
-    id: TaskStatus;
+    id: TicketStatus;
     label: string;
     sq: WbStatus;
 }[];

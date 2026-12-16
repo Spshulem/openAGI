@@ -7,12 +7,12 @@ import type { Artifact } from '../../../shared/types';
 import type { ArtifactDetails, MessageRenderer, PluginScope } from './sdk/types';
 export { useSlot, useStartGates, usePlugins, Surface } from './react';
 export { slotValues, slotEntries, pluginEnabled, pluginIdEnabled, pluginFields, pluginReach, type SlotEntry } from './registry';
-export { useTickets, useTicketStatuses, useTicketsProvider } from './tickets';
+export { ticketsProvider } from './tickets';
 export type { LoadState, OfferedTheme, SideloadedPlugin } from './sideload/store';
 export type { PluginTheme } from './sideload/themes';
 export type { PluginReach } from './registry';
-export { DEFAULT_HARNESS, harnessAllowed, harnessEntry, harnessLabel, harnessPlugin, harnessPluginsOn, pickerOptions, transcriptReader, type HarnessOption } from './harnesses';
-export type { AppPage, ArtifactRow, BenchPage, HarnessEntry, ItemSectionProps, ItemView, NewItemSettings, PageFormat, PluginDef, PluginScope, ProjectTab, SessionLine, SlotTypes, StartGate, Ticket, TicketChange, TicketStatus, TicketsProvider } from './sdk/types';
+export { DEFAULT_HARNESS, harnessAllowed, harnessEntry, harnessLabel, harnessEntryOf, harnessPlugin, harnessPluginsOn, pickerOptions, transcriptReader, type HarnessOption } from './harnesses';
+export type { AppPage, ArtifactRow, BenchPage, HarnessEntry, HarnessUi, ItemSectionProps, ItemView, NewItemSettings, PageFormat, PluginDef, PluginScope, ProjectTab, SessionLine, SlotTypes, StartGate, Ticket, TicketActivity, TicketStatus } from './sdk/types';
 /** The icon for an artifact kind: the core's, a plugin's, or a plain document. */
 export declare function artifactIcon(kind: string): LucideIcon;
 /** A plugin's detail view for an artifact kind, if it has one. */

@@ -132,7 +132,7 @@ export interface SessionsApi {
     /** An agent's messages in a session after `since`, newest first, at most 40 (its live steps). */
     listAgentStepsSince(sessionId: string, since: string): Promise<Message[]>;
     /** Send a text message from a person (undelivered, so a runner picks it up); returns the new row. */
-    sendUserMessage(sessionId: string, authorId: string, text: string): Promise<Message>;
+    sendUserMessage(sessionId: string, authorId: string, text: string, meta?: Record<string, unknown>): Promise<Message>;
     /**
      * Runs of these schedules, newest first, at most 100; only id, status, created_at,
      * updated_at and schedule_id.
@@ -140,6 +140,11 @@ export interface SessionsApi {
     listScheduleRuns(scheduleIds: string[]): Promise<Pick<Session, 'id' | 'status' | 'created_at' | 'updated_at' | 'schedule_id'>[]>;
     /** Wake a session's agent with a text (rpc wake_session). */
     wake(sessionId: string, text: string): Promise<void>;
+    /**
+     * Stop the running turn (the owner only), on whichever runner runs it. Throws when nothing
+     * runs or no runner is online to stop it.
+     */
+    interrupt(sessionId: string): Promise<void>;
     /** Only a session's id and specialist. Throws when not found. */
     getSpecialistId(id: string): Promise<Pick<Session, 'id' | 'specialist_id'>>;
     /** Only a session's title and files. Throws when not found. */
@@ -199,4 +204,19 @@ export interface SessionsApi {
     listRecentMessageBodies(sessionId: string, limit: number): Promise<Pick<Message, 'author_type' | 'kind' | 'body'>[]>;
     /** The body of the agent's last text message in a session; null when it has none. */
     lastAgentReply(sessionId: string): Promise<Message['body'] | null>;
+    /** Attach an imported or switched harness session id, harness, and model to a session. */
+    setHarnessSession(id: string, patch: {
+        harness?: string;
+        model?: string | null;
+        harness_session_id?: string | null;
+    }): Promise<void>;
+    /**
+     * Seed historical conversation turns into an imported session (`delivered: true` so the runner
+     * never re-triggers turns for past user messages).
+     */
+    seedHistoryMessages(sessionId: string, messages: {
+        author_type: 'user' | 'agent' | 'system';
+        author_id: string | null;
+        text: string;
+    }[]): Promise<void>;
 }

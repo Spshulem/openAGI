@@ -79,27 +79,22 @@ export type Pack = {
      */
     docs?: DocDef[];
     /**
-     * Built-in plugins a bench from this pack uses unless it switches them off, by id ("git").
-     * Whether one is on for a bench: `pluginEnabled` (shared/plugins).
+     * Built-in plugins a bench from this pack uses unless it switches them off, by id. Whether
+     * one is on for a bench: `pluginEnabled` (shared/plugins). Also the starter plugins its new
+     * benches get (`install: "pack_benches"` in server/starter-plugins.json): `git` on Build and
+     * Support (ENG-11533).
      */
     plugins: string[];
-    /** Git settings when the pack uses the git provider. */
+    /** Git settings for benches whose workspace is git: new items' branch prefix. */
     git?: {
         branchPrefix: string;
     };
     agents: AgentDef[];
-    /**
-     * Reviews the team expects before work is done: which specialist reviews what. Agents are told
-     * the rule, and reminded once at the end of a turn that changed work without asking.
-     */
-    reviews?: {
-        specialist: string;
-        when: string;
-    }[];
     defaultAgent: string;
     /**
      * Who works on every new item: a lead agent (started with the item; it opens the channel with
-     * its questions and owns the outcome) and the specialists who join for reviews.
+     * its questions and owns the outcome) and the specialists who join it (Review team's personas,
+     * by name). Which specialist reviews what is Review team's (ENG-11513).
      */
     team?: {
         lead: string;

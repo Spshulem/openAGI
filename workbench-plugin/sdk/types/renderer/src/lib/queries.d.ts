@@ -1,5 +1,5 @@
 import { type UseMutationResult, type UseQueryResult } from '@tanstack/react-query';
-import type { AgentRole, Bench, Item, Specialist } from '../../../shared/types';
+import type { AgentRole, Bench, Item } from '../../../shared/types';
 import { VersionConflict } from '../../../shared/api/pages';
 import type { Notification } from '../../../shared/api';
 import type { BenchChange } from '../../../shared/api/benches';
@@ -226,8 +226,6 @@ export declare function useAddMember(): UseMutationResult<void, Error, {
 export declare function useBenchSessions(itemIds: string[]): UseQueryResult<import("../../../shared/api").SessionSummary[], Error>;
 export declare function useArtifacts(itemId: string | undefined): UseQueryResult<import("../../../shared/types").Artifact[], Error>;
 export declare function useSessions(itemId: string | undefined): UseQueryResult<import("../../../shared/types").Session[], Error>;
-/** An item's background jobs: the running ones and the last day's finished ones, newest first. */
-export declare function useJobs(itemId: string | undefined): UseQueryResult<import("../../../shared/types").Job[], Error>;
 /** Per project on a bench, what's unread for you across its sessions (the sidebar's badges). */
 export declare function useBenchUnread(benchId: string | undefined): UseQueryResult<import("../../../shared/api").ItemUnread[], Error>;
 export declare function useMarkSessionRead(): UseMutationResult<void, Error, string, unknown>;
@@ -329,11 +327,13 @@ export declare function useBlockNotes(artifactId: string | undefined): UseQueryR
 /** FYI notifications: replies in threads you're in. Newest first. */
 export declare function useNotifications(): UseQueryResult<Notification[], Error>;
 export declare function useMarkRead(): UseMutationResult<void, Error, string[], unknown>;
-export declare function useSpecialists(): UseQueryResult<Specialist[], Error>;
-export declare function useSaveSpecialist(): UseMutationResult<string, Error, Partial<Specialist>, unknown>;
-export declare function useDeleteSpecialist(): UseMutationResult<void, Error, string, unknown>;
-/** The item's review loops, newest first. */
-export declare function useReviews(itemId: string | undefined): UseQueryResult<import("../../../shared/types").Review[], Error>;
+/** Who provides the signed-in person's Manager (`GET /me/manager`): a plugin, or null for core. */
+export declare function useMyManager(): UseQueryResult<import("../../../shared/api").MyManager, Error>;
+/**
+ * Who agents work or review as (Dex, Tess…): the personas plugins keep (Review team's
+ * specialists), oldest first. Empty when no plugin keeps any.
+ */
+export declare function usePersonas(): UseQueryResult<import("../../../shared/types").Persona[], Error>;
 /** Whether I may change a bench's settings: a bench admin there, or a workspace admin. */
 export declare function useCanManageBench(benchId: string | undefined): boolean;
 /** Switch a built-in plugin on or off for a bench, or reset it to the pack's default. */

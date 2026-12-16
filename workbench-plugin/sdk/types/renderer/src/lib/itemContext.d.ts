@@ -8,6 +8,8 @@ export type ItemContext = {
     item: Item;
     artifacts: Artifact[];
     sessions: Session[];
+    /** Whether `artifacts` and `sessions` have loaded (until then they're empty). */
+    loaded: boolean;
     people: Map<string, Profile>;
     basePath: string;
     lastSeenAt: string | null;

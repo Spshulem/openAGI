@@ -13,7 +13,7 @@ import { type AgentChoice } from '../../lib/harness';
  */
 /** Start from a ticket (claimed, linked, briefed) and/or on a document other than the main page. */
 export type StartOpts = {
-    ticket?: Ticket;
+    ticket?: Pick<Ticket, 'id' | 'title'>;
     target?: Artifact;
     /** The harness and model to run it on; left out, your default (else the bench's). */
     agent?: AgentChoice;

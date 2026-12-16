@@ -1,11 +1,11 @@
-import type { SlotEntry } from './registry';
-import type { PluginScope, Ticket, TicketStatus } from './sdk/types';
-/** The bench's tickets provider, or undefined when tickets are off there (or it's loading). */
-export declare function useTicketsProvider(scope: PluginScope | null | undefined): SlotEntry<'tickets'> | undefined;
-/** A project's tickets from the bench's provider; none when tickets are off. */
-export declare function useTickets(scope: PluginScope | null | undefined, itemId: string | undefined): Ticket[];
-/** Every ticket's status on these projects, from the bench's provider; none when tickets are off. */
-export declare function useTicketStatuses(scope: PluginScope | null | undefined, itemIds: string[]): {
-    itemId: string;
-    status: TicketStatus;
-}[];
+/**
+ * The `tickets` capability in the app (docs/plugin-system.md, "The tickets capability"): a bench
+ * has tickets when a plugin provides them there (`Bench.tickets`: the `tickets` plugin, or one
+ * standing in for it), and the server hands each call to that plugin. Core screens (the session
+ * header, the bench sidebar, starting a session on a ticket) read tickets with `useTickets` and
+ * `useTicketStatuses` (`@/lib/tickets`) and `api.tickets`, never a provider's own data, so a bench
+ * without a provider shows none and Linear could stand in.
+ */
+import type { PluginScope } from './sdk/types';
+/** The plugin providing the bench's tickets, or null when it has none (or it's loading). */
+export declare function ticketsProvider(scope: PluginScope | null | undefined): string | null;

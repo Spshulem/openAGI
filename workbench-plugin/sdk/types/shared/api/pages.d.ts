@@ -139,18 +139,12 @@ export interface PagesApi {
     addArtifact(row: AgentArtifactRow): Promise<string>;
     /** Save a new version of an asset: its body, version, meta and who changed it. */
     updateAsset(id: string, patch: Pick<Artifact, 'body_md' | 'version' | 'meta' | 'updated_by' | 'updated_via_session' | 'updated_at'>): Promise<void>;
-    /** An item's PR artifact (kind 'git.pr'), only item_id and url. Throws unless there's exactly one. */
-    getPrArtifact(itemId: string): Promise<Pick<Artifact, 'item_id' | 'url'>>;
     /** A saved HTML artifact's (kind 'asset') body; null when there's no such asset. */
     getAssetBody(id: string): Promise<string | null>;
     /** An item's saved assets, links and files (only title, meta, status, kind, url), unordered. */
     listSaved(itemId: string): Promise<Pick<Artifact, 'title' | 'meta' | 'status' | 'kind' | 'url'>[]>;
     /** An item's main page (is_main), every column. Throws when it has none. */
     getMain(itemId: string): Promise<Artifact>;
-    /** The url of an item's PR artifact (kind 'git.pr'); null when it has none. */
-    prUrl(itemId: string): Promise<string | null>;
-    /** Every PR artifact (kind 'git.pr') that has a url: only item_id, url and meta. */
-    listPrs(): Promise<Pick<Artifact, 'item_id' | 'url' | 'meta'>[]>;
     /** The item ids of link artifacts whose meta.external_ref is `ref`. */
     itemIdsLinkedToRef(ref: string): Promise<string[]>;
     /** An item's main page (is_main): only its id and version. Throws when it has none. */

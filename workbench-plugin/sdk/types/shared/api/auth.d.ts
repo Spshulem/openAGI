@@ -1,3 +1,4 @@
+import type { AuthResponse } from './server-types/AuthResponse';
 import type { Unsubscribe } from './types';
 /** A signed-in person, as the app needs it. */
 export type AuthSession = {
@@ -29,4 +30,6 @@ export interface AuthApi {
     signupStatus(): Promise<SignupStatus>;
     /** Keep refreshing the stored sign-in in the background (long-running processes). */
     startAutoRefresh(): void;
+    /** Adopt an already-authenticated session (used by embedded local-only mode). */
+    adoptSession(res: AuthResponse): AuthSession;
 }
