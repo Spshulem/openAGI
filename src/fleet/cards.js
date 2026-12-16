@@ -379,9 +379,9 @@ const RETRIED_ERROR_KINDS = new Set(["overloaded", "network"]);
 // owner had to choose a product or release outcome. The explicit-action guard
 // below keeps genuine owner gates (refunds, deployment, credentials, host
 // selection, and external sends) visible.
-const AGENT_RECOVERY_ACTION_RE = /\b(?:repair|fix|retry|re-?run|resume|restart|reconnect|reconcile|diagnos(?:e|is)|investigate|audit|verify|rebuild|rebase|recover|unblock|switch|fallback|continue)\b/i;
+const AGENT_RECOVERY_ACTION_RE = /\b(?:repair|fix|retry|re-?run|resume|restart|reconnect|reconcile|diagnos(?:e|is)|investigate|audit|verify|rebuild|rebase|recover|unblock|switch|fallback|continue|check(?:ing)?|pick(?:ing)?\s+up)\b/i;
 const AGENT_RECOVERY_FAILURE_RE = /\b(?:broken|failed|failure|error|failing|unavailable|unknown provider|model_not_found|unsupported model|timed out|timeout|overloaded|capacity|crash(?:ed)?|stalled|blocked|denied|permission denied|sandbox|bubblewrap|shell|terminal|workspace|provider|model|proxy|load balancer|ci|environment|network|api)\b/i;
-const OWNER_RECOVERY_GATE_RE = /\b(?:refund|reimburse|chargeback|credential|password|api[- ]?key|secret|token|sign[ -]?in|log[ -]?in|sso|oauth|2fa|two[- ]?factor|passkey|customer|external|production|prod(?:uction)?|deploy(?:ment)?|release|publish|submit|send|spend|budget|billing|delete|destroy|choose\s+(?:a|an|the|which)|which\s+(?:host|machine|device|provider|model|option|approach)|approved\s+(?:build\s+)?host|qa\s+host)\b/i;
+const OWNER_RECOVERY_GATE_RE = /\b(?:credentials?|password|api[- ]?key|secret|token|refund|reimburse|chargeback|sign[ -]?in|log[ -]?in|sso|oauth|2fa|two[- ]?factor|passkey|customer|external|production|prod(?:uction)?|deploy(?:ment)?|release|publish|submit|send|spend|budget|billing|delete|destroy|choose\s+(?:a|an|the|which)|which\s+(?:host|machine|device|provider|model|option|approach)|approved\s+(?:build\s+)?host|qa\s+host)\b/i;
 
 function hasAutomaticRecoveryPath(question) {
   if (!question) return false;
@@ -431,11 +431,25 @@ export function isRoutineRecovery(question, { kind = question?.kind ?? null } = 
   if (kind === "ci_failed") return !hasFollowupChoice(question);
   if (isAgentOwnedRecovery(question, { kind })) return true;
   if (question.kind === "session-error") {
+    const text = [question.title, question.body, question.askContext, question.originalMessage].filter(Boolean).join("\n");
     const error = classifyErrorText([question.body, question.askContext].filter(Boolean).join("\n"));
     if (RETRIED_ERROR_KINDS.has(error?.kind)) return true;
     // Model/provider failures are agent-owned only when a supported fallback
     // or retry route is recorded. A bare auth/login failure remains visible.
-    if (["model-limit", "provider-auth"].includes(error?.kind)) return hasAutomaticRecoveryPath(question);
+    if (["model-limit", "overloaded", "network", "provider-auth"].includes(error?.kind)) {
+      return hasAutomaticRecoveryPath(question)
+        && (!OWNER_RECOVERY_GATE_RE.test(text) || /\b(?:switch\s+(?:model|provider|to\s+fast)|try\s+another\s+provider)\b/i.test(text));
+    }
+    // Some Paseo adapters report a generic `session-error` after the agent
+    // had already produced a concrete continuation (for example, “I’ll
+    // resume the verification…”). Those turns have the same safe retry and
+    // failover controls as a typed provider error, but the old classifier
+    // left them in Needs You forever. Keep real credential, production,
+    // external-send, and approval gates visible while treating an explicit
+    // recovery continuation as supervisor-owned.
+    if (hasAutomaticRecoveryPath(question)
+      && !OWNER_RECOVERY_GATE_RE.test(text)
+      && AGENT_RECOVERY_ACTION_RE.test(text)) return true;
   }
   return false;
 }

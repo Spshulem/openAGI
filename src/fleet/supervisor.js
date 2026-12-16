@@ -19274,6 +19274,8 @@ Command preview: ${card.command ?? "(not supplied)"}`,
         // and facts, or the judge's), what the owner's Push now sends.
         decision: decision ? { action: decision.action, playbook: decision.playbook, reason: clampText(decision.reason, 160), notBefore: decision.notBefore ?? null, message: SENDING.has(decision.action) && decision.message ? clampText(decision.message, 500) : null } : null,
         lastAgentAt: thread.lastAgentAt ?? null,
+        ...(thread.meta?.turnStartedAt ? { runningSince: thread.meta.turnStartedAt } : {}),
+        ...(thread.meta?.lastTool ? { lastTool: String(thread.meta.lastTool) } : {}),
         lastOwnerAt: ownerSpokeAt(thread),
         lastOwnerBy: ownerAttribution(thread),
         // When the supervisor itself last wrote there (a time, no text), so

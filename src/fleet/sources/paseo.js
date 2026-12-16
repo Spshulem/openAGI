@@ -683,7 +683,7 @@ function detectInterruptedTurn(agent, entries) {
   return lastInterrupt;
 }
 
-export function paseoThread(agent, serverId, entries = [], historyKnown = true, { planArtifactPath = null, workspaceMeta = null, sleepingActive = false, silentStuck = false, lastProgressAt = null, historyError = null, interruptedTurn: precomputedInterruptedTurn = null } = {}) {
+export function paseoThread(agent, serverId, entries = [], historyKnown = true, { planArtifactPath = null, workspaceMeta = null, sleepingActive = false, silentStuck = false, lastProgressAt = null, historyError = null, interruptedTurn: precomputedInterruptedTurn = null, lastToolName = null } = {}) {
   const messages = entries.filter(e => ["user_message", "assistant_message"].includes(e.item?.type));
   const users = messages.filter(e => e.item.type === "user_message" && !scheduledRunLabel(e.item.text) && !INTERRUPTED_USER_RE.test(String(e.item.text ?? "").trim()));
   const owner = users.findLast(e => !e.item.text?.startsWith(SUPERVISOR_PREFIX));
@@ -800,6 +800,9 @@ export function paseoThread(agent, serverId, entries = [], historyKnown = true, 
     error: detectedError, openTasks: [], prRefs, live: null, writerLocked: false,
     meta: { serverId, workspaceId: agent.workspaceId, paseoCwd: agent.cwd, provider: agent.provider,
       model: clampText(redactSecrets(agent.model ?? ""), 100) || null,
+      ...(agent.activeTurn?.startedAt ? { turnStartedAt: agent.activeTurn.startedAt } : {}),
+      ...(agent.activeTurn?.turnId ? { activeTurnId: clampText(redactSecrets(agent.activeTurn.turnId), 120) } : {}),
+      ...(lastToolName ? { lastTool: clampText(redactSecrets(lastToolName), 100) } : {}),
       settings: {
         model: clampText(redactSecrets(agent.model ?? ""), 100) || null,
         reasoningEffort: clampText(redactSecrets(agent.effectiveThinkingOptionId ?? agent.thinkingOptionId ?? ""), 80) || null,
@@ -1032,8 +1035,12 @@ export function createPaseoSource({ factory, now: clock = null } = {}) {
               if (history.entries[i]?.item?.type === "user_message") { lastUserIdx = i; break; }
             }
             let planArtifactPath = null;
+            let lastToolName = null;
             for (let i = Math.max(0, lastUserIdx + 1); i < history.entries.length; i++) {
               const it = history.entries[i]?.item;
+              if (it && ["tool_call", "tool_use", "tool_result"].includes(it.type)) {
+                lastToolName = it.name ?? it.tool ?? it.detail?.name ?? it.detail?.tool ?? it.type;
+              }
               if (it?.type === "tool_call" && ["write_file", "edit_file"].includes(it.name)) {
                 const targetPath = String(it.detail?.input?.Path ?? it.detail?.input?.path ?? "");
                 if (/\/brain\/[^/]+\/[^/]+\.md$/i.test(targetPath) && !/\/scratch\//i.test(targetPath)) {
@@ -1055,7 +1062,7 @@ export function createPaseoSource({ factory, now: clock = null } = {}) {
             // Silence is measured across every fetched event (tool calls
             // included), not just the bounded message excerpts above.
             const latestEventMs = Math.max(0, ...history.entries.map(e => Date.parse(e?.timestamp ?? "") || 0));
-            cache.set(key, { attempted: Date.now(), stamp: row.agent.updatedAt, entries, planArtifactPath, latestEventMs, interruptedTurn });
+            cache.set(key, { attempted: Date.now(), stamp: row.agent.updatedAt, entries, planArtifactPath, lastToolName, latestEventMs, interruptedTurn });
             if (latestEventMs > 0) progress.set(key, { latestEventMs, fetchedAt: Date.now() });
           } catch (err) {
             if (signal.aborted) return;
@@ -1119,6 +1126,7 @@ export function createPaseoSource({ factory, now: clock = null } = {}) {
           lastProgressAt: lastProgressMs > 0 ? new Date(lastProgressMs).toISOString() : null,
           historyError: !known && history?.failedStamp === a.updatedAt ? history.lastError ?? null : null,
           interruptedTurn: known ? history?.interruptedTurn ?? null : null
+          ,lastToolName: known ? history?.lastToolName ?? null : null
         });
         row.meta.isLocalHost = Boolean(selfIsLocal && id === directory.self?.serverId);
         return row;

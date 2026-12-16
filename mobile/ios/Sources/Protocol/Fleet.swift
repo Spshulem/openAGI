@@ -383,6 +383,8 @@ public struct FleetThread: Codable, Sendable, Equatable, Identifiable {
     public var blockers: [String]
     public var pr: FleetPR?
     public var lastActivityAt: Date?
+    public var runningSince: Date?
+    public var lastTool: String?
     public var lastAgentText: String?
     public var error: FleetThreadError?
     public var live: Bool
@@ -398,6 +400,7 @@ public struct FleetThread: Codable, Sendable, Equatable, Identifiable {
     public init(key: String, kind: String? = nil, title: String? = nil, project: String? = nil, workspace: String? = nil, repo: String? = nil,
                 branch: String? = nil, agentStatus: String? = nil, state: String? = nil, health: String? = nil,
                 reason: String? = nil, blockers: [String] = [], pr: FleetPR? = nil, lastActivityAt: Date? = nil,
+                runningSince: Date? = nil, lastTool: String? = nil,
                 lastAgentText: String? = nil, error: FleetThreadError? = nil, live: Bool = false,
                 decision: FleetDecision? = nil, nextCheckAt: Date? = nil, watchdog: FleetWatchdog? = nil,
                 actorLabel: String? = nil, subchannel: String? = nil, labels: [String] = []) {
@@ -415,6 +418,8 @@ public struct FleetThread: Codable, Sendable, Equatable, Identifiable {
         self.blockers = blockers
         self.pr = pr
         self.lastActivityAt = lastActivityAt
+        self.runningSince = runningSince
+        self.lastTool = lastTool
         self.lastAgentText = lastAgentText
         self.error = error
         self.live = live
@@ -428,7 +433,7 @@ public struct FleetThread: Codable, Sendable, Equatable, Identifiable {
 
     private enum CodingKeys: String, CodingKey {
         case key, kind, title, project, workspace, repo, branch, agentStatus, state, health, reason, blockers, pr
-        case lastActivityAt, lastAgentText, error, live, decision
+        case lastActivityAt, runningSince, lastTool, lastAgentText, error, live, decision
         case nextCheckAt, watchdog, actorLabel, subchannel, labels
     }
 
@@ -448,6 +453,8 @@ public struct FleetThread: Codable, Sendable, Equatable, Identifiable {
         blockers = c.lenientList(String.self, .blockers)
         pr = c.lenient(FleetPR.self, .pr)
         lastActivityAt = c.lenient(Date.self, .lastActivityAt)
+        runningSince = c.lenient(Date.self, .runningSince)
+        lastTool = c.lenient(String.self, .lastTool)
         lastAgentText = c.lenient(String.self, .lastAgentText)
         error = c.lenient(FleetThreadError.self, .error)
         live = c.lenient(Bool.self, .live) ?? false

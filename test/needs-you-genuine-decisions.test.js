@@ -151,6 +151,23 @@ test("ordinary recovery asks stay agent-owned while genuine owner gates remain i
   }), true, "permission prompts remain visible");
 });
 
+test("generic session errors with a concrete safe continuation do not become owner blocks", () => {
+  assert.equal(needsOwnerDecision({
+    status: "open", kind: "session-error",
+    title: "Bob unified chat: session hit an error",
+    body: "I’ll pick up the verification and check whether the Canvas changes already shipped through a later PR.",
+    options: ["Switch model", "Try another provider", "Retry", "Got it"],
+    meta: { errorKind: "session-error", failedModel: "gpt-6.3-astra" }
+  }), false);
+  assert.equal(needsOwnerDecision({
+    status: "open", kind: "session-error",
+    title: "Session hit an error",
+    body: "The session needs your credentials before it can continue.",
+    options: ["Switch model", "Try another provider", "Retry", "Got it"],
+    meta: { errorKind: "session-error" }
+  }), true);
+});
+
 test("the count, the questions and the cards agree: only genuine decisions count", async (t) => {
   const { supervisor } = fixture(t);
   const seeded = seed(supervisor.store);

@@ -318,6 +318,7 @@ struct FleetConversationView: View {
         let _ = accentPalette
         VStack(spacing: 0) {
             workspaceAgentTabStrip
+            liveSessionStatusStrip
             ScrollViewReader { proxy in
                 ZStack(alignment: .top) {
                     ScrollView {
@@ -557,6 +558,52 @@ struct FleetConversationView: View {
         .background(Theme.surfaceFill, in: Capsule())
         .overlay(Capsule().strokeBorder(Theme.edge, lineWidth: Theme.hairlineWidth))
         .accessibilityIdentifier("conversation-updating-pill")
+    }
+
+    private var liveSessionStatusStrip: some View {
+        let status = (activeThread.agentStatus ?? activeThread.state ?? "unknown").lowercased()
+        let running = ["running", "initializing", "waiting"].contains(status)
+        let waiting = status == "waiting" || activeThread.state == "needs-human"
+        let label = running ? (waiting ? "Waiting" : "Running") : status.replacingOccurrences(of: "-", with: " ").capitalized
+        let color = running ? (waiting ? Theme.caution : Theme.live) : (status == "error" || status == "stalled" ? Theme.alert : Theme.muted)
+        return HStack(spacing: 8) {
+            Circle()
+                .fill(color)
+                .frame(width: 7, height: 7)
+            Text(label)
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(Theme.ink)
+            if running, let since = activeThread.runningSince {
+                Text("for")
+                    .font(.caption2)
+                    .foregroundStyle(Theme.muted)
+                Text(since, style: .timer)
+                    .font(.caption2.monospacedDigit())
+                    .foregroundStyle(Theme.muted)
+            } else if let lastActivity = activeThread.lastActivityAt {
+                Text("updated")
+                    .font(.caption2)
+                    .foregroundStyle(Theme.muted)
+                Text(lastActivity, style: .relative)
+                    .font(.caption2)
+                    .foregroundStyle(Theme.muted)
+            }
+            if let lastTool = activeThread.lastTool, !lastTool.isEmpty {
+                Divider()
+                    .frame(height: 12)
+                Label("Tool: \(lastTool)", systemImage: "wrench.and.screwdriver")
+                    .font(.caption2)
+                    .foregroundStyle(Theme.muted)
+                    .lineLimit(1)
+            }
+            Spacer(minLength: 0)
+        }
+        .padding(.horizontal, Theme.gutter)
+        .padding(.vertical, 6)
+        .background(Theme.surfaceFill)
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel("Session status: \(label)\(activeThread.lastTool.map { ", last tool \($0)" } ?? "")")
+        .accessibilityIdentifier("conversation-live-status")
     }
 
     // MARK: - Message Stream
