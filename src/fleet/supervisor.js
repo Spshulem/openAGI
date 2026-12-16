@@ -10556,7 +10556,17 @@ Command preview: ${card.command ?? "(not supplied)"}`,
     if (this._indexingPromise || this.stops > 0 && !this.timer) return null;
     this._indexingPromise = (async () => {
       try {
-        const state = this.getState();
+        // Indexing is deliberately detached from the presentation path. A
+        // full getState() rebuilds every question/card and can monopolize the
+        // event loop immediately after a large scan, making even /health look
+        // dead. The index only needs the persisted snapshot plus the bounded
+        // work ledger; use those directly and let the next normal state read
+        // handle presentation cleanup.
+        await new Promise((resolve) => setImmediate(resolve));
+        const state = {
+          snapshot: this.store?.snapshot ?? null,
+          cards: this.store?.state?.cards ?? []
+        };
         const threads = this._collectIndexThreads(state);
         await this.sessionIndex.indexThreads(threads, {
           cards: state?.cards ?? [],
