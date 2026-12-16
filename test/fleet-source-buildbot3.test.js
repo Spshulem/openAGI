@@ -273,6 +273,21 @@ test("probeBuildBot3 runs one batch-mode ssh and parses it", async () => {
   assert.equal(bb3.runs.length, 17);
 });
 
+test("probeBuildBot3 runs the read-only probe locally for a local BuildBot3 daemon", async () => {
+  const calls = [];
+  const local = await probeBuildBot3(config({ bb3Host: "local" }), {
+    run: async (bin, args, options) => {
+      calls.push({ bin, args, options });
+      return { code: 0, stdout: CAPTURED_PROBE, stderr: "", timedOut: false, error: null };
+    },
+    now: NOW
+  });
+  assert.equal(local.reachable, true);
+  assert.deepEqual(calls.map((call) => call.bin), ["/bin/bash"]);
+  assert.equal(calls[0].args[0], "-lc");
+  assert.equal(calls[0].args[1], BB3_PROBE_SCRIPT);
+});
+
 test("probeBuildBot3 reports unreachable hosts without throwing", async () => {
   const refused = await probeBuildBot3(config(), {
     now: NOW,

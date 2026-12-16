@@ -280,9 +280,18 @@ export async function probeBuildBot3(config, { run = runCommand, now = Date.now(
   if (!String(config?.bb3Host ?? "").trim()) return { ...emptyBb3(now, "not configured"), reachable: null };
   let result;
   try {
-    result = await run(config.bins.ssh, [
-      "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", config.bb3Host, BB3_PROBE_SCRIPT
-    ], { timeoutMs: PROBE_TIMEOUT_MS });
+    const host = String(config.bb3Host).trim().toLowerCase();
+    if (["local", "localhost", "127.0.0.1"].includes(host)) {
+      // BuildBot3 can run the OpenAGI daemon itself. In that deployment an
+      // SSH self-hop is both unnecessary and commonly unavailable because the
+      // service has no interactive SSH key. Keep the exact same read-only
+      // probe, executed locally under the daemon account.
+      result = await run("/bin/bash", ["-lc", BB3_PROBE_SCRIPT], { timeoutMs: PROBE_TIMEOUT_MS });
+    } else {
+      result = await run(config.bins.ssh, [
+        "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", config.bb3Host, BB3_PROBE_SCRIPT
+      ], { timeoutMs: PROBE_TIMEOUT_MS });
+    }
   } catch (error) {
     return emptyBb3(now, clampText(`ssh failed: ${error?.message ?? error}`, 200));
   }
