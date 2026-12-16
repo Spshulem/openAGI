@@ -822,9 +822,16 @@ export function createFleetRoute({ supervisor, pendingActions, dataDir, actAnswe
             return fail(400, "Pass project up to 120 characters.");
           }
           if (typeof getSupervisorChatMessages === "function" || typeof supervisor.getRequests !== "function") {
-            const messages = typeof getSupervisorChatMessages === "function"
-              ? (getSupervisorChatMessages() ?? [])
-              : (typeof supervisor.getSupervisorChatMessages === "function" ? supervisor.getSupervisorChatMessages() : []);
+            // Prefer the Supervisor's canonical intake, which combines the
+            // main conversation with owner turns from every OpenAGI/Paseo
+            // coding chat. The injected main-chat reader is only the legacy
+            // fallback used by lightweight workers and tests.
+            let messages = typeof supervisor.getSupervisorChatMessages === "function"
+              ? (supervisor.getSupervisorChatMessages() ?? [])
+              : [];
+            if (!messages.length && typeof getSupervisorChatMessages === "function") {
+              messages = getSupervisorChatMessages() ?? [];
+            }
             const rawState = supervisor.getState();
             const organization = rawState?.organization
               ?? (typeof supervisor.getOrganization === "function" ? supervisor.getOrganization() : null)

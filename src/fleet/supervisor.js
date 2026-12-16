@@ -63,7 +63,7 @@ import { FleetSessionIndex, toSearchState } from "./session-index.js";
 import { DEADLINE_MARGIN_MS, UI_INPUT_LATCH, createAppController, createUiDriver, identityToken, restartMaxMs, uiIdentity } from "./ui-delivery.js";
 import { archivePaseoAgent, createPaseoSource, dedupeConsecutiveMessages, hostApi, paseoThread, providerLimitNotice, stripAgentInternalMarkup, unarchivePaseoAgent, withPaseo } from "./sources/paseo.js";
 import { deliverWorkbench, listWorkbenchThreads } from "./sources/workbench.js";
-import { cleanTranscriptMessageText, getTransferredPaseoRefs, isPaseoThreadTransferred, isSystemPreambleUserMessage, listCodingFleetThreads, recoverOwnerHistory, sanitizeConversationMessages } from "./sources/coding.js";
+import { cleanTranscriptMessageText, getTransferredPaseoRefs, isPaseoThreadTransferred, isSystemPreambleUserMessage, listCodingFleetThreads, ownerRequestText, recoverOwnerHistory, sanitizeConversationMessages } from "./sources/coding.js";
 import { syncChatFromLocalTranscript } from "../coding/importers/index.js";
 import { buildRedactedHandoffBrief } from "../coding/failover.js";
 import { verifyCodexCliStatus } from "../cli-subscription-providers.js";
@@ -118,6 +118,24 @@ const MAX_NEW_BRANCH_LOOKUPS = 48;
 const BRANCH_LOOKUP_CONCURRENCY = 6;
 const BRANCH_LOOKUP_TTL_MS = 30 * MIN;
 const START_DELAY_MS = 5_000;
+const AUTO_TRACK_OWNER_REQUEST_RE = /\b(?:fix|build|create|implement|add|remove|delete|deploy|ship|merge|send|tell|nudge|ping|rewrite|push|upload|record|submit|publish|install|start|run|update|verify|audit|investigate|check|review|make\s+sure|get\s+(?:this|it)|keep\s+(?:on|this)|follow\s+up|finish|complete)\b/i;
+const AUTO_TRACK_STATUS_ONLY_RE = /^(?:what(?:'s| is| happened)|why\b|how(?:'s| is)|where\b|when\b|is\b|are\b|did\b|do\b|does\b|can\s+you\s+explain|any\s+update|status\b|quick\s+question|what\s+do\s+you\s+need)/i;
+const AUTO_TRACK_STOP_WORDS = new Set(["this", "that", "with", "from", "have", "what", "when", "where", "which", "about", "please", "make", "sure", "into", "your", "them", "they", "their", "there", "here", "then", "than", "just", "also", "need", "needs", "want", "check", "update", "status", "still", "should", "would", "could", "after", "before", "being", "been", "were", "will", "does", "doing", "done", "over", "only", "some", "more", "most", "very", "like", "know", "found", "find", "session", "sessions", "agent", "agents", "thread", "threads", "work", "working", "thing", "things", "stuff", "right", "going", "already", "actually", "really", "maybe", "looks", "look", "show", "showing", "tell", "told", "asked", "asking", "give", "getting", "project", "projects", "issue", "issues", "change", "changes", "build", "today", "yesterday", "message", "messages", "chat", "chats", "reply", "open", "closed", "active", "latest", "current", "earlier", "request", "quick", "concrete", "progress", "retry", "follow", "through", "regarding"]);
+
+function autoTrackRequest(text) {
+  const value = String(text ?? "").replace(/\s+/g, " ").trim();
+  if (!value || AUTO_TRACK_STATUS_ONLY_RE.test(value)) return false;
+  return AUTO_TRACK_OWNER_REQUEST_RE.test(value);
+}
+
+function requestWordOverlap(a, b) {
+  const words = (value) => new Set((String(value ?? "").toLowerCase().match(/[a-z][a-z0-9_-]{3,}/g) ?? []).filter(word => !AUTO_TRACK_STOP_WORDS.has(word)));
+  const left = words(a);
+  const right = words(b);
+  let count = 0;
+  for (const word of left) if (right.has(word)) count += 1;
+  return count;
+}
 // The idle watcher: a scan starts once the owner has been away long enough
 // that its sends begin about when typing is allowed, at most once a minute,
 // and never earlier than this much idle.
@@ -1616,6 +1634,10 @@ export class FleetSupervisor {
     // repoOpenPrs: ref ("owner/repo#123") -> open PR summary from periodic repo-wide scan.
     this.repoOpenPrs = new Map();
     this._repoOpenPrsAt = new Map();
+    // Coding chats are a second owner-intake surface beside
+    // devices:supervisor:main. Cache their normalized messages by lastSeq so
+    // every fleet tick can reconcile them without rereading unchanged logs.
+    this._codingOwnerMessagesCache = new Map();
   }
 
   now() {
@@ -10561,16 +10583,202 @@ Command preview: ${card.command ?? "(not supplied)"}`,
   }
 
   getSupervisorChatMessages() {
+    let main = [];
     if (typeof this.deps?.getSupervisorChatMessages === "function") {
-      try { return this.deps.getSupervisorChatMessages() ?? []; } catch { return []; }
+      try { main = this.deps.getSupervisorChatMessages() ?? []; } catch { main = []; }
+    } else {
+      main = this.runtime?.agentHost?.store?.getSession?.("devices:supervisor:main")?.messages ?? [];
     }
-    return this.runtime?.agentHost?.store?.getSession?.("devices:supervisor:main")?.messages ?? [];
+
+    // The Supervisor conversation is not the only place the owner can issue
+    // work.  Native OpenAGI coding chats and linked Paseo chats already have
+    // canonical, deduplicated event logs; fold those owner turns into the
+    // same ledger input so a request cannot remain chat-visible while missing
+    // Requests/Active Work/Needs You.  This is intake only: it never sends,
+    // retries, starts, or changes a coding session.
+    const coding = this.runtime?.codingStore ?? this.runtime?.getCodingStore?.() ?? null;
+    if (!coding || typeof coding.listAllChats !== "function" || typeof coding.readAllEvents !== "function") {
+      return Array.isArray(main) ? main : [];
+    }
+
+    const codingMessages = [];
+    let chats = [];
+    try { chats = coding.listAllChats({ includeArchived: true }) ?? []; } catch { chats = []; }
+    for (const chat of chats) {
+      if (!chat?.chatId) continue;
+      const lastSeq = Number.isSafeInteger(chat.lastSeq) ? chat.lastSeq : null;
+      const cached = this._codingOwnerMessagesCache.get(chat.chatId);
+      if (cached && lastSeq !== null && cached.lastSeq === lastSeq) {
+        codingMessages.push(...cached.messages);
+        continue;
+      }
+      const normalized = [];
+      let latestOwnerMessageId = null;
+      let events = [];
+      try { events = coding.readAllEvents(chat.chatId) ?? []; } catch { events = []; }
+      for (const event of events) {
+        if (event?.type !== "message" || !["user", "assistant"].includes(event.role)) continue;
+        const raw = typeof event.text === "string" ? event.text : "";
+        if (!raw.trim()) continue;
+        const eventId = event.eventId ?? `coding:${chat.chatId}:${event.seq ?? normalized.length + 1}`;
+        const at = event.ts ?? event.at ?? event.createdAt ?? null;
+        if (event.role === "user") {
+          const text = ownerRequestText(raw, { includeReplies: true });
+          if (!text) continue;
+          latestOwnerMessageId = eventId;
+          normalized.push({
+            id: eventId,
+            role: "user",
+            text,
+            content: text,
+            createdAt: at,
+            at,
+            metadata: {
+              authority: { kind: "owner" },
+              source: "coding-chat",
+              chatId: chat.chatId,
+              ...(event.sourceEventKey ? { sourceEventKey: event.sourceEventKey } : {})
+            }
+          });
+        } else {
+          const text = cleanTranscriptMessageText(raw);
+          if (!text) continue;
+          normalized.push({
+            id: eventId,
+            role: "assistant",
+            text,
+            content: text,
+            createdAt: at,
+            at,
+            ...(latestOwnerMessageId ? { replyToMessageId: latestOwnerMessageId, metadata: { replyToMessageId: latestOwnerMessageId, source: "coding-chat", chatId: chat.chatId } } : { metadata: { source: "coding-chat", chatId: chat.chatId } })
+          });
+        }
+      }
+      this._codingOwnerMessagesCache.set(chat.chatId, { lastSeq, messages: normalized });
+      codingMessages.push(...normalized);
+    }
+
+    return [...(Array.isArray(main) ? main : []), ...codingMessages]
+      .sort((a, b) => String(a.createdAt ?? a.at ?? "").localeCompare(String(b.createdAt ?? b.at ?? "")));
   }
 
   captureOwnerRequests(messages) {
     return this.requestsLedger.recoverOwnerHistory(messages, {
-      ...this.requestDirectiveOptions(), now: this.now()
+      ...this.requestDirectiveOptions(), now: this.now(), windowDays: 90
     });
+  }
+
+  // Turn every substantive owner action arriving through a coding/Paseo chat
+  // into the same durable follow-through inventory used by Supervisor asks.
+  // This is deliberately conservative: status-only questions are retained in
+  // Requests, while action requests get an unverified Active Work record.
+  // Nothing here dispatches, retries, starts, merges, deploys, or marks done.
+  reconcileOwnerRequestIntake({ now = this.now() } = {}) {
+    const messages = this.getSupervisorChatMessages();
+    if (!messages.length) return { captured: 0, tracked: 0, requests: 0 };
+    const portfolio = this.getPortfolio({ limit: 100 });
+    const existingWork = this.activeWork.projectAllItems();
+    const state = this.getState();
+    const requestLedger = this.requestsLedger.reconcile({
+      ...this.requestDirectiveOptions(),
+      messages,
+      state,
+      portfolio,
+      activeWork: existingWork,
+      followThroughWatches: this.store.state.followThroughWatches,
+      limit: 400,
+      windowDays: 90,
+      now
+    });
+
+    let tracked = 0;
+    for (const request of requestLedger.items ?? []) {
+      if (!request?.id || !autoTrackRequest(request.text)) continue;
+      const terminal = request.outcomeVerified === true
+        || request.stage === "done"
+        || request.status === "done"
+        || ["done", "dismissed"].includes(request.ownerOverride?.status)
+        || ["hold", "handled"].includes(request.ownerDirective);
+      if (terminal) continue;
+      const scopeText = (request.scopeTurns?.length
+        ? request.scopeTurns.map(turn => turn?.text).filter(Boolean).join("\n")
+        : request.text).trim();
+      const matchingWork = existingWork.some((work) => {
+        if (!work || work.archivedAt) return false;
+        if (work.dedupeKey === `request:${request.id}`) return true;
+        if (request.prRef && work.prRef && String(request.prRef).toLowerCase() === String(work.prRef).toLowerCase()) return true;
+        if (request.threadKey && work.owner?.threadKey === request.threadKey) {
+          return requestWordOverlap(request.text, work.goal) >= 2;
+        }
+        return requestWordOverlap(request.text, work.goal) >= 4;
+      });
+      const exactRequestWork = existingWork.find((work) => work?.dedupeKey === `request:${request.id}`) ?? null;
+      const receiptRequired = /\b(?:upload|record|submit|publish|send|deliver|notify|deploy|install|release|external|video|receipt)\b/i.test(scopeText);
+      if (exactRequestWork) {
+        // Reconcile later scope turns into the same durable commitment rather
+        // than silently keeping the original, narrower acceptance contract.
+        try {
+          this.activeWork.trackWork({
+            id: exactRequestWork.id,
+            goal: scopeText,
+            doneCriteria: receiptRequired
+              ? "Direct external outcome receipt, destination and readback verified against the exact request scope."
+              : "Direct outcome evidence and owner-visible follow-up verified against the exact request scope.",
+            acceptanceCriteria: receiptRequired
+              ? "A direct receipt or reproducible result exists; assistant prose alone is insufficient."
+              : "A direct result or test/readback exists; assistant prose alone is insufficient.",
+            nextAction: request.statusReason || "Inspect the owning session and verify the result against a direct receipt.",
+            state: ["blocked", "retrying", "unblocking"].includes(request.status) || request.stage === "waiting_on_you" ? "blocked" : "active",
+            threadKey: request.threadKey ?? undefined,
+            prRef: request.prRef ?? undefined
+          });
+        } catch { /* retain the previous contract if a historical row is malformed */ }
+        continue;
+      }
+      if (matchingWork) continue;
+
+      const blocked = ["blocked", "retrying", "unblocking"].includes(request.status)
+        || request.stage === "waiting_on_you";
+      try {
+        this.activeWork.trackWork({
+          dedupeKey: `request:${request.id}`,
+          project: request.project,
+          theme: request.theme,
+          goal: scopeText,
+          originalAsk: request.text,
+          doneCriteria: receiptRequired
+            ? "Direct external outcome receipt, destination and readback verified against the exact request."
+            : "Direct outcome evidence and owner-visible follow-up verified against the exact request.",
+          acceptanceCriteria: receiptRequired
+            ? "A direct receipt or reproducible result exists; assistant prose alone is insufficient."
+            : "A direct result or test/readback exists; assistant prose alone is insufficient.",
+          nextAction: request.statusReason || "Inspect the owning session and verify the result against a direct receipt.",
+          blocker: blocked ? (request.statusReason || "Request is awaiting a verified outcome or owner decision.") : null,
+          state: blocked ? "blocked" : "active",
+          permittedNudges: "none",
+          cadence: "daily",
+          threadKey: request.threadKey ?? undefined,
+          prRef: request.prRef ?? undefined,
+          pinned: false
+        });
+        tracked += 1;
+      } catch { /* one malformed historical row must not stop the intake sweep */ }
+    }
+    if (tracked > 0) {
+      this.syncWorkBlockers();
+      this.emitFleet("active-work-updated");
+      this.emitFleet("requests-updated");
+    }
+    return { captured: requestLedger.items?.length ?? 0, tracked, requests: requestLedger };
+  }
+
+  scheduleOwnerRequestIntake() {
+    clearTimeout(this._ownerRequestIntakeTimer);
+    this._ownerRequestIntakeTimer = setTimeout(() => {
+      this._ownerRequestIntakeTimer = null;
+      try { this.reconcileOwnerRequestIntake(); } catch { /* intake must never break the coding event path */ }
+    }, 250);
+    this._ownerRequestIntakeTimer.unref?.();
   }
 
   requestDirectiveOptions() {
@@ -14272,14 +14480,10 @@ Command preview: ${card.command ?? "(not supplied)"}`,
     // Recovery reads the source receipts and never invokes a dispatch path.
     if (this.timer || reason === "interval") {
       try {
-        const messages = this.getSupervisorChatMessages();
-        if (messages.length) this.requestsLedger.reconcile({
-          ...this.requestDirectiveOptions(), messages, state: store.state, activeWork: this.activeWork.state.items,
-          followThroughWatches: store.state.followThroughWatches, now: finished, limit: 1
-        });
+        this.reconcileOwnerRequestIntake({ now: finished });
         if (!this._recoveredOwnerArchive && this.runtime?.agentHost?.store?.archivedMessages) {
           const archive = this.runtime.agentHost.store.archivedMessages("devices:supervisor:main");
-          this.captureOwnerRequests(archive);
+          this.requestsLedger.recoverOwnerHistory(archive, { ...this.requestDirectiveOptions(), now: finished, windowDays: 90 });
           this._recoveredOwnerArchive = true;
         }
       } catch { /* ledger persistence must not break the fleet scan */ }
