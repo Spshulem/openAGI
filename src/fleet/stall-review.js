@@ -33,7 +33,7 @@ import {
 } from "./checkin-compose.js";
 import { resolveQuietTimeZone } from "./notify.js";
 import { stallReviewInForce } from "./preferences.js";
-import { logLostRows, reviewRetryWaiting, runReviewTurn, submitReviewRows, whyNoRow } from "./review-run.js";
+import { REVIEW_TURN_OUTPUT_TOKENS, logLostRows, reviewRetryWaiting, runReviewTurn, submitReviewRows, whyNoRow } from "./review-run.js";
 import {
   STALL_BUNDLE_CHARS, buildStallEvidence, closeStallReader, createStallReader, foldActionLog, laterSessionsOf, listOwnerVisibleStalls, pullRequestRecord, readSessionFacts,
   recordedTieInWords, stallHandle
@@ -694,6 +694,7 @@ export function runStallReviewTurn({ agentHost, text: message, job = null, signa
     toolAllowlist: [...STALL_TOOL_ALLOWLIST],
     supervisorReview: true,
     maxToolHops: STALL_REVIEW_TURN_HOPS,
+    maxOutputTokens: REVIEW_TURN_OUTPUT_TOKENS,
     signal
   });
 }

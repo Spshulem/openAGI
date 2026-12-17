@@ -13,6 +13,10 @@ import { clampText, redactSecrets } from "./contracts.js";
 import { stripInternalIds } from "./decision-context.js";
 
 export const REVIEW_SUBMIT_ATTEMPTS = 2;
+// Room for a review turn's answer. The whole answer is one tool call, and
+// the model's thinking counts against the same limit: at the provider's
+// default of 4,096 a real turn was cut off with its call still empty.
+export const REVIEW_TURN_OUTPUT_TOKENS = 16_000;
 const RETRY_BASE_MS = 5 * 60_000;
 const RETRY_MAX_MS = 60 * 60_000;
 

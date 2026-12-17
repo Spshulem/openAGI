@@ -950,6 +950,10 @@ export class AgentHost {
       ...(sessionEffort ? { reasoningEffort: sessionEffort } : {}),
       maxToolHops: computerUseToolHops,
       extendToolHops: computerUseHopsNow,
+      // Room to answer, for a turn that writes its answer as one long tool
+      // call (the Supervisor's review turns). Providers without a limit of
+      // their own ignore it.
+      ...(supervisorReview && Number(options.maxOutputTokens) > 0 ? { maxOutputTokens: Number(options.maxOutputTokens) } : {}),
       scrutiny: output.scrutiny,
       memoryHits: modelMemoryHits,
       messages: modelMessages,

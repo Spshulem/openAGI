@@ -17,6 +17,7 @@ import { PendingActionStore } from "../src/pending-actions.js";
 import { CHECKIN_ORIGIN, CHECKIN_SESSION_ID, CHECKIN_TOOL_ALLOWLIST } from "../src/fleet/checkin-compose.js";
 import { resolveFleetConfig } from "../src/fleet/contracts.js";
 import { isProactiveSupervisorMessage } from "../src/fleet/proactive-gate.js";
+import { REVIEW_TURN_OUTPUT_TOKENS } from "../src/fleet/review-run.js";
 import {
   STALL_READING_PREFACE, STALL_REVIEW_ORIGIN, STALL_REVIEW_SESSION_ID, STALL_REVIEW_TURN_HOPS, STALL_SUBMIT_TOOL, STALL_TOOL_ALLOWLIST, reviewTurnToolOutput, runStallReviewTurn
 } from "../src/fleet/stall-review.js";
@@ -139,6 +140,8 @@ test("the review turn is offered only read tools and its submit tool; every writ
 
   // The allowlist holds even against a tool the model was never shown.
   assert.deepEqual(turn.request.context.__allowedTools, [...STALL_TOOL_ALLOWLIST]);
+  // Room for the whole answer in one call, through the real host.
+  assert.equal(turn.request.maxOutputTokens, REVIEW_TURN_OUTPUT_TOKENS);
   assert.equal(turn.request.context.__scrutinyPolicy, "read-only");
 
   // And the one thing it may do, it did.
@@ -430,6 +433,9 @@ test("a stuck turn in the owner's chat does not delay the review", async (t) => 
   assert.equal(summary.reviewed, 2, "read while the owner's turn is still running");
   release();
   await stuck;
+  const owners = h.turns.find((turn) => turn.request.context.sessionId === SUPERVISOR_CHAT);
+  assert.ok(owners);
+  assert.equal(owners.request.maxOutputTokens, undefined, "the owner's turn keeps the provider's own limit");
 });
 
 test("runStallReviewTurn asks for exactly the restricted turn", async () => {
@@ -446,6 +452,8 @@ test("runStallReviewTurn asks for exactly the restricted turn", async () => {
   assert.equal(options.implicitCapture, false, "no task, memory, outcome or specialist grows out of a review");
   assert.equal(options.maxToolHops, 16);
   assert.equal(STALL_REVIEW_TURN_HOPS, 16);
+  assert.equal(options.maxOutputTokens, REVIEW_TURN_OUTPUT_TOKENS);
+  assert.equal(REVIEW_TURN_OUTPUT_TOKENS, 16_000);
   assert.equal(options.ownerSchedule, undefined);
   assert.equal(options.principal, undefined);
   for (const name of ["fleet_send_message", "fleet_answer_question", "fleet_act_card", "fleet_admin_merge", "fleet_archive_session", "fleet_request_closeout", "fleet_start_session", "fleet_preferences", "schedule_message", "update_cron_job", "remember", "send_message", "fleet_read_chat"]) {

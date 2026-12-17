@@ -14,7 +14,7 @@
 
 import { redactSecrets } from "./contracts.js";
 import { findInternalIds, humanOption, stripInternalIds } from "./decision-context.js";
-import { REVIEW_SUBMIT_ATTEMPTS, reviewRetryDelayMs } from "./review-run.js";
+import { REVIEW_SUBMIT_ATTEMPTS, REVIEW_TURN_OUTPUT_TOKENS, reviewRetryDelayMs } from "./review-run.js";
 
 export const CHECKIN_JOB_ID = "supervisor-checkin";
 export const CHECKIN_JOB_NAME = "Supervisor check-in";
@@ -895,6 +895,7 @@ export function runCheckinTurn({ agentHost, text: message, job = null, signal = 
     toolAllowlist: [...CHECKIN_TOOL_ALLOWLIST],
     supervisorReview: true,
     maxToolHops: CHECKIN_TURN_HOPS,
+    maxOutputTokens: REVIEW_TURN_OUTPUT_TOKENS,
     signal
   });
 }
