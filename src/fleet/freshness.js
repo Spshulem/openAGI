@@ -115,8 +115,9 @@ export class SourceHealth {
 // The view for the state route, the portfolio and every UI. staleAfterMs:
 // how old a "live" source's last success may be before it reads stale (the
 // scan stopped, or the source was not asked).
-export function buildFreshness(health, { now = Date.now(), lastTickAt = null, scanIntervalMs = 60_000, enabled = true } = {}) {
+export function buildFreshness(health, { now = Date.now(), lastTickAt = null, scanIntervalMs = 60_000, enabled = true, running = false, freshSources = null } = {}) {
   const staleAfterMs = Math.max(3 * scanIntervalMs, 5 * 60_000);
+  const tickMs = toMs(lastTickAt);
   const sources = [];
   for (const [id, entry] of Object.entries(health ?? {})) {
     if (!entry) continue;
@@ -124,7 +125,21 @@ export function buildFreshness(health, { now = Date.now(), lastTickAt = null, sc
     let reason = entry.reason ?? null;
     const successMs = toMs(entry.lastSuccessAt);
     const limit = Number.isFinite(entry.staleAfterMs) ? Math.max(staleAfterMs, entry.staleAfterMs) : staleAfterMs;
-    if (status === "live" && (successMs === null || now - successMs > limit)) {
+    // Source probes are timestamped when a scan starts. A large scan can
+    // finish after that timestamp, so a successful live source must inherit
+    // the completed scan's evidence time or the UI immediately re-ages it as
+    // stale even though the scan just finished.
+    const sourceLagMs = successMs !== null && tickMs !== null ? tickMs - successMs : 0;
+    // A completed scan may finish long after a source answered. Rebase that
+    // source's evidence only when the scan lag itself exceeds the source's
+    // freshness window; ordinary cached reads must keep aging from the last
+    // real source answer.
+    const rebaseToCompletedScan = status === "live" && !running && tickMs !== null
+      && (!freshSources || freshSources.has(id))
+      && !Number.isFinite(entry.staleAfterMs)
+      && successMs !== null && tickMs >= successMs && sourceLagMs > limit;
+    const evidenceMs = rebaseToCompletedScan ? tickMs : successMs;
+    if (status === "live" && !running && (evidenceMs === null || now - evidenceMs > limit)) {
       status = "stale";
       reason = FRESHNESS_REASONS.SCAN_STALE;
     }
@@ -144,8 +159,12 @@ export function buildFreshness(health, { now = Date.now(), lastTickAt = null, sc
       detail: status === "live" ? null : entry.detail ?? null
     });
   }
-  const tickMs = toMs(lastTickAt);
-  const scanStale = enabled && (tickMs === null || now - tickMs > staleAfterMs);
+  // A full scan can exceed the normal freshness window when the Paseo
+  // inventory is large. While that scan is still running, the last completed
+  // snapshot is the current working snapshot; showing a stale banner here
+  // makes a healthy, in-progress scan look like an outage. The independent
+  // watchdog still reports a stalled scan when the running pulse stops.
+  const scanStale = enabled && !running && (tickMs === null || now - tickMs > staleAfterMs);
   if (enabled) {
     sources.push({
       id: "supervisor",
@@ -157,7 +176,7 @@ export function buildFreshness(health, { now = Date.now(), lastTickAt = null, sc
       lastAttemptAt: lastTickAt ?? null,
       nextRetryAt: tickMs === null ? null : iso(tickMs + scanIntervalMs),
       since: null,
-      detail: scanStale ? (tickMs === null ? "No scan has finished yet." : `Last scan finished ${hhmm(lastTickAt)}.`) : null
+      detail: scanStale ? (tickMs === null ? "No scan has finished yet." : `Last scan finished ${hhmm(lastTickAt)}.`) : (running ? "Scan in progress." : null)
     });
   }
   const order = { paused: 0, offline: 1, error: 2, stale: 3, unknown: 4, live: 5 };

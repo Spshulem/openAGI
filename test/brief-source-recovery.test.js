@@ -148,6 +148,27 @@ test("large portfolios deliver complete records without clipping, duplicates, or
   assert.ok((await read({ questionId: "gone" })).error);
 });
 
+test("a delayed full-fleet page remains readable beyond the old five-minute window", async () => {
+  const projects = Array.from({ length: 70 }, (_, i) => ({
+    name: "Project " + i,
+    openQuestions: [{ id: "delayed-" + i, title: "Approve?", originalMessage: "source " + "x".repeat(4000) }]
+  }));
+  const read = portfolioReader({ getPortfolio: async () => ({ projects, totals: { projects: 70 } }) });
+  const realNow = Date.now;
+  let now = realNow();
+  Date.now = () => now;
+  try {
+    const first = await read({}, { sessionId: "delayed" });
+    assert.ok(first.nextCursor);
+    now += 6 * 60 * 1000;
+    const second = await read({ cursor: first.nextCursor }, { sessionId: "delayed" });
+    assert.equal(second.error, undefined);
+    assert.equal(second.page, 2);
+  } finally {
+    Date.now = realNow;
+  }
+});
+
 test("a newer, unrelated DECISION CONTEXT does not replace the original decision contract", () => {
   const source = [
     "DECISION CONTEXT", "Goal: Keep reporting available during imports.",

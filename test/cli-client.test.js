@@ -598,3 +598,39 @@ test("worker model reads stay on the local capability and cannot write a Supervi
   await assert.rejects(liveModels(client, "gpt-worker", { worker: true }), /owner client/);
   assert.deepEqual(calls, [["GET", "/fleet/api/load-balancer?refresh=1"]]);
 });
+
+test("worker model reads fall back to the authenticated private proxy catalog when the fleet route is busy", async (t) => {
+  const { liveModels } = await import("../src/cli-client.js");
+  const saved = {
+    fleet: process.env.OPENAGI_FLEET_LB_URL,
+    base: process.env.OPENAI_BASE_URL,
+    key: process.env.OPENAI_API_KEY
+  };
+  process.env.OPENAGI_FLEET_LB_URL = "http://100.117.20.46:8318";
+  process.env.OPENAI_BASE_URL = "http://100.117.20.46:8318/v1";
+  process.env.OPENAI_API_KEY = "pool-token";
+  t.after(() => {
+    for (const [key, value] of [["OPENAGI_FLEET_LB_URL", saved.fleet], ["OPENAI_BASE_URL", saved.base], ["OPENAI_API_KEY", saved.key]]) {
+      if (value === undefined) delete process.env[key]; else process.env[key] = value;
+    }
+  });
+  const calls = [];
+  const client = { request: async (method, route) => {
+    calls.push([method, route]);
+    return { ok: false, status: 503, json: null };
+  } };
+  const previousFetch = globalThis.fetch;
+  t.mock.method(globalThis, "fetch", async (url, init) => {
+    assert.equal(url, "http://100.117.20.46:8318/v1/models");
+    assert.equal(init.headers.authorization, "Bearer pool-token");
+    return new Response(JSON.stringify({ data: [
+      { id: "gpt-6.3-astra", owned_by: "openai" },
+      { id: "claude-opus-5-5", owned_by: "anthropic" }
+    ] }), { status: 200, headers: { "content-type": "application/json" } });
+  });
+  const summary = await liveModels(client, undefined, { worker: true });
+  assert.equal(summary.catalogs.find((row) => row.provider === "codex")?.models[0], "gpt-6.3-astra");
+  assert.equal(summary.catalogs.find((row) => row.provider === "claude")?.models[0], "claude-opus-5-5");
+  assert.deepEqual(calls, [["GET", "/fleet/api/load-balancer?refresh=1"]]);
+  void previousFetch;
+});

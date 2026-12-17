@@ -894,7 +894,10 @@ public actor DaemonClient {
     public func fetchLoadBalancerStatus(forceRefresh: Bool = false) async throws -> LoadBalancerStatus {
         let items = forceRefresh ? [URLQueryItem(name: "refresh", value: "1")] : []
         var request = try authorizedRequest(path: "/fleet/api/load-balancer", method: "GET", queryItems: items)
-        request.timeoutInterval = forceRefresh ? 25 : 15
+        // BuildBot3's authenticated pool catalog can take about 74s while it
+        // scans account state. Keep the UI alive long enough to receive the
+        // current model list instead of reporting a false empty/degraded pool.
+        request.timeoutInterval = 90
         let (data, _) = forceRefresh ? try await perform(request) : try await performIdempotentGET(request)
         return try Self.decodeJSON(LoadBalancerStatus.self, from: data)
     }

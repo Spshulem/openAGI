@@ -345,7 +345,7 @@ test("review config: on with the supervisor, off with OPENAGI_FLEET_REVIEW=0, mo
   const on = resolveFleetConfig({ OPENAGI_FLEET_SUPERVISOR: "1" }, { home: "/h" }).review;
   // provider and model null: codex-lb's gpt-6-luna when configured, else Claude (createReviewRunner).
   // recheckUnchanged off: an unchanged question is not re-reviewed on a timer.
-  assert.deepEqual(on, { enabled: true, provider: null, model: null, intervalMs: 30 * MIN, recheckUnchanged: false, timeoutMs: 360_000, codexTimeoutMs: 180_000 });
+  assert.deepEqual(on, { enabled: true, provider: null, model: null, intervalMs: 30 * MIN, recheckUnchanged: false, timeoutMs: 360_000, codexTimeoutMs: 300_000 });
   assert.equal(resolveFleetConfig({ OPENAGI_FLEET_SUPERVISOR: "1", OPENAGI_FLEET_REVIEW_RECHECK: "1" }, { home: "/h" }).review.recheckUnchanged, true);
   assert.equal(resolveFleetConfig({ OPENAGI_FLEET_SUPERVISOR: "1", OPENAGI_FLEET_REVIEW_PROVIDER: " Claude " }, { home: "/h" }).review.provider, "claude");
   assert.equal(resolveFleetConfig({ OPENAGI_FLEET_SUPERVISOR: "1", OPENAGI_FLEET_REVIEW_PROVIDER: "codex" }, { home: "/h" }).review.provider, "codex");
@@ -438,8 +438,8 @@ function codexConfig(t, review = { enabled: true }, { provider = true, providerN
   fs.mkdirSync(path.join(home, ".codex"), { recursive: true });
   fs.writeFileSync(path.join(home, ".codex", "codex-lb.env"), "CODEX_LB_API_KEY=lb-key-review-1\n");
   fs.writeFileSync(path.join(home, ".codex", "config.toml"), provider
-    ? ['model = "gpt-6.1-sol"', `model_provider = "${providerName}"`, "", "[mcp_servers.x]", 'url = "https://mcp.example"', "", `[model_providers.${providerName}]`, 'name = "openai"', 'base_url = "http://lb.local:2455/backend-api/codex"', `env_key = "${envKey}"`].join("\n")
-    : 'model = "gpt-6.1-sol"\n');
+    ? ['model = "gpt-6-luna"', `model_provider = "${providerName}"`, "", "[mcp_servers.x]", 'url = "https://mcp.example"', "", `[model_providers.${providerName}]`, 'name = "openai"', 'base_url = "http://lb.local:2455/backend-api/codex"', `env_key = "${envKey}"`].join("\n")
+    : 'model = "gpt-6-luna"\n');
   return resolveFleetConfig({}, { home, bins: { codex: "/bin/codex-test", claude: "/bin/claude" }, paths: { relayCwd: path.join(home, "relay") }, review });
 }
 
@@ -524,7 +524,7 @@ test("the review runs on gpt-6-luna through codex-lb, tool-free, when a provider
   assert.equal(options.env.HOME, options.cwd);
   assert.equal(options.env.CODEX_LB_API_KEY, "lb-key-review-1");
   assert.equal(options.env.ANTHROPIC_API_KEY, undefined);
-  assert.ok(options.timeoutMs <= 180_000 && options.timeoutMs > 170_000);
+  assert.ok(options.timeoutMs <= 300_000 && options.timeoutMs > 290_000);
   assert.equal(fs.existsSync(options.cwd), false, "temp dir removed");
   // OPENAGI_FLEET_REVIEW_MODEL picks the codex model.
   const other = reviewRun({ codexOut });

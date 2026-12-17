@@ -7,7 +7,11 @@ import fs from "node:fs";
 import { clampText, readTail, redactSecrets, runCommand, toIso } from "../contracts.js";
 
 const PROBE_TIMEOUT_MS = 40_000;
-const LB_TIMEOUT_MS = 5_000;
+// The authenticated model catalog can scan account state before replying. On
+// BuildBot3 that read has been observed to take about 74s under load. A five
+// second probe falsely marked a healthy pool degraded while the catalog was
+// still returning the current model list.
+const LB_TIMEOUT_MS = 80_000;
 const WATCHED_TIMERS = Object.freeze(["lb-health", "lb-guard", "bb-ci-warm"]);
 // "( |$)" keeps bb-verify-sweep and bb-verify-docker.py out of the run list.
 const TOOL = /bin\/bb-(quick|verify)(?=\s|$)/;
@@ -280,9 +284,18 @@ export async function probeBuildBot3(config, { run = runCommand, now = Date.now(
   if (!String(config?.bb3Host ?? "").trim()) return { ...emptyBb3(now, "not configured"), reachable: null };
   let result;
   try {
-    result = await run(config.bins.ssh, [
-      "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", config.bb3Host, BB3_PROBE_SCRIPT
-    ], { timeoutMs: PROBE_TIMEOUT_MS });
+    const host = String(config.bb3Host).trim().toLowerCase();
+    if (["local", "localhost", "127.0.0.1"].includes(host)) {
+      // BuildBot3 can run the OpenAGI daemon itself. In that deployment an
+      // SSH self-hop is both unnecessary and commonly unavailable because the
+      // service has no interactive SSH key. Keep the exact same read-only
+      // probe, executed locally under the daemon account.
+      result = await run("/bin/bash", ["-lc", BB3_PROBE_SCRIPT], { timeoutMs: PROBE_TIMEOUT_MS });
+    } else {
+      result = await run(config.bins.ssh, [
+        "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", config.bb3Host, BB3_PROBE_SCRIPT
+      ], { timeoutMs: PROBE_TIMEOUT_MS });
+    }
   } catch (error) {
     return emptyBb3(now, clampText(`ssh failed: ${error?.message ?? error}`, 200));
   }
@@ -318,12 +331,27 @@ export async function checkLb(config, {
   const base = String(config.lbUrl ?? "").trim().replace(/\/+$/, "");
   if (!base) return { healthy: null, detail: "not configured", watchLine: null, checkedAt: toIso(now) };
   const url = `${base}/health`;
+  const headers = config?.lbApiKey ? { Authorization: `Bearer ${config.lbApiKey}` } : undefined;
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(new Error("timed out")), timeoutMs);
   let healthy;
   let detail;
   try {
-    const response = await fetchImpl(url, { method: "GET", signal: controller.signal });
+    let response = await fetchImpl(url, { method: "GET", signal: controller.signal, ...(headers ? { headers } : {}) });
+    // cli-proxy-api does not expose codex-lb's legacy /health route. Its
+    // authenticated model catalog is the equivalent liveness/readiness
+    // signal and also proves that the supervisor can see current models.
+    if (response.status === 404) {
+      const catalogUrl = `${base}/v1/models`;
+      response = await fetchImpl(catalogUrl, { method: "GET", signal: controller.signal, ...(headers ? { headers } : {}) });
+      const catalog = response.ok ? await response.json().catch(() => null) : null;
+      healthy = response.ok && Array.isArray(catalog?.data) && catalog.data.length > 0;
+      const version = response.headers?.get?.("x-app-version");
+      detail = healthy
+        ? `${response.status} models=${catalog.data.length}${version ? ` v${clampText(version, 20)}` : ""}`
+        : `HTTP ${response.status}`;
+      return { healthy, detail, watchLine: lastWatchLine(config, readFile), checkedAt: toIso(now) };
+    }
     const version = response.headers?.get?.("x-app-version");
     healthy = Boolean(response.ok);
     detail = response.ok ? `${response.status}${version ? ` v${clampText(version, 20)}` : ""}` : `HTTP ${response.status}`;

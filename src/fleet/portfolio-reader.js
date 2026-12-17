@@ -5,6 +5,11 @@ import { TOOL_OUTPUT_MAX_CHARS } from "../context-trim.js";
 import { redactSecrets } from "./contracts.js";
 
 const BUDGET = TOOL_OUTPUT_MAX_CHARS - 2500;
+// A full fleet audit may need several model/tool turns. Keep the immutable
+// page snapshot alive long enough for the next cursor to arrive; the source
+// portfolio itself is still a point-in-time read and is never silently mixed
+// with a later scan.
+export const PORTFOLIO_CURSOR_TTL_MS = 30 * 60 * 1000;
 const size = value => JSON.stringify(value).length;
 const clip = (s, n) => {
   if (typeof s !== "string" || !s.trim()) return undefined;
@@ -159,7 +164,7 @@ export function portfolioReader(supervisor) {
         pages.at(-1).push(r);
         used += length;
       }
-      snapshot = { session, pages, header, until: now + 300000 };
+      snapshot = { session, pages, header, until: now + PORTFOLIO_CURSOR_TTL_MS };
       if (snapshots.size >= 8) snapshots.delete(snapshots.keys().next().value);
       snapshots.set(key, snapshot);
     }

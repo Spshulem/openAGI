@@ -585,6 +585,7 @@ final class CodingWorkspaceClient: ObservableObject {
   private var chatsRequestGeneration: Int = 0
   private var searchRequestGeneration: Int = 0
   private var eventsRequestGenerationByChat: [String: Int] = [:]
+  private var tailEventsRequestGenerationByChat: [String: Int] = [:]
   private var oldestSeqByChat: [String: Int] = [:]
 
   private var baseURL: URL { baseURLOverride ?? AppState.shared.baseURL }
@@ -728,9 +729,35 @@ final class CodingWorkspaceClient: ObservableObject {
     }
   }
 
+  /// Refresh one live chat without replacing the whole coding sidebar. Paseo
+  /// remains the writer; this read keeps its status and transcript visible in
+  /// OpenAGI while a source-owned turn is running.
+  @discardableResult
+  func refreshChat(chatId: String) async -> CodingChat? {
+    do {
+      let res = try await request(CodingChatDetailResponse.self, path: "/coding/api/chats/\(chatId)")
+      fetchedChatsById[chatId] = res.chat
+      if let idx = chats.firstIndex(where: { $0.chatId == chatId }) {
+        chats[idx] = res.chat
+      }
+      await loadEvents(chatId: chatId)
+      return res.chat
+    } catch {
+      // Keep the last readable transcript if the source is being archived or
+      // promoted during this refresh. The next sidebar refresh reconciles it.
+      return chat(for: chatId)
+    }
+  }
+
   private func nextEventsGeneration(for chatId: String) -> Int {
     let next = (eventsRequestGenerationByChat[chatId] ?? 0) + 1
     eventsRequestGenerationByChat[chatId] = next
+    return next
+  }
+
+  private func nextTailEventsGeneration(for chatId: String) -> Int {
+    let next = (tailEventsRequestGenerationByChat[chatId] ?? 0) + 1
+    tailEventsRequestGenerationByChat[chatId] = next
     return next
   }
 
@@ -754,9 +781,14 @@ final class CodingWorkspaceClient: ObservableObject {
   }
 
   func loadEvents(chatId: String, beforeSeq: Int? = nil, limit: Int? = nil) async {
-    let generation = nextEventsGeneration(for: chatId)
+    // Tail polling and older-history pagination have separate generations. A
+    // live refresh must never invalidate an older page that is being merged.
+    let isTailRequest = beforeSeq == nil
+    let generation = isTailRequest
+      ? nextTailEventsGeneration(for: chatId)
+      : nextEventsGeneration(for: chatId)
     let resolvedLimit = limit ?? (beforeSeq == nil ? Self.initialEventsPageLimit : Self.olderEventsPageLimit)
-    await loadEvents(chatId: chatId, beforeSeq: beforeSeq, limit: resolvedLimit, generation: generation)
+    await loadEvents(chatId: chatId, beforeSeq: beforeSeq, limit: resolvedLimit, generation: generation, isTailRequest: isTailRequest)
   }
 
   /// Lazily fetches the next older page (`limit=50&beforeSeq=<firstSeq>`) and
@@ -771,14 +803,17 @@ final class CodingWorkspaceClient: ObservableObject {
     loadingOlderEvents.insert(chatId)
     defer { loadingOlderEvents.remove(chatId) }
     let generation = nextEventsGeneration(for: chatId)
-    await loadEvents(chatId: chatId, beforeSeq: firstSeq, limit: Self.olderEventsPageLimit, generation: generation)
+    await loadEvents(chatId: chatId, beforeSeq: firstSeq, limit: Self.olderEventsPageLimit, generation: generation, isTailRequest: false)
   }
 
-  private func loadEvents(chatId: String, beforeSeq: Int?, limit: Int, generation: Int) async {
+  private func loadEvents(chatId: String, beforeSeq: Int?, limit: Int, generation: Int, isTailRequest: Bool) async {
     do {
       let query = beforeSeq.map { "?limit=\(limit)&beforeSeq=\($0)" } ?? "?limit=\(limit)"
       let res = try await request(CodingEventsPageResponse.self, path: "/coding/api/chats/\(chatId)/events\(query)")
-      guard generation == eventsRequestGenerationByChat[chatId] else { return }
+      let currentGeneration = isTailRequest
+        ? tailEventsRequestGenerationByChat[chatId]
+        : eventsRequestGenerationByChat[chatId]
+      guard generation == currentGeneration else { return }
       if beforeSeq != nil, let existing = eventsByChat[chatId] {
         let merged = Self.mergePrependedEvents(res.events, into: existing)
         eventsByChat[chatId] = merged
@@ -813,7 +848,10 @@ final class CodingWorkspaceClient: ObservableObject {
         hasMoreEventsByChat[chatId] = res.hasMore
       }
     } catch {
-      if generation == eventsRequestGenerationByChat[chatId] {
+      let currentGeneration = isTailRequest
+        ? tailEventsRequestGenerationByChat[chatId]
+        : eventsRequestGenerationByChat[chatId]
+      if generation == currentGeneration {
         errorMessage = error.localizedDescription
       }
     }
@@ -825,7 +863,7 @@ final class CodingWorkspaceClient: ObservableObject {
     if (eventsByChat[chatId] ?? []).contains(where: { $0.eventId == targetEventId }) {
       return true
     }
-    await loadEvents(chatId: chatId, beforeSeq: nil, limit: Self.initialEventsPageLimit, generation: generation)
+    await loadEvents(chatId: chatId, beforeSeq: nil, limit: Self.initialEventsPageLimit, generation: generation, isTailRequest: false)
     guard generation == eventsRequestGenerationByChat[chatId] else { return false }
     if (eventsByChat[chatId] ?? []).contains(where: { $0.eventId == targetEventId }) {
       return true
@@ -836,7 +874,7 @@ final class CodingWorkspaceClient: ObservableObject {
           let firstSeq = oldestSeqByChat[chatId] ?? eventsByChat[chatId]?.first?.seq
     {
       let beforeCount = eventsByChat[chatId]?.count ?? 0
-      await loadEvents(chatId: chatId, beforeSeq: firstSeq, limit: Self.olderEventsPageLimit, generation: generation)
+      await loadEvents(chatId: chatId, beforeSeq: firstSeq, limit: Self.olderEventsPageLimit, generation: generation, isTailRequest: false)
       guard generation == eventsRequestGenerationByChat[chatId] else { return false }
       pagesLoaded += 1
       if (eventsByChat[chatId] ?? []).contains(where: { $0.eventId == targetEventId }) {

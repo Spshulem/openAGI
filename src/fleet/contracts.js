@@ -263,7 +263,10 @@ export const DEFAULT_REVIEW_CODEX_MODEL = "gpt-6-luna";
 export const PRIVATE_KEEP_ALIVE_TIMEOUT_MS = 90_000;
 export const REVIEW_PROVIDERS = Object.freeze(["codex", "claude"]);
 // The Codex try leaves the Claude fallback its own full timeout.
-export const DEFAULT_REVIEW_CODEX_TIMEOUT_MS = 180_000;
+// A 15-question evidence review can include long thread tails and PR context.
+// Keep it bounded, but leave enough time for the live Codex pool to answer
+// instead of falling through to an unauthenticated Claude CLI.
+export const DEFAULT_REVIEW_CODEX_TIMEOUT_MS = 300_000;
 export const DEFAULT_REVIEW_MS = 30 * MIN;
 // Sonnet took about 3 minutes on 13 questions, mostly thinking.
 export const DEFAULT_REVIEW_TIMEOUT_MS = 360_000;
@@ -494,6 +497,9 @@ export function resolveFleetConfig(env = process.env, overrides = {}) {
   const selfSessionIds = [env.CLAUDE_CODE_SESSION_ID, env.CONDUCTOR_SESSION_ID, ...(overrides.selfSessionIds ?? [])]
     .filter(Boolean);
   const enabled = overrides.enabled ?? envFlag(env.OPENAGI_FLEET_SUPERVISOR);
+  const lbApiKeyFromEnv = [env.CODEX_LB_API_KEY, env.OPENAI_API_KEY, env.ANTHROPIC_AUTH_TOKEN]
+    .map((value) => String(value ?? "").trim())
+    .find(Boolean) || null;
   return {
     enabled,
     mode,
@@ -518,6 +524,9 @@ export function resolveFleetConfig(env = process.env, overrides = {}) {
     },
     bb3Host: overrides.bb3Host ?? (String(env.OPENAGI_FLEET_BB3_HOST ?? "").trim() || DEFAULT_BB3_HOST),
     lbUrl: overrides.lbUrl ?? (String(env.OPENAGI_FLEET_LB_URL ?? "").trim() || DEFAULT_LB_URL),
+    // Private cli-proxy deployments require the same pool credential as the
+    // model client for their authenticated model-catalog fallback probe.
+    lbApiKey: overrides.lbApiKey ?? lbApiKeyFromEnv,
     managerRef: overrides.managerRef ?? (String(env.OPENAGI_FLEET_BB3_MANAGER ?? "").trim() || DEFAULT_MANAGER_REF),
     relayModel: overrides.relayModel ?? (String(env.OPENAGI_FLEET_RELAY_MODEL ?? "").trim() || DEFAULT_RELAY_MODEL),
     publicUrl: overrides.publicUrl ?? (String(env.OPENAGI_PUBLIC_URL ?? "").trim() || null),

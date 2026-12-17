@@ -764,6 +764,8 @@ async function cmdTick(flags) {
 // with recommendations for what to set. Reads the same env the daemon uses.
 async function cmdModels(flags) {
   if (flags.live || flags.useProxy !== undefined) {
+    const { loadBootEnv } = await import("../src/boot.js");
+    loadBootEnv();
     const { client, origin, worker } = workspaceClient(flags, { workerInventory: flags.useProxy === undefined });
     const { liveModels } = await import("../src/cli-client.js");
     const report = await liveModels(client, flags.useProxy, { worker });
