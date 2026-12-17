@@ -11553,7 +11553,10 @@ Command preview: ${card.command ?? "(not supplied)"}`,
   getRequestsFast({ limit = 250, status = null, project = null, windowDays = 14 } = {}) {
     const state = this.getState();
     const portfolio = this.getPortfolio({ limit: 100 });
-    const activeWork = this.activeWork.projectAllItems();
+    // Use the persisted goal rows directly. projectAllItems() performs
+    // source enrichment intended for a full audit and can take seconds on a
+    // migrated fleet; the dashboard read only needs stable owner bindings.
+    const activeWork = this.activeWork?.state?.items ?? [];
     return this.requestsLedger.reconcile({
       messages: [],
       state,
