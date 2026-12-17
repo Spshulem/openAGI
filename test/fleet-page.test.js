@@ -381,6 +381,26 @@ test("questions the supervisor cleared list compactly with category, reason and 
   assert.ok(card.textContent.includes("You reopened it. The supervisor had said: PR merged"), "the overridden close reads as such");
 });
 
+test("an agent question nobody answered is listed with the cleared ones, says so and when, and can be reopened", async () => {
+  const expiredAt = new Date(Date.now() - 3 * 3_600_000).toISOString();
+  const expired = { id: "fq_exp", kind: "agent-ask", title: "Billing export: asks you. Answer?", status: "expired", answeredAt: null, expiredAt };
+  const page = boot({ state: sampleState({ reviewClosed: [expired] }) });
+  await settle();
+  assert.equal(page.el("reviewedCount").textContent, "1");
+  const [item] = findAll(page.el("reviewedList"), (e) => e.className === "item cleared");
+  assert.ok(item.textContent.includes("Billing export: asks you. Answer?"));
+  assert.ok(findAll(item, (e) => e.className === "chip dim" && e.textContent === "No answer")[0], "why it left the list");
+  const at = findAll(item, (e) => e.textContent === "expired 3h ago")[0];
+  assert.ok(at && at.title.length > 0, "when, with the exact time on hover");
+  assert.equal(item.textContent.includes("cleared "), false, "no review cleared it");
+  const reopened = { ...expired, status: "open", pinned: true, createdAt: new Date().toISOString(), options: ["refund", "hold"] };
+  page.responses.push({ status: 200, body: { question: reopened, state: sampleState({ reviewClosed: [], questions: [reopened] }) } });
+  await findAll(item, (e) => e.tagName === "BUTTON" && e.textContent === "Reopen")[0].click();
+  await settle();
+  assert.deepEqual(page.requests.find((r) => r.method === "POST").body, { reopen: true });
+  assert.ok(findAll(page.el("needsList"), (e) => e.dataset.id === "fq_exp")[0], "back in Needs You");
+});
+
 test("a duplicate names the open question it duplicates", async () => {
   const closed = { id: "fq_dup", title: "#12 ready. Merge?", status: "resolved", resolvedBy: "review", reviewCategory: "duplicate", reviewReason: "same PR", duplicateOf: "fq_one", answeredAt: new Date().toISOString() };
   const page = boot({ state: sampleState({ reviewClosed: [closed, { ...closed, id: "fq_dup2", duplicateOf: "fq_gone" }] }) });
@@ -396,7 +416,7 @@ test("a failed Reopen shows the error, re-enables the button and reloads", async
   const closed = { id: "fq_rev", title: "Merge?", status: "resolved", resolvedBy: "review", reviewCategory: "stale", reviewReason: "merged", answeredAt: new Date().toISOString() };
   const page = boot({ state: sampleState({ reviewClosed: [closed] }) });
   await settle();
-  page.responses.push({ status: 409, body: { error: "Only a question the review closed can be reopened." } });
+  page.responses.push({ status: 409, body: { error: "Only a question the review closed, or an agent question nobody answered, can be reopened." } });
   const reopen = findAll(page.el("reviewedList"), (e) => e.tagName === "BUTTON" && e.textContent === "Reopen")[0];
   const before = page.requests.length;
   await reopen.click();

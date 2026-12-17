@@ -986,8 +986,7 @@ export function runCommand(cmd, args = [], options = {}) {
 const CARD_LABEL_MAX = 200;
 const CARD_ITEMS_MAX = 20;
 // The app's Skip is local, so an item nobody answers may stay open for good:
-// past a day it is asked once more, and past two it is dropped.
-export const CARD_STALE_MS = 24 * 60 * MIN;
+// past two days it is dropped.
 export const CARD_DROP_MS = 48 * 60 * MIN;
 // Excluded threads whose open cards still reach the owner (never self or
 // archived ones). They are never read for git or PRs.

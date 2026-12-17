@@ -2367,7 +2367,7 @@ test("a mass close is capped: the rest stay held and are reviewed on the next ti
   assert.equal(notified.length, 9);
 });
 
-test("a review close is checked again after its hold; an unreadable PR does not strand it", async (t) => {
+test("a review close of an agent's ask is not raised again on a clock; an unreadable PR does not drop it from the Cleared list", async (t) => {
   let now = NOW;
   const thread = asking({ prRefs: ["acme/app#7"] });
   const model = fakeModel((entries) => entries.map((e) => ({ id: e.id, decision: "close", category: "stale", reason: "optional offer" })));
@@ -2381,13 +2381,86 @@ test("a review close is checked again after its hold; an unreadable PR does not 
     now = NOW + hour * 60 * MIN;
     await supervisor.tick();
   }
-  // Re-raised and re-reviewed every six hours, never pushed while the
-  // review still closes it, and always reopenable.
-  assert.equal(model.calls.length, 6);
+  // Until 2026-12-17 it was raised and reviewed again every six hours (six
+  // model calls here). The owner decided no clock brings a closed agent
+  // question back: 30 hours of scans ask it and it stays the one closed
+  // card, never pushed, and reopenable for as long as it is asked.
+  assert.equal(model.calls.length, 1);
   assert.equal(notified.length, 0);
+  assert.equal(supervisor.store.state.questions.filter((q) => q.kind === "agent-ask").length, 1);
   const cleared = supervisor.getState().reviewClosed;
   assert.equal(cleared.length, 1);
   assert.equal(cleared[0].lastAskedAt, new Date(now).toISOString());
+});
+
+test("a review close made while the PR could not be read is looked at once more when it reads, and again on its next commit", async (t) => {
+  let now = NOW;
+  // The commit GitHub answers with; none while the PR cannot be read.
+  let head = null;
+  const model = fakeModel((entries) => entries.map((e) => ({ id: e.id, decision: "close", category: "stale", reason: "optional offer" })));
+  const { supervisor, notified } = fixture(t, {
+    threads: [asking({ prRefs: ["acme/app#7"] })], now: () => now, review: REVIEW_ON,
+    deps: {
+      runModel: model.runModel,
+      readLocalGit: async () => ({ head: head ?? HEAD, branch: "spencer/fix", upstream: "origin/spencer/fix", ahead: 0, remote: "acme/app" }),
+      fetchPrStates: async (refs, config, { unread }) => {
+        if (head) return new Map([["acme/app#7", makePr({ headOid: head })]]);
+        for (const ref of refs) unread.add(ref);
+        return new Map();
+      }
+    }
+  });
+  const hours = async (count) => {
+    for (let hour = 0; hour < count; hour += 1) {
+      now += 60 * MIN;
+      await supervisor.tick();
+    }
+  };
+  await supervisor.tick();
+  await hours(11);
+  assert.equal(model.calls.length, 1, "closed without its PR in view, and not raised again while it cannot be read");
+  // That close kept no commit to compare with, so no later commit could
+  // ever bring the ask back: the first read counts as the change.
+  head = HEAD;
+  await hours(24);
+  assert.equal(model.calls.length, 2, "the PR reads: reviewed once with it in view, then held at that commit");
+  head = "c".repeat(40);
+  await hours(36);
+  assert.equal(model.calls.length, 3, "a new commit: reviewed once more");
+  assert.equal(notified.length, 0);
+  assert.equal(supervisor.store.openQuestions().filter((q) => q.kind === "agent-ask").length, 0);
+});
+
+test("a PR that merges while the agent's question is open closes it for good: the scan's rule says its close is final", async (t) => {
+  let now = NOW;
+  let state = { state: "OPEN" };
+  const model = fakeModel((entries) => entries.map((e) => ({ id: e.id, decision: "keep", reason: "needs the owner" })));
+  const { supervisor } = fixture(t, {
+    threads: [makeThread({ lastAgentText: "The export found a double charge. Which do you want: (A) refund the customer now, or (B) hold until Monday? I need your decision before I continue." })],
+    now: () => now, review: REVIEW_ON,
+    deps: {
+      runModel: model.runModel,
+      readLocalGit: async () => ({ head: HEAD, branch: "spencer/fix", upstream: "origin/spencer/fix", ahead: 0, remote: "acme/app" }),
+      fetchPrStates: async () => new Map([["acme/app#7", makePr(state)]])
+    }
+  });
+  const asks = () => supervisor.store.state.questions.filter((q) => q.kind === "agent-ask");
+  await supervisor.tick();
+  assert.deepEqual(asks().map((q) => q.status), ["open"]);
+  // A scan every twenty minutes for a day. The PR merges five hours in: the
+  // agent asked before that, so the merge settles its question.
+  let openAgain = 0;
+  for (let scan = 1; scan <= 72; scan += 1) {
+    now += 20 * MIN;
+    if (scan === 15) state = { state: "MERGED", mergedAt: new Date(now).toISOString() };
+    await supervisor.tick();
+    if (scan > 15 && supervisor.store.openQuestions().some((q) => q.kind === "agent-ask")) openAgain += 1;
+  }
+  // The agent's message still stands, so every scan asks it again. Until
+  // 2026-12-17 a rule's close lapsed after ten minutes and the ask was a
+  // new card that the rule closed on the next scan, scan after scan.
+  assert.deepEqual(asks().map((q) => [q.status, q.resolveReason, q.resolvedFinal, q.reopenHistory]), [["resolved", "#7 merged", true, undefined]]);
+  assert.equal(openAgain, 0);
 });
 
 test("an owner answer in flight wins over a review that closes the question", async (t) => {

@@ -136,10 +136,14 @@ test("the memory of a considered ask survives a restart and holds only sessions 
 
   const saved = JSON.parse(fs.readFileSync(path.join(dir, "state.json"), "utf8"));
   assert.equal(saved.questions.some((q) => q.id === first.questionId), false);
-  assert.deepEqual(Object.keys(saved.consideredAsks), [SESSION], "300+ notices closed or expired and none is in it");
-  assert.deepEqual(saved.consideredAsks[SESSION], {
-    at: Date.parse(askedAt), closedAt: Date.parse("2026-12-16T03:00:00Z"), outcome: "review", reason: REVIEW_REASON, prRef: null, head: null, questionId: first.questionId
-  });
+  // The session's record, which holds the sweep, and the standing close of
+  // the agent's own question, which holds the scan's ask.
+  assert.deepEqual(Object.keys(saved.consideredAsks), [SESSION, `ask:${SESSION}`], "300+ notices closed or expired and none is in it");
+  for (const record of Object.values(saved.consideredAsks)) {
+    assert.deepEqual(record, {
+      at: Date.parse(askedAt), closedAt: Date.parse("2026-12-16T03:00:00Z"), outcome: "review", kind: "agent-ask", reason: REVIEW_REASON, prRef: null, head: null, questionId: first.questionId
+    });
+  }
 
   const restarted = new FleetStore({ dir, now: () => clock.now });
   assert.equal(sweep(restarted, clock).length, 0, "not carded again after a restart");
@@ -236,32 +240,29 @@ test("the owner can reopen a review close after 200+ notices: its card is kept w
   assert.equal(sweep(store, clock).length, 0, "and its record still holds");
 });
 
-test("the record gates the sweep only: the scan's own ask keeps its six-hour review hold and is reviewed again", (t) => {
-  // Decided, not overlooked. The scan's own ask of a review-closed message
-  // comes back after six hours as a new question, which the review reads
-  // before it reaches the owner (fleet-supervisor.test.js, "a review close
-  // is checked again after its hold": 30 hours of it, nothing sent). A
-  // record per session cannot stand in for that hold in upsertQuestion:
-  // goal gates and permission cards share the session and its agent message.
+test("the record holds the scan's own ask as it holds the sweep: a review close is not raised again after six hours", (t) => {
+  // Until 2026-12-17 the scan's own ask of a review-closed message came
+  // back after six hours as a new question for the review to read again.
+  // The owner decided no clock brings a closed agent question back
+  // (closed-ask-returns-on-change.test.js has every case). A goal gate
+  // shares the session and its agent message, and is a decision of its
+  // own: the record does not hold it.
   const { store, clock } = storeAt(t, "2026-12-16T03:00:00Z");
   const askedAt = iso(clock.now - HOUR);
   show(store, clock, [session(askedAt)]);
   const ask = { dedupeKey: `ask:${SESSION}:x`, kind: "agent-ask", threadKey: SESSION, title: "Weekly audit: asks you. Answer?", body: "Run the deep audit?", options: ["yes", "no"], agentAskedAt: askedAt };
   const first = store.upsertQuestion(ask);
   store.closeByReview(first.id, { category: "stale", reason: REVIEW_REASON });
-  for (let hour = 1; hour <= 5; hour += 1) {
+  for (let hour = 1; hour <= 30; hour += 1) {
     clock.now += HOUR;
-    assert.equal(store.upsertQuestion(ask).suppressed, true, `hour ${hour}`);
+    const again = store.upsertQuestion(ask);
+    assert.deepEqual([again.suppressed, again.id], [true, first.id], `hour ${hour}: still the one closed card`);
     assert.equal(sweep(store, clock).length, 0, `hour ${hour}: nothing from the sweep`);
   }
-  clock.now += HOUR;
-  const recheck = store.upsertQuestion(ask);
-  assert.equal(recheck.status, "open");
-  assert.notEqual(recheck.id, first.id, "the model's guess is put to the review again");
-  assert.equal(sweep(store, clock).length, 0, "the sweep adds no card beside it");
-  store.closeByReview(recheck.id, { category: "stale", reason: REVIEW_REASON });
-  assert.equal(store.state.consideredAsks[SESSION].questionId, recheck.id);
-  assert.equal(sweep(store, clock).length, 0);
+  assert.equal(store.state.consideredAsks[SESSION].questionId, first.id);
+
+  const gate = store.upsertQuestion({ ...ask, dedupeKey: `goal-gate:${SESSION}:deploy_approval:abc`, title: "Ready to deploy & QA? Weekly audit", meta: { goalContractId: "gc_1", ownerGate: "deploy_approval" } });
+  assert.equal(gate.status, "open", "a goal gate about the same agent message still opens");
 });
 
 test("an ask about another PR than the session's own does not read as a new commit", (t) => {
@@ -416,7 +417,7 @@ test("the memory is bounded: the session closed longest ago goes first", (t) => 
   const { dir, clock } = storeAt(t, "2026-12-16T03:00:00Z");
   const consideredAsks = {};
   for (let i = 0; i < 2000; i += 1) {
-    consideredAsks[`paseo:srv.s${i}`] = { at: clock.now - DAY + i, closedAt: clock.now - HOUR + i, outcome: "expired", reason: null, prRef: null, head: null, questionId: `fq_${i}` };
+    consideredAsks[`paseo:srv.s${i}`] = { at: clock.now - DAY + i, closedAt: clock.now - HOUR + i, outcome: "expired", kind: "agent-ask", reason: null, prRef: null, head: null, questionId: `fq_${i}` };
   }
   fs.writeFileSync(path.join(dir, "state.json"), JSON.stringify({ questions: [], consideredAsks }));
   const store = new FleetStore({ dir, now: () => clock.now });

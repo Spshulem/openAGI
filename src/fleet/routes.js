@@ -5,7 +5,7 @@
 import { randomBytes } from "node:crypto";
 import { MODES, THREAD_KEY_PATTERN, clampText, redactSecrets, withDeliveryOutcome } from "./contracts.js";
 import { AGENT_LOCATIONS } from "./preferences.js";
-import { answerActorForInitiator } from "./store.js";
+import { answerActorForInitiator, clearedShown } from "./store.js";
 import { CHECKIN_JOB_ID } from "./checkin-compose.js";
 import { FIX_AREAS } from "./feedback.js";
 import { DEADLINE_MARGIN_MS } from "./ui-delivery.js";
@@ -321,7 +321,7 @@ export function slimHttpState(raw) {
     out.questions = slimQuestionsForHttp(out.questions);
   }
   if (Array.isArray(out.reviewClosed)) {
-    out.reviewClosed = out.reviewClosed.slice(0, MAX_HTTP_HISTORICAL_QUESTIONS).map(stripQuestionContext);
+    out.reviewClosed = clearedShown(out.reviewClosed, MAX_HTTP_HISTORICAL_QUESTIONS).map(stripQuestionContext);
   }
   return out;
 }
@@ -409,11 +409,12 @@ export function createFleetRoute({ supervisor, pendingActions, dataDir, actAnswe
     const body = await readObject(readBody);
     if (!body) return fail(400, "Send a JSON object: { answer }, { reply }, { dismiss: true } or { reopen: true }.");
     const sendOptions = { ...requestOptions, actor: chatTurnAnswerActor(body) ?? requestOptions.actor };
-    // Brings back a question the supervisor's review closed.
+    // Brings back a question the supervisor's review closed, or an agent
+    // question nobody answered.
     if (body.reopen === true) {
       if (typeof supervisor.reopenReviewed !== "function") return fail(503, "Reopening is not available.");
       const question = await supervisor.reopenReviewed(id);
-      if (!question) return fail(409, "Only a question the review closed can be reopened.");
+      if (!question) return fail(409, "Only a question the review closed, or an agent question nobody answered, can be reopened.");
       return ok({ question, state: state() });
     }
     // A snoozed question (the owner's Later) is off the list but still open:
