@@ -111,6 +111,40 @@ test("the same cut-off reply without streaming is not run either", async () => {
   assert.equal(toolResults(h.bodies[1])[0].is_error, true);
 });
 
+test("a call cut off by the context window is not run either, and says so", async () => {
+  const h = harness([
+    streamedReply("msg_cut", { last: { id: "call_1", name: "submit_rows" }, partial: '{"rows":[', stopReason: "model_context_window_exceeded" }),
+    finalText()
+  ]);
+  await h.provider.generate({ input: "review", agent: { name: "Agent" }, toolRegistry: h.toolRegistry, onTextDelta: () => {} });
+  assert.deepEqual(h.invoked, []);
+  const [refused] = toolResults(h.bodies[1]);
+  assert.equal(refused.is_error, true);
+  assert.match(JSON.parse(refused.content).error, /^Not run: your reply reached the model's context window while writing this submit_rows call/);
+});
+
+test("a refusal stops a reply anywhere, so none of its calls run, the whole ones included", async () => {
+  const h = harness([
+    streamedReply("msg_refused", {
+      complete: [{ id: "call_1", name: "read_a", input: { key: "S-1" } }], last: { id: "call_2", name: "submit_rows" }, partial: '{"rows":[', stopReason: "refusal"
+    }),
+    finalText()
+  ]);
+  await h.provider.generate({ input: "review", agent: { name: "Agent" }, toolRegistry: h.toolRegistry, onTextDelta: () => {} });
+  assert.deepEqual(h.invoked, []);
+  const results = toolResults(h.bodies[1]);
+  assert.deepEqual(results.map((block) => [block.tool_use_id, block.is_error]), [["call_1", true], ["call_2", true]]);
+  assert.match(JSON.parse(results[0].content).error, /^Not run: your reply was stopped by the provider's safety check before it finished/);
+
+  const replies = [
+    { id: "msg_refused", content: [{ type: "tool_use", id: "call_1", name: "submit_rows", input: { rows: [] } }], stop_reason: "refusal", usage: { input_tokens: 10, output_tokens: 5 } },
+    { id: "msg_done", content: [{ type: "text", text: "Stopped." }], stop_reason: "end_turn", usage: { input_tokens: 10, output_tokens: 2 } }
+  ].map((json) => () => new Response(JSON.stringify(json), { headers: { "content-type": "application/json" } }));
+  const plain = harness(replies);
+  await plain.provider.generate({ input: "review", agent: { name: "Agent" }, toolRegistry: plain.toolRegistry });
+  assert.deepEqual(plain.invoked, [], "not even a call whose input parses");
+});
+
 test("whole calls before the cut-off one in the same reply still run", async () => {
   const h = harness([
     streamedReply("msg_cut", { complete: [{ id: "call_1", name: "read_a", input: { key: "S-1" } }], last: { id: "call_2", name: "submit_rows" }, partial: '{"rows":[' }),
@@ -173,6 +207,11 @@ test("a turn may ask for more room to answer, on every request it makes; other t
   const configured = harness([finalText()], { maxTokens: 8192 });
   await configured.provider.generate({ input: "hi", agent: { name: "Agent" }, toolRegistry: configured.toolRegistry, maxOutputTokens: 2000, onTextDelta: () => {} });
   assert.equal(configured.bodies[0].max_tokens, 8192, "never less than the provider's own limit");
+
+  const large = harness([finalText()], { maxTokens: 40_000 });
+  await large.provider.generate({ input: "hi", agent: { name: "Agent" }, toolRegistry: large.toolRegistry, maxOutputTokens: 50_000, onTextDelta: () => {} });
+  assert.equal(large.bodies[0].max_tokens, 40_000, "a provider limit above the turn ceiling is kept");
+  assert.equal(turnOutputTokens(50_000, 40_000), 40_000);
 
   assert.equal(turnOutputTokens(undefined, 4096), 4096);
   assert.equal(turnOutputTokens("lots", 4096), 4096);

@@ -658,11 +658,14 @@ export class AnthropicProvider {
         break;
       }
 
-      // A reply stopped at the output limit while writing a tool call: that
-      // call's input is cut off (often empty). It is not run as though it
-      // were whole; the model is told and can send it again. Calls before it
-      // in the reply were finished and run as usual.
-      const cutOffCall = response?.stop_reason === "max_tokens" && responseContent.at(-1)?.type === "tool_use"
+      // A reply stopped at the output limit (or the context window) while
+      // writing a tool call: that call's input is cut off, often empty. It is
+      // not run as though it were whole; the model is told and can send it
+      // again. Calls before it in the reply were finished and run as usual.
+      // A refusal can stop a reply anywhere, so none of its calls run.
+      const stopReason = response?.stop_reason;
+      const refused = stopReason === "refusal";
+      const cutOffCall = OUTPUT_CUT_OFF_STOPS.has(stopReason) && responseContent.at(-1)?.type === "tool_use"
         ? responseContent.at(-1)
         : null;
       const toolResults = [];
@@ -674,11 +677,14 @@ export class AnthropicProvider {
           unrunCalls = toolUses.slice(index).map((pending) => pending.name);
           break;
         }
-        if (use === cutOffCall) {
+        if (refused || use === cutOffCall) {
+          const error = refused ? refusedCallMessage(use.name) : cutOffCallMessage(use.name, maxTokens, stopReason);
+          // Not in toolCalls: that list is read as calls that already ran.
+          console.warn(`[anthropic] ${use.name} not run: the reply stopped with ${stopReason} (hop ${hop + 1}, output limit ${maxTokens}).`);
           toolResults.push(contextWindow.mark({
             type: "tool_result",
             tool_use_id: use.id,
-            content: JSON.stringify({ error: cutOffCallMessage(use.name, maxTokens) }),
+            content: JSON.stringify({ error }),
             is_error: true
           }, { kind: "output", tool: use.name, hop }));
           continue;
@@ -916,9 +922,10 @@ export class AnthropicProvider {
       }, idle.bump, this.streamLimits);
       if (!message || !stopped) throw new Error("Anthropic message stream ended before message_stop.");
       message.content = blocks.filter(Boolean);
-      // Only the last block can be cut off by the output limit.
-      const cutOffAtLimit = message.stop_reason === "max_tokens" && unparsedToolInput.size === 1
-        && unparsedToolInput.has(blocks.length - 1);
+      // Only the last block can be cut off, by the output limit, the context
+      // window or a refusal.
+      const cutOffAtLimit = (OUTPUT_CUT_OFF_STOPS.has(message.stop_reason) || message.stop_reason === "refusal")
+        && unparsedToolInput.size === 1 && unparsedToolInput.has(blocks.length - 1);
       if (unparsedToolInput.size > 0 && !cutOffAtLimit) throw new Error("Anthropic streamed invalid tool input.");
       this.recordAnthropicUsage(message, body.model, context);
       return message;
@@ -1906,11 +1913,21 @@ export const MAX_TURN_OUTPUT_TOKENS = 32_000;
 export function turnOutputTokens(requested, fallback) {
   const base = Number.isSafeInteger(fallback) && fallback > 0 ? fallback : 4096;
   const wanted = Number(requested);
-  return Number.isSafeInteger(wanted) && wanted > base ? Math.min(MAX_TURN_OUTPUT_TOKENS, wanted) : base;
+  return Number.isSafeInteger(wanted) && wanted > base ? Math.max(base, Math.min(MAX_TURN_OUTPUT_TOKENS, wanted)) : base;
 }
 
-function cutOffCallMessage(name, maxTokens) {
-  return `Not run: your reply reached the output limit of ${maxTokens} tokens while writing this ${name} call, so its input was cut off. Send the call again, shorter if you can.`;
+// Stop reasons that end a reply part-way through what the model was writing.
+const OUTPUT_CUT_OFF_STOPS = new Set(["max_tokens", "model_context_window_exceeded"]);
+
+function cutOffCallMessage(name, maxTokens, stopReason) {
+  const limit = stopReason === "model_context_window_exceeded"
+    ? "the model's context window"
+    : `the output limit of ${maxTokens} tokens`;
+  return `Not run: your reply reached ${limit} while writing this ${name} call, so its input was cut off. Send the call again, shorter if you can.`;
+}
+
+function refusedCallMessage(name) {
+  return `Not run: your reply was stopped by the provider's safety check before it finished, so this ${name} call may be incomplete.`;
 }
 
 function assertAnthropicContentBlockIndex(index) {
