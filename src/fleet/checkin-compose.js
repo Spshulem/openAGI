@@ -376,7 +376,7 @@ const unicodeRegex = (source, fallback, flags = "gu") => {
 };
 const INVISIBLE_RE = unicodeRegex(
   String.raw`[\p{Cf}\p{Default_Ignorable_Code_Point}]`,
-  /[\u00AD\u061C\u180E\u200B-\u200F\u202A-\u202E\u2060-\u206F\uFE00-\uFE0F\uFEFF]/gu
+  /[\u00AD\u034F\u061C\u115F-\u1160\u17B4-\u17B5\u180B-\u180F\u200B-\u200F\u202A-\u202E\u2060-\u206F\u3164\uFE00-\uFE0F\uFEFF\u{1BCA0}-\u{1BCAF}\u{E0000}-\u{E0FFF}]/gu
 );
 // A blank braille cell shows as a space, so it is one.
 const SPACE_RUN_RE = unicodeRegex(String.raw`[\s\p{Cc}⠀]+`, /[\s\u0000-\u001F\u007F-\u009F⠀]+/gu);
