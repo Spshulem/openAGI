@@ -364,19 +364,22 @@ const oneLine = (value) => String(value ?? "").replace(/\s*\n+\s*/g, " ").replac
 // becomes one space. So a bare carriage return or a line separator cannot
 // start a line of the review's own, and an invisible character cannot hide
 // a word from a check that the owner would still read.
-const INVISIBLE_RE = (() => {
+const unicodeRegex = (source, fallback) => {
   try {
-    // Some embedded Node runtimes support the general category but do not
-    // know the Default_Ignorable_Code_Point property. Keep the broader
-    // matcher available where it exists without making the module fail to
-    // parse on those runtimes.
-    return new RegExp(String.raw`[\p{Cf}\p{Default_Ignorable_Code_Point}]`, "gu");
+    // Some embedded Node runtimes support general categories but do not know
+    // every Unicode property. Construct these patterns at runtime so the
+    // module can still load on those runtimes.
+    return new RegExp(source, "gu");
   } catch {
-    return /[\u00AD\u061C\u180E\u200B-\u200F\u202A-\u202E\u2060-\u206F\uFE00-\uFE0F\uFEFF]/gu;
+    return fallback;
   }
-})();
+};
+const INVISIBLE_RE = unicodeRegex(
+  String.raw`[\p{Cf}\p{Default_Ignorable_Code_Point}]`,
+  /[\u00AD\u061C\u180E\u200B-\u200F\u202A-\u202E\u2060-\u206F\uFE00-\uFE0F\uFEFF]/gu
+);
 // A blank braille cell shows as a space, so it is one.
-const SPACE_RUN_RE = /[\s\p{Cc}⠀]+/gu;
+const SPACE_RUN_RE = unicodeRegex(String.raw`[\s\p{Cc}⠀]+`, /[\s\u0000-\u001F\u007F-\u009F⠀]+/gu);
 // Folding alone would turn "10⁶" into "106", "3¾" into "33⁄4"
 // and "10₂" into "102": a different number. So before anything is
 // folded a raised number is written with "^", a fraction with "/", and any
