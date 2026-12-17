@@ -1720,6 +1720,7 @@ export class FleetSupervisor {
     // devices:supervisor:main. Cache their normalized messages by lastSeq so
     // every fleet tick can reconcile them without rereading unchanged logs.
     this._codingOwnerMessagesCache = new Map();
+    this._fastRequestsCache = null;
     // Active Work inventory can take minutes across the imported fleet. Keep
     // it serialized, but do not make the live fleet scan wait for it: the
     // snapshot and its freshness are useful while the follow-through pass is
@@ -11429,6 +11430,7 @@ Command preview: ${card.command ?? "(not supplied)"}`,
       windowDays: 90,
       now
     });
+    this._fastRequestsCache = { cachedAt: now, windowDays: 90, result: requestLedger };
 
     let tracked = 0;
     for (const request of requestLedger.items ?? []) {
@@ -11551,13 +11553,18 @@ Command preview: ${card.command ?? "(not supplied)"}`,
   // to close or reclassify existing rows. New transcript intake continues in
   // reconcileOwnerRequestIntake() on the normal fleet cadence.
   getRequestsFast({ limit = 250, status = null, project = null, windowDays = 14 } = {}) {
+    const now = this.now();
+    const cached = this._fastRequestsCache;
+    if (cached && cached.windowDays >= windowDays && now - cached.cachedAt < 15_000) {
+      return this._filterFastRequests(cached.result, { limit, status, project, windowDays, now });
+    }
     const state = this.getState();
     const portfolio = this.getPortfolio({ limit: 100 });
     // Use the persisted goal rows directly. projectAllItems() performs
     // source enrichment intended for a full audit and can take seconds on a
     // migrated fleet; the dashboard read only needs stable owner bindings.
     const activeWork = this.activeWork?.state?.items ?? [];
-    return this.requestsLedger.reconcile({
+    const result = this.requestsLedger.reconcile({
       messages: [],
       state,
       portfolio,
@@ -11568,8 +11575,40 @@ Command preview: ${card.command ?? "(not supplied)"}`,
       statusFilter: status,
       projectFilter: project,
       windowDays,
-      now: this.now()
+      now
     });
+    this._fastRequestsCache = { cachedAt: now, windowDays, result };
+    return result;
+  }
+
+  _filterFastRequests(result, { limit = 250, status = null, project = null, windowDays = 14, now = this.now() } = {}) {
+    const cutoff = now - Math.max(1, Math.min(90, Number(windowDays) || 14)) * 86_400_000;
+    const normStatus = typeof status === "string" ? status.trim().toLowerCase() : "";
+    const normProject = typeof project === "string" ? project.trim().toLowerCase() : "";
+    const items = (result?.items ?? []).filter(item => {
+      const created = Date.parse(item.createdAt ?? "");
+      if (Number.isFinite(created) && created < cutoff) return false;
+      if (normProject && !String(item.project ?? "").toLowerCase().includes(normProject)) return false;
+      if (!normStatus || normStatus === "all") return true;
+      if (normStatus === "open" || normStatus === "active") return item.stage !== "done";
+      if (normStatus === "blocked") return ["blocked", "retrying", "unblocking"].includes(item.status);
+      return item.stage === normStatus || item.status === normStatus;
+    });
+    const max = Math.max(1, Math.min(400, Number(limit) || 250));
+    return {
+      ...(result ?? {}),
+      at: new Date(now).toISOString(),
+      windowDays,
+      counts: {
+        total: items.length,
+        open: items.filter(item => item.stage !== "done").length,
+        waitingOnYou: items.filter(item => item.stage === "waiting_on_you").length,
+        movingForward: items.filter(item => item.stage === "moving_forward").length,
+        done: items.filter(item => item.stage === "done" && item.status !== "dismissed").length,
+        dismissed: items.filter(item => item.status === "dismissed").length
+      },
+      items: items.slice(0, max)
+    };
   }
 
   updateRequestStatus(id, { status, note = null, updatedBy = "owner" } = {}) {
