@@ -1091,6 +1091,7 @@ export class CdpBrowserEngine {
         throw error;
       }
     }
+    const wsUrl = await ready;
     return this.attachToCdpEndpoint(wsUrl, {
       initialUrl: opts.initialUrl,
       userDataDir: opts.userDataDir,
