@@ -60,6 +60,7 @@ const CODEX_WRAPPER_TAGS = [
 const fullStatusCache = new Map();
 const exhaustedProvidersCache = new Map();
 const topConsumersCache = new Map();
+const topConsumersInFlight = new Map();
 const sessionFileMetricsCache = new Map();
 const SESSION_FILE_CACHE_MAX = 400;
 
@@ -827,6 +828,10 @@ function consumerWeight(item) {
 }
 
 async function collectTopConsumers(homeDir, { forceRefresh = false, now = Date.now() } = {}) {
+  const inFlight = topConsumersInFlight.get(homeDir);
+  if (inFlight) return inFlight;
+
+  const run = (async () => {
   const cached = topConsumersCache.get(homeDir);
   if (!forceRefresh && cached && now >= cached.at && (now - cached.at) < CONSUMERS_CACHE_TTL_MS) {
     return cached.value;
@@ -843,6 +848,29 @@ async function collectTopConsumers(homeDir, { forceRefresh = false, now = Date.n
 
   topConsumersCache.set(homeDir, { at: now, value: combined });
   return combined;
+  })();
+  topConsumersInFlight.set(homeDir, run);
+  try {
+    return await run;
+  } finally {
+    if (topConsumersInFlight.get(homeDir) === run) topConsumersInFlight.delete(homeDir);
+  }
+}
+
+async function collectTopConsumersWithinBudget(homeDir, options, budgetMs, loader = collectTopConsumers) {
+  const work = Promise.resolve().then(() => loader(homeDir, options)).catch(() => []);
+  const budget = Number(budgetMs);
+  if (!Number.isFinite(budget) || budget <= 0) return work;
+  let timer;
+  const timeout = new Promise((resolve) => {
+    timer = setTimeout(() => resolve([]), budget);
+    timer.unref?.();
+  });
+  try {
+    return await Promise.race([work, timeout]);
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 function classifyProcessCommand(line) {
@@ -933,7 +961,9 @@ export async function collectLoadBalancerStatus({
   preferences = null,
   forceRefresh = false,
   now = Date.now(),
-  listProcesses = null
+  listProcesses = null,
+  topConsumersBudgetMs = null,
+  topConsumersLoader = null
 } = {}) {
   const smartModelRouting = resolveSmartModelRouting(preferences);
   const cacheKey = `${homeDir}|${proxyCacheKey(env)}`;
@@ -960,7 +990,12 @@ export async function collectLoadBalancerStatus({
     probeProxyAvailableProviders({ env, fetchImpl, forceRefresh, now }),
     checkAntigravityReady(homeDir, env),
     collectActiveProcesses(listProcesses),
-    collectTopConsumers(homeDir, { forceRefresh, now })
+    collectTopConsumersWithinBudget(
+      homeDir,
+      { forceRefresh, now },
+      topConsumersBudgetMs,
+      topConsumersLoader ?? collectTopConsumers
+    )
   ]);
 
   const qgAccounts = isPlainObject(quotaGuard?.accounts) ? quotaGuard.accounts : {};

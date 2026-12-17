@@ -442,6 +442,26 @@ test("collectLoadBalancerStatus degrades gracefully on an empty host without cli
   }
 });
 
+test("load-balancer health does not wait for slow top-consumer attribution", async (t) => {
+  clearLoadBalancerStatusCache();
+  const homeDir = makeTempHome(t);
+  const started = Date.now();
+  const result = await collectLoadBalancerStatus({
+    env: { PATH: "" },
+    homeDir,
+    fetchImpl: async () => ({ ok: true, status: 200, json: async () => ({ data: [{ id: "gpt-6.3-astra" }] }) }),
+    topConsumersBudgetMs: 5,
+    topConsumersLoader: async () => {
+      await new Promise((resolve) => setTimeout(resolve, 100));
+      return [{ id: "slow", provider: "codex", turns: 1 }];
+    }
+  });
+
+  assert.ok(Date.now() - started < 80, "health must not wait for consumer attribution");
+  assert.deepEqual(result.topConsumers, []);
+  assert.equal(result.ok, true);
+});
+
 test("changing the pool token never reuses a different account's cached models", async t => {
   const homeDir = makeTempHome(t);
   writeJson(path.join(homeDir, ".config/cliproxy-native/auth/codex-test.json"), { type: "codex", disabled: false });
