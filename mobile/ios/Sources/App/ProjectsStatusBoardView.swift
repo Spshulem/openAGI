@@ -2114,6 +2114,7 @@ struct ProjectDetailSheet: View {
                 ScrollView {
                     VStack(alignment: .leading, spacing: 14) {
                         headerCard
+                        outcomeSummaryCard
                         actionButtonsRow
 
                         if let feedback = actionFeedback {
@@ -2180,6 +2181,87 @@ struct ProjectDetailSheet: View {
     }
 
     // MARK: - Header & Actions
+
+    /// A quiet, scannable answer to the first question on a project page:
+    /// what is the project trying to prove, and what happens next? Keep this
+    /// above the detailed evidence so the owner never has to decode a dense
+    /// status collage before finding the current outcome.
+    private var outcomeSummaryCard: some View {
+        let tint = stageColor
+        let goal = ProjectStatusBoardSnapshot.nonEmpty(item.goal) ?? "No explicit goal recorded yet."
+        let next = ProjectStatusBoardSnapshot.nonEmpty(item.nextAction)
+            ?? ProjectStatusBoardSnapshot.nonEmpty(item.stageReason)
+            ?? "Open the project evidence to choose the next step."
+
+        return VStack(alignment: .leading, spacing: 10) {
+            HStack(alignment: .firstTextBaseline, spacing: 8) {
+                HStack(spacing: 5) {
+                    Image(systemName: "scope")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(tint)
+                    Text("Project outcome")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(Theme.ink)
+                }
+                Spacer(minLength: 4)
+                Text(item.stage.label)
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(tint)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 3)
+                    .background(tint.opacity(0.13), in: Capsule())
+            }
+
+            VStack(alignment: .leading, spacing: 3) {
+                Text("GOAL")
+                    .font(.system(size: 9.5, weight: .bold))
+                    .foregroundStyle(Theme.muted)
+                    .tracking(0.35)
+                Text(goal)
+                    .font(.subheadline.weight(.medium))
+                    .foregroundStyle(Theme.ink)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+            HStack(alignment: .top, spacing: 10) {
+                outcomeMetric("Needs you", value: item.totalNeedsYou, tint: Theme.caution)
+                outcomeMetric("Running", value: item.runningCount, tint: accentPalette.color)
+                outcomeMetric("Open PRs", value: item.openPrCount, tint: Theme.muted)
+            }
+
+            VStack(alignment: .leading, spacing: 3) {
+                Text("NEXT")
+                    .font(.system(size: 9.5, weight: .bold))
+                    .foregroundStyle(Theme.muted)
+                    .tracking(0.35)
+                Text(next)
+                    .font(.caption)
+                    .foregroundStyle(Theme.ink.opacity(0.84))
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+        .padding(12)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Theme.surfaceFill, in: RoundedRectangle(cornerRadius: Theme.cardRadius, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: Theme.cardRadius, style: .continuous)
+                .strokeBorder(tint.opacity(0.24), lineWidth: Theme.hairlineWidth)
+        )
+        .accessibilityIdentifier("project-detail-outcome-summary")
+    }
+
+    private func outcomeMetric(_ title: String, value: Int, tint: Color) -> some View {
+        VStack(alignment: .leading, spacing: 2) {
+            Text("\(value)")
+                .font(.headline.monospacedDigit())
+                .foregroundStyle(tint)
+            Text(title)
+                .font(.caption2)
+                .foregroundStyle(Theme.muted)
+                .lineLimit(1)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
 
     private var headerCard: some View {
         VStack(alignment: .leading, spacing: 8) {
