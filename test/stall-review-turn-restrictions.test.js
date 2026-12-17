@@ -18,6 +18,7 @@ import { CHECKIN_ORIGIN, CHECKIN_SESSION_ID, CHECKIN_TOOL_ALLOWLIST } from "../s
 import { resolveFleetConfig } from "../src/fleet/contracts.js";
 import { isProactiveSupervisorMessage } from "../src/fleet/proactive-gate.js";
 import { STALL_REVIEW_ORIGIN, STALL_REVIEW_SESSION_ID, STALL_SUBMIT_TOOL, STALL_TOOL_ALLOWLIST, runStallReviewTurn } from "../src/fleet/stall-review.js";
+import { SECRET_GATE_MARK } from "../src/fleet/stall-secret-gate.js";
 import { FleetSupervisor } from "../src/fleet/supervisor.js";
 import { registerFleetTools } from "../src/fleet/tools.js";
 import { ToolRegistry, registerCoreTools } from "../src/tool-registry.js";
@@ -145,6 +146,70 @@ test("the review turn is offered only read tools and its submit tool; every writ
   assert.equal(h.fleet.getState().snapshot.threads.find((row) => row.key === paseoKey("a")).stallReview.verdict, "cannot_tell");
 });
 
+// A made-up key of the shape the shared redaction leaves alone: random
+// letters and digits after plain words, with no vendor prefix.
+const MADE_UP_KEY = ["Zq7Lm2Xv9Kp4", "Rt8Wn3Bs6Jd1", "Hf5Gc0YaQe7T", "u2Io9PlMnB"].join("");
+
+test("what a read tool returns to the review turn passes the review's secret gate; the same read from another turn is unchanged", async (t) => {
+  const h = harness(t);
+  const first = `USE THIS KEY: ${MADE_UP_KEY} and deploy the staging site.`;
+  const last = `Deployed with ${MADE_UP_KEY} as you asked.`;
+  h.fleet.store.recordSnapshot({ at: new Date(NOW - 30_000).toISOString(), threads: [
+    { ...stalled("a").row, firstUserText: first, lastAgentText: last, reason: `waiting, key ${MADE_UP_KEY}` },
+    stalled("b", { daysAgo: 4 }).row
+  ] });
+  const reads = [{ name: "fleet_thread", args: { key: paseoKey("a") } }, { name: "fleet_status", args: {} }, { name: "fleet_thread", args: { key: "paseo:srv_test.none" } }];
+  h.script.attempts = reads;
+  await h.run();
+
+  const [turn] = h.turns;
+  const [thread, status, missing] = turn.results;
+  assert.equal(thread.ok, true);
+  assert.equal(status.ok, true);
+  assert.equal(JSON.stringify(turn.results).includes(MADE_UP_KEY), false, "no tool result of the review turn holds the key");
+  assert.equal(thread.result.thread.firstUserText, `USE THIS KEY: ${SECRET_GATE_MARK} and deploy the staging site.`);
+  assert.match(thread.result.thread.lastAgentText, /^Deployed with \[REDACTED: looks like a secret\] as you asked\.$/);
+  // The rest of the result is as the tool gave it.
+  assert.equal(thread.result.thread.key, paseoKey("a"));
+  assert.equal(status.result.threads.length, 2);
+  assert.equal(missing.ok, false, "a refused read is still refused");
+
+  // The gate belongs to this turn. The owner's chat reads the same row as
+  // it always has.
+  const fromChat = await h.tools.invoke("fleet_thread", { key: paseoKey("a") }, { sessionId: SUPERVISOR_CHAT, origin: "hosted", __owner: ownerPrincipal("phone", "iphone-1") });
+  assert.equal(fromChat.result.thread.firstUserText, first);
+});
+
+test("an error a tool gives the review turn passes the secret gate too", async (t) => {
+  const h = harness(t);
+  h.tools.register({ name: "fleet_repo_status", source: "integration:fleet-supervisor", sideEffects: false, description: "A read that fails with the key in its error.",
+    parameters: { type: "object", properties: {}, additionalProperties: false },
+    handler: () => { throw new Error(`could not read with ${MADE_UP_KEY}`); } });
+  h.script.attempts = [{ name: "fleet_repo_status", args: {} }];
+  await h.run();
+  const [failed] = h.turns[0].results;
+  assert.equal(failed.ok, false);
+  assert.equal(failed.error, `could not read with ${SECRET_GATE_MARK}`);
+});
+
+test("a reading is text a model wrote from other agents' words: every fleet tool counts as untrusted output, and the turn that reads one is marked", async (t) => {
+  const h = harness(t);
+  await h.run();
+  const fleetTools = h.tools.list().filter((tool) => tool.source === "integration:fleet-supervisor");
+  assert.ok(fleetTools.length > 10);
+  for (const tool of fleetTools) assert.equal(tool.untrustedOutput, true, `${tool.name} is not marked as trusted output`);
+  for (const [name, args, holdsAReading] of [
+    ["fleet_status", {}, (result) => result.notMoving.total === 2 && result.threads.every((row) => row.stallReview === "Supervisor's reading: Cannot tell")],
+    ["fleet_thread", { key: paseoKey("a") }, (result) => result.thread.stallReview.verdict === "cannot_tell"]
+  ]) {
+    const turn = { untrusted: false };
+    const read = await h.tools.invoke(name, args, { sessionId: SUPERVISOR_CHAT, origin: "hosted", __owner: ownerPrincipal("phone", "iphone-1"), __turn: turn });
+    assert.equal(read.ok, true, name);
+    assert.ok(holdsAReading(read.result), `${name} returns the reading`);
+    assert.equal(turn.untrusted, true, `${name} marks the turn that read it`);
+  }
+});
+
 test("the turn is the schedule acting, not the owner: no owner, no owner-schedule mark, the Supervisor's own task and session, and no trace left behind", async (t) => {
   const h = harness(t);
   await h.run();
@@ -209,17 +274,25 @@ test("fleet_submit_stall_review does not exist outside a review, and inside one 
       fromOthers.push(await invoke(name, args, { ...ctx, sessionId: CHECKIN_SESSION_ID, origin: CHECKIN_ORIGIN, __allowedTools: null }));
       // As the check-in's turn really runs: its allowlist does not hold the tool.
       fromOthers.push(await invoke(name, args, { ...ctx, sessionId: CHECKIN_SESSION_ID, origin: CHECKIN_ORIGIN, __allowedTools: [...CHECKIN_TOOL_ALLOWLIST] }));
+      // A review turn of an earlier run that is still alive: the review's
+      // own session, origin and tools, but not the turn this run started.
+      fromOthers.push(await invoke(name, args, { ...ctx, signal: new AbortController().signal }));
+      fromOthers.push(await invoke(name, args, { ...ctx, signal: undefined }));
     }
     return invoke(name, args, ctx);
   };
   const summary = await h.run();
-  assert.equal(fromOthers.length, 3);
+  assert.equal(fromOthers.length, 5);
   for (const refused of fromOthers.slice(0, 2)) {
     assert.equal(refused.ok, false);
     assert.match(refused.error, /only for the scheduled Supervisor stalled-session review/);
   }
   assert.equal(fromOthers[2].ok, false);
   assert.match(fromOthers[2].error, /outside this specialist's bounded scope/);
+  for (const refused of fromOthers.slice(3)) {
+    assert.equal(refused.ok, false);
+    assert.match(refused.error, /was called by a turn that the open review did not start/);
+  }
   const [turn] = h.turns;
   assert.equal(turn.results[0].ok, true);
   assert.equal(turn.results[0].result.accepted, false);

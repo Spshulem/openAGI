@@ -7,7 +7,7 @@ import fs from "node:fs";
 import path from "node:path";
 import test from "node:test";
 import { DatabaseSync } from "node:sqlite";
-import { createReadingStore, isProviderErrorLine, paseoStatements, readPaseoTimeline, readTranscriptFile } from "../src/fleet/stall-transcripts.js";
+import { createReadingStore, isProviderErrorLine, middleCut, paseoStatements, readPaseoTimeline, readTranscriptFile, startOmitted } from "../src/fleet/stall-transcripts.js";
 import {
   API_ID, DAY, HOUR, MIB, NOW, agent, ago, boxId, claudeLine, codexLine, codexMeta, codexToolOutput, failed, iso, tmp, user, writeClaude, writeCodex, writePaseoHome
 } from "./support/stall-fixtures.js";
@@ -436,6 +436,52 @@ test("a Paseo timeline holds a long agent message in pieces", (t) => {
   assert.equal(timelineOf(t, paseoHome, "empty").reason, "Paseo holds no messages of this agent's timeline");
 });
 
+// ---------- kept texts ----------
+
+test("a long text is cut where no token is cut in two, and only when the cut leaves out at least twice what its own mark adds", () => {
+  const id = "0f8fad5b-d9cb-469f-a165-70867728950e";
+  // The wanted place falls inside the id, wherever in it: the cut moves to
+  // the white space beside it, in a middle cut and in a cut of the start.
+  for (let lead = 590; lead <= 630; lead += 4) {
+    const text = `${"word ".repeat(200).slice(0, lead)} ${id} ${"tail ".repeat(200)}`;
+    const middle = middleCut(text, 1_000);
+    assert.match(middle, /\n\[… [\d,]+ characters left out here …\]\n/);
+    assert.ok(middle.includes(id) || !/[0-9a-f]{4}-[0-9a-f]{4}|70867728950e|0f8fad5b/.test(middle), `a piece of the id is left with ${lead} characters before it`);
+    const end = startOmitted(text, text.length - lead - 20);
+    assert.ok(end.includes(id) || !/[0-9a-f]{4}-[0-9a-f]{4}|70867728950e|0f8fad5b/.test(end), `a piece of the id is left at the start with ${lead} characters before it`);
+  }
+  // With no white space near, the cut falls beside the id, not inside it.
+  const path = `${"a/".repeat(400)}${id}/${"b/".repeat(400)}`;
+  const cut = middleCut(path, 1_000);
+  assert.ok(cut.includes(id) || !cut.includes(id.slice(0, 8)) && !cut.includes(id.slice(-12)));
+
+  // The mark says how much is gone, and what is kept is the text's own.
+  const long = "The export ran clean. ".repeat(200);
+  const shown = middleCut(long, 1_000);
+  const [, said] = /… ([\d,]+) characters left out here …/.exec(shown);
+  const [head, tail] = shown.split(/\n\[… [\d,]+ characters left out here …\]\n/);
+  assert.ok(long.startsWith(head) && long.trimEnd().endsWith(tail.trimEnd()));
+  assert.ok(Number(said.replace(/,/g, "")) > 3_000);
+
+  // A text a few characters over its bound is left whole: a mark longer
+  // than what it replaces saves nothing and hides something.
+  const barely = `${"The export ran clean. ".repeat(46)}Done.`;
+  assert.ok(barely.length > 1_000 && barely.length < 1_030);
+  assert.equal(middleCut(barely, 1_000), barely);
+  assert.equal(startOmitted(barely, 1_000), barely);
+  // So is one whose cut would save less than the mark is long.
+  const alittle = `${"The export ran clean. ".repeat(48)}Done.`;
+  assert.equal(alittle.length, 1_061);
+  assert.equal(middleCut(alittle, 1_000), alittle);
+  assert.equal(startOmitted(alittle, 1_000), alittle);
+  // From twice the mark on, the cut is made.
+  assert.match(middleCut(`${alittle}${"The export ran clean. ".repeat(3)}`, 1_000), /\n\[… 1\d\d characters left out here …\]\n/);
+  assert.equal(middleCut("short", 1_000), "short");
+  const ended = startOmitted(long, 1_000);
+  assert.match(ended, /^\[… the first [\d,]+ characters of this message are not shown …\]\n/);
+  assert.ok(long.endsWith(ended.slice(ended.indexOf("\n") + 1)));
+});
+
 // ---------- readings kept on disk ----------
 
 test("readings are kept on disk in a private, bounded folder and are good only for the stamp they were taken at", (t) => {
@@ -448,6 +494,17 @@ test("readings are kept on disk in a private, bounded folder and are good only f
   // The file changed since: the reading no longer stands.
   assert.equal(store.get("file:/work/a.jsonl", "11:2"), null);
   assert.equal(store.get("file:/work/b.jsonl", "10:1"), null);
+  // Neither does one kept by another version of the reader, whose marks and
+  // cuts are not this one's: the transcript is read again.
+  const [kept] = fs.readdirSync(store.dir);
+  const entry = JSON.parse(fs.readFileSync(path.join(store.dir, kept), "utf8"));
+  assert.equal(Number.isInteger(entry.format), true);
+  fs.writeFileSync(path.join(store.dir, kept), JSON.stringify({ ...entry, format: entry.format - 1 }), { mode: 0o600 });
+  assert.equal(store.get("file:/work/a.jsonl", "10:1"), null);
+  const { format, ...unversioned } = entry;
+  fs.writeFileSync(path.join(store.dir, kept), JSON.stringify(unversioned), { mode: 0o600 });
+  assert.equal(store.get("file:/work/a.jsonl", "10:1"), null);
+  assert.equal(store.set("file:/work/a.jsonl", "10:1", reading), true);
 
   // Readings hold conversation text: only this user may read them.
   assert.equal(fs.statSync(store.dir).mode & 0o777, 0o700);

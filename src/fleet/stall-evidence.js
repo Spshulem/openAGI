@@ -28,7 +28,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { createHash } from "node:crypto";
-import { middleOmitted, recentTranscript, redactDeep } from "./checkin-compose.js";
+import { recentTranscript, redactDeep } from "./checkin-compose.js";
 import { openImmutableDb, openReadOnlyDb, parsePaseoThreadKey, parsePrRef, prRefKey, redactSecrets, toIso } from "./contracts.js";
 import { findLinkedTranscript } from "./conversation.js";
 import { titlesMatchForFailover } from "./paseo-delivery.js";
@@ -40,12 +40,14 @@ import {
   actionsByThread,
   afterFirstParagraph,
   isOwnersWish,
+  isTheSupervisors,
   labelUserMessage,
   mayBeTheOwners,
+  squeeze,
   wordsDigest
 } from "./stall-authorship.js";
 import { countGateMarks, gateSecretsDeep, replaceOwnIds } from "./stall-secret-gate.js";
-import { WISH_SPAN_MS, createReadingStore, paseoStatements, readPaseoTimeline, readTranscriptFile, startOmitted } from "./stall-transcripts.js";
+import { WISH_SPAN_MS, createReadingStore, middleCut, paseoStatements, readPaseoTimeline, readTranscriptFile, startOmitted } from "./stall-transcripts.js";
 
 export { foldActionLog } from "./stall-authorship.js";
 
@@ -74,6 +76,11 @@ export const DEFAULT_IMPORT_WINDOWS = Object.freeze([
 // as one broadcast or one automatic prompt, and as one forwarded text.
 const SAME_WORDS_BURST_MS = 90_000;
 const SAME_TEXT_FORWARD_MS = 10 * 60_000;
+// The shortest text, with its white space squeezed, whose arrival in
+// another session is worth reporting: "finish", "Resume working." and
+// "Owner answer: keep going." reach many sessions that have nothing to do
+// with each other.
+const SAME_TEXT_MIN_CHARS = 80;
 // Two records of one message, one in the provider's transcript and one in
 // Paseo's timeline, lie this close when both clocks are real.
 const TWIN_MS = 10 * 60_000;
@@ -114,6 +121,8 @@ export function createStallReader(options = {}) {
     glances: new Map(),
     agentRecords: { builtAt: 0, files: new Map(), byId: new Map(), bySession: new Map() },
     paseo: null,
+    // Set when Paseo's database is there and could not be opened or read.
+    paseoUnreadable: false,
     // Words seen across sessions: fingerprint to where and when.
     words: new Map(),
     wordsOfUnit: new Map(),
@@ -138,29 +147,69 @@ export function createStallReader(options = {}) {
   return reader;
 }
 
-export function closeStallReader(reader) {
+// Closes the reader's connection to Paseo's database, if it has one.
+function closePaseoDatabase(reader) {
   try { reader?.paseo?.db?.close(); } catch { /* already closed */ }
   if (reader) reader.paseo = null;
+}
+
+export function closeStallReader(reader) {
+  closePaseoDatabase(reader);
 }
 
 // How long a pass trusts its list of which Paseo timelines grew.
 const TIMELINE_SEQS_TTL_MS = 5_000;
 
 // Where each Paseo timeline ends, from one query, so a pass can tell which
-// timelines grew since it last read them without asking for each.
+// timelines grew since it last read them without asking for each. Null when
+// Paseo's database cannot be read; a query that fails closes the connection,
+// so the next call opens the file afresh.
 async function timelineEnds(reader) {
-  const statements = await paseoDatabase(reader);
+  const fresh = reader.paseo?.nextSeq && Date.now() - reader.paseo.nextSeqAt <= TIMELINE_SEQS_TTL_MS;
+  if (fresh) return reader.paseo.nextSeq;
+  // Asked afresh: the moment to notice that Paseo put another file in place.
+  const statements = await paseoDatabase(reader, { checkFile: true });
   if (!statements) return null;
-  if (!reader.paseo.nextSeq || Date.now() - reader.paseo.nextSeqAt > TIMELINE_SEQS_TTL_MS) {
+  try {
     reader.paseo.nextSeq = new Map(statements.scopes.all().map((scope) => [scope.agent_id, Number(scope.next_seq)]));
     reader.paseo.nextSeqAt = Date.now();
+  } catch {
+    closePaseoDatabase(reader);
+    reader.paseoUnreadable = true;
+    return null;
   }
   return reader.paseo.nextSeq;
 }
 
-async function paseoDatabase(reader) {
-  if (reader.paseo) return reader.paseo.statements;
+// Which file a path names now: Paseo replaces its database with another
+// file on a restore or a migration, and a connection to the old one would
+// go on reading what is no longer there.
+function fileIdentity(file) {
+  try {
+    const stat = fs.statSync(file);
+    return `${stat.dev}:${stat.ino}`;
+  } catch {
+    return null;
+  }
+}
+
+// The reader's connection to Paseo's database. A failed open is not kept:
+// the next call tries again, so a database that was briefly away does not
+// stay unread until the service restarts. With `checkFile` the open
+// connection is given up when the path names another file than the one it
+// was opened on.
+async function paseoDatabase(reader, { checkFile = false } = {}) {
   const file = path.join(paseoHomeOf(reader), "paseo.db");
+  if (reader.paseo && !(checkFile && fileIdentity(file) !== reader.paseo.identity)) return reader.paseo.statements;
+  closePaseoDatabase(reader);
+  const identity = fileIdentity(file);
+  // No file: there is no Paseo on this machine, which is not a failure.
+  // Where Paseo keeps its agent records the database belongs beside them,
+  // and its absence (in the middle of a restore, say) is one.
+  if (!identity) {
+    if (fs.existsSync(path.join(paseoHomeOf(reader), "agents"))) reader.paseoUnreadable = true;
+    return null;
+  }
   // Paseo writes this database while it is read. A read-only connection
   // sees what is still in the write-ahead log; the immutable fallback does
   // not, and is used only when the first cannot be opened.
@@ -169,7 +218,11 @@ async function paseoDatabase(reader) {
   if (db) {
     try { statements = paseoStatements(db); } catch { try { db.close(); } catch { /* not open */ } }
   }
-  reader.paseo = { db: statements ? db : null, statements };
+  if (!statements) {
+    reader.paseoUnreadable = true;
+    return null;
+  }
+  reader.paseo = { db, statements, identity, nextSeq: null, nextSeqAt: 0 };
   return statements;
 }
 
@@ -370,12 +423,19 @@ async function timelineReading(reader, agentId, limit) {
   const ends = await timelineEnds(reader);
   if (!ends) return { source: "paseo-timeline", available: false, reason: "Paseo's database could not be opened" };
   const stamp = `seq:${ends.get(agentId) ?? "none"}:${reader.until ?? ""}`;
-  return reading(reader, `paseo-timeline:${agentId}`, stamp, limit, async () => {
-    reader.stats.timelinesRead += 1;
-    try { return readPaseoTimeline(reader.paseo.statements, agentId, { until: reader.until }); } catch (error) {
-      return { source: "paseo-timeline", available: false, reason: `Paseo's timeline could not be read (${error?.code ?? "read error"})` };
-    }
-  });
+  try {
+    return await reading(reader, `paseo-timeline:${agentId}`, stamp, limit, async () => {
+      reader.stats.timelinesRead += 1;
+      return readPaseoTimeline(reader.paseo.statements, agentId, { until: reader.until });
+    });
+  } catch (error) {
+    // A read that failed is not kept as the timeline's reading, and the
+    // connection it failed on is given up: the next pass opens the file
+    // afresh and reads the timeline again.
+    closePaseoDatabase(reader);
+    reader.paseoUnreadable = true;
+    return { source: "paseo-timeline", available: false, reason: `Paseo's timeline could not be read (${error?.code ?? "read error"})` };
+  }
 }
 
 // ---------- one chat's records, merged ----------
@@ -396,6 +456,13 @@ const timeOf = (message) => Date.parse(message?.at ?? "");
 // point at the same message.
 function preparedReading(read, sourceIndex, windows) {
   const byId = new Map();
+  // The agent's reply kept beside a message has a time of its own, which
+  // can be an import's just as the message's can.
+  const replyWithItsClock = (reply) => {
+    if (!reply) return reply;
+    const { clockReliable, ...rest } = reply;
+    return clockReliable === false || inImportWindow(reply.at, windows) ? { ...rest, timeUnreliable: true } : rest;
+  };
   const prepare = (message) => {
     if (!message) return null;
     const id = `${sourceIndex}:${Number.isFinite(message.seq) ? `s${message.seq}` : Number.isFinite(message.order) ? message.order : "first"}`;
@@ -407,11 +474,16 @@ function preparedReading(read, sourceIndex, windows) {
     const prepared = unreliable && boxAt
       ? { ...rest, at: boxAt, id, sourceIndex, clock: "transcript", timeFrom: "the message box id" }
       : { ...rest, id, sourceIndex, clock: unreliable ? "unreliable" : message.at ? "transcript" : "none" };
+    if (prepared.reply) prepared.reply = { ...prepared.reply, first: replyWithItsClock(prepared.reply.first), last: replyWithItsClock(prepared.reply.last) };
     byId.set(id, prepared);
     return prepared;
   };
+  // How far back the read went is the time of the oldest row it saw, and
+  // that too can be the time of an import.
+  const { readBackToIsImportTime, ...scan } = read.scan ?? {};
   return {
     ...read,
+    scan: { ...scan, ...(scan.readBackTo && (readBackToIsImportTime || inImportWindow(scan.readBackTo, windows)) ? { readBackToNote: IMPORT_TIME_NOTE } : {}) },
     tail: read.tail.map(prepare),
     olderWishes: read.olderWishes.map(prepare),
     olderSupervisor: read.olderSupervisor.map(prepare),
@@ -425,12 +497,15 @@ const userSideOf = (read) => [...new Set([...read.tail, ...read.olderWishes, ...
 
 // Gives each message of the provider transcripts what Paseo's timeline
 // knows about the same message: the kind of client id its row carries.
-// Matched from the newest back, each timeline row once: by its words, and
-// when the words differ between the two records, by the same moment.
+// Matched from the newest back, each timeline row once: by the id Paseo's
+// own tag on the message quotes, else by its words, and when the words
+// differ between the two records, by the same moment.
 function attachPaseoRows(natives, timeline) {
   const rows = userSideOf(timeline).sort((a, b) => (b.seq ?? 0) - (a.seq ?? 0));
   const byWords = new Map();
+  const byClientId = new Map();
   for (const row of rows) {
+    if (row.clientId) byClientId.set(row.clientId, row);
     if (!row.digest) continue;
     if (!byWords.has(row.digest)) byWords.set(row.digest, []);
     byWords.get(row.digest).push(row);
@@ -439,6 +514,21 @@ function attachPaseoRows(natives, timeline) {
   const near = (row, message, within) => !(reliable(row) && reliable(message)) || Math.abs(timeOf(row) - timeOf(message)) <= within;
   const unmatched = [];
   for (const message of messages) {
+    // A turn Paseo handed the agent with its tags holds messages the
+    // timeline has a row for each, under the id the tag quotes: ones that
+    // waited while the agent was busy, glued into one turn, or one it put
+    // in again. When every piece has its row, the turn is a copy and not a
+    // message more: the rows stand for the messages, each told what Paseo's
+    // tag says of it, and the copy is the message box's when every piece
+    // the tags call the app user's has a row with the message box's id.
+    const pieces = (message.marks?.paseoTag?.pieces ?? []).filter((piece) => piece.kind === "user-message" || piece.kind === "agent-message");
+    const pairs = pieces.map((piece) => ({ piece, row: byClientId.get(piece.id) ?? null }));
+    if (pieces.length && pairs.every((pair) => pair.row)) {
+      for (const { piece, row } of pairs) row.marks = { ...row.marks, paseoTag: { kinds: [piece.kind], pieces: [piece] } };
+      const fromTheUser = pairs.filter(({ piece }) => piece.kind === "user-message");
+      Object.assign(message, { copyOfPaseoRows: pairs.length, ...(fromTheUser.length && fromTheUser.every(({ row }) => row.paseo === "message-box") ? { paseo: "message-box" } : {}) });
+      continue;
+    }
     const twin = (byWords.get(message.digest) ?? []).find((row) => !row.twin && near(row, message, TWIN_MS));
     if (twin) Object.assign(twin, { twin: message.id }) && Object.assign(message, { paseo: twin.paseo });
     else unmatched.push(message);
@@ -515,7 +605,7 @@ async function gatherChat(unit, reader, { depth = "deep", limit = null, since = 
     if (!read.available) continue;
     const prepared = preparedReading(read, sources.length, windows);
     natives.push(prepared);
-    sources.push({ kind: read.source, role: session.role === "current" ? "the session the chat is on now" : "a previous session of the same chat", provider: session.provider, file: session.file, sessionId: session.sessionId, openedBy: read.session?.openedBy ?? null, account: read.session?.account ?? null, scan: read.scan, reading: prepared });
+    sources.push({ kind: read.source, role: session.role === "current" ? "the session the chat is on now" : "a previous session of the same chat", provider: session.provider, file: session.file, sessionId: session.sessionId, openedBy: read.session?.openedBy ?? null, account: read.session?.account ?? null, scan: prepared.scan, reading: prepared });
   }
   let timeline = null;
   if (unit.agentId) {
@@ -523,7 +613,7 @@ async function gatherChat(unit, reader, { depth = "deep", limit = null, since = 
     if (read.notReadYet) return read;
     if (read.available) {
       timeline = preparedReading(read, sources.length, windows);
-      sources.push({ kind: read.source, role: "Paseo's timeline of the whole chat", scan: read.scan, reading: timeline });
+      sources.push({ kind: read.source, role: "Paseo's timeline of the whole chat", scan: timeline.scan, reading: timeline });
     }
   }
   if (!sources.length) return unreadable(unit, "no transcript for this session was found on this machine");
@@ -547,7 +637,10 @@ async function gatherChat(unit, reader, { depth = "deep", limit = null, since = 
   const timelineOnly = natives.length ? fromTimeline.filter((message) => reliable(message) || message.paseo === "message-box") : fromTimeline;
   const inTime = (list) => (natives.length ? list.slice().sort((a, b) => (timeOf(a) || 0) - (timeOf(b) || 0)) : list.slice().sort((a, b) => (a.seq ?? 0) - (b.seq ?? 0)));
   const unique = (list) => [...new Set(list)];
-  const userSide = inTime(unique([...natives.flatMap((read) => [...read.olderSupervisor, ...read.olderWishes, ...read.tail.filter((message) => message.side === "user")]), ...timelineOnly]));
+  // A turn that only repeats messages the timeline has a row for each is
+  // shown where it stands in the conversation and counted nowhere.
+  const ownRecords = natives.flatMap((read) => [...read.olderSupervisor, ...read.olderWishes, ...read.tail.filter((message) => message.side === "user")]).filter((message) => !message.copyOfPaseoRows);
+  const userSide = inTime(unique([...ownRecords, ...timelineOnly]));
 
   const others = [...natives, ...(timeline ? [timeline] : [])].filter((read) => read !== lead).reverse();
   let agentLastReal = lead.agentLastReal ?? others.find((read) => read.agentLastReal)?.agentLastReal ?? null;
@@ -591,9 +684,12 @@ async function gatherChat(unit, reader, { depth = "deep", limit = null, since = 
 
 // ---------- the same words across sessions ----------
 
-// Records where a chat's wish-carrying messages were seen, so another chat
-// can tell that the same words reached it at the same time. A chat read
-// again replaces what it recorded before.
+// Records where a chat's user-side messages were seen, so another chat can
+// tell that the same words reached it at the same time. Every message that
+// is not an app's insert is recorded, whatever it is taken for: the same
+// text can stand behind the Supervisor's label in one session and behind a
+// charter header in the next. A chat read again replaces what it recorded
+// before.
 function recordWords(reader, unitKey, gathered) {
   for (const digest of reader.wordsOfUnit.get(unitKey) ?? []) {
     const kept = (reader.words.get(digest) ?? []).filter((entry) => entry.unit !== unitKey);
@@ -608,11 +704,16 @@ function recordWords(reader, unitKey, gathered) {
     digests.add(digest);
   };
   for (const message of gathered.userSide) {
-    if (!message.wish || !reliable(message)) continue;
+    if (message.marks?.opening === "insert" || !reliable(message)) continue;
     const answer = message.reply?.last ?? message.reply?.first ?? null;
-    const entry = { unit: unitKey, at: timeOf(message), answered: answer ? { at: answer.at, text: middleOmitted(answer.text, 500).text } : null };
+    // The agent's reply is kept only beside a message that could carry a
+    // wish; for any other, whether it was answered is not known here.
+    const answered = !message.reply ? "not kept in the read of that session"
+      : answer ? { at: answer.at, ...(answer.timeUnreliable ? { timeUnreliable: IMPORT_TIME_NOTE } : {}), text: startOmitted(answer.text, 500) }
+        : "no agent message follows it there in the part that was read";
+    const entry = { unit: unitKey, at: timeOf(message), answered, long: squeeze(message.text).length >= SAME_TEXT_MIN_CHARS };
     put(message.digest, { ...entry, part: "whole" });
-    put(wordsDigest(afterFirstParagraph(message.text)), { ...entry, part: "after the first paragraph" });
+    put(wordsDigest(afterFirstParagraph(message.text, SAME_TEXT_MIN_CHARS)), { ...entry, part: "after the first paragraph" });
   }
   reader.wordsOfUnit.set(unitKey, [...digests]);
 }
@@ -630,22 +731,28 @@ function sameWordsElsewhere(reader, unitKey, message) {
 // The other sessions the same text went to within a few minutes: the whole
 // message, or everything after a first paragraph that differs (the
 // Supervisor's forward tool puts its own note there), and whether the agent
-// there answered it.
+// there answered it. Only a text long enough to be somebody's own is looked
+// for: a stock word or a generic relay reaches many unrelated sessions.
 function sameTextElsewhere(reader, unitKey, message) {
   if (!reliable(message)) return [];
   const at = timeOf(message);
-  const body = wordsDigest(afterFirstParagraph(message.text));
+  const whole = squeeze(message.text).length >= SAME_TEXT_MIN_CHARS ? message.digest : null;
+  const body = wordsDigest(afterFirstParagraph(message.text, SAME_TEXT_MIN_CHARS));
   const found = new Map();
   const look = (digest, mine) => {
     for (const entry of reader.words.get(digest) ?? []) {
       if (entry.unit === unitKey || Math.abs(entry.at - at) > SAME_TEXT_FORWARD_MS || found.has(entry.unit)) continue;
+      // The whole of a short message there is not this text after its
+      // first paragraph, even when the first words agree.
+      if (entry.part === "whole" && !entry.long) continue;
       found.set(entry.unit, { ...entry, same: mine === "whole" && entry.part === "whole" ? "the whole message" : "the text after a first paragraph that differs" });
     }
   };
-  look(message.digest, "whole");
+  if (whole) look(whole, "whole");
   if (body) look(body, "after the first paragraph");
   return [...found.values()];
 }
+
 
 // ---------- one chat's facts ----------
 
@@ -684,7 +791,7 @@ function judgedChat(gathered, unit, context) {
   const typed = userSide.filter((message) => message.author === AUTHOR.TYPED);
   const ownerWords = userSide.filter(isOwnersWish);
   const unproven = userSide.filter(mayBeTheOwners);
-  const supervisor = userSide.filter((message) => message.author === AUTHOR.UNPROVEN && (message.sender === SENDER.SUPERVISOR || message.sender === SENDER.AUTOMATIC));
+  const supervisor = userSide.filter(isTheSupervisors);
   const agentLastReal = label(gathered.agentLastReal);
   const errorsAfter = gathered.errorsAfter ? { ...gathered.errorsAfter, last: label(gathered.errorsAfter.last) } : null;
   return {
@@ -839,17 +946,42 @@ const NOTICE_CARD_KINDS = new Set(["completed", "session-error", "limit", "infra
 
 // ---------- pull requests ----------
 
+// GitHub takes a repository's name in any letter case, and the Supervisor's
+// two records do not agree on one: its record of merged and closed pull
+// requests is keyed in lower case, its stored reads as each was written.
+const sameRef = (ref) => String(ref ?? "").toLowerCase();
+
+// The Supervisor's records of pull requests, each keyed without regard to
+// letter case: its last full reads, its record of merged and closed ones,
+// and the rows of sessions.
+function pullRequestRecords(context) {
+  if (context.prRecords) return context.prRecords;
+  const reads = new Map();
+  for (const [ref, read] of Object.entries(context.state?.lastPrReads ?? {})) {
+    const known = reads.get(sameRef(ref));
+    // Two spellings of one reference: the later read stands.
+    if (!known || String(read?.readAt ?? "") >= String(known.read?.readAt ?? "")) reads.set(sameRef(ref), { ref, read });
+  }
+  const terminal = new Map(Object.entries(context.state?.terminalPrs ?? {}).map(([ref, record]) => [sameRef(ref), { ref, record }]));
+  const rows = new Map((context.snapshot?.threads ?? []).filter((thread) => thread?.pr?.ref).map((thread) => [sameRef(thread.pr.ref), thread.pr]));
+  context.prRecords = { reads, terminal, rows };
+  return context.prRecords;
+}
+
 // What the Supervisor's stored reads know of one pull request: its last
 // full read, its record of merged and closed pull requests, and the rows of
 // other sessions. No call to GitHub is made here.
 function storedPullRequest(ref, context) {
-  const read = context.state?.lastPrReads?.[ref] ?? null;
-  const terminal = context.state?.terminalPrs?.[ref] ?? null;
-  const row = (context.prRows ??= new Map((context.snapshot?.threads ?? []).filter((thread) => thread?.pr?.ref).map((thread) => [thread.pr.ref, thread.pr]))).get(ref) ?? null;
+  const records = pullRequestRecords(context);
+  const read = records.reads.get(sameRef(ref))?.read ?? null;
+  const terminal = records.terminal.get(sameRef(ref))?.record ?? null;
+  const row = records.rows.get(sameRef(ref)) ?? null;
   if (!read && !terminal && !row) return null;
   const where = [read ? "the Supervisor's last stored read" : null, terminal ? "its record of merged and closed pull requests" : null, row ? "a session's row" : null].filter(Boolean);
   return {
-    ref,
+    // As a read or a row spells it; the record of merged and closed pull
+    // requests holds it in lower case.
+    ref: records.reads.get(sameRef(ref))?.ref ?? row?.ref ?? ref,
     title: read?.title ?? row?.title ?? null,
     state: terminal?.state ?? read?.state ?? row?.state ?? null,
     draft: (read?.isDraft ?? row?.isDraft) === true,
@@ -863,19 +995,18 @@ function storedPullRequest(ref, context) {
   };
 }
 
-// The pull request numbers on record, by number, to resolve a bare "#123".
+// The pull requests on record, by number, to resolve a bare "#123". One
+// pull request spelled in two letter cases is one.
 function knownPullRequestNumbers(context) {
   if (context.prNumbers) return context.prNumbers;
   const byNumber = new Map();
-  const add = (ref) => {
+  const records = pullRequestRecords(context);
+  for (const ref of [...records.reads.keys(), ...records.terminal.keys(), ...records.rows.keys()]) {
     const parsed = parsePrRef(ref);
-    if (!parsed) return;
+    if (!parsed) continue;
     if (!byNumber.has(parsed.number)) byNumber.set(parsed.number, new Set());
     byNumber.get(parsed.number).add(ref);
-  };
-  for (const ref of Object.keys(context.state?.lastPrReads ?? {})) add(ref);
-  for (const ref of Object.keys(context.state?.terminalPrs ?? {})) add(ref);
-  for (const thread of context.snapshot?.threads ?? []) if (thread?.pr?.ref) add(thread.pr.ref);
+  }
   context.prNumbers = byNumber;
   return byNumber;
 }
@@ -888,13 +1019,14 @@ const NAMED_PRS_SHOWN = 8;
 
 // The pull requests the conversation names, with what the Supervisor's own
 // stored reads know of each. A full reference is taken as written. A bare
-// number is looked up in the session's own repository first; when that has
-// no such pull request on record, the pull requests of other repositories
-// with that number are given and marked as matched by number alone.
+// number is a pull request of the session's own repository when it has one:
+// the same number in another repository is other work, and is not offered.
+// Only for a session with no repository on record are the pull requests on
+// record with that number given, marked as matched by number alone.
 function namedPullRequests(texts, row, context) {
-  const own = row.pr?.ref ?? null;
+  const own = sameRef(row.pr?.ref);
   const named = new Map();
-  const note = (key, entry) => { if (key !== own && !named.has(key)) named.set(key, entry); };
+  const note = (ref, entry) => { if (sameRef(ref) !== own && !named.has(sameRef(ref))) named.set(sameRef(ref), { ref, ...entry }); };
   const byNumber = knownPullRequestNumbers(context);
   for (const text of texts) {
     const body = String(text ?? "");
@@ -904,16 +1036,19 @@ function namedPullRequests(texts, row, context) {
       const number = Number(match[1]);
       const inOwnRepo = row.repo ? prRefKey(row.repo, number) : null;
       const candidates = [...(byNumber.get(number) ?? [])];
-      if (inOwnRepo && candidates.includes(inOwnRepo)) note(inOwnRepo, { as: `#${number}`, matchedBy: "its number, in this session's own repository" });
-      else if (candidates.length && candidates.length <= 3) {
-        for (const ref of candidates) note(ref, { as: `#${number}`, matchedBy: `its number alone: the conversation did not name the repository${inOwnRepo ? ", and this session's own repository has no such pull request on record" : ""}${candidates.length > 1 ? `; ${candidates.length} pull requests on record have this number` : ""}` });
-      } else if (/pr|pull/i.test(match[0])) note(`#${number}`, { as: `#${number}`, unknown: true });
+      const calledAPullRequest = /pr|pull/i.test(match[0]);
+      if (inOwnRepo) {
+        if (candidates.includes(sameRef(inOwnRepo))) note(inOwnRepo, { as: `#${number}`, matchedBy: "its number, in this session's own repository" });
+        else if (calledAPullRequest) note(`#${number}`, { as: `#${number}`, unknown: true });
+      } else if (candidates.length && candidates.length <= 3) {
+        for (const ref of candidates) note(ref, { as: `#${number}`, matchedBy: `its number alone: the conversation did not name the repository, and this session has none on record${candidates.length > 1 ? `; ${candidates.length} pull requests on record have this number` : ""}` });
+      } else if (calledAPullRequest) note(`#${number}`, { as: `#${number}`, unknown: true });
     }
   }
   const known = [];
   const notOnRecord = [];
-  for (const [key, entry] of named) {
-    const stored = entry.unknown ? null : storedPullRequest(key, context);
+  for (const entry of named.values()) {
+    const stored = entry.unknown ? null : storedPullRequest(entry.ref, context);
     if (!stored) { notOnRecord.push(entry.as); continue; }
     known.push({
       named: entry.as,
@@ -947,6 +1082,7 @@ function pullRequestFacts(row, context) {
   const state = stored?.state ?? pr.state ?? null;
   const settled = ["MERGED", "CLOSED"].includes(String(state ?? "").toUpperCase());
   const author = pr.author ?? read?.author ?? null;
+  const headBranch = pr.headRef ?? read?.headRef ?? null;
   const byOwnAccount = pr.authoredByViewer ?? read?.authoredByViewer ?? null;
   return {
     ref: pr.ref ?? null,
@@ -962,7 +1098,13 @@ function pullRequestFacts(row, context) {
       ...(byOwnAccount === true ? { authorNote: "GitHub does not count an approving review from a pull request's own author. The agents on this machine push under this account, so an approval has to come from another person, or the owner has to choose an administrator merge." } : {})
     }),
     baseBranch: pr.baseRef ?? read?.baseRef ?? "not in the Supervisor's record",
-    headCommit: pr.headOid ?? pr.head ?? read?.headOid ?? null,
+    headBranch: headBranch ?? "not in the Supervisor's record",
+    // The one record that ties a pull request to a session: it was opened
+    // from the branch the session works on. Null when either branch is not
+    // on record.
+    openedFromThisSessionsBranch: headBranch && row.branch ? headBranch === row.branch : null,
+    // Shortened as git shortens a commit id.
+    headCommit: String(pr.headOid ?? pr.head ?? read?.headOid ?? "").slice(0, 12) || null,
     changedFiles: pr.changedFiles ?? read?.changedFiles ?? null,
     files: Array.isArray(pr.files) ? pr.files.slice(0, 12) : [],
     checks: pr.ci?.state ?? pr.ciState ?? read?.ci?.state ?? null,
@@ -1077,14 +1219,35 @@ const RELATIONS = Object.freeze({
   continues: "the chat this one continues: the Supervisor created this one from it",
   pullRequest: "the same pull request",
   folder: "the same working folder",
+  accountAndFolder: "the same account and working folder, opened within a day of this one (weak: many sessions share this folder)",
   title: "the same title only (weak: nothing else links them)"
 });
+// How close two chats on one account in one folder must have been opened
+// to be shown beside each other.
+const OPENED_TOGETHER_MS = DAY;
 
 const titleKey = (title) => String(title ?? "").replace(/\s+/g, " ").trim().toLowerCase();
 
-// What each snapshot row is to the others: its chat's record, folder and
-// title. A row that is only a part of a chat is left out; a provider
-// session's row that stands for its Paseo chat carries the chat's record.
+// What the reader holds for a chat it has read that relating it needs: its
+// working folder, the account it runs on and when it was opened (Paseo's
+// record of the chat, else the real time of its first message).
+function heldChat(reader, key, record) {
+  const held = reader.units.get(key)?.gathered;
+  const read = held?.available ? held : null;
+  const account = read?.session.account ?? null;
+  const opened = Date.parse(record?.createdAt ?? (reliable(read?.first) ? read.first.at : ""));
+  return {
+    cwd: record?.cwd ?? read?.cwd ?? null,
+    account: account ? `${account.provider}:${account.id}` : null,
+    openedAt: Number.isFinite(opened) ? opened : null
+  };
+}
+
+// What each snapshot row is to the others: its chat's record, folder,
+// account and title. A row that is only a part of a chat is left out; a
+// provider session's row that stands for its Paseo chat carries the chat's
+// record. The account and the opening time are known for the chats the
+// reader has read: all the candidates once a pass of the list has run.
 async function relationIndex(context) {
   const threads = Array.isArray(context.snapshot?.threads) ? context.snapshot.threads : [];
   if (context.relationIndex?.threads === threads) return context.relationIndex;
@@ -1098,7 +1261,7 @@ async function relationIndex(context) {
     if (chat && chat.stands.key !== row.key) continue;
     const agentId = row.kind === "paseo" ? parsePaseoThreadKey(row.key)?.agentId ?? null : chat?.agentId ?? null;
     const record = agentId ? agents.byId.get(agentId) ?? null : null;
-    const entry = { row, record, cwd: record?.cwd ?? null, title: titleKey(row.title), ref: row.pr?.ref ?? null };
+    const entry = { row, record, ...heldChat(context.reader, row.key, record), title: titleKey(row.title), ref: sameRef(row.pr?.ref) || null };
     entries.push(entry);
     if (entry.cwd) byFolder.set(entry.cwd, (byFolder.get(entry.cwd) ?? 0) + 1);
   }
@@ -1117,13 +1280,17 @@ function relationOf(mine, other, byFolder) {
   }
   if (mine.ref && mine.ref === other.ref) return "pullRequest";
   if (sameFolder && (byFolder.get(mine.cwd) ?? 0) <= SHARED_FOLDER_MAX) return "folder";
+  // In a folder many sessions share, two chats on one account opened within
+  // a day of each other are likely one piece of work begun twice.
+  if (sameFolder && mine.account && mine.account === other.account && mine.openedAt !== null && other.openedAt !== null
+    && Math.abs(mine.openedAt - other.openedAt) <= OPENED_TOGETHER_MS) return "accountAndFolder";
   if (mine.title && mine.title === other.title) return "title";
   return null;
 }
 
 // A chat's own entry in the relation index.
-const ownEntry = (index, row, unit) => index.entries.find((entry) => entry.row.key === row.key)
-  ?? { row, record: unit.record, cwd: unit.record?.cwd ?? null, title: titleKey(row.title), ref: row.pr?.ref ?? null };
+const ownEntry = (index, row, unit, reader) => index.entries.find((entry) => entry.row.key === row.key)
+  ?? { row, record: unit.record, ...heldChat(reader, row.key, unit.record), title: titleKey(row.title), ref: sameRef(row.pr?.ref) || null };
 
 // The sessions the Supervisor created to continue this one: the one link
 // between two sessions that a record proves. For a caller that has to know
@@ -1134,14 +1301,14 @@ export async function continuationsOf(row, context = {}) {
   const chatRow = asked.partOf ?? row;
   const unit = asked.partOf ? await unitOf(chatRow, context) : asked;
   const index = await relationIndex(context);
-  const mine = ownEntry(index, chatRow, unit);
+  const mine = ownEntry(index, chatRow, unit, context.reader);
   return index.entries.filter((entry) => entry.row.key !== chatRow.key && relationOf(mine, entry, index.byFolder) === "continuation")
     .map((entry) => ({ key: entry.row.key, handle: stallHandle(entry.row.key), title: entry.row.title ?? null, created: entry.record?.createdAt ?? null }));
 }
 
 async function relatedSessions(row, unit, context) {
   const index = await relationIndex(context);
-  const mine = ownEntry(index, row, unit);
+  const mine = ownEntry(index, row, unit, context.reader);
   const order = Object.keys(RELATIONS);
   const related = index.entries.filter((entry) => entry.row.key !== row.key)
     .map((entry) => ({ entry, relation: relationOf(mine, entry, index.byFolder) })).filter((found) => found.relation)
@@ -1152,7 +1319,7 @@ async function relatedSessions(row, unit, context) {
     const real = relation === "continuation" || relation === "continues";
     const ownerWords = facts.available ? facts.owner.words.at(-1) ?? null : null;
     const lastUnproven = facts.available ? facts.unproven.at(-1) ?? null : null;
-    const stored = entry.ref ? storedPullRequest(entry.ref, context) : null;
+    const stored = entry.row.pr?.ref ? storedPullRequest(entry.row.pr.ref, context) : null;
     shown.push({
       handle: stallHandle(entry.row.key),
       title: entry.row.title ?? null,
@@ -1170,7 +1337,7 @@ async function relatedSessions(row, unit, context) {
       ...(real && facts.available ? {
         lastOwnerWords: ownerWords ? shownMessage(ownerWords, 600) : null,
         ...(ownerWords ? {} : { lastUnprovenUserSideMessage: lastUnproven ? shownMessage(lastUnproven, 600) : null }),
-        agentLastRealMessage: facts.agent.lastReal ? { at: facts.agent.lastReal.at, text: startOmitted(facts.agent.lastReal.text, 1_200) } : null,
+        agentLastRealMessage: facts.agent.lastReal ? { at: facts.agent.lastReal.at, ...(reliable(facts.agent.lastReal) ? {} : { timeUnreliable: IMPORT_TIME_NOTE }), text: startOmitted(facts.agent.lastReal.text, 1_200) } : null,
         endsOnProviderError: Boolean(facts.agent.errorsAfter)
       } : {}),
       ...(facts.available ? {} : { transcript: facts.reason })
@@ -1189,7 +1356,7 @@ export function stallHandle(key) {
 
 // Redacted first: a cut through the middle of a key would leave a piece of
 // it that no longer looks like one.
-const cut = (text, max) => middleOmitted(redactSecrets(String(text ?? "")), max).text;
+const cut = (text, max) => middleCut(redactSecrets(String(text ?? "")), max);
 const hoursBetween = (at, now) => (Number.isFinite(Date.parse(at ?? "")) ? Math.round(((now - Date.parse(at)) / HOUR) * 10) / 10 : null);
 const NOT_IN_THE_READ = "None in the part of the conversation that was read.";
 
@@ -1212,7 +1379,7 @@ function shownMessage(message, max, { detail = true } = {}) {
     ...(marks.prefix ? { prefix: marks.prefix } : {}),
     ...(marks.charter ? { sentWithProjectCharter: true } : {}),
     ...(marks.relay ? { relay: marks.relay } : {}),
-    text: message.side === "agent" ? startOmitted(message.text, max) : middleOmitted(message.text, max).text
+    text: message.side === "agent" ? startOmitted(message.text, max) : middleCut(message.text, max)
   };
 }
 
@@ -1221,6 +1388,8 @@ function shownMessage(message, max, { detail = true } = {}) {
 // to different lengths, and both keep their end.
 const sameAgentMessage = (reply, message) => Boolean(reply && message) && reply.at === message.at && reply.text.slice(-200) === message.text.slice(-200);
 const SHOWN_AS_THE_LAST_REPORT = "[the agent's last real message: shown under agentLastRealMessage]";
+// How many of the other sessions a text went to are shown beside it.
+const SAME_TEXT_SHOWN = 3;
 
 // A user-side message a bundle quotes, with the agent's reply that followed
 // it and the other sessions the same text went to. A reply that is the
@@ -1228,19 +1397,26 @@ const SHOWN_AS_THE_LAST_REPORT = "[the agent's last real message: shown under ag
 function quotedMessage(message, sizes, reader, unitKey, lastReal) {
   const reply = message.reply ?? null;
   const elsewhere = sameTextElsewhere(reader, unitKey, message);
-  const replyShown = (entry) => ({ at: entry.at, text: sameAgentMessage(entry, lastReal) ? SHOWN_AS_THE_LAST_REPORT : middleOmitted(entry.text, sizes.reply).text });
+  // A reply keeps its end, as the last report does: what the agent
+  // concluded or asked for stands in its closing lines.
+  const replyShown = (entry) => ({
+    at: entry.at,
+    ...(entry.timeUnreliable ? { timeUnreliable: IMPORT_TIME_NOTE } : {}),
+    text: sameAgentMessage(entry, lastReal) ? SHOWN_AS_THE_LAST_REPORT : startOmitted(entry.text, sizes.reply)
+  });
   return {
     ...shownMessage(message, sizes.wish),
     agentReplyAfterIt: reply?.first ? replyShown(reply.first) : null,
     ...(reply?.last ? { agentLastMessageBeforeTheNextUserSideMessage: replyShown(reply.last) } : {}),
     ...(reply && !reply.first ? { replyNote: reply.providerErrors ? `No agent message followed it, only ${reply.providerErrors} provider error line${reply.providerErrors === 1 ? "" : "s"}.` : "No agent message followed it in the part that was read." } : {}),
     ...(elsewhere.length ? {
-      sameTextWentToOtherSessions: elsewhere.slice(0, 3).map((entry) => ({
+      sameTextWentToOtherSessions: elsewhere.slice(0, SAME_TEXT_SHOWN).map((entry) => ({
         session: stallHandle(entry.unit),
         at: new Date(entry.at).toISOString(),
         same: entry.same,
-        answeredThere: entry.answered ?? "no agent message follows it there in the part that was read"
-      }))
+        answeredThere: entry.answered
+      })),
+      ...(elsewhere.length > SAME_TEXT_SHOWN ? { otherSessionsItWentToNotShown: elsewhere.length - SAME_TEXT_SHOWN } : {})
     } : {})
   };
 }
@@ -1304,7 +1480,7 @@ function shortenLongestTexts(bundle, maxChars) {
   let current = bundle;
   for (let limit = 1_200; limit >= 150 && JSON.stringify(current).length > maxChars; limit = Math.floor(limit * 0.7)) {
     const shorten = (value, path) => {
-      if (typeof value === "string") return path === "transcript.agentLastRealMessage.text" || value.length <= limit ? value : middleOmitted(value, limit).text;
+      if (typeof value === "string") return path === "transcript.agentLastRealMessage.text" || value.length <= limit ? value : middleCut(value, limit);
       if (Array.isArray(value)) return value.map((entry) => shorten(entry, `${path}[]`));
       if (value && typeof value === "object") return Object.fromEntries(Object.entries(value).map(([key, entry]) => [key, shorten(entry, path ? `${path}.${key}` : key)]));
       return value;
@@ -1534,6 +1710,7 @@ export async function listOwnerVisibleStalls(snapshot, context = {}) {
   reader.lastTurnAt = reader.clock();
   // Each pass asks Paseo afresh which timelines grew.
   if (reader.paseo) reader.paseo.nextSeqAt = 0;
+  reader.paseoUnreadable = false;
   const days = Math.round(wishWithinMs / DAY);
   const hours = Math.round(silentMs / HOUR);
   const leftOut = {};
@@ -1610,7 +1787,7 @@ export async function listOwnerVisibleStalls(snapshot, context = {}) {
       if (!facts.search.complete) skip("the owner's messages were not found within the read budget: unknown, not absent");
       else if ([...facts.owner.words, ...facts.unproven].some((message) => !reliable(message))) skip("the last message that could carry the owner's wish cannot be dated (its time is an import time)");
       else if (facts.owner.words.length || facts.unproven.length) skip(`the last message that could carry the owner's wish is more than ${days} days old`);
-      else skip("no message that could carry the owner's wish: only the Supervisor's own messages and app inserts");
+      else skip("no message that could carry the owner's wish: only the Supervisor's own messages, other agents' messages and app inserts");
       continue;
     }
     const keys = chatKeys(unit);
@@ -1654,6 +1831,10 @@ export async function listOwnerVisibleStalls(snapshot, context = {}) {
     // are in neither list and are read first by the next pass.
     complete: notReadYet === 0,
     notReadYet,
+    // Paseo's database is on this computer and could not be opened or read
+    // in this pass: every Paseo chat then looks as if it had no transcript,
+    // which says nothing about the chats.
+    ...(reader.paseoUnreadable ? { paseoDatabaseUnreadable: true } : {}),
     cost: {
       rows: rows.length,
       ms: reader.clock() - startedAt,

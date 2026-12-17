@@ -35,16 +35,110 @@ test("a long random string after a word such as key, token, secret, password or 
   assert.equal(gateSecretText(`key: ${value}\nkey: ${random(40)}`).replaced, 2);
 });
 
-test("a key with a vendor prefix is replaced wherever it stands when it is 40 characters or longer", () => {
-  for (const key of [`zz-live-${random(36)}`, `acme_${random(40)}`, `pk-test-abc-${random(30)}`]) {
-    assert.ok(key.length >= 40, key.length);
+test("a key with a vendor prefix is replaced wherever it stands when it is 28 characters or longer", () => {
+  for (const key of [`zz-live-${random(36)}`, `acme_${random(40)}`, `pk-test-abc-${random(30)}`, `zkv_${random(26)}`]) {
+    assert.ok(key.length >= 28, key.length);
     const gated = gateSecretText(`I pasted ${key} into the settings page.`);
     assert.equal(gated.replaced, 1, key.slice(0, 8));
     assert.equal(gated.text, `I pasted ${SECRET_GATE_MARK} into the settings page.`);
   }
-  // Shorter than 40 characters and after no telling word: left alone.
-  const short = `zz-${random(24)}`;
+  // Shorter than that and after no telling word: left alone.
+  const short = `zz-${random(22)}`;
   assert.equal(gateSecretText(`the build id is ${short}`).replaced, 0);
+});
+
+test("the telling word may stand anywhere inside a name: a secret after an environment variable or a field name is replaced", () => {
+  const value = random(36);
+  for (const line of [
+    `DB_PASSWORD=${value}`,
+    `AWS_SECRET_ACCESS_KEY=${value}`,
+    `STRIPE_SECRET_KEY="${value}"`,
+    `export MY_API_KEY=${value}`,
+    `GITHUB_TOKEN=${value}`,
+    `client_secret: ${value}`,
+    `clientSecret: ${value}`,
+    `"refresh_token": "${value}"`,
+    `accessToken=${value}`,
+    `auth_token: ${value}`,
+    `private_key: ${value}`,
+    `secretKey = '${value}'`,
+    `x-api-key: ${value}`,
+    `passwd=${value}`,
+    `pwd=${value}`,
+    `PASS=${value}`,
+    `--password=${value}`,
+    `-p${value}`
+  ]) {
+    const gated = gateSecretText(`Set it up. ${line}\nThen deploy.`);
+    assert.equal(gated.replaced, 1, line.replace(value, "<value>"));
+    assert.equal(gated.text.includes(value), false, line.replace(value, "<value>"));
+    assert.match(gated.text, /^Set it up\. /);
+    assert.match(gated.text, /\nThen deploy\.$/);
+  }
+});
+
+test("a value given to such a name directly is judged more strictly: a short password, a short key, a UUID, letters alone, groups of four", () => {
+  const letters = "qLkXmpRtzBnWydHsjKuaVQlKxMPrTZbN";
+  for (const [line, value] of [
+    ["the password: Tr0ub4dor&3xy!", "Tr0ub4dor&3xy!"],
+    [`DB_PASS=${random(16)}`, random(16)],
+    [`API_KEY=${random(12)}`, random(12)],
+    ["api key: 3f2b8c1e-9a47-4d6b-8e15-7c0a9d2f4b61", "3f2b8c1e-9a47-4d6b-8e15-7c0a9d2f4b61"],
+    [`token: ${letters}`, letters],
+    [`aws_secret_access_key=${random(18)}/${random(10)}+${random(10)}`, `${random(18)}/${random(10)}+${random(10)}`]
+  ]) {
+    const gated = gateSecretText(`${line} is what I used.`);
+    assert.equal(gated.replaced, 1, line.slice(0, 12));
+    assert.equal(gated.text.includes(value), false, line.slice(0, 12));
+    assert.match(gated.text, / is what I used\.$/, line.slice(0, 12));
+  }
+  const grouped = random(32).replace(/(.{4})/g, "$1 ").trim();
+  assert.equal(gateSecretText(`key: ${grouped}`).text, `key: ${SECRET_GATE_MARK}`);
+  // What is given to such a name and is no credential stays.
+  for (const text of [
+    "password: required",
+    "token: fleet_submit_stall_review",
+    "secret: OPENAGI_SUPERVISOR_STALL_REVIEW",
+    "cache key: pr-1234-head",
+    "the tests pass: 5742 of 5742",
+    "key: this that with from have been",
+    "the session key is 0f8fad5b-d9cb-469f-a165-70867728950e",
+    "token = getAccessTokenFromRequest(request)"
+  ]) assert.deepEqual(gateSecretText(text), { text, replaced: 0 }, text);
+});
+
+test("a signed web token, a private key block, an Amazon key id and a password inside an address are replaced with no telling word near them", () => {
+  const webToken = `eyJ${random(17)}.eyJ${random(40)}.${random(43)}`;
+  assert.equal(gateSecretText(`the session cookie is ${webToken} ok`).text, `the session cookie is ${SECRET_GATE_MARK} ok`);
+  const block = `-----BEGIN OPENSSH PRIVATE KEY-----\n${random(64)}\n${random(64)}\n-----END OPENSSH PRIVATE KEY-----`;
+  assert.equal(gateSecretText(`Here it is:\n${block}\nKeep it safe.`).text, `Here it is:\n${SECRET_GATE_MARK}\nKeep it safe.`);
+  // A block whose end a cut took away is replaced to the end of the text.
+  const cutBlock = gateSecretText(`reason: -----BEGIN RSA PRIVATE KEY-----\n${random(64)}`);
+  assert.equal(cutBlock.text, `reason: ${SECRET_GATE_MARK}`);
+  const keyId = `AKIA${"Q7LK2MXP4RT3ZB6N".slice(0, 16)}`;
+  assert.equal(gateSecretText(`aws id ${keyId} in the profile`).text, `aws id ${SECRET_GATE_MARK} in the profile`);
+  const password = `Pw${random(14)}9`;
+  assert.equal(gateSecretText(`connect with postgres://appuser:${password}@db.internal.example:5432/app`).text, `connect with postgres://appuser:${SECRET_GATE_MARK}@db.internal.example:5432/app`);
+});
+
+test("a long generated string standing alone is replaced, in a sentence, in a webhook address and as 64 hex characters", () => {
+  const value = random(32);
+  assert.equal(gateSecretText(`the api key that I promised to send you yesterday evening after dinner is ${value}`).replaced, 1);
+  assert.equal(gateSecretText(`paste ${random(39)}= into the form`).text.includes(random(39)), false);
+  const hook = gateSecretText(`post to https://hooks.example.com/services/T0A1B2C3D/B4E5F6G7H/${random(24)}`);
+  assert.equal(hook.text, `post to https://hooks.example.com/services/T0A1B2C3D/B4E5F6G7H/${SECRET_GATE_MARK}`);
+  const hex = "0a1b2c3d4e5f6071".repeat(4);
+  assert.equal(gateSecretText(`wallet 0x${hex} holds the funds`).text, `wallet ${SECRET_GATE_MARK} holds the funds`);
+});
+
+test("two shapes are left alone on purpose, because nothing in the shape tells them from ordinary text", () => {
+  // Every git commit id is 40 hex characters.
+  const commit = "0a1b2c3d4e5f60718293a4b5c6d7e8f901234567";
+  assert.equal(gateSecretText(`the fix is in ${commit} on main`).replaced, 0);
+  // The same 40 hex characters after a telling word are replaced.
+  assert.equal(gateSecretText(`token: ${commit}`).replaced, 1);
+  // A passphrase of dictionary words reads as any other sentence does.
+  assert.equal(gateSecretText("the password is correct horse battery staple").replaced, 0);
 });
 
 test("what only resembles a credential is left alone: an id, a time, a path, a checksum, a sentence", () => {
@@ -56,7 +150,14 @@ test("what only resembles a credential is left alone: an id, a time, a path, a c
     "integrity sha512-q7Lk29mXp4Rt81zB6nW3ydH5sjK0uaV8q7Lk29mXp4Rt81zB6nW3ydH5sjK0uaV8",
     "The key question is whether the migration finished before the deadline passed.",
     "password: changed last week, ask the owner for the new one",
-    "branch feature/secret-rotation-for-the-billing-export is ready for review"
+    "branch feature/secret-rotation-for-the-billing-export is ready for review",
+    // A comment anchor, a slug and a commit id in an address.
+    "see https://github.com/acme/app/pull/11296#issuecomment-3612345678 for the review",
+    "the write-up is at https://example.com/en/articles/2026-12-01-how-the-rollout-went",
+    "merged as https://github.com/acme/app/commit/0a1b2c3d4e5f60718293a4b5c6d7e8f901234567",
+    // A checksum of public content, with the word that says so.
+    `image digest sha256:${"0a1b2c3d4e5f6071".repeat(4)}`,
+    `checksum ${"0a1b2c3d4e5f6071".repeat(4)} matches`
   ]) {
     const gated = gateSecretText(text);
     assert.equal(gated.replaced, 0, text);
@@ -82,6 +183,15 @@ test("every string of a bundle goes through the gate, and the marks in the finis
   assert.equal(gated.value.transcript.recent.olderMessagesNotShown, 3);
   assert.equal(gated.value.reach.route, null);
   assert.equal(gated.value.transcript.recent.messages[0].text, "nothing secret here");
+});
+
+test("the first group of a session's dashed id, the form tools shorten it to, is replaced where it stands whole", () => {
+  const sessionId = "0f8fad5b-d9cb-469f-a165-70867728950e";
+  const safe = replaceOwnIds({ text: "Resumed session 0f8fad5b; its log is /tmp/0f8fad5b.log, and commit 0f8fad5bcc91 is untouched." }, [sessionId], "S-12345678");
+  assert.equal(safe.value.text, "Resumed session S-12345678; its log is /tmp/S-12345678.log, and commit 0f8fad5bcc91 is untouched.");
+  assert.equal(safe.replaced, 2);
+  // A first group made of letters alone could be a word, and is left.
+  assert.equal(replaceOwnIds({ text: "the deadbeef build" }, ["deadbeef-d9cb-469f-a165-70867728950e"], "S-12345678").replaced, 0);
 });
 
 test("a session's own ids inside a quoted line are replaced by its handle", () => {

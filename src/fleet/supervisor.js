@@ -13445,6 +13445,9 @@ Command preview: ${card.command ?? "(not supplied)"}`,
     const prev = this.store.preferences();
     const next = applyPreferencePatch(prev, patch, { now: this.now() });
     this.store.savePreferences(next);
+    // Switching the stalled-session review off stops a turn of it that is
+    // out and removes the conversation text it kept (stall-review.js).
+    if (prev.stallReview !== next.stallReview) this.stallReviewer.settingChanged();
     if (next.cadence === "quiet_until_ready") {
       for (const q of this.store.openQuestions()) {
         if (q.outreachId && isSuppressedByQuietCadence(q, next)) {

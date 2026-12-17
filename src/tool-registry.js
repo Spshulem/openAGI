@@ -21,7 +21,7 @@ import {
 import { evaluateOwnerIntentClarityWithDecisions } from "./fleet/decisions-gate.js";
 import { autoApproveCategoryForTool, isHardRedLineAction } from "./fleet/preferences.js";
 import { CHECKIN_JOB_ID, CHECKIN_JOB_NAME, isSupervisorCheckinJob } from "./fleet/checkin-compose.js";
-import { STALL_REVIEW_JOB_ID, STALL_REVIEW_JOB_NAME, isStallReviewJob } from "./fleet/stall-review.js";
+import { STALL_REVIEW_JOB_ID, STALL_REVIEW_JOB_NAME, isStallReviewJob, stallTurnToolOutput } from "./fleet/stall-review.js";
 import { OWNER_POLICY_CORRECTION_RE, OWNER_RULE_TAG, SUPERVISOR_SKILL_PREFIX, extractUnquotedProposalTail, isExplicitOwnerAssent, ownerAuthorsProcedure, stripQuotedProposalText } from "./owner-guidance.js";
 import { argsDigest } from "./pending-actions.js";
 import { applySessionReasoningEffort, describeSessionReasoningEffort, normalizeReasoningEffort } from "./session-reasoning-effort.js";
@@ -390,12 +390,14 @@ export class ToolRegistry {
       // Tool results are data: they can only ever taint the turn, never
       // write any other part of the server-built context.
       taintTurn(tool, context);
-      return { ok: true, result };
+      // The stalled-session review's turn is given every result through its
+      // stricter secret gate; any other turn is given it as it is.
+      return { ok: true, result: stallTurnToolOutput(result, context) };
     } catch (error) {
       // An error's text (an MCP error.message, a fetch failure) can be
       // written by the far side as well.
       taintTurn(tool, context);
-      return { ok: false, error: error?.message ?? String(error) };
+      return { ok: false, error: stallTurnToolOutput(error?.message ?? String(error), context) };
     }
   }
 
@@ -3047,15 +3049,16 @@ function checkinJobChange(args) {
 // so it changes on the owner's own words only. It is read back when the
 // owner's reply was a bare assent to a model-written check-in (always), and
 // when the turn read text that is not the owner's and the owner's words ask
-// for no schedule or check-in change. "Change the check-in prompt to ..." or
-// "pause the check-ins" runs at once.
+// for no change to the job the call names. "Change the check-in prompt to
+// ..." or "pause the check-ins" runs at once for the check-in, and asks
+// nothing of the stalled-session review.
 function checkinJobChangeNeedsOwner(args, context) {
   if (!checkinJobChange(args) || !isOwnerPrincipal(context?.__owner)) return false;
   const turn = context?.__turn && typeof context.__turn === "object" ? context.__turn : null;
   if (!turn) return false;
   const what = SUPERVISOR_SCHEDULES.get(args.id).what;
   if (turn.modelCheckinPending === true && isBareAssent(turn.intent ?? "")) return `your reply agreed to a check-in a model wrote, and this would change ${what} itself`;
-  if (turn.untrusted === true && !intentAsksScheduleChange(turn.intent ?? "")) return `this turn read text that is not yours, and your message did not plainly ask for a change to ${what}`;
+  if (turn.untrusted === true && !intentAsksScheduleChange(turn.intent ?? "", args.id)) return `this turn read text that is not yours, and your message did not plainly ask for a change to ${what}`;
   return false;
 }
 

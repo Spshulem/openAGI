@@ -484,27 +484,47 @@ export function isBareAssent(intent) {
   return (spoken?.decision === "approve" && spoken.code === null) || CONVERSATIONAL_ASSENT_RE.test(value);
 }
 
-// The owner's own words ask for a change to a schedule or to the check-ins:
-// "change the check-in prompt to ...", "pause the check-ins", "run the
-// check-in every hour", "stop that schedule". A command verb said as a
-// command, as for the families above, with the schedule or check-in as what
-// it acts on: within a few words of the verb, in the same clause, and not
-// with a person as its object ("update me at the next check-in" asks for
-// nothing). On unquoted text only, and not on what somebody else is reported
-// to say ("the agent says: pause the check-ins"). Deliberately narrow: a
-// wish in other words ("no more check-ins please") is read back once on a
-// turn that read other text, because a remark that merely mentions a
-// schedule must never count.
+// The owner's own words ask for a change to a schedule, to the check-ins or
+// to the stalled-session review: "change the check-in prompt to ...",
+// "pause the check-ins", "run the check-in every hour", "stop that
+// schedule", "pause the stalled-session review". A command verb said as a
+// command, as for the families above, with the schedule, check-in or review
+// as what it acts on: within a few words of the verb, in the same clause,
+// and not with a person as its object ("update me at the next check-in"
+// asks for nothing). On unquoted text only, and not on what somebody else is
+// reported to say ("the agent says: pause the check-ins"). Deliberately
+// narrow: a wish in other words ("no more check-ins please") is read back
+// once on a turn that read other text, because a remark that merely
+// mentions a schedule must never count.
 const SAME_CLAUSE = String.raw`(?:(?!\b(?:and|then|but|or|so)\b)[^.,;:!?\n]){0,40}?`;
-const SCHEDULE_CHANGE_RE = new RegExp(`${LEAD}(?:` + [
-  String.raw`(?:change|update|edit|rewrite|reword|replace|set(?!\s+up\b)|make|adjust|fix|pause|unpause|resume|stop|halt|disable|enable|restart|mute|unmute|silence|slow(?:\s+down)?|speed\s+up|space\s+out|reschedule|turn(?:\s+(?:on|off))?|switch(?:\s+(?:on|off))?|run)\b(?!\s+(?:me|us|him|her|them|it)\b)${SAME_CLAUSE}\b(?:check[- ]?ins?|schedules?|scheduled\s+(?:jobs?|runs?|prompts?|checks?)|cron(?:\s+jobs?)?|supervisor[- ]checkin)\b`,
-  String.raw`(?:check\s+in|ping)\s+(?:with\s+)?me\b[^.!?\n]{0,60}?\b(?:every|less|more|hourly|daily|once|twice)\b`
-].join("|") + ")", "i");
+const CHANGE_VERB = String.raw`(?:change|update|edit|rewrite|reword|replace|set(?!\s+up\b)|make|adjust|fix|pause|unpause|resume|stop|halt|disable|enable|restart|mute|unmute|silence|slow(?:\s+down)?|speed\s+up|space\s+out|reschedule|turn(?:\s+(?:on|off))?|switch(?:\s+(?:on|off))?|run)\b(?!\s+(?:me|us|him|her|them|it)\b)`;
+// What the owner calls each built-in Supervisor job, and the words that
+// name a schedule without saying which.
+const CHECKIN_WORDS = String.raw`check[- ]?ins?|supervisor[- ]checkin`;
+const STALL_REVIEW_WORDS = String.raw`stall(?:ed)?[- ](?:sessions?[- ])?reviews?|supervisor[- ]stall[- ]review`;
+const ANY_SCHEDULE_WORDS = String.raw`schedules?|scheduled\s+(?:jobs?|runs?|prompts?|checks?)|cron(?:\s+jobs?)?`;
+const CHECK_IN_WITH_ME = String.raw`(?:check\s+in|ping)\s+(?:with\s+)?me\b[^.!?\n]{0,60}?\b(?:every|less|more|hourly|daily|once|twice)\b`;
+const changeOf = (words, ...otherWays) => new RegExp(`${LEAD}(?:${[`${CHANGE_VERB}${SAME_CLAUSE}\\b(?:${words})\\b`, ...otherWays].join("|")})`, "i");
+const named = (words) => new RegExp(`\\b(?:${words})\\b`, "i");
+// The built-in Supervisor jobs by id: a change of the job asked for by its
+// name, and its name alone.
+const BUILT_IN_JOB_WORDS = new Map([
+  ["supervisor-checkin", { change: changeOf(CHECKIN_WORDS, CHECK_IN_WITH_ME), named: named(CHECKIN_WORDS) }],
+  ["supervisor-stall-review", { change: changeOf(STALL_REVIEW_WORDS), named: named(STALL_REVIEW_WORDS) }]
+]);
+const ANY_SCHEDULE_CHANGE_RE = changeOf(ANY_SCHEDULE_WORDS);
 // From a reporting verb to the end of its sentence: somebody else's words.
 const REPORTED_SPEECH_RE = /\b(?:says?|said|saying|wrote|writes|asks?|asked|suggest(?:s|ed)?|recommend(?:s|ed)?|told|tells?|reads?|claims?|claimed|wants?|wanted|according\s+to)\b[^.!?\n]*/gi;
 
-export function intentAsksScheduleChange(intent) {
-  return SCHEDULE_CHANGE_RE.test(stripQuotedText(String(intent ?? "")).replace(REPORTED_SPEECH_RE, " "));
+// Whether the owner's words ask for a change to the built-in job `jobId`.
+// They do when they name that job, or when they name a schedule without
+// saying which and name no other built-in job: "pause the check-ins" asks
+// nothing of the stalled-session review, and the other way round.
+export function intentAsksScheduleChange(intent, jobId) {
+  const said = stripQuotedText(String(intent ?? "")).replace(REPORTED_SPEECH_RE, " ");
+  if (BUILT_IN_JOB_WORDS.get(jobId)?.change.test(said)) return true;
+  const namesAnotherJob = [...BUILT_IN_JOB_WORDS].some(([id, words]) => id !== jobId && words.named.test(said));
+  return ANY_SCHEDULE_CHANGE_RE.test(said) && !namesAnotherJob;
 }
 
 // The owner's own unquoted words say something about the check-ins, the

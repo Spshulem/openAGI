@@ -37,10 +37,24 @@ export function reviewRetryWaiting(failure, materialHash, now) {
 // and is given a bounded time. A turn that fails or runs out of time is
 // reported, not thrown: rows it did submit still stand. Returns
 // { run, turnError }, where run.valid holds the accepted rows by handle.
+//
+// `run.signal` is the abort signal handed to this run's turn. Every tool
+// call of that turn carries it in its context, so a submit handler that
+// compares the two can tell this run's turn from an earlier run's turn that
+// was abandoned and is still alive. `run.stop(message)` ends the turn early
+// for a reason of the holder's own (its review was switched off): the turn
+// is aborted and reported as failed with that message.
 export async function runReviewTurn({ expectByHandle, hold, registry = null, tool, turn, timeoutMs, timedOutMessage, meter = null }) {
-  const run = { expectByHandle, attempts: 0, valid: new Map(), problems: [] };
-  hold(run);
   const controller = new AbortController();
+  let stopRun = null;
+  const stopped = new Promise((_, reject) => { stopRun = reject; });
+  const stop = (message) => {
+    const error = new Error(message);
+    controller.abort(error);
+    stopRun(error);
+  };
+  const run = { expectByHandle, attempts: 0, valid: new Map(), problems: [], signal: controller.signal, stop };
+  hold(run);
   let timer = null;
   let turnError = null;
   try {
@@ -53,7 +67,7 @@ export async function runReviewTurn({ expectByHandle, hold, registry = null, too
       }, timeoutMs);
       timer.unref?.();
     });
-    await Promise.race([Promise.resolve(started), timedOut]);
+    await Promise.race([Promise.resolve(started), timedOut, stopped]);
   } catch (error) {
     turnError = clampText(redactSecrets(String(error?.message ?? error ?? "the turn failed")), 200);
   } finally {

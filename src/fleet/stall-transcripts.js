@@ -13,7 +13,6 @@
 import fs from "node:fs";
 import path from "node:path";
 import { createHash } from "node:crypto";
-import { middleOmitted } from "./checkin-compose.js";
 import { redactSecrets, toIso } from "./contracts.js";
 import { questionText } from "./conversation.js";
 import { codexOpenedBy, couldCarryAWish, readUserMarks, sendHashes, wordsDigest } from "./stall-authorship.js";
@@ -84,14 +83,22 @@ export function isProviderErrorLine(text) {
 // ---------- kept texts ----------
 
 // Where a long text can be cut without cutting a token in two: the nearest
-// white space within a short reach of the wanted place.
+// white space within a short reach of the wanted place, and failing that
+// the nearest character that cannot stand inside an id or a key. A cut
+// through the middle of either would leave a piece that neither the secret
+// gate nor the replacing of a session's own ids recognises.
 const BREAK_REACH = 200;
+const BREAKS = [/\s/, /[^A-Za-z0-9_-]/];
 function breakBefore(text, at) {
-  for (let index = at; index > at - BREAK_REACH && index > 0; index -= 1) if (/\s/.test(text[index])) return index;
+  for (const breaks of BREAKS) {
+    for (let index = at; index > at - BREAK_REACH && index > 0; index -= 1) if (breaks.test(text[index])) return index;
+  }
   return at;
 }
 function breakAfter(text, at) {
-  for (let index = at; index < at + BREAK_REACH && index < text.length; index += 1) if (/\s/.test(text[index])) return index;
+  for (const breaks of BREAKS) {
+    for (let index = at; index < at + BREAK_REACH && index < text.length; index += 1) if (breaks.test(text[index])) return index;
+  }
   return at;
 }
 
@@ -117,12 +124,30 @@ function cleaned(text, { keepEnd = false } = {}) {
 }
 
 // The end of a long text, with a mark saying how much of its start is not
-// shown. Used for the agent's last report, whose closing lines carry what
-// it needs and must not fall into a cut.
+// shown. Used for what the agent said: its closing lines carry what it
+// needs and what it found, and must not fall into a cut. The cut falls
+// where no token is cut in two, and is made only when it leaves out at
+// least twice what its own mark adds: a cut that saves a few characters
+// hides something for nothing, so such a text stays whole, a little over
+// its bound.
+const worthCutting = (leftOut, mark) => leftOut >= 2 * mark.length;
 export function startOmitted(text, max) {
   if (text.length <= max) return text;
-  const omitted = text.length - max;
-  return `[… the first ${omitted.toLocaleString("en-US")} characters of this message are not shown …]\n${text.slice(-max)}`;
+  const start = breakAfter(text, text.length - max);
+  const mark = `[… the first ${start.toLocaleString("en-US")} characters of this message are not shown …]\n`;
+  return worthCutting(start, mark) ? `${mark}${text.slice(start).trimStart()}` : text;
+}
+
+// The two ends of a long text, with a mark between them saying how much was
+// left out. Used for a user-side message, which says what it wants at its
+// start and often again at its end. The same two rules hold for the cut.
+export function middleCut(text, max) {
+  if (text.length <= max) return text;
+  const head = Math.floor(max * 0.6);
+  const headEnd = breakBefore(text, head);
+  const tailStart = breakAfter(text, text.length - (max - head));
+  const mark = `\n[… ${(tailStart - headEnd).toLocaleString("en-US")} characters left out here …]\n`;
+  return worthCutting(tailStart - headEnd, mark) ? `${text.slice(0, headEnd)}${mark}${text.slice(tailStart).trimStart()}` : text;
 }
 
 // ---------- one transcript row to the messages in it ----------
@@ -327,7 +352,8 @@ function gatheredMessage(source, entry) {
       digest: wordsDigest(text),
       source,
       ...(entry.row && Object.keys(entry.row).length ? { row: entry.row } : {}),
-      ...(entry.paseo ? { paseo: entry.paseo } : {})
+      ...(entry.paseo ? { paseo: entry.paseo } : {}),
+      ...(entry.clientId ? { clientId: entry.clientId } : {})
     };
   }
   if (NOTHING_SAID_RE.test(raw)) return null;
@@ -335,8 +361,10 @@ function gatheredMessage(source, entry) {
 }
 
 // Whether a row's own record says a person wrote it, so it is worth keeping
-// from further back than the newest few.
-const provenRow = (message) => message.paseo === "message-box" || message.row?.origin === "human" || message.row?.entrypoint === "cli";
+// from further back than the newest few. Claude's word that a person is the
+// origin counts only where a person types: through the SDK a host program
+// names the origin of every prompt it sends.
+const provenRow = (message) => message.paseo === "message-box" || message.row?.entrypoint === "cli" || (message.row?.origin === "human" && message.row.promptSource === "typed");
 
 // Gathers messages handed to it newest first and keeps what the evidence
 // needs: the recent stretch, the user-side messages that could carry a wish
@@ -370,6 +398,7 @@ class Reading {
     this.replyLast = null;
     this.replyErrors = 0;
     this.earliestAt = null;
+    this.earliestIsImportTime = false;
     this.newestAt = null;
     this.next = 0;
   }
@@ -442,7 +471,10 @@ class Reading {
   add(entry) {
     if (entry.side === "meta") { this.meta(entry); return null; }
     if (this.until !== null && Date.parse(entry.at ?? "") > this.until) return null;
-    if (entry.at && (!this.earliestAt || entry.at < this.earliestAt)) this.earliestAt = entry.at;
+    if (entry.at && (!this.earliestAt || entry.at < this.earliestAt)) {
+      this.earliestAt = entry.at;
+      this.earliestIsImportTime = entry.clockReliable === false;
+    }
     if (entry.at && (!this.newestAt || entry.at > this.newestAt)) this.newestAt = entry.at;
     if (entry.side === "stop") {
       this.lastStop ??= { at: entry.at ?? null, reason: entry.reason ?? null };
@@ -510,15 +542,18 @@ class Reading {
 function keptMessage(message, chars) {
   if (!message) return null;
   const { full, forms, made, rowAt, summaryFolded, reply, wish, ...rest } = message;
+  // A reply keeps its end, as the agent's last report does: what the agent
+  // concluded or asked for stands in its closing lines.
+  const keptReply = (entry) => ({ at: entry.at, ...(entry.clockReliable === false ? { clockReliable: false } : {}), text: startOmitted(entry.full, REPLY_CHARS) });
   return {
     ...rest,
-    text: chars === LAST_REPORT_CHARS ? startOmitted(full, chars) : middleOmitted(full, chars).text,
+    text: message.side === "agent" ? startOmitted(full, chars) : middleCut(full, chars),
     ...(wish ? { wish: true } : {}),
     ...(reply ? {
       reply: {
-        first: reply.first ? { at: reply.first.at, text: middleOmitted(reply.first.full, REPLY_CHARS).text } : null,
+        first: reply.first ? keptReply(reply.first) : null,
         // The turn's closing message, when the agent said more than one thing.
-        last: reply.last && reply.last !== reply.first ? { at: reply.last.at, text: middleOmitted(reply.last.full, REPLY_CHARS).text } : null,
+        last: reply.last && reply.last !== reply.first ? keptReply(reply.last) : null,
         providerErrors: reply.providerErrors
       }
     } : {})
@@ -534,7 +569,7 @@ function finishReading(reading, { first, firstKnown, scan }) {
   return {
     source: reading.source,
     available: true,
-    scan: { ...scan, messagesRead: reading.counts.messages, readBackTo: reading.earliestAt },
+    scan: { ...scan, messagesRead: reading.counts.messages, readBackTo: reading.earliestAt, ...(reading.earliestIsImportTime ? { readBackToIsImportTime: true } : {}) },
     session: reading.session,
     tail: oldestFirst(reading.tail),
     olderWishes: oldestFirst(reading.olderWishes),
@@ -906,7 +941,7 @@ function paseoRowMessage(statements, scopeId, type, record) {
     }).join("");
   }
   const at = toIso(parsed?.timestamp);
-  const clientId = type === "user_message" ? record.client_message_id ?? parsed?.item?.clientMessageId : null;
+  const clientId = type === "user_message" ? String(record.client_message_id ?? parsed?.item?.clientMessageId ?? "").trim() : "";
   const sender = type === "user_message" ? paseoClientKind(clientId) : null;
   const boxAt = sender === "message-box" ? messageBoxTime(clientId) : null;
   return {
@@ -918,6 +953,9 @@ function paseoRowMessage(statements, scopeId, type, record) {
     made: false,
     form: "row",
     ...(sender ? { paseo: sender } : {}),
+    // Kept so a turn Paseo glued from several waiting messages can be paired
+    // with the rows of its pieces by the ids its tags quote.
+    ...(clientId ? { clientId } : {}),
     ...(boxAt ? { boxAt } : {})
   };
 }
@@ -1035,6 +1073,12 @@ export function readPaseoTimeline(statements, agentId, { maxRows = 4_000, until 
 
 // ---------- readings kept on disk ----------
 
+// What a kept reading holds changes with the reader's code (which marks it
+// reads, how it cuts a text). A reading kept by another version is not
+// used: the transcript is read again.
+const READING_FORMAT = 2;
+export const stallReadingsDir = (dataDir) => path.join(dataDir, "stall-readings");
+
 const STORE_FILES = 4_000;
 const STORE_BYTES = 256 * MIB;
 const STORE_ENTRY_BYTES = 512 * 1024;
@@ -1048,7 +1092,7 @@ const STORE_ENTRY_BYTES = 512 * 1024;
 // bounds the oldest files are removed.
 export function createReadingStore(dataDir) {
   if (!dataDir) return null;
-  const dir = path.join(dataDir, "stall-readings");
+  const dir = stallReadingsDir(dataDir);
   const fileOf = (key) => path.join(dir, `${createHash("sha256").update(key).digest("hex").slice(0, 32)}.json`);
   let ready = false;
   const prepare = () => {
@@ -1064,14 +1108,14 @@ export function createReadingStore(dataDir) {
     get(key, stamp) {
       try {
         const entry = JSON.parse(fs.readFileSync(fileOf(key), "utf8"));
-        return entry?.key === key && entry.stamp === stamp ? entry.reading : null;
+        return entry?.format === READING_FORMAT && entry.key === key && entry.stamp === stamp ? entry.reading : null;
       } catch {
         return null;
       }
     },
     set(key, stamp, reading) {
       if (!prepare()) return false;
-      const body = JSON.stringify({ key, stamp, reading });
+      const body = JSON.stringify({ format: READING_FORMAT, key, stamp, reading });
       if (body.length > STORE_ENTRY_BYTES) return false;
       const file = fileOf(key);
       const temp = `${file}.${process.pid}.tmp`;

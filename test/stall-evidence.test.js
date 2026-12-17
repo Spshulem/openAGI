@@ -20,6 +20,11 @@ const ROUTED = "the owner's words, routed in by OpenAGI";
 const NOT_PROVEN = "not proven";
 const UNKNOWN = "unknown";
 const OWNER_PATH = "OpenAGI's owner-message path; who wrote the words is not on record";
+const LABEL_PATH = "OpenAGI, behind the Supervisor's label; who wrote the words is not on record";
+const ANSWER_RELAY = "OpenAGI's answer relay; whether the owner or the Supervisor's automatic answering gave it is not on record";
+// One of the Supervisor's stock messages, as its playbook renders it.
+const MERGE_NUDGE = "[OpenAGI supervisor] Ready to merge? If not, get it ready. Left on #7 at 9f3c2ab: 1 failing check.";
+const KEEP_ALIVE = "[OpenAGI supervisor] Supervisor keep-alive check: unfinished in-scope work remains in this session.";
 const SUPERVISOR = "the Supervisor";
 const AUTOMATIC = "an automatic answer by the Supervisor";
 
@@ -41,15 +46,15 @@ test("the same conversation read as a Codex rollout, a Claude project file and a
   const messages = [
     user(ago(5 * DAY), "Move the billing export to the new warehouse."),
     agent(ago(5 * DAY - 60_000), "The export job is migrated. Row counts match on staging."),
-    user(ago(3 * DAY), "[OpenAGI supervisor] Supervisor keep-alive check: unfinished in-scope work remains in this session."),
+    user(ago(3 * DAY), KEEP_ALIVE),
     agent(ago(3 * DAY - 60_000), "Nothing is left in scope. Production cutover needs the owner's go-ahead."),
-    user(ago(2 * DAY), "[OpenAGI supervisor] Ready to merge? If not, get it ready.")
+    user(ago(2 * DAY), MERGE_NUDGE)
   ];
   const paseoHome = writePaseoHome(dir, [{ id: "timeline", messages: messages.map((message, index) => (index === 0 ? { ...message, id: boxId(NOW - 5 * DAY) } : message)) }]);
   const context = { now: NOW, reader: readerFor(t, dir, { paseoHome }), state: {}, snapshot: { threads: [] } };
   const claudeFile = path.join(dir, "claude.jsonl");
   fs.writeFileSync(claudeFile, messages.map((message, index) => JSON.stringify(message.from === "user"
-    ? { type: "user", message: { role: "user", content: message.text }, timestamp: message.at, cwd: "/work/app", ...(index === 0 ? { origin: { kind: "human" } } : {}) }
+    ? { type: "user", message: { role: "user", content: message.text }, timestamp: message.at, cwd: "/work/app", ...(index === 0 ? { origin: { kind: "human" }, entrypoint: "cli", promptSource: "typed" } : {}) }
     : { type: "assistant", message: { role: "assistant", model: "claude-test", content: [{ type: "text", text: message.text }] }, timestamp: message.at })).join("\n") + "\n");
   const facts = {
     // Opened in the Codex terminal app, with no other program attached.
@@ -221,7 +226,10 @@ test("the main list follows the owner's wish however it arrived, the second grou
     paseoRow("typed-long-ago"),
     paseoRow("opened-by-the-supervisor"),
     codexRow("opened-by-a-program", stalled, {}, BY_PROGRAM),
-    codexRow("behind-a-charter", [user(ago(9 * DAY), "[OpenAGI supervisor] Take over the signup form."), agent(ago(8 * DAY), "Taken over."), user(iso(asked), chartered), replied], {}, BY_OPENAGI),
+    codexRow("behind-a-charter", [user(ago(9 * DAY), KEEP_ALIVE), agent(ago(8 * DAY), "Taken over."), user(iso(asked), chartered), replied], {}, BY_OPENAGI),
+    // Words behind the Supervisor's bare label that are not one of its stock
+    // messages: the owner's own words are passed on this way too.
+    codexRow("passed-on-behind-the-label", [user(iso(asked), "[OpenAGI supervisor] go for your rec, and use the short copy on the signup form"), replied], {}, BY_OPENAGI),
 
     // Left out.
     codexRow("running", stalled, { state: "running" }),
@@ -232,7 +240,11 @@ test("the main list follows the owner's wish however it arrived, the second grou
     codexRow("sub-agent", stalled, {}, { source: { subagent: { thread_spawn: { parent_thread_id: "p" } } } }),
     paseoRow("started-by-an-agent"),
     codexRow("supervisor-only", [user(iso(asked), "[OpenAGI supervisor] Automatic provider failover: continuing \"Signup form\" on codex."), agent(ago(2 * DAY), "Continuing.")], {}, BY_OPENAGI),
-    codexRow("answered-automatically", [user(ago(9 * DAY), "[OpenAGI supervisor] Take over the signup form."), agent(ago(8 * DAY), "Which copy?"), user(iso(asked), relay), replied], {}, BY_OPENAGI),
+    codexRow("answered-automatically", [user(ago(9 * DAY), KEEP_ALIVE), agent(ago(8 * DAY), "Which copy?"), user(iso(asked), relay), replied], {}, BY_OPENAGI),
+    // Known not to be the owner's: another agent's nudge by its own first
+    // line, and the prompt an app sends an agent it restarted.
+    codexRow("another-agents-nudge", [user(iso(asked), "Nudge from the release-audit session: please post your status on the signup form."), replied], {}, BY_PROGRAM),
+    codexRow("restart-prompt", [user(iso(asked), "Resume working."), replied], {}, BY_PROGRAM),
     codexRow("wish-long-ago", [user(ago(20 * DAY), "Fix the signup form."), agent(ago(19 * DAY), "Done.")]),
     codexRow("agent-spoke-today", [user(iso(asked), "Fix the signup form."), agent(ago(2 * HOUR), "Still working on it.")]),
     codexRow("no-agent-text", [user(iso(asked), "Fix the signup form.")], { lastAgentText: "" }),
@@ -280,7 +292,7 @@ test("the main list follows the owner's wish however it arrived, the second grou
   assert.deepEqual([main["never-answered"].endsOnProviderError, main["never-answered"].hoursSinceAgentReallySpoke], [true, null]);
 
   const second = named(list.notProven);
-  assert.deepEqual(Object.keys(second).sort(), ["behind-a-charter", "opened-by-a-program", "opened-by-the-supervisor", "sent-by-a-program", "typed-long-ago"]);
+  assert.deepEqual(Object.keys(second).sort(), ["behind-a-charter", "opened-by-a-program", "opened-by-the-supervisor", "passed-on-behind-the-label", "sent-by-a-program", "typed-long-ago"]);
   for (const entry of list.notProven) assert.equal(entry.wish.from, NOT_PROVEN, entry.title);
   assert.equal(second["sent-by-a-program"].wish.sender, UNKNOWN);
   assert.match(second["sent-by-a-program"].wish.why, /through Paseo's programming interface, not the message box/);
@@ -289,13 +301,17 @@ test("the main list follows the owner's wish however it arrived, the second grou
   assert.match(second["opened-by-the-supervisor"].wish.why, /The Supervisor opened this session\./);
   assert.match(second["opened-by-a-program"].wish.why, /The Supervisor opened this session\. The session was opened by a program through Codex's app server/);
   assert.equal(second["behind-a-charter"].wish.sender, OWNER_PATH);
+  // Nothing says who wrote the words behind the label, and nothing here
+  // says the owner did not.
+  assert.equal(second["passed-on-behind-the-label"].wish.sender, LABEL_PATH);
+  assert.match(second["passed-on-behind-the-label"].wish.why, /passes on the owner's own words this way; no record on this machine says which this is/);
 
   assert.deepEqual(list.leftOut, {
     running: 2,
     "recorded as done and quiet": 1,
     "a recovery thread the Supervisor started": 2,
     "a sub-agent": 2,
-    "no message that could carry the owner's wish: only the Supervisor's own messages and app inserts": 2,
+    "no message that could carry the owner's wish: only the Supervisor's own messages, other agents' messages and app inserts": 4,
     "the last message that could carry the owner's wish is more than 14 days old": 1,
     "the agent spoke within the last 24 hours": 1,
     "no agent text": 1,
@@ -307,6 +323,11 @@ test("the main list follows the owner's wish however it arrived, the second grou
   // Supervisor's own brief stays the Supervisor's.
   const automatic = (await buildStallEvidence(threads.find((row) => row.title === "answered-automatically"), { ...context, snapshot: { threads } })).transcript;
   assert.deepEqual(automatic.supervisorMessagesNearTheEnd.map((message) => [message.from, message.sender]), [[NOT_PROVEN, SUPERVISOR], [NOT_PROVEN, AUTOMATIC]]);
+  // Another agent's nudge is shown as that, in the recent stretch, and is
+  // not counted among the messages that may be the owner's.
+  const nudged = (await buildStallEvidence(threads.find((row) => row.title === "another-agents-nudge"), { ...context, snapshot: { threads } })).transcript;
+  assert.deepEqual([nudged.unprovenUserSideMessagesInTheRead, nudged.clocks.lastUnprovenUserSideMessage.at], [0, null]);
+  assert.equal(nudged.firstMessage.sender, "another session or agent");
   assert.match(automatic.supervisorMessagesNearTheEnd[1].why, /an automatic answer for this session at .* \(auto-slice:continue\); the owner did not give it/);
   assert.deepEqual([automatic.ownersWords, automatic.unprovenUserSideMessages], [[], []]);
 
@@ -331,7 +352,7 @@ test("the main list follows the owner's wish however it arrived, the second grou
 test("the same words arriving in several sessions within 90 seconds is a fact on each of them, whichever is read first", async (t) => {
   const dir = tmp(t);
   const sentAt = NOW - 2 * DAY;
-  const chat = (id, offset, words = "Resume working.") => ({
+  const chat = (id, offset, words = "Please post where this stands today.") => ({
     id,
     messages: [typed(NOW - 20 * DAY, `Build feature ${id}.`), agent(ago(19 * DAY), "Built."), user(iso(sentAt + offset), words), agent(iso(sentAt + offset + 60_000), "Nothing left to resume.")]
   });
@@ -495,7 +516,7 @@ test("a bundle says when the search for the owner's messages stopped at the read
   assert.deepEqual([list.stalls, list.notProven], [[], []]);
   assert.deepEqual(list.leftOut, {
     "the owner's messages were not found within the read budget: unknown, not absent": 1,
-    "no message that could carry the owner's wish: only the Supervisor's own messages and app inserts": 1
+    "no message that could carry the owner's wish: only the Supervisor's own messages, other agents' messages and app inserts": 1
   });
   const bundle = await buildStallEvidence(row, tight);
   assert.match(bundle.transcript.searchStoppedEarly, /^The read stopped at the byte budget in the session the chat is on now\. Older messages were not read/);
@@ -590,7 +611,10 @@ test("a bundle's pull request names each field for what it holds and carries the
     { ...shown, referenceFrom: undefined, authorNote: undefined },
     {
       ref: "acme/app#42", title: "Move the billing export", referenceFrom: undefined, state: "OPEN", draft: false,
-      author: "owner-account", openedFromTheAccountTheSupervisorUses: true, authorNote: undefined, baseBranch: "main", headCommit: "9f3c2ab", changedFiles: 3, files: ["src/export.js"],
+      author: "owner-account", openedFromTheAccountTheSupervisorUses: true, authorNote: undefined, baseBranch: "main",
+      // Neither the read nor the row holds the branch it was opened from, so
+      // nothing ties it to this session's own work.
+      headBranch: "not in the Supervisor's record", openedFromThisSessionsBranch: null, headCommit: "9f3c2ab", changedFiles: 3, files: ["src/export.js"],
       checks: "FAILURE", failingChecks: ["unit", "lint"],
       // GitHub's merge state and its conflict flag are two things: this one
       // is blocked, and its branch does not conflict.
@@ -607,14 +631,21 @@ test("a bundle's pull request names each field for what it holds and carries the
   // The ones the agent's last report names come first.
   assert.deepEqual(named.onRecord.map((entry) => [entry.named, entry.ref, entry.state, entry.mergedAt ?? entry.closedAt ?? null, entry.recordedIn]), [
     ["acme/app#40", "acme/app#40", "CLOSED", ago(7 * DAY), "its record of merged and closed pull requests"],
-    ["#77", "other/repo#77", "OPEN", null, "the Supervisor's last stored read"],
     ["acme/tools#9", "acme/tools#9", "OPEN", null, "a session's row"],
     ["#41", "acme/app#41", "MERGED", ago(6 * DAY), "the Supervisor's last stored read"]
   ]);
-  assert.match(named.onRecord[3].matchedBy, /its number, in this session's own repository/);
-  // A bare number found only in another repository is given as a weak match.
-  assert.match(named.onRecord[1].matchedBy, /its number alone: the conversation did not name the repository, and this session's own repository has no such pull request on record/);
-  assert.deepEqual([named.moreOnRecordNotShown, named.notOnRecord], [0, []]);
+  assert.match(named.onRecord[2].matchedBy, /its number, in this session's own repository/);
+  // A bare number is a pull request of the session's own repository. The
+  // same number in another repository is other work: "PR 77" is named and
+  // not on record, and other/repo#77 is not offered in its place.
+  assert.deepEqual([named.moreOnRecordNotShown, named.notOnRecord], [0, ["#77"]]);
+  // Only a session with no repository on record is given the pull requests
+  // on record with that number, and told how weak the match is.
+  const noRepo = { ...row, key: "codex:no-repo", repo: null, pr: null };
+  const byNumber = (await buildStallEvidence(noRepo, { now: NOW, reader: readerFor(t, dir), state, snapshot: { at: snapshot.at, threads: [noRepo, other] } })).pullRequestsNamedInTheConversation;
+  const weak = byNumber.onRecord.find((entry) => entry.named === "#77");
+  assert.equal(weak.ref, "other/repo#77");
+  assert.match(weak.matchedBy, /its number alone: the conversation did not name the repository, and this session has none on record/);
 
   // Without an author on record the bundle says so, and a merged pull
   // request shows its date from whichever record has one.
@@ -877,6 +908,249 @@ test("the same text forwarded to another session within a few minutes is said on
   }]);
   // An hour apart is not the same forward.
   assert.equal((await buildStallEvidence(later, context)).transcript.unprovenUserSideMessages.at(-1).sameTextWentToOtherSessions, undefined);
+});
+
+test("a text is said to have gone to other sessions only when it is long enough to be somebody's own, wherever the other copy stands, and the sessions not shown are counted", async (t) => {
+  const dir = tmp(t);
+  const sentAt = NOW - 3 * DAY;
+  const ownersText = "Stop adding features to the importer. I only want the three tables we agreed on, then a pull request I can read in ten minutes.";
+  const codexRow = (name, messages) => ({ key: `codex:${name}`, kind: "codex", title: name, state: "idle-no-pr", lastAgentText: "text", meta: { file: writeCodex(dir, name, messages, BY_OPENAGI) } });
+  const done = (at) => agent(iso(at + 60_000), "Understood.");
+  // The forward this fact was built for: the same text after a first
+  // paragraph that differs. In the other session it stands behind one of
+  // the Supervisor's stock openings, where it is not taken for a wish.
+  const charterForward = codexRow("charter-forward", [user(iso(sentAt), `[OpenAGI supervisor] [Project Charter: Importer]\nGoal: A small importer.\n\nPassing on the owner's words.\n\n${ownersText}`), done(sentAt)]);
+  const stockForward = codexRow("stock-forward", [user(iso(sentAt - 98_000), `[OpenAGI supervisor] Owner workflow precedent: the importer stays small.\n\n${ownersText}`), done(sentAt - 98_000)]);
+  // Stock words and a generic relay reach sessions that have nothing to do
+  // with each other.
+  const finishA = codexRow("finish-a", [user(iso(sentAt), "finish"), done(sentAt)]);
+  const finishB = codexRow("finish-b", [user(iso(sentAt + 30_000), "finish"), agent(iso(sentAt + 90_000), "Merged the docs pull request.")]);
+  const relay = "[OpenAGI supervisor] Owner answer: use the short copy on the signup form. Continue with that.";
+  const relayA = codexRow("relay-a", [user(iso(sentAt), relay), done(sentAt)]);
+  const relayB = codexRow("relay-b", [user(iso(sentAt + 30_000), relay), done(sentAt + 30_000)]);
+  // One long text sent to six sessions: three are shown, the rest counted.
+  const broadcast = `Please stop work on the old dashboard and read the migration note before you touch any table. ${ownersText}`;
+  const many = Array.from({ length: 6 }, (_, index) => codexRow(`broadcast-${index}`, [user(iso(sentAt + index * 10_000), broadcast), done(sentAt + index * 10_000)]));
+  const threads = [charterForward, stockForward, finishA, finishB, relayA, relayB, ...many];
+  const context = { now: NOW, reader: readerFor(t, dir), state: {}, actionLog: [{ id: "a0", playbook: "idle-report", threadKey: "codex:other", status: "sent", at: ago(12 * DAY) }], snapshot: { threads } };
+  await listOwnerVisibleStalls({ threads }, context);
+  const lastQuoted = async (row) => {
+    const shown = (await buildStallEvidence(row, context)).transcript;
+    return shown.ownersWords.at(-1) ?? shown.unprovenUserSideMessages.at(-1);
+  };
+
+  assert.deepEqual((await lastQuoted(charterForward)).sameTextWentToOtherSessions, [{
+    session: stallHandle(stockForward.key),
+    at: iso(sentAt - 98_000),
+    same: "the text after a first paragraph that differs",
+    // The reply there is kept only beside a message that could carry a wish.
+    answeredThere: "not kept in the read of that session"
+  }]);
+  for (const row of [finishA, finishB, relayA, relayB]) assert.equal((await lastQuoted(row)).sameTextWentToOtherSessions, undefined, row.title);
+
+  const first = await lastQuoted(many[0]);
+  assert.equal(first.sameTextWentToOtherSessions.length, 3);
+  assert.equal(first.otherSessionsItWentToNotShown, 2);
+  assert.equal(first.sameTextWentToOtherSessions[0].same, "the whole message");
+  assert.deepEqual(first.sameTextWentToOtherSessions[0].answeredThere, { at: iso(sentAt + 70_000), text: "Understood." });
+});
+
+test("a relay older than the action log puts a session on the main list only when its answer has words of its own; a bare yes or continue goes to the second group", async (t) => {
+  const dir = tmp(t);
+  const logStarts = NOW - 2 * DAY;
+  const replied = (at) => agent(iso(at + 60_000), "Blocked on: the owner's choice of copy.");
+  const relayed = (name, at, answer) => ({
+    key: `codex:${name}`, kind: "codex", title: name, state: "idle-no-pr", lastAgentText: "text",
+    meta: { file: writeCodex(dir, name, [user(iso(at - DAY), KEEP_ALIVE), agent(iso(at - DAY + 60_000), "Which copy?"), user(iso(at), `[OpenAGI supervisor] Owner answer: ${answer}. Continue with that.`), replied(at)], BY_OPENAGI) }
+  });
+  const threads = [
+    relayed("generic-before-the-log", NOW - 5 * DAY, "keep going"),
+    relayed("yes-before-the-log", NOW - 4 * DAY, "yes"),
+    relayed("specific-before-the-log", NOW - 5 * DAY, "use the short copy, and keep the old footer"),
+    // Where the log reaches, it would show an automatic answer.
+    relayed("generic-since-the-log", NOW - 36 * HOUR, "continue")
+  ];
+  const actionLog = [{ id: "a0", kind: "nudge", playbook: "idle-report", threadKey: "codex:other", status: "sent", at: iso(logStarts) }];
+  const list = await listOwnerVisibleStalls({ threads }, { now: NOW, reader: readerFor(t, dir), state: {}, actionLog });
+  const main = Object.fromEntries(list.stalls.map((entry) => [entry.title, entry.wish]));
+  const second = Object.fromEntries(list.notProven.map((entry) => [entry.title, entry.wish]));
+  assert.deepEqual([Object.keys(main).sort(), Object.keys(second).sort()], [["generic-since-the-log", "specific-before-the-log"], ["generic-before-the-log", "yes-before-the-log"]]);
+
+  assert.equal(second["generic-before-the-log"].sender, ANSWER_RELAY);
+  assert.match(second["generic-before-the-log"].why, /is one the Supervisor's automatic answering also gives\. No record says which this was/);
+  // On the main list, the entry says whether a record stands behind the wish.
+  assert.equal(main["specific-before-the-log"].facts.noRecordConfirmsWhoGaveIt, true);
+  assert.match(main["specific-before-the-log"].basis, /No record confirms who gave it: the action log here starts/);
+  assert.equal(main["generic-since-the-log"].facts.noRecordConfirmsWhoGaveIt, undefined);
+  assert.match(main["generic-since-the-log"].basis, /the action log shows no automatic answer for this session at that time/);
+});
+
+test("a turn Paseo put in again with its tag is a copy of the message its timeline holds, not a message more", async (t) => {
+  const dir = tmp(t);
+  const sessionId = "22222222-3333-4444-8555-666666666666";
+  const first = NOW - 3 * DAY;
+  const second = first + 40 * 60_000;
+  const tag = (ms, kind = "user-message") => `<paseo-message kind="${kind}" message-id="${boxId(ms)}" length="24"/>`;
+  writeClaudeSession(dir, sessionId, [
+    // Typed while the agent was idle: the provider has it once, and then
+    // again 11 milliseconds later as Paseo's own copy.
+    user(iso(first), "Add the export column."),
+    user(iso(first + 11), `Add the export column.\n${tag(first)}`),
+    agent(iso(first + 60_000), "The column is added."),
+    // Two messages typed while the agent was busy reach it glued together.
+    user(iso(second + 5 * 60_000), `Also add a test for it.\n${tag(second)}\nAnd update the changelog.\n${tag(second + 60_000)}`),
+    agent(iso(second + 6 * 60_000), "Test added and changelog updated. Blocked on: a review.")
+  ]);
+  const paseoHome = writePaseoHome(dir, [{
+    id: "copies",
+    messages: [
+      typed(first, "Add the export column."),
+      agent(iso(first + 60_000), "The column is added."),
+      typed(second, "Also add a test for it."),
+      typed(second + 60_000, "And update the changelog."),
+      agent(iso(second + 6 * 60_000), "Test added and changelog updated. Blocked on: a review.")
+    ],
+    record: { persistence: { sessionId } }
+  }]);
+  const row = paseoRow("copies");
+  const context = { now: NOW, reader: readerFor(t, dir, { paseoHome }), state: {}, snapshot: { threads: [row] } };
+  const facts = await readSessionFacts(row, context);
+  // Three messages were typed, and three are counted: each once.
+  assert.deepEqual(facts.owner.typed.map((message) => message.text), ["Add the export column.", "Also add a test for it.", "And update the changelog."]);
+  assert.deepEqual(facts.unproven, []);
+  assert.equal(facts.clocks.lastUnprovenUserSideMessage, null);
+  assert.equal(facts.clocks.ownerTypedHereProven.at, iso(second + 60_000));
+  // The copies stay where they stand in the conversation, shown for what
+  // they are and with the tags taken out of their words.
+  const copies = facts.spine.filter((message) => message.copyOfPaseoRows);
+  assert.deepEqual(copies.map((message) => [message.author, message.text, message.facts.copyOfMessagesInPaseoTimeline]), [
+    ["owner-typed-here", "Add the export column.", 1],
+    ["owner-typed-here", "Also add a test for it.\n\nAnd update the changelog.", 2]
+  ]);
+  assert.match(copies[1].basis, /Paseo handed the agent this text with its tag for a message from the app's user/);
+  const bundle = await buildStallEvidence(row, context);
+  assert.deepEqual([bundle.transcript.ownersWordsInTheRead, bundle.transcript.unprovenUserSideMessagesInTheRead], [3, 0]);
+  assert.equal(JSON.stringify(bundle).includes("paseo-message"), false);
+});
+
+test("the agent's reply to a quoted message keeps its end, where it says what it concluded and what it needs", async (t) => {
+  const dir = tmp(t);
+  const reply = `REPLY-START ${"I checked one more table against the old job and it matched. ".repeat(80)}Next action for the owner: choose the cutover night. REPLY-END`;
+  assert.ok(reply.length > 4_000);
+  const row = {
+    key: "codex:reply-end", kind: "codex", title: "Warehouse export", state: "needs-human",
+    meta: { file: writeCodex(dir, "reply-end", [user(ago(6 * DAY), "Where does the export stand?"), agent(ago(6 * DAY - 60_000), reply), user(ago(3 * DAY), "Anything left?"), agent(ago(3 * DAY - 60_000), "Nothing but the cutover night.")]) }
+  };
+  const bundle = await buildStallEvidence(row, { now: NOW, reader: readerFor(t, dir), state: {}, snapshot: { threads: [row] } });
+  const shown = bundle.transcript.ownersWords[0].agentReplyAfterIt.text;
+  assert.match(shown, /^\[… the first [\d,]+ characters of this message are not shown …\]\n/);
+  assert.match(shown, /Next action for the owner: choose the cutover night\. REPLY-END$/);
+  assert.equal(shown.includes("characters left out here"), false);
+});
+
+test("two chats on one account in a folder many sessions share are related when they were opened within a day of each other", async (t) => {
+  const dir = tmp(t);
+  const account = { model_provider: "openai", creator_account_id: "acct-11112222-3333", cwd: "/work/shared-checkout" };
+  const otherAccount = { ...account, creator_account_id: "acct-99998888-7777" };
+  const opened = NOW - 5 * DAY;
+  const codexRow = (name, at, meta) => ({ key: `codex:${name}`, kind: "codex", title: name, state: "idle-no-pr", lastAgentText: "text", meta: { file: writeCodex(dir, name, [user(iso(at), `Work on ${name}.`), agent(iso(at + 60_000), `Blocked on: a decision about ${name}.`)], meta) } });
+  const mine = codexRow("retrieval-finish", opened, account);
+  const owning = codexRow("retrieval-architecture", opened - 6 * HOUR, account);
+  const laterOnTheAccount = codexRow("three-days-later", opened + 3 * DAY, account);
+  const sameDayOtherAccount = codexRow("same-day-other-account", opened + HOUR, otherAccount);
+  // The folder is a repository's main checkout: more sessions share it than
+  // a shared folder alone says anything about.
+  const crowd = Array.from({ length: 6 }, (_, index) => codexRow(`crowd-${index}`, opened - (10 + index) * DAY, otherAccount));
+  const threads = [mine, owning, laterOnTheAccount, sameDayOtherAccount, ...crowd];
+  const context = { now: NOW, reader: readerFor(t, dir), state: {}, snapshot: { threads } };
+  // The account and the opening time are known for the chats a pass has read.
+  await listOwnerVisibleStalls({ threads }, context);
+  const related = (await buildStallEvidence(mine, context)).relatedSessions;
+  assert.deepEqual(related.sessions.map((entry) => [entry.handle, entry.relation]), [
+    [stallHandle(owning.key), "the same account and working folder, opened within a day of this one (weak: many sessions share this folder)"]
+  ]);
+  assert.equal(related.sessions[0].agentLastReallySpoke.at, iso(opened - 6 * HOUR + 60_000));
+});
+
+test("a pull request is found in the Supervisor's records whatever letter case each record wrote its repository in", async (t) => {
+  const dir = tmp(t);
+  const file = writeCodex(dir, "case", [
+    user(ago(4 * DAY), "Get Acme/App#446 merged, and check the older one, #440."),
+    agent(ago(3 * DAY), "Blocked on: a review of Acme/App#446. https://github.com/Acme/App/pull/440 is closed.")
+  ]);
+  const row = { key: "codex:case", kind: "codex", title: "Case", repo: "Acme/App", state: "pr-not-ready", pr: { ref: "Acme/App#450", state: "OPEN" }, meta: { file } };
+  const state = {
+    // The stored reads keep the case each was written in; the record of
+    // merged and closed pull requests is keyed in lower case.
+    lastPrReads: {
+      "Acme/App#446": { ref: "Acme/App#446", title: "Export", state: "OPEN", readAt: ago(2 * DAY) },
+      "Acme/App#450": { ref: "Acme/App#450", state: "OPEN", readAt: ago(2 * DAY) }
+    },
+    terminalPrs: {
+      "acme/app#446": { state: "MERGED", mergedAt: ago(DAY), verifiedAt: ago(DAY) },
+      "acme/app#440": { state: "CLOSED", closedAt: ago(9 * DAY), verifiedAt: ago(9 * DAY) },
+      "acme/app#450": { state: "MERGED", mergedAt: ago(HOUR), verifiedAt: ago(HOUR) }
+    }
+  };
+  const bundle = await buildStallEvidence(row, { now: NOW, reader: readerFor(t, dir), state, snapshot: { at: ago(HOUR), threads: [row] } });
+  // The session's own pull request takes its merge from the lower-case record.
+  assert.deepEqual([bundle.pullRequest.state, bundle.pullRequest.mergedAt], ["MERGED", ago(HOUR)]);
+  const named = bundle.pullRequestsNamedInTheConversation;
+  // One pull request, once, with both records behind it; and one that only
+  // the lower-case record holds is on record too.
+  assert.deepEqual(named.onRecord.map((entry) => [entry.ref, entry.state, entry.recordedIn]), [
+    ["Acme/App#440", "CLOSED", "its record of merged and closed pull requests"],
+    ["Acme/App#446", "MERGED", "the Supervisor's last stored read, its record of merged and closed pull requests"]
+  ]);
+  assert.deepEqual(named.notOnRecord, []);
+});
+
+test("every time a bundle shows that is the time of an import says so: how far back the read went and the agent's replies too", async (t) => {
+  const dir = tmp(t);
+  const importedAt = "2026-12-14T01:59:53.000Z";
+  const typedAt = NOW - 6 * DAY;
+  const paseoHome = writePaseoHome(dir, [{ id: "imported", messages: [user(importedAt, "Fix the calendar sync.", { id: boxId(typedAt) }), agent(importedAt, "The sync is fixed.")] }]);
+  const row = paseoRow("imported");
+  const bundle = await buildStallEvidence(row, { now: NOW, reader: readerFor(t, dir, { paseoHome }), state: {}, snapshot: { threads: [row] } });
+  const read = bundle.transcript.readFrom[0];
+  assert.equal(read.readBackTo, importedAt);
+  assert.match(read.readBackToNote, /when the history was imported, not when the message was written/);
+  assert.equal(read.readBackToIsImportTime, undefined);
+  // The message has its time from the message box id; the reply beside it
+  // has only the import's.
+  const quoted = bundle.transcript.ownersWords[0];
+  assert.equal(quoted.at, iso(typedAt));
+  assert.equal(quoted.agentReplyAfterIt.at, importedAt);
+  assert.match(quoted.agentReplyAfterIt.timeUnreliable, /The real time is this or earlier/);
+
+  // A read whose oldest row has a real time carries no such note.
+  const real = { key: "codex:real", kind: "codex", title: "Real", state: "idle-no-pr", meta: { file: writeCodex(dir, "real", [user(ago(3 * DAY), "Fix the signup form."), agent(ago(2 * DAY), "Fixed.")]) } };
+  const plain = await buildStallEvidence(real, { now: NOW, reader: readerFor(t, dir), state: {}, snapshot: { threads: [real] } });
+  assert.equal(plain.transcript.readFrom[0].readBackToNote, undefined);
+  assert.equal(plain.transcript.ownersWords[0].agentReplyAfterIt.timeUnreliable, undefined);
+});
+
+test("a cut never falls inside the session's own id, and a block an app put before a message is said to have been dropped", async (t) => {
+  const dir = tmp(t);
+  const sessionId = "0f8fad5b-d9cb-469f-a165-70867728950e";
+  const key = `codex:${sessionId}`;
+  // A request this long is shown with its middle left out. The path with
+  // the session's id sits across the place where the cut falls, wherever in
+  // the id that is.
+  for (const lead of [2_380, 2_392, 2_404]) {
+    const request = `${"Check the export again today. ".repeat(100).slice(0, lead)} /tmp/codex/${sessionId}/deploy.log ${"Nothing else changed since. ".repeat(120)}`;
+    const file = writeCodex(dir, `cut-id-${lead}`, [user(ago(3 * DAY), request), agent(ago(2 * DAY), "Blocked on: nothing.")]);
+    const row = { key, kind: "codex", title: "Export report", state: "idle-no-pr", meta: { file } };
+    const text = JSON.stringify(await buildStallEvidence(row, { now: NOW, reader: readerFor(t, dir), state: {}, snapshot: { threads: [row] } }));
+    assert.match(text, /characters left out here/);
+    for (const piece of sessionId.split("-")) assert.equal(text.includes(piece), false, `a piece of the session's id is left with ${lead} characters before it`);
+  }
+
+  const wrapped = `<environment_context>\n<cwd>/work/app</cwd>\n</environment_context>\n\nFix the login page.`;
+  const row = { key: "codex:wrapped", kind: "codex", title: "Login", state: "idle-no-pr", meta: { file: writeCodex(dir, "wrapped", [user(ago(3 * DAY), wrapped), agent(ago(2 * DAY), "Blocked on: a design.")]) } };
+  const quoted = (await buildStallEvidence(row, { now: NOW, reader: readerFor(t, dir), state: {}, snapshot: { threads: [row] } })).transcript.ownersWords[0];
+  assert.equal(quoted.text, "Fix the login page.");
+  assert.equal(quoted.facts.contextBlockDroppedFromItsStart, true);
 });
 
 // ---------- the cost of a pass ----------

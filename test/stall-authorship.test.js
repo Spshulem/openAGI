@@ -35,8 +35,9 @@ test("the marks in a text say which path delivered it and never who wrote it", (
   // The owner types brackets and pastes markup too.
   assert.equal(readUserMarks("[Image #1] what is wrong in this screenshot?").opening, "plain");
   assert.equal(readUserMarks("<table><tr><td>Q3</td></tr></table> what do these numbers say?").opening, "plain");
-  // What an app puts in front of the words is taken off.
-  assert.deepEqual(readUserMarks("<environment_context>\n<cwd>/work/app</cwd>\n</environment_context>\n\nfix the login page"), { opening: "plain", text: "fix the login page" });
+  // What an app puts in front of the words is taken off, and the marks say
+  // so: the text kept does not start where the record does.
+  assert.deepEqual(readUserMarks("<environment_context>\n<cwd>/work/app</cwd>\n</environment_context>\n\nfix the login page"), { opening: "plain", text: "fix the login page", contextBlockDroppedFromItsStart: true });
   assert.equal(readUserMarks("   "), null);
 
   for (const text of [
@@ -103,16 +104,30 @@ test("a plain message is typed here by the owner only when its own record proves
   assert.match(rebuilt.why, /can be neither confirmed nor ruled out/);
   assert.equal(label("Resume working.", { paseo: "auto-resume" }).sender, SENDER.INSERT);
 
-  // Claude's own row can say a person typed it.
-  const human = label("finish the export tonight", { source: "claude-project", row: { origin: "human" } });
+  // Claude's own row can say a person typed it, where a person types: in
+  // its terminal, or as a prompt it marks as typed.
+  const human = label("finish the export tonight", { source: "claude-project", row: { origin: "human", entrypoint: "cli", promptSource: "typed" } });
   assert.equal(human.author, AUTHOR.TYPED);
   assert.match(human.basis, /Claude's own row records a person/);
+  assert.equal(label("finish the export tonight", { source: "claude-project", row: { origin: "human", promptSource: "typed" } }).author, AUTHOR.TYPED);
   assert.equal(label("finish the export tonight", { source: "claude-project", row: { entrypoint: "cli" } }).author, AUTHOR.TYPED);
   assert.equal(label("finish the export tonight", { source: "claude-project", row: { entrypoint: "sdk-cli" } }).author, AUTHOR.UNPROVEN);
 
   // Nothing at all on record: not proven, and said so.
   const bare = label("finish the export tonight", { source: "claude-project" });
   assert.deepEqual([bare.author, bare.sender, bare.why], [AUTHOR.UNPROVEN, SENDER.UNKNOWN, "Nothing in the session's records says who sent it."]);
+});
+
+test("a Claude row that names a person as its origin proves nothing when it came in through the SDK, where a host program sends every prompt", () => {
+  // The shape of the twelve real rows this was found on: a program's own
+  // recovery prompt among them, each with origin "human".
+  const row = { origin: "human", turnOrigin: "human", entrypoint: "sdk-ts", promptSource: "sdk" };
+  const recovery = label("Your last turn stopped with Claude Code exit 143 after reporting that the checks were running. Continue from the saved state.", { source: "claude-project", row });
+  assert.deepEqual([recovery.author, recovery.sender], [AUTHOR.UNPROVEN, SENDER.UNKNOWN]);
+  assert.match(recovery.why, /Claude's row names a person as its origin, but the row came in through the SDK \(sdk-ts\), where a host program sends every prompt, its own included\./);
+  assert.deepEqual([isOwnersWish(recovery), mayBeTheOwners(recovery)], [false, true]);
+  // With no entry point recorded the origin alone is no proof either.
+  assert.equal(label("finish the export tonight", { source: "claude-project", row: { origin: "human" } }).author, AUTHOR.UNPROVEN);
 });
 
 test("who opened a Codex session decides whether a plain message in it can be called typed", () => {
@@ -140,7 +155,7 @@ test("who opened a Codex session decides whether a plain message in it can be ca
 });
 
 test("the facts that make a plain message unproven are each given as a reason", () => {
-  const found = label("Resume working.", { paseo: "none", row: { queued: true } }, {
+  const found = label("carry on with the export", { paseo: "none", row: { queued: true } }, {
     sameWordsElsewhere: 7,
     session: { startedBySupervisor: true, scheduleId: "sched_1", openedBy: codexOpenedBy({ originator: "codex_exec" }) }
   });
@@ -155,11 +170,56 @@ test("the facts that make a plain message unproven are each given as a reason", 
   assert.equal(found.facts.sameWordsInOtherSessionsWithin90Seconds, 7);
   assert.equal(found.facts.queuedWhileTheAgentWasBusy, true);
 
-  const fromAgent = label("Coordination from agent 7 in the release session: hold the merge.", { paseo: "none" });
-  assert.match(fromAgent.why, /Its first line names another session or agent/);
-  assert.equal(fromAgent.facts.firstLineNamesAnotherSessionOrAgent, true);
   // An insert is never a message from a person.
   assert.equal(label("<task-notification>done</task-notification>").sender, SENDER.INSERT);
+});
+
+test("a message that is known not to be the owner's cannot stand for a wish: another agent's by its first line, and the prompt an app sends an agent it restarted", () => {
+  const fromAgent = label("Coordination from agent 7 in the release session: hold the merge.", { paseo: "none" });
+  assert.deepEqual([fromAgent.author, fromAgent.sender], [AUTHOR.UNPROVEN, SENDER.OTHER_AGENT]);
+  assert.match(fromAgent.why, /Its first line names another session or agent/);
+  assert.equal(fromAgent.facts.firstLineNamesAnotherSessionOrAgent, true);
+  assert.equal(mayBeTheOwners(fromAgent), false);
+  // A record that proves the typing decides over the wording.
+  assert.equal(label("Coordination from agent 7 in the release session: hold the merge.", { paseo: "message-box" }).author, AUTHOR.TYPED);
+
+  for (const prompt of ["Resume working.", "Continue where you left off."]) {
+    const restart = label(prompt, { paseo: "none" });
+    assert.deepEqual([restart.author, restart.sender], [AUTHOR.UNPROVEN, SENDER.INSERT], prompt);
+    assert.match(restart.why, /the prompt an app sends an agent it has restarted/);
+    assert.equal(mayBeTheOwners(restart), false, prompt);
+  }
+  // The same two words typed in the message box are the owner's.
+  assert.equal(label("Resume working.", { paseo: "message-box" }).author, AUTHOR.TYPED);
+  // A longer message that only begins that way is a message.
+  assert.equal(label("Resume working. Start with the failing export test.", { paseo: "none" }).sender, SENDER.UNKNOWN);
+});
+
+test("Paseo's own tag after a message says who sent it: a schedule's prompt and another agent's message are not the owner's, and the tag alone never proves the message box", () => {
+  const tag = (kind, id, extra = "") => `<paseo-message kind="${kind}" message-id="${id}"${extra} length="20"/>`;
+  const scheduled = readUserMarks(`Post the nightly status.\n${tag("schedule", "0b0e7c1a-1111-4222-8333-444455556666")}`);
+  assert.deepEqual([scheduled.opening, scheduled.text], ["insert", "Post the nightly status."]);
+  assert.equal(readUserMarks(`The build agent finished.\n${tag("agent-notification", "n1")}`).opening, "insert");
+
+  const fromAgent = label(`Please rebase onto main before you go on.\n${tag("agent-message", "m1", ' source-agent-title="Release audit"')}`, { source: "claude-project" });
+  assert.deepEqual([fromAgent.author, fromAgent.sender], [AUTHOR.UNPROVEN, SENDER.OTHER_AGENT]);
+  assert.match(fromAgent.why, /Paseo's own tag on this message, written where it handed the message to the agent, says another agent sent it/);
+  assert.equal(mayBeTheOwners(fromAgent), false);
+
+  // The tag is taken out of the words, and named as a fact.
+  const typedCopy = message(`finish the export tonight\n${tag("user-message", "msg_1797415200000_ab12cd")}`, { source: "claude-project" });
+  assert.equal(typedCopy.text, "finish the export tonight");
+  assert.deepEqual(typedCopy.marks.paseoTag, { kinds: ["user-message"], pieces: [{ kind: "user-message", id: "msg_1797415200000_ab12cd" }] });
+  // Text can be written by anybody: without the timeline row the tag quotes,
+  // the message box is not proven.
+  const alone = labelUserMessage(typedCopy, { logStartsAt: LOG_STARTS, actions: [] });
+  assert.deepEqual([alone.author, alone.sender], [AUTHOR.UNPROVEN, SENDER.UNKNOWN]);
+  assert.match(alone.why, /Paseo's timeline row with the id the tag quotes was not found/);
+  assert.deepEqual(alone.facts.paseoTagsOnIt, ["user-message"]);
+  // Paired with its message-box row by the reader, it is the owner's typing.
+  const paired = labelUserMessage({ ...typedCopy, paseo: "message-box", copyOfPaseoRows: 1 }, { logStartsAt: LOG_STARTS, actions: [] });
+  assert.equal(paired.author, AUTHOR.TYPED);
+  assert.match(paired.basis, /Paseo's timeline holds each such message under the id that only the Paseo app's message box writes/);
 });
 
 test("an owner relay is the owner's words unless the action log shows the answer was automatic", () => {
@@ -169,12 +229,15 @@ test("an owner relay is the owner's words unless the action log shows the answer
   assert.equal(plain.basis, "Relayed by the Supervisor as the owner's answer; the action log shows no automatic answer for this session at that time.");
   assert.equal(plain.facts.actionLogCoversIt, true);
 
-  // Older than the action log: still the owner's words as delivered, and
-  // the basis says that nothing can confirm it.
-  const old = labelUserMessage({ ...message(relay), at: "2026-12-10T10:00:00.000Z" }, { logStartsAt: LOG_STARTS, actions: [] });
+  // Older than the action log, with words of its own: still the owner's
+  // words as delivered, and the basis says that nothing can confirm it.
+  const specific = "[OpenAGI supervisor] Owner answer: use the staging bucket, not production. Continue with that.";
+  const old = labelUserMessage({ ...message(specific), at: "2026-12-10T10:00:00.000Z" }, { logStartsAt: LOG_STARTS, actions: [] });
   assert.equal(old.author, AUTHOR.ROUTED);
-  assert.match(old.basis, /the action log starts 2026-12-15T01:29:37\.000Z, after this message, so whether it was automatic is not recorded/);
+  assert.match(old.basis, /its words are not an answer the Supervisor's automatic answering gives\. No record confirms who gave it: the action log here starts 2026-12-15T01:29:37\.000Z, after this message\./);
   assert.equal(old.facts.actionLogCoversIt, false);
+  assert.equal(old.facts.noRecordConfirmsWhoGaveIt, true);
+  assert.equal(plain.facts.noRecordConfirmsWhoGaveIt, undefined);
 
   // An automatic answer logged for the session minutes before: automatic.
   const automatic = label(relay, {}, { actions: [{ id: "a1", kind: "nudge", playbook: "auto-slice:continue", status: "sent", at: minutes(-5) }] });
@@ -199,6 +262,74 @@ test("an owner relay is the owner's words unless the action log shows the answer
   assert.equal(label("[OpenAGI supervisor] Supervisor automatic reply: continue in scope.").sender, SENDER.AUTOMATIC);
 });
 
+test("a relay the action log does not reach is not called the owner's when its answer is one the automatic answering also gives", () => {
+  const before = (raw, at = "2026-12-10T10:00:00.000Z", extra = {}) => labelUserMessage({ ...message(raw), at, ...extra }, { logStartsAt: LOG_STARTS, actions: [] });
+  // Every automatic answer the log does record reads exactly like these.
+  for (const answer of ["continue", "yes", "keep going", "Keep going"]) {
+    const generic = before(`[OpenAGI supervisor] Owner answer: ${answer}. Continue with that.`);
+    assert.deepEqual([generic.author, generic.sender], [AUTHOR.UNPROVEN, SENDER.ANSWER_RELAY], answer);
+    assert.match(generic.why, /is one the Supervisor's automatic answering also gives\. No record says which this was: the action log here starts 2026-12-15T01:29:37\.000Z, after this message\./);
+    // It may still be the owner's, so the session goes to the second group
+    // and not off the list.
+    assert.deepEqual([isOwnersWish(generic), mayBeTheOwners(generic)], [false, true], answer);
+  }
+  // No action log at all on this computer: the same.
+  const noLog = labelUserMessage(message("[OpenAGI supervisor] Owner answer: yes. Continue with that."), { logStartsAt: null, actions: [] });
+  assert.equal(noLog.sender, SENDER.ANSWER_RELAY);
+  assert.match(noLog.why, /there is no action log on this computer/);
+
+  // A time that is the time of an import is not a time the log can be laid
+  // beside: the message is that old or older, and the log is silent on it.
+  const stamped = before("[OpenAGI supervisor] Owner answer: yes. Continue with that.", AT, { clock: "unreliable" });
+  assert.equal(stamped.sender, SENDER.ANSWER_RELAY);
+  assert.equal(stamped.facts.actionLogCoversIt, false);
+  assert.match(stamped.why, /this message's time is the time of an import, so the action log cannot be laid beside it/);
+  const stampedSpecific = before("[OpenAGI supervisor] Owner answer: use the staging bucket. Continue with that.", AT, { clock: "unreliable" });
+  assert.equal(stampedSpecific.author, AUTHOR.ROUTED);
+  assert.equal(stampedSpecific.facts.actionLogCoversIt, false);
+  assert.doesNotMatch(stampedSpecific.basis, /shows no automatic answer/);
+});
+
+test("words behind the Supervisor's bare label are the Supervisor's only when they are one of its stock messages", () => {
+  // Each opens as a playbook or a message the Supervisor's code writes.
+  for (const stock of [
+    "[OpenAGI supervisor] Ready to merge? If not, get it ready. Left on #12 at abc1234: 2 failing checks.",
+    "[OpenAGI supervisor] continue — get this across the finish line to merge. If you stopped on an error, timeout, or permission prompt, pick up where you stopped. Re-check CI on the exact head first.",
+    "[OpenAGI supervisor] You stopped on a snag (a locked worktree). Diagnose the exact root cause and unblock the work.",
+    "[OpenAGI supervisor] No update from you in 95m while you wait on the build. Check it now.",
+    "[OpenAGI supervisor] yes — do it. Standing authorization. Don't ask again for in-scope steps.",
+    "[OpenAGI supervisor] Supervisor keep-alive check: unfinished in-scope work remains in this session.",
+    "[OpenAGI supervisor] Goal completion check for the export: say what is left.",
+    "[OpenAGI supervisor] acme/app#12 is not ready to merge: 1 failing check."
+  ]) {
+    const nudge = label(stock);
+    assert.deepEqual([nudge.author, nudge.sender], [AUTHOR.UNPROVEN, SENDER.SUPERVISOR], stock);
+    assert.equal(couldCarryAWish(readUserMarks(stock)), false, stock);
+    assert.equal(mayBeTheOwners(nudge), false, stock);
+  }
+
+  // The owner's own words, passed on by the Supervisor chat behind the same
+  // label. No record says who wrote them, and nothing here denies that the
+  // owner did.
+  for (const raw of [
+    "[OpenAGI supervisor] go for your rec",
+    "[OpenAGI supervisor] audit all 45 things waiting for me lets get everything moving",
+    "[OpenAGI supervisor] Please also add the export to the weekly report before you open the pull request."
+  ]) {
+    const passedOn = labelUserMessage({ ...message(raw), at: "2026-12-04T18:00:00.000Z" }, { logStartsAt: LOG_STARTS, actions: [] });
+    assert.deepEqual([passedOn.author, passedOn.sender], [AUTHOR.UNPROVEN, SENDER.LABEL_PATH], raw);
+    assert.match(passedOn.why, /its words are not one of the Supervisor's stock messages\. The Supervisor chat writes such a message itself and also passes on the owner's own words this way; no record on this machine says which this is/);
+    assert.doesNotMatch(passedOn.why, /not a relay of the owner's words/);
+    assert.equal(couldCarryAWish(readUserMarks(raw)), true, raw);
+    assert.deepEqual([isOwnersWish(passedOn), mayBeTheOwners(passedOn)], [false, true], raw);
+  }
+  // The send is in the log: the log decides, whatever the words are.
+  const brief = "[OpenAGI supervisor] Please also add the export to the weekly report.";
+  const logged = label(brief, {}, { actions: [{ id: "s1", playbook: "supervisor-brief", status: "sent", at: minutes(0), messageHash: shortHash(brief) }] });
+  assert.deepEqual([logged.author, logged.sender], [AUTHOR.UNPROVEN, SENDER.SUPERVISOR]);
+  assert.match(logged.why, /The action log shows OpenAGI sent it \(supervisor-brief\)/);
+});
+
 test("words behind a project charter header are the owner's only where the action log records the owner as the sender", () => {
   const chartered = "[OpenAGI supervisor] [Project Charter: Billing]\nGoal: Move the export.\n\nwhy are you stopped?";
   // No record of the send on this machine: the path is known, the writer is not.
@@ -221,9 +352,9 @@ test("words behind a project charter header are the owner's only where the actio
   // A send whose time is far from the message is another message with the same words.
   assert.equal(label(chartered, {}, { actions: [{ id: "s1", playbook: "owner-message", status: "sent", at: minutes(600), messageHash: shortHash(chartered), answeredBy: "owner" }] }).sender, SENDER.OWNER_PATH);
 
-  // The Supervisor's own label without a relay or a charter is the Supervisor's.
-  const nudge = label("[OpenAGI supervisor] Ready to merge? If not, get it ready.");
-  assert.deepEqual([nudge.author, nudge.sender], [AUTHOR.UNPROVEN, SENDER.SUPERVISOR]);
+  // The path's reason names the forward tool, whose sends from before the
+  // log look the same.
+  assert.match(unknown.why, /the Supervisor's forward tool passed on word for word under a first line of its own/);
   // A plain text the log shows OpenAGI sent is not the owner's typing either.
   const logged = "Please post a status update.";
   assert.equal(label(logged, { paseo: "api" }, { actions: [{ id: "s2", playbook: "idle-report", status: "sent", at: minutes(0), messageHash: shortHash(logged) }] }).sender, SENDER.SUPERVISOR);

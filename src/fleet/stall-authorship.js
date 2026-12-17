@@ -22,12 +22,24 @@
 //
 // The marks read from a text here are ones OpenAGI's own code and the
 // harnesses write (the Supervisor's label, a project charter header, a
-// task-notification tag). They can only take the owner's label away or say
-// which path delivered a message; they never grant it.
+// task-notification tag, the tag Paseo puts after each message it hands a
+// provider). They can only take the owner's label away or say which path
+// delivered a message; they never grant it.
+//
+// "Not proven" has two kinds, and only one can stand for a wish. A message
+// whose sender is known not to be the owner (the Supervisor's own stock
+// messages, an automatic answer, an app's insert, another agent by Paseo's
+// tag or by its own first line) cannot. One whose writer no record names may
+// be the owner's (mayBeTheOwners): plain text with no record, words behind
+// a charter header, words behind the Supervisor's bare label that are not
+// one of its stock messages, and an answer relay that reads as the
+// Supervisor's automatic answering does where no log reaches back to it.
 
 import { createHash } from "node:crypto";
 import { scheduledRunLabel } from "../scheduled-message.js";
 import { CODEX_DESKTOP_ORIGINATOR, CONDUCTOR_CODEX_ORIGINATOR, shortHash, stripCharterHeader } from "./contracts.js";
+import { loadPlaybooks } from "./playbooks.js";
+import { AFFIRMATIVE_ANSWERS } from "./preferences.js";
 import { ownerRequestText } from "./sources/coding.js";
 import { cleanCodexUserText } from "./sources/codex.js";
 
@@ -45,7 +57,10 @@ export const SENDER = Object.freeze({
   SUPERVISOR: "the Supervisor",
   AUTOMATIC: "an automatic answer by the Supervisor",
   INSERT: "an app, a harness or a schedule",
+  OTHER_AGENT: "another session or agent",
   OWNER_PATH: "OpenAGI's owner-message path; who wrote the words is not on record",
+  LABEL_PATH: "OpenAGI, behind the Supervisor's label; who wrote the words is not on record",
+  ANSWER_RELAY: "OpenAGI's answer relay; whether the owner or the Supervisor's automatic answering gave it is not on record",
   UNKNOWN: "unknown"
 });
 
@@ -61,7 +76,7 @@ export const AUTHOR_NAMES = Object.freeze({
 export const AUTHOR_NOTES = Object.freeze({
   [AUTHOR_NAMES[AUTHOR.TYPED]]: "A record proves the owner typed this in this session: Paseo's row carries the id that only the Paseo app's message box writes, or the provider's own row says a person typed it where the session was opened. \"basis\" says which.",
   [AUTHOR_NAMES[AUTHOR.ROUTED]]: "OpenAGI delivered this as the owner's own words: an \"Owner says:\" or \"Owner answer:\" relay that the action log does not show as automatic, or a message the action log records the owner as having sent. The owner said it somewhere else, usually in the Supervisor chat. \"basis\" says what the record shows and where it stops.",
-  [AUTHOR_NAMES[AUTHOR.UNPROVEN]]: "No record proves the owner wrote this. \"sender\" says what the records do establish (the Supervisor, an automatic answer, an app or schedule, or unknown) and \"why\" gives the facts. A message with an unknown sender may still be the owner's: judge it from its words and the facts, and say that you judged.",
+  [AUTHOR_NAMES[AUTHOR.UNPROVEN]]: "No record proves the owner wrote this. \"sender\" says what the records do establish (the Supervisor, an automatic answer, an app or schedule, another agent, or that no record names the writer) and \"why\" gives the facts. Where no record names the writer the message may still be the owner's: judge it from its words and the facts, and say that you judged.",
   [AUTHOR_NAMES[AUTHOR.AGENT]]: "The session's agent.",
   [AUTHOR_NAMES[AUTHOR.ERROR]]: "A line a provider or the app wrote when a turn failed. It is not the agent's words."
 });
@@ -83,6 +98,20 @@ const UNBRACKETED_SUPERVISOR_RE = /^(?:Owner answer:|Owner says:|Supervisor auto
 const OWNER_ANSWER_RE = /^Owner answer:\s*([\s\S]*?)\.?\s*Continue with that\.?\s*$/i;
 const OWNER_SAYS_RE = /^Owner says:\s*[\s\S]+$/i;
 const AUTOMATIC_REPLY_RE = /^Supervisor automatic reply:/i;
+// How the Supervisor's own stock messages open behind its label, each as
+// its code writes it (decision-context.js, goal-contract.js,
+// paseo-delivery.js, precedent-memory.js, handoff-watch.js, policy.js,
+// blocker-unblock.js and supervisor.js). Its playbook messages are told by
+// their own templates (opensAsAPlaybook). Anything else behind the bare
+// label was written for the occasion, by the Supervisor chat or by the owner
+// whose words it passed on.
+const STOCK_SUPERVISOR_RE = /^(?:Before your question goes\b|Supervisor keep-alive check:|Goal completion check for\b|Automatic provider failover:|Active goal continuation\b|Owner workflow precedent:|Owner directive & precedent:|Status check on\b|Checks or mergeability failed\b|Switched model from\b|GitHub Actions workflow run\b|\S+#\d+ is not ready to merge\b|Since your \S+ reply:|The original chat "|Owner merged \S+#\d+|Cross-session unblock request:|Owner fixed the blocker\b|Owner switched Speed\b|Owner added account capacity\b)/i;
+// The shortest fixed opening of a playbook that is taken as telling: a
+// shorter one ("Try again.") could open anybody's message. And the most of
+// one that is compared: a playbook's first words tell it, and its later
+// ones change from version to version.
+const PLAYBOOK_OPENING_AT_LEAST = 12;
+const PLAYBOOK_OPENING_AT_MOST = 48;
 // A thread the Supervisor opened on its own to carry on a session it could
 // not resume. A recovery the owner asked for is not marked: it is the
 // owner's work.
@@ -92,6 +121,14 @@ const RECOVERY_BRACKET_RE = /^\[OpenAGI Auto-Recovery\b/i;
 // the message: Conductor's instruction block, Codex Desktop's environment
 // and browser context.
 const LEADING_WRAPPER_RE = /^<(environment_context|in-app-browser-context|system_instruction)\b[^>]*>[\s\S]*?<\/\1>\s*/i;
+// What Paseo writes after each message it hands a provider in one turn: who
+// sent it (the app's user, another agent, a schedule, another agent's
+// notification) and the id Paseo's own timeline holds it under. Messages
+// that waited while the agent was busy arrive glued together this way.
+const PASEO_TAG_RE = /<paseo-message\b([^>]*)\/>/g;
+const PASEO_TAG_ATTACHMENT_RE = /<image\b[^>]*>\s*<\/image>/g;
+// The whole of a prompt an app sends an agent it has restarted.
+const RESTART_PROMPT_RE = /^(?:Resume working\.|Continue where you left off\.)$/;
 // Inserts that are not a message from anyone, by how they open: the
 // harness's own notes, another session's or the scheduler's envelope, a
 // provider-failover or recovery context block, a bare slash command.
@@ -110,6 +147,23 @@ const CLAUDE_NOT_A_PERSON_TURNS = new Set(["task_notification", "peer", "system"
 // as a fact; it decides nothing.
 const NAMES_ANOTHER_SESSION_RE = /^\W{0,3}(?:[\w'’-]+\s+){0,4}from\s+[^\n]{0,80}?\b(?:session|agent|chat|thread)\b/i;
 
+// A text with every run of white space made one space.
+export const squeeze = (text) => String(text ?? "").replace(/\s+/g, " ").trim();
+
+// Whether a text opens as one of the Supervisor's playbook messages does:
+// with the fixed words its template has before the first placeholder. The
+// templates are the bundled ones, read once. A playbook the owner reworded
+// is not known here, and a message sent with that wording is treated as
+// written for the occasion.
+let playbookOpenings = null;
+function opensAsAPlaybook(text) {
+  playbookOpenings ??= [...loadPlaybooks().values()]
+    .map((playbook) => squeeze(playbook.body.split("{")[0]).toLowerCase().slice(0, PLAYBOOK_OPENING_AT_MOST))
+    .filter((opening) => opening.length >= PLAYBOOK_OPENING_AT_LEAST);
+  const start = squeeze(text).toLowerCase();
+  return playbookOpenings.some((opening) => start.startsWith(opening));
+}
+
 function openagiMarks(text) {
   const first = PRODUCT_BRACKET_RE.exec(text)?.[0] ?? null;
   let rest = text;
@@ -122,6 +176,9 @@ function openagiMarks(text) {
   const relay = answer ? { kind: "owner-answer", answer: answer[1].trim() }
     : OWNER_SAYS_RE.test(body) ? { kind: "owner-reply" }
       : AUTOMATIC_REPLY_RE.test(body) ? { kind: "automatic-reply" } : null;
+  // Behind the Supervisor's own label, with no charter and no relay: one of
+  // its stock messages, or words written for the occasion.
+  const bareLabel = Boolean(first) && SUPERVISOR_LABEL_RE.test(first) && !charter && !relay;
   return {
     opening: "openagi",
     text: body,
@@ -129,7 +186,24 @@ function openagiMarks(text) {
     prefix: first ? (SUPERVISOR_LABEL_RE.test(first) ? first : `${first.split(/[:\]]/)[0]}]`) : charter ? "[Project Charter]" : null,
     ...(charter ? { charter: true } : {}),
     ...(relay ? { relay } : {}),
+    ...(bareLabel && !STOCK_SUPERVISOR_RE.test(body) && !opensAsAPlaybook(body) ? { freeText: true } : {}),
     ...(first && RECOVERY_BRACKET_RE.test(first) ? { recovery: true } : {})
+  };
+}
+
+// The messages Paseo glued into one turn, read from the tag after each:
+// the kinds it names, each piece's kind and the id Paseo's timeline holds
+// it under, and the text without the tags. Null for a text with no such tag.
+function paseoPieces(text) {
+  const pieces = [...text.matchAll(PASEO_TAG_RE)].map(([, attributes]) => ({
+    kind: /\bkind="([^"]*)"/.exec(attributes)?.[1] ?? null,
+    id: /\bmessage-id="([^"]*)"/.exec(attributes)?.[1] ?? null
+  })).filter((piece) => piece.kind);
+  if (!pieces.length) return null;
+  return {
+    kinds: [...new Set(pieces.map((piece) => piece.kind))],
+    pieces,
+    text: text.replace(PASEO_TAG_RE, "\n").replace(PASEO_TAG_ATTACHMENT_RE, "").replace(/\n{3,}/g, "\n\n").trim()
   };
 }
 
@@ -147,10 +221,21 @@ export function readUserMarks(raw, row = null) {
   while (LEADING_WRAPPER_RE.test(core)) core = core.replace(LEADING_WRAPPER_RE, "");
   core = core.trim();
   if (!core) return { opening: "insert", text: whole, insert: "context an app supplied" };
+  // Said on the message, so a quote that does not start where the record
+  // does is not taken for the whole of it.
+  const dropped = core.length < whole.length ? { contextBlockDroppedFromItsStart: true } : {};
+  const glued = paseoPieces(core);
+  if (glued) {
+    core = glued.text || core;
+    // Paseo's own word on the sender: nothing a person wrote is in a turn
+    // made only of a schedule's prompt or another agent's notification.
+    if (!glued.kinds.some((kind) => kind === "user-message" || kind === "agent-message")) return { opening: "insert", text: core, insert: "a message Paseo marks as sent by a schedule or as another agent's notification" };
+  }
+  const paseoTag = glued ? { paseoTag: { kinds: glued.kinds, pieces: glued.pieces } } : {};
   // Codex Desktop may wrap what it was handed, OpenAGI's text too.
   const unwrapped = cleanCodexUserText(core) || core;
   for (const candidate of [core, unwrapped]) {
-    if (PRODUCT_BRACKET_RE.test(candidate) || CHARTER_RE.test(candidate) || UNBRACKETED_SUPERVISOR_RE.test(candidate)) return openagiMarks(candidate);
+    if (PRODUCT_BRACKET_RE.test(candidate) || CHARTER_RE.test(candidate) || UNBRACKETED_SUPERVISOR_RE.test(candidate)) return { ...openagiMarks(candidate), ...dropped };
   }
   const insert = (reason) => ({ opening: "insert", text: core, insert: reason });
   if (row) {
@@ -173,18 +258,23 @@ export function readUserMarks(raw, row = null) {
   return {
     opening: "plain",
     text: message,
+    ...dropped,
+    ...paseoTag,
     ...(lead > 200 ? { takenFromEnvelope: { charactersBeforeIt: lead } } : {}),
-    ...(NAMES_ANOTHER_SESSION_RE.test(message) ? { namesAnotherSession: true } : {})
+    ...(NAMES_ANOTHER_SESSION_RE.test(message) ? { namesAnotherSession: true } : {}),
+    ...(RESTART_PROMPT_RE.test(message.trim()) ? { restartPrompt: true } : {})
   };
 }
 
 // Whether a message with these marks could carry somebody's wish for the
-// session: plain text, an owner relay, or anything sent behind a charter
-// header. The Supervisor's own nudges and app inserts could not.
+// session: plain text, an owner relay, anything sent behind a charter
+// header, and words behind the Supervisor's bare label that are not one of
+// its stock messages (the owner's own words are passed on that way too).
+// The Supervisor's stock nudges and app inserts could not.
 export function couldCarryAWish(marks) {
   if (!marks || marks.opening === "insert") return false;
   if (marks.opening === "plain") return true;
-  return Boolean(marks.charter) || marks.relay?.kind === "owner-answer" || marks.relay?.kind === "owner-reply";
+  return Boolean(marks.charter) || Boolean(marks.freeText) || marks.relay?.kind === "owner-answer" || marks.relay?.kind === "owner-reply";
 }
 
 // The hashes OpenAGI's action log may hold for a delivered text: the
@@ -200,7 +290,6 @@ export function sendHashes(raw) {
 
 // ---------- the same words, across records and across sessions ----------
 
-const squeeze = (text) => String(text ?? "").replace(/\s+/g, " ").trim();
 const digestOf = (text) => createHash("sha256").update(text).digest("hex").slice(0, 16);
 
 // A short fingerprint of a message's words, for telling that two records
@@ -214,12 +303,13 @@ export function wordsDigest(text, chars = 300) {
 // The message without its first paragraph, when it has one worth telling
 // apart: the Supervisor's forward tool puts a note of its own on the first
 // line and the owner's text after it, so the same owner text reaches two
-// sessions under two different first lines.
-export function afterFirstParagraph(text) {
+// sessions under two different first lines. Null when what follows is
+// shorter than `atLeast` characters.
+export function afterFirstParagraph(text, atLeast) {
   const parts = String(text ?? "").trim().split(/\n\s*\n/);
   if (parts.length < 2) return null;
   const rest = squeeze(parts.slice(1).join("\n\n"));
-  return rest.length >= 40 ? rest : null;
+  return rest.length >= atLeast ? rest : null;
 }
 
 // ---------- who opened a session ----------
@@ -345,7 +435,11 @@ function sessionReasons(session) {
 // was opened. Returns the basis, or null.
 function typedPerTheProvider(message, session) {
   const row = message.row ?? null;
-  if (row?.origin === "human") return "Claude's own row records a person as the origin of this message.";
+  // Claude's word that a person is the origin counts only where a person
+  // types: its terminal, or a prompt it marks as typed. Through the SDK a
+  // host program sends every prompt, its own recovery prompts included, and
+  // names the origin itself.
+  if (row?.origin === "human" && (row.entrypoint === "cli" || row.promptSource === "typed")) return "Claude's own row records a person as the origin of this message, typed where the session was opened.";
   if (row?.entrypoint === "cli" && row.promptSource !== "system") return "Claude Code wrote this row from its interactive terminal, where a person types.";
   // Codex keeps no sender per message. A session opened in the Codex app or
   // terminal that no other program is attached to has one way in.
@@ -367,18 +461,30 @@ export function labelUserMessage(message, evidence = {}) {
   const session = evidence.session ?? null;
   const sent = loggedSend(message, actions);
   const elsewhere = evidence.sameWordsElsewhere ?? 0;
-  // The action log cannot say anything about a message older than itself.
-  const beforeLog = Boolean(evidence.logStartsAt) && message.clock !== "unreliable" && Date.parse(message.at ?? "") < Date.parse(evidence.logStartsAt);
+  // The action log can say something about a message only when the
+  // message's own time is known and the log had started by then. A time
+  // taken from an import is neither: the message is that old or older.
+  const timed = message.clock !== "unreliable" && Number.isFinite(Date.parse(message.at ?? ""));
+  const beforeLog = Boolean(evidence.logStartsAt) && timed && Date.parse(message.at) < Date.parse(evidence.logStartsAt);
+  const covered = Boolean(evidence.logStartsAt) && timed && !beforeLog;
+  // Why the log is silent on it, in words.
+  const logGap = !evidence.logStartsAt ? "there is no action log on this computer"
+    : beforeLog ? `the action log here starts ${evidence.logStartsAt}, after this message`
+      : !timed ? "this message's time is the time of an import, so the action log cannot be laid beside it" : null;
+  const sdkHuman = message.row?.origin === "human" && !(message.row.entrypoint === "cli" || message.row.promptSource === "typed");
   const facts = {
     ...(message.paseo ? { paseoRow: message.paseo } : {}),
     ...(message.timeFrom ? { timeTakenFrom: message.timeFrom } : {}),
     ...(sent ? { openagiSend: { type: sent.playbook ?? sent.kind ?? null, at: sent.at ?? null, status: sent.status ?? null, ...(givenBy(sent) ? { givenBy: givenBy(sent) } : {}), ...(sent.answeredVia ? { via: sent.answeredVia } : {}) } } : {}),
-    ...(marks.opening === "openagi" && !sent ? { actionLogCoversIt: !beforeLog && Boolean(evidence.logStartsAt) } : {}),
+    ...(marks.opening === "openagi" && !sent ? { actionLogCoversIt: covered } : {}),
     ...(elsewhere ? { sameWordsInOtherSessionsWithin90Seconds: elsewhere } : {}),
     ...(message.row?.queued ? { queuedWhileTheAgentWasBusy: true } : {}),
     ...(marks.takenFromEnvelope ? { takenFromAnEnvelope: marks.takenFromEnvelope } : {}),
     ...(marks.namesAnotherSession ? { firstLineNamesAnotherSessionOrAgent: true } : {}),
-    ...(marks.cardReply ? { answersToAQuestionCard: true } : {})
+    ...(marks.cardReply ? { answersToAQuestionCard: true } : {}),
+    ...(marks.contextBlockDroppedFromItsStart ? { contextBlockDroppedFromItsStart: true } : {}),
+    ...(marks.paseoTag ? { paseoTagsOnIt: marks.paseoTag.kinds } : {}),
+    ...(message.copyOfPaseoRows ? { copyOfMessagesInPaseoTimeline: message.copyOfPaseoRows } : {})
   };
   const unproven = (sender, why) => ({ author: AUTHOR.UNPROVEN, sender, why, facts });
   const routed = (basis) => ({ author: AUTHOR.ROUTED, basis, facts });
@@ -395,9 +501,16 @@ export function labelUserMessage(message, evidence = {}) {
       const automatic = who ? null : automaticAnswerNear(message, actions);
       if (automatic) return unproven(SENDER.AUTOMATIC, `The action log shows an automatic answer for this session at ${automatic.at} (${automatic.playbook}); the owner did not give it.`);
       if (who === "owner") return routed("The action log records the owner as the one who gave it.");
-      return routed(marks.relay.kind === "owner-reply"
-        ? `Passed on by the Supervisor as the owner's own reply${beforeLog ? `; the action log starts ${evidence.logStartsAt}, after this message, so nothing confirms it` : "; the action log shows no automatic answer for it"}.`
-        : `Relayed by the Supervisor as the owner's answer${beforeLog ? `; the action log starts ${evidence.logStartsAt}, after this message, so whether it was automatic is not recorded` : "; the action log shows no automatic answer for this session at that time"}.`);
+      // Nothing on this machine can check a relay the log does not reach.
+      if (!covered) facts.noRecordConfirmsWhoGaveIt = true;
+      if (marks.relay.kind === "owner-reply") return routed(`Passed on by the Supervisor as the owner's own reply${covered ? "; the action log shows no automatic answer for it" : `; ${logGap}, so nothing confirms it`}.`);
+      if (covered) return routed("Relayed by the Supervisor as the owner's answer; the action log shows no automatic answer for this session at that time.");
+      // Where no log reaches, an answer the automatic answering also gives
+      // ("yes", "continue", "keep going") cannot be told from one it gave.
+      if (AFFIRMATIVE_ANSWERS.has(String(marks.relay.answer ?? "").trim().toLowerCase())) {
+        return unproven(SENDER.ANSWER_RELAY, `Relayed as the owner's answer, and the answer ("${marks.relay.answer}") is one the Supervisor's automatic answering also gives. No record says which this was: ${logGap}.`);
+      }
+      return routed(`Relayed by the Supervisor as the owner's answer, and its words are not an answer the Supervisor's automatic answering gives. No record confirms who gave it: ${logGap}.`);
     }
     const ownerPath = Boolean(marks.charter) || sent?.playbook === "owner-message";
     if (ownerPath) {
@@ -407,24 +520,47 @@ export function labelUserMessage(message, evidence = {}) {
           : "The action log records the owner as the sender.");
       }
       if (who) return unproven(SENDER.SUPERVISOR, `The action log records "${who}" as the writer of this message, not the owner.`);
-      return unproven(SENDER.OWNER_PATH, `${marks.charter ? "It was sent behind a project charter header, which only OpenAGI's owner-message path adds." : "The action log shows it went out on OpenAGI's owner-message path."} That path carries words the owner typed in the OpenAGI app and also briefs OpenAGI wrote, and no record on this machine says which this is${sent ? "" : beforeLog ? ` (the action log here starts ${evidence.logStartsAt}, after this message)` : " (the action log here holds no send that matches it; another OpenAGI node may have sent it)"}.`);
+      return unproven(SENDER.OWNER_PATH, `${marks.charter ? "It was sent behind a project charter header, which only OpenAGI's owner-message path adds." : "The action log shows it went out on OpenAGI's owner-message path."} That path carries words the owner typed in the OpenAGI app, texts of the owner's that the Supervisor's forward tool passed on word for word under a first line of its own, and briefs OpenAGI wrote; no record on this machine says which this is${sent ? "" : covered ? " (the action log here holds no send that matches it; another OpenAGI node may have sent it)" : ` (${logGap})`}.`);
     }
-    if (marks.opening === "openagi") return unproven(SENDER.SUPERVISOR, "It opens with the Supervisor's label and is not a relay of the owner's words.");
-    return unproven(SENDER.SUPERVISOR, `The action log shows OpenAGI sent it (${sent.playbook ?? "a send"}).`);
+    if (sent) return unproven(SENDER.SUPERVISOR, `The action log shows OpenAGI sent it (${sent.playbook ?? "a send"}).`);
+    // Behind the bare label and not one of the Supervisor's stock messages:
+    // written for the occasion, and nothing says by whom.
+    if (marks.freeText) {
+      return unproven(SENDER.LABEL_PATH, `It opens with the Supervisor's label, so OpenAGI delivered it, and its words are not one of the Supervisor's stock messages. The Supervisor chat writes such a message itself and also passes on the owner's own words this way; no record on this machine says which this is (${covered ? "the action log here holds no send that matches it; another OpenAGI node may have sent it" : logGap}).`);
+    }
+    return unproven(SENDER.SUPERVISOR, "It opens with the Supervisor's label and is one of the Supervisor's own stock messages, not a relay of the owner's words.");
   }
 
-  if (message.paseo === "message-box") return typed(PASEO_ROW_FACTS["message-box"]);
+  // Paseo's own tag on the message, written where it handed the message to
+  // the provider, names another agent as the sender.
+  const taggedKinds = marks.paseoTag?.kinds ?? [];
+  if (taggedKinds.includes("agent-message") && !taggedKinds.includes("user-message")) {
+    return unproven(SENDER.OTHER_AGENT, "Paseo's own tag on this message, written where it handed the message to the agent, says another agent sent it.");
+  }
+  if (message.paseo === "message-box") {
+    return typed(message.copyOfPaseoRows
+      ? `Paseo handed the agent this text with its tag for a message from the app's user, and Paseo's timeline holds each such message under the id that only the Paseo app's message box writes.${taggedKinds.some((kind) => kind !== "user-message") ? " Part of the text is another sender's by Paseo's tags: it glued several waiting messages into this one turn." : ""}`
+      : PASEO_ROW_FACTS["message-box"]);
+  }
   // A row Paseo holds with a sender id decides over the provider's own
   // record: the program that sent it is known.
   const perProvider = message.paseo === "api" ? null : typedPerTheProvider(message, session);
   if (perProvider) return typed(perProvider);
 
+  // Known not to be a person's: the prompt an app sends an agent it has
+  // restarted.
+  if (marks.restartPrompt) return unproven(SENDER.INSERT, "Its whole text is the prompt an app sends an agent it has restarted, and no record shows a person typed it here.");
+  // By its own first line it comes from another session or agent, and no
+  // record says a person typed it.
+  if (marks.namesAnotherSession) return unproven(SENDER.OTHER_AGENT, "Its first line names another session or agent as where it comes from, and no record shows a person typed it here.");
+
   const why = [
     ...(message.paseo ? [PASEO_ROW_FACTS[message.paseo]] : []),
+    ...(taggedKinds.includes("user-message") && !message.copyOfPaseoRows ? ["Paseo's tag on it says the app's user sent it, but Paseo's timeline row with the id the tag quotes was not found in the part that was read, so the message box is not confirmed."] : []),
+    ...(sdkHuman ? [`Claude's row names a person as its origin, but the row came in through the SDK (${message.row.entrypoint ?? "no entry point recorded"}), where a host program sends every prompt, its own included.`] : []),
     ...(elsewhere ? [`The same words arrived in ${elsewhere} other session${elsewhere === 1 ? "" : "s"} within 90 seconds, as a broadcast or an automatic prompt does.`] : []),
     ...(message.row?.queued ? ["It was queued while the agent was busy, and the provider recorded no sender for it."] : []),
     ...sessionReasons(session),
-    ...(marks.namesAnotherSession ? ["Its first line names another session or agent as where it comes from."] : []),
     ...(marks.takenFromEnvelope ? ["It was taken from the end of an envelope that quotes earlier turns."] : [])
   ];
   return unproven(SENDER.UNKNOWN, why.length ? why.join(" ") : "Nothing in the session's records says who sent it.");
@@ -435,6 +571,10 @@ export function labelUserMessage(message, evidence = {}) {
 export const isOwnersWish = (message) => message?.author === AUTHOR.TYPED || message?.author === AUTHOR.ROUTED;
 
 // Whether a labelled message may be the owner's although nothing proves it:
-// its sender is unknown. The Supervisor's own messages, automatic answers
-// and app inserts are known not to be.
-export const mayBeTheOwners = (message) => message?.author === AUTHOR.UNPROVEN && (message.sender === SENDER.UNKNOWN || message.sender === SENDER.OWNER_PATH);
+// no record names its writer. The Supervisor's own stock messages, automatic
+// answers, app inserts and other agents' messages are known not to be.
+const WRITER_NOT_ON_RECORD = new Set([SENDER.UNKNOWN, SENDER.OWNER_PATH, SENDER.LABEL_PATH, SENDER.ANSWER_RELAY]);
+export const mayBeTheOwners = (message) => message?.author === AUTHOR.UNPROVEN && WRITER_NOT_ON_RECORD.has(message.sender);
+
+// Whether a labelled message is one of the Supervisor's own.
+export const isTheSupervisors = (message) => message?.author === AUTHOR.UNPROVEN && (message.sender === SENDER.SUPERVISOR || message.sender === SENDER.AUTOMATIC);

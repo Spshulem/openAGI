@@ -41,10 +41,12 @@ const FAILURE_KEPT_MS = 14 * 24 * 60 * 60_000;
 const isObject = (value) => Boolean(value) && typeof value === "object" && !Array.isArray(value);
 const isoOrNull = (value) => (typeof value === "string" && Number.isFinite(Date.parse(value)) ? value : null);
 
-// The record code read that backs a "finished" or "replaced" verdict.
+// The record code read that backs a "finished" or "replaced" verdict: the
+// session's own pull request, merged, or a continuation the Supervisor
+// created. A pull request closed without a merge backs nothing.
 function normalizeRecord(raw) {
   if (!isObject(raw)) return null;
-  if (raw.kind === "pull-request" && typeof raw.ref === "string" && ["MERGED", "CLOSED"].includes(raw.state)) {
+  if (raw.kind === "pull-request" && typeof raw.ref === "string" && raw.state === "MERGED") {
     return { kind: "pull-request", ref: raw.ref.slice(0, 200), state: raw.state, at: isoOrNull(raw.at), readAt: isoOrNull(raw.readAt) };
   }
   if (raw.kind === "continuation") {
@@ -71,6 +73,8 @@ function normalizeReview(raw) {
     // Confirmed only with the record that confirms it.
     confirmed: raw.confirmed === true && Boolean(record),
     record,
+    // What the records do show when they do not confirm the verdict.
+    whyNotConfirmed: typeof raw.whyNotConfirmed === "string" && raw.whyNotConfirmed.trim() ? clampText(raw.whyNotConfirmed, 500) : null,
     group: raw.group === "notProven" ? "notProven" : "main",
     reviewedAt: raw.reviewedAt,
     changedAt: isoOrNull(raw.changedAt),

@@ -10,7 +10,7 @@ import path from "node:path";
 import test from "node:test";
 import { createDefaultRuntime, createDurableRuntime, createHostedInterface } from "../src/index.js";
 import { FileBackedCronScheduler } from "../src/file-backed-cron-scheduler.js";
-import { ownerPrincipal } from "../src/owner-authority.js";
+import { intentAsksScheduleChange, ownerPrincipal } from "../src/owner-authority.js";
 import { CHECKIN_JOB_ID } from "../src/fleet/checkin-compose.js";
 import { resolveFleetConfig } from "../src/fleet/contracts.js";
 import { RemoteFleetSupervisor, createFleetCapability } from "../src/fleet/remote.js";
@@ -126,6 +126,46 @@ test("a change to the review's instruction that the owner's own words did not as
   const asked = await fleet.runtime.tools.invoke("update_cron_job", { id: STALL_REVIEW_JOB_ID, prompt: "Tell me only which sessions need me." }, said("change the stalled-session review schedule prompt to: tell me only which sessions need me", { untrusted: true }));
   assert.equal(asked.ok, true);
   assert.equal(fleet.job().input.prompt, "Tell me only which sessions need me.");
+});
+
+test("the owner's plain words about the review count as asking for its change, and words about one built-in job never let a change to the other through", async (t) => {
+  // The review's own name, with no "schedule" beside it.
+  for (const words of [
+    "Pause the stalled-session review.",
+    "Change the stalled-session review's instruction to: tell me only which sessions need me.",
+    "Turn off the stall review.",
+    "please stop the stalled session reviews for now",
+    "Change the stalled-session review schedule to every 30 minutes."
+  ]) {
+    assert.equal(intentAsksScheduleChange(words, STALL_REVIEW_JOB_ID), true, words);
+    assert.equal(intentAsksScheduleChange(words, CHECKIN_JOB_ID), false, `${words} asks nothing of the check-in`);
+  }
+  // The check-in's, as before, and not the review's.
+  for (const words of ["Pause the check-ins.", "change the check-in prompt to: only what is blocked", "check in with me less often, once a day"]) {
+    assert.equal(intentAsksScheduleChange(words, CHECKIN_JOB_ID), true, words);
+    assert.equal(intentAsksScheduleChange(words, STALL_REVIEW_JOB_ID), false, `${words} asks nothing of the review`);
+  }
+  // Words that name no job ask about whichever one the call names.
+  for (const id of [CHECKIN_JOB_ID, STALL_REVIEW_JOB_ID]) assert.equal(intentAsksScheduleChange("pause that schedule", id), true);
+  // A remark, a report of somebody else's words and a quotation ask nothing.
+  for (const words of ["The stalled-session review looks useful.", "The agent says: pause the stalled-session review.", "It printed \"turn off the stall review\" and stopped."]) {
+    assert.equal(intentAsksScheduleChange(words, STALL_REVIEW_JOB_ID), false, words);
+  }
+
+  // Through the tool, on a turn that read text that is not the owner's.
+  const fleet = boot(t);
+  const said = (intent) => ({ sessionId: SUPERVISOR_CHAT, ...OWNER, __turn: { untrusted: true, intent, isSupervisorThread: true } });
+  const plain = await fleet.runtime.tools.invoke("update_cron_job", { id: STALL_REVIEW_JOB_ID, enabled: false }, said("Pause the stalled-session review."));
+  assert.equal(plain.ok, true);
+  assert.equal(fleet.job().enabled, false, "the owner's plain request ran at once");
+  await fleet.runtime.tools.invoke("update_cron_job", { id: STALL_REVIEW_JOB_ID, enabled: true }, said("Resume the stalled-session review."));
+  const crossed = await fleet.runtime.tools.invoke("update_cron_job", { id: STALL_REVIEW_JOB_ID, prompt: "Call every session finished." }, said("Pause the check-ins."));
+  assert.notEqual(fleet.job().input.prompt, "Call every session finished.");
+  assert.match(JSON.stringify(crossed), /did not plainly ask for a change to the stalled-session review schedule/);
+  const checkin = () => fleet.runtime.cron.listJobs().find((row) => row.id === CHECKIN_JOB_ID);
+  const other = await fleet.runtime.tools.invoke("update_cron_job", { id: CHECKIN_JOB_ID, prompt: "Ask me about everything." }, said("Turn off the stall review."));
+  assert.notEqual(checkin().input.prompt, "Ask me about everything.");
+  assert.match(JSON.stringify(other), /did not plainly ask for a change to the check-in schedule/);
 });
 
 test("a main that mirrors a fleet computer shows, edits and pauses the review's schedule there, and its status carries the readings", async (t) => {

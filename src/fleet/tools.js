@@ -173,8 +173,9 @@ function compactRow(row) {
     reason: row.reason ?? null,
     pr: row.pr ? { ref: row.pr.ref ?? null, state: row.pr.state ?? null, ci: row.pr.ci?.state ?? null } : null,
     lastActivityAt: row.lastActivityAt ?? null,
-    // The Supervisor's reading of a session that is not moving, in short;
-    // `reason` above stays the fixed rule's own. fleet_thread has it whole.
+    // The Supervisor's reading of a session that is not moving, as one
+    // short marked text; `reason` above stays the fixed rule's own.
+    // fleet_thread has the reading whole.
     ...(row.stallReview ? { stallReview: compactStallReview(row.stallReview) } : {}),
     // A permission card on screen: only its button labels (a fixed set the
     // driver matches exactly) and stateId; the card's text is fleet_screen's.
@@ -208,6 +209,11 @@ function statusFrom(state, now, { midScan = false, supervisor = null } = {}) {
     freshness: "Scans run every few minutes. stillAsked: true means the latest scan found the question still standing; false means that scan could not recheck it (its source failed, see failedSources), so treat it as unverified. reviewedMinutesAgo and review are the supervisor's own last re-check of it. fleet_scan runs a new scan now.",
     counts: snapshot?.counts ?? null,
     byHealth,
+    // Sessions that have stopped moving, as the Supervisor read them: what
+    // needs the owner first, from every session, not only the rows below.
+    // It is short and stands before the long lists, because a model is
+    // given only the first part of this result.
+    ...(notMoving ? { notMoving } : {}),
     questions: (state.questions ?? [])
       .filter((q) => q?.needsYou !== false && q?.kind !== "completed")
       .map((q) => ({
@@ -329,9 +335,6 @@ function statusFrom(state, now, { midScan = false, supervisor = null } = {}) {
         return {};
       }
     })()),
-    // Sessions that have stopped moving, as the Supervisor read them: what
-    // needs the owner first, from every session, not only the rows below.
-    ...(notMoving ? { notMoving } : {}),
     threads: rows.slice(0, MAX_THREADS),
     ...(rows.length > MAX_THREADS ? { truncated: rows.length - MAX_THREADS } : {}),
     failedSources: Object.keys(snapshot?.sourceErrors ?? {}),
@@ -696,7 +699,7 @@ export function registerFleetTools(registry, supervisor, options = {}) {
         checkinCooldownMinutes: { type: ["integer", "null"], minimum: 0, maximum: 1440, description: "Minimum minutes between proactive Supervisor check-ins (null resets to cadence default)." },
         checkinFormat: { type: ["string", "null"], maxLength: 600, description: "Owner's preferred format/instructions for proactive status updates (empty/null clears)." },
         checkinComposer: { type: "string", enum: [...CHECKIN_COMPOSERS], description: "Who words Supervisor check-ins: 'agent' (default; a read-only Supervisor review reads each decision's evidence and writes it, on the 'Supervisor check-in' schedule) or 'template' (the fixed four-part form, posted by the fleet scan). The environment variable OPENAGI_SUPERVISOR_CHECKIN_COMPOSER, when set on the fleet computer, holds this setting, and a fleet computer paired worker-only uses 'template' unless that variable says 'agent'; fleet_status shows the one in force and why." },
-        stallReview: { type: "string", enum: [...STALL_REVIEW_MODES], description: "Whether a model reads the evidence of sessions that have stopped moving and says what each needs: 'agent' (default; a read-only Supervisor review on the 'Supervisor stalled-session review' schedule; its readings are shown beside the sessions and nothing is sent to any agent) or 'off' (no review runs and no reading is shown). OPENAGI_SUPERVISOR_STALL_REVIEW=off on the fleet computer also switches it off." },
+        stallReview: { type: "string", enum: [...STALL_REVIEW_MODES], description: "Whether a model reads the evidence of sessions that have stopped moving and says what each needs: 'agent' (default; a read-only Supervisor review on the 'Supervisor stalled-session review' schedule; its readings are shown beside the sessions and nothing is sent to any agent) or 'off' (no review runs and no reading is shown; a review that is running is stopped and its rows are dropped, the conversation text the review kept between runs is removed, and the readings already stored stay hidden until it is switched on again). OPENAGI_SUPERVISOR_STALL_REVIEW=off on the fleet computer also switches it off." },
         defaultAgentLocation: { type: "string", enum: [...AGENT_LOCATIONS], description: "Default runtime location for newly spawned coding sessions ('openagi' = OpenAGI native direct coding agents [default], 'paseo' = Paseo sessions)." },
         defaultAgentHost: { type: ["string", "null"], maxLength: 120, description: "Optional default host node ID (or 'local', null = auto/local) for newly spawned coding agents." },
         defaultProvider: { type: "string", enum: ["claude", "codex", "antigravity", "auto"] },

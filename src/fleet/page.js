@@ -1270,6 +1270,13 @@ textarea.reply{display:block;width:100%;min-height:76px;margin-top:10px;padding:
   // and what it did not.
   function readingLines(more, r) {
     if (!r) return;
+    // A session the review gave up reading has no reading: code says so.
+    if (r.notRead) {
+      el('p', 'k', "Supervisor's review: " + r.inWords + ', last tried ' + ago(r.lastTriedAt), more);
+      line(more, 'Why', r.line);
+      line(more, 'Which session', r.ofTheWholeChat);
+      return;
+    }
     el('p', 'k', "Supervisor's reading, " + ago(r.reviewedAt) + ' (a model read the evidence): ' + r.inWords, more);
     line(more, 'What the work is for', r.title);
     line(more, 'What was asked', r.asked);
