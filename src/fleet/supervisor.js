@@ -7669,9 +7669,13 @@ Command preview: ${card.command ?? "(not supplied)"}`,
       resolvedThread?.cwd
     ].filter(Boolean).join(" ").toLowerCase();
     if (!hay) return null;
+    const wordClass = (() => {
+      try { new RegExp(String.raw`\p{L}`, "u"); return String.raw`\p{L}\p{N}`; }
+      catch { return String.raw`A-Za-z0-9\u0080-\uFFFF`; }
+    })();
     const matches = (term) => {
       const escaped = term.replace(/[.*+?^$(){|}[\]\\]/g, "\\$&");
-      return new RegExp("(?:^|[^\\p{L}\\p{N}])" + escaped + "(?:$|[^\\p{L}\\p{N}])", "u").test(hay);
+      return new RegExp("(?:^|[^" + wordClass + "])" + escaped + "(?:$|[^" + wordClass + "])" , "u").test(hay);
     };
     const exact = projects.find((p) => p?.name && p.name.trim().toLowerCase() === String(resolvedThread?.project ?? "").trim().toLowerCase());
     if (exact) return exact;
