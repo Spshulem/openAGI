@@ -11,7 +11,8 @@ import { isReviewerWork, needsOwnerDecision } from "./cards.js";
 import { buildDecisionView } from "./decision-view.js";
 import { decisionSource, isClosedOrContradictoryDecision, isDecisionRecap } from "./decision-context.js";
 import { buildChiefOfStaffBriefPrompt } from "./brief.js";
-import { hasFollowupChoice, terminalEntry, terminalKey, treatsPrAsOpen } from "./terminal-prs.js";
+import { hasFollowupChoice, terminalEntry, treatsPrAsOpen } from "./terminal-prs.js";
+import { consideredStands, reviewCitesEarlierPrClose } from "./store.js";
 
 const SHIPPED_WINDOW_MS = 24 * 60 * 60 * 1000;
 const STALE_ACTIVITY_MS = 2 * 60 * 60 * 1000;
@@ -213,31 +214,6 @@ function isQuestionAllMuted(q, muted, now) {
   return keys.length > 0 && keys.every((k) => isMutedThread(muted, k, now));
 }
 
-// A review close that cites a merged or closed PR says nothing about an ask
-// the agent made after that PR closed.
-function reviewCitesEarlierPrClose(reason, thread, agentMs) {
-  const reasonText = String(reason ?? "");
-  const closedForMergedPr = /\b(?:merged|closed)\b/i.test(reasonText)
-    && !/\b(?:owner|user)\s+(?:replied|answered|already\s+answered|chose|approved|decided|confirmed)\b/i.test(reasonText);
-  const prIsClosed = thread.pr?.state === "MERGED" || thread.pr?.state === "CLOSED";
-  const prClosedMs = toMs(thread.pr?.mergedAt) ?? toMs(thread.pr?.closedAt);
-  return closedForMergedPr && prIsClosed && prClosedMs !== null && agentMs !== null && agentMs > prClosedMs;
-}
-
-// The store's record of this session's last closed ask (consideredAsks)
-// still stands: the agent has not spoken since the message it covered and
-// its PR has no new commit. However the ask ended (the owner, the review, a
-// rule, expiry), the same message is not put to the owner a second time.
-function consideredSinceLastChange(thread, considered, agentMs) {
-  if (!considered || !Number.isFinite(considered.at)) return false;
-  if (agentMs !== null && agentMs > considered.at) return false;
-  const head = String(thread.pr?.headOid ?? thread.pr?.head ?? "").slice(0, 10);
-  // Only within one PR: the head of another PR the ask named is no commit
-  // on this one.
-  if (considered.head && head && considered.prRef === terminalKey(thread.pr.ref) && considered.head !== head) return false;
-  return !(considered.outcome === "review" && reviewCitesEarlierPrClose(considered.reason, thread, agentMs ?? considered.at));
-}
-
 function isThreadSettledOrHeld(thread, { allQuestions = [], dismissedAgentTurns, consideredAsks, now = Date.now(), followupReminderHours = null } = {}) {
   if (thread.state === "needs-human" && !thread.pr?.ref && !thread.prRefs?.length
     && thread.lastAgentAt && dismissedAgentTurns?.[thread.key]?.at === toMs(thread.lastAgentAt)) return true;
@@ -245,7 +221,10 @@ function isThreadSettledOrHeld(thread, { allQuestions = [], dismissedAgentTurns,
   const userMs = toMs(thread.lastOwnerAt) ?? toMs(thread.lastUserAt);
   // If the owner replied AFTER the latest agent ask, the agent isn't waiting on us.
   if (agentMs !== null && userMs !== null && userMs > agentMs) return true;
-  if (consideredSinceLastChange(thread, consideredAsks?.[thread.key], agentMs)) return true;
+  // The store's record of this session's last closed ask still stands: the
+  // agent has not spoken since the message it covered and its PR has no new
+  // commit (the rule the scan's own ask is held by too).
+  if (consideredStands(consideredAsks?.[thread.key], { agentMs, pr: thread.pr })) return true;
 
   const coversThread = (q) => q && (q.threadKey === thread.key || (Array.isArray(q.threadKeys) && q.threadKeys.includes(thread.key)));
 
@@ -289,7 +268,7 @@ function isThreadSettledOrHeld(thread, { allQuestions = [], dismissedAgentTurns,
     if (reviewedMs === null) return false;
     const effectiveAgentMs = agentMs ?? toMs(q.agentAskedAt);
     if (effectiveAgentMs !== null && effectiveAgentMs > reviewedMs) return false;
-    if (reviewCitesEarlierPrClose(q.reviewReason ?? q.resolveReason, thread, effectiveAgentMs)) return false;
+    if (reviewCitesEarlierPrClose(q.reviewReason ?? q.resolveReason, thread.pr, effectiveAgentMs)) return false;
     return (now - reviewedMs) < 24 * 60 * 60 * 1000;
   });
   return validReviewHold;

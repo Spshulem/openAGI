@@ -537,9 +537,13 @@ on; the same outreach item updates in place. The supervisor's own questions
   for the next review.
 - At most a quarter of a batch (3 at least) closes per review; the rest wait
   for the next one. A close needs a reason.
-- A closed question stays closed while the same ask repeats, for up to 6
-  hours. Then the same ask is a new question, reviewed again before it pings.
-  A changed ask is a new question.
+- A closed question stays closed while the same ask repeats. An agent's own
+  question comes back only when something changes: the agent posts a newer
+  message, the PR it was about gets a new commit, or you reopen it. No clock
+  brings it back, and the same holds for one nobody answered in its day
+  (owner decision 2026-12-17). The supervisor's own questions (ready, stuck,
+  limits) stay closed for up to 6 hours; then the same ask is a new
+  question, reviewed again before it pings. A changed ask is a new question.
 - If the model fails, questions go out as before. With the default timeouts,
   the Codex attempt can take 3 minutes and the Claude fallback another 6 minutes
   (about 9 minutes total, plus process termination grace), and the

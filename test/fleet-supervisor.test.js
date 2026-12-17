@@ -2367,7 +2367,7 @@ test("a mass close is capped: the rest stay held and are reviewed on the next ti
   assert.equal(notified.length, 9);
 });
 
-test("a review close is checked again after its hold; an unreadable PR does not strand it", async (t) => {
+test("a review close of an agent's ask is not raised again on a clock; an unreadable PR does not drop it from the Cleared list", async (t) => {
   let now = NOW;
   const thread = asking({ prRefs: ["acme/app#7"] });
   const model = fakeModel((entries) => entries.map((e) => ({ id: e.id, decision: "close", category: "stale", reason: "optional offer" })));
@@ -2381,10 +2381,13 @@ test("a review close is checked again after its hold; an unreadable PR does not 
     now = NOW + hour * 60 * MIN;
     await supervisor.tick();
   }
-  // Re-raised and re-reviewed every six hours, never pushed while the
-  // review still closes it, and always reopenable.
-  assert.equal(model.calls.length, 6);
+  // Until 2026-12-17 it was raised and reviewed again every six hours (six
+  // model calls here). The owner decided no clock brings a closed agent
+  // question back: 30 hours of scans ask it and it stays the one closed
+  // card, never pushed, and reopenable for as long as it is asked.
+  assert.equal(model.calls.length, 1);
   assert.equal(notified.length, 0);
+  assert.equal(supervisor.store.state.questions.filter((q) => q.kind === "agent-ask").length, 1);
   const cleared = supervisor.getState().reviewClosed;
   assert.equal(cleared.length, 1);
   assert.equal(cleared[0].lastAskedAt, new Date(now).toISOString());
