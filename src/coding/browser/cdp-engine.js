@@ -259,6 +259,33 @@ export function createCdpPageHandle({
   });
 
   const cdpSend = (method, params = {}) => client.send(method, params, { sessionId: cdpSessionId });
+  let pendingLocalStorage = {};
+  let bootstrapMarkerPath = null;
+  let bootstrapState = { version: 1, cookiesBootstrapped: false, localStorageOrigins: [] };
+  const persistBootstrapState = () => {
+    if (!bootstrapMarkerPath) return;
+    writeJsonAtomic(bootstrapMarkerPath, bootstrapState, FILE_MODE);
+  };
+  const seedLocalStorageForCurrentDocument = async () => {
+    if (!Object.keys(pendingLocalStorage).length) return false;
+    let origin = null;
+    try {
+      const response = await cdpSend("Runtime.evaluate", { expression: "location.origin", returnByValue: true });
+      origin = String(response?.result?.value ?? "").trim().toLowerCase() || null;
+    } catch { return false; }
+    if (!origin || bootstrapState.localStorageOrigins.includes(origin) || !pendingLocalStorage[origin]) return false;
+    const values = JSON.stringify(pendingLocalStorage[origin]);
+    try {
+      const response = await cdpSend("Runtime.evaluate", {
+        expression: `(() => { try { for (const [key, value] of Object.entries(${values})) localStorage.setItem(key, String(value ?? "")); return true; } catch { return false; } })()`,
+        returnByValue: true
+      });
+      if (response?.result?.value !== true) return false;
+      bootstrapState.localStorageOrigins = [...new Set([...bootstrapState.localStorageOrigins, origin])];
+      persistBootstrapState();
+      return true;
+    } catch { return false; }
+  };
   const normalizeAllowedOrigins = (allowedOrigins) => [...new Set((Array.isArray(allowedOrigins) ? allowedOrigins : [])
     .map((value) => {
       try { return new URL(String(value)).origin.toLowerCase(); } catch { return null; }
@@ -302,6 +329,7 @@ export function createCdpPageHandle({
         if (parsed.url) currentUrl = parsed.url;
         if (typeof parsed.title === "string") currentTitle = parsed.title;
       } catch { /* best-effort */ }
+      await seedLocalStorageForCurrentDocument();
       return { url: currentUrl, title: currentTitle, status: 200 };
     },
     async snapshot() {
@@ -513,8 +541,15 @@ export function createCdpPageHandle({
     // opens already authenticated on its allowed origins.
     async importStateFrom(sourceUserDataDir) {
       if (!sourceUserDataDir) return { restoredCookies: 0, restoredOrigins: [] };
-      const bootstrapMarker = path.join(sourceUserDataDir, ".openagi-browser-state-bootstrapped");
-      if (fs.existsSync(bootstrapMarker)) return { restoredCookies: 0, restoredOrigins: [] };
+      bootstrapMarkerPath = path.join(sourceUserDataDir, ".openagi-browser-state-bootstrapped");
+      const persistedMarker = readJsonFile(bootstrapMarkerPath, null);
+      if (persistedMarker && typeof persistedMarker === "object") {
+        bootstrapState = {
+          version: 1,
+          cookiesBootstrapped: persistedMarker.cookiesBootstrapped === true,
+          localStorageOrigins: Array.isArray(persistedMarker.localStorageOrigins) ? persistedMarker.localStorageOrigins : []
+        };
+      }
       const state = readJsonFile(path.join(sourceUserDataDir, "browser-state.json"), null);
       let cookies = state && typeof state === "object" && Array.isArray(state.cookies) ? state.cookies : [];
       if (!state || typeof state !== "object") {
@@ -529,23 +564,20 @@ export function createCdpPageHandle({
           });
         }
       }
-      if (cookies.length) {
+      let restoredCookies = 0;
+      if (cookies.length && !bootstrapState.cookiesBootstrapped) {
         await cdpSend("Network.enable");
         await cdpSend("Network.setCookies", { cookies });
+        bootstrapState.cookiesBootstrapped = true;
+        persistBootstrapState();
+        restoredCookies = cookies.length;
       }
       const localStorage = state && typeof state === "object" && state.localStorage && typeof state.localStorage === "object"
         ? state.localStorage
         : {};
-      const serialized = JSON.stringify(localStorage);
-      if (Object.keys(localStorage).length) {
-        await cdpSend("Page.addScriptToEvaluateOnNewDocument", {
-          source: `(() => { const state = ${serialized}; const values = state[location.origin]; if (!values) return; try { if (sessionStorage.getItem("__openagi_profile_state_seeded_v1") === "1") return; for (const [key, value] of Object.entries(values)) { if (!localStorage.getItem(key)) localStorage.setItem(key, String(value ?? "")); } sessionStorage.setItem("__openagi_profile_state_seeded_v1", "1"); } catch {} })();`
-        });
-      }
-      if (cookies.length || Object.keys(localStorage).length) {
-        writeJsonAtomic(bootstrapMarker, { version: 1, bootstrappedAt: new Date().toISOString() }, FILE_MODE);
-      }
-      return { restoredCookies: cookies.length, restoredOrigins: Object.keys(localStorage) };
+      pendingLocalStorage = localStorage;
+      if (!Object.keys(localStorage).length) persistBootstrapState();
+      return { restoredCookies, restoredOrigins: Object.keys(localStorage) };
     },
     async close() {
       if (closed) return;
@@ -926,6 +958,7 @@ export class CdpBrowserEngine {
     this.spawnImpl = spawnImpl;
     this.wsFactory = wsFactory;
     this.headless = headless;
+    this.profileProcesses = new Map();
   }
 
   async attachToCdpEndpoint(wsUrl, { initialUrl = null, userDataDir = null, viewport = { width: 1280, height: 800 }, childProcess = null, onCloseCleanup = null } = {}) {
@@ -953,6 +986,32 @@ export class CdpBrowserEngine {
     if (this.driver && typeof this.driver.launchSession === "function") {
       return this.driver.launchSession(opts);
     }
+    const sharedProfile = opts.kind === "owner_authorized" && opts.userDataDir ? path.resolve(opts.userDataDir) : null;
+    const releaseSharedProfile = (key, expectedEntry) => {
+      const entry = this.profileProcesses.get(key);
+      if (!entry || entry !== expectedEntry) return;
+      entry.references -= 1;
+      if (entry.references > 0) return;
+      this.profileProcesses.delete(key);
+      entry.released = true;
+      try { entry.childProcess?.kill("SIGTERM"); } catch { /* best-effort */ }
+    };
+    const existing = sharedProfile ? this.profileProcesses.get(sharedProfile) : null;
+    if (existing) {
+      existing.references += 1;
+      try {
+        const wsUrl = await existing.ready;
+        return await this.attachToCdpEndpoint(wsUrl, {
+          initialUrl: opts.initialUrl,
+          userDataDir: opts.userDataDir,
+          viewport: opts.viewport,
+          onCloseCleanup: () => releaseSharedProfile(sharedProfile, existing)
+        });
+      } catch (error) {
+        releaseSharedProfile(sharedProfile, existing);
+        throw error;
+      }
+    }
     const binary = this.executablePath || findLocalChromiumBinary(this.env);
     if (!binary) {
       // Fall back cleanly to HttpBrowserDriver when no local Chromium binary is available.
@@ -970,7 +1029,7 @@ export class CdpBrowserEngine {
       ...(opts.userDataDir ? [`--user-data-dir=${opts.userDataDir}`] : [])
     ];
     const child = this.spawnImpl(binary, args, { stdio: ["ignore", "ignore", "pipe"] });
-    const wsUrl = await new Promise((resolve, reject) => {
+    const ready = new Promise((resolve, reject) => {
       let buf = "";
       const timer = setTimeout(() => {
         try { child.kill("SIGTERM"); } catch { /* ignore */ }
@@ -992,6 +1051,31 @@ export class CdpBrowserEngine {
       });
     });
 
+    if (sharedProfile) {
+      // Publish the pending startup before awaiting it. A second session for
+      // the same saved profile must join this promise instead of spawning a
+      // second Chromium process during the startup window.
+      const entry = { ready: null, childProcess: child, references: 1, released: false };
+      this.profileProcesses.set(sharedProfile, entry);
+      entry.ready = ready.catch((error) => {
+        if (this.profileProcesses.get(sharedProfile) === entry) this.profileProcesses.delete(sharedProfile);
+        entry.released = true;
+        try { child.kill("SIGTERM"); } catch { /* best-effort */ }
+        throw error;
+      });
+      try {
+        const wsUrl = await entry.ready;
+        return await this.attachToCdpEndpoint(wsUrl, {
+          initialUrl: opts.initialUrl,
+          userDataDir: opts.userDataDir,
+          viewport: opts.viewport,
+          onCloseCleanup: () => releaseSharedProfile(sharedProfile, entry)
+        });
+      } catch (error) {
+        releaseSharedProfile(sharedProfile, entry);
+        throw error;
+      }
+    }
     return this.attachToCdpEndpoint(wsUrl, {
       initialUrl: opts.initialUrl,
       userDataDir: opts.userDataDir,

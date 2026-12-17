@@ -8,6 +8,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import crypto from "node:crypto";
+import { EventEmitter } from "node:events";
 import fs from "node:fs";
 import http from "node:http";
 import os from "node:os";
@@ -268,7 +269,19 @@ test("real CDP profile export persists only scoped authentication state", async 
   const restoredPage = createCdpPageHandle({
     client: {
       on() { return () => {}; },
-      async send(method, params) { restoreCalls.push({ method, params }); return {}; },
+      async send(method, params) {
+        restoreCalls.push({ method, params });
+        if (method === "Runtime.evaluate" && params?.expression === "location.origin") {
+          return { result: { value: "https://app.example.test" } };
+        }
+        if (method === "Runtime.evaluate" && params?.expression?.startsWith("JSON.stringify({ url:")) {
+          return { result: { value: JSON.stringify({ url: "https://app.example.test/dashboard", title: "Dashboard" }) } };
+        }
+        if (method === "Runtime.evaluate" && params?.expression?.includes("Object.entries")) {
+          return { result: { value: true } };
+        }
+        return {};
+      },
       async close() {}
     },
     cdpSessionId: "cdp-profile-restore"
@@ -276,12 +289,11 @@ test("real CDP profile export persists only scoped authentication state", async 
   const restored = await restoredPage.importStateFrom(target);
   assert.equal(restored.restoredCookies, 1);
   assert.deepEqual(restored.restoredOrigins, ["https://app.example.test"]);
-  assert.match(
-    restoreCalls.find((call) => call.method === "Page.addScriptToEvaluateOnNewDocument")?.params?.source ?? "",
-    /__openagi_profile_state_seeded_v1/
-  );
+  assert.equal(restoreCalls.some((call) => call.method === "Page.addScriptToEvaluateOnNewDocument"), false);
+  await restoredPage.navigate("https://app.example.test/dashboard");
+  assert.equal(restoreCalls.some((call) => call.method === "Runtime.evaluate" && call.params?.expression?.includes("localStorage.setItem")), true);
   const restoredAgain = await restoredPage.importStateFrom(target);
-  assert.deepEqual(restoredAgain, { restoredCookies: 0, restoredOrigins: [] });
+  assert.deepEqual(restoredAgain, { restoredCookies: 0, restoredOrigins: ["https://app.example.test"] });
   await restoredPage.close();
 
   const legacyDir = path.join(dir, "legacy");
@@ -302,6 +314,39 @@ test("real CDP profile export persists only scoped authentication state", async 
     { name: "legacy", value: "cookie", url: "https://app.example.test" }
   ]);
   await legacyPage.close();
+});
+
+test("saved-profile CDP startup is shared when launches overlap", async () => {
+  let spawnCount = 0;
+  let killCount = 0;
+  const attached = [];
+  const engine = new CdpBrowserEngine({
+    executablePath: "/fake/chromium",
+    spawnImpl: () => {
+      spawnCount += 1;
+      const child = new EventEmitter();
+      child.stderr = new EventEmitter();
+      child.kill = () => { killCount += 1; };
+      setImmediate(() => child.stderr.emit("data", "DevTools listening on ws://profile-race\n"));
+      return child;
+    }
+  });
+  engine.attachToCdpEndpoint = async (wsUrl, options) => {
+    attached.push(wsUrl);
+    return { close: async () => options.onCloseCleanup?.() };
+  };
+
+  const opts = { kind: "owner_authorized", userDataDir: "/tmp/openagi-shared-profile-race" };
+  const first = engine.launchSession({ ...opts, initialUrl: "https://one.example.test" });
+  const second = engine.launchSession({ ...opts, initialUrl: "https://two.example.test" });
+  const [firstPage, secondPage] = await Promise.all([first, second]);
+
+  assert.equal(spawnCount, 1);
+  assert.deepEqual(attached, ["ws://profile-race", "ws://profile-race"]);
+  await firstPage.close();
+  assert.equal(killCount, 0, "the shared Chromium process stays alive for the second page");
+  await secondPage.close();
+  assert.equal(killCount, 1);
 });
 
 test("AT-13 + AT-14 + AT-15 + AT-16: full Phone+Web takeover, Private Login blindfold, scoped profile reuse, ephemeral QA default, loopback preview proxy, and audit/revoke/logout", async (t) => {
