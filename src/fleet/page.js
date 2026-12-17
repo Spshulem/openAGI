@@ -1261,6 +1261,28 @@ textarea.reply{display:block;width:100%;min-height:76px;margin-top:10px;padding:
     if (pr.title) el('p', 'why', pr.title, parent);
   }
 
+  // The Supervisor's reading of a session that is not moving, in full: a
+  // model's account, marked as one, with what code found on record for it
+  // and what it did not.
+  function readingLines(more, r) {
+    if (!r) return;
+    el('p', 'k', "Supervisor's reading, " + ago(r.reviewedAt) + ' (a model read the evidence): ' + r.inWords, more);
+    line(more, 'What the work is for', r.title);
+    line(more, 'What was asked', r.asked);
+    line(more, 'Where it stands', r.stands);
+    line(more, 'Why it is not moving', r.whyNotMoving);
+    line(more, 'What it needs', r.need);
+    line(more, 'Blocked until', r.until);
+    line(more, 'Next step (not sent to the agent)', r.nextStep);
+    line(more, 'What the evidence does not show', r.missing);
+    line(more, 'What the reading rests on', r.reason);
+    line(more, 'On record', r.onRecord);
+    line(more, 'Not confirmed', r.notConfirmed);
+    line(more, 'Since the reading', r.changedSince);
+    line(more, 'Whose words', r.ownerNotProven);
+    line(more, 'Which session', r.ofTheWholeChat);
+  }
+
   // A row's expanded context: the last scan's row, and once it arrives the
   // thread's detail for the longer message and fields the row lacks.
   function paintMore(more, t, entry) {
@@ -1268,6 +1290,7 @@ textarea.reply{display:block;width:100%;min-height:76px;margin-top:10px;padding:
     function field(name) {
       return Object.prototype.hasOwnProperty.call(t, name) ? t[name] : (x && x[name]);
     }
+    readingLines(more, field('stallReview'));
     var w = field('watch');
     if (w && w.group) {
       var since = w.waitSince || w.since;
@@ -1404,7 +1427,12 @@ textarea.reply{display:block;width:100%;min-height:76px;margin-top:10px;padding:
     openChatLink(t.openChat, null, sub);
     var blockers = Array.isArray(t.blockers) ? t.blockers : [];
     var top = blockers[0] || t.reason;
-    if (top) el('div', 'blocker ' + (STATE_TONE[t.state] || 'dim'), clip(top, 160), s);
+    // A session the Supervisor has read: its reading leads, and the fixed
+    // rule's own label stays beside it.
+    if (t.stallReview) {
+      el('div', 'blocker', "Supervisor's reading: " + t.stallReview.inWords + (t.stallReview.line ? '. ' + clip(t.stallReview.line, 200) : ''), s);
+      if (top) el('div', 'blocker dim', 'Fixed rule: ' + clip(top, 160), s);
+    } else if (top) el('div', 'blocker ' + (STATE_TONE[t.state] || 'dim'), clip(top, 160), s);
 
     rowActions(t, d);
     chatBlock(d, t.key, rowQuestion(t.key), t.openChat);

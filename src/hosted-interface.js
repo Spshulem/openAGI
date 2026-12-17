@@ -60,6 +60,7 @@ import { BrowserSessionBroker } from "./coding/browser/broker.js";
 import { attachCodingBrowserRelay } from "./coding/browser/relay.js";
 import { createHubProactiveGuard, isProactiveSupervisorText, latestProactiveMessageAtMs } from "./fleet/proactive-gate.js";
 import { CHECKIN_JOB_ID, CHECKIN_JOB_KIND, CHECKIN_JOB_NAME, CHECKIN_JOB_TASK } from "./fleet/checkin-compose.js";
+import { STALL_REVIEW_JOB_ID, STALL_REVIEW_JOB_KIND, STALL_REVIEW_JOB_NAME, STALL_REVIEW_JOB_TASK } from "./fleet/stall-review.js";
 import { classifyParallelTurnWithDecisions } from "./fleet/decisions-gate.js";
 import { DEFAULTS as FLEET_DEFAULTS, isThreadKey } from "./fleet/contracts.js";
 import { answerActorForInitiator } from "./fleet/store.js";
@@ -4556,15 +4557,16 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
         const body = await readJson(req);
         let days;
         try { days = parseScheduleDays(body.days); } catch (error) { return sendJson(res, 400, { error: error.message }); }
-        // A client that saves the built-in check-in row back keeps it the
-        // check-in: its own task name (which older code skips) and kind,
+        // A client that saves a built-in Supervisor review row back keeps it
+        // that review: its own task name (which older code skips) and kind,
         // never an ordinary scheduled prompt.
         const savesCheckinJob = body.id === CHECKIN_JOB_ID;
+        const savesStallReviewJob = body.id === STALL_REVIEW_JOB_ID;
         const job = runtime.cron.addJob({
           id: body.id,
           name: body.name ?? "manual-prompt",
           enabled: body.enabled ?? true,
-          task: savesCheckinJob ? CHECKIN_JOB_TASK : body.task ?? "prompt",
+          task: savesCheckinJob ? CHECKIN_JOB_TASK : savesStallReviewJob ? STALL_REVIEW_JOB_TASK : body.task ?? "prompt",
           replace: true,
           input: {
             ...(body.input ?? {
@@ -4575,6 +4577,7 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
               sessionId: body.sessionId
             }),
             ...(savesCheckinJob ? { kind: CHECKIN_JOB_KIND } : {}),
+            ...(savesStallReviewJob ? { kind: STALL_REVIEW_JOB_KIND } : {}),
             oneShot: Boolean(body.delaySeconds),
             // This route is owner-authenticated, so the schedule is the
             // owner's, whichever input shape the client posted.
@@ -4598,6 +4601,9 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
         // prompt, at the next start. Pausing is what stops it.
         if (id === CHECKIN_JOB_ID) {
           return sendJson(res, 409, { removed: false, error: "built-in-job", message: `"${CHECKIN_JOB_NAME}" is built in and cannot be removed. Pause it, or turn check-ins off.` });
+        }
+        if (id === STALL_REVIEW_JOB_ID) {
+          return sendJson(res, 409, { removed: false, error: "built-in-job", message: `"${STALL_REVIEW_JOB_NAME}" is built in and cannot be removed. Pause it, or turn the stalled-session review off.` });
         }
         const removed = runtime.cron.removeJob(id);
         events.emit("cron", { op: "remove", id });

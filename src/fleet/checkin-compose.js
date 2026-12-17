@@ -14,6 +14,7 @@
 
 import { redactSecrets } from "./contracts.js";
 import { findInternalIds, humanOption, stripInternalIds } from "./decision-context.js";
+import { REVIEW_SUBMIT_ATTEMPTS, reviewRetryDelayMs } from "./review-run.js";
 
 export const CHECKIN_JOB_ID = "supervisor-checkin";
 export const CHECKIN_JOB_NAME = "Supervisor check-in";
@@ -34,13 +35,11 @@ export const CHECKIN_TITLE_MAX = 140;
 export const CHECKIN_REASON_MAX = 400;
 export const CHECKIN_TURN_TIMEOUT_MS = 3 * 60_000;
 export const CHECKIN_TURN_HOPS = 16;
-export const CHECKIN_SUBMIT_ATTEMPTS = 2;
+export const CHECKIN_SUBMIT_ATTEMPTS = REVIEW_SUBMIT_ATTEMPTS;
 export const CHECKIN_REJUDGE_MS = 24 * 60 * 60_000;
 export const CHECKIN_REJUDGE_URGENT_MS = 60 * 60_000;
 export const CHECKIN_DRAFT_TTL_MS = 6 * 60 * 60_000;
 export const CHECKIN_FAILURES_BEFORE_FALLBACK = 2;
-const CHECKIN_RETRY_BASE_MS = 5 * 60_000;
-const CHECKIN_RETRY_MAX_MS = 60 * 60_000;
 export const CHECKIN_INTERVAL_MS = 5 * 60_000;
 export const CHECKIN_JOB_TIMEOUT_MS = 5 * 60_000;
 // A run still out after this long has passed every step's own time limit
@@ -115,12 +114,9 @@ export const CHECKIN_PREAMBLE = [
   "If fleet_submit_checkin returns accepted: false, fix the rows it names and call it one more time. After it returns accepted: true, reply with the single word \"Submitted.\""
 ].join("\n");
 
-// How long a decision whose review has failed `failures` times in a row
-// waits for its next review: one run, then double each time, up to an hour.
-export function checkinRetryDelayMs(failures) {
-  const count = Math.max(1, Math.min(20, Math.round(Number(failures)) || 1));
-  return Math.min(CHECKIN_RETRY_MAX_MS, CHECKIN_RETRY_BASE_MS * 2 ** (count - 1));
-}
+// How long a decision whose review has failed waits for its next review:
+// the delay every Supervisor review uses (review-run.js).
+export const checkinRetryDelayMs = reviewRetryDelayMs;
 
 export function isSupervisorCheckinJob(job) {
   return Boolean(job) && (job.id === CHECKIN_JOB_ID || job.task === CHECKIN_JOB_TASK || job.input?.kind === CHECKIN_JOB_KIND);
@@ -480,7 +476,7 @@ const unticked = (value) => value.replace(/`+/g, "");
 // pass as code's.
 // The mark after a label is a colon or anything that could pass for one:
 // whatever is neither plain ASCII nor an ordinary quote or dash.
-const LABEL_MARK = String.raw`\s*(?::|[^\x00-\x7F\u2018\u2019\u201C\u201D\u2013\u2014\u2026])`;
+export const LABEL_MARK = String.raw`\s*(?::|[^\x00-\x7F\u2018\u2019\u201C\u201D\u2013\u2014\u2026])`;
 const CODE_LABEL_RE = new RegExp(String.raw`(?:recommends|where it stands|decision|not confirmed|the agent['’ʼ]s own recommendation|automatic summary)${LABEL_MARK}|open decision and original source|\(\s*added by the supervisor\s*\)`, "i");
 // How code opens a check-in and an item, at the start of a field (past any
 // punctuation put in front of it).
@@ -500,7 +496,7 @@ const ADDRESS_WORD_RE = /[A-Za-z]:(?=\S)|\/\/(?=\S)|(?<![A-Za-z0-9])www\.(?=[A-Z
 const ADDRESS_START_RE = /[A-Za-z][A-Za-z0-9+.-]*:|\/\/|www\./i;
 
 // An address as compared: without the punctuation a sentence puts after it.
-const addressKey = (address) => String(address ?? "").trim().replace(/[.,;:!?]+$/, "").replace(/\/+$/, "").toLowerCase();
+export const addressKey = (address) => String(address ?? "").trim().replace(/[.,;:!?]+$/, "").replace(/\/+$/, "").toLowerCase();
 
 // The addresses written in a text: every word that reads as an address,
 // without the brackets and quotes around it. `allowed` are the decision's own
@@ -534,22 +530,23 @@ function writtenAddresses(value, allowed) {
 const RECORDED_ADDRESS_RE = /(?:[A-Za-z][A-Za-z0-9+.-]*:\/\/|(?<![A-Za-z0-9])www\.)[^\s<>()[\]"'`]+/gi;
 const RECORDED_LINK_RE = /!\[|\]\(|<img\b/i;
 
-// A check-in is shown where images load by themselves and links are one tap
-// away, and the review has read other sessions and the owner's rules. So an
-// item carries no image and no link markup at all, and no address except
-// one code itself put in this decision's evidence, written bare.
-function linkProblems(written, recorded, allowed) {
+// A review's words are shown where images load by themselves and links are
+// one tap away, and the review has read other sessions and the owner's
+// rules. So they carry no image and no link markup at all, and no address
+// except one code itself put in the evidence, written bare. `layout` names
+// what was reviewed and where the words are shown.
+function linkProblems(written, recorded, allowed, layout) {
   const found = [];
-  if ([...written, ...recorded].some((value) => IMAGE_RE.test(value))) found.push("Images are not allowed in a check-in. Remove the image.");
+  if ([...written, ...recorded].some((value) => IMAGE_RE.test(value))) found.push(`Images are not allowed in ${layout.surface}. Remove the image.`);
   if (written.some((value) => LINK_SYNTAX_RE.test(value))) {
-    found.push("Link and HTML markup is not allowed: remove every \"![\", \"](\", \"][\", \"]:\" and every \"<\" that stands directly before a letter, \"/\" or \"!\". Write one of this decision's own links as the bare address and nothing else as a link.");
+    found.push(`Link and HTML markup is not allowed: remove every "![", "](", "][", "]:" and every "<" that stands directly before a letter, "/" or "!". Write one of this ${layout.subject}'s own links as the bare address and nothing else as a link.`);
   }
   const refused = new Set();
   for (const value of written) {
     for (const address of writtenAddresses(value, allowed)) refused.add(address || "(empty address)");
   }
   if (refused.size) {
-    found.push(`A link or web address must be one of this decision's own links${allowed.size ? ", written exactly as listed" : " (it has none, so write no address)"}. Attach nothing to a link but the punctuation that ends a sentence. A word followed by ":" with no space after it reads as an address too; put a space after the colon. Remove: ${[...refused].slice(0, 4).map((address) => `"${address.slice(0, 80)}"`).join(", ")}.`);
+    found.push(`A link or web address must be one of this ${layout.subject}'s own links${allowed.size ? ", written exactly as listed" : " (it has none, so write no address)"}. Attach nothing to a link but the punctuation that ends a sentence. A word followed by ":" with no space after it reads as an address too; put a space after the colon. Remove: ${[...refused].slice(0, 4).map((address) => `"${address.slice(0, 80)}"`).join(", ")}.`);
   }
   // Nothing the review can fix: the label is the record's. Such a decision
   // is not worded by the review at all.
@@ -559,22 +556,35 @@ function linkProblems(written, recorded, allowed) {
   return found;
 }
 
+// What the check-in's own layout writes around a review's words, and what
+// it calls the thing reviewed. Another review passes its own.
+const CHECKIN_LAYOUT = Object.freeze({
+  subject: "decision",
+  surface: "a check-in",
+  labels: CODE_LABEL_RE,
+  labelsProblem: (fields) => `Do not write the parts the application writes (in ${fields}): the "recommends:", "Where it stands:", "Decision:" and "Not confirmed:" labels, "The agent's own recommendation:", "Automatic summary:", the link to the card ("Open decision and original source"), or the "(added by the Supervisor)" mark. Say it in other words.`,
+  openings: CODE_OPENING_RE,
+  openingsProblem: (fields) => `A field must not start with "Supervisor check-in", "New:", "Changed:" or "Still waiting:" (${fields}). The application writes the heading and each item's mark.`,
+  // The field printed at the start of a line of its own.
+  lineStartField: "item.what"
+});
+
 // What only the review's own wording is held to: no emphasis markup, none
 // of the parts code writes, and nothing that opens a block where a field
 // starts a line.
-function markupProblems(written) {
+function markupProblems(written, layout) {
   const found = [];
   const names = (test) => [...new Set(written.filter(([name, value]) => test(value, name)).map(([name]) => name))];
   const emphasis = names((value) => EMPHASIS_RE.test(value));
   if (emphasis.length) found.push(`Emphasis markup is not allowed: remove every "*", "__" and "~~", and any "_" in front of a word (in ${emphasis.join(", ")}). Write plain sentences; the application writes the bold labels itself.`);
-  const labels = names((value) => CODE_LABEL_RE.test(value) || CODE_LABEL_RE.test(unticked(value)));
-  if (labels.length) found.push(`Do not write the parts the application writes (in ${labels.join(", ")}): the "recommends:", "Where it stands:", "Decision:" and "Not confirmed:" labels, "The agent's own recommendation:", "Automatic summary:", the link to the card ("Open decision and original source"), or the "(added by the Supervisor)" mark. Say it in other words.`);
-  const openings = names((value) => CODE_OPENING_RE.test(value) || CODE_OPENING_RE.test(unticked(value)));
-  if (openings.length) found.push(`A field must not start with "Supervisor check-in", "New:", "Changed:" or "Still waiting:" (${openings.join(", ")}). The application writes the heading and each item's mark.`);
+  const labels = names((value) => layout.labels.test(value) || layout.labels.test(unticked(value)));
+  if (labels.length) found.push(layout.labelsProblem(labels.join(", ")));
+  const openings = layout.openings ? names((value) => layout.openings.test(value) || layout.openings.test(unticked(value))) : [];
+  if (openings.length) found.push(layout.openingsProblem(openings.join(", ")));
   const escapes = names((value) => CHAR_REF_RE.test(value) || ESCAPE_RE.test(value));
   if (escapes.length) found.push(`Write the character itself (in ${escapes.join(", ")}): no character references such as "&#58;" or "&amp;", and no backslash before punctuation.`);
-  if (written.some(([name, value]) => name === "item.what" && BLOCK_START_RE.test(value))) {
-    found.push("item.what is printed at the start of a line: start it with a word, not with \"#\", \">\", \"-\", \"+\", \"|\", a list number, a rule or a code fence.");
+  if (written.some(([name, value]) => name === layout.lineStartField && BLOCK_START_RE.test(value))) {
+    found.push(`${layout.lineStartField} is printed at the start of a line: start it with a word, not with "#", ">", "-", "+", "|", a list number, a rule or a code fence.`);
   }
   return found;
 }
@@ -593,6 +603,33 @@ function writtenIds(written, identifiers) {
   }
   return [...found.values()];
 }
+
+// The checks on wording that every review's text for the owner passes,
+// whichever review wrote it: no internal ids, no emphasis, none of the parts
+// the application writes itself, no character references, no image, no link
+// markup, and no address but the evidence's own. `written` is the review's
+// own wording as [field name, text] pairs, each already made plain by
+// plainField; `recorded` is text printed from the record beside it;
+// `layout` says what the application writes around the words (the
+// check-in's, unless another review passes its own).
+export function wordingProblems(written, { recorded = [], identifiers = [], links = [], layout = CHECKIN_LAYOUT } = {}) {
+  const found = [];
+  const ids = [...new Set([
+    ...writtenIds(written, identifiers),
+    ...recorded.flatMap((value) => findInternalIds(value)),
+    ...identifiers.filter((id) => recorded.some((value) => value.includes(id)))
+  ])];
+  if (ids.length) found.push(`Internal ids must not be shown to the owner. Remove: ${ids.slice(0, 4).map((id) => `"${String(id).slice(0, 60)}"`).join(", ")}. Use the work's name instead.`);
+  found.push(...markupProblems(written, layout));
+  found.push(...linkProblems(written.map(([, value]) => value), recorded, new Set(links), layout));
+  return found;
+}
+
+// Whether the product's secret redaction would take something out of a
+// text, and whether it would once the backticks are gone: a secret split by
+// a code span is not something redaction can take out of the printed text.
+export const holdsSecret = (value) => redactSecrets(value) !== value;
+export const holdsSecretSplitByBackticks = (value) => value.includes("`") && holdsSecret(unticked(value)) && !holdsSecret(value);
 
 // What the expected record says for one handle: the decision's real options
 // and the agent's own recommendation, the ids that must never be shown, the
@@ -678,7 +715,7 @@ function checkRow(raw, key, expect, { final, withItem }) {
   }
   let printed = printedStrings(row);
   const everything = () => [...printed.written.map(([, value]) => value), ...printed.recorded];
-  if (everything().some((value) => redactSecrets(value) !== value)) {
+  if (everything().some(holdsSecret)) {
     if (final) {
       row = redactDeep(row);
       printed = printedStrings(row);
@@ -686,17 +723,10 @@ function checkRow(raw, key, expect, { final, withItem }) {
   }
   // One split by a code span is not something redaction can take out of
   // the printed text, so it is refused on the last attempt too.
-  if (printed.written.some(([, value]) => value.includes("`") && redactSecrets(unticked(value)) !== unticked(value) && redactSecrets(value) === value)) {
+  if (printed.written.some(([, value]) => holdsSecretSplitByBackticks(value))) {
     found.push("A field contains something that looks like a secret or token, split by backticks. Remove it.");
   }
-  const ids = [...new Set([
-    ...writtenIds(printed.written, expect.identifiers ?? []),
-    ...printed.recorded.flatMap((value) => findInternalIds(value)),
-    ...(expect.identifiers ?? []).filter((id) => printed.recorded.some((value) => value.includes(id)))
-  ])];
-  if (ids.length) found.push(`Internal ids must not be shown to the owner. Remove: ${ids.slice(0, 4).map((id) => `"${String(id).slice(0, 60)}"`).join(", ")}. Use the work's name instead.`);
-  found.push(...markupProblems(printed.written));
-  found.push(...linkProblems(printed.written.map(([, value]) => value), printed.recorded, new Set(expect.links ?? [])));
+  found.push(...wordingProblems(printed.written, { recorded: printed.recorded, identifiers: expect.identifiers ?? [], links: expect.links ?? [] }));
   if (row.item && !found.length) {
     const rendered = renderComposedItem({ badge: "Changed", row, expect, questionId: expect.questionId });
     if (rendered.length > CHECKIN_ITEM_MAX) found.push(`This item is ${rendered.length} characters once laid out; the limit is ${CHECKIN_ITEM_MAX}. Shorten it yourself in whole sentences and keep every option.`);

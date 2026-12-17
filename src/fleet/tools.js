@@ -34,9 +34,10 @@ import {
 } from "./coordinator.js";
 import { ACTIVE_WORK_TOOL_NAMES, registerActiveWorkTools } from "./active-work.js";
 import { CHECKIN_SUBMIT_TOOL } from "./checkin-compose.js";
+import { STALL_SUBMIT_TOOL, compactStallReview, notMovingList } from "./stall-review.js";
 import { buildCanonicalPortfolio } from "./portfolio.js";
 import { CHARTER_CADENCES, CHARTER_MODES, extractCharterInput } from "./project-charters.js";
-import { AGENT_LOCATIONS, AUTO_APPROVE_CATEGORIES, AUTO_APPROVE_CATEGORY_MODES, CHECKIN_COMPOSERS, CHECKIN_COMPOSER_REASONS } from "./preferences.js";
+import { AGENT_LOCATIONS, AUTO_APPROVE_CATEGORIES, AUTO_APPROVE_CATEGORY_MODES, CHECKIN_COMPOSERS, CHECKIN_COMPOSER_REASONS, STALL_REVIEW_MODES } from "./preferences.js";
 import { PASEO_FAILOVER_OWNERS, normalizeProviderPriority, priorityEntries, priorityModelMap } from "./provider-priority.js";
 import { registerVoiceTools } from "./voice-tools.js";
 import { MAX_OWNER_TEXT, sha256Hex } from "./handoff-blobs.js";
@@ -67,7 +68,7 @@ const TOOL_NAMES = [
   "fleet_session_settings", "fleet_update_session_settings",
   "fleet_switch_provider", "fleet_precedents",
   "fleet_cleanup_candidates", "fleet_request_closeout", "fleet_archive_session", "fleet_session_lifecycle", "fleet_pr_audit", "fleet_deliver_secret",
-  "fleet_requests", CHECKIN_SUBMIT_TOOL,
+  "fleet_requests", CHECKIN_SUBMIT_TOOL, STALL_SUBMIT_TOOL,
   ...ACTIVE_WORK_TOOL_NAMES
 ];
 const APPS = { conductor: "Conductor", codex: "Codex" };
@@ -172,6 +173,9 @@ function compactRow(row) {
     reason: row.reason ?? null,
     pr: row.pr ? { ref: row.pr.ref ?? null, state: row.pr.state ?? null, ci: row.pr.ci?.state ?? null } : null,
     lastActivityAt: row.lastActivityAt ?? null,
+    // The Supervisor's reading of a session that is not moving, in short;
+    // `reason` above stays the fixed rule's own. fleet_thread has it whole.
+    ...(row.stallReview ? { stallReview: compactStallReview(row.stallReview) } : {}),
     // A permission card on screen: only its button labels (a fixed set the
     // driver matches exactly) and stateId; the card's text is fleet_screen's.
     ...(Array.isArray(row.prompt?.buttons) ? { prompt: { buttons: row.prompt.buttons.map((label) => clip(label, 40)).slice(0, 6), stateId: clip(row.prompt.stateId, 16) } } : {})
@@ -189,6 +193,7 @@ function statusFrom(state, now, { midScan = false, supervisor = null } = {}) {
   rows.sort((a, b) => (HEALTH_ORDER[a.health] ?? 4) - (HEALTH_ORDER[b.health] ?? 4) || activityMs(b) - activityMs(a));
   const byHealth = { red: 0, yellow: 0, green: 0, gray: 0 };
   for (const row of rows) byHealth[row.health] = (byHealth[row.health] ?? 0) + 1;
+  const notMoving = notMovingList(snapshot?.threads, { review: state.stallReview ?? null });
   return {
     mode: state.mode ?? "unknown",
     // A main the fleet computer has not answered since it started.
@@ -251,6 +256,9 @@ function statusFrom(state, now, { midScan = false, supervisor = null } = {}) {
         // What decided it: the owner's setting, the operator's variable, or
         // a worker-only pairing (see CHECKIN_COMPOSER_REASONS).
         ...(state.preferences.checkinComposerReason ? { checkinComposerReason: state.preferences.checkinComposerReason, checkinComposerWhy: CHECKIN_COMPOSER_REASONS[state.preferences.checkinComposerReason] ?? null } : {}),
+        // The stalled-session review in force and what decided it: the
+        // owner's setting, or the operator's variable on the fleet computer.
+        ...(state.stallReview ? { stallReview: state.stallReview.mode, stallReviewReason: state.stallReview.reason } : {}),
         defaultAgentLocation: state.preferences.defaultAgentLocation ?? "openagi",
         defaultAgentHost: state.preferences.defaultAgentHost ?? null,
         defaultProvider: state.preferences.defaultProvider ?? "claude",
@@ -321,6 +329,9 @@ function statusFrom(state, now, { midScan = false, supervisor = null } = {}) {
         return {};
       }
     })()),
+    // Sessions that have stopped moving, as the Supervisor read them: what
+    // needs the owner first, from every session, not only the rows below.
+    ...(notMoving ? { notMoving } : {}),
     threads: rows.slice(0, MAX_THREADS),
     ...(rows.length > MAX_THREADS ? { truncated: rows.length - MAX_THREADS } : {}),
     failedSources: Object.keys(snapshot?.sourceErrors ?? {}),
@@ -685,6 +696,7 @@ export function registerFleetTools(registry, supervisor, options = {}) {
         checkinCooldownMinutes: { type: ["integer", "null"], minimum: 0, maximum: 1440, description: "Minimum minutes between proactive Supervisor check-ins (null resets to cadence default)." },
         checkinFormat: { type: ["string", "null"], maxLength: 600, description: "Owner's preferred format/instructions for proactive status updates (empty/null clears)." },
         checkinComposer: { type: "string", enum: [...CHECKIN_COMPOSERS], description: "Who words Supervisor check-ins: 'agent' (default; a read-only Supervisor review reads each decision's evidence and writes it, on the 'Supervisor check-in' schedule) or 'template' (the fixed four-part form, posted by the fleet scan). The environment variable OPENAGI_SUPERVISOR_CHECKIN_COMPOSER, when set on the fleet computer, holds this setting, and a fleet computer paired worker-only uses 'template' unless that variable says 'agent'; fleet_status shows the one in force and why." },
+        stallReview: { type: "string", enum: [...STALL_REVIEW_MODES], description: "Whether a model reads the evidence of sessions that have stopped moving and says what each needs: 'agent' (default; a read-only Supervisor review on the 'Supervisor stalled-session review' schedule; its readings are shown beside the sessions and nothing is sent to any agent) or 'off' (no review runs and no reading is shown). OPENAGI_SUPERVISOR_STALL_REVIEW=off on the fleet computer also switches it off." },
         defaultAgentLocation: { type: "string", enum: [...AGENT_LOCATIONS], description: "Default runtime location for newly spawned coding sessions ('openagi' = OpenAGI native direct coding agents [default], 'paseo' = Paseo sessions)." },
         defaultAgentHost: { type: ["string", "null"], maxLength: 120, description: "Optional default host node ID (or 'local', null = auto/local) for newly spawned coding agents." },
         defaultProvider: { type: "string", enum: ["claude", "codex", "antigravity", "auto"] },
@@ -3125,6 +3137,11 @@ function fleetPreferenceTarget(args = {}) {
     if (!CHECKIN_COMPOSERS.includes(args.checkinComposer)) throw new Error("Invalid checkinComposer: use 'agent' or 'template'.");
     patch.checkinComposer = args.checkinComposer;
     labels.push(`checkinComposer=${patch.checkinComposer}`);
+  }
+  if (typeof args?.stallReview === "string") {
+    if (!STALL_REVIEW_MODES.includes(args.stallReview)) throw new Error("Invalid stallReview: use 'agent' or 'off'.");
+    patch.stallReview = args.stallReview;
+    labels.push(`stallReview=${patch.stallReview}`);
   }
   if (typeof args?.defaultAgentLocation === "string" && args.defaultAgentLocation.trim()) {
     const loc = args.defaultAgentLocation.trim().toLowerCase();

@@ -355,6 +355,21 @@ export function checkinComposerInForce(preferences, { env = process.env, workerO
   return { composer: preferences?.checkinComposer === "template" ? "template" : "agent", reason: "owner-setting" };
 }
 
+// Whether a model reads the evidence of sessions that have stopped moving
+// (stall-review.js): "agent" (a read-only Supervisor turn, on the
+// "Supervisor stalled-session review" schedule) or "off".
+export const STALL_REVIEW_MODES = Object.freeze(["agent", "off"]);
+
+// The mode in force and what decided it. OPENAGI_SUPERVISOR_STALL_REVIEW set
+// to an off value is the operator's switch: read here, never saved, so
+// removing the variable returns to the owner's own choice. The variable
+// cannot turn the review on over the owner's "off".
+export function stallReviewInForce(preferences, { env = process.env } = {}) {
+  const forced = String(env?.OPENAGI_SUPERVISOR_STALL_REVIEW ?? "").trim().toLowerCase();
+  if (["0", "false", "no", "off"].includes(forced)) return { mode: "off", reason: "environment" };
+  return { mode: preferences?.stallReview === "off" ? "off" : "agent", reason: "owner-setting" };
+}
+
 export function defaultPreferences(env = process.env) {
   const rawAuto = String(env?.OPENAGI_SUPERVISOR_AUTO_APPROVE ?? "").trim().toLowerCase();
   const autoApprove = !["0", "false", "no", "off", "ask"].includes(rawAuto);
@@ -388,6 +403,7 @@ export function defaultPreferences(env = process.env) {
     checkinCooldownMinutes: null,
     checkinFormat: null,
     checkinComposer: "agent",
+    stallReview: "agent",
     defaultAgentLocation,
     defaultAgentHost: null,
     defaultProvider: "claude",
@@ -444,6 +460,7 @@ export function normalizePreferences(raw) {
     ? clampTextLines(redactSecrets(raw.checkinFormat.trim()), 600)
     : null;
   const checkinComposer = CHECKIN_COMPOSERS.includes(raw.checkinComposer) ? raw.checkinComposer : base.checkinComposer;
+  const stallReview = STALL_REVIEW_MODES.includes(raw.stallReview) ? raw.stallReview : base.stallReview;
   const rawAgentLocation = typeof raw.defaultAgentLocation === "string" ? raw.defaultAgentLocation.trim().toLowerCase() : "";
   const defaultAgentLocation = AGENT_LOCATIONS.includes(rawAgentLocation) ? rawAgentLocation : base.defaultAgentLocation;
   const defaultAgentHost = typeof raw.defaultAgentHost === "string" && raw.defaultAgentHost.trim()
@@ -558,6 +575,7 @@ export function normalizePreferences(raw) {
     checkinCooldownMinutes,
     checkinFormat,
     checkinComposer,
+    stallReview,
     defaultAgentLocation,
     defaultAgentHost,
     defaultProvider,
@@ -969,6 +987,7 @@ export function applyPreferencePatch(rawPrefs, patch = {}, { now = Date.now() } 
     prefs.checkinFormat = clampTextLines(redactSecrets(patch.checkinFormat.trim()), 600);
   }
   if (CHECKIN_COMPOSERS.includes(patch.checkinComposer)) prefs.checkinComposer = patch.checkinComposer;
+  if (STALL_REVIEW_MODES.includes(patch.stallReview)) prefs.stallReview = patch.stallReview;
   if (typeof patch.defaultAgentLocation === "string") {
     const cleanLocation = patch.defaultAgentLocation.trim().toLowerCase();
     if (AGENT_LOCATIONS.includes(cleanLocation)) {

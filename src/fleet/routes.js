@@ -7,6 +7,7 @@ import { MODES, THREAD_KEY_PATTERN, clampText, redactSecrets, withDeliveryOutcom
 import { AGENT_LOCATIONS } from "./preferences.js";
 import { answerActorForInitiator } from "./store.js";
 import { CHECKIN_JOB_ID } from "./checkin-compose.js";
+import { STALL_REVIEW_JOB_ID } from "./stall-review.js";
 import { FIX_AREAS } from "./feedback.js";
 import { DEADLINE_MARGIN_MS } from "./ui-delivery.js";
 import { SupervisorWalkthrough, WalkthroughError } from "./walkthrough.js";
@@ -124,6 +125,12 @@ const THREAD_KEY = THREAD_KEY_PATTERN;
 const APPS = new Set(["conductor", "codex"]);
 const APP_ACTIONS = new Set(["open", "quit", "restart"]);
 const THREAD_ACTIONS = new Set(["push", "mute", "unmute", "archive", "unarchive", "failover"]);
+// The Supervisor's built-in review schedules, by the route a main reads
+// and changes each on.
+const SUPERVISOR_SCHEDULE_ROUTES = new Map([
+  ["checkin-job", { id: CHECKIN_JOB_ID, name: "check-in" }],
+  ["stall-review-job", { id: STALL_REVIEW_JOB_ID, name: "stalled-session review" }]
+]);
 const BATCH_OPS = new Set([
   "merge_green", "defer", "dismiss", "fix_ci", "primary", "secondary", "merge", "answer", "reply"
 ]);
@@ -1615,28 +1622,30 @@ export function createFleetRoute({ supervisor, pendingActions, dataDir, actAnswe
         const entry = await supervisor.setSessionLifecycleTag(key, tag, { note, updatedBy: resolvedActor });
         return ok({ tag: entry, state: state() });
       }
-      // The "Supervisor check-in" schedule lives with the supervisor that
-      // runs it. A main that only mirrors this computer reads and changes it
-      // here, through the two schedule tools the owner's chat uses locally,
-      // so both places apply the same checks.
-      if (parts.length === 1 && parts[0] === "checkin-job") {
+      // The Supervisor's review schedules ("Supervisor check-in" and
+      // "Supervisor stalled-session review") live with the supervisor that
+      // runs them. A main that only mirrors this computer reads and changes
+      // each here, through the two schedule tools the owner's chat uses
+      // locally, so both places apply the same checks.
+      const reviewSchedule = parts.length === 1 ? SUPERVISOR_SCHEDULE_ROUTES.get(parts[0]) ?? null : null;
+      if (reviewSchedule) {
         const tools = resolveRuntime()?.tools;
         const read = tools?.get?.("list_cron_jobs");
         const write = tools?.get?.("update_cron_job");
         if (!read || !write) return fail(503, "Schedules are not available on this computer.");
         if (method === "GET") {
-          const [job] = await read.handler({ id: CHECKIN_JOB_ID }, { __confirmed: true });
-          return job ? ok({ job }) : fail(404, "The Supervisor check-in schedule is not on this computer.");
+          const [job] = await read.handler({ id: reviewSchedule.id }, { __confirmed: true });
+          return job ? ok({ job }) : fail(404, `The Supervisor ${reviewSchedule.name} schedule is not on this computer.`);
         }
         if (method !== "POST") return fail(405, "Use GET or POST.");
-        if (resolvedActor !== "owner") return fail(403, "Only the owner may change the check-in schedule.");
+        if (resolvedActor !== "owner") return fail(403, `Only the owner may change the ${reviewSchedule.name} schedule.`);
         const body = await readObject(readBody);
         if (!body) return fail(400, "Send a JSON object: { prompt?, enabled?, intervalSeconds?, runNow? }.");
         const change = Object.fromEntries(["prompt", "enabled", "intervalSeconds", "runNow"].filter((name) => body[name] !== undefined).map((name) => [name, body[name]]));
         try {
-          return ok({ job: await write.handler({ id: CHECKIN_JOB_ID, ...change }, { __confirmed: true }) });
+          return ok({ job: await write.handler({ id: reviewSchedule.id, ...change }, { __confirmed: true }) });
         } catch (error) {
-          return fail(400, clampText(redactSecrets(String(error?.message ?? "Could not change the check-in schedule.")), 220));
+          return fail(400, clampText(redactSecrets(String(error?.message ?? `Could not change the ${reviewSchedule.name} schedule.`)), 220));
         }
       }
       if (parts.length === 1 && parts[0] === "preferences") {
@@ -1681,6 +1690,11 @@ export function createFleetRoute({ supervisor, pendingActions, dataDir, actAnswe
         // owner's own change sends it with actor "owner".
         if (Object.hasOwn(body, "checkinComposer") && resolvedActor !== "owner") {
           return fail(403, "Only the owner may change who words check-ins.");
+        }
+        // Whether a model reads the owner's stalled sessions is the owner's
+        // to switch, for the same reason.
+        if (Object.hasOwn(body, "stallReview") && resolvedActor !== "owner") {
+          return fail(403, "Only the owner may switch the stalled-session review.");
         }
         const preferences = await supervisor.updatePreferences(body, {
           by: resolvedActor,

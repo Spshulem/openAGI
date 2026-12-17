@@ -983,6 +983,23 @@ function pullRequestFacts(row, context) {
   };
 }
 
+// The messages a chat's pull requests are looked for in. The agent's last
+// report comes first: when the conversation names more pull requests than a
+// bundle shows, the ones it names are kept.
+function pullRequestTexts(facts) {
+  if (!facts.available) return [];
+  return [facts.agent.lastReal?.text, facts.first?.text, ...facts.owner.words.slice(-3).map((message) => message.text), ...facts.unproven.slice(-3).map((message) => message.text), ...facts.spine.slice(-20).map((message) => message.text)];
+}
+
+// What the pull request records say for one chat, as a bundle shows them:
+// the pull request the Supervisor attached to it, and the ones its
+// conversation names. `facts` is the chat's reading (readSessionFacts). For
+// a caller that has to tell when those records changed without building the
+// whole bundle.
+export function pullRequestRecord(row, facts, context = {}) {
+  return { own: pullRequestFacts(row, context), named: namedPullRequests(pullRequestTexts(facts), row, context) };
+}
+
 // ---------- how the session can be reached ----------
 
 // A usage limit is recorded on the session that hit it, but it holds for
@@ -1104,9 +1121,27 @@ function relationOf(mine, other, byFolder) {
   return null;
 }
 
+// A chat's own entry in the relation index.
+const ownEntry = (index, row, unit) => index.entries.find((entry) => entry.row.key === row.key)
+  ?? { row, record: unit.record, cwd: unit.record?.cwd ?? null, title: titleKey(row.title), ref: row.pr?.ref ?? null };
+
+// The sessions the Supervisor created to continue this one: the one link
+// between two sessions that a record proves. For a caller that has to know
+// whether a session was carried on elsewhere without building its bundle.
+export async function continuationsOf(row, context = {}) {
+  contextReader(context);
+  const asked = await unitOf(row, context);
+  const chatRow = asked.partOf ?? row;
+  const unit = asked.partOf ? await unitOf(chatRow, context) : asked;
+  const index = await relationIndex(context);
+  const mine = ownEntry(index, chatRow, unit);
+  return index.entries.filter((entry) => entry.row.key !== chatRow.key && relationOf(mine, entry, index.byFolder) === "continuation")
+    .map((entry) => ({ key: entry.row.key, handle: stallHandle(entry.row.key), title: entry.row.title ?? null, created: entry.record?.createdAt ?? null }));
+}
+
 async function relatedSessions(row, unit, context) {
   const index = await relationIndex(context);
-  const mine = index.entries.find((entry) => entry.row.key === row.key) ?? { row, record: unit.record, cwd: unit.record?.cwd ?? null, title: titleKey(row.title), ref: row.pr?.ref ?? null };
+  const mine = ownEntry(index, row, unit);
   const order = Object.keys(RELATIONS);
   const related = index.entries.filter((entry) => entry.row.key !== row.key)
     .map((entry) => ({ entry, relation: relationOf(mine, entry, index.byFolder) })).filter((found) => found.relation)
@@ -1307,10 +1342,7 @@ export async function buildStallEvidence(row, context = {}) {
     : null;
   const sessions = unit.sessions ?? [];
   const rows = snapshotIndex(context);
-  // Read from the agent's last report first: when the conversation names
-  // more pull requests than a bundle shows, the ones it names are kept.
-  const texts = facts.available ? [facts.agent.lastReal?.text, facts.first?.text, ...facts.owner.words.slice(-3).map((message) => message.text), ...facts.unproven.slice(-3).map((message) => message.text), ...facts.spine.slice(-20).map((message) => message.text)] : [];
-  const named = namedPullRequests(texts, chatRow, context);
+  const named = namedPullRequests(pullRequestTexts(facts), chatRow, context);
 
   const assemble = (step, lastReportChars) => {
     const quotedOwner = facts.available ? facts.owner.words.slice(-step.quoted) : [];
