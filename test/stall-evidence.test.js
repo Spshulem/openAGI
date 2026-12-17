@@ -8,7 +8,7 @@ import fs from "node:fs";
 import path from "node:path";
 import test from "node:test";
 import { shortHash } from "../src/fleet/contracts.js";
-import { STALL_BUNDLE_CHARS, buildStallEvidence, createStallReader, closeStallReader, listOwnerVisibleStalls, readSessionFacts, stallHandle } from "../src/fleet/stall-evidence.js";
+import { STALL_BUNDLE_CHARS, buildStallEvidence, createStallReader, closeStallReader, laterSessionsOf, listOwnerVisibleStalls, readSessionFacts, stallHandle } from "../src/fleet/stall-evidence.js";
 import { SECRET_GATE_MARK } from "../src/fleet/stall-secret-gate.js";
 import {
   API_ID, DAY, HOUR, MIB, NOW, agent, ago, appendToTimeline, boxId, codexLine, codexToolOutput, failed, iso, paseoKey, readerFor, tmp, user,
@@ -655,6 +655,26 @@ test("a bundle's pull request names each field for what it holds and carries the
   assert.deepEqual([settled.state, settled.mergedAt, settled.mayHaveChangedSinceRead], ["MERGED", ago(6 * DAY), undefined]);
 });
 
+test("a pull request is tied to a session only when it was opened from the session's branch in the session's own repository: a branch of the same name in another repository ties nothing", async (t) => {
+  const dir = tmp(t);
+  const file = writeCodex(dir, "branch", [user(ago(4 * DAY), "Get the export merged."), agent(ago(3 * DAY), "Blocked on: an approving review.")]);
+  const state = { lastPrReads: { "acme/app#42": { ref: "acme/app#42", state: "MERGED", headRef: "main", mergedAt: ago(DAY), readAt: ago(HOUR) } } };
+  const tied = async (session) => {
+    const row = { key: "codex:branch", kind: "codex", title: "Export", state: "idle-no-pr", pr: { ref: "acme/app#42", state: "MERGED" }, meta: { file }, ...session };
+    return (await buildStallEvidence(row, { now: NOW, reader: readerFor(t, dir), state, snapshot: { threads: [row] } })).pullRequest.openedFromThisSessionsBranch;
+  };
+  assert.equal(await tied({ repo: "acme/app", branch: "main" }), true);
+  assert.equal(await tied({ repo: "Acme/App", branch: "main" }), true, "a repository's name is the same in any letter case");
+  // Every repository has a branch called main.
+  assert.equal(await tied({ repo: "acme/tools", branch: "main" }), false);
+  assert.equal(await tied({ repo: "acme/app", branch: "fix/export" }), false);
+  // With no repository on record for the session, a matching branch name
+  // proves nothing either way; a different one still shows it is other work.
+  assert.equal(await tied({ repo: null, branch: "main" }), null);
+  assert.equal(await tied({ repo: null, branch: "fix/export" }), false);
+  assert.equal(await tied({ repo: "acme/app", branch: null }), null);
+});
+
 // ---------- reach ----------
 
 test("a usage limit recorded on one session is carried to every session on the same Codex account", async (t) => {
@@ -807,12 +827,12 @@ test("a session with no readable transcript still gets a bundle that says so", a
   assert.deepEqual(bundle.transcript, { unavailable: "no transcript for this session was found on this machine" });
   assert.equal(bundle.pullRequest, null);
   assert.equal(bundle.reach.routeNote, "The Supervisor has no way recorded to message this session.");
-  assert.deepEqual(bundle.safety, { secretsReplacedByTheGate: 0, ownIdsReplacedByTheHandle: 0 });
+  assert.deepEqual(bundle.safety, { secretsReplacedByTheGate: 0, ownIdsReplacedByTheHandle: 0, idsOfOtherSessionsReplacedByTheirHandles: 0 });
 });
 
 // ---------- other sessions ----------
 
-test("every related session is given with what relates it, and a continuation the Supervisor created shows where the work stands there", async (t) => {
+test("every related session is given with what relates it, and a later session in the same folder under the same title is said to be that and no more: no record says it continues this one", async (t) => {
   const dir = tmp(t);
   const folder = "/work/export";
   const typedThere = NOW - 30 * HOUR;
@@ -844,13 +864,17 @@ test("every related session is given with what relates it, and a continuation th
   const related = (await buildStallEvidence(original, context)).relatedSessions;
   assert.equal(related.notShown, 0);
   assert.deepEqual(related.sessions.map((entry) => [entry.handle, entry.relation, entry.state]), [
-    [stallHandle(continuation.key), "a continuation the Supervisor created from this one", "needs-human"],
+    [stallHandle(continuation.key), "the same working folder and a matching title, created later with the label that the Supervisor created it (no record says it was created to continue this one)", "needs-human"],
     [stallHandle(samePr.key), "the same pull request", "idle-no-pr"],
     [stallHandle(sameFolder.key), "the same working folder", "done"],
     [stallHandle(sameTitle.key), "the same title only (weak: nothing else links them)", "stopped"]
   ]);
-  // The work moved to the continuation: what the owner last said there and
-  // where its agent left off.
+  // No record names two of these sessions together, so none is said to be
+  // tied: not the later session, and not the one that only names the same
+  // pull request (neither is on the branch it was opened from).
+  for (const entry of related.sessions) assert.equal(entry.tiedByARecord, undefined, entry.relation);
+  // The work may have moved to the later session, so the bundle shows what
+  // the owner last said there and where its agent left off.
   const moved = related.sessions[0];
   assert.equal(moved.created, ago(4 * DAY - HOUR));
   assert.deepEqual([moved.lastOwnerWords.from, moved.lastOwnerWords.text, moved.lastOwnerWords.at], [TYPED, "Use the staging bucket for the dry run.", iso(typedThere)]);
@@ -862,11 +886,87 @@ test("every related session is given with what relates it, and a continuation th
   assert.equal(related.sessions[1].lastOwnerWords, undefined);
   assert.match(related.sessions[3].transcript, /no transcript for this session was found/);
 
-  // Seen from the continuation, the original is the chat it continues.
+  // Seen from the later session, the original is the earlier one, in the
+  // same words: what is recorded, not why.
   const back = (await buildStallEvidence(continuation, context)).relatedSessions.sessions;
-  assert.deepEqual(back.map((entry) => entry.relation), ["the chat this one continues: the Supervisor created this one from it", "the same working folder", "the same title only (weak: nothing else links them)"]);
+  assert.deepEqual(back.map((entry) => entry.relation), [
+    "the same working folder and a matching title, created earlier; this one carries the label that the Supervisor created it (no record says this one was created to continue it)",
+    "the same working folder", "the same title only (weak: nothing else links them)"
+  ]);
   assert.equal(back[0].agentLastRealMessage.text, "Half done.");
   assert.equal(back[0].endsOnProviderError, true);
+
+  // What a "replaced" verdict could name: the later session, with no tie,
+  // what Paseo's record says of its creation, and when its agent last spoke.
+  assert.deepEqual(await laterSessionsOf(original, context), [{
+    key: continuation.key, handle: stallHandle(continuation.key), title: "Billing export", created: ago(4 * DAY - HOUR), createdUnderTheSupervisorsLabel: true,
+    tie: null, sameFolderAndMatchingTitle: true, agentLastReallySpoke: { at: iso(typedThere + 60_000), reliable: true }
+  }]);
+  assert.deepEqual(await laterSessionsOf(continuation, context), [], "the earlier session is not a later one");
+});
+
+test("another session is tied to this one only by a record that names both: the Supervisor's failover record, Paseo's record of previous sessions, or one pull request opened from the branch both are on", async (t) => {
+  const dir = tmp(t);
+  const asked = NOW - 6 * DAY;
+  const firstSession = "0199aa11-0000-7000-8000-00000000000a";
+  const chat = (id, record = {}) => ({ id, messages: [typed(asked, "Get the billing export merged."), agent(iso(asked + HOUR), `Half done in ${id}.`)], record: { cwd: `/work/${id}`, createdAt: ago(10 * DAY), ...record } });
+  const paseoHome = writePaseoHome(dir, [
+    chat("failed"), chat("carries-on"), chat("carries-on-again"),
+    chat("switched", { persistence: { sessionId: firstSession } }),
+    chat("lists-it", { persistence: { sessionId: "0199aa11-0000-7000-8000-00000000000b" }, previousSessions: [{ provider: "claude", sessionId: firstSession }] }),
+    chat("on-the-branch"), chat("also-on-the-branch"), chat("same-branch-name-elsewhere"), chat("only-names-it")
+  ]);
+  const pr = { ref: "acme/app#42", state: "OPEN" };
+  const onBranch = (id, extra = {}) => paseoRow(id, { repo: "acme/app", branch: "fix/export", pr, ...extra });
+  const rows = Object.fromEntries([
+    paseoRow("failed"), paseoRow("carries-on"), paseoRow("carries-on-again"), paseoRow("switched"), paseoRow("lists-it"),
+    onBranch("on-the-branch"), onBranch("also-on-the-branch"), onBranch("same-branch-name-elsewhere", { repo: "acme/tools" }), onBranch("only-names-it", { branch: "fix/docs" })
+  ].map((row) => [row.title, row]));
+  const state = {
+    lastPrReads: { "acme/app#42": { ref: "acme/app#42", state: "OPEN", headRef: "fix/export", readAt: ago(HOUR) } },
+    // As the Supervisor records a failover: the key of the session that
+    // failed, the key of the one it created to carry on, and when.
+    providerFailovers: {
+      [rows.failed.key]: { newKey: rows["carries-on"].key, failureSig: "sig", at: ago(4 * DAY) },
+      [rows["carries-on"].key]: { newKey: rows["carries-on-again"].key, failureSig: "sig", at: ago(3 * DAY) }
+    }
+  };
+  const context = { now: NOW, reader: readerFor(t, dir, { paseoHome }), state, snapshot: { threads: Object.values(rows) } };
+  const later = async (id) => (await laterSessionsOf(rows[id], context)).map((session) => [session.handle, session.tie]);
+  const handle = (id) => stallHandle(rows[id].key);
+
+  assert.deepEqual(await later("failed"), [
+    [handle("carries-on"), { kind: "failover", at: ago(4 * DAY), hops: 1 }],
+    [handle("carries-on-again"), { kind: "failover", at: ago(3 * DAY), hops: 2 }]
+  ]);
+  // A tie runs one way: the session that carries on is not carried on by
+  // the one that failed.
+  assert.deepEqual(await later("carries-on-again"), []);
+  assert.deepEqual(await later("switched"), [[handle("lists-it"), { kind: "previous-sessions" }]]);
+  assert.deepEqual(await later("lists-it"), []);
+  // One pull request ties two sessions only when the Supervisor's read ties
+  // it to each: opened from the branch the session is on, in its repository.
+  assert.deepEqual(await later("on-the-branch"), [[handle("also-on-the-branch"), { kind: "pull-request", ref: "acme/app#42" }]]);
+  assert.deepEqual(await later("same-branch-name-elsewhere"), []);
+  assert.deepEqual(await later("only-names-it"), []);
+
+  // The bundle says the tie in the record's own terms, from either side.
+  const related = async (id) => Object.fromEntries((await buildStallEvidence(rows[id], context)).relatedSessions.sessions.map((entry) => [entry.handle, entry]));
+  const fromFailed = await related("failed");
+  assert.equal(fromFailed[handle("carries-on")].relation, "a recorded continuation of this chat (see tiedByARecord)");
+  assert.equal(fromFailed[handle("carries-on")].tiedByARecord, "The Supervisor's failover record of 2026-12-13 names the other session as the one that carries this session on.");
+  assert.equal(fromFailed[handle("carries-on-again")].tiedByARecord, "The Supervisor's failover record of 2026-12-14 names the other session as the one that carries this session on, through a chain of failovers.");
+  const fromCarriesOn = await related("carries-on");
+  assert.equal(fromCarriesOn[handle("failed")].relation, "the chat this one is a recorded continuation of (see tiedByARecord)");
+  assert.equal(fromCarriesOn[handle("failed")].tiedByARecord, "The Supervisor's failover record of 2026-12-13 names this session as the one that carries the other session on.");
+  assert.equal((await related("switched"))[handle("lists-it")].tiedByARecord, "Paseo's record of the other session lists a provider session of this session among its previous sessions.");
+  assert.equal((await related("lists-it"))[handle("switched")].tiedByARecord, "Paseo's record of this session lists a provider session of the other session among its previous sessions.");
+  const fromTheBranch = await related("on-the-branch");
+  assert.equal(fromTheBranch[handle("also-on-the-branch")].tiedByARecord, "Pull request acme/app#42 was opened from the branch both sessions are on, in the repository both work in.");
+  for (const id of ["same-branch-name-elsewhere", "only-names-it"]) {
+    assert.equal(fromTheBranch[handle(id)].relation, "the same pull request", id);
+    assert.equal(fromTheBranch[handle(id)].tiedByARecord, undefined, id);
+  }
 });
 
 test("the same text forwarded to another session within a few minutes is said on the message, with whether it was answered there", async (t) => {
@@ -1151,6 +1251,39 @@ test("a cut never falls inside the session's own id, and a block an app put befo
   const quoted = (await buildStallEvidence(row, { now: NOW, reader: readerFor(t, dir), state: {}, snapshot: { threads: [row] } })).transcript.ownersWords[0];
   assert.equal(quoted.text, "Fix the login page.");
   assert.equal(quoted.facts.contextBlockDroppedFromItsStart, true);
+});
+
+test("another session's id in a quoted line is replaced by that session's handle, for the sessions of the same turn and the ones the bundle names, so no block says which session a handle stands for", async (t) => {
+  const dir = tmp(t);
+  const id = (last) => `0f8fad${last}-d9cb-469f-a165-7086772895${last}`;
+  const session = (last, title, messages) => ({ key: `codex:${id(last)}`, kind: "codex", title, state: "idle-no-pr", lastAgentText: "text", meta: { file: writeCodex(dir, `s-${last}`, messages) } });
+  const quiet = [user(ago(3 * DAY), "Tidy the docs."), agent(ago(2 * DAY), "Blocked on: nothing.")];
+  const sameTurn = session("b1", "Docs", quiet);
+  const related = session("c2", "Export report", quiet);
+  // The agent's report names both: a log path with one id, a thread key
+  // with the other.
+  const mine = session("a0", "Export report", [
+    user(ago(3 * DAY), "Check the export again today."),
+    agent(ago(2 * DAY), `The docs session wrote /tmp/codex/${id("b1")}/build.log, and codex:${id("c2")} has the earlier export run. Blocked on: nothing.`)
+  ]);
+  const context = { now: NOW, reader: readerFor(t, dir), state: {}, snapshot: { threads: [mine, sameTurn, related] } };
+
+  // Alone, the bundle names the session with the same title as related, so
+  // that one's id is replaced; the other session is not known by a handle.
+  const alone = await buildStallEvidence(mine, context);
+  assert.deepEqual(alone.relatedSessions.sessions.map((entry) => entry.handle), [stallHandle(related.key)]);
+  assert.equal(JSON.stringify(alone).includes(id("c2")), false);
+  assert.equal(alone.safety.idsOfOtherSessionsReplacedByTheirHandles, 1);
+
+  // In a turn with the docs session, its id is replaced as well.
+  const bundle = await buildStallEvidence(mine, { ...context, sameTurnKeys: [mine.key, sameTurn.key] });
+  const text = JSON.stringify(bundle);
+  for (const last of ["b1", "c2"]) {
+    assert.equal(text.includes(id(last)), false, `the id that ends in ${last} is still in the bundle`);
+    assert.equal(text.includes(id(last).split("-").at(-1)), false);
+  }
+  assert.equal(bundle.transcript.agentLastRealMessage.text, `The docs session wrote /tmp/codex/${stallHandle(sameTurn.key)}/build.log, and ${stallHandle(related.key)} has the earlier export run. Blocked on: nothing.`);
+  assert.deepEqual(bundle.safety, { secretsReplacedByTheGate: 0, ownIdsReplacedByTheHandle: 0, idsOfOtherSessionsReplacedByTheirHandles: 2 });
 });
 
 // ---------- the cost of a pass ----------

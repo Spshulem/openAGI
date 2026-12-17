@@ -66,7 +66,7 @@ import {
   validateCheckinSubmission
 } from "./checkin-compose.js";
 import { logLostRows, reviewRetryWaiting, runReviewTurn, submitReviewRows, whyNoRow } from "./review-run.js";
-import { StallReviewer } from "./stall-review.js";
+import { STALL_READING_FIELD, StallReviewer } from "./stall-review.js";
 import { formatProjectChartersContext } from "./project-charters.js";
 import { batchActCards, inspectRepoStatus, listWorkspaces, readChatTranscript, startNativeCodingSession, startPaseoSession, startSession } from "./coordinator.js";
 import { archiveSessions, listCleanupCandidates, requestSessionCloseout, summarizeCleanupForStatus } from "./cleanup.js";
@@ -4950,7 +4950,8 @@ Command preview: ${card.command ?? "(not supplied)"}`,
       ? new Date((Number.isFinite(Date.parse(this.lastTickAt ?? snapshot?.at ?? "")) ? Date.parse(this.lastTickAt ?? snapshot.at) : this.now()) + this.scanIntervalMs).toISOString()
       : null);
     // The Supervisor's reading of a session that is not moving, where one
-    // is stored (stall-review.js). It is shown beside the row's own reason.
+    // is stored (stall-review.js). It is shown beside the row's own reason,
+    // under a field whose name says it is unverified.
     const readingOf = this.stallReviewer.viewer();
     const liveRow = (row) => {
       if (!row?.key) return row;
@@ -4997,9 +4998,9 @@ Command preview: ${card.command ?? "(not supplied)"}`,
             ? watchdog.checkInDueAt
             : fallbackNextTick)
         : null;
-      const stallReview = readingOf(row);
+      const reading = readingOf(row);
       return { ...row, lastAgentText: redactSecrets(row.lastAgentText), watch, muted, openChat: openChat ?? null,
-        project, actorLabel, subchannel, labels, nextCheckAt, ...(watchdog ? { watchdog } : {}), ...(stallReview ? { stallReview } : {}),
+        project, actorLabel, subchannel, labels, nextCheckAt, ...(watchdog ? { watchdog } : {}), ...(reading ? { [STALL_READING_FIELD]: reading } : {}),
         pushPreview: canPush ? { action: "nudge", playbook: preview.playbook, reason: preview.reason, message: preview.message } : null, pushing: this.pushing.has(row.key) };
     };
     // A row that cannot be enriched stays as the scan saved it.
@@ -14528,7 +14529,7 @@ Command preview: ${card.command ?? "(not supplied)"}`,
       muted: row.muted ?? null,
       // The Supervisor's reading of a session that is not moving, beside
       // the fixed rule's reason above, never in place of it.
-      ...(row.stallReview ? { stallReview: row.stallReview } : {}),
+      ...(row[STALL_READING_FIELD] ? { [STALL_READING_FIELD]: row[STALL_READING_FIELD] } : {}),
       questions: matchingQuestions,
       openChat: row.openChat ?? matchingQuestions[0]?.openChat ?? null,
       scannedAt: state.snapshot?.at ?? null

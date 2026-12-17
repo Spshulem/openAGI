@@ -15,15 +15,23 @@
 // replace a long identifier that was no secret. A lost identifier costs a
 // reviewing model little; a key sent to a model cannot be taken back.
 //
-// Two shapes are left alone on purpose, because nothing in the shape tells
-// them from ordinary text: a bare string of 40 hex characters with no
-// telling word before it (every git commit id is one), and a passphrase of
-// dictionary words in a sentence ("the password is correct horse ...").
+// It is a heuristic and it has limits. Left alone on purpose, because
+// nothing in the shape tells them from ordinary text: a bare string of 40
+// hex characters with no telling word before it (every git commit id is
+// one), and a passphrase of dictionary words in a sentence ("the password
+// is correct horse ..."). Also not recognised: a password with no digit in
+// it, a token made of digits alone, a key shorter than 32 characters with
+// no telling word near it, base64 or base32 with no telling word, base64
+// shorter than 32 characters, a key shorter than 12 characters after "the
+// token is" (8 for a password), a key before the bare word "key" ("... is
+// the key"), a user name in an address shorter than 16 characters, and a
+// password glued to a command flag ("-pVALUE").
 
 export const SECRET_GATE_MARK = "[REDACTED: looks like a secret]";
 
 // The least a string must be to be judged at all.
 const AFTER_WORD_MIN = 20;
+const SAID_MIN = 12;
 const ASSIGNED_MIN = 12;
 const PASSWORD_MIN = 8;
 const LETTERS_ONLY_MIN = 24;
@@ -32,6 +40,8 @@ const VENDOR_BODY_MIN = 20;
 const BARE_RANDOM_MIN = 32;
 const BARE_HEX_MIN = 64;
 const ADDRESS_SEGMENT_MIN = 20;
+const ADDRESS_USER_MIN = 16;
+const BASE64_MIN = 32;
 
 // The characters a name is written in ("DB_PASSWORD", "client.secret",
 // "x-api-key"). A word boundary would not do: an underscore or a letter
@@ -45,12 +55,26 @@ const SECRET_WORD = "(?:api[-_ ]?key|access[-_ ]?key|private[-_ ]?key|secret|tok
 const SECRET_NAME = `(?<![${NAME}])[${NAME}]{0,48}?${SECRET_WORD}[${NAME}]{0,24}`;
 // The name, then at most a few words or marks on the same line ("use this
 // key:", "token is", "password = "), then the string itself.
-const AFTER_WORD_RE = new RegExp(`(${SECRET_NAME})([^\\n]{0,40}?[:=\\s]["'\`(\\[]*)([A-Za-z0-9][A-Za-z0-9_\\-+/=.~]{${AFTER_WORD_MIN - 1},})`, "gi");
+// The quotes before the string may be escaped, as they are where JSON
+// stands inside a JSON string ({\\"token\\":\\"...\\"}).
+const AFTER_WORD_RE = new RegExp(`(${SECRET_NAME})([^\\n]{0,40}?[:=\\s]["'\`(\\[\\\\]*)([A-Za-z0-9][A-Za-z0-9_\\-+/=.~]{${AFTER_WORD_MIN - 1},})`, "gi");
+// A shorter key right after the name and "is": "the api key is ab12CD34ef56",
+// "token is: ...". Twenty characters and more are the rule above's.
+const SAID_RE = new RegExp(`(${SECRET_NAME})(\\s+(?:is|was)\\s*[:=]?\\s*["'\`]*)([A-Za-z0-9][A-Za-z0-9_\\-+/=.~]{${PASSWORD_MIN - 1},${AFTER_WORD_MIN - 2}})(?![A-Za-z0-9_\\-+/=~])`, "gi");
+// A key standing directly before the word that says what it is: "ab12...
+// is the api key for staging", "ab12... (token)", "ab12... as the new
+// password". The word has to end what is said of the string: "... is the
+// token branch" and "... is the key change" speak of something else. The
+// bare word "key" does not count here, since "is the key" is said of
+// anything that matters.
+const SECRET_WORD_AFTER = "(?:(?:api|access|private|secret|signing|deploy|auth|encryption|licen[cs]e|ssh)[-_ ]?key|secret|token|passw(?:or)?d|passphrase|credential)";
+const BEFORE_WORD_RE = new RegExp(`(?<![A-Za-z0-9_\\-+/=.~])([A-Za-z0-9][A-Za-z0-9_\\-+/=.~]{${AFTER_WORD_MIN - 1},})(\\s+(?:is|as)\\s+(?:(?:the|my|our|your|a|an|new|real|live|current)\\s+){0,3}|\\s*\\(\\s*(?:(?:the|my|our|your)\\s+)?)(?=${SECRET_WORD_AFTER}(?:\\s*(?:$|[.,;:!?)\\]])|\\s+(?:for|that|which|you|we|i|and|so|from|if|when)\\b))`, "gi");
 // A value given to a name directly: NAME=value, name: value, "name": "value".
 // The name need not hold one of the words above to end in "pass" or "key"
 // ("DB_PASS=", "signing_key:").
 const ASSIGNED_NAME = `(?<![${NAME}])(?:[${NAME}]{0,48}?(?:${SECRET_WORD}|[_.\\-]pass)[${NAME}]{0,24}|pass)`;
-const ASSIGNED_RE = new RegExp(`(${ASSIGNED_NAME})(["'\`]?[ \\t]*[:=][ \\t]*["'\`]?)([^\\s"'\`]{${PASSWORD_MIN},})`, "gi");
+// A quote on either side of the sign may be escaped ({\\"password\\":\\"...\\"}).
+const ASSIGNED_RE = new RegExp(`(${ASSIGNED_NAME})(\\\\*["'\`]?[ \\t]*[:=][ \\t]*\\\\*["'\`]?)([^\\s"'\`]{${PASSWORD_MIN},})`, "gi");
 const PASSWORD_NAME_RE = /pass|pwd/i;
 // The bare word "key" names too many things that are no credential ("cache
 // key: pr-1234-head") for the shorter minimum of a direct assignment.
@@ -72,6 +96,8 @@ const WEB_TOKEN_RE = /(?<![A-Za-z0-9_-])eyJ[A-Za-z0-9_-]{8,}(?:\.[A-Za-z0-9_-]{8
 const AWS_KEY_ID_RE = /(?<![A-Z0-9])(?:AKIA|ASIA|AGPA|AIDA|AROA|ANPA)[A-Z2-7]{16}(?![A-Z0-9])/g;
 // A password inside an address: "postgres://user:password@host".
 const ADDRESS_PASSWORD_RE = /\b([a-z][a-z0-9+.-]{1,20}:\/\/[^\s:/@]{1,64}:)([^\s@/]{3,})@/gi;
+// A token used as the user name of an address: "https://TOKEN@host/".
+const ADDRESS_USER_RE = new RegExp(`\\b([a-z][a-z0-9+.-]{1,20}:\\/\\/)([^\\s:/@]{${ADDRESS_USER_MIN},})@(?=[A-Za-z0-9])`, "gi");
 // A web address, to look inside its path and query.
 const ADDRESS_RE = /\b([a-z][a-z0-9+.-]{1,20}:\/\/[^\s/"'<>`]+)(\/[^\s"'<>`]*)/gi;
 // One unbroken run of letters and digits in it: a slug or a comment anchor
@@ -139,17 +165,61 @@ function looksLikeAPath(text) {
 // A sentence can end right after the string.
 const withoutClosingMarks = (value) => value.replace(/[.,;:)\]}]+$/, "");
 
+// How often a string changes between capitals, small letters and digits,
+// as a share of its length. Generated text changes at more than half of its
+// characters; words, camel-case names and folder names at far fewer.
+function changesOfKind(text) {
+  const kinds = [...text].map((char) => (/\d/.test(char) ? 0 : /[a-z]/.test(char) ? 1 : 2));
+  return kinds.filter((kind, index) => index > 0 && kind !== kinds[index - 1]).length / Math.max(1, text.length);
+}
+
+// Whether a string is base64 that reads as generated: the base64 letters
+// alone with a "+" or a "/" among them, long, and changing kind as random
+// text does. A path of folder names has slashes too, and none of that.
+function looksLikeBase64(text) {
+  if (!new RegExp(`^[A-Za-z0-9+/]{${BASE64_MIN},}={0,2}$`).test(text) || !/[+/]/.test(text)) return false;
+  const letters = text.replace(/[^A-Za-z0-9]/g, "");
+  return /\d/.test(letters) && /[a-z]/.test(letters) && /[A-Z]/.test(letters) && changesOfKind(letters) >= 0.45;
+}
+
 function secretAfterWord(value) {
   const text = withoutClosingMarks(value);
-  return text.length >= AFTER_WORD_MIN && !UUID_RE.test(text) && !DATE_TIME_RE.test(text) && !looksLikeAPath(text) && looksRandom(text) ? text : null;
+  if (text.length < AFTER_WORD_MIN || UUID_RE.test(text) || DATE_TIME_RE.test(text)) return null;
+  if (looksLikeBase64(text)) return text;
+  return !looksLikeAPath(text) && looksRandom(text) ? text : null;
+}
+
+// The part of a string standing before its telling word that is a
+// credential, or null. With the word after it and not before, a branch name
+// or a slug ("feature/export-2026-12 is the token.") is told from a key by
+// how it is written: a key mixes capitals, small letters and digits, or
+// changes between letters and digits again and again.
+function secretBeforeWord(value) {
+  const text = secretAfterWord(value);
+  if (!text || looksLikeBase64(text)) return text;
+  return mixesCasesAndDigits(text) || changesOfKind(text.replace(/[^A-Za-z0-9]/g, "")) >= 0.3 ? text : null;
+}
+
+// The part of a short string after a name and "is" that is a credential, or
+// null. A password is any run of letters with a digit; any other key this
+// short has to read as generated: digits with capitals and small letters,
+// or letters and digits changing again and again ("ab12cd34ef56").
+function saidSecret(name, value) {
+  const text = withoutClosingMarks(value);
+  if (UUID_RE.test(text) || DATE_TIME_RE.test(text) || looksLikeAPath(text)) return null;
+  if (PASSWORD_NAME_RE.test(name)) return text.length >= PASSWORD_MIN && /[A-Za-z]/.test(text) && /\d/.test(text) ? text : null;
+  if (text.length < SAID_MIN || (text.match(/\d/g) ?? []).length < 2 || !/[A-Za-z]/.test(text)) return null;
+  return mixesCasesAndDigits(text) || changesOfKind(text.replace(/[^A-Za-z0-9]/g, "")) >= 0.4 ? text : null;
 }
 
 // The part of a directly assigned value that is a credential, or null. A
 // password may hold any character and be short; any other credential is a
 // run of the characters keys are written in. A UUID given to such a name is
 // a key, not an id.
-function assignedSecret(name, value) {
-  if (value.includes("[REDACTED")) return null;
+function assignedSecret(name, given) {
+  if (given.includes("[REDACTED")) return null;
+  // The backslash of an escaped closing quote is not part of the value.
+  const value = given.replace(/\\+$/, "");
   if (PASSWORD_NAME_RE.test(name)) {
     const text = value.replace(/[.,;:]+$/, "");
     return text.length >= PASSWORD_MIN && /[A-Za-z]/.test(text) && /\d/.test(text) && !DATE_TIME_RE.test(text) && !looksLikeAPath(text) ? text : null;
@@ -185,6 +255,7 @@ export function gateSecretText(value) {
   };
   let out = text.replace(PRIVATE_KEY_BLOCK_RE, mark);
   out = out.replace(ADDRESS_PASSWORD_RE, (match, before, password) => (ALREADY_REDACTED_RE.test(password) ? match : `${before}${mark()}@`));
+  out = out.replace(ADDRESS_USER_RE, (match, scheme, user) => (looksRandom(user) || lettersLookRandom(user) ? `${scheme}${mark()}@` : match));
   out = out.replace(WEB_TOKEN_RE, mark);
   out = out.replace(AWS_KEY_ID_RE, mark);
   out = out.replace(VENDOR_KEY_RE, (match) => (vendorKey(match) ? mark() : match));
@@ -196,6 +267,14 @@ export function gateSecretText(value) {
   out = out.replace(AFTER_WORD_RE, (match, name, between, candidate) => {
     const secret = secretAfterWord(candidate);
     return secret ? `${name}${between}${mark()}${candidate.slice(secret.length)}` : match;
+  });
+  out = out.replace(SAID_RE, (match, name, between, candidate) => {
+    const secret = saidSecret(name, candidate);
+    return secret ? `${name}${between}${mark()}${candidate.slice(secret.length)}` : match;
+  });
+  out = out.replace(BEFORE_WORD_RE, (match, candidate, between) => {
+    const secret = secretBeforeWord(candidate);
+    return secret ? `${mark()}${candidate.slice(secret.length)}${between}` : match;
   });
   // The path and query of an address: a webhook's secret is a part of its
   // path. A commit id or a slug in an address is left alone.

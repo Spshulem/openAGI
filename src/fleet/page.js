@@ -1301,7 +1301,7 @@ textarea.reply{display:block;width:100%;min-height:76px;margin-top:10px;padding:
     function field(name) {
       return Object.prototype.hasOwnProperty.call(t, name) ? t[name] : (x && x[name]);
     }
-    readingLines(more, field('stallReview'));
+    readingLines(more, field('unverifiedSupervisorReading'));
     var w = field('watch');
     if (w && w.group) {
       var since = w.waitSince || w.since;
@@ -1440,8 +1440,9 @@ textarea.reply{display:block;width:100%;min-height:76px;margin-top:10px;padding:
     var top = blockers[0] || t.reason;
     // A session the Supervisor has read: its reading leads, and the fixed
     // rule's own label stays beside it.
-    if (t.stallReview) {
-      el('div', 'blocker', "Supervisor's reading: " + t.stallReview.inWords + (t.stallReview.line ? '. ' + clip(t.stallReview.line, 200) : ''), s);
+    var reading = t.unverifiedSupervisorReading;
+    if (reading) {
+      el('div', 'blocker', "Supervisor's reading: " + reading.inWords + (reading.line ? '. ' + clip(reading.line, 200) : ''), s);
       if (top) el('div', 'blocker dim', 'Fixed rule: ' + clip(top, 160), s);
     } else if (top) el('div', 'blocker ' + (STATE_TONE[t.state] || 'dim'), clip(top, 160), s);
 

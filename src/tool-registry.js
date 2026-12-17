@@ -21,7 +21,7 @@ import {
 import { evaluateOwnerIntentClarityWithDecisions } from "./fleet/decisions-gate.js";
 import { autoApproveCategoryForTool, isHardRedLineAction } from "./fleet/preferences.js";
 import { CHECKIN_JOB_ID, CHECKIN_JOB_NAME, isSupervisorCheckinJob } from "./fleet/checkin-compose.js";
-import { STALL_REVIEW_JOB_ID, STALL_REVIEW_JOB_NAME, isStallReviewJob, stallTurnToolOutput } from "./fleet/stall-review.js";
+import { STALL_REVIEW_JOB_ID, STALL_REVIEW_JOB_NAME, isStallReviewJob, reviewTurnToolOutput } from "./fleet/stall-review.js";
 import { OWNER_POLICY_CORRECTION_RE, OWNER_RULE_TAG, SUPERVISOR_SKILL_PREFIX, extractUnquotedProposalTail, isExplicitOwnerAssent, ownerAuthorsProcedure, stripQuotedProposalText } from "./owner-guidance.js";
 import { argsDigest } from "./pending-actions.js";
 import { applySessionReasoningEffort, describeSessionReasoningEffort, normalizeReasoningEffort } from "./session-reasoning-effort.js";
@@ -390,14 +390,16 @@ export class ToolRegistry {
       // Tool results are data: they can only ever taint the turn, never
       // write any other part of the server-built context.
       taintTurn(tool, context);
-      // The stalled-session review's turn is given every result through its
-      // stricter secret gate; any other turn is given it as it is.
-      return { ok: true, result: stallTurnToolOutput(result, context) };
+      // A Supervisor review's turn (the check-in's, the stalled-session
+      // review's) is given every result without the stalled-session
+      // readings in it, and the stalled-session review's own turn through
+      // its stricter secret gate; any other turn is given it as it is.
+      return { ok: true, result: reviewTurnToolOutput(result, context) };
     } catch (error) {
       // An error's text (an MCP error.message, a fetch failure) can be
       // written by the far side as well.
       taintTurn(tool, context);
-      return { ok: false, error: stallTurnToolOutput(error?.message ?? String(error), context) };
+      return { ok: false, error: reviewTurnToolOutput(error?.message ?? String(error), context) };
     }
   }
 

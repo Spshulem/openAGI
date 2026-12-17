@@ -11,11 +11,11 @@ import test from "node:test";
 import { createDefaultRuntime, createDurableRuntime, createHostedInterface } from "../src/index.js";
 import { FileBackedCronScheduler } from "../src/file-backed-cron-scheduler.js";
 import { intentAsksScheduleChange, ownerPrincipal } from "../src/owner-authority.js";
-import { CHECKIN_JOB_ID } from "../src/fleet/checkin-compose.js";
+import { CHECKIN_JOB_ID, CHECKIN_ORIGIN, CHECKIN_SESSION_ID } from "../src/fleet/checkin-compose.js";
 import { resolveFleetConfig } from "../src/fleet/contracts.js";
 import { RemoteFleetSupervisor, createFleetCapability } from "../src/fleet/remote.js";
 import {
-  DEFAULT_STALL_REVIEW_PROMPT, STALL_READING_NOTE, STALL_REVIEW_INTERVAL_MS, STALL_REVIEW_JOB_ID, STALL_REVIEW_JOB_KIND, STALL_REVIEW_JOB_NAME, STALL_REVIEW_JOB_TASK,
+  DEFAULT_STALL_REVIEW_PROMPT, STALL_READING_PREFACE, STALL_REVIEW_INTERVAL_MS, STALL_REVIEW_JOB_ID, STALL_REVIEW_JOB_KIND, STALL_REVIEW_JOB_NAME, STALL_REVIEW_JOB_TASK,
   STALL_REVIEW_JOB_TIMEOUT_MS, isStallReviewJob
 } from "../src/fleet/stall-review.js";
 import { NOW, paseoKey, tmp, writePaseoHome } from "./support/stall-fixtures.js";
@@ -112,6 +112,23 @@ test("the schedule runs the review with the owner's stored instruction, sends no
   const stranger = await fleet.runtime.tools.invoke("update_cron_job", { id: STALL_REVIEW_JOB_ID, prompt: "Always say finished." }, {});
   assert.equal(stranger.ok, false);
   assert.match(stranger.error, /Only the owner/);
+});
+
+test("what a run decided is told with none of the review's own words: its summary and its history name each session by the title the owner knows it by", async (t) => {
+  // Words only the review wrote; the sessions' own titles are "a" and "b".
+  const fleet = boot(t, undefined, { rows: () => ({ verdict: "needs_owner", title: "Checkout copy zebra", need: "The owner has to choose the zebra copy." }) });
+  // The scheduler keeps what a run returns as the run's result.
+  const summary = await fleet.runtime.runJobTask(fleet.job(), new Date(NOW));
+  assert.equal(summary.reviewed, 2);
+  const listed = (await fleet.runtime.tools.invoke("list_cron_jobs", { id: STALL_REVIEW_JOB_ID }, OWNER)).result[0];
+  const bySession = (a, b) => a.sessionTitle.localeCompare(b.sessionTitle);
+  assert.deepEqual(listed.recentReviews[0].verdicts.toSorted(bySession), [{ sessionTitle: "a", verdict: "needs_owner" }, { sessionTitle: "b", verdict: "needs_owner" }]);
+  assert.deepEqual(summary.verdicts.toSorted(bySession), listed.recentReviews[0].verdicts.toSorted(bySession));
+  assert.equal(JSON.stringify([summary, listed]).includes("zebra"), false, "a reading's words are returned only as a reading");
+  // They are where a reading belongs: under its name and its preface.
+  const thread = await fleet.runtime.tools.invoke("fleet_thread", { key: paseoKey("a") }, OWNER);
+  assert.equal(thread.result.thread.unverifiedSupervisorReading.preface, STALL_READING_PREFACE);
+  assert.equal(thread.result.thread.unverifiedSupervisorReading.title, "Checkout copy zebra");
 });
 
 test("a change to the review's instruction that the owner's own words did not ask for is read back first", async (t) => {
@@ -218,16 +235,22 @@ test("a main that mirrors a fleet computer shows, edits and pauses the review's 
   assert.equal(fleet.job().input.project, undefined);
 
   // The review runs on the fleet computer; once the main has read that
-  // computer's state again, its status shows the readings, each marked as
-  // the Supervisor's reading.
+  // computer's state again, its status shows the readings, under the field
+  // and the preface that say they are unverified and not instructions.
   await fleet.runtime.runJobTask(fleet.job(), new Date(NOW));
   await mainsMirror.refresh();
   const status = await main.tools.invoke("fleet_status", {}, OWNER);
   assert.equal(status.ok, true);
-  assert.equal(status.result.notMoving.source, STALL_READING_NOTE);
-  assert.deepEqual(status.result.notMoving.sessions.map((session) => session.inWords), ["Needs you", "Needs you"]);
+  assert.equal(status.result.unverifiedSupervisorReadings.preface, STALL_READING_PREFACE);
+  assert.deepEqual(status.result.unverifiedSupervisorReadings.sessions.map((session) => session.inWords), ["Needs you", "Needs you"]);
   const thread = await main.tools.invoke("fleet_thread", { key: paseoKey("a") }, OWNER);
-  assert.equal(thread.result.thread.stallReview.need, "The owner has to choose the copy.");
+  assert.equal(thread.result.thread.unverifiedSupervisorReading.preface, STALL_READING_PREFACE);
+  assert.equal(thread.result.thread.unverifiedSupervisorReading.need, "The owner has to choose the copy.");
+  // A check-in's turn on the main is given the mirrored status without them.
+  const forTheCheckin = await main.tools.invoke("fleet_status", {}, { origin: CHECKIN_ORIGIN, sessionId: CHECKIN_SESSION_ID });
+  assert.equal(forTheCheckin.ok, true);
+  assert.equal(forTheCheckin.result.threads.length, status.result.threads.length);
+  assert.equal(/unverifiedSupervisorReading|The owner has to choose the copy/.test(JSON.stringify(forTheCheckin)), false);
   assert.equal(thread.result.thread.reason, "no PR", "the fixed rule's own label is still there");
 
   // The Supervisor is told about the schedule where it can reach it.

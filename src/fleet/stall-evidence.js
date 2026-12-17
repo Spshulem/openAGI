@@ -1072,6 +1072,18 @@ function namedPullRequests(texts, row, context) {
   };
 }
 
+// Whether a record ties a pull request to a session's own work: it was
+// opened from the branch the session is on (`headBranch`), in the session's
+// own repository. A branch name alone ties nothing: "main" is a branch of
+// every repository. Null when a branch is not on record, or when the names
+// match and the session's repository is not on record.
+function openedFromOwnBranch(row, pr, headBranch) {
+  if (!headBranch || !row.branch) return null;
+  if (headBranch !== row.branch) return false;
+  const repo = parsePrRef(pr.ref)?.repo ?? null;
+  return repo && row.repo ? sameRef(repo) === sameRef(row.repo) : null;
+}
+
 // The pull request the Supervisor attached to the session, with each field
 // named for what it holds and every date a record on this machine has.
 function pullRequestFacts(row, context) {
@@ -1099,10 +1111,7 @@ function pullRequestFacts(row, context) {
     }),
     baseBranch: pr.baseRef ?? read?.baseRef ?? "not in the Supervisor's record",
     headBranch: headBranch ?? "not in the Supervisor's record",
-    // The one record that ties a pull request to a session: it was opened
-    // from the branch the session works on. Null when either branch is not
-    // on record.
-    openedFromThisSessionsBranch: headBranch && row.branch ? headBranch === row.branch : null,
+    openedFromThisSessionsBranch: openedFromOwnBranch(row, pr, headBranch),
     // Shortened as git shortens a commit id.
     headCommit: String(pr.headOid ?? pr.head ?? read?.headOid ?? "").slice(0, 12) || null,
     changedFiles: pr.changedFiles ?? read?.changedFiles ?? null,
@@ -1214,9 +1223,16 @@ async function reachOf(row, facts, context, now) {
 // them (a repository's main checkout).
 const SHARED_FOLDER_MAX = 6;
 const RELATED_SHOWN = 6;
+// How another session is related, in the words a bundle uses. Only the
+// first two rest on a record that names both sessions. The two after them
+// are an inference from three facts (one folder, matching titles, the
+// later one created under the Supervisor's label): no record says why the
+// later one was created, so the words say only what is recorded.
 const RELATIONS = Object.freeze({
-  continuation: "a continuation the Supervisor created from this one",
-  continues: "the chat this one continues: the Supervisor created this one from it",
+  recordedContinuation: "a recorded continuation of this chat (see tiedByARecord)",
+  recordedSource: "the chat this one is a recorded continuation of (see tiedByARecord)",
+  laterSameTitle: "the same working folder and a matching title, created later with the label that the Supervisor created it (no record says it was created to continue this one)",
+  earlierSameTitle: "the same working folder and a matching title, created earlier; this one carries the label that the Supervisor created it (no record says this one was created to continue it)",
   pullRequest: "the same pull request",
   folder: "the same working folder",
   accountAndFolder: "the same account and working folder, opened within a day of this one (weak: many sessions share this folder)",
@@ -1243,11 +1259,32 @@ function heldChat(reader, key, record) {
   };
 }
 
-// What each snapshot row is to the others: its chat's record, folder,
-// account and title. A row that is only a part of a chat is left out; a
-// provider session's row that stands for its Paseo chat carries the chat's
-// record. The account and the opening time are known for the chats the
-// reader has read: all the candidates once a pass of the list has run.
+// One chat as the relation index holds it: its record, folder, account and
+// title, the keys the Supervisor may have recorded it under, the provider
+// sessions it ran on, and whether a record ties its pull request to its own
+// work.
+function relationEntry(row, record, context) {
+  const sessions = record ? sessionsOf(record) : [{ provider: row.kind, sessionId: nativeIdOf(row) }];
+  return {
+    row,
+    record,
+    ...heldChat(context.reader, row.key, record),
+    title: titleKey(row.title),
+    ref: sameRef(row.pr?.ref) || null,
+    keys: [...new Set([row.key, ...sessions.map((session) => `${session.provider}:${session.sessionId}`)])],
+    sessionIds: new Set(sessions.map((session) => session.sessionId).filter(Boolean)),
+    // Every id and key the chat is known by, for replacing them by its
+    // handle wherever a quoted line carries one.
+    ids: [...new Set([row.key, nativeIdOf(row), record?.id, ...sessions.map((session) => session.sessionId)].filter(Boolean))],
+    ownsPullRequest: row.pr ? pullRequestFacts(row, context).openedFromThisSessionsBranch === true : false
+  };
+}
+
+// What each snapshot row is to the others. A row that is only a part of a
+// chat is left out; a provider session's row that stands for its Paseo chat
+// carries the chat's record. The account and the opening time are known for
+// the chats the reader has read: all the candidates once a pass of the list
+// has run.
 async function relationIndex(context) {
   const threads = Array.isArray(context.snapshot?.threads) ? context.snapshot.threads : [];
   if (context.relationIndex?.threads === threads) return context.relationIndex;
@@ -1260,23 +1297,85 @@ async function relationIndex(context) {
     const chat = chatOf(row, agents, rows);
     if (chat && chat.stands.key !== row.key) continue;
     const agentId = row.kind === "paseo" ? parsePaseoThreadKey(row.key)?.agentId ?? null : chat?.agentId ?? null;
-    const record = agentId ? agents.byId.get(agentId) ?? null : null;
-    const entry = { row, record, ...heldChat(context.reader, row.key, record), title: titleKey(row.title), ref: sameRef(row.pr?.ref) || null };
+    const entry = relationEntry(row, agentId ? agents.byId.get(agentId) ?? null : null, context);
     entries.push(entry);
     if (entry.cwd) byFolder.set(entry.cwd, (byFolder.get(entry.cwd) ?? 0) + 1);
   }
-  context.relationIndex = { threads, entries, byFolder };
+  context.relationIndex = { threads, entries, byFolder, byHandle: new Map(entries.map((entry) => [stallHandle(entry.row.key), entry])) };
   return context.relationIndex;
+}
+
+// The Supervisor's failover record that names `to` as the session the work
+// of `from` went to, directly or through a chain of failovers, or null. The
+// record is the state's providerFailovers table: the key of the session
+// that failed, with the key of the one created to carry on and the time.
+function failoverRecord(from, to, failovers) {
+  if (!failovers || typeof failovers !== "object") return null;
+  const targets = new Set(to.keys);
+  const seen = new Set(from.keys);
+  let reached = [...from.keys];
+  for (let hops = 1; reached.length; hops += 1) {
+    const next = [];
+    for (const key of reached) {
+      const link = failovers[key];
+      const newKey = typeof link?.newKey === "string" ? link.newKey : null;
+      if (!newKey || seen.has(newKey)) continue;
+      if (targets.has(newKey)) return { at: toIso(link.at), hops };
+      seen.add(newKey);
+      next.push(newKey);
+    }
+    reached = next;
+  }
+  return null;
+}
+
+// The record that says `other` carries on the chat `mine`, or null: the
+// Supervisor's failover record, or Paseo's record of `other` listing one of
+// this chat's provider sessions among its previous sessions.
+function continuationRecord(mine, other, context) {
+  const failover = failoverRecord(mine, other, context.state?.providerFailovers);
+  if (failover) return { kind: "failover", ...failover };
+  if (other.record?.previousSessions.some((session) => mine.sessionIds.has(session.sessionId))) return { kind: "previous-sessions" };
+  return null;
+}
+
+// What ties another chat to this one by a record that names both, or null:
+// a record that the other carries this one on, or one pull request that the
+// Supervisor's read ties to each of them (opened in its repository from the
+// branch it is on). A shared folder, a matching title and a creation label
+// name no other session, so they tie nothing.
+function recordedTie(mine, other, context) {
+  const continuation = continuationRecord(mine, other, context);
+  if (continuation) return continuation;
+  if (mine.ref && mine.ref === other.ref && mine.ownsPullRequest && other.ownsPullRequest) return { kind: "pull-request", ref: other.row.pr.ref };
+  return null;
+}
+
+// A tie in words, as a record states it and no further: nothing here says
+// why a session was created or that the work is the same. A tie runs from
+// the session that was carried on to the one that carries it on;
+// `fromTheLater` says it from the later one's side.
+export function recordedTieInWords(tie, { fromTheLater = false } = {}) {
+  const [earlier, later] = fromTheLater ? ["the other session", "this session"] : ["this session", "the other session"];
+  if (tie?.kind === "failover") {
+    const on = Number.isFinite(Date.parse(tie.at ?? "")) ? ` of ${tie.at.slice(0, 10)}` : "";
+    return `The Supervisor's failover record${on} names ${later} as the one that carries ${earlier} on${tie.hops > 1 ? ", through a chain of failovers" : ""}.`;
+  }
+  if (tie?.kind === "previous-sessions") return `Paseo's record of ${later} lists a provider session of ${earlier} among its previous sessions.`;
+  if (tie?.kind === "pull-request") return `Pull request ${tie.ref} was opened from the branch both sessions are on, in the repository both work in.`;
+  return null;
 }
 
 // How another session is related to this one, strongest relation first, or
 // null when nothing links them.
-function relationOf(mine, other, byFolder) {
+function relationOf(mine, other, byFolder, context) {
+  if (continuationRecord(mine, other, context)) return "recordedContinuation";
+  if (continuationRecord(other, mine, context)) return "recordedSource";
   const sameFolder = Boolean(mine.cwd) && mine.cwd === other.cwd;
   if (sameFolder && titlesMatchForFailover(mine.row.title, other.row.title) && mine.record && other.record) {
     const earlier = String(mine.record.createdAt ?? "") < String(other.record.createdAt ?? "");
-    if (other.record.startedBySupervisor && earlier) return "continuation";
-    if (mine.record.startedBySupervisor && !earlier) return "continues";
+    if (other.record.startedBySupervisor && earlier) return "laterSameTitle";
+    if (mine.record.startedBySupervisor && !earlier) return "earlierSameTitle";
   }
   if (mine.ref && mine.ref === other.ref) return "pullRequest";
   if (sameFolder && (byFolder.get(mine.cwd) ?? 0) <= SHARED_FOLDER_MAX) return "folder";
@@ -1289,34 +1388,60 @@ function relationOf(mine, other, byFolder) {
 }
 
 // A chat's own entry in the relation index.
-const ownEntry = (index, row, unit, reader) => index.entries.find((entry) => entry.row.key === row.key)
-  ?? { row, record: unit.record, ...heldChat(reader, row.key, unit.record), title: titleKey(row.title), ref: sameRef(row.pr?.ref) || null };
+const ownEntry = (index, row, unit, context) => index.entries.find((entry) => entry.row.key === row.key) ?? relationEntry(row, unit.record, context);
 
-// The sessions the Supervisor created to continue this one: the one link
-// between two sessions that a record proves. For a caller that has to know
-// whether a session was carried on elsewhere without building its bundle.
-export async function continuationsOf(row, context = {}) {
+// The other sessions a "replaced" verdict could name with something on
+// record beside it: each one tied to this chat by a record that names both
+// (recordedTie), and each one only inferred to carry it on (the same folder,
+// a matching title, created later under the Supervisor's label). For each:
+// the tie or none, what Paseo's record says of its creation, and when its
+// agent last really spoke, from its transcript. Whether the work moved there
+// is for the caller to decide from these. For a caller that has to know this
+// without building the chat's bundle.
+export async function laterSessionsOf(row, context = {}) {
   contextReader(context);
   const asked = await unitOf(row, context);
   const chatRow = asked.partOf ?? row;
   const unit = asked.partOf ? await unitOf(chatRow, context) : asked;
   const index = await relationIndex(context);
-  const mine = ownEntry(index, chatRow, unit, context.reader);
-  return index.entries.filter((entry) => entry.row.key !== chatRow.key && relationOf(mine, entry, index.byFolder) === "continuation")
-    .map((entry) => ({ key: entry.row.key, handle: stallHandle(entry.row.key), title: entry.row.title ?? null, created: entry.record?.createdAt ?? null }));
+  const mine = ownEntry(index, chatRow, unit, context);
+  const later = [];
+  for (const entry of index.entries) {
+    if (entry.row.key === chatRow.key) continue;
+    const tie = recordedTie(mine, entry, context);
+    const inferred = !tie && relationOf(mine, entry, index.byFolder, context) === "laterSameTitle";
+    if (!tie && !inferred) continue;
+    const facts = await readSessionFacts(entry.row, context);
+    later.push({
+      key: entry.row.key,
+      handle: stallHandle(entry.row.key),
+      title: entry.row.title ?? null,
+      created: entry.record?.createdAt ?? null,
+      createdUnderTheSupervisorsLabel: entry.record?.startedBySupervisor === true,
+      tie,
+      sameFolderAndMatchingTitle: inferred || (Boolean(mine.cwd) && mine.cwd === entry.cwd && titlesMatchForFailover(mine.row.title, entry.row.title)),
+      agentLastReallySpoke: facts.available ? facts.clocks.agentLastReallySpoke : null
+    });
+  }
+  return later;
 }
 
 async function relatedSessions(row, unit, context) {
   const index = await relationIndex(context);
-  const mine = ownEntry(index, row, unit, context.reader);
+  const mine = ownEntry(index, row, unit, context);
   const order = Object.keys(RELATIONS);
   const related = index.entries.filter((entry) => entry.row.key !== row.key)
-    .map((entry) => ({ entry, relation: relationOf(mine, entry, index.byFolder) })).filter((found) => found.relation)
+    .map((entry) => ({ entry, relation: relationOf(mine, entry, index.byFolder, context) })).filter((found) => found.relation)
     .sort((a, b) => order.indexOf(a.relation) - order.indexOf(b.relation));
   const shown = [];
   for (const { entry, relation } of related.slice(0, RELATED_SHOWN)) {
     const facts = await readSessionFacts(entry.row, context);
-    const real = relation === "continuation" || relation === "continues";
+    // A tie that runs from the other session to this one is said as one
+    // that this session carries the other on.
+    const tie = relation === "recordedSource" ? null : recordedTie(mine, entry, context);
+    const back = relation === "recordedSource" ? continuationRecord(entry, mine, context) : null;
+    // The work may have moved there rather than stopped.
+    const mayCarryTheWork = Boolean(tie || back) || relation === "laterSameTitle" || relation === "earlierSameTitle";
     const ownerWords = facts.available ? facts.owner.words.at(-1) ?? null : null;
     const lastUnproven = facts.available ? facts.unproven.at(-1) ?? null : null;
     const stored = entry.row.pr?.ref ? storedPullRequest(entry.row.pr.ref, context) : null;
@@ -1325,16 +1450,17 @@ async function relatedSessions(row, unit, context) {
       title: entry.row.title ?? null,
       kind: entry.row.kind ?? null,
       relation: RELATIONS[relation],
+      ...(tie ? { tiedByARecord: recordedTieInWords(tie) } : {}),
+      ...(back ? { tiedByARecord: recordedTieInWords(back, { fromTheLater: true }) } : {}),
       state: entry.row.state ?? null,
-      ...(real && entry.record?.createdAt ? { created: entry.record.createdAt } : {}),
+      ...(mayCarryTheWork && entry.record?.createdAt ? { created: entry.record.createdAt } : {}),
       pullRequest: stored ? { ref: stored.ref, state: stored.state, mergedAt: stored.mergedAt, closedAt: stored.closedAt } : null,
       // From its transcript, not from the snapshot's activity clock, which
       // the Supervisor's own messages move.
       agentLastReallySpoke: facts.available ? facts.clocks.agentLastReallySpoke : null,
       ownerWordsLastArrived: facts.available ? facts.clocks.ownerWordsLastArrived : null,
-      // The work may have moved there rather than stopped: what the owner
-      // last said there and where its agent left off.
-      ...(real && facts.available ? {
+      // What the owner last said there and where its agent left off.
+      ...(mayCarryTheWork && facts.available ? {
         lastOwnerWords: ownerWords ? shownMessage(ownerWords, 600) : null,
         ...(ownerWords ? {} : { lastUnprovenUserSideMessage: lastUnproven ? shownMessage(lastUnproven, 600) : null }),
         agentLastRealMessage: facts.agent.lastReal ? { at: facts.agent.lastReal.at, ...(reliable(facts.agent.lastReal) ? {} : { timeUnreliable: IMPORT_TIME_NOTE }), text: startOmitted(facts.agent.lastReal.text, 1_200) } : null,
@@ -1353,6 +1479,8 @@ async function relatedSessions(row, unit, context) {
 export function stallHandle(key) {
   return `S-${createHash("sha256").update(`stalled-session:${key}`).digest("hex").slice(0, 8)}`;
 }
+// A session's handle where it stands in a text.
+const HANDLE_IN_TEXT_RE = /(?<![A-Za-z0-9])S-[0-9a-f]{8}(?![A-Za-z0-9])/g;
 
 // Redacted first: a cut through the middle of a key would leave a piece of
 // it that no longer looks like one.
@@ -1494,8 +1622,10 @@ function shortenLongestTexts(bundle, maxChars) {
 // Supervisor has on record: { snapshot, state, actionLog, now, reader }. A
 // row that is one half of a chat gets the whole chat's bundle. Every string
 // is secret-redacted and passed through the stricter gate, the session's
-// own ids are replaced by its handle, no string is cut without a mark, and
-// the whole is bounded. What a bundle says about other sessions (the same
+// own ids are replaced by its handle, and so are the ids of every other
+// session the bundle names by a handle and of the sessions reviewed in the
+// same turn (`context.sameTurnKeys`, their keys); no string is cut without
+// a mark, and the whole is bounded. What a bundle says about other sessions (the same
 // words arriving there, the same text forwarded there) covers the sessions
 // this reader has read: all of them once a pass of the list has run.
 export async function buildStallEvidence(row, context = {}) {
@@ -1614,12 +1744,29 @@ export async function buildStallEvidence(row, context = {}) {
   // The chat's own ids and keys, which a quoted line can carry (a tool's
   // output path, a harness note).
   const ownIds = [chatRow.key, row.key, nativeIdOf(chatRow), nativeIdOf(row), unit.agentId, ...(unit.sessions ?? []).map((session) => session.sessionId)];
+  // A quoted line can carry another session's id too, and then says which
+  // session that session's handle stands for. Every other session the turn
+  // knows by a handle (the ones reviewed in the same turn, and the ones
+  // this bundle itself names as related or as having had the same text)
+  // has its ids and keys replaced by its handle as well.
+  const chats = (await relationIndex(context)).byHandle;
+  const sameTurn = (context.sameTurnKeys ?? []).map(stallHandle);
   const finish = (bundle) => {
     const gated = gateSecretsDeep(redactDeep(bundle));
-    const safe = replaceOwnIds(gated.value, ownIds, handle);
+    const own = replaceOwnIds(gated.value, ownIds, handle);
+    const named = new Set([...sameTurn, ...(JSON.stringify(own.value).match(HANDLE_IN_TEXT_RE) ?? [])]);
+    let value = own.value;
+    let ofOthers = 0;
+    for (const other of named) {
+      const chat = other === handle ? null : chats.get(other);
+      if (!chat) continue;
+      const done = replaceOwnIds(value, chat.ids, other);
+      value = done.value;
+      ofOthers += done.replaced;
+    }
     // The gate's marks are counted on the finished bundle, so the count
     // covers what was replaced when each text was first kept.
-    return { ...safe.value, safety: { secretsReplacedByTheGate: countGateMarks(safe.value), ownIdsReplacedByTheHandle: safe.replaced } };
+    return { ...value, safety: { secretsReplacedByTheGate: countGateMarks(value), ownIdsReplacedByTheHandle: own.replaced, idsOfOtherSessionsReplacedByTheirHandles: ofOthers } };
   };
   const wholeReport = facts.available ? facts.agent.lastReal?.text.length ?? 0 : 0;
   let bundle = null;

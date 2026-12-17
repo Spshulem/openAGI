@@ -41,16 +41,27 @@ const FAILURE_KEPT_MS = 14 * 24 * 60 * 60_000;
 const isObject = (value) => Boolean(value) && typeof value === "object" && !Array.isArray(value);
 const isoOrNull = (value) => (typeof value === "string" && Number.isFinite(Date.parse(value)) ? value : null);
 
+const TIE_KINDS = Object.freeze(["failover", "previous-sessions", "pull-request"]);
+
 // The record code read that backs a "finished" or "replaced" verdict: the
-// session's own pull request, merged, or a continuation the Supervisor
-// created. A pull request closed without a merge backs nothing.
+// session's own pull request, merged; or what shows the work moved to
+// another session (the record that ties the two, and when each agent last
+// spoke). A pull request closed without a merge backs nothing, and neither
+// does anything of another shape.
 function normalizeRecord(raw) {
   if (!isObject(raw)) return null;
   if (raw.kind === "pull-request" && typeof raw.ref === "string" && raw.state === "MERGED") {
     return { kind: "pull-request", ref: raw.ref.slice(0, 200), state: raw.state, at: isoOrNull(raw.at), readAt: isoOrNull(raw.readAt) };
   }
-  if (raw.kind === "continuation") {
-    return { kind: "continuation", title: typeof raw.title === "string" ? raw.title.slice(0, 300) : null, created: isoOrNull(raw.created) };
+  if (raw.kind === "work-moved" && isObject(raw.tie) && TIE_KINDS.includes(raw.tie.kind) && isoOrNull(raw.otherSpokeAt)) {
+    const tie = { kind: raw.tie.kind };
+    if (tie.kind === "failover") Object.assign(tie, { at: isoOrNull(raw.tie.at), hops: Number(raw.tie.hops) > 1 ? Math.round(Number(raw.tie.hops)) : 1 });
+    // A pull request tie names the pull request, as a reference and nothing else.
+    if (tie.kind === "pull-request") {
+      if (typeof raw.tie.ref !== "string" || !/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+#\d+$/.test(raw.tie.ref)) return null;
+      tie.ref = raw.tie.ref;
+    }
+    return { kind: "work-moved", tie, otherSpokeAt: raw.otherSpokeAt, lastSpokeHereAt: isoOrNull(raw.lastSpokeHereAt), lastRequestAt: isoOrNull(raw.lastRequestAt) };
   }
   return null;
 }

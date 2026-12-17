@@ -388,6 +388,11 @@ const isAutomaticAnswer = (action) => /auto-slice/i.test(`${action?.playbook ?? 
 // Supervisor chat turn, a standing rule).
 const givenBy = (action) => action?.answeredBy ?? action?.actor?.by ?? action?.by ?? null;
 
+// A relayed answer the action log does not reach counts as the owner's own
+// specific words only when it is longer than this many words.
+const SPECIFIC_ANSWER_OVER_WORDS = 3;
+const wordsIn = (text) => (String(text ?? "").match(/[\p{L}\p{N}]+(?:['’-][\p{L}\p{N}]+)*/gu) ?? []).length;
+
 // The logged send that put this message into the session: its journaled
 // hash is the hash of the message as delivered.
 function loggedSend(message, actions) {
@@ -509,6 +514,12 @@ export function labelUserMessage(message, evidence = {}) {
       // ("yes", "continue", "keep going") cannot be told from one it gave.
       if (AFFIRMATIVE_ANSWERS.has(String(marks.relay.answer ?? "").trim().toLowerCase())) {
         return unproven(SENDER.ANSWER_RELAY, `Relayed as the owner's answer, and the answer ("${marks.relay.answer}") is one the Supervisor's automatic answering also gives. No record says which this was: ${logGap}.`);
+      }
+      // Nor can an answer of a few words that is not on that list ("Keep
+      // going!", "yes please", "sure"): it names no work, and any automatic
+      // answer could be worded so.
+      if (wordsIn(marks.relay.answer) <= SPECIFIC_ANSWER_OVER_WORDS) {
+        return unproven(SENDER.ANSWER_RELAY, `Relayed as the owner's answer, and the answer ("${marks.relay.answer}") is ${SPECIFIC_ANSWER_OVER_WORDS} words or fewer: too short to say what work it asks for or to tell it from an automatic answer. No record says who gave it: ${logGap}.`);
       }
       return routed(`Relayed by the Supervisor as the owner's answer, and its words are not an answer the Supervisor's automatic answering gives. No record confirms who gave it: ${logGap}.`);
     }

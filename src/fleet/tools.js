@@ -34,7 +34,7 @@ import {
 } from "./coordinator.js";
 import { ACTIVE_WORK_TOOL_NAMES, registerActiveWorkTools } from "./active-work.js";
 import { CHECKIN_SUBMIT_TOOL } from "./checkin-compose.js";
-import { STALL_SUBMIT_TOOL, compactStallReview, notMovingList } from "./stall-review.js";
+import { STALL_READINGS_FIELD, STALL_READING_FIELD, STALL_SUBMIT_TOOL, compactStallReview, notMovingList } from "./stall-review.js";
 import { buildCanonicalPortfolio } from "./portfolio.js";
 import { CHARTER_CADENCES, CHARTER_MODES, extractCharterInput } from "./project-charters.js";
 import { AGENT_LOCATIONS, AUTO_APPROVE_CATEGORIES, AUTO_APPROVE_CATEGORY_MODES, CHECKIN_COMPOSERS, CHECKIN_COMPOSER_REASONS, STALL_REVIEW_MODES } from "./preferences.js";
@@ -174,9 +174,9 @@ function compactRow(row) {
     pr: row.pr ? { ref: row.pr.ref ?? null, state: row.pr.state ?? null, ci: row.pr.ci?.state ?? null } : null,
     lastActivityAt: row.lastActivityAt ?? null,
     // The Supervisor's reading of a session that is not moving, as one
-    // short marked text; `reason` above stays the fixed rule's own.
-    // fleet_thread has the reading whole.
-    ...(row.stallReview ? { stallReview: compactStallReview(row.stallReview) } : {}),
+    // short text code wrote whole (the verdict in words); `reason` above
+    // stays the fixed rule's own. fleet_thread has the reading whole.
+    ...(row[STALL_READING_FIELD] ? { [STALL_READING_FIELD]: compactStallReview(row[STALL_READING_FIELD]) } : {}),
     // A permission card on screen: only its button labels (a fixed set the
     // driver matches exactly) and stateId; the card's text is fleet_screen's.
     ...(Array.isArray(row.prompt?.buttons) ? { prompt: { buttons: row.prompt.buttons.map((label) => clip(label, 40)).slice(0, 6), stateId: clip(row.prompt.stateId, 16) } } : {})
@@ -211,9 +211,10 @@ function statusFrom(state, now, { midScan = false, supervisor = null } = {}) {
     byHealth,
     // Sessions that have stopped moving, as the Supervisor read them: what
     // needs the owner first, from every session, not only the rows below.
-    // It is short and stands before the long lists, because a model is
-    // given only the first part of this result.
-    ...(notMoving ? { notMoving } : {}),
+    // It is data a model wrote from other agents' text, under a name and a
+    // preface that say so. It is short and stands before the long lists,
+    // because a model is given only the first part of this result.
+    ...(notMoving ? { [STALL_READINGS_FIELD]: notMoving } : {}),
     questions: (state.questions ?? [])
       .filter((q) => q?.needsYou !== false && q?.kind !== "completed")
       .map((q) => ({

@@ -131,6 +131,78 @@ test("a long generated string standing alone is replaced, in a sentence, in a we
   assert.equal(gateSecretText(`wallet 0x${hex} holds the funds`).text, `wallet ${SECRET_GATE_MARK} holds the funds`);
 });
 
+test("a credential inside JSON whose quotes are escaped is replaced, as it stands where JSON is quoted inside a JSON string", () => {
+  // A tool's output kept as a string: every quote has a backslash before it.
+  const q = "\\\"";
+  const password = `hunter${random(6)}`;
+  assert.equal(gateSecretText(`{${q}user${q}:${q}deploy${q},${q}password${q}:${q}${password}${q}}`).text, `{${q}user${q}:${q}deploy${q},${q}password${q}:${q}${SECRET_GATE_MARK}${q}}`);
+  assert.equal(gateSecretText(`{${q}token${q}:${q}${random(36)}${q},${q}title${q}:${q}Fix the form${q}}`).text, `{${q}token${q}:${q}${SECRET_GATE_MARK}${q},${q}title${q}:${q}Fix the form${q}}`);
+  assert.equal(gateSecretText(`{${q}client_secret${q}: ${q}${random(12)}${q}}`).text, `{${q}client_secret${q}: ${q}${SECRET_GATE_MARK}${q}}`);
+  // The same JSON with nothing secret in it is left as it is.
+  for (const text of [
+    `{${q}title${q}:${q}Fix the signup form${q},${q}state${q}:${q}idle-no-pr${q}}`,
+    `{${q}key${q}:${q}paseo:srv_test.signup${q},${q}tokenCount${q}:${q}12345678${q}}`,
+    `{${q}password_changed${q}:${q}2026-12-17T05:40:00.000Z${q},${q}secretsFile${q}:${q}./config/secrets.example.json${q}}`
+  ]) assert.deepEqual(gateSecretText(text), { text, replaced: 0 }, text);
+});
+
+test("a token used as the user name of an address is replaced, and a person's or a program's user name is not", () => {
+  for (const length of [16, 36]) {
+    const gated = gateSecretText(`git clone https://${random(length)}@github.com/acme/app.git and build it`);
+    assert.deepEqual(gated, { text: `git clone https://${SECRET_GATE_MARK}@github.com/acme/app.git and build it`, replaced: 1 }, String(length));
+  }
+  for (const text of [
+    "git clone https://github.com/acme/app.git",
+    "ssh://git@github.com/acme/app.git and https://deploy-bot@host.example/x",
+    "https://x-access-token@github.com/acme/app.git",
+    "https://first.last2026@example.com/inbox is the old address"
+  ]) assert.deepEqual(gateSecretText(text), { text, replaced: 0 }, text);
+});
+
+test("base64 with a plus or a slash in it is replaced after a telling word, where a path of folder names is not", () => {
+  const base64 = `${random(11)}/${random(9)}+${random(14)}/${random(6)}`;
+  assert.equal(gateSecretText(`secret: ${base64}`).text, `secret: ${SECRET_GATE_MARK}`);
+  assert.equal(gateSecretText(`the signing key is ${base64}== for now`).text, `the signing key is ${SECRET_GATE_MARK} for now`);
+  for (const text of [
+    "the key file is in Users/owner/Documents/Codex/outputs2026/Imported",
+    "the secret is in src/fleet/stall-secret-gate.js on line 120",
+    "token docs: Guides/Security/RotationPolicy2026/Overview/Index"
+  ]) assert.deepEqual(gateSecretText(text), { text, replaced: 0 }, text);
+});
+
+test("a key shorter than twenty characters is replaced right after 'the api key is' or 'token is'; a word, a version or a name there is not", () => {
+  assert.equal(gateSecretText(`the api key is ${random(14)} for staging`).text, `the api key is ${SECRET_GATE_MARK} for staging`);
+  assert.equal(gateSecretText(`token is: ${random(12)}.`).text, `token is: ${SECRET_GATE_MARK}.`);
+  assert.equal(gateSecretText(`the password is hunter${random(3)}`).text, `the password is ${SECRET_GATE_MARK}`);
+  for (const text of [
+    "the token is expired and the key is important",
+    "the key is claude-fable-5-2 and the token is v1.2.3-beta.4",
+    "the cache key is pr-1234-head",
+    "the password is hunter2",
+    "the token is 2026-12-17T05:40:00Z old",
+    "the secret is out2026 now",
+    "the api key is missing2x from the config"
+  ]) assert.deepEqual(gateSecretText(text), { text, replaced: 0 }, text);
+});
+
+test("a key standing directly before its telling word is replaced; a branch, a commit or a name before such a word is not", () => {
+  assert.equal(gateSecretText(`${random(21)} is the api key for staging`).text, `${SECRET_GATE_MARK} is the api key for staging`);
+  assert.equal(gateSecretText(`use ${random(21)} (token) when you call it`).text, `use ${SECRET_GATE_MARK} (token) when you call it`);
+  assert.equal(gateSecretText(`${random(24)} as the new password`).text, `${SECRET_GATE_MARK} as the new password`);
+  assert.equal(gateSecretText(`It is ${random(22)} is my secret.`).replaced, 1);
+  const commit = "0a1b2c3d4e5f60718293a4b5c6d7e8f901234567";
+  for (const text of [
+    `commit ${commit} is the key change`,
+    `commit ${commit} is the key to the fix`,
+    "feature/billing-export-2026-12 is the token branch",
+    "feature/billing-export-2026-12 is the token.",
+    "release-2026-12-17-hotfix-3 is the token for the build",
+    `${random(21)} is the key change`,
+    "AccessTokenFromRequest2Handler (token) parses it",
+    "OPENAGI_SUPERVISOR_STALL_REVIEW is the token for it"
+  ]) assert.deepEqual(gateSecretText(text), { text, replaced: 0 }, text);
+});
+
 test("two shapes are left alone on purpose, because nothing in the shape tells them from ordinary text", () => {
   // Every git commit id is 40 hex characters.
   const commit = "0a1b2c3d4e5f60718293a4b5c6d7e8f901234567";

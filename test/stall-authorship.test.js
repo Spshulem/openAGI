@@ -290,6 +290,27 @@ test("a relay the action log does not reach is not called the owner's when its a
   assert.doesNotMatch(stampedSpecific.basis, /shows no automatic answer/);
 });
 
+test("a relay the action log does not reach whose answer is three words or fewer is not called the owner's, whatever the words: it names no work", () => {
+  const before = (answer) => labelUserMessage({ ...message(`[OpenAGI supervisor] Owner answer: ${answer}. Continue with that.`), at: "2026-12-10T10:00:00.000Z" }, { logStartsAt: LOG_STARTS, actions: [] });
+  // None of these is on the list of answers the automatic answering gives.
+  for (const answer of ["Keep going!", "yes please", "sure", "ok, do it", "go ahead then", "Option B"]) {
+    const short = before(answer);
+    assert.deepEqual([short.author, short.sender], [AUTHOR.UNPROVEN, SENDER.ANSWER_RELAY], answer);
+    assert.match(short.why, /is 3 words or fewer: too short to say what work it asks for or to tell it from an automatic answer\. No record says who gave it: the action log here starts 2026-12-15T01:29:37\.000Z, after this message\./, answer);
+    // It may still be the owner's: the session goes to the second group,
+    // not off the list.
+    assert.deepEqual([isOwnersWish(short), mayBeTheOwners(short)], [false, true], answer);
+  }
+  // Four words or more that name the work are the owner's words as delivered.
+  for (const answer of ["use the staging bucket", "merge it after the tests pass", "don't ship the importer yet"]) {
+    const specific = before(answer);
+    assert.equal(specific.author, AUTHOR.ROUTED, answer);
+    assert.equal(specific.facts.noRecordConfirmsWhoGaveIt, true, answer);
+  }
+  // Where the action log reaches, the log settles it, however short the answer.
+  assert.equal(label("[OpenAGI supervisor] Owner answer: sure. Continue with that.").author, AUTHOR.ROUTED);
+});
+
 test("words behind the Supervisor's bare label are the Supervisor's only when they are one of its stock messages", () => {
   // Each opens as a playbook or a message the Supervisor's code writes.
   for (const stock of [
