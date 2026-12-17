@@ -53,6 +53,16 @@ test("routine CI failure and transient-error recovery are not owner decisions; h
   assert.equal(isRoutineRecovery(q("completed")), false);
 });
 
+test("a prose test-fix question remains in Needs You until an authorized slice answer is available", () => {
+  const ask = q("agent-ask", {
+    title: "Should I fix the failing tests?",
+    body: "The test suite is failing and I need your direction before changing it.",
+    options: ["yes", "no"]
+  });
+  assert.equal(isRoutineRecovery(ask), false);
+  assert.equal(needsOwnerDecision(ask), true);
+});
+
 test("hold scopes: a chat's finished notices and errors, and the send-failure report", () => {
   assert.equal(noticeHoldScope({ kind: "completed", threadKey: "paseo:s.a" }), "completed:paseo:s.a");
   assert.equal(noticeHoldScope({ kind: "session-error", threadKey: "paseo:s.a" }), "session-error:paseo:s.a");

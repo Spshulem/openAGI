@@ -115,7 +115,7 @@ export class SourceHealth {
 // The view for the state route, the portfolio and every UI. staleAfterMs:
 // how old a "live" source's last success may be before it reads stale (the
 // scan stopped, or the source was not asked).
-export function buildFreshness(health, { now = Date.now(), lastTickAt = null, scanIntervalMs = 60_000, enabled = true, running = false } = {}) {
+export function buildFreshness(health, { now = Date.now(), lastTickAt = null, scanIntervalMs = 60_000, enabled = true, running = false, freshSources = null } = {}) {
   const staleAfterMs = Math.max(3 * scanIntervalMs, 5 * 60_000);
   const tickMs = toMs(lastTickAt);
   const sources = [];
@@ -129,8 +129,16 @@ export function buildFreshness(health, { now = Date.now(), lastTickAt = null, sc
     // finish after that timestamp, so a successful live source must inherit
     // the completed scan's evidence time or the UI immediately re-ages it as
     // stale even though the scan just finished.
-    const evidenceMs = status === "live" && !running && tickMs !== null && (successMs === null || tickMs >= successMs)
-      ? tickMs : successMs;
+    const sourceLagMs = successMs !== null && tickMs !== null ? tickMs - successMs : 0;
+    // A completed scan may finish long after a source answered. Rebase that
+    // source's evidence only when the scan lag itself exceeds the source's
+    // freshness window; ordinary cached reads must keep aging from the last
+    // real source answer.
+    const rebaseToCompletedScan = status === "live" && !running && tickMs !== null
+      && (!freshSources || freshSources.has(id))
+      && !Number.isFinite(entry.staleAfterMs)
+      && successMs !== null && tickMs >= successMs && sourceLagMs > limit;
+    const evidenceMs = rebaseToCompletedScan ? tickMs : successMs;
     if (status === "live" && !running && (evidenceMs === null || now - evidenceMs > limit)) {
       status = "stale";
       reason = FRESHNESS_REASONS.SCAN_STALE;

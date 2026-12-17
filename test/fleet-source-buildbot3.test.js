@@ -22,6 +22,15 @@ function config(overrides = {}) {
   });
 }
 
+test("resolveFleetConfig skips empty higher-priority load-balancer credentials", () => {
+  const resolved = resolveFleetConfig({
+    CODEX_LB_API_KEY: "  ",
+    OPENAI_API_KEY: "",
+    ANTHROPIC_AUTH_TOKEN: "private-pool-key"
+  }, { home: "/home/fixture" });
+  assert.equal(resolved.lbApiKey, "private-pool-key");
+});
+
 // Captured from one real read-only probe of BuildBot3 on 2026-09-26 08:30Z.
 // Long wrapper command lines are cut at 200 chars and the gate history is
 // trimmed to two entries; everything else is verbatim.

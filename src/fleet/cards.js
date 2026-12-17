@@ -385,6 +385,9 @@ const OWNER_RECOVERY_GATE_RE = /\b(?:credentials?|password|api[- ]?key|secret|to
 
 function hasAutomaticRecoveryPath(question) {
   if (!question) return false;
+  if (question.meta?.autoRecoveryExhausted === true || question.meta?.autoRecoveryExhausted === "true") return false;
+  const attempts = Number(question.meta?.autoRecoveryAttempts);
+  if (Number.isFinite(attempts) && attempts >= 2) return false;
   if (question.meta?.recoveryOwner === "supervisor"
     || question.meta?.fallbackAvailable === true
     || question.meta?.autoResume === true
@@ -399,6 +402,14 @@ function isAgentOwnedRecovery(question, { kind = question?.kind ?? null } = {}) 
     || question.meta?.ownerBlocker || question.ownerBlocker || isFailoverHold(question)) return false;
   const text = [question.title, question.body, question.askContext, question.originalMessage].filter(Boolean).join("\n");
   if (!text) return false;
+  // A prose agent question is still an owner question. Automatic routine
+  // slices answer only structured agent options after the preference gate has
+  // accepted them; text that merely mentions fixing tests must not disappear
+  // from Needs You when the slice is set to "ask" or the Supervisor is not in
+  // auto mode.
+  if (question.kind === "agent-ask"
+    && !question.meta?.errorKind
+    && /\b(?:test(?:s|ing)?|lint(?:ing)?|typecheck|tsc|ci|checks?|build)\b/i.test(text)) return false;
   // A provider-auth card with a recorded alternate model/provider/speed path
   // is recoverable by the Supervisor. A card without that metadata remains a
   // real sign-in or credential blocker and stays visible below.

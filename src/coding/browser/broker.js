@@ -272,6 +272,7 @@ export class BrowserSessionBroker {
       profileKind,
       profileId: profileId ?? null,
       userDataDir,
+      ephemeralUserDataDir: profileKind === "ephemeral_qa",
       engineKind: page.engineKind ?? engine,
       controlMode: "agent_control",
       lease: null,
@@ -738,7 +739,7 @@ export class BrowserSessionBroker {
       session.lease = null;
     }
     try { await session.page.close?.(); } catch { /* ignore */ }
-    if (session.profileKind === "ephemeral_qa") {
+    if (session.ephemeralUserDataDir || session.profileKind === "ephemeral_qa") {
       this.vault.wipeEphemeralDir(session.sessionId);
     }
 

@@ -1619,6 +1619,7 @@ export class FleetSupervisor {
     this.running = null;
     this.lastTickAt = null;
     this.lastError = null;
+    this.lastFreshSources = new Set();
     this.lastThreads = new Map();
     this.knownThreads = new Map();
     this.allDiscoveredThreads = new Map();
@@ -1719,6 +1720,11 @@ export class FleetSupervisor {
     // devices:supervisor:main. Cache their normalized messages by lastSeq so
     // every fleet tick can reconcile them without rereading unchanged logs.
     this._codingOwnerMessagesCache = new Map();
+    // Active Work inventory can take minutes across the imported fleet. Keep
+    // it serialized, but do not make the live fleet scan wait for it: the
+    // snapshot and its freshness are useful while the follow-through pass is
+    // still catching up.
+    this._activeWorkScanPromise = null;
   }
 
   now() {
@@ -4196,7 +4202,7 @@ export class FleetSupervisor {
     const store = this._store;
     const snapshot = store?.snapshot ?? null;
     const freshness = buildFreshness(store?.state?.sourceHealth, {
-      now, lastTickAt: snapshot?.at, scanIntervalMs: this.scanIntervalMs, enabled: Boolean(this.config.enabled), running: Boolean(this.running)
+      now, lastTickAt: snapshot?.at, scanIntervalMs: this.scanIntervalMs, enabled: Boolean(this.config.enabled), running: Boolean(this.running), freshSources: this.lastFreshSources
     });
     const questions = store?.activityQuestions(now).filter((question) => {
       if (this.awaitingReview.has(question.id) || isQuestionSnoozed(question, now)) return false;
@@ -4576,7 +4582,7 @@ Command preview: ${card.command ?? "(not supplied)"}`,
     try { this.loadLastPrReads(); } catch { /* an unknown read time reads "not rechecked" */ }
     const freshness = part("freshness", () => {
       if (this.config.enabled) this.noteModelHealth({ fromRead: true });
-      return buildFreshness(store.sourceHealthState(), { now: this.now(), lastTickAt: lastTickIso, scanIntervalMs: this.scanIntervalMs, enabled: Boolean(this.config.enabled), running: Boolean(this.running) });
+      return buildFreshness(store.sourceHealthState(), { now: this.now(), lastTickAt: lastTickIso, scanIntervalMs: this.scanIntervalMs, enabled: Boolean(this.config.enabled), running: Boolean(this.running), freshSources: this.lastFreshSources });
     }, null);
     // Per card: GitHub paused for everyone, or this card's own PR left
     // unread by a partial read. asOf is that PR's own last read.
@@ -10552,6 +10558,18 @@ Command preview: ${card.command ?? "(not supplied)"}`,
     return threads;
   }
 
+  _backgroundIndexCards() {
+    try {
+      const questions = this.store.openQuestions()
+        .map((question) => this.questionForOwner(question))
+        .filter(Boolean);
+      if (!questions.length) return [];
+      return this.ownerDecisionDeck(questions, this.store.snapshot)?.cards ?? [];
+    } catch {
+      return [];
+    }
+  }
+
   _refreshSessionIndexBackground() {
     if (this._indexingPromise || this.stops > 0 && !this.timer) return null;
     this._indexingPromise = (async () => {
@@ -10565,7 +10583,7 @@ Command preview: ${card.command ?? "(not supplied)"}`,
         await new Promise((resolve) => setImmediate(resolve));
         const state = {
           snapshot: this.store?.snapshot ?? null,
-          cards: this.store?.state?.cards ?? []
+          cards: this._backgroundIndexCards()
         };
         const threads = this._collectIndexThreads(state);
         await this.sessionIndex.indexThreads(threads, {
@@ -11248,7 +11266,7 @@ Command preview: ${card.command ?? "(not supplied)"}`,
     // The same freshness the state shows: a portfolio read from old
     // evidence says so (no model or API call; cached state only).
     try {
-      portfolio.freshness = buildFreshness(this.store.sourceHealthState(), { now: this.now(), lastTickAt: this.lastTickAt ?? snap?.at ?? null, scanIntervalMs: this.scanIntervalMs, enabled: Boolean(this.config.enabled), running: Boolean(this.running) });
+      portfolio.freshness = buildFreshness(this.store.sourceHealthState(), { now: this.now(), lastTickAt: this.lastTickAt ?? snap?.at ?? null, scanIntervalMs: this.scanIntervalMs, enabled: Boolean(this.config.enabled), running: Boolean(this.running), freshSources: this.lastFreshSources });
     } catch { portfolio.freshness = null; }
     return portfolio;
   }
@@ -13005,20 +13023,29 @@ Command preview: ${card.command ?? "(not supplied)"}`,
   }
 
   async scanActiveWork(options = {}) {
-    const beforeDone = new Set(
-      (this.activeWork.getActiveWork?.({ includeDone: true, limit: 200 })?.items ?? [])
-        .filter((it) => it?.state === "done" || it?.outcomeVerified === true)
-        .map((it) => it.id)
-    );
-    const pass = await this.activeWork.scanInventory(options);
-    this.syncWorkBlockers();
-    this.emitFleet("active-work-scanned");
-    const afterDone = (this.activeWork.getActiveWork?.({ includeDone: true, limit: 200 })?.items ?? [])
-      .filter((it) => it?.state === "done" || it?.outcomeVerified === true);
-    if (afterDone.some((it) => !beforeDone.has(it.id)) || (pass?.verified ?? 0) > 0) {
-      this.emitFleet("requests-updated");
-    }
-    return pass;
+    if (this._activeWorkScanPromise) return this._activeWorkScanPromise;
+    const run = async () => {
+      const beforeDone = new Set(
+        (this.activeWork.getActiveWork?.({ includeDone: true, limit: 200 })?.items ?? [])
+          .filter((it) => it?.state === "done" || it?.outcomeVerified === true)
+          .map((it) => it.id)
+      );
+      const pass = await this.activeWork.scanInventory(options);
+      this.syncWorkBlockers();
+      this.emitFleet("active-work-scanned");
+      const afterDone = (this.activeWork.getActiveWork?.({ includeDone: true, limit: 200 })?.items ?? [])
+        .filter((it) => it?.state === "done" || it?.outcomeVerified === true);
+      if (afterDone.some((it) => !beforeDone.has(it.id)) || (pass?.verified ?? 0) > 0) {
+        this.emitFleet("requests-updated");
+      }
+      return pass;
+    };
+    const promise = run();
+    const tracked = promise.finally(() => {
+      if (this._activeWorkScanPromise === tracked) this._activeWorkScanPromise = null;
+    });
+    this._activeWorkScanPromise = tracked;
+    return tracked;
   }
 
   async actActiveWork(id, input = {}, sendOptions = {}) {
@@ -14701,6 +14728,7 @@ Command preview: ${card.command ?? "(not supplied)"}`,
 
   noteSourceHealth({ paseoOnly, storageOn, sourceErrors, unknownPrefixes = [], offlineHosts = null, readHosts = null, probes = {}, at }) {
     const health = this.sourceHealth;
+    const freshSources = new Set();
     const asked = [
       ...(paseoOnly ? [] : ["codex", "claude", "conductor", "antigravity"]),
       ...(this.config.paseo?.enabled ? ["paseo"] : []),
@@ -14732,7 +14760,10 @@ Command preview: ${card.command ?? "(not supplied)"}`,
       if (notConfigured(source)) { health.forget(source); continue; }
       const failed = sourceErrors[source] ?? probeFailure(source) ?? (source === "storage" ? storageFailure() : null);
       if (failed) health.error(source, { detail: failed, nextRetryAt: new Date(at + this.scanIntervalMs).toISOString(), at });
-      else health.ok(source, { at });
+      else {
+        health.ok(source, { at });
+        freshSources.add(source);
+      }
     }
     // A source this configuration no longer reads (storage off, Paseo-only,
     // GitHub skipped, Paseo off) leaves the list: a deliberate change is
@@ -14762,11 +14793,14 @@ Command preview: ${card.command ?? "(not supplied)"}`,
       const read = Array.isArray(readHosts) ? readHosts : [];
       for (const host of read) {
         if (!host?.serverId || offline.has(host.serverId)) continue;
-        health.ok(`paseo-host:${host.serverId}`, { at, detail: host.label && host.label !== host.serverId ? `${host.label} (${host.serverId})` : host.serverId });
+        const source = `paseo-host:${host.serverId}`;
+        health.ok(source, { at, detail: host.label && host.label !== host.serverId ? `${host.label} (${host.serverId})` : host.serverId });
+        freshSources.add(source);
       }
       const known = new Set([...offline.keys(), ...read.map((host) => host?.serverId).filter(Boolean)].map((id) => `paseo-host:${id}`));
       for (const key of health.keys()) if (key.startsWith("paseo-host:") && !known.has(key)) health.forget(key);
     }
+    this.lastFreshSources = freshSources;
     this.noteModelHealth();
   }
 
@@ -15270,10 +15304,14 @@ Command preview: ${card.command ?? "(not supplied)"}`,
     );
     if (dueRechecks || periodicInventoryDue) {
       this._lastInventoryScanAt = finished;
-      try {
-        await this.scanActiveWork({ pageSize: 12, maxRepoChecks: 2, maxDecisionItems: 4, maxPromptsPerPass: 1 });
-      } catch (error) {
-        store.saveDiagnosis({ error: clampText(redactSecrets(`active-work recheck: ${error?.message}`), 200) });
+      const scan = this.scanActiveWork({ pageSize: 12, maxRepoChecks: 2, maxDecisionItems: 4, maxPromptsPerPass: 1 });
+      if (dueRechecks) {
+        try { await scan; }
+        catch (error) { store.saveDiagnosis({ error: clampText(redactSecrets(`active-work recheck: ${error?.message}`), 200) }); }
+      } else {
+        void scan.catch((error) => {
+          store.saveDiagnosis({ error: clampText(redactSecrets(`active-work recheck: ${error?.message}`), 200) });
+        });
       }
     }
     finalUsage();
@@ -17280,10 +17318,14 @@ Command preview: ${card.command ?? "(not supplied)"}`,
       const errOptions = isSwitchableErr
         ? ["Switch model", "Try another provider", "Retry", "Got it"]
         : (isErr ? ["Retry", "Got it"] : ["Got it"]);
+      const autoRecoveryAttempts = isErr
+        ? Number(store.ledgerFor(thread.key)?.attemptsWithoutProgress ?? 0)
+        : 0;
       const errMeta = {
         ...(thread.meta?.hasPlanArtifact ? { hasPlanArtifact: "true" } : {}),
         ...(isErr ? {
           errorKind: String(thread.error?.kind ?? "session-error"),
+          ...(Number.isFinite(autoRecoveryAttempts) ? { autoRecoveryAttempts: String(autoRecoveryAttempts), ...(autoRecoveryAttempts >= 2 ? { autoRecoveryExhausted: "true" } : {}) } : {}),
           ...(thread.meta?.model ? { failedModel: String(thread.meta.model) } : {}),
           ...(thread.meta?.provider ? { failedProvider: String(thread.meta.provider).trim().toLowerCase() } : {})
         } : {})

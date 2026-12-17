@@ -497,6 +497,9 @@ export function resolveFleetConfig(env = process.env, overrides = {}) {
   const selfSessionIds = [env.CLAUDE_CODE_SESSION_ID, env.CONDUCTOR_SESSION_ID, ...(overrides.selfSessionIds ?? [])]
     .filter(Boolean);
   const enabled = overrides.enabled ?? envFlag(env.OPENAGI_FLEET_SUPERVISOR);
+  const lbApiKeyFromEnv = [env.CODEX_LB_API_KEY, env.OPENAI_API_KEY, env.ANTHROPIC_AUTH_TOKEN]
+    .map((value) => String(value ?? "").trim())
+    .find(Boolean) || null;
   return {
     enabled,
     mode,
@@ -523,7 +526,7 @@ export function resolveFleetConfig(env = process.env, overrides = {}) {
     lbUrl: overrides.lbUrl ?? (String(env.OPENAGI_FLEET_LB_URL ?? "").trim() || DEFAULT_LB_URL),
     // Private cli-proxy deployments require the same pool credential as the
     // model client for their authenticated model-catalog fallback probe.
-    lbApiKey: overrides.lbApiKey ?? (String(env.CODEX_LB_API_KEY ?? env.OPENAI_API_KEY ?? env.ANTHROPIC_AUTH_TOKEN ?? "").trim() || null),
+    lbApiKey: overrides.lbApiKey ?? lbApiKeyFromEnv,
     managerRef: overrides.managerRef ?? (String(env.OPENAGI_FLEET_BB3_MANAGER ?? "").trim() || DEFAULT_MANAGER_REF),
     relayModel: overrides.relayModel ?? (String(env.OPENAGI_FLEET_RELAY_MODEL ?? "").trim() || DEFAULT_RELAY_MODEL),
     publicUrl: overrides.publicUrl ?? (String(env.OPENAGI_PUBLIC_URL ?? "").trim() || null),
