@@ -13023,14 +13023,24 @@ Command preview: ${card.command ?? "(not supplied)"}`,
   }
 
   async scanActiveWork(options = {}) {
-    if (this._activeWorkScanPromise) return this._activeWorkScanPromise;
+    const requestedOptions = { ...(options ?? {}) };
+    const optionsKey = JSON.stringify(Object.keys(requestedOptions).sort().map((key) => [key, requestedOptions[key]]));
+    if (this._activeWorkScanPromise) {
+      if (this._activeWorkScanOptionsKey === optionsKey) return this._activeWorkScanPromise;
+      const active = this._activeWorkScanPromise;
+      return active.then(
+        () => this.scanActiveWork(requestedOptions),
+        () => this.scanActiveWork(requestedOptions)
+      );
+    }
+    this._activeWorkScanOptionsKey = optionsKey;
     const run = async () => {
       const beforeDone = new Set(
         (this.activeWork.getActiveWork?.({ includeDone: true, limit: 200 })?.items ?? [])
           .filter((it) => it?.state === "done" || it?.outcomeVerified === true)
           .map((it) => it.id)
       );
-      const pass = await this.activeWork.scanInventory(options);
+      const pass = await this.activeWork.scanInventory(requestedOptions);
       this.syncWorkBlockers();
       this.emitFleet("active-work-scanned");
       const afterDone = (this.activeWork.getActiveWork?.({ includeDone: true, limit: 200 })?.items ?? [])
@@ -13042,7 +13052,9 @@ Command preview: ${card.command ?? "(not supplied)"}`,
     };
     const promise = run();
     const tracked = promise.finally(() => {
-      if (this._activeWorkScanPromise === tracked) this._activeWorkScanPromise = null;
+      if (this._activeWorkScanPromise !== tracked) return;
+      this._activeWorkScanPromise = null;
+      this._activeWorkScanOptionsKey = null;
     });
     this._activeWorkScanPromise = tracked;
     return tracked;

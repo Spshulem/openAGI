@@ -1067,6 +1067,11 @@ export class CdpBrowserEngine {
       // second Chromium process during the startup window.
       const entry = { ready: null, childProcess: child, references: 1, released: false };
       this.profileProcesses.set(sharedProfile, entry);
+      child.once("exit", () => {
+        if (this.profileProcesses.get(sharedProfile) !== entry) return;
+        this.profileProcesses.delete(sharedProfile);
+        entry.exited = true;
+      });
       entry.ready = ready.catch((error) => {
         if (this.profileProcesses.get(sharedProfile) === entry) this.profileProcesses.delete(sharedProfile);
         entry.released = true;

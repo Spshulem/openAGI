@@ -349,6 +349,34 @@ test("saved-profile CDP startup is shared when launches overlap", async () => {
   assert.equal(killCount, 1);
 });
 
+test("saved-profile CDP entry is evicted when Chromium exits after startup", async () => {
+  let spawnCount = 0;
+  const children = [];
+  const engine = new CdpBrowserEngine({
+    executablePath: "/fake/chromium",
+    spawnImpl: () => {
+      spawnCount += 1;
+      const child = new EventEmitter();
+      child.stderr = new EventEmitter();
+      child.kill = () => {};
+      children.push(child);
+      setImmediate(() => child.stderr.emit("data", `DevTools listening on ws://profile-${spawnCount}\n`));
+      return child;
+    }
+  });
+  engine.attachToCdpEndpoint = async (wsUrl, options) => ({ close: async () => options.onCloseCleanup?.(), wsUrl });
+  const opts = { kind: "owner_authorized", userDataDir: "/tmp/openagi-shared-profile-exit" };
+
+  const first = await engine.launchSession(opts);
+  children[0].emit("exit", 0);
+  const second = await engine.launchSession(opts);
+
+  assert.equal(spawnCount, 2);
+  assert.equal(second.wsUrl, "ws://profile-2");
+  await first.close();
+  await second.close();
+});
+
 test("AT-13 + AT-14 + AT-15 + AT-16: full Phone+Web takeover, Private Login blindfold, scoped profile reuse, ephemeral QA default, loopback preview proxy, and audit/revoke/logout", async (t) => {
   const demo = await startSyntheticDemoApp();
   t.after(() => demo.close());
