@@ -446,6 +446,26 @@ test("Requests Ledger: backfills substantive requests, filters noise, deduplicat
   assert.equal(isMobileRouteAllowed("POST", `/fleet/api/requests/${retryItem.id}/status`), true);
 });
 
+test("hosted Requests reads the persisted ledger without walking coding transcripts", async () => {
+  let fastArgs = null;
+  const supervisor = {
+    getRequestsFast(args) {
+      fastArgs = args;
+      return { at: "2026-12-17T00:00:00.000Z", windowDays: args.windowDays, counts: { total: 0 }, byProject: {}, items: [] };
+    },
+    getState() { throw new Error("the hosted fast path must not build the full state here"); }
+  };
+  const route = createFleetRoute({ supervisor, runtime: {} });
+  const result = await route(
+    "GET",
+    "/fleet/api/requests",
+    new URL("http://127.0.0.1/fleet/api/requests?limit=10&status=blocked&project=OpenAGI&windowDays=90"),
+    async () => ({})
+  );
+  assert.equal(result.status, 200);
+  assert.deepEqual(fastArgs, { limit: 10, status: "blocked", project: "OpenAGI", windowDays: 90 });
+});
+
 test("ClaudeCliProvider & CodexCliProvider expose reasoningEffortSupport and honor per-turn effort", async () => {
   const claudeRuns = [];
   const claude = new ClaudeCliProvider({
