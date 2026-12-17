@@ -364,12 +364,12 @@ const oneLine = (value) => String(value ?? "").replace(/\s*\n+\s*/g, " ").replac
 // becomes one space. So a bare carriage return or a line separator cannot
 // start a line of the review's own, and an invisible character cannot hide
 // a word from a check that the owner would still read.
-const unicodeRegex = (source, fallback) => {
+const unicodeRegex = (source, fallback, flags = "gu") => {
   try {
     // Some embedded Node runtimes support general categories but do not know
     // every Unicode property. Construct these patterns at runtime so the
     // module can still load on those runtimes.
-    return new RegExp(source, "gu");
+    return new RegExp(source, flags);
   } catch {
     return fallback;
   }
@@ -386,11 +386,20 @@ const SPACE_RUN_RE = unicodeRegex(String.raw`[\s\p{Cc}⠀]+`, /[\s\u0000-\u001F\
 // other character that folds to a digit is kept apart from a digit before it.
 const RAISED = String.raw`²³¹⁰ⁱ⁴-ⁿ`;
 const FRACTIONS = String.raw`¼-¾⅐-⅞↉`;
-const ONE_OVER_RE = /(\p{Nd})?⅟(\p{Nd}+)/gu;
-const BUILT_FRACTION_RE = /(\p{Nd})?([²³¹⁰⁴-⁹]+)⁄([₀-₉]+)(?=(\p{Nd})?)/gu;
-const RAISED_RUN_RE = new RegExp(String.raw`(?<=[\p{L}\p{Nd})\]])(?<![${RAISED}])[${RAISED}]+(?=(\p{Nd})?)`, "gu");
-const FRACTION_RE = new RegExp(String.raw`(\p{Nd})?([${FRACTIONS}])(?=([\p{Nd}${FRACTIONS}])?)`, "gu");
-const MAYBE_DIGIT_RE = /[^\p{Nd}\s\x00-\x7F]/gu;
+const ONE_OVER_RE = unicodeRegex(String.raw`(\p{Nd})?⅟(\p{Nd}+)`, /([0-9])?⅟([0-9]+)/gu);
+const BUILT_FRACTION_RE = unicodeRegex(String.raw`(\p{Nd})?([²³¹⁰⁴-⁹]+)⁄([₀-₉]+)(?=(\p{Nd})?)`, /([0-9])?([²³¹⁰⁴-⁹]+)⁄([₀-₉]+)(?=([0-9])?)/gu);
+const RAISED_RUN_RE = unicodeRegex(
+  String.raw`(?<=[\p{L}\p{Nd})\]])(?<![${RAISED}])[${RAISED}]+(?=(\p{Nd})?)`,
+  /(?<=[A-Za-z0-9)\]])(?<![²³¹⁰ⁱ⁴-ⁿ])[²³¹⁰ⁱ⁴-ⁿ]+(?=([0-9])?)/gu
+);
+const FRACTION_RE = unicodeRegex(
+  String.raw`(\p{Nd})?([${FRACTIONS}])(?=([\p{Nd}${FRACTIONS}])?)`,
+  /([0-9])?([¼-¾⅐-⅞↉])(?=([0-9¼-¾⅐-⅞↉])?)/gu
+);
+const MAYBE_DIGIT_RE = unicodeRegex(String.raw`[^\p{Nd}\s\x00-\x7F]`, /[^0-9\s\x00-\x7F]/gu);
+const DIGIT_START_RE = unicodeRegex(String.raw`^\p{Nd}`, /^[0-9]/u, "u");
+const DIGIT_BEFORE_RE = unicodeRegex(String.raw`\p{Nd}[.,]?$`, /[0-9][.,]?$/u, "u");
+const DIGIT_AFTER_RE = unicodeRegex(String.raw`^[.,]?\p{Nd}`, /^[.,]?[0-9]/u, "u");
 const folded = (value) => value.normalize("NFKC").replace(/−/g, "-").replace(/⁄/g, "/");
 const plainNumbers = (value) => value
   .replace(ONE_OVER_RE, (_, digit, under) => `${digit ? `${digit} ` : ""}1/${under}`)
@@ -401,9 +410,9 @@ const plainNumbers = (value) => value
   // bracketed one) is kept apart from a digit beside it, also across "." or
   // ",". With no digit beside it, it folds as it always did ("CO2").
   .replace(MAYBE_DIGIT_RE, (char, offset, whole) => {
-    if (!/^\p{Nd}/u.test(char.normalize("NFKC"))) return char;
-    const before = /\p{Nd}[.,]?$/u.test(whole.slice(Math.max(0, offset - 2), offset));
-    const after = /^[.,]?\p{Nd}/u.test(whole.slice(offset + char.length, offset + char.length + 2));
+    if (!DIGIT_START_RE.test(char.normalize("NFKC"))) return char;
+    const before = DIGIT_BEFORE_RE.test(whole.slice(Math.max(0, offset - 2), offset));
+    const after = DIGIT_AFTER_RE.test(whole.slice(offset + char.length, offset + char.length + 2));
     return `${before ? " " : ""}${char}${after ? " " : ""}`;
   });
 export function plainField(value) {
@@ -475,7 +484,7 @@ const LINK_SYNTAX_RE = /!\[|\]\(|\]\[|\]:|<[A-Za-z/!]/;
 // allowed, for a command or a file name; the label, id and secret checks
 // also read each field without its backticks, so a code span cannot split
 // one of those in two.
-const EMPHASIS_RE = /\*|__|~~|(?<![\p{L}\p{N}_])_(?=\S)/u;
+const EMPHASIS_RE = unicodeRegex(String.raw`\*|__|~~|(?<![\p{L}\p{N}_])_(?=\S)`, /\*|__|~~|(?<![A-Za-z0-9_])_(?=\S)/u, "u");
 const unticked = (value) => value.replace(/`+/g, "");
 // The parts code writes, in any letter case. A field that carries one would
 // pass as code's.
@@ -485,12 +494,16 @@ const LABEL_MARK = String.raw`\s*(?::|[^\x00-\x7F\u2018\u2019\u201C\u201D\u2013\
 const CODE_LABEL_RE = new RegExp(String.raw`(?:recommends|where it stands|decision|not confirmed|the agent['’ʼ]s own recommendation|automatic summary)${LABEL_MARK}|open decision and original source|\(\s*added by the supervisor\s*\)`, "i");
 // How code opens a check-in and an item, at the start of a field (past any
 // punctuation put in front of it).
-const CODE_OPENING_RE = new RegExp(String.raw`^[^\p{L}\p{N}]*(?:supervisor\s+check[\s\p{Pd}]*in\b|(?:new|changed|still waiting)${LABEL_MARK})`, "iu");
+const CODE_OPENING_RE = unicodeRegex(
+  String.raw`^[^\p{L}\p{N}]*(?:supervisor\s+check[\s\p{Pd}]*in\b|(?:new|changed|still waiting)${LABEL_MARK})`,
+  new RegExp(String.raw`^[^A-Za-z0-9]*(?:supervisor\s+check[\s-]*in\b|(?:new|changed|still waiting)${LABEL_MARK})`, "iu"),
+  "iu"
+);
 // A character reference ("&#58;", "&colon;") or a backslash before
 // punctuation is shown by some clients as the character it stands for, so
 // what is checked would not be what is shown. Neither is written at all.
 const CHAR_REF_RE = /&#\d|&#x[0-9a-f]|&[a-z][a-z0-9]{1,31};/i;
-const ESCAPE_RE = /\\[\p{P}\p{S}]/u;
+const ESCAPE_RE = unicodeRegex(String.raw`\\[\p{P}\p{S}]`, /\\[^\w\s]/u, "u");
 // item.what is printed at the start of its own line, where these would make
 // a heading, a quote, a list, a rule or a code block of it.
 const BLOCK_START_RE = /^(?:#{1,6}(?:\s|$)|>|[-+](?:\s|$)|[-=_]+$|\d{1,9}[.)](?:\s|$)|\||```|~~~)/;
