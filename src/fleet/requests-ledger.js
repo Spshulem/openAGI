@@ -10,6 +10,7 @@
 
 import path from "node:path";
 import { ensureDir, readJsonFile, writeJsonAtomic } from "../file-utils.js";
+import { BoundedMemo, memoized } from "./bounded-memo.js";
 import { clampText, parsePrRef, prUrlForRef, redactSecrets, requiresRecordingProof, shortHash } from "./contracts.js";
 import { DEFAULT_PROJECT_ALIASES, normalizeProjectAlias } from "./project-normalize.js";
 import { inferSessionTheme } from "./themes.js";
@@ -143,6 +144,21 @@ function normalizeForDedup(text) {
   return String(text ?? "").toLowerCase().replace(/\s+/g, " ").trim();
 }
 
+// Exact scope identity compares a request with every Active Work goal and
+// original ask, millions of times per build on a large fleet. Normalise each
+// distinct string once.
+const SCOPE_KEY_MEMO = new BoundedMemo({ maxEntries: 20_000, maxChars: 6_000_000 });
+const REQUEST_SCOPE_KEY_MEMO = new BoundedMemo({ maxEntries: 20_000, maxChars: 6_000_000 });
+
+function scopeKey(value) {
+  return memoized(SCOPE_KEY_MEMO, String(value ?? ""), raw => normalizeForDedup(raw).replace(/[.!?]+$/, ""));
+}
+
+// The request side drops a leading "[Replying to: ...]" quote first.
+function requestScopeKey(text) {
+  return memoized(REQUEST_SCOPE_KEY_MEMO, String(text ?? ""), raw => scopeKey(stripReplyingToPrefix(raw).text));
+}
+
 export function isSubstantiveOwnerRequest(msg, cleanedText = null) {
   if (!msg || msg.role !== "user") return false;
   if (msg.metadata?.noCapture === true) return false;
@@ -234,11 +250,26 @@ function escapeRe(str) {
   return String(str).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
 
+// Project matchers are a small fixed set, so compile each one once. The
+// pattern has no g or y flag, so exec() keeps no state between calls.
+const TOKEN_RE_CACHE = new Map();
+const TOKEN_RE_CACHE_MAX = 5000;
+
+function tokenMatchRe(clean) {
+  let re = TOKEN_RE_CACHE.get(clean);
+  if (re === undefined) {
+    re = new RegExp(`(?:^|[^a-z0-9])(${escapeRe(clean)})(?:$|[^a-z0-9])`, "i");
+    if (TOKEN_RE_CACHE.size >= TOKEN_RE_CACHE_MAX) TOKEN_RE_CACHE.delete(TOKEN_RE_CACHE.keys().next().value);
+    TOKEN_RE_CACHE.set(clean, re);
+  }
+  return re;
+}
+
 function findTokenMatchIndex(haystack, token) {
   const clean = String(token ?? "").trim();
   if (!clean || clean.length < 2 || !haystack) return -1;
   try {
-    const re = new RegExp(`(?:^|[^a-z0-9])(${escapeRe(clean)})(?:$|[^a-z0-9])`, "i");
+    const re = tokenMatchRe(clean);
     const m = re.exec(haystack);
     if (!m) return -1;
     const offset = m[0].toLowerCase().indexOf(m[1].toLowerCase());
@@ -534,12 +565,60 @@ function extractPrFromText(text, knownRepos, projectRepo = null, knownPrsByNumbe
   return { prRef: null, prUrl: null, prNumber: null, fromFallback: false };
 }
 
-function findBestProjectInText(haystack, projects, { maxDistinctProjects = Infinity } = {}) {
-  const str = String(haystack ?? "").trim();
-  if (!str || !projects.length) return null;
+// Project detection runs every matcher of every project over the same owner
+// turns, reply lines, titles and replies on every build. What one project's
+// matchers find in a text depends only on that text and those matchers, so it
+// is kept per text. Which project wins is still decided on every call from the
+// caller's own list, because pinning and list order break ties and the
+// portfolio order changes between scans.
+const PROJECT_HITS_MEMO = new BoundedMemo({ maxEntries: 40_000, maxChars: 10_000_000 });
+// Small ids for project sets and orders, so a cached entry can be checked
+// against the current list with one comparison. Ids are never reused, so
+// clearing the map only makes older entries miss.
+const PROJECT_LIST_IDS = new Map();
+let nextProjectListId = 1;
+const projectListInfoByList = new WeakMap();
 
-  const hits = [];
-  for (const p of projects) {
+function projectListId(signature) {
+  let id = PROJECT_LIST_IDS.get(signature);
+  if (id === undefined) {
+    if (PROJECT_LIST_IDS.size >= 256) PROJECT_LIST_IDS.clear();
+    id = nextProjectListId;
+    nextProjectListId += 1;
+    PROJECT_LIST_IDS.set(signature, id);
+  }
+  return id;
+}
+
+// keys[i] identifies what can match for projects[i]: its matchers and exact
+// matchers. setId names the set of those regardless of order; orderId also
+// covers order, ids and pinning, which decide ties. The list comes from
+// collectProjects() for one build and is not changed after that.
+function projectListInfo(projects) {
+  let info = projectListInfoByList.get(projects);
+  if (!info) {
+    const keys = projects.map(p => JSON.stringify([[...(p.matchers ?? [])].sort(), [...(p.exactMatchers ?? [])].sort()]));
+    info = {
+      keys,
+      setId: projectListId(JSON.stringify(["set", [...keys].sort()])),
+      orderId: projectListId(JSON.stringify(["order", projects.map((p, i) => [p.id, p.pinned, keys[i]])]))
+    };
+    projectListInfoByList.set(projects, info);
+  }
+  return info;
+}
+
+// Matcher hits for each project key in one text: null when no project is
+// named, else a Map from project key to its earliest index, longest matcher,
+// whether an exact matcher hit, and how many matchers hit.
+function projectHitsInText(str, projects, info) {
+  let hits = null;
+  const seen = new Set();
+  for (let i = 0; i < projects.length; i += 1) {
+    const key = info.keys[i];
+    if (seen.has(key)) continue;
+    seen.add(key);
+    const p = projects[i];
     let earliestIdx = Infinity;
     let bestMatcherLen = 0;
     let exactNameHit = false;
@@ -554,53 +633,101 @@ function findBestProjectInText(haystack, projects, { maxDistinctProjects = Infin
       if (exactSet.has(m.toLowerCase())) exactNameHit = true;
     }
     if (matchCount > 0) {
-      hits.push({ proj: p, earliestIdx, bestMatcherLen, exactNameHit, matchCount });
+      hits ??= new Map();
+      hits.set(key, { earliestIdx, bestMatcherLen, exactNameHit, matchCount });
     }
   }
+  return hits;
+}
+
+function cachedProjectHits(str, projects, info) {
+  const cached = PROJECT_HITS_MEMO.get(str);
+  if (cached !== undefined && cached.setId === info.setId) return cached.hits;
+  return PROJECT_HITS_MEMO.set(str, { setId: info.setId, hits: projectHitsInText(str, projects, info) }).hits;
+}
+
+// The projects a text names, best first, in the same order the full matcher
+// scan produced: hits are collected in list order, then sorted.
+function rankProjectHits(hitsByKey, projects, info) {
+  if (!hitsByKey) return [];
+  const hits = [];
+  for (let i = 0; i < projects.length; i += 1) {
+    const stats = hitsByKey.get(info.keys[i]);
+    if (stats) hits.push({ proj: projects[i], ...stats });
+  }
+  hits.sort(compareProjectHits);
+  return hits;
+}
+
+function compareProjectHits(a, b) {
+  // When two projects match at the same/overlapping position (e.g. "SEO" vs "AI-SEO", "Videos" vs "YouTube / Videos"),
+  // prefer pinned, longer matcher, exact name hit.
+  if (Math.abs(a.earliestIdx - b.earliestIdx) <= 4) {
+    if (a.proj.pinned !== b.proj.pinned) return a.proj.pinned ? -1 : 1;
+    if (a.bestMatcherLen !== b.bestMatcherLen) return b.bestMatcherLen - a.bestMatcherLen;
+    if (a.exactNameHit !== b.exactNameHit) return a.exactNameHit ? -1 : 1;
+    return b.matchCount - a.matchCount;
+  }
+  // If umbrella monorepo "BuildBetter" appears right next to a specific pinned sub-project in the opening line
+  // (e.g. "## BuildBetter — BoB email incident" or "BuildBetter AI-SEO"), prefer the specific sub-project.
+  if (a.proj.id === "buildbetter" && b.proj.pinned && b.earliestIdx < 100 && a.earliestIdx < 40) return 1;
+  if (b.proj.id === "buildbetter" && a.proj.pinned && a.earliestIdx < 100 && b.earliestIdx < 40) return -1;
+  // Prefer pinned project when both appear in the opening clause (< 90 chars) and one isn't pinned
+  if (a.earliestIdx < 90 && b.earliestIdx < 90 && a.proj.pinned !== b.proj.pinned) {
+    return a.proj.pinned ? -1 : 1;
+  }
+  // Otherwise earliest mention in the text wins!
+  if (a.earliestIdx !== b.earliestIdx) return a.earliestIdx - b.earliestIdx;
+  if (a.proj.pinned !== b.proj.pinned) return a.proj.pinned ? -1 : 1;
+  return b.bestMatcherLen - a.bestMatcherLen;
+}
+
+// `cache: false` is for one-off texts (a growing prefix of a long message)
+// that would only crowd useful entries out of the memo.
+function findBestProjectInText(haystack, projects, { maxDistinctProjects = Infinity, cache = true } = {}) {
+  const str = String(haystack ?? "").trim();
+  if (!str || !projects.length) return null;
+  const info = projectListInfo(projects);
+  const hitsByKey = cache ? cachedProjectHits(str, projects, info) : projectHitsInText(str, projects, info);
+  if (!hitsByKey) return null;
+  const hits = rankProjectHits(hitsByKey, projects, info);
   if (!hits.length) return null;
   if (hits.length > maxDistinctProjects) return null;
-
-  hits.sort((a, b) => {
-    // When two projects match at the same/overlapping position (e.g. "SEO" vs "AI-SEO", "Videos" vs "YouTube / Videos"),
-    // prefer pinned, longer matcher, exact name hit.
-    if (Math.abs(a.earliestIdx - b.earliestIdx) <= 4) {
-      if (a.proj.pinned !== b.proj.pinned) return a.proj.pinned ? -1 : 1;
-      if (a.bestMatcherLen !== b.bestMatcherLen) return b.bestMatcherLen - a.bestMatcherLen;
-      if (a.exactNameHit !== b.exactNameHit) return a.exactNameHit ? -1 : 1;
-      return b.matchCount - a.matchCount;
-    }
-    // If umbrella monorepo "BuildBetter" appears right next to a specific pinned sub-project in the opening line
-    // (e.g. "## BuildBetter — BoB email incident" or "BuildBetter AI-SEO"), prefer the specific sub-project.
-    if (a.proj.id === "buildbetter" && b.proj.pinned && b.earliestIdx < 100 && a.earliestIdx < 40) return 1;
-    if (b.proj.id === "buildbetter" && a.proj.pinned && a.earliestIdx < 100 && b.earliestIdx < 40) return -1;
-    // Prefer pinned project when both appear in the opening clause (< 90 chars) and one isn't pinned
-    if (a.earliestIdx < 90 && b.earliestIdx < 90 && a.proj.pinned !== b.proj.pinned) {
-      return a.proj.pinned ? -1 : 1;
-    }
-    // Otherwise earliest mention in the text wins!
-    if (a.earliestIdx !== b.earliestIdx) return a.earliestIdx - b.earliestIdx;
-    if (a.proj.pinned !== b.proj.pinned) return a.proj.pinned ? -1 : 1;
-    return b.bestMatcherLen - a.bestMatcherLen;
-  });
-
   return hits[0].proj;
 }
 
 // Require a second self-contained ask and an explicit separation cue or
 // distinct targets. "Merge and deploy" remains one outcome; "also, fix
 // Project B" becomes a separate request with the same source message ID.
+// The result depends only on the text and the project list (including its
+// order, which breaks ties between projects), so it is kept per text for that
+// list. The array is frozen because later builds share it.
+const SPLIT_MEMO = new BoundedMemo({ maxEntries: 10_000, maxChars: 6_000_000 });
+
 function splitOwnerRequests(text, projects) {
+  const { orderId } = projectListInfo(projects);
+  const cached = SPLIT_MEMO.get(text);
+  if (cached !== undefined && cached.orderId === orderId) return cached.parts;
+  return SPLIT_MEMO.set(text, { orderId, parts: Object.freeze(splitOwnerRequestsUncached(text, projects)) }).parts;
+}
+
+function splitOwnerRequestsUncached(text, projects) {
   if (EXPLICIT_FOLLOWUP_PREFIX_RE.test(text) || SCOPE_CORRECTION_RE.test(text)) return [text];
   const parts = text.replace(/^(\s*\d+)\.[ \t]+(?=\S)/gm, "$1) ").split(/\r?\n|;\s*|(?<=[.!?])\s+(?=[A-Za-z])|,?\s+(?=(?:and\s+)?(?:separately|independently|also)[:,]?\s+)|\s+and\s+(?=(?:(?:please|can you)\s+)?(?:fix|build|create|implement|add|remove|deploy|ship|merge|send|run|update|verify|investigate|check|audit|publish|submit|explain)\b)/i);
   const result = [];
   let current = "";
   let currentWasListItem = false;
   const sharedScope = [];
-  const targetFor = (value) => ({
-    project: findBestProjectInText(value, projects)?.id,
+  // `current` grows part by part, so each value of it is seen once: keep it
+  // out of the shared memos (cache: false).
+  const targetFor = (value, cache) => ({
+    project: findBestProjectInText(value, projects, { cache })?.id,
     ref: value.match(GITHUB_PR_URL_RE)?.slice(1).join("#") ?? value.match(EXPLICIT_PR_REF_RE)?.[0] ?? value.match(BARE_PR_NUM_RE)?.[1],
     thread: value.match(THREAD_KEY_IN_TEXT_RE)?.[1]
   });
+  const isAsk = (value, cache) => INDEPENDENT_ASK_RE.test(value)
+    || (INDEPENDENT_ASK_RE.test(value.slice(value.indexOf(":") + 1).trim())
+      && Boolean(findBestProjectInText(value.split(":")[0], projects, { cache })));
   for (const part of parts) {
     const trimmed = part.trim();
     if (!trimmed) continue;
@@ -611,22 +738,29 @@ function splitOwnerRequests(text, projects) {
       sharedScope.push(ask);
       continue;
     }
-    const isAsk = value => INDEPENDENT_ASK_RE.test(value)
-      || (Boolean(findBestProjectInText(value.split(":")[0], projects)) && INDEPENDENT_ASK_RE.test(value.slice(value.indexOf(":") + 1).trim()));
-    const a = targetFor(current);
-    const b = targetFor(ask);
-    const independentListPair = listItem && currentWasListItem
-      && !/^(?:(?:please|also)\s+)*(?:run|check|verify|confirm|merge|deploy|ship|open (?:a|the) pr)\b/i.test(ask)
-      && scopeWords(current).length >= 2 && scopeWords(ask).length >= 2
-      && overlapCount(scopeWords(current), scopeWords(ask)) === 0;
+    // The checks below have no side effects, so they run in the order that
+    // skips the costly ones (project and word scans of the whole message so
+    // far) unless every cheaper condition already holds.
+    const independentListPair = () => {
+      if (!listItem || !currentWasListItem
+        || /^(?:(?:please|also)\s+)*(?:run|check|verify|confirm|merge|deploy|ship|open (?:a|the) pr)\b/i.test(ask)) return false;
+      const currentWords = scopeWordsOf(current);
+      return currentWords.length >= 2 && scopeWords(ask).length >= 2
+        && overlapCount(currentWords, scopeWords(ask)) === 0;
+    };
+    const targetsDiffer = () => {
+      const a = targetFor(current, false);
+      const b = targetFor(ask, true);
+      return ["project", "ref", "thread"].some((key) => a[key] && b[key] && a[key].toLowerCase() !== b[key].toLowerCase());
+    };
     // Spoken dictation often switches products without a list or a
     // second imperative: "And then for X, the goal is to ...".
     const spokenGoal = /^(?:and\s+)?(?:then\s+)?for\s+(?:the\s+)?[^,.\n]{2,65},\s*(?:i think\s+)?(?:the goal (?:here )?is (?:to )?|(?:let['’]s|we (?:should|need to))\s+)\S/i.test(ask);
-    const separate = spokenGoal || /^(?:and\s+)?(?:separately|independently)\b/i.test(ask)
-      || independentListPair
-      || ["project", "ref", "thread"].some((key) => a[key] && b[key] && a[key].toLowerCase() !== b[key].toLowerCase());
-    if (current && result.length < 15 && (spokenGoal || isAsk(ask))
-      && (isAsk(current) || /[?:—–]/.test(current) || (spokenGoal && /\b(?:allow|please|run|send|build|fix|verify|audit)\b/i.test(current))) && separate) {
+    const separate = () => spokenGoal || /^(?:and\s+)?(?:separately|independently)\b/i.test(ask)
+      || independentListPair()
+      || targetsDiffer();
+    if (current && result.length < 15 && (spokenGoal || isAsk(ask, true))
+      && (isAsk(current, false) || /[?:—–]/.test(current) || (spokenGoal && /\b(?:allow|please|run|send|build|fix|verify|audit)\b/i.test(current))) && separate()) {
       result.push(current);
       current = ask.replace(/^(?:and\s+)?(?:separately|independently|also)[:,]?\s+/i, "");
       currentWasListItem = listItem;
@@ -655,8 +789,127 @@ function splitReplyForAsk(replyText, ask, siblings, projects) {
 }
 
 function exactScopeMatches(text, item) {
-  const scope = normalizeForDedup(stripReplyingToPrefix(text).text).replace(/[.!?]+$/, "");
-  return Boolean(scope && [item?.originalAsk, item?.goal].some(value => normalizeForDedup(value).replace(/[.!?]+$/, "") === scope));
+  const scope = requestScopeKey(text);
+  return Boolean(scope && (scopeKey(item?.originalAsk) === scope || scopeKey(item?.goal) === scope));
+}
+
+// Index Active Work rows by the scope key of their original ask and goal, once
+// per build, so "every row whose scope exactly matches this request" is one
+// lookup instead of a pass over every row. Each list keeps the rows in their
+// original order and holds a row once, so it equals
+// rows.filter(item => exactScopeMatches(text, item)). Lists are shared:
+// callers must copy before sorting.
+const NO_ROWS = Object.freeze([]);
+
+function indexActiveWorkByScope(activeWorkItems) {
+  const byScope = new Map();
+  const add = (key, item) => {
+    const rows = byScope.get(key);
+    if (rows) rows.push(item);
+    else byScope.set(key, [item]);
+  };
+  for (const item of activeWorkItems) {
+    const askKey = scopeKey(item?.originalAsk);
+    const goalKey = scopeKey(item?.goal);
+    if (askKey) add(askKey, item);
+    if (goalKey && goalKey !== askKey) add(goalKey, item);
+  }
+  return byScope;
+}
+
+function exactScopeRows(scopeIndex, text) {
+  const scope = requestScopeKey(text);
+  return (scope && scopeIndex.get(scope)) || NO_ROWS;
+}
+
+// For each word, which of the given texts contain it as a substring, worked
+// out once per word for one build. Matching asks this for every request
+// against every Active Work goal and thread title, and the same words recur
+// across requests. Returns, per text, how many of the words it holds, exactly
+// as texts[i].includes(word) would count them (null texts never count).
+//
+// Request words are runs of [a-z0-9_-] at least four long, so any place one
+// occurs inside a text lies inside a maximal run of those characters there.
+// The texts are therefore indexed by their runs, and the runs by their
+// four-character pieces: only runs holding the word's rarest piece are
+// checked with includes(). Any other word falls back to a plain scan.
+const INDEXED_WORD_RE = /^[a-z0-9_-]{4,}$/;
+
+function substringHitCounter(texts) {
+  const runIds = new Map();
+  const runs = [];
+  const runTexts = [];
+  for (let i = 0; i < texts.length; i += 1) {
+    if (typeof texts[i] !== "string") continue;
+    for (const run of new Set(texts[i].match(/[a-z0-9_-]{4,}/g) ?? [])) {
+      let id = runIds.get(run);
+      if (id === undefined) {
+        id = runs.length;
+        runIds.set(run, id);
+        runs.push(run);
+        runTexts.push([]);
+      }
+      runTexts[id].push(i);
+    }
+  }
+  const runsByPiece = new Map();
+  for (let id = 0; id < runs.length; id += 1) {
+    const run = runs[id];
+    const pieces = new Set();
+    for (let k = 0; k + 4 <= run.length; k += 1) pieces.add(run.slice(k, k + 4));
+    for (const piece of pieces) {
+      const list = runsByPiece.get(piece);
+      if (list) list.push(id);
+      else runsByPiece.set(piece, [id]);
+    }
+  }
+  const textsHolding = (word) => {
+    if (typeof word !== "string" || !INDEXED_WORD_RE.test(word)) {
+      const hits = [];
+      for (let i = 0; i < texts.length; i += 1) {
+        if (typeof texts[i] === "string" && texts[i].includes(word)) hits.push(i);
+      }
+      return hits;
+    }
+    let candidates = null;
+    for (let k = 0; k + 4 <= word.length; k += 1) {
+      const list = runsByPiece.get(word.slice(k, k + 4));
+      if (!list) return [];
+      if (!candidates || list.length < candidates.length) candidates = list;
+    }
+    const hits = new Set();
+    for (const id of candidates) {
+      if (runs[id].includes(word)) for (const i of runTexts[id]) hits.add(i);
+    }
+    return [...hits];
+  };
+  const hitsByWord = new Map();
+  return (words) => {
+    const counts = new Int32Array(texts.length);
+    for (const word of words) {
+      let hits = hitsByWord.get(word);
+      if (!hits) {
+        hits = textsHolding(word);
+        hitsByWord.set(word, hits);
+      }
+      for (const i of hits) counts[i] += 1;
+    }
+    return counts;
+  };
+}
+
+// Per-build lookups for matching requests to Active Work and threads. Built
+// from the exact arrays the matchers walk, so positions line up.
+function buildMatchIndex({ activeWorkItems, threads }) {
+  return {
+    scope: indexActiveWorkByScope(activeWorkItems),
+    activeWorkWordHits: substringHitCounter(Array.from(activeWorkItems, aw => (aw?.goal
+      ? `${aw.goal ?? ""} ${aw.theme ?? ""}`.toLowerCase()
+      : null))),
+    threadTitleWordHits: substringHitCounter(Array.from(threads, t => (t?.key && t.title
+      ? String(t.title).toLowerCase()
+      : null)))
+  };
 }
 
 function resolveProjectByName(rawName, projects, aliasesMap) {
@@ -784,7 +1037,17 @@ function inferRequestTheme({ text, replyText, project, prRef, matchedThread, mat
   return cleanTheme(inferred?.name);
 }
 
+// Word lists are asked for the same request, reply line and sibling text many
+// times per build. Callers only read them, and the arrays are frozen because
+// the memo shares them.
+const DISTINCTIVE_WORDS_MEMO = new BoundedMemo({ maxEntries: 40_000, maxChars: 10_000_000 });
+const SCOPE_WORDS_MEMO = new BoundedMemo({ maxEntries: 20_000, maxChars: 6_000_000 });
+
 function distinctiveWords(text) {
+  return memoized(DISTINCTIVE_WORDS_MEMO, String(text ?? ""), raw => Object.freeze(distinctiveWordsOf(raw)));
+}
+
+function distinctiveWordsOf(text) {
   const words = String(text ?? "")
     .toLowerCase()
     .replace(/[^a-z0-9_-]+/g, " ")
@@ -794,10 +1057,15 @@ function distinctiveWords(text) {
 }
 
 function scopeWords(text) {
+  return memoized(SCOPE_WORDS_MEMO, String(text ?? ""), raw => Object.freeze(scopeWordsOf(raw)));
+}
+
+// Uncached, for one-off texts that would only crowd the memo.
+function scopeWordsOf(text) {
   const withoutLinks = String(text ?? "")
     .replace(new RegExp(THREAD_KEY_IN_TEXT_RE.source, "g"), " ")
     .replace(/https?:\/\/\S+|\b[\w.-]+\/[\w.-]+(?:#\d+)?|#\d+/g, " ");
-  return distinctiveWords(withoutLinks).filter(word => !["verified", "confirm", "validate", "complete", "already"].includes(word));
+  return distinctiveWordsOf(withoutLinks).filter(word => !["verified", "confirm", "validate", "complete", "already"].includes(word));
 }
 
 // Text can describe an upload, but cannot prove what a reviewer received.
@@ -839,12 +1107,12 @@ function prMatches(refA, refB, prNum = null) {
   return false;
 }
 
-function findMatchedActiveWork({ text, prRef, prNumber, threadKey, project, activeWorkItems = [], aliasesMap = null }) {
+function findMatchedActiveWork({ text, prRef, prNumber, threadKey, project, activeWorkItems = [], aliasesMap = null, matchIndex }) {
   if (!Array.isArray(activeWorkItems) || activeWorkItems.length === 0) return null;
 
   // Scope identity is stronger than an artifact or shared session.
-  const exact = activeWorkItems.filter(item => exactScopeMatches(text, item));
-  if (exact.length) return exact.sort((a, b) => (toMs(b.goalUpdatedAt ?? b.updatedAt) ?? 0) - (toMs(a.goalUpdatedAt ?? a.updatedAt) ?? 0))[0];
+  const exact = exactScopeRows(matchIndex.scope, text);
+  if (exact.length) return [...exact].sort((a, b) => (toMs(b.goalUpdatedAt ?? b.updatedAt) ?? 0) - (toMs(a.goalUpdatedAt ?? a.updatedAt) ?? 0))[0];
 
   // 1. Exact PR match
   if (prRef) {
@@ -888,16 +1156,20 @@ function findMatchedActiveWork({ text, prRef, prNumber, threadKey, project, acti
   // 3. Strong project + goal token overlap
   if (reqWords.length >= 2) {
     const projSlug = project && project !== "General" ? slugify(normalizeProjectAlias(project, aliasesMap) || project) : null;
+    // hitCounts[i]: how many request words the goal and theme of row i contain.
+    const hitCounts = matchIndex.activeWorkWordHits(reqWords);
     let best = null;
     let bestScore = 0;
-    for (const aw of activeWorkItems) {
+    for (let i = 0; i < activeWorkItems.length; i += 1) {
+      const aw = activeWorkItems[i];
       if (!aw?.goal) continue;
       if (prRef && aw.prRef && !prMatches(prRef, aw.prRef, prNumber)) continue;
+      const hits = hitCounts[i];
+      // Fewer than two hits never qualifies, whatever the project.
+      if (hits < 2) continue;
       const awProj = aw.customer || aw.project || "";
       const awSlug = awProj ? slugify(normalizeProjectAlias(awProj, aliasesMap) || awProj) : null;
       const sameProj = Boolean(projSlug && awSlug && projSlug === awSlug);
-      const goalLower = `${aw.goal ?? ""} ${aw.theme ?? ""}`.toLowerCase();
-      const hits = reqWords.filter((w) => goalLower.includes(w)).length;
       const minHits = sameProj ? 2 : 3;
       if (hits < minHits) continue;
       const score = hits * 10 + (sameProj ? 8 : 0);
@@ -912,7 +1184,7 @@ function findMatchedActiveWork({ text, prRef, prNumber, threadKey, project, acti
   return null;
 }
 
-function findMatchedThread({ text, replyText, prRef, prNumber, project, threads, threadsByKey, activeWorkItems }) {
+function findMatchedThread({ text, replyText, prRef, prNumber, project, threads, threadsByKey, matchIndex }) {
   // 1. Explicit threadKey mentioned in reply or request
   const keysIn = value => [...new Set([...String(value ?? "").matchAll(new RegExp(THREAD_KEY_IN_TEXT_RE.source, "g"))].map(match => match[1]))];
   const requestKeys = keysIn(text);
@@ -935,7 +1207,7 @@ function findMatchedThread({ text, replyText, prRef, prNumber, project, threads,
   }
 
   // 3. Only an actual scope match can borrow an Active Work owner.
-  const exactOwners = new Set(activeWorkItems.filter(item => exactScopeMatches(text, item))
+  const exactOwners = new Set(exactScopeRows(matchIndex.scope, text)
     .map(item => item.owner?.threadKey ?? item.ownerThreadKey).filter(Boolean));
   if (exactOwners.size === 1) {
     const key = [...exactOwners][0];
@@ -948,10 +1220,12 @@ function findMatchedThread({ text, replyText, prRef, prNumber, project, threads,
     let best = null;
     let bestScore = 0;
     const reqRepoLower = project?.repo ? String(project.repo).toLowerCase() : null;
-    for (const t of threads) {
+    // hitCounts[i]: how many request words the title of thread i contains.
+    const hitCounts = matchIndex.threadTitleWordHits(reqWords);
+    for (let i = 0; i < threads.length; i += 1) {
+      const t = threads[i];
       if (!t?.key || !t.title) continue;
-      const titleLower = String(t.title).toLowerCase();
-      const hits = reqWords.filter((w) => titleLower.includes(w)).length;
+      const hits = hitCounts[i];
       if (hits < 2) continue;
       const threadRepoLower = String(t.repo ?? "").toLowerCase();
       const sameProject = Boolean(project && (
@@ -1568,6 +1842,7 @@ export function buildOwnerRequestsLedger({
     ...(Array.isArray(activeWork?.items) ? activeWork.items : (Array.isArray(activeWork) ? activeWork : [])),
     ...(Array.isArray(portfolio?.projects) ? portfolio.projects.flatMap((p) => p.activeWork ?? []) : [])
   ];
+  const matchIndex = buildMatchIndex({ activeWorkItems, threads });
 
   // Pair each substantive owner request with its matching Supervisor reply
   // (preferring explicit replyToMessageId / requestId correlation so parallel
@@ -1744,7 +2019,7 @@ export function buildOwnerRequestsLedger({
       project: initialProj,
       threads,
       threadsByKey,
-      activeWorkItems
+      matchIndex
     });
     const matchedThread = threadMatch.thread;
     const matchQuality = threadMatch.quality;
@@ -1767,7 +2042,8 @@ export function buildOwnerRequestsLedger({
       threadKey,
       project: initialProj?.name ?? null,
       activeWorkItems,
-      aliasesMap
+      aliasesMap,
+      matchIndex
     });
 
     const finalProj = inferProject(entry.text, entry.replyText, projects, matchedThread, prRef, {
@@ -1925,7 +2201,7 @@ export function buildOwnerRequestsLedger({
     const scopeTurns = cap.scopeTurns?.length ? cap.scopeTurns : [{ id: cap.id, text: cap.text ?? cap.summary ?? "", at: cap.createdAt }];
     const entry = { text: scopeTurns.at(-1)?.text ?? "", createdAt: cap.scopeUpdatedAt ?? cap.createdAt, replyText: cap.lastReply ?? "", ownerConfirmedAfter: cap.ownerConfirmedAfter === true, isSplit: cap.isSplit === true, conversationKey: cap.conversationKey ?? "devices:supervisor:main" };
     const matchedThread = cap.threadKey ? threadsByKey.get(cap.threadKey) ?? null : null;
-    const matchedActiveWork = activeWorkItems.find(item => exactScopeMatches(scopeTurns.at(-1)?.text, item)) ?? null;
+    const matchedActiveWork = exactScopeRows(matchIndex.scope, scopeTurns.at(-1)?.text)[0] ?? null;
     const currentWatch = followThroughWatches.filter(watch => watch?.threadKey && watch.originMessageId
       && hasSourceMessage(cap, watch.originMessageId)
       && (!cap.isSplit || watch.threadKey === cap.threadKey
@@ -2563,3 +2839,20 @@ export class RequestsLedgerStore {
     try { this._write(doc); } catch { /* persistence of captured metadata is best-effort */ }
   }
 }
+
+// Exported for tests only, so they can check the cached and indexed matchers
+// against plain implementations. Not part of the ledger's API.
+export const requestMatchingForTests = Object.freeze({
+  stripReplyingToPrefix,
+  exactScopeMatches,
+  indexActiveWorkByScope,
+  exactScopeRows,
+  findTokenMatchIndex,
+  collectProjects,
+  findBestProjectInText,
+  splitOwnerRequests,
+  splitOwnerRequestsUncached,
+  distinctiveWords,
+  scopeWords,
+  substringHitCounter
+});

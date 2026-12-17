@@ -4894,7 +4894,37 @@ export class GoalContractStore {
       const doneBudget = Math.max(0, MAX_CONTRACTS - activeEntries.length);
       this.state.contracts = Object.fromEntries([...activeEntries, ...doneEntries.slice(0, doneBudget)]);
     }
+    if (this._batchDepth > 0) {
+      this._batchDirty = true;
+      return;
+    }
     writeJsonAtomic(this.filePath, this.state, 0o600);
+  }
+
+  // Run fn with file writes deferred: every change inside it updates and
+  // prunes the contracts in memory exactly as usual, and the file is written
+  // once (with the same atomic write) when fn finishes, also when it throws.
+  // A scan syncs every thread in a row, and rewriting the whole file for each
+  // one blocked the process for seconds. Nested batches write once, at the end
+  // of the outermost one. If fn throws, its error is the one reported.
+  batch(fn) {
+    this._batchDepth = (this._batchDepth ?? 0) + 1;
+    let finished = false;
+    try {
+      const result = fn();
+      finished = true;
+      return result;
+    } finally {
+      this._batchDepth -= 1;
+      if (this._batchDepth === 0 && this._batchDirty) {
+        this._batchDirty = false;
+        try {
+          writeJsonAtomic(this.filePath, this.state, 0o600);
+        } catch (error) {
+          if (finished) throw error;
+        }
+      }
+    }
   }
 
   get(threadKey) {

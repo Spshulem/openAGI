@@ -79,6 +79,7 @@ import { buildCanonicalPortfolio, reconcileOrphanedDecisions } from "./portfolio
 import { OwnerDirectiveStore, directiveFor, directiveReason, directiveTimestamp, parseOwnerDirectives } from "./owner-directives.js";
 import { isOwnerPrincipal } from "../owner-authority.js";
 import { RequestsLedgerStore } from "./requests-ledger.js";
+import { BoundedMemo, memoized } from "./bounded-memo.js";
 import { FRESHNESS_REASONS, SourceHealth, buildFreshness, markCardEvidence, prEvidence } from "./freshness.js";
 import { UsageMeter } from "./usage-meter.js";
 import { hasFollowupChoice, mergeCardBlocked, reconcileTerminalRead, terminalEntry, terminalPrView, treatsPrAsOpen } from "./terminal-prs.js";
@@ -163,10 +164,18 @@ function autoTrackRequest(text) {
   return AUTO_TRACK_OWNER_REQUEST_RE.test(value);
 }
 
+// The intake compares every tracked request with every Active Work goal, so
+// each distinct text is split into words once. The sets are only read.
+const REQUEST_WORDS_MEMO = new BoundedMemo({ maxEntries: 20_000, maxChars: 4_000_000 });
+
+function requestWords(value) {
+  return memoized(REQUEST_WORDS_MEMO, String(value ?? ""), text =>
+    new Set((text.toLowerCase().match(/[a-z][a-z0-9_-]{3,}/g) ?? []).filter(word => !AUTO_TRACK_STOP_WORDS.has(word))));
+}
+
 function requestWordOverlap(a, b) {
-  const words = (value) => new Set((String(value ?? "").toLowerCase().match(/[a-z][a-z0-9_-]{3,}/g) ?? []).filter(word => !AUTO_TRACK_STOP_WORDS.has(word)));
-  const left = words(a);
-  const right = words(b);
+  const left = requestWords(a);
+  const right = requestWords(b);
   let count = 0;
   for (const word of left) if (right.has(word)) count += 1;
   return count;
@@ -11464,77 +11473,96 @@ Command preview: ${card.command ?? "(not supplied)"}`,
     this._fastRequestsCache = { cachedAt: now, windowDays: 90, result: requestLedger };
 
     let tracked = 0;
-    for (const request of requestLedger.items ?? []) {
-      if (!request?.id || !autoTrackRequest(request.text)) continue;
-      const terminal = request.outcomeVerified === true
-        || request.stage === "done"
-        || request.status === "done"
-        || ["done", "dismissed"].includes(request.ownerOverride?.status)
-        || ["hold", "handled"].includes(request.ownerDirective);
-      if (terminal) continue;
-      const scopeText = (request.scopeTurns?.length
-        ? request.scopeTurns.map(turn => turn?.text).filter(Boolean).join("\n")
-        : request.text).trim();
-      const matchingWork = existingWork.some((work) => {
-        if (!work || work.archivedAt) return false;
-        if (work.dedupeKey === `request:${request.id}`) return true;
-        if (request.prRef && work.prRef && String(request.prRef).toLowerCase() === String(work.prRef).toLowerCase()) return true;
-        if (request.threadKey && work.owner?.threadKey === request.threadKey) {
-          return requestWordOverlap(request.text, work.goal) >= 2;
+    // trackWork() rewrites the whole active-work file on every call; write it
+    // once for the sweep instead. As before, a failed write never stops the
+    // intake, while an error from the sweep itself still propagates.
+    const sweep = () => {
+      for (const request of requestLedger.items ?? []) {
+        if (!request?.id || !autoTrackRequest(request.text)) continue;
+        const terminal = request.outcomeVerified === true
+          || request.stage === "done"
+          || request.status === "done"
+          || ["done", "dismissed"].includes(request.ownerOverride?.status)
+          || ["hold", "handled"].includes(request.ownerDirective);
+        if (terminal) continue;
+        const scopeText = (request.scopeTurns?.length
+          ? request.scopeTurns.map(turn => turn?.text).filter(Boolean).join("\n")
+          : request.text).trim();
+        const matchingWork = existingWork.some((work) => {
+          if (!work || work.archivedAt) return false;
+          if (work.dedupeKey === `request:${request.id}`) return true;
+          if (request.prRef && work.prRef && String(request.prRef).toLowerCase() === String(work.prRef).toLowerCase()) return true;
+          if (request.threadKey && work.owner?.threadKey === request.threadKey) {
+            return requestWordOverlap(request.text, work.goal) >= 2;
+          }
+          return requestWordOverlap(request.text, work.goal) >= 4;
+        });
+        const exactRequestWork = existingWork.find((work) => work?.dedupeKey === `request:${request.id}`) ?? null;
+        const receiptRequired = /\b(?:upload|record|submit|publish|send|deliver|notify|deploy|install|release|external|video|receipt)\b/i.test(scopeText);
+        if (exactRequestWork) {
+          // Reconcile later scope turns into the same durable commitment rather
+          // than silently keeping the original, narrower acceptance contract.
+          try {
+            this.activeWork.trackWork({
+              id: exactRequestWork.id,
+              goal: scopeText,
+              doneCriteria: receiptRequired
+                ? "Direct external outcome receipt, destination and readback verified against the exact request scope."
+                : "Direct outcome evidence and owner-visible follow-up verified against the exact request scope.",
+              acceptanceCriteria: receiptRequired
+                ? "A direct receipt or reproducible result exists; assistant prose alone is insufficient."
+                : "A direct result or test/readback exists; assistant prose alone is insufficient.",
+              nextAction: request.statusReason || "Inspect the owning session and verify the result against a direct receipt.",
+              state: ["blocked", "retrying", "unblocking"].includes(request.status) || request.stage === "waiting_on_you" ? "blocked" : "active",
+              threadKey: request.threadKey ?? undefined,
+              prRef: request.prRef ?? undefined
+            });
+          } catch { /* retain the previous contract if a historical row is malformed */ }
+          continue;
         }
-        return requestWordOverlap(request.text, work.goal) >= 4;
-      });
-      const exactRequestWork = existingWork.find((work) => work?.dedupeKey === `request:${request.id}`) ?? null;
-      const receiptRequired = /\b(?:upload|record|submit|publish|send|deliver|notify|deploy|install|release|external|video|receipt)\b/i.test(scopeText);
-      if (exactRequestWork) {
-        // Reconcile later scope turns into the same durable commitment rather
-        // than silently keeping the original, narrower acceptance contract.
+        if (matchingWork) continue;
+
+        const blocked = ["blocked", "retrying", "unblocking"].includes(request.status)
+          || request.stage === "waiting_on_you";
         try {
           this.activeWork.trackWork({
-            id: exactRequestWork.id,
+            dedupeKey: `request:${request.id}`,
+            project: request.project,
+            theme: request.theme,
             goal: scopeText,
+            originalAsk: request.text,
             doneCriteria: receiptRequired
-              ? "Direct external outcome receipt, destination and readback verified against the exact request scope."
-              : "Direct outcome evidence and owner-visible follow-up verified against the exact request scope.",
+              ? "Direct external outcome receipt, destination and readback verified against the exact request."
+              : "Direct outcome evidence and owner-visible follow-up verified against the exact request.",
             acceptanceCriteria: receiptRequired
               ? "A direct receipt or reproducible result exists; assistant prose alone is insufficient."
               : "A direct result or test/readback exists; assistant prose alone is insufficient.",
             nextAction: request.statusReason || "Inspect the owning session and verify the result against a direct receipt.",
-            state: ["blocked", "retrying", "unblocking"].includes(request.status) || request.stage === "waiting_on_you" ? "blocked" : "active",
+            blocker: blocked ? (request.statusReason || "Request is awaiting a verified outcome or owner decision.") : null,
+            state: blocked ? "blocked" : "active",
+            permittedNudges: "none",
+            cadence: "daily",
             threadKey: request.threadKey ?? undefined,
-            prRef: request.prRef ?? undefined
+            prRef: request.prRef ?? undefined,
+            pinned: false
           });
-        } catch { /* retain the previous contract if a historical row is malformed */ }
-        continue;
+          tracked += 1;
+        } catch { /* one malformed historical row must not stop the intake sweep */ }
       }
-      if (matchingWork) continue;
-
-      const blocked = ["blocked", "retrying", "unblocking"].includes(request.status)
-        || request.stage === "waiting_on_you";
+    };
+    const activeWork = this.activeWork;
+    if (typeof activeWork?.batch === "function") {
+      let swept = false;
       try {
-        this.activeWork.trackWork({
-          dedupeKey: `request:${request.id}`,
-          project: request.project,
-          theme: request.theme,
-          goal: scopeText,
-          originalAsk: request.text,
-          doneCriteria: receiptRequired
-            ? "Direct external outcome receipt, destination and readback verified against the exact request."
-            : "Direct outcome evidence and owner-visible follow-up verified against the exact request.",
-          acceptanceCriteria: receiptRequired
-            ? "A direct receipt or reproducible result exists; assistant prose alone is insufficient."
-            : "A direct result or test/readback exists; assistant prose alone is insufficient.",
-          nextAction: request.statusReason || "Inspect the owning session and verify the result against a direct receipt.",
-          blocker: blocked ? (request.statusReason || "Request is awaiting a verified outcome or owner decision.") : null,
-          state: blocked ? "blocked" : "active",
-          permittedNudges: "none",
-          cadence: "daily",
-          threadKey: request.threadKey ?? undefined,
-          prRef: request.prRef ?? undefined,
-          pinned: false
+        activeWork.batch(() => {
+          sweep();
+          swept = true;
         });
-        tracked += 1;
-      } catch { /* one malformed historical row must not stop the intake sweep */ }
+      } catch (error) {
+        if (!swept) throw error;
+      }
+    } else {
+      sweep();
     }
     if (tracked > 0) {
       this.syncWorkBlockers();
@@ -11910,7 +11938,15 @@ Command preview: ${card.command ?? "(not supplied)"}`,
   // whether idle/finished sessions actually completed their full in-scope goal
   // (continuing safe unfinished milestones/stages or raising an immediate owner
   // decision alert on Hard Red-Line gates and genuine owner-only blockers).
-  processGoalCompletionContracts({
+  // Every scanned thread is synced in one pass, so the contracts file is
+  // written once at the end of the pass instead of once per thread.
+  processGoalCompletionContracts(options = {}) {
+    const contracts = this.goalContracts;
+    const run = () => this._processGoalCompletionContracts(options);
+    return typeof contracts?.batch === "function" ? contracts.batch(run) : run();
+  }
+
+  _processGoalCompletionContracts({
     items = [],
     decisions = [],
     asks = [],
