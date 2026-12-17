@@ -66,7 +66,7 @@ function claudeQuestionText(content) {
     .map((block) => questionText(block.input)).filter(Boolean).join("\n\n");
 }
 
-export function claudeAssistantText(content) {
+function claudeAssistantText(content) {
   const blocks = Array.isArray(content) ? content : [];
   // Only a reply sent to a session socket is owner-visible. Other tool
   // inputs, including messages to subagents, stay out of the conversation.

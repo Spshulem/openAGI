@@ -2368,7 +2368,11 @@ export class FleetSupervisor {
       ...(Number.isFinite(pr.additions) ? { additions: pr.additions } : {}),
       ...(Number.isFinite(pr.deletions) ? { deletions: pr.deletions } : {}),
       ...(Number.isFinite(pr.changedFiles) ? { changedFiles: pr.changedFiles } : {}),
-      createdAt: pr.createdAt ?? null, mergedAt: pr.mergedAt ?? null, closedAt: pr.closedAt ?? null
+      createdAt: pr.createdAt ?? null, mergedAt: pr.mergedAt ?? null, closedAt: pr.closedAt ?? null,
+      // What the stalled-session evidence reads and the fingerprint does not.
+      ...(pr.baseRef ? { baseRef: pr.baseRef } : {}),
+      ...(pr.author ? { author: pr.author } : {}),
+      ...(typeof pr.authoredByViewer === "boolean" ? { authoredByViewer: pr.authoredByViewer } : {})
     });
     const readAtOf = (ref) => (Number.isFinite(this.prReadAt.get(ref)) ? { readAt: new Date(this.prReadAt.get(ref)).toISOString() } : {});
     const entries = [...this.lastPrReads].slice(-400).map(([ref, pr]) => [ref, { ...compact(pr), ...readAtOf(ref) }]);
@@ -19372,7 +19376,15 @@ Command preview: ${card.command ?? "(not supplied)"}`,
               unresolvedThreads: pr.unresolvedThreads,
               mergeState: pr.mergeState,
               reviewDecision: pr.reviewDecision ?? null,
-              head: String(pr.headOid ?? "").slice(0, 10)
+              head: String(pr.headOid ?? "").slice(0, 10),
+              // For the stalled-session evidence: the conflict flag apart
+              // from the merge state, who opened it, and when it settled.
+              mergeable: pr.mergeable ?? null,
+              baseRef: pr.baseRef || null,
+              author: pr.author ?? null,
+              authoredByViewer: pr.authoredByViewer ?? null,
+              mergedAt: pr.mergedAt ?? null,
+              closedAt: pr.closedAt ?? null
             }
           : (thread.prRefs?.[0] ? { ref: thread.prRefs[0], url: prUrlForRef(thread.prRefs[0]), state: null } : null),
         lastActivityAt: thread.lastActivityAt ?? null,

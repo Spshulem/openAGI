@@ -759,3 +759,16 @@ test("fetchPrStateLite reads only states, tells a number that is no PR from an u
   assert.equal(none.size, 0);
   assert.deepEqual([...failed], ["buildbetter-app/buildbetter#7089"]);
 });
+
+test("a full read carries who opened the pull request and whether that is the account the read was made with", () => {
+  const node = { number: 9, headRefOid: "c".repeat(40), state: "OPEN", comments: { nodes: [] } };
+  const read = (extra) => normalizePr(BBAPP, { ...node, ...extra }, config());
+  // The same query asks for it: no extra call to GitHub.
+  assert.match(buildPrQuery([{ repo: BBAPP, number: 9 }]), /author\{login\} viewerDidAuthor/);
+  // GitHub does not count an approving review from the author, so a review
+  // asked of this account cannot unblock its own pull request.
+  assert.deepEqual([read({ author: { login: "owner-account" }, viewerDidAuthor: true }).author, read({ author: { login: "owner-account" }, viewerDidAuthor: true }).authoredByViewer], ["owner-account", true]);
+  assert.deepEqual([read({ author: { login: "teammate" }, viewerDidAuthor: false }).author, read({ author: { login: "teammate" }, viewerDidAuthor: false }).authoredByViewer], ["teammate", false]);
+  // A deleted account has no author, and an older response has neither field.
+  assert.deepEqual([read({ author: null }).author, read({}).authoredByViewer], [null, null]);
+});

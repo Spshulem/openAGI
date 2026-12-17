@@ -53,7 +53,7 @@ function stackParent(node) {
 }
 
 const PR_FRAGMENT = [
-  "fragment P on PullRequest { number url title body additions deletions changedFiles state isDraft headRefName headRefOid baseRefName mergeStateStatus mergeable reviewDecision createdAt updatedAt mergedAt closedAt",
+  "fragment P on PullRequest { number url title body additions deletions changedFiles state isDraft headRefName headRefOid baseRefName mergeStateStatus mergeable reviewDecision createdAt updatedAt mergedAt closedAt author{login} viewerDidAuthor",
   STACK_FIELDS,
   " commits(last:1){nodes{commit{oid committedDate statusCheckRollup{state contexts(first:100){checkRunCountsByState{state count} statusContextCountsByState{state count} nodes{__typename",
   " ... on CheckRun{name status conclusion startedAt completedAt detailsUrl} ... on StatusContext{context state createdAt}}}}}}}",
@@ -393,7 +393,12 @@ export function normalizePr(repo, node, config) {
     updatedAt: node.updatedAt ?? null,
     // When a merged or closed PR settled; an agent ask older than this is answered.
     mergedAt: node.mergedAt ?? null,
-    closedAt: node.closedAt ?? null
+    closedAt: node.closedAt ?? null,
+    // Who opened it, and whether that is the account these reads are made
+    // with. GitHub does not count an approving review from a pull request's
+    // own author, so a review asked of that account cannot unblock it.
+    author: node.author?.login ?? null,
+    authoredByViewer: typeof node.viewerDidAuthor === "boolean" ? node.viewerDidAuthor : null
   };
 }
 
