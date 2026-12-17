@@ -364,7 +364,17 @@ const oneLine = (value) => String(value ?? "").replace(/\s*\n+\s*/g, " ").replac
 // becomes one space. So a bare carriage return or a line separator cannot
 // start a line of the review's own, and an invisible character cannot hide
 // a word from a check that the owner would still read.
-const INVISIBLE_RE = /[\p{Cf}\p{Default_Ignorable_Code_Point}]/gu;
+const INVISIBLE_RE = (() => {
+  try {
+    // Some embedded Node runtimes support the general category but do not
+    // know the Default_Ignorable_Code_Point property. Keep the broader
+    // matcher available where it exists without making the module fail to
+    // parse on those runtimes.
+    return new RegExp(String.raw`[\p{Cf}\p{Default_Ignorable_Code_Point}]`, "gu");
+  } catch {
+    return /[\u00AD\u061C\u180E\u200B-\u200F\u202A-\u202E\u2060-\u206F\uFE00-\uFE0F\uFEFF]/gu;
+  }
+})();
 // A blank braille cell shows as a space, so it is one.
 const SPACE_RUN_RE = /[\s\p{Cc}⠀]+/gu;
 // Folding alone would turn "10⁶" into "106", "3¾" into "33⁄4"
