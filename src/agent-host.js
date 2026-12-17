@@ -709,32 +709,53 @@ export class AgentHost {
     const ownerGuidance = !isolatedContext && !ephemeral && (principal || isSupervisorThread)
       ? supervisorOwnerGuidance(this.runtime, { includeSkills: isSupervisorThread })
       : null;
-    // Isolate proactive check-in / post-send blasts from hijacking
-    // lastAssistantMsg: prefer Peri's real conversational reply over background
-    // digests, unless a proactive check-in is literally the last message since
-    // the owner last spoke and poses a direct question.
-    const lastNonProactiveAssistantIndex = priorHistory.findLastIndex(
+    // Which earlier message a bare "yes" may be read against. With no
+    // agent-written check-in in play this is as it always was: the
+    // Supervisor's last ordinary message (a reply, or a scheduled run's
+    // result), or a proactive notice when that is the last message and poses
+    // a direct question.
+    const lastNonProactiveAssistant = priorHistory.findLast(
       (m) => m?.role === "assistant" && typeof m?.content === "string" && !isProactiveSupervisorMessage(m)
     );
-    const lastNonProactiveAssistant = priorHistory[lastNonProactiveAssistantIndex];
     const tailMsg = priorHistory.at(-1);
     const tailText = typeof tailMsg?.content === "string" ? tailMsg.content : "";
     // A check-in worded by the review turn is model text built from coding
     // agents' transcripts. It must never be the proposal a bare "yes"
     // accepts (an autonomy change, a secret hand-off, a skill edit), so only
     // a check-in marked as code-built may be read that way. Unmarked ones
-    // fail closed. And while one sits after the Supervisor's last ordinary
-    // reply, that older reply gives no cover either: the owner's "yes" may
-    // be answering the check-in. Explicit owner words still act. The turn
-    // is marked, so an assent in other words ("go ahead", "sounds good")
-    // is held to the same rule (ToolRegistry.ownerInvoke).
+    // fail closed. While one is pending, nothing else gives cover either,
+    // because the owner's "yes" may be answering the check-in: not an older
+    // reply, and not a scheduled result, a failed turn's record or any other
+    // post that landed after the check-in. It is pending until the owner has
+    // spoken after it and the Supervisor has replied to that or a later
+    // message of the owner's.
+    // Both are read from server-written marks only: the owner's own message
+    // is a user message the transport authenticated as the owner's
+    // (authority), and the Supervisor's own reply is the assistant message
+    // written in answer to such a turn (ownerTurn). A scheduled prompt and
+    // its result, a "couldn't complete that request" record, a brief, and a
+    // message a paired computer appended carry neither. Explicit owner words
+    // still act. The turn is marked, so the other bare assent phrases ("go
+    // ahead", "sounds good") are held to the same rule
+    // (ToolRegistry.ownerInvoke). A reply that agrees in words outside that
+    // list is judged by the ordinary intent rules.
+    const isOwnTurn = (m) => m?.role === "user" && m.metadata?.authority?.kind === "owner";
+    const isOwnReply = (m) => m?.role === "assistant" && typeof m?.content === "string" && !isProactiveSupervisorMessage(m)
+      && Boolean(m.metadata?.ownerTurn) && typeof m.metadata.ownerTurn === "object";
     const mayBeAssentProposal = (m) => !isDecisionCheckinMessage(m) || m.metadata?.proactiveMeta?.composedBy === "template";
-    const modelCheckinSinceReply = priorHistory.slice(lastNonProactiveAssistantIndex + 1).some((m) => !mayBeAssentProposal(m));
+    const lastModelCheckinIndex = priorHistory.findLastIndex((m) => !mayBeAssentProposal(m));
+    // The owner's first own message after it, and an own reply after that
+    // message: a reply to a turn that was already running when the check-in
+    // landed does not count.
+    const ownTurnAfterCheckin = lastModelCheckinIndex === -1 ? -1
+      : priorHistory.findIndex((m, index) => index > lastModelCheckinIndex && isOwnTurn(m));
+    const modelCheckinPending = lastModelCheckinIndex !== -1
+      && (ownTurnAfterCheckin === -1 || !priorHistory.some((m, index) => index > ownTurnAfterCheckin && isOwnReply(m)));
     const tailProactiveAsksQuestion = Boolean(
       isProactiveSupervisorMessage(tailMsg)
       && (/\?/.test(tailText) || /\b(?:decision\s+now|options:|option\s*1|should\s+i|may\s+i|do\s+you\s+want|approve|merge)\b/i.test(tailText))
     );
-    const lastAssistantMsg = modelCheckinSinceReply
+    const lastAssistantMsg = modelCheckinPending
       ? null
       : tailProactiveAsksQuestion
         ? tailMsg
@@ -770,7 +791,7 @@ export class AgentHost {
         configurable: true,
       });
       Object.defineProperty(turnState, "modelCheckinPending", {
-        value: modelCheckinSinceReply,
+        value: modelCheckinPending,
         enumerable: false,
         writable: false,
         configurable: true,

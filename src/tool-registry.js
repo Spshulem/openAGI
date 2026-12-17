@@ -6,6 +6,8 @@ import { resolveDataDir } from "./data-dir.js";
 import { explainEmptyMcpLookup, oauthLoginNote } from "./mcp-diagnosis.js";
 import { describeSchedule, parseScheduleDays, scheduledPromptSpec, sameScheduledPrompt, trackedRecheckTarget } from "./scheduled-prompt.js";
 import {
+  intentAsksScheduleChange,
+  intentMentionsCheckinSettings,
   intentCovers,
   intentFamilies,
   isBareAssent,
@@ -18,7 +20,7 @@ import {
 } from "./owner-authority.js";
 import { evaluateOwnerIntentClarityWithDecisions } from "./fleet/decisions-gate.js";
 import { autoApproveCategoryForTool, isHardRedLineAction } from "./fleet/preferences.js";
-import { CHECKIN_JOB_ID, CHECKIN_JOB_NAME } from "./fleet/checkin-compose.js";
+import { CHECKIN_JOB_ID, CHECKIN_JOB_NAME, isSupervisorCheckinJob } from "./fleet/checkin-compose.js";
 import { OWNER_POLICY_CORRECTION_RE, OWNER_RULE_TAG, SUPERVISOR_SKILL_PREFIX, extractUnquotedProposalTail, isExplicitOwnerAssent, ownerAuthorsProcedure, stripQuotedProposalText } from "./owner-guidance.js";
 import { argsDigest } from "./pending-actions.js";
 import { applySessionReasoningEffort, describeSessionReasoningEffort, normalizeReasoningEffort } from "./session-reasoning-effort.js";
@@ -574,10 +576,16 @@ export class ToolRegistry {
       categoryAutoApprove
       || (isOwnerNonVoiceSupervisor && turn.supervisorAutoApprove === true && tool.supervisorAutoApprove === true && !(hardRedLine && tool.name.startsWith("fleet_")))
     );
-    // A model-written check-in is the last thing said and the owner's words
-    // are assent only. Which action that assent means is then a model's
-    // reading of model-written text, so no wording of it names the action:
-    // "go ahead" is held like "yes", read back, and run on its code.
+    // A model-written check-in sits after the owner's last own message and
+    // the owner's words are one of the bare assent phrases isBareAssent
+    // knows ("yes", "go ahead", "sounds good", "lgtm", "option 1"). Which
+    // action such a reply means is a model's reading of model-written text,
+    // so the call is held, read back, and run on its code. That is a fixed
+    // list of phrases, not every way to agree: an assent in other words
+    // ("accept it", "let's do it") is not recognised here and goes through
+    // the ordinary intent rules below (isSupervisorActionableDirective,
+    // intentCovers, the decisions check), which is how every reply to a
+    // check-in was judged before check-ins were model-written.
     const assentToModelCheckin = turn.modelCheckinPending === true && isBareAssent(turn.intent ?? "");
     const directiveMatch = categoryDirectiveAllowed && !assentToModelCheckin
       && isSupervisorActionableDirective(turn.intent ?? "", { previousAssistantText: prevAssistant });
@@ -602,7 +610,17 @@ export class ToolRegistry {
       && intentCovers(turn.intent ?? "", tool.name)
       && spokenRequestNamesTarget(turn.intent ?? "", { names: [args?.name, args?.workspace, args?.project], message: args?.message });
     const categoryInsist = categoryAlwaysAsk && !refinedConfirmed ? `${categoryId} is set to always confirm` : false;
-    const insist = safeOwnerConfirm(tool.ownerConfirm, args, context) || categoryInsist || (owner.via === "voice" && !spokenExactly);
+    // Muting, slowing or re-formatting the check-ins through the preferences
+    // is the same change as editing the check-in job. While a model-written
+    // check-in is pending it is not made on a bare assent to it, nor on a
+    // message that says nothing about check-ins or notifications ("thanks",
+    // a thumbs-up): it is read back. The owner's own words about them act
+    // at once, as before.
+    const checkinSettingsInsist = turn.modelCheckinPending === true && isSafePreferenceBookkeeping
+      && (assentToModelCheckin
+        ? "your reply agreed to a check-in a model wrote, and this would change the check-in settings"
+        : !intentMentionsCheckinSettings(turn.intent ?? "") && "your message said nothing about the check-ins, and this would change the check-in settings");
+    const insist = safeOwnerConfirm(tool.ownerConfirm, args, context) || categoryInsist || checkinSettingsInsist || (owner.via === "voice" && !spokenExactly);
     if (refinedConfirmed && !insist) {
       turn.refinedConfirmedTools.delete(tool.name);
     }
@@ -1811,6 +1829,21 @@ export function registerCoreTools(registry, runtime) {
       required: ["id"],
       additionalProperties: false
     },
+    // Only a change to the built-in check-in job that the owner's own words
+    // did not ask for is read back (checkinJobChangeNeedsOwner); every other
+    // call runs as before.
+    needsConfirmation: true,
+    confirmationRequired: (args, context) => checkinJobChangeNeedsOwner(args, context),
+    ownerConfirm: (args, context) => checkinJobChangeNeedsOwner(args, context),
+    summarize: (args) => (args?.id === CHECKIN_JOB_ID
+      ? `Change the "${CHECKIN_JOB_NAME}" schedule: ${[
+          args.prompt !== undefined ? `replace its instruction with "${String(args.prompt).replace(/\s+/g, " ").trim().slice(0, 70)}"` : null,
+          args.enabled === false ? "pause it" : args.enabled === true ? "resume it" : null,
+          args.intervalSeconds !== undefined ? `run it every ${Math.round(Number(args.intervalSeconds) / 60)} minutes` : null,
+          args.dailyAt !== undefined ? `run it daily at ${String(args.dailyAt).slice(0, 5)}` : null,
+          args.runNow === true ? "run it now" : null
+        ].filter(Boolean).join(", ") || "no change"}`
+      : `Update schedule ${String(args?.id ?? "").slice(0, 80)}`),
     handler: async (args, context) => {
       requireScheduleOwner(context);
       if (!runtime.cron) throw new Error("Cron scheduler is not available.");
@@ -1830,7 +1863,9 @@ export function registerCoreTools(registry, runtime) {
       if (args.runNow === true && args.id !== CHECKIN_JOB_ID) throw new Error(`Only "${CHECKIN_JOB_NAME}" can be run now from here.`);
       const patch = {};
       if (args.prompt !== undefined) {
-        if (job.task !== "prompt") throw new Error("Only scheduled prompts have editable prompt text.");
+        // The check-in job has its own task name; its prompt is the owner's
+        // instruction for the review and is edited like any other.
+        if (job.task !== "prompt" && !isSupervisorCheckinJob(job)) throw new Error("Only scheduled prompts have editable prompt text.");
         const prompt = String(args.prompt).trim();
         if (!prompt || prompt.length > 4000) throw new Error("Provide a prompt of 1-4000 characters.");
         patch.input = { ...job.input, prompt };
@@ -2975,6 +3010,31 @@ function ownerStatesRule(context) {
 // owner's own turn, or a card the owner approved, may read or change them.
 function isScheduleOwner(context) {
   return isOwnerPrincipal(context?.__owner) || context?.__confirmed === true;
+}
+
+// What a call to update_cron_job changes about the built-in check-in job
+// that shapes or stops every later check-in: its prompt (the owner's
+// instruction for each review), a pause, or its timing. Resuming it and
+// running it once now are neither.
+function checkinJobChange(args) {
+  return args?.id === CHECKIN_JOB_ID
+    && (args.prompt !== undefined || args.enabled === false || args.intervalSeconds !== undefined || args.dailyAt !== undefined || args.days !== undefined);
+}
+
+// Why such a change waits for the owner's confirmation, or false. The stored
+// prompt is put in front of every later review as the owner's instruction,
+// so it changes on the owner's own words only. It is read back when the
+// owner's reply was a bare assent to a model-written check-in (always), and
+// when the turn read text that is not the owner's and the owner's words ask
+// for no schedule or check-in change. "Change the check-in prompt to ..." or
+// "pause the check-ins" runs at once.
+function checkinJobChangeNeedsOwner(args, context) {
+  if (!checkinJobChange(args) || !isOwnerPrincipal(context?.__owner)) return false;
+  const turn = context?.__turn && typeof context.__turn === "object" ? context.__turn : null;
+  if (!turn) return false;
+  if (turn.modelCheckinPending === true && isBareAssent(turn.intent ?? "")) return "your reply agreed to a check-in a model wrote, and this would change the check-in schedule itself";
+  if (turn.untrusted === true && !intentAsksScheduleChange(turn.intent ?? "")) return "this turn read text that is not yours, and your message did not plainly ask for a change to the check-in schedule";
+  return false;
 }
 
 function requireScheduleOwner(context) {

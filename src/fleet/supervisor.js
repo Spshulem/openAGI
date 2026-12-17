@@ -42,7 +42,7 @@ import { MergeAttempts, mergeAttemptKey } from "./merge-attempts.js";
 import { HANDOFF_RETRY_MS, HandoffQueue, handoffStaleReason } from "./handoff-queue.js";
 import { HandoffWatchStore, evaluateHandoffWatch, formatCharterHeaderForWorker } from "./handoff-watch.js";
 import { throttleFor } from "./github-throttle.js";
-import { AFFIRMATIVE_ANSWERS, applyPreferencePatch, classifyQuestionSlice, effectiveCheckinCooldownMs, isSuppressedByQuietCadence, isSuppressedFromProactiveChat, SAFE_SLICES, autoSliceAnswer, recordAutonomousSliceAction, recordPreferenceSignal, syncLearnedMergeHabitsToPreferences, effectiveCheckinComposer } from "./preferences.js";
+import { AFFIRMATIVE_ANSWERS, applyPreferencePatch, classifyQuestionSlice, effectiveCheckinCooldownMs, isSuppressedByQuietCadence, isSuppressedFromProactiveChat, SAFE_SLICES, autoSliceAnswer, recordAutonomousSliceAction, recordPreferenceSignal, syncLearnedMergeHabitsToPreferences, checkinComposerInForce } from "./preferences.js";
 import { dedupeDecisionDeltas, reviewProactiveUpdateWithAgent, isProactiveCheckinMessage } from "./proactive-gate.js";
 import {
   CHECKIN_DRAFT_TTL_MS,
@@ -50,6 +50,7 @@ import {
   CHECKIN_ORIGIN,
   CHECKIN_REJUDGE_MS,
   CHECKIN_REJUDGE_URGENT_MS,
+  CHECKIN_RUN_STALE_MS,
   CHECKIN_SESSION_ID,
   CHECKIN_SKIP_VERDICTS,
   CHECKIN_SUBMIT_ATTEMPTS,
@@ -1652,6 +1653,11 @@ export class FleetSupervisor {
     this.checkinRun = null;
     this.checkinDrafts = new Map();
     this.checkinReviews = [];
+    // The scheduled run that is past its instant part (asking the hub,
+    // reviewing, at the gate, posting), awaited or not: a promise of its
+    // summary. A run that arrives meanwhile waits for the next time.
+    this.checkinInFlight = null;
+    this.checkinInFlightSince = 0;
     // A scheduled check-in that arrived before a scan had finished: it runs
     // when that scan does, from what the scan found.
     this.checkinAfterScan = null;
@@ -4502,8 +4508,9 @@ Command preview: ${card.command ?? "(not supplied)"}`,
       try { return build(); } catch (error) { degrade(name, error); return fallback; }
     };
     const deck = part("deck", () => buildSupervisorDeck(baseState, {
-      // The composer read out is the one in force (the environment can hold it).
-      preferences: { ...store.preferences(), checkinComposer: this.checkinComposer() },
+      // The composer read out is the one in force, with what decided it
+      // (the environment or a worker-only pairing can hold it).
+      preferences: { ...store.preferences(), ...this.checkinComposerReadOut() },
       now: this.now(),
       threadsByKey: new Map([...this.knownThreads, ...this.lastThreads]),
       prsByKey: this.lastPrs,
@@ -9519,7 +9526,25 @@ Command preview: ${card.command ?? "(not supplied)"}`,
   }
 
   checkinComposer() {
-    return effectiveCheckinComposer(this.store.preferences());
+    return this.checkinComposerInForce().composer;
+  }
+
+  // The composer in force and what decided it (see checkinComposerInForce
+  // in preferences.js). A worker-only node is one paired to a main without
+  // the owner's credential: what it posts stays in its own Supervisor chat.
+  checkinComposerInForce() {
+    let workerOnlyNode = false;
+    try {
+      const nodeConfig = this.dataDir ? readNodeConfig(this.dataDir) : null;
+      workerOnlyNode = Boolean(nodeConfig?.remote && !nodeConfig?.ownerProxyToken);
+    } catch { workerOnlyNode = false; }
+    return checkinComposerInForce(this.store.preferences(), { workerOnlyNode });
+  }
+
+  // The two fields state and fleet_status show for it.
+  checkinComposerReadOut() {
+    const inForce = this.checkinComposerInForce();
+    return { checkinComposer: inForce.composer, checkinComposerReason: inForce.reason };
   }
 
   // On a node paired to a hub the owner's next "yes" is read by the hub.
@@ -9609,7 +9634,7 @@ Command preview: ${card.command ?? "(not supplied)"}`,
     const contexts = new Map();
     const openQs = this.store.openQuestions().map(q => this.questionForOwner(q)).filter(Boolean).filter((q) => !this.awaitingReview.has(q.id) && !q.snoozedAt
       && !(isDeployApprovalGoalGate(q) && this.isStaleGoalGateQuestion(q)));
-    if (!openQs.length) return { stop: true, result: { posted: false, reason: "no-delta" } };
+    if (!openQs.length) return { stop: true, open: cooling ? null : new Map(), result: { posted: false, reason: "no-delta" } };
     // Reuse the card projection, including live PR state, context holds,
     // canonical deduplication, and the same owner-only classification.
     const deck = this.ownerDecisionDeck(openQs, snapshot ?? this.store.state.snapshot, { onCardError: () => {} });
@@ -9656,6 +9681,10 @@ Command preview: ${card.command ?? "(not supplied)"}`,
       return Boolean(ctx && !ctx.missing.includes("decision") && (ctx.goal || ctx.itemName) && (ctx.blocked || ctx.status));
     });
     const { deltas: unsurfaced } = this.store.diffSurfacedDecisions(verified, { now: started });
+    // Every decision a check-in could still raise in its present state, for
+    // pruneCheckinDrafts. Not known while the cooldown hides all but the
+    // urgent ones.
+    const open = cooling ? null : new Map(unsurfaced.map((delta) => [delta.decisionKey, delta.materialHash]));
     // A decision the check-in already looked at and did not post is not
     // judged again while it is unchanged: until its material hash changes or
     // the re-judge window passes (shorter for an urgent one).
@@ -9676,7 +9705,7 @@ Command preview: ${card.command ?? "(not supplied)"}`,
     this.store.touchCheckinVerdicts(skipped, { now: started });
     if (!rawDeltas.length) {
       if (cooling) return { stop: true, result: { posted: false, reason: "cooldown" } };
-      return { stop: true, result: { posted: false, reason: "no-delta" } };
+      return { stop: true, open, result: { posted: false, reason: "no-delta" } };
     }
 
     // The top few, most consequential first: merge/ready asks, then agent
@@ -9688,9 +9717,9 @@ Command preview: ${card.command ?? "(not supplied)"}`,
     // so identical items never appear back-to-back in one check-in.
     const deltas = dedupeDecisionDeltas(sortedDeltas, (q) => contexts.get(q.id))
       .map((delta) => ({ ...delta, ctx: contexts.get(delta.question.id) ?? this.decisionContextFor(delta.question), urgent: urgentIds.has(delta.question.id) }));
-    if (!deltas.length) return { stop: true, result: { posted: false, reason: "no-delta" } };
+    if (!deltas.length) return { stop: true, open, result: { posted: false, reason: "no-delta" } };
     // At most four per check-in; the rest stay pending for the next one.
-    return { stop: false, deltas: deltas.slice(0, CHECKIN_MAX_DECISIONS), eligible: deltas };
+    return { stop: false, open, deltas: deltas.slice(0, CHECKIN_MAX_DECISIONS), eligible: deltas };
   }
 
   // The fixed four-part form for one decision: the whole check-in when the
@@ -9843,8 +9872,9 @@ Command preview: ${card.command ?? "(not supplied)"}`,
   }
 
   // Runs the review turn over the candidates and sorts its answer into what
-  // to post. Per candidate: ask -> the agent's own item; unsure, or a skip
-  // the record does not bear out -> the form, labelled; already asked /
+  // to post. Per candidate: ask -> the agent's own item; unsure with an item
+  // -> that item with what could not be confirmed; unsure without one, or a
+  // skip the record does not bear out -> the form, labelled; already asked /
   // answered / moot that the record supports -> a skip record, nothing
   // posted; no usable row -> held, and after repeated failures (at once for
   // an urgent one) the form, labelled as an automatic summary.
@@ -9855,7 +9885,7 @@ Command preview: ${card.command ?? "(not supplied)"}`,
     let held = 0;
     let fallback = 0;
     const note = (delta, verdict, reason) => verdicts.push({ title: clampText(delta.ctx?.itemName || delta.question.title || "Untitled decision", 140), verdict, reason: reason ?? null });
-    const fromDraft = (delta, draft) => (draft.kind === "ask"
+    const fromDraft = (delta, draft) => (draft.row?.item
       ? { delta, composedBy: "agent", lines: renderComposedItem({ badge: delta.change === "updated" ? "Changed" : "New", row: draft.row, expect: draft.expect, questionId: delta.question.id }).split("\n") }
       : { delta, composedBy: "template", lines: this.renderTemplateItem(delta, { note: CHECKIN_UNSURE_NOTE }) });
     // What a review decided for a decision is kept until it is posted, so a
@@ -9870,6 +9900,17 @@ Command preview: ${card.command ?? "(not supplied)"}`,
       byKey.set(delta.decisionKey, { delta, composedBy: "template", lines: this.renderTemplateItem(delta, { note: CHECKIN_UNAVAILABLE_NOTE }) });
       fallback += 1;
       note(delta, "fallback", `${why}; automatic summary used`);
+    };
+    // A review that gave nothing usable for a decision: counted, and held
+    // until it has failed often enough (at once for an urgent one) to put
+    // up the automatic summary instead.
+    const failed = (delta, why) => {
+      const failures = this.store.noteCheckinFailure(delta.decisionKey, delta.materialHash, { now: started, reason: why });
+      if (delta.urgent || failures >= CHECKIN_FAILURES_BEFORE_FALLBACK) fallBack(delta, why);
+      else {
+        held += 1;
+        note(delta, "held", `${why}; trying again next run`);
+      }
     };
     const pending = [];
     for (const delta of deltas) {
@@ -9898,7 +9939,19 @@ Command preview: ${card.command ?? "(not supplied)"}`,
         this.usage.model("checkin", { skipped: "budget" });
         return { deferred: "model_budget" };
       }
-      const candidates = pending.map((delta, index) => ({ handle: `D${index + 1}`, delta, ...this.buildCheckinBundle(delta, `D${index + 1}`) }));
+      // The evidence for one decision can fail to come together (a record in
+      // a shape nothing expected). That is a failed review of that decision
+      // alone: held, then the labelled automatic summary, like any other.
+      const candidates = [];
+      for (const delta of pending) {
+        const handle = `D${candidates.length + 1}`;
+        try {
+          candidates.push({ handle, delta, ...this.buildCheckinBundle(delta, handle) });
+        } catch (error) {
+          failed(delta, `the evidence for the review could not be put together: ${clampText(redactSecrets(String(error?.message ?? error ?? "unknown error")), 160)}`);
+        }
+      }
+      if (!candidates.length) return { items: deltas.map((delta) => byKey.get(delta.decisionKey)).filter(Boolean), verdicts, held, fallback };
       const run = { expectByHandle: new Map(candidates.map((c) => [c.handle, c.expect])), attempts: 0, valid: new Map(), problems: [] };
       this.checkinRun = run;
       const controller = new AbortController();
@@ -9958,12 +10011,7 @@ Command preview: ${card.command ?? "(not supplied)"}`,
           const problems = refused(handle);
           const why = problems.length ? `the review's row was refused: ${problems[0]}`
             : turnError ? `the review failed: ${turnError}` : "the review gave no row for it";
-          const failures = this.store.noteCheckinFailure(delta.decisionKey, delta.materialHash, { now: started, reason: why });
-          if (delta.urgent || failures >= CHECKIN_FAILURES_BEFORE_FALLBACK) fallBack(delta, why);
-          else {
-            held += 1;
-            note(delta, "held", `${why}; trying again next run`);
-          }
+          failed(delta, why);
           continue;
         }
         this.store.clearCheckinFailures([delta.decisionKey]);
@@ -9974,9 +10022,11 @@ Command preview: ${card.command ?? "(not supplied)"}`,
         if (skip && !unsupported) {
           note(delta, row.verdict, row.reason);
           skips.push({ decisionKey: delta.decisionKey, materialHash: delta.materialHash, verdict: row.verdict, reason: row.reason, by: "agent", questionId: delta.question.id });
-        } else if (row.verdict === "ask") {
-          note(delta, "ask", row.reason);
-          keep(delta, { kind: "ask", row, expect: { recordedRecommendation: expect.recordedRecommendation } });
+        } else if (row.verdict === "ask" || (row.verdict === "unsure" && row.item)) {
+          // An unsure decision the review still worded is shown in its
+          // words, with its reason as what it could not confirm.
+          note(delta, row.verdict, row.reason);
+          keep(delta, { kind: row.verdict, row, expect: { recordedRecommendation: expect.recordedRecommendation } });
         } else {
           const reason = unsupported ? `${row.reason} (The review said "${row.verdict}", but ${unsupported}, so the owner is shown it.)` : row.reason;
           note(delta, "unsure", reason);
@@ -10030,11 +10080,7 @@ Command preview: ${card.command ?? "(not supplied)"}`,
         deltaCount: shownDeltas.length,
         decisionKeys: shownKeys,
         decisionTokens: shownDeltas.map((d) => `${d.decisionKey}:${d.materialHash || ""}`),
-        decisionKinds: shownDeltas.map(({ question }) => {
-          if (question.mergeAsk || question.kind === "ready") return "ready";
-          if (question.risky) return "risky";
-          return "urgent-project";
-        }),
+        decisionKinds: this.checkinDecisionKinds(shownDeltas),
         composedBy: shown.some((item) => item.composedBy === "agent") ? "agent" : "template"
       }
     });
@@ -10053,6 +10099,14 @@ Command preview: ${card.command ?? "(not supplied)"}`,
       // Deliberately not sent (the gate's vote, cadence, a duplicate that was
       // itself voted down). Not shown, so not surfaced; a skip record keeps
       // the same unchanged decision from being put up again every run.
+      //
+      // This differs from the code before the agent-written check-in, for
+      // the fixed form too. That code committed a decision the gate voted
+      // down to the surfaced ledger as if it had been shown, so the owner
+      // never saw it in a check-in unless it changed. Here it is put to the
+      // gate again once its window passes (24 hours, 1 hour for an urgent
+      // one): at most one more gate vote per decision per window, and a
+      // decision the gate once rejected can still be shown later.
       const reason = res?.reason === "deduped" ? (sameNotice?.summary ?? "suppressed earlier") : (res?.reason ?? "suppressed");
       this.store.recordCheckinVerdicts(shownDeltas.map((d) => ({
         decisionKey: d.decisionKey, materialHash: d.materialHash, verdict: "suppressed", reason, by: "gate", questionId: d.question.id
@@ -10063,15 +10117,75 @@ Command preview: ${card.command ?? "(not supplied)"}`,
     return res;
   }
 
-  async maybePostProactiveSupervisorDigest({ started, snapshot = null, instruction = null, job = null }) {
+  // What kind of decision each one is, as the chat's guard is told.
+  checkinDecisionKinds(deltas) {
+    return deltas.map(({ question }) => {
+      if (question.mergeAsk || question.kind === "ready") return "ready";
+      if (question.risky) return "risky";
+      return "urgent-project";
+    });
+  }
+
+  // Why a check-in for these decisions could not be posted now, for a
+  // reason that needs no model (check-ins off, quiet hours, the cooldown,
+  // the owner's unanswered check-ins, the owner's command still pending),
+  // or null. Asked before a review so no review turn is spent on a post
+  // that has to wait. Only where the guard that will judge the post is in
+  // this process, and in the guard's own words: on a node that posts
+  // through its hub the hub's guard decides, and is asked at post time.
+  checkinPostWouldWait(deltas) {
+    const guard = this.runtime?.hubProactiveGuard;
+    if (typeof guard?.precheck !== "function" || typeof guard?.evaluate !== "function") return null;
+    try {
+      const nodeConfig = this.dataDir ? readNodeConfig(this.dataDir) : null;
+      if (nodeConfig?.remote && nodeConfig?.ownerProxyToken) return null;
+      const verdict = guard.precheck({ kind: "proactive_supervisor_delta", decisionKinds: this.checkinDecisionKinds(deltas) });
+      return verdict && verdict.send === false ? String(verdict.reason || "suppressed_by_hub") : null;
+    } catch { return null; }
+  }
+
+  // A kept draft is dropped once it can no longer be posted: it is past its
+  // time, or its decision is no longer open to a check-in in the state the
+  // review read (answered, closed, muted, shown, or changed). `open` is
+  // selectCheckinCandidates' map of those decisions; without one (the run
+  // stopped before it looked) only the time limit applies.
+  pruneCheckinDrafts(started, open = null) {
+    for (const [key, draft] of this.checkinDrafts) {
+      if (started - draft.at >= CHECKIN_DRAFT_TTL_MS || (open && open.get(key) !== draft.materialHash)) this.checkinDrafts.delete(key);
+    }
+  }
+
+  // The part of a check-in that waits on nothing: which decisions are
+  // candidates, and every reason known without a model or a network call
+  // why there is nothing to do now. Returns { result } when that settles
+  // the run, else { selection, inForce } for reviewAndPostCheckin.
+  planCheckin({ started, snapshot = null }) {
     const selection = this.selectCheckinCandidates({ started, snapshot });
-    if (selection.stop) return selection.result;
+    this.pruneCheckinDrafts(started, selection.open ?? null);
+    if (selection.stop) return { result: selection.result };
+    const inForce = this.checkinComposerInForce();
+    if (inForce.composer === "agent") {
+      if (this.checkinRun) return { result: { posted: false, deferred: true, reason: "checkin-in-progress" } };
+      const waits = this.checkinPostWouldWait(selection.deltas);
+      if (waits) return { result: { posted: false, deferred: true, reason: waits } };
+    }
+    return { selection, inForce };
+  }
+
+  // The part that can take minutes: the question to the hub, the review
+  // turn, the gate's vote and the post.
+  async reviewAndPostCheckin({ selection, inForce, started, snapshot = null, instruction = null, job = null }) {
     const template = () => this.postCheckin({
       items: selection.deltas.map((delta) => ({ delta, composedBy: "template", lines: this.renderTemplateItem(delta) })),
       started,
       why: true
     });
-    if (this.checkinComposer() === "template") return template();
+    if (inForce.composer === "template") {
+      const res = await template();
+      // The fixed form because this is a worker-only node, not because the
+      // owner chose it: said in the result.
+      return res && inForce.reason === "worker-only-node" ? { ...res, composer: "template", composerReason: inForce.reason } : res;
+    }
     if (!(await this.hubKeepsComposerMark())) {
       return { ...(await template()), composer: "template", composerReason: "hub-does-not-keep-composer-mark", review: { candidates: selection.deltas.length, verdicts: [], held: 0, fallback: 0 } };
     }
@@ -10091,21 +10205,15 @@ Command preview: ${card.command ?? "(not supplied)"}`,
     return { ...res, review };
   }
 
-  // The "Supervisor check-in" scheduled job's work. `job.input.prompt` is
-  // the owner's instruction for the review. Does nothing, and asks no model,
-  // when no decision is a candidate. Never throws for a failed review: that
-  // is handled by holding and, later, the labelled automatic summary.
-  // It works from a finished scan: before this process has completed one it
-  // knows no sessions (so not whose they are), and during one the new
-  // questions are not yet reviewed. A run that arrives then is taken up by
-  // that scan when it ends (`afterScan`), without the scan waiting for it.
-  async runScheduledCheckin({ job = null, afterScan = false } = {}) {
-    if (this.checkinComposer() === "template") return { skipped: true, reason: "composer-template" };
-    if (!afterScan && (this.running || !this.lastTickAt)) {
-      this.checkinAfterScan = { job };
-      return { composer: "agent", candidates: 0, posted: false, deferred: true, reason: this.running ? "scan-in-progress" : "no-scan-yet", verdicts: [], held: 0, fallback: 0 };
-    }
-    const res = await this.maybePostProactiveSupervisorDigest({ started: this.now(), instruction: job?.input?.prompt ?? null, job });
+  async maybePostProactiveSupervisorDigest({ started, snapshot = null, instruction = null, job = null }) {
+    const plan = this.planCheckin({ started, snapshot });
+    if (!plan.selection) return plan.result;
+    return this.reviewAndPostCheckin({ ...plan, started, snapshot, instruction, job });
+  }
+
+  // What a run reports: to the scheduler's run list, and (when it reviewed
+  // something) to the short history kept here.
+  checkinRunSummary(res) {
     if (!res) return { skipped: true, reason: "checkins-not-enabled" };
     const clean = (value) => (value ? stripInternalIds(redactSecrets(String(value))) : null);
     const summary = {
@@ -10123,6 +10231,61 @@ Command preview: ${card.command ?? "(not supplied)"}`,
     // of the scheduler's short run list, so those are kept here.
     if (summary.candidates > 0) this.checkinReviews = [{ at: new Date(this.now()).toISOString(), ...summary }, ...this.checkinReviews].slice(0, 10);
     return summary;
+  }
+
+  // One line for a run nobody was waiting on that failed, so it is not lost.
+  logCheckinRunFailure(error) {
+    try {
+      console.error(JSON.stringify({ event: "fleet.checkin_run_failed", reason: clampText(redactSecrets(String(error?.message ?? error ?? "unknown error")), 200) }));
+    } catch { /* logging never blocks */ }
+  }
+
+  // The "Supervisor check-in" scheduled job's work. `job.input.prompt` is
+  // the owner's instruction for the review. Does nothing, and asks no model,
+  // when no decision is a candidate. Never throws for a failed review: that
+  // is handled by holding and, later, the labelled automatic summary.
+  // It works from a finished scan: before this process has completed one it
+  // knows no sessions (so not whose they are), and during one the new
+  // questions are not yet reviewed. A run that arrives then is taken up by
+  // that scan when it ends (`afterScan`), without the scan waiting for it.
+  //
+  // `detach` is for a caller that must not wait: the scheduler's tick, which
+  // runs due jobs one after another, and a scan's end. Whatever is known
+  // without waiting is answered at once (nothing to review, a post that
+  // would have to wait). Otherwise the review is started, this returns a
+  // deferred summary, and the run's own summary goes to the review history
+  // when it ends; if it fails, one log line says so. One run at a time,
+  // whoever started it; a run that never comes back stops counting as one
+  // after CHECKIN_RUN_STALE_MS.
+  async runScheduledCheckin({ job = null, afterScan = false, detach = false } = {}) {
+    const inForce = this.checkinComposerInForce();
+    if (inForce.composer === "template") {
+      return { skipped: true, reason: "composer-template", ...(inForce.reason === "worker-only-node" ? { composerReason: inForce.reason } : {}) };
+    }
+    const waiting = (reason, candidates = 0) => ({ composer: "agent", candidates, posted: false, deferred: true, reason, verdicts: [], held: 0, fallback: 0 });
+    if (!afterScan && (this.running || !this.lastTickAt)) {
+      this.checkinAfterScan = { job };
+      return waiting(this.running ? "scan-in-progress" : "no-scan-yet");
+    }
+    if (this.checkinInFlight) {
+      // Measured on the wall clock: this is about a promise that never
+      // settled, not about the supervisor's own notion of now.
+      const staleMs = Number(this.deps.checkinRunStaleMs) > 0 ? Number(this.deps.checkinRunStaleMs) : CHECKIN_RUN_STALE_MS;
+      if (Date.now() - this.checkinInFlightSince < staleMs) return waiting("checkin-in-progress");
+      this.logCheckinRunFailure(new Error(`a check-in run was still out after ${Math.round(staleMs / 60_000)} minutes and is taken to be stuck; the next run was let through`));
+      this.checkinInFlight = null;
+    }
+    const started = this.now();
+    const plan = this.planCheckin({ started });
+    if (!plan.selection) return this.checkinRunSummary(plan.result);
+    const work = this.reviewAndPostCheckin({ ...plan, started, instruction: job?.input?.prompt ?? null, job })
+      .then((res) => this.checkinRunSummary(res))
+      .finally(() => { if (this.checkinInFlight === work) this.checkinInFlight = null; });
+    this.checkinInFlight = work;
+    this.checkinInFlightSince = Date.now();
+    if (!detach) return work;
+    work.catch((error) => this.logCheckinRunFailure(error));
+    return waiting("review-started", plan.selection.deltas.length);
   }
 
   // The last few check-in runs that reviewed something, newest first: what
@@ -15077,7 +15240,7 @@ Command preview: ${card.command ?? "(not supplied)"}`,
       } else if (this.checkinAfterScan) {
         const { job } = this.checkinAfterScan;
         this.checkinAfterScan = null;
-        void this.runScheduledCheckin({ job, afterScan: true }).catch(() => {});
+        void this.runScheduledCheckin({ job, afterScan: true, detach: true }).catch((error) => this.logCheckinRunFailure(error));
       }
     } catch { /* proactive supervisor chat bridge never breaks a tick */ }
     try { await this.diagnoseTick(); } catch (error) {

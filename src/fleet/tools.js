@@ -36,7 +36,7 @@ import { ACTIVE_WORK_TOOL_NAMES, registerActiveWorkTools } from "./active-work.j
 import { CHECKIN_SUBMIT_TOOL } from "./checkin-compose.js";
 import { buildCanonicalPortfolio } from "./portfolio.js";
 import { CHARTER_CADENCES, CHARTER_MODES, extractCharterInput } from "./project-charters.js";
-import { AGENT_LOCATIONS, AUTO_APPROVE_CATEGORIES, AUTO_APPROVE_CATEGORY_MODES, CHECKIN_COMPOSERS } from "./preferences.js";
+import { AGENT_LOCATIONS, AUTO_APPROVE_CATEGORIES, AUTO_APPROVE_CATEGORY_MODES, CHECKIN_COMPOSERS, CHECKIN_COMPOSER_REASONS } from "./preferences.js";
 import { PASEO_FAILOVER_OWNERS, normalizeProviderPriority, priorityEntries, priorityModelMap } from "./provider-priority.js";
 import { registerVoiceTools } from "./voice-tools.js";
 import { MAX_OWNER_TEXT, sha256Hex } from "./handoff-blobs.js";
@@ -248,6 +248,9 @@ function statusFrom(state, now, { midScan = false, supervisor = null } = {}) {
         checkinCooldownMinutes: state.preferences.checkinCooldownMinutes ?? null,
         checkinFormat: state.preferences.checkinFormat ?? null,
         checkinComposer: state.preferences.checkinComposer ?? "agent",
+        // What decided it: the owner's setting, the operator's variable, or
+        // a worker-only pairing (see CHECKIN_COMPOSER_REASONS).
+        ...(state.preferences.checkinComposerReason ? { checkinComposerReason: state.preferences.checkinComposerReason, checkinComposerWhy: CHECKIN_COMPOSER_REASONS[state.preferences.checkinComposerReason] ?? null } : {}),
         defaultAgentLocation: state.preferences.defaultAgentLocation ?? "openagi",
         defaultAgentHost: state.preferences.defaultAgentHost ?? null,
         defaultProvider: state.preferences.defaultProvider ?? "claude",
@@ -681,7 +684,7 @@ export function registerFleetTools(registry, supervisor, options = {}) {
         cadence: { type: "string", enum: ["off", "quiet_until_ready", "balanced", "detailed"] },
         checkinCooldownMinutes: { type: ["integer", "null"], minimum: 0, maximum: 1440, description: "Minimum minutes between proactive Supervisor check-ins (null resets to cadence default)." },
         checkinFormat: { type: ["string", "null"], maxLength: 600, description: "Owner's preferred format/instructions for proactive status updates (empty/null clears)." },
-        checkinComposer: { type: "string", enum: [...CHECKIN_COMPOSERS], description: "Who words Supervisor check-ins: 'agent' (default; a read-only Supervisor review reads each decision's evidence and writes it, on the 'Supervisor check-in' schedule) or 'template' (the fixed four-part form, posted by the fleet scan). The environment variable OPENAGI_SUPERVISOR_CHECKIN_COMPOSER, when set on the fleet computer, holds this setting; fleet_status shows the one in force." },
+        checkinComposer: { type: "string", enum: [...CHECKIN_COMPOSERS], description: "Who words Supervisor check-ins: 'agent' (default; a read-only Supervisor review reads each decision's evidence and writes it, on the 'Supervisor check-in' schedule) or 'template' (the fixed four-part form, posted by the fleet scan). The environment variable OPENAGI_SUPERVISOR_CHECKIN_COMPOSER, when set on the fleet computer, holds this setting, and a fleet computer paired worker-only uses 'template' unless that variable says 'agent'; fleet_status shows the one in force and why." },
         defaultAgentLocation: { type: "string", enum: [...AGENT_LOCATIONS], description: "Default runtime location for newly spawned coding sessions ('openagi' = OpenAGI native direct coding agents [default], 'paseo' = Paseo sessions)." },
         defaultAgentHost: { type: ["string", "null"], maxLength: 120, description: "Optional default host node ID (or 'local', null = auto/local) for newly spawned coding agents." },
         defaultProvider: { type: "string", enum: ["claude", "codex", "antigravity", "auto"] },
@@ -734,15 +737,20 @@ export function registerFleetTools(registry, supervisor, options = {}) {
         ...(actorMeta.via ? { via: actorMeta.via } : {})
       });
       // The saved composer is not the one in force while the environment of
-      // the computer that runs check-ins holds another: said here, or the
-      // owner is told of a switch that did not happen.
+      // the computer that runs check-ins holds another, or while that
+      // computer is a worker-only node: said here, or the owner is told of a
+      // switch that did not happen.
       const composer = args.patch?.checkinComposer ?? null;
-      const inForce = !composer ? null
-        : typeof supervisor.checkinComposer === "function" ? supervisor.checkinComposer() : supervisor.getState?.()?.preferences?.checkinComposer ?? null;
+      const readOut = !composer ? null
+        : typeof supervisor.checkinComposerReadOut === "function" ? supervisor.checkinComposerReadOut() : (preferences ?? supervisor.getState?.()?.preferences ?? null);
+      const inForce = readOut?.checkinComposer ?? null;
+      const heldBy = readOut?.checkinComposerReason === "worker-only-node"
+        ? "the computer that runs them is paired worker-only, so its check-ins stay in its own Supervisor chat and use the fixed form. Setting OPENAGI_SUPERVISOR_CHECKIN_COMPOSER=agent on that computer is the only way to change this"
+        : "OPENAGI_SUPERVISOR_CHECKIN_COMPOSER is set on the computer that runs them and holds until it is removed";
       return {
         status: "updated",
         preferences,
-        ...(inForce && inForce !== composer ? { note: `Saved, but check-ins are still worded by '${inForce}': OPENAGI_SUPERVISOR_CHECKIN_COMPOSER is set on the computer that runs them and holds until it is removed.` } : {})
+        ...(inForce && inForce !== composer ? { note: `Saved, but check-ins are still worded by '${inForce}': ${heldBy}.` } : {})
       };
     } });
   if (typeof supervisor.getPortfolio === "function") registry.register({ name: "fleet_portfolio", source: SOURCE, sideEffects: false, untrustedOutput: true,

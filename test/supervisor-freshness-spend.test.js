@@ -826,16 +826,23 @@ test("with the agent composer a scan never runs the check-in: the scheduled job 
   const { supervisor } = fixture(t, { read: () => new Map(), clock: () => NOW, deps: { diagnoseModels: { explain: async () => { throw new Error("not used"); }, duplicate: async () => false } } });
   supervisor.store.saveDiagnosis({ dailyDay: localDay(NOW), hourlyAt: new Date(NOW).toISOString() });
   assert.equal(supervisor.checkinComposer(), "agent");
+  // A check-in starts by planning (which decisions, and whether anything
+  // can be posted now): the scan's own entry point and the job both do.
   let digests = 0;
   supervisor.maybePostProactiveSupervisorDigest = async () => {
     digests += 1;
     return null;
   };
+  let planned = 0;
+  supervisor.planCheckin = () => {
+    planned += 1;
+    return { result: null };
+  };
   const scan = await supervisor.tick();
-  assert.equal(digests, 0, "a scan does not wait on a review turn");
+  assert.equal(digests + planned, 0, "a scan does not wait on a review turn");
   assert.equal(scan.usage.modelCalls, 0);
-  await supervisor.runScheduledCheckin();
-  assert.equal(digests, 1, "the Supervisor check-in job is what runs it");
+  assert.deepEqual(await supervisor.runScheduledCheckin(), { skipped: true, reason: "checkins-not-enabled" });
+  assert.equal(planned, 1, "the Supervisor check-in job is what runs it");
 });
 
 test("a verdict made during a GitHub pause is reconsidered once the PR reads live, then not again", async (t) => {

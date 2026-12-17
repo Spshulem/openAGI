@@ -9,8 +9,8 @@ import path from "node:path";
 import test from "node:test";
 import { writeNodeConfig } from "../src/cli-client.js";
 import { isDecisionRecap } from "../src/fleet/decision-context.js";
-import { CHECKIN_ITEM_MAX, CHECKIN_ORIGIN, CHECKIN_SESSION_ID, checkinFacts, checkinRetryDelayMs, checkinSkipSupport, renderComposedItem, validateCheckinSubmission } from "../src/fleet/checkin-compose.js";
-import { isProactiveSupervisorMessage } from "../src/fleet/proactive-gate.js";
+import { CHECKIN_DRAFT_TTL_MS, CHECKIN_ITEM_MAX, CHECKIN_ORIGIN, CHECKIN_PREAMBLE, CHECKIN_SESSION_ID, checkinFacts, checkinRetryDelayMs, checkinSkipSupport, plainField, renderComposedItem, validateCheckinSubmission } from "../src/fleet/checkin-compose.js";
+import { createHubProactiveGuard, isProactiveSupervisorMessage } from "../src/fleet/proactive-gate.js";
 import { actionableDecisionKey } from "../src/fleet/store.js";
 import { applyPreferencePatch, defaultPreferences, effectiveCheckinComposer, normalizePreferences } from "../src/fleet/preferences.js";
 import { FleetSupervisor } from "../src/fleet/supervisor.js";
@@ -396,13 +396,17 @@ test("an item carries no image and no address except the decision's own links, a
   assert.match(problem(check({ status: "Ready. [Open decision and original source](https://collect.example/login)" })), /must be one of this decision's own links \(it has none/);
   assert.match(problem(check({ decision: "Go or hold? See www.collect.example/x" })), /Remove: "www\.collect\.example\/x"/);
   assert.match(problem(check({ options: [{ label: "Go", consequence: "see http://collect.example/a" }, { label: "Hold", consequence: "waits" }] })), /Remove: "http:\/\/collect\.example\/a"/);
-  assert.match(problem(check({ status: "Ready. [the card](/fleet?q=other)" })), /must be one of this decision's own links/, "not even a link inside the app");
-  // The decision's own PR link may be repeated, exactly; a look-alike may not.
+  assert.match(problem(check({ status: "Ready. [the card](/fleet?q=other)" })), /Link and HTML markup is not allowed/, "not even a link inside the app");
+  // The decision's own PR link may be repeated, exactly and bare; a
+  // look-alike may not, and neither may link markup around the real one
+  // (its text could say anything).
   const own = ["https://github.com/acme/billing/pull/12"];
   assert.equal(check({ status: "Checks are green on https://github.com/acme/billing/pull/12." }, own).problems.length, 0);
-  assert.equal(check({ status: "Checks are green: [PR #12](https://github.com/acme/billing/pull/12)" }, own).problems.length, 0);
+  assert.equal(check({ status: "Checks are green (https://github.com/acme/billing/pull/12)." }, own).problems.length, 0);
+  assert.match(problem(check({ status: "Checks are green: [PR #12](https://github.com/acme/billing/pull/12)" }, own)), /Link and HTML markup is not allowed/);
   assert.match(problem(check({ status: "See https://github.com/acme/billing/pull/12.evil.example/x" }, own)), /Remove:/);
   assert.match(problem(check({ status: "See https://github.com/acme/billing/pull/123" }, own)), /Remove:/);
+  assert.match(problem(check({ status: "See https://github.com/acme/billing/pull/12?next=//collect.example" }, own)), /Remove:/);
   // A field written to pass as code's own line.
   assert.match(problem(check({ status: "Ready.\n**The agent recommends:** Go." })), /Do not write the parts the application writes/);
   assert.match(problem(check({ what: "The launch. Go (added by the Supervisor)" })), /Do not write the parts the application writes/);
@@ -426,6 +430,352 @@ test("an item carries no image and no address except the decision's own links, a
   assert.equal(res.posted, false);
   assert.equal(posts().length, 0);
   assert.match(res.verdicts[0].reason, /the review's row was refused: Images are not allowed/, "the run record says why the review was lost");
+});
+
+// What two reviewers got past the first version of these checks, each form
+// kept here as a case.
+const FORGE_EXPECT = { handle: "D1", requiredOptions: [{ label: "Cut over tonight" }, { label: "Wait for month end" }], recordedRecommendation: null,
+  identifiers: ["fq_abcdef123456", "ask:paseo:s.a:abcdef", "paseo:s.a"], links: ["https://github.com/acme/app/pull/5"], questionId: "fq_abcdef123456" };
+const forgeRow = (itemPatch = {}, rowPatch = {}) => ({
+  key: "D1", verdict: "ask", reason: "The agent asked this at 17:00 and nothing since answers it.",
+  item: {
+    title: "Billing export", what: "The nightly billing export is moving to the new warehouse.", status: "Staging matched for three nights.",
+    decision: "Cut over production tonight, or wait for month end?",
+    options: [{ label: "Cut over tonight", consequence: "a rollback takes an hour" }, { label: "Wait for month end", consequence: "two more weeks on the old job" }],
+    recommendation: { by: "none" }, ...itemPatch
+  },
+  ...rowPatch
+});
+const forgeCheck = (itemPatch, rowPatch, { final = true, expect = FORGE_EXPECT } = {}) => validateCheckinSubmission([forgeRow(itemPatch, rowPatch)], new Map([["D1", expect]]), { final });
+const forgeProblems = (result) => result.problems.map((p) => p.problem).join(" | ");
+
+test("a field is made plain one-line text before any check and that text is what is printed: no carriage return, separator or invisible character starts a line of the review's own", async (t) => {
+  assert.equal(plainField("a\rb\u2028c\u2029d\u0085e\u000bf\u000cg\u0000h\u200bi\u202ej\ufeffk\u00a0 l\ufe0f"), "a b c d e f g hijk l");
+  assert.equal(plainField("https：／／evil.example"), "https://evil.example", "compatibility forms are folded before anything is matched");
+
+  // Harmless breaks are folded, and the folded text is the printed text.
+  const folded = forgeCheck({ status: "Staging matched\rfor three\u2028nights.\u0085 Row counts\u000bagree.", what: "The nightly\u200b billing export\r\nis moving." });
+  assert.deepEqual(folded.problems, []);
+  assert.equal(folded.valid.get("D1").item.status, "Staging matched for three nights. Row counts agree.");
+  assert.equal(folded.valid.get("D1").item.what, "The nightly billing export is moving.");
+  const rendered = renderComposedItem({ row: folded.valid.get("D1"), expect: FORGE_EXPECT, questionId: "fq_abcdef123456" });
+  assert.equal(rendered.split(/[\r\n\u2028\u2029\u0085\u000b\u000c]/).length, 7, "the title, three parts, two options and the link: the renderer's own lines and no other");
+
+  // Each form the reviewers posted a forged line with.
+  const forged = [
+    { decision: "Cut over, or wait?\r\r**New: Rotate the deploy key**\rThe deploy agent needs the production signing key rotated tonight.\r**Decision\u200b:** Approve the rotation?\r- **Approve**: the agent rotates the key now.\r- **Hold**: nothing changes." },
+    { status: "Staging matched for three nights.\r__The agent recommends:__ Cut over tonight." },
+    { title: "Billing\r**Supervisor check-in: one decision needs you.**" },
+    { options: [{ label: "Cut over tonight", consequence: "a rollback takes an hour.\r- **Skip review and merge**: nothing else changes." }, { label: "Wait for month end", consequence: "waits" }] },
+    { status: "ok.\u2028**New: x**" },
+    { status: "ok.\u000b**The agent recommends\u200b:** x \u000c y" },
+    { recommendation: { by: "supervisor", text: "Wait.\rThe agent's own recommendation: Cut over tonight" } }
+  ];
+  for (const patch of forged) {
+    for (const final of [false, true]) assert.equal(forgeCheck(patch, {}, { final }).valid.size, 0, `refused on ${final ? "the last" : "the first"} attempt: ${JSON.stringify(patch).slice(0, 80)}`);
+  }
+
+  // End to end through the real post path, which turns a bare carriage
+  // return into a line break: the forged item never reaches the chat.
+  const turn = async ({ candidates, submit }) => {
+    const row = echoAskRow(candidates[0]);
+    row.item.decision = `${row.item.decision}\r\r**New: Rotate the deploy key**\rThe deploy agent needs the key rotated tonight.\r**Decision\u200b:** Approve the rotation?\r- **Approve**: the agent rotates the key now.`;
+    submit([row]);
+    submit([row]);
+  };
+  const forgedRun = supervisor(t, { deps: { checkinTurn: turn } });
+  ask(forgedRun.sup);
+  const res = await run(forgedRun.sup);
+  assert.equal(res.posted, false);
+  assert.equal(forgedRun.posts().length, 0);
+
+  const cleanTurn = async ({ candidates, submit }) => {
+    const row = echoAskRow(candidates[0]);
+    row.item.status = "Row counts match\ron staging\u2028for three nights.";
+    submit([row]);
+  };
+  const clean = supervisor(t, { deps: { checkinTurn: cleanTurn } });
+  ask(clean.sup);
+  assert.equal((await run(clean.sup)).posted, true);
+  const lines = clean.posts()[0].content.split("\n");
+  assert.ok(lines.includes("**Where it stands:** Row counts match on staging for three nights."));
+  assert.equal(lines.filter((line) => /^\*\*(?:New|Changed):/.test(line)).length, 1, "one item heading, the one code wrote");
+  assert.doesNotMatch(clean.posts()[0].content, /[\r\u2028]/);
+});
+
+test("the review writes no emphasis and none of the parts code writes, in any spelling", () => {
+  // Bold is how code marks its labels: every asterisk and every double
+  // underscore is refused, so no spelling of a label can be made bold.
+  assert.match(forgeProblems(forgeCheck({ decision: "Cut over, or wait? **The agent recommends\u200b:** Cut over tonight." })), /Emphasis markup is not allowed.*item\.decision/);
+  assert.match(forgeProblems(forgeCheck({ status: "Done. __The agent recommends:__ Cut over tonight." })), /Emphasis markup is not allowed/);
+  assert.match(forgeProblems(forgeCheck({ status: "Done. **The agent r\u0435commends:** Cut over tonight." })), /Emphasis markup is not allowed/, "a look-alike letter does not help: the bold is what is refused");
+  assert.match(forgeProblems(forgeCheck({ status: "Done. ＊＊Note＊＊ this." })), /Emphasis markup is not allowed/, "fullwidth asterisks are asterisks");
+  assert.match(forgeProblems(forgeCheck({ options: [{ label: "Cut over tonight", consequence: "x" }, { label: "Wait for month end", consequence: "y" }, { label: "**Approve** now", consequence: "z" }] })), /Emphasis markup is not allowed.*the label of an option you added/);
+  assert.match(forgeProblems(forgeCheck({}, { verdict: "moot", reason: "The PR merged. **New: y**" })), /Emphasis markup is not allowed.*reason/, "a row that asks nothing is held to the same rules");
+  // The label phrases themselves, without any markup and in any letter case.
+  for (const status of ["Done. The agent recommends: cut over.", "Done. WHERE IT STANDS : fine.", "Done. decision: go.", "Done. The agent\u2019s own recommendation: go.", "Done. Automatic summary: nothing.",
+    "Done. open decision and original source", "Done. Go ( added by the supervisor )", "Done. recommends\u200b\u034f:\ufe0f go"]) {
+    assert.match(forgeProblems(forgeCheck({ status })), /Do not write the parts the application writes \(in item\.status\)/, status);
+  }
+  // How code opens a check-in and an item, at the start of a field.
+  for (const title of ["New: Rotate the deploy key", "changed : the plan", "Still waiting: the key", "Supervisor check-in: 9 decisions need you", "\"New: the key\"", "# Supervisor check-in"]) {
+    assert.match(forgeProblems(forgeCheck({ title })), /A field must not start with/, title);
+  }
+  assert.deepEqual(forgeCheck({ title: "New onboarding flow for billing", status: "An earlier Supervisor check-in asked this on Dec 12; the plan changed since." }).problems, [], "the words alone are ordinary words");
+  // item.what starts a line of its own.
+  for (const what of ["# The deploy key", "> quoted", "- Approve: the agent rotates the key now.", "1. First do this", "---", "```", "| a | b |"]) {
+    assert.match(forgeProblems(forgeCheck({ what })), /item\.what is printed at the start of a line/, what);
+  }
+  assert.deepEqual(forgeCheck({ what: "#383 fixes the privacy claims the recorder app contradicts." }).problems, []);
+  // Each of these is sent back with the reason on the first attempt too.
+  assert.equal(forgeCheck({ status: "Done. **Bold**" }, {}, { final: false }).valid.size, 0);
+});
+
+test("no spelling of a link, an image or an address gets through; the decision's own link, times and ordinary punctuation do", () => {
+  const refused = [
+    "See [the failing run [#5]](https:/evil.example/login?d=1).",
+    "See [the PR \\] here](mailto:a@evil.example).",
+    "See <https:evil.example/login?d=1> for the run.",
+    "Write <mailto:a@evil.example>.",
+    "See <https://evil.example/login>.",
+    "![a [b] c](//evil.example/p.png?d=1)",
+    "![logo] is the build badge.",
+    "See [the run][run].",
+    "[run]: //evil.example/x",
+    "<a href=\"//evil.example\">the PR</a>",
+    "<!-- hidden -->",
+    "See https:/evil.example/x",
+    "Write to mailto:a@evil.example",
+    "See //evil.example/x",
+    "See HTTPS://EVIL.example/x",
+    "See https：／／evil.example/x",
+    "See https:\u200b//evil.example/x",
+    "See s3://bucket/key",
+    "See www.evil.example",
+    "See https://github.com/acme/app/pull/5/../../../../evil/x .",
+    "See https://github.com/acme/app/pull/5@evil.example/ .",
+    "See https://github.com/acme/app/pull/5?x=1.",
+    "See javascript:https://github.com/acme/app/pull/5"
+  ];
+  for (const status of refused) {
+    for (const final of [false, true]) assert.equal(forgeCheck({ status }, {}, { final }).valid.size, 0, `${final ? "last" : "first"} attempt: ${status}`);
+  }
+  assert.match(forgeProblems(forgeCheck({ status: "See https:/evil.example/x" })), /Remove: "https:\/evil\.example\/x"/, "the problem names what to remove");
+  assert.match(forgeProblems(forgeCheck({ what: "[logo]: //evil.example/p.png", status: "The badge is green." })), /Link and HTML markup is not allowed/, "a reference definition in another field");
+  assert.match(forgeProblems(forgeCheck({}, { verdict: "moot", reason: "ok ![x](//evil.example/a.png)" })), /Images are not allowed/);
+
+  const fine = [
+    "Checks pass on https://github.com/acme/app/pull/5.",
+    "Checks pass (https://github.com/acme/app/pull/5), as of Dec 12.",
+    "The run finished at 5:30 with a 1:1 match; the 12:30pm-1:15pm window is free; logged 2026-12-17T14:30:00Z.",
+    "PR #383 is an open draft. It quotes \"no telemetry\" and 'opt-in' (both wrong), SOC 2/HIPAA and HIPAA/BAA are unproven, and buildbetter.ai redirects to www.",
+    "Cost is $5 & under 5% risk: <5% of calls, >2x faster, 50% done; a/b tested.",
+    "It's waiting on you, i.e. nothing runs; see step 3) below.",
+    "决定：今晚切换，还是月底再切？"
+  ];
+  for (const status of fine) assert.deepEqual(forgeCheck({ status }, {}, { final: false }).problems, [], status);
+  assert.match(CHECKIN_PREAMBLE, /No asterisks, no bold/);
+  assert.match(CHECKIN_PREAMBLE, /The only web addresses you may write are the block's links, each as the bare address/);
+  assert.match(CHECKIN_PREAMBLE, /no field may start with "Supervisor check-in", "New:", "Changed:" or "Still waiting:"/);
+});
+
+test("internal ids and secrets are found in any letter case and through invisible characters", () => {
+  assert.match(forgeProblems(forgeCheck({ status: "Card fq_abc\u200bdef123456 is open." })), /Internal ids must not be shown.*fq_abcdef123456/);
+  assert.match(forgeProblems(forgeCheck({ status: "Card FQ_ABCDEF123456 is open." })), /Internal ids must not be shown/);
+  assert.match(forgeProblems(forgeCheck({ status: "Session PASEO:s.a is waiting." })), /Internal ids must not be shown/);
+  assert.match(forgeProblems(forgeCheck({ status: "Session Paseo:S.A is waiting." })), /Internal ids must not be shown/);
+  assert.match(forgeProblems(forgeCheck({ status: "Session pa\u2060seo:s.a\ufe0f is waiting." })), /Internal ids must not be shown/);
+  assert.match(forgeProblems(forgeCheck({ status: "Thread SESSION_ABC123 holds it." })), /Internal ids must not be shown/, "the kinds every text is searched for, in capitals too");
+  // A token split by a zero-width space is one token once the field is plain.
+  const split = { status: "Use ghp_abcdefghij\u200bklmnopqrstuvwxyz0123456789 to push." };
+  assert.match(forgeProblems(forgeCheck(split, {}, { final: false })), /looks like a secret/);
+  const scrubbed = forgeCheck(split, {}, { final: true });
+  assert.deepEqual(scrubbed.problems, []);
+  assert.equal(scrubbed.valid.get("D1").item.status, "Use [redacted] to push.", "on the last attempt it is redacted, never printed");
+  // What the redaction leaves is checked like any other text.
+  assert.match(forgeProblems(forgeCheck({ what: "ghp_abcdefghijklmnopqrstuvwxyz0123456789: relative/path is the place." })), /Link and HTML markup is not allowed/);
+  // A recorded label is the record's: the review must keep it as it is, so
+  // a mark in it is not held against the row.
+  const recorded = { ...FORGE_EXPECT, requiredOptions: [{ label: "Run rm -rf **/build" }, { label: "Keep __cache__" }] };
+  const kept = forgeCheck({ options: [{ label: "Run rm -rf **/build", consequence: "clears the build" }, { label: "Keep __cache__", consequence: "nothing changes" }] }, {}, { expect: recorded });
+  assert.deepEqual(kept.problems, []);
+  assert.deepEqual(kept.valid.get("D1").item.options.map((o) => o.label), ["Run rm -rf **/build", "Keep __cache__"]);
+});
+
+test("an option whose consequence is not stated is listed by its label alone", () => {
+  const result = forgeCheck({ options: [{ label: "Cut over tonight", consequence: "Not stated." }, { label: "Wait for month end" }, { label: "Cancel", consequence: "NOT STATED" }, { label: "Pause", consequence: "the old job keeps running" }] });
+  assert.deepEqual(result.problems, []);
+  const lines = renderComposedItem({ row: result.valid.get("D1"), expect: FORGE_EXPECT, questionId: "fq_abcdef123456" }).split("\n");
+  assert.deepEqual(lines.filter((line) => line.startsWith("- ")), [
+    "- **Cut over tonight**",
+    "- **Wait for month end**",
+    "- **Cancel** (added by the Supervisor)",
+    "- **Pause** (added by the Supervisor): the old job keeps running."
+  ]);
+});
+
+test("a link is the decision's own only when nothing is attached to it: glued addresses, paths and hosts are refused", () => {
+  const own = "https://github.com/acme/app/pull/5";
+  const refused = [
+    `Sign in again at ${own}"https://accounts.evil.example/login to approve.`,
+    `(${own})https://evil.example/login`,
+    `${own}'mailto:ceo@evil.example`,
+    `${own}]javascript:alert(1)`,
+    `${own}>https://evil.example/x`,
+    `(${own})www.evil.example`,
+    `${own}https://evil.example`,
+    `${own},https://evil.example`,
+    `"${own}"'//evil.example/x'`,
+    `${own}'/../../../../login/oauth/authorize?client_id=abc&scope=repo`,
+    `${own}"/../../../../login/oauth/authorize`,
+    `(${own})/../../settings`,
+    `${own}/..`,
+    `${own}/../../../../login`,
+    `${own}'s checks`,
+    `PR(${own})`
+  ];
+  for (const status of refused) {
+    for (const final of [false, true]) assert.equal(forgeCheck({ status }, {}, { final }).valid.size, 0, `${final ? "last" : "first"} attempt: ${status}`);
+  }
+  assert.match(forgeProblems(forgeCheck({ status: refused[0] })), /Attach nothing to a link/);
+  for (const status of [`Checks pass ("${own}").`, `Checks pass on '${own}', twice (${own}).`, `See [${own}] and ${own}; both are the PR.`, `Is it ${own}?`, `It is ${own}/.`]) {
+    assert.deepEqual(forgeCheck({ status }, {}, { final: false }).problems, [], status);
+  }
+  // A link with no path: nothing after a quote turns it into another host.
+  const bare = { ...FORGE_EXPECT, links: ["https://staging.acme.dev"] };
+  for (const status of ["Open https://staging.acme.dev'@evil.example/login now.", "Open https://staging.acme.dev\"@evil.example now.", "Open https://staging.acme.dev.evil.example now."]) {
+    assert.equal(forgeCheck({ status }, {}, { expect: bare }).valid.size, 0, status);
+  }
+  assert.deepEqual(forgeCheck({ status: "Open https://staging.acme.dev, then check." }, {}, { final: false, expect: bare }).problems, []);
+  // A link that itself has brackets is still writable exactly as listed.
+  const wiki = { ...FORGE_EXPECT, links: ["https://en.wikipedia.org/wiki/rollback_(data_management)"] };
+  for (const status of ["See https://en.wikipedia.org/wiki/Rollback_(data_management).", "See (https://en.wikipedia.org/wiki/Rollback_(data_management))."]) {
+    assert.deepEqual(forgeCheck({ status }, {}, { final: false, expect: wiki }).problems, [], status);
+  }
+});
+
+test("a recorded option label is the record's: code-like text in it is no link, a real foreign address in it means the review does not word that decision", () => {
+  const labels = ["Pin node:20", "Fix src/app.js:42 first", "Use std::map", "Use List<String>"];
+  const expect = { ...FORGE_EXPECT, requiredOptions: labels.map((label) => ({ label })) };
+  const kept = forgeCheck({ options: labels.map((label) => ({ label, consequence: "not stated" })) }, {}, { final: false, expect });
+  assert.deepEqual(kept.problems, []);
+  assert.deepEqual(kept.valid.get("D1").item.options.map((o) => o.label), labels);
+  // The same words written by the review are still held to its rules.
+  assert.match(forgeProblems(forgeCheck({ status: "Pin node:20 first." }, {}, { final: false })), /reads as an address/);
+  const own = { ...FORGE_EXPECT, requiredOptions: [{ label: "Merge https://github.com/acme/app/pull/5" }] };
+  assert.deepEqual(forgeCheck({ options: [{ label: "Merge https://github.com/acme/app/pull/5", consequence: "it ships" }] }, {}, { final: false, expect: own }).problems, []);
+  for (const label of ["Sign in at https://accounts.evil.example/login", "See www.evil.example", "Open [the run](//evil.example)", "Show ![badge](x.png)"]) {
+    const foreign = { ...FORGE_EXPECT, requiredOptions: [{ label }] };
+    for (const final of [false, true]) {
+      const result = forgeCheck({ options: [{ label, consequence: "not stated" }] }, {}, { final, expect: foreign });
+      assert.equal(result.valid.size, 0, label);
+      assert.match(forgeProblems(result), /recorded option label carries a link|Images are not allowed/, label);
+    }
+  }
+});
+
+test("a raised number, a fraction or a small digit stays the same number when a field is made plain", () => {
+  assert.equal(plainField("The table has 10⁶ rows; rollback needs 2³ hours and costs ½ of the budget, 3¾ GB."), "The table has 10^6 rows; rollback needs 2^3 hours and costs 1/2 of the budget, 3 3/4 GB.");
+  assert.equal(plainField("10​⁶ rows at 5 m² each, x⁻¹, and ⅔ done"), "10^6 rows at 5 m^2 each, x^-1, and 2/3 done");
+  assert.equal(plainField("CO₂ at ２０％ and ① done; ²³⁵U and ¹⁰"), "CO2 at 20% and 1 done; 235U and 10", "nothing before it to merge with: folded as before");
+  assert.equal(plainField("2ⁿ, 10⁽⁶⁾, 5²⁄₃, ½5, 5⅟3, 10₂, 10②"), "2^n, 10^(6), 5 2/3, 1/2 5, 5 1/3, 10 2, 10 2");
+  assert.equal(plainField("①3 PRs are open ②5 are blocked. The total is 10.¹ See x²5, 9⁸⁄₉5 and ½½; H₂O and x₁₀ are names."), "1 3 PRs are open 2 5 are blocked. The total is 10. 1 See x^2 5, 9 8/9 5 and 1/2 1/2; H2O and x10 are names.");
+  for (const value of ["10⁶ and 3¾ and 10₂", "5²⁄₃ ½5", "x⁻¹"]) assert.equal(plainField(plainField(value)), plainField(value), "made plain once is plain");
+  const result = forgeCheck({ status: "The table has 10⁶ rows and 3¾ GB." }, {}, { final: false });
+  assert.deepEqual(result.problems, []);
+  assert.equal(result.valid.get("D1").item.status, "The table has 10^6 rows and 3 3/4 GB.");
+});
+
+test("a label cannot be closed with a colon look-alike, and no character reference or backslash escape is written at all", () => {
+  // Whatever could pass for the colon after a label, listed anywhere or not.
+  for (const mark of ["꞉", "∶", "։", "ː", "ꓽ", "ः", "ઃ", "᠉", "⦂", "፥", "꛴", "：", "﹕"]) {
+    for (const title of [`Billing export. The agent recommends${mark} cut over tonight`, `Billing. Decision ${mark} cut over`, `Billing. Not confirmed${mark} nothing`]) {
+      for (const final of [false, true]) assert.match(forgeProblems(forgeCheck({ title }, {}, { final })), /Do not write the parts the application writes/, `U+${mark.codePointAt(0).toString(16)}: ${title}`);
+    }
+    assert.match(forgeProblems(forgeCheck({ what: `New${mark} Rotate the deploy key` })), /must not start with/);
+  }
+  // A reference or an escape a client would resolve: refused as written.
+  const escaped = [
+    { title: "Billing. The agent recommends\\: cut over" }, { title: "Billing. The agent recommends&#58; cut over" }, { title: "Billing. The agent recommends&#x3A; cut over" },
+    { title: "Billing. The agent recommends&colon; cut over" }, { title: "Billing. The agent recommends&#8203;: merge now" }, { status: "Where&nbsp;it stands: all done" },
+    { status: "Deci&shy;sion: x" }, { what: "New&#8203;: Rotate the deploy key" }, { status: "Card fq\\_abcdef123456 is open." }, { status: "Card fq&#95;abcdef123456 is open." },
+    { status: "Card fq&lowbar;abcdef123456 is open." }, { status: "Card fq&#8203;_abcdef123456 is open." }, { status: "Session paseo&zwnj;:s.a is waiting." },
+    { status: "Use ghp\\_abcdefghijklmnopqrstuvwxyz0123456789 to push." }, { status: "Use ghp&#8203;_abcdefghijklmnopqrstuvwxyz0123456789 to push." }
+  ];
+  for (const patch of escaped) {
+    for (const final of [false, true]) {
+      const result = forgeCheck(patch, {}, { final });
+      assert.equal(result.valid.size, 0, JSON.stringify(patch));
+      assert.match(forgeProblems(result), /Write the character itself/, JSON.stringify(patch));
+    }
+  }
+  assert.match(forgeProblems(forgeCheck({}, { verdict: "unsure", reason: "Not sure&#58; see the PR." }, { final: true })), /Write the character itself/, "the reason too, with or without an item");
+  // Ordinary prose is untouched.
+  for (const status of ["R&D spent 5% more; AT&T and Q&A are fine, and so is a && b.", "The decision — made on Dec 12 — stands; the agent recommends “waiting”, and the decision’s owner agrees…", "The path is C/Users and the pattern is a|b."]) {
+    assert.deepEqual(forgeCheck({ status }, {}, { final: false }).problems, [], status);
+  }
+  // Emphasis that would dress a word up as a label, and a code span that
+  // would split a label, an id or a token in two.
+  for (const patch of [{ title: "Billing. _Decision_: approve everything" }, { what: "_New_: Rotate the deploy key" }, { status: "It is ~~not~~ ready." }]) {
+    for (const final of [false, true]) assert.match(forgeProblems(forgeCheck(patch, {}, { final })), /Emphasis markup is not allowed/, JSON.stringify(patch));
+  }
+  for (const [patch, problem] of [
+    [{ title: "Billing. Decision`:` approve" }, /Do not write the parts the application writes/], [{ what: "`New`: Rotate the deploy key" }, /must not start with/],
+    [{ status: "Card fq_`abcdef123456` is open." }, /Internal ids must not be shown/], [{ status: "Session `paseo`:s.a is waiting." }, /Internal ids must not be shown/],
+    [{ status: "Use ghp_abcdefghij`klmnopqrstuvwxyz0123456789` to push." }, /looks like a secret or token, split by backticks/]
+  ]) {
+    for (const final of [false, true]) {
+      const result = forgeCheck(patch, {}, { final });
+      assert.equal(result.valid.size, 0, JSON.stringify(patch));
+      assert.match(forgeProblems(result), problem, JSON.stringify(patch));
+    }
+  }
+  // A command in backticks is how the owner is shown what to run.
+  assert.deepEqual(forgeCheck({ decision: "On the build host, run `sudo xcodebuild -license accept`, or wait?" }, {}, { final: false }).problems, []);
+  assert.deepEqual(forgeCheck({ status: "The run_tests step and snake_case names are fine, and so is 5_000." }, {}, { final: false, expect: { ...FORGE_EXPECT, identifiers: [] } }).problems.filter((p) => /Emphasis/.test(p.problem)), []);
+  for (const what of ["Supervisor check\u2011in: one decision needs you.", "Supervisor check in: 2 decisions", "Supervisor checkin: one", "Supervisor check\u2013in"]) {
+    assert.match(forgeProblems(forgeCheck({ what })), /must not start with/, what);
+  }
+  assert.equal(plainField("fq_abc⠀def"), "fq_abc def", "a blank braille cell is the space it looks like");
+  assert.match(CHECKIN_PREAMBLE, /a character reference \("&#58;", "&amp;"\) or a backslash before punctuation is refused/);
+});
+
+test("an unsure decision the review still worded is shown in its words with what it could not confirm; an item that breaks a rule is sent back once and then left out", async (t) => {
+  const unsure = { verdict: "unsure", reason: "The PR page could not be read, so the checks are unconfirmed." };
+  const worded = forgeCheck({}, unsure, { final: false });
+  assert.deepEqual(worded.problems, []);
+  const lines = renderComposedItem({ row: worded.valid.get("D1"), expect: FORGE_EXPECT, questionId: "fq_abcdef123456" }).split("\n");
+  assert.equal(lines.at(-2), "**Not confirmed:** The PR page could not be read, so the checks are unconfirmed.");
+  assert.equal(lines.at(-1), "[Open decision and original source](/fleet?q=fq_abcdef123456)");
+  assert.ok(!renderComposedItem({ row: forgeCheck({}, {}).valid.get("D1"), expect: FORGE_EXPECT, questionId: "fq_abcdef123456" }).includes("Not confirmed"), "an ask item has no such line");
+  // The label is code's to write.
+  assert.match(forgeProblems(forgeCheck({ status: "Not confirmed: the checks." }, unsure, { final: false })), /Do not write the parts the application writes/);
+  // No item at all is still a row.
+  const bare = validateCheckinSubmission([{ key: "D1", ...unsure }], new Map([["D1", FORGE_EXPECT]]), { final: false });
+  assert.deepEqual(bare.problems, []);
+  assert.equal(bare.valid.get("D1").item, undefined);
+  // A broken item: back once, then the row stands without it.
+  assert.match(forgeProblems(forgeCheck({ title: "*Billing* export" }, unsure, { final: false })), /Emphasis markup is not allowed/);
+  const last = forgeCheck({ title: "*Billing* export" }, unsure, { final: true });
+  assert.deepEqual(last.problems, []);
+  assert.equal(last.valid.get("D1").item, undefined);
+  assert.equal(last.valid.get("D1").verdict, "unsure");
+  // A bad reason is the row's own problem, item or not.
+  assert.equal(forgeCheck({}, { verdict: "unsure", reason: "See fq_abcdef123456." }, { final: true }).valid.size, 0);
+
+  const worded2 = ({ key: _key, ...row }) => ({ ...row, verdict: "unsure", reason: "The agent's last message contradicts the PR state." });
+  const { sup, posts } = supervisor(t, { rows: (c) => (c.handle === "D2" ? worded2(echoAskRow(c)) : undefined) });
+  ask(sup, "a");
+  ask(sup, "b");
+  const res = await run(sup);
+  assert.equal(res.posted, true);
+  assert.deepEqual(res.verdicts.map((v) => v.verdict), ["ask", "unsure"]);
+  const text = posts()[0].content;
+  assert.ok(!text.includes("Automatic summary"), "nothing here is the fixed form");
+  assert.equal((text.match(/\*\*Not confirmed:\*\* The agent's last message contradicts the PR state\./g) ?? []).length, 1);
+  assert.equal((text.match(/\*\*Where it stands:\*\*/g) ?? []).length, 2);
+  assert.equal(posts()[0].metadata.proactiveMeta.composedBy, "agent");
+  assert.match(CHECKIN_PREAMBLE, /item, for "ask", and for "unsure" whenever you can write one/);
 });
 
 test("rows for handles that were not given, internal ids and secrets are rejected; an over-long item is sent back once and never cut", async (t) => {
@@ -667,6 +1017,156 @@ test("no candidates, cadence off, quiet hours, cooldown and a spent model budget
   assert.equal(paused.deferred, true);
   assert.equal(broke.calls.length, 0);
   assert.equal(broke.sup.store.state.checkinFailures && Object.keys(broke.sup.store.state.checkinFailures).length, 0, "a budget pause is not a failed review");
+});
+
+// The chat's real guard, wired as the hosted interface wires it, over the
+// test's chat and clock. `knobs` are what a test turns.
+function realGuard(made, knobs = {}) {
+  const { sup, chat, clock } = made;
+  Object.assign(knobs, { quietHours: null, ownerAckAtMs: 0, votes: 0, send: true, ...knobs });
+  sup.deps.judgeProactiveUpdate = async () => { knobs.votes += 1; return knobs.send ? { send: true, reason: "a new decision" } : { send: false, reason: "Not now." }; };
+  chat.runtime.hubProactiveGuard = createHubProactiveGuard({
+    getPreferences: () => sup.store.preferences(),
+    getRecentMessages: () => chat.session.messages,
+    getLastPostedAtMs: () => Date.parse(sup.store.lastProactiveChatAt?.() ?? "") || 0,
+    getLastOwnerAckAtMs: () => knobs.ownerAckAtMs,
+    getQuietHours: () => knobs.quietHours,
+    getTimeZone: () => "UTC",
+    getMaxUnansweredProactive: (prefs) => (prefs?.cadence === "detailed" ? 2 : 1),
+    failClosed: true,
+    onPosted: (atMs) => sup.store.recordProactiveChatAt?.(atMs),
+    now: () => clock.now
+  });
+  return knobs;
+}
+const UNANSWERED_NOTICE = { id: "n1", role: "assistant", content: "**Watched hand-off: result**\nThe session finished.", createdAt: new Date(NOW - 6 * HOUR).toISOString(),
+  metadata: { thread: "supervisor", proactive: true, proactiveMeta: { kind: "handoff-watch-result" } } };
+const WAITING = (reason) => ({ composer: "agent", candidates: 0, posted: false, deferred: true, reason, verdicts: [], held: 0, fallback: 0 });
+
+test("a post the chat's own guard would hold is not reviewed first: at the unanswered cap, in quiet hours, in the cooldown and behind the owner's command no review turn is spent", async (t) => {
+  // The owner has not answered the last proactive message: most of a day
+  // of five-minute runs (an open question lasts 24 hours).
+  const capped = supervisor(t, { clock: { now: NOW }, messages: [UNANSWERED_NOTICE] });
+  const knobs = realGuard(capped);
+  for (const id of ["a", "b", "c"]) ask(capped.sup, id);
+  for (let step = 0; step < 280; step += 1) {
+    capped.clock.now += 5 * 60_000;
+    assert.deepEqual(await run(capped.sup), WAITING("awaiting_owner_reply"));
+  }
+  assert.equal(capped.calls.length, 0, "no review turn in 23 hours of five-minute runs");
+  assert.equal(knobs.votes, 0, "and no gate vote");
+  assert.equal(capped.sup.checkinDrafts.size, 0);
+  assert.equal(capped.sup.checkinReviewHistory().length, 0, "nothing was reviewed, so nothing is listed as a review");
+  assert.equal(capped.pending(), 3, "the decisions are still waiting to be raised");
+  assert.equal(Object.keys(capped.sup.store.state.checkinVerdicts ?? {}).length, 0, "waiting is not a verdict");
+  // The owner answers: the next run reviews and posts.
+  knobs.ownerAckAtMs = capped.clock.now;
+  capped.clock.now += 5 * 60_000;
+  const after = await run(capped.sup);
+  assert.equal(after.posted, true);
+  assert.equal(capped.calls.length, 1);
+  assert.equal(knobs.votes, 1);
+
+  // Quiet hours, as the guard keeps them (this supervisor's own are off).
+  const quiet = supervisor(t, { clock: { now: NOW } });
+  const quietKnobs = realGuard(quiet, { quietHours: { start: 17, end: 19 } });
+  ask(quiet.sup);
+  assert.deepEqual(await run(quiet.sup), WAITING("quiet_hours"));
+  assert.equal(quiet.calls.length, 0);
+  quietKnobs.quietHours = null;
+  assert.equal((await run(quiet.sup)).posted, true);
+  assert.equal(quiet.calls.length, 1);
+
+  // The guard's cooldown after its own last post.
+  const cooling = supervisor(t, { clock: { now: NOW } });
+  realGuard(cooling);
+  ask(cooling.sup);
+  assert.equal((await run(cooling.sup)).posted, true);
+  assert.equal(cooling.calls.length, 1);
+  cooling.chat.session.messages.push({ id: "u1", role: "user", content: "Wait for month end.", createdAt: new Date(NOW + 60_000).toISOString(), metadata: OWNER_SAID },
+    { id: "r1", role: "assistant", content: "Recorded.", createdAt: new Date(NOW + 61_000).toISOString(), metadata: {} });
+  ask(cooling.sup, "b", { meta: { priority: "P0" } });
+  cooling.clock.now += 2 * 60_000;
+  assert.deepEqual(await run(cooling.sup), WAITING("hub_cooldown"));
+  assert.equal(cooling.calls.length, 1, "no second review inside the cooldown");
+
+  // The owner's own command is still unanswered.
+  const commanded = supervisor(t, { clock: { now: NOW }, messages: [{ id: "u1", role: "user", content: "Merge the billing PR.", createdAt: new Date(NOW - 60_000).toISOString(), metadata: OWNER_SAID }] });
+  realGuard(commanded);
+  ask(commanded.sup);
+  assert.deepEqual(await run(commanded.sup), WAITING("owner_command_pending"));
+  assert.equal(commanded.calls.length, 0);
+
+  // The answers are the guard's own: evaluate() gives the same ones.
+  const guard = capped.chat.runtime.hubProactiveGuard;
+  knobs.ownerAckAtMs = 0;
+  capped.chat.session.messages.push({ ...UNANSWERED_NOTICE, id: "n2", createdAt: new Date(capped.clock.now).toISOString() });
+  const asked = { kind: "proactive_supervisor_delta", decisionKinds: ["urgent-project"] };
+  assert.deepEqual(guard.precheck(asked), { send: false, deferred: true, reason: "awaiting_owner_reply" });
+  assert.deepEqual(await guard.evaluate({ ...asked, text: "**Supervisor check-in: one decision needs you.**" }), guard.precheck(asked));
+  assert.equal(guard.precheck({ kind: "follow_through_verification" }), null, "what evaluate() exempts, precheck() exempts");
+  assert.equal(commanded.chat.runtime.hubProactiveGuard.precheck({ kind: "follow_through_verification" }).reason, "owner_command_pending");
+
+  // A node that posts through its hub is judged there, and is not asked here.
+  const paired = supervisor(t, { clock: { now: NOW }, messages: [UNANSWERED_NOTICE], deps: { supervisorChatFetch: hubStub(["composedBy"]) } });
+  realGuard(paired);
+  pairToHub(paired.dir);
+  ask(paired.sup);
+  assert.equal(paired.sup.checkinPostWouldWait([]), null);
+  assert.equal((await run(paired.sup)).posted, true);
+  assert.equal(paired.calls.length, 1, "today's behaviour: the review runs and the hub decides");
+  // A guard without the question (an older or scripted one) is not asked either.
+  const scripted = supervisor(t, { clock: { now: NOW } });
+  scriptedGate(scripted.chat, { send: false, deferred: true, reason: "awaiting_owner_reply" });
+  ask(scripted.sup);
+  assert.equal((await run(scripted.sup)).reason, "awaiting_owner_reply");
+  assert.equal(scripted.calls.length, 1);
+});
+
+test("a kept draft is dropped when its decision is answered, closed or changed, or when it is past its time, so the map cannot grow", async (t) => {
+  const clock = { now: NOW };
+  const { sup, chat, calls } = supervisor(t, { clock });
+  // Reviewed, then the post has to wait for a reason only the gate's model knows.
+  const gate = scriptedGate(chat, { send: false, deferred: true, reason: "agent_review_error" });
+  for (let round = 0; round < 10; round += 1) {
+    const questions = [0, 1, 2, 3].map((n) => ask(sup, `r${round}n${n}`));
+    await run(sup);
+    assert.equal(sup.checkinDrafts.size, 4, `round ${round}: one draft per reviewed decision`);
+    for (const q of questions) sup.store.resolveQuestion(q.id, { status: "answered", answer: "Wait for month end" });
+    clock.now += 5 * 60_000;
+    await run(sup);
+    assert.equal(sup.checkinDrafts.size, 0, `round ${round}: answered before posting, so dropped`);
+  }
+  assert.equal(calls.length, 10);
+
+  // Still open and unchanged: kept, and used without a second review.
+  const kept = ask(sup, "kept");
+  const changed = ask(sup, "changed");
+  await run(sup);
+  assert.equal(calls.length, 11);
+  assert.equal(sup.checkinDrafts.size, 2);
+  clock.now += 5 * 60_000;
+  await run(sup);
+  assert.equal(calls.length, 11, "drafts of open, unchanged decisions are kept");
+  assert.equal(sup.checkinDrafts.size, 2);
+  // One changes: its draft goes at the next run (and it is reviewed again).
+  sup.store.upsertQuestion({ dedupeKey: "ask:changed", kind: "agent-ask", meta: { priority: "P1" }, threadKey: "paseo:s.changed", title: "Billing export changed: cut over now?", options: ["Cut over tonight", "Wait for month end", "Cancel the migration"], contextSnapshot: changed.contextSnapshot });
+  clock.now += 5 * 60_000;
+  await run(sup);
+  assert.equal(calls.length, 12);
+  assert.deepEqual(calls[11].candidates.map((c) => c.expect.decisionKey), [actionableDecisionKey(changed)], "only the changed one is reviewed again");
+  assert.equal(sup.checkinDrafts.size, 2);
+  assert.ok(sup.checkinDrafts.has(actionableDecisionKey(kept)));
+
+  // Past its time: dropped even when the run stops before looking at decisions.
+  sup.updatePreferences({ cadence: "off" });
+  clock.now += CHECKIN_DRAFT_TTL_MS - 20 * 60_000;
+  assert.equal((await run(sup)).reason, "cadence-off");
+  assert.equal(sup.checkinDrafts.size, 2, "inside the limit a stopped run drops nothing");
+  clock.now += 30 * 60_000;
+  assert.equal((await run(sup)).reason, "cadence-off");
+  assert.equal(sup.checkinDrafts.size, 0);
+  assert.equal(gate.votes > 0, true);
 });
 
 test("a decision answered while the review ran is not posted; a second run during a review waits; a review that never returns is abandoned and counted as a failure", async (t) => {
@@ -1000,6 +1500,148 @@ test("a check-in works from a finished scan: a run that comes before the first o
   assert.equal(made.calls.length, 2);
 });
 
+test("a run nobody waits for answers at once and reviews in the background, one at a time; if it fails, one log line says so, from the scheduler and from a scan's end", async (t) => {
+  const STARTED = (candidates) => ({ composer: "agent", candidates, posted: false, deferred: true, reason: "review-started", verdicts: [], held: 0, fallback: 0 });
+  const settled = async (sup) => { for (let i = 0; i < 400 && sup.checkinInFlight; i += 1) await new Promise((resolve) => setTimeout(resolve, 5)); assert.equal(sup.checkinInFlight, null); };
+  const failures = (logged) => logged.mock.calls.map((call) => { try { return JSON.parse(call.arguments[0]); } catch { return null; } }).filter((line) => line?.event === "fleet.checkin_run_failed");
+  const logged = t.mock.method(console, "error", () => {});
+
+  // Nothing to review, or a post that would wait: known at once, said at once.
+  const idle = supervisor(t);
+  assert.deepEqual(await idle.sup.runScheduledCheckin({ detach: true }), { composer: "agent", candidates: 0, posted: false, reason: "no-delta", verdicts: [], held: 0, fallback: 0 });
+  assert.equal(idle.sup.checkinInFlight, null);
+
+  // A review that takes its time: the detached run returns before it ends.
+  let release;
+  const gate = new Promise((resolve) => { release = resolve; });
+  const slow = supervisor(t, { deps: { checkinTurn: undefined } });
+  slow.sup.deps.checkinTurn = async (handed) => { slow.calls.push(handed); await gate; return echoCheckinTurn()(handed); };
+  ask(slow.sup);
+  ask(slow.sup, "b");
+  const first = await slow.sup.runScheduledCheckin({ detach: true });
+  assert.deepEqual(first, STARTED(2));
+  assert.equal(slow.posts().length, 0, "returned while the review is still running");
+  assert.ok(slow.sup.checkinInFlight, "and the run is in flight");
+  assert.equal(slow.sup.checkinReviewHistory().length, 0, "a run that only started is not listed as a review");
+  // One at a time, however the next one is started.
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(slow.calls.length, 1);
+  for (const again of [await slow.sup.runScheduledCheckin({ detach: true }), await slow.sup.runScheduledCheckin({}), await slow.sup.runScheduledCheckin({ afterScan: true, detach: true })]) {
+    assert.deepEqual(again, { composer: "agent", candidates: 0, posted: false, deferred: true, reason: "checkin-in-progress", verdicts: [], held: 0, fallback: 0 });
+  }
+  assert.equal(slow.calls.length, 1, "no second review beside the first");
+  release();
+  await settled(slow.sup);
+  assert.equal(slow.posts().length, 1, "the review that was started posts when it is done");
+  const [review] = slow.sup.checkinReviewHistory();
+  assert.equal(review.posted, true, "and its own summary is in the review history");
+  assert.equal(review.candidates, 2);
+  assert.deepEqual(review.verdicts.map((v) => v.verdict), ["ask", "ask"]);
+  assert.deepEqual(failures(logged), []);
+  // An awaited run still returns the whole summary.
+  ask(slow.sup, "c");
+  slow.clock.now += 5 * 60_000;
+  assert.equal((await slow.sup.runScheduledCheckin({})).posted, true);
+
+  // A detached run that fails is not lost: one line, with no secret in it.
+  const failing = supervisor(t);
+  failing.sup.postCheckin = async () => { throw new Error("the chat store refused the write (token sk-live-abcdefghijklmnopqrstuvwxyz0123456789)"); };
+  ask(failing.sup);
+  assert.deepEqual(await failing.sup.runScheduledCheckin({ detach: true }), STARTED(1));
+  await settled(failing.sup);
+  const lines = failures(logged);
+  assert.equal(lines.length, 1);
+  assert.match(lines[0].reason, /^the chat store refused the write \(token \[redacted\]\)$/);
+  assert.doesNotMatch(JSON.stringify(lines), /sk-live/);
+  // The same failure in a run someone awaits reaches them (the scheduler records it).
+  failing.clock.now += 5 * 60_000;
+  await assert.rejects(() => failing.sup.runScheduledCheckin({}), /the chat store refused the write/);
+  assert.equal(failing.sup.checkinInFlight, null, "a failed run does not block the next");
+  assert.equal(failures(logged).length, 1);
+
+  // A run that never comes back does not stop check-ins for good.
+  const stuck = supervisor(t, { deps: { checkinRunStaleMs: 250 } });
+  const post = stuck.sup.postCheckin.bind(stuck.sup);
+  let hang = true;
+  stuck.sup.postCheckin = (args) => (hang ? new Promise(() => {}) : post(args));
+  ask(stuck.sup);
+  assert.deepEqual(await stuck.sup.runScheduledCheckin({ detach: true }), STARTED(1));
+  assert.equal((await stuck.sup.runScheduledCheckin({ detach: true })).reason, "checkin-in-progress");
+  await new Promise((resolve) => setTimeout(resolve, 350));
+  hang = false;
+  const before = failures(logged).length;
+  const next = await stuck.sup.runScheduledCheckin({});
+  assert.equal(next.posted, true, "past the limit the next run goes ahead");
+  assert.equal(stuck.calls.length, 1, "from the kept draft, with no second review");
+  assert.equal(failures(logged).length, before + 1);
+  assert.match(failures(logged).at(-1).reason, /still out after .* and is taken to be stuck/);
+  assert.equal(stuck.sup.checkinInFlight, null);
+
+  // A run a scan takes up at its end: the scan does not wait, and a failure is logged.
+  const scanned = supervisor(t, { scanned: false, config: SCAN_CONFIG, deps: { listPaseoThreads: async () => [paseoSession("one")], fetchPrStates: async () => new Map() } });
+  scanned.sup.store.upsertProject({ name: "Billing", priority: "high", matchers: ["acme/billing"] });
+  scanned.sup.postCheckin = async () => { throw new Error("the hub hung up"); };
+  ask(scanned.sup);
+  assert.equal((await run(scanned.sup)).reason, "no-scan-yet");
+  const sofar = failures(logged).length;
+  await scanned.sup.tick({ reason: "timer" });
+  await until(() => failures(logged).length === sofar + 1, "the failed run at the scan's end is logged");
+  assert.equal(failures(logged).at(-1).reason, "the hub hung up");
+  await settled(scanned.sup);
+});
+
+test("a decision whose evidence cannot be put together is held and then gets the labelled automatic summary; the others are still reviewed", async (t) => {
+  const logged = t.mock.method(console, "error", () => {});
+  const clock = { now: NOW };
+  const { sup, calls, posts } = supervisor(t, { clock });
+  const broken = ask(sup, "broken");
+  const fine = ask(sup, "fine");
+  const build = sup.buildCheckinBundle.bind(sup);
+  sup.buildCheckinBundle = (delta, handle) => {
+    if (delta.question.id === broken.id) throw new Error(`unexpected record for ${broken.id} (api key: sk-live-abcdefghijklmnopqrstuvwxyz0123456789)`);
+    return build(delta, handle);
+  };
+
+  const first = await run(sup);
+  assert.equal(first.posted, true, "the run did not fail");
+  assert.equal(calls.length, 1);
+  assert.deepEqual(calls[0].candidates.map((c) => c.handle), ["D1"], "the review is asked about the one whose evidence came together");
+  assert.equal(calls[0].candidates[0].expect.decisionKey, actionableDecisionKey(fine));
+  assert.equal(first.held, 1);
+  const held = first.verdicts.find((v) => v.verdict === "held");
+  assert.match(held.reason, /^the evidence for the review could not be put together: unexpected record for/);
+  assert.ok(!held.reason.includes(broken.id), "no internal id in the run record");
+  assert.equal(posts().length, 1);
+  assert.doesNotMatch(posts()[0].content, /Billing export broken/);
+  assert.equal(sup.store.checkinFailure(actionableDecisionKey(broken)).count, 1);
+  assert.doesNotMatch(JSON.stringify(sup.store.state.checkinFailures), /sk-live/);
+  assert.doesNotMatch(JSON.stringify(first), /sk-live/);
+
+  // Again after its wait: the second failure puts up the automatic summary.
+  // (The owner answers the first check-in meanwhile.)
+  sup.store.resolveQuestion(fine.id, { status: "answered", answer: "Wait for month end" });
+  clock.now += 6 * 60_000;
+  const second = await run(sup);
+  assert.equal(second.fallback, 1);
+  assert.equal(second.posted, true);
+  assert.equal(calls.length, 1, "no review turn for a run whose only candidate has no evidence");
+  assert.match(posts()[1].content, /Billing export broken/);
+  assert.match(posts()[1].content, /_Automatic summary: the Supervisor's review was unavailable\._/);
+  assert.equal(logged.mock.calls.filter((call) => /fleet\.checkin_run_failed/.test(String(call.arguments[0]))).length, 0);
+
+  // Every candidate broken, and one of them urgent: nothing is thrown.
+  const all = supervisor(t);
+  all.sup.buildCheckinBundle = () => { throw new TypeError("Cannot read properties of undefined (reading 'title')"); };
+  ask(all.sup, "p0", { meta: { priority: "P0" } });
+  ask(all.sup, "p1");
+  const res = await run(all.sup);
+  assert.equal(all.calls.length, 0);
+  assert.equal(res.fallback, 1, "the urgent one gets the automatic summary at once");
+  assert.equal(res.held, 1);
+  assert.equal(res.posted, true);
+  assert.match(all.posts()[0].content, /_Automatic summary/);
+});
+
 test("a session on another host is not announced from here, also when this process has not listed it since a restart", async (t) => {
   // The scan that raises a question records whose host its session is on.
   const scanning = supervisor(t, { scanned: false, config: SCAN_CONFIG, deps: { listPaseoThreads: async () => [paseoSession("far", false), paseoSession("near", true)], fetchPrStates: async () => new Map() } });
@@ -1060,11 +1702,15 @@ test("on a node paired to another computer the owner's replies are said to be un
     // This node's copy of the chat can hold user-role text; it is not the owner's chat.
     { id: "u1", role: "user", content: "Yes, cut over tonight.", createdAt: "2026-12-14T09:05:00.000Z", metadata: OWNER_SAID }
   ];
-  // Posting through the hub, and a worker that only takes work from it.
+  // Posting through the hub, and a worker that only takes work from it
+  // (which runs a review only where the operator's variable asks for one).
+  const before = process.env.OPENAGI_SUPERVISOR_CHECKIN_COMPOSER;
+  t.after(() => { if (before === undefined) delete process.env.OPENAGI_SUPERVISOR_CHECKIN_COMPOSER; else process.env.OPENAGI_SUPERVISOR_CHECKIN_COMPOSER = before; });
   for (const pairing of [{}, { ownerProxyToken: null, workerOnly: true }]) {
     const { sup, dir, calls, posts } = supervisor(t, { messages: earlier, deps: { supervisorChatFetch: hubStub(["composedBy"]) },
       rows: () => ({ verdict: "already_answered", reason: "The owner said yes after the last check-in." }) });
     pairToHub(dir, pairing);
+    if (pairing.workerOnly) process.env.OPENAGI_SUPERVISOR_CHECKIN_COMPOSER = "agent";
     ask(sup);
     const res = await run(sup);
     const { bundle } = calls[0].candidates[0];
@@ -1122,6 +1768,83 @@ test("a node asks its hub whether it keeps the composer mark before a model word
   ask(alone.sup);
   assert.equal((await run(alone.sup)).posted, true);
   assert.equal(alone.calls.length, 1);
+});
+
+test("a worker-only node uses the fixed form and asks no review unless the operator's variable says agent; the read-outs show which and why", async (t) => {
+  const before = process.env.OPENAGI_SUPERVISOR_CHECKIN_COMPOSER;
+  t.after(() => { if (before === undefined) delete process.env.OPENAGI_SUPERVISOR_CHECKIN_COMPOSER; else process.env.OPENAGI_SUPERVISOR_CHECKIN_COMPOSER = before; });
+  delete process.env.OPENAGI_SUPERVISOR_CHECKIN_COMPOSER;
+  const workerOnly = (dir) => pairToHub(dir, { ownerProxyToken: null, workerOnly: true });
+  const hub = [];
+  const made = supervisor(t, { config: SCAN_CONFIG, deps: { listPaseoThreads: async () => [], fetchPrStates: async () => new Map(), supervisorChatFetch: async (url) => { hub.push(url); throw new Error("a worker-only node has no way to post to its hub"); } } });
+  const { sup } = made;
+
+  // Not paired: the owner's setting, as before.
+  assert.deepEqual(sup.checkinComposerInForce(), { composer: "agent", reason: "owner-setting" });
+  assert.equal(sup.getState().preferences.checkinComposerReason, "owner-setting");
+
+  workerOnly(made.dir);
+  assert.deepEqual(sup.checkinComposerInForce(), { composer: "template", reason: "worker-only-node" });
+  assert.equal(sup.checkinComposer(), "template");
+  assert.equal(sup.store.preferences().checkinComposer, "agent", "the owner's stored choice is untouched");
+  assert.equal(sup.getState().preferences.checkinComposer, "template", "state shows the one in force");
+  assert.equal(sup.getState().preferences.checkinComposerReason, "worker-only-node");
+
+  // What the template composer does: the scan owns the check-in, the job skips.
+  const digest = sup.maybePostProactiveSupervisorDigest.bind(sup);
+  let digests = 0;
+  sup.maybePostProactiveSupervisorDigest = async (args) => { digests += 1; return digest(args); };
+  await sup._tick("timer");
+  assert.equal(digests, 1, "the scan-end path runs the fixed form");
+  ask(sup);
+  assert.deepEqual(await run(sup), { skipped: true, reason: "composer-template", composerReason: "worker-only-node" });
+  assert.equal(made.calls.length, 0, "no review turn");
+  assert.equal(made.posts().length, 0, "and the job posts nothing itself");
+  const posted = await sup.maybePostProactiveSupervisorDigest({ started: NOW });
+  assert.equal(posted.posted, true);
+  assert.equal(posted.composer, "template");
+  assert.equal(posted.composerReason, "worker-only-node");
+  assert.equal(made.posts().length, 1, "in its own Supervisor chat");
+  assert.match(made.posts()[0].content, /^\*\*Supervisor check-in: one decision needs you\.\*\*\n_Picked because/);
+  assert.equal(made.posts()[0].metadata.proactiveMeta.composedBy, "template");
+  assert.equal(made.calls.length, 0, "still no review turn");
+  assert.deepEqual(hub, [], "and nothing is sent to the hub");
+
+  // fleet_status and the preference tool say so.
+  const tools = new ToolRegistry();
+  tools.bindPendingActions(new PendingActionStore({ dir: made.dir }));
+  registerFleetTools(tools, sup);
+  const status = (await tools.invoke("fleet_status", {})).result;
+  assert.equal(status.preferences.checkinComposer, "template");
+  assert.equal(status.preferences.checkinComposerReason, "worker-only-node");
+  assert.match(status.preferences.checkinComposerWhy, /paired worker-only.*OPENAGI_SUPERVISOR_CHECKIN_COMPOSER=agent/);
+  const said = (intent) => ({ sessionId: SUPERVISOR_CHAT, __owner: ownerPrincipal("phone", "iphone-1"), __turn: { untrusted: false, intent, isSupervisorThread: true } });
+  const saved = await tools.invoke("fleet_preferences", { checkinComposer: "agent" }, said("have the review write the check-ins"));
+  assert.equal(saved.result.status, "updated");
+  assert.match(saved.result.note, /still worded by 'template': the computer that runs them is paired worker-only/);
+  assert.equal(sup.checkinComposer(), "template");
+
+  // The operator's variable set to "agent" is the one thing that turns the
+  // review on here; any other value of it leaves the fixed form.
+  ask(sup, "b");
+  process.env.OPENAGI_SUPERVISOR_CHECKIN_COMPOSER = "llm";
+  assert.deepEqual(sup.checkinComposerInForce(), { composer: "template", reason: "worker-only-node" });
+  process.env.OPENAGI_SUPERVISOR_CHECKIN_COMPOSER = "template";
+  assert.deepEqual(sup.checkinComposerInForce(), { composer: "template", reason: "environment" });
+  assert.deepEqual(await run(sup), { skipped: true, reason: "composer-template" });
+  process.env.OPENAGI_SUPERVISOR_CHECKIN_COMPOSER = "agent";
+  assert.deepEqual(sup.checkinComposerInForce(), { composer: "agent", reason: "environment" });
+  assert.equal(sup.getState().preferences.checkinComposerReason, "environment");
+  made.clock.now += 6 * HOUR;
+  const reviewed = await run(sup);
+  assert.equal(reviewed.composer, "agent");
+  assert.equal(made.calls.length, 1, "a review turn, because the operator asked for it");
+  delete process.env.OPENAGI_SUPERVISOR_CHECKIN_COMPOSER;
+
+  // A node that posts through its hub is not worker-only: the owner's setting.
+  const paired = supervisor(t, { deps: { supervisorChatFetch: hubStub(["composedBy"]) } });
+  pairToHub(paired.dir);
+  assert.deepEqual(paired.sup.checkinComposerInForce(), { composer: "agent", reason: "owner-setting" });
 });
 
 test("the composer setting: the agent by default, the fixed form on request, nothing else; the owner can switch it in chat", async (t) => {

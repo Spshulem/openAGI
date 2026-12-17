@@ -78,7 +78,7 @@ import { createId, nowIso, summarizeText } from "./utils.js";
 import { registerLocalFileHandoffTool } from "./fleet/local-file-handoff.js";
 import { MediaStore } from "./media-store.js";
 import { buildChiefOfStaffBriefPrompt, isPortfolioBriefJob, scheduledPortfolioCadence } from "./fleet/brief.js";
-import { CHECKIN_INTERVAL_MS, CHECKIN_JOB_ID, CHECKIN_JOB_KIND, CHECKIN_JOB_NAME, CHECKIN_JOB_TIMEOUT_MS, DEFAULT_CHECKIN_PROMPT, isSupervisorCheckinJob } from "./fleet/checkin-compose.js";
+import { CHECKIN_INTERVAL_MS, CHECKIN_JOB_ID, CHECKIN_JOB_KIND, CHECKIN_JOB_NAME, CHECKIN_JOB_TASK, CHECKIN_JOB_TIMEOUT_MS, DEFAULT_CHECKIN_PROMPT, isSupervisorCheckinJob } from "./fleet/checkin-compose.js";
 
 const AUTOPILOT_DEFAULT_PROMPT = `Autopilot pulse. Look at what's recent — sessions, memory, scheduled jobs, MCP tools you have access to.
 Decide if anything needs action right now: a follow-up to send, a memory to record, a schedule to set, a check to run.
@@ -635,16 +635,28 @@ export class AbiRuntime {
       // of open decisions. Added without replace, so an edited prompt and a
       // paused state survive a restart. A run with nothing to review asks
       // no model (FleetSupervisor.runScheduledCheckin).
+      //
+      // The row carries its own task name. Code from before this job existed
+      // runs a "prompt" row as an ordinary scheduled prompt and skips a task
+      // it does not know, so older code started on this data directory
+      // leaves the row alone. A row stored as "prompt" by an earlier build
+      // is converted here; its prompt, paused state and interval are kept.
       if (typeof this.fleetSupervisor?.runScheduledCheckin === "function") {
-        this.cron.addJob({
-          id: CHECKIN_JOB_ID,
-          name: CHECKIN_JOB_NAME,
-          enabled: true,
-          task: "prompt",
-          intervalMs: CHECKIN_INTERVAL_MS,
-          timeoutMs: CHECKIN_JOB_TIMEOUT_MS,
-          input: { kind: CHECKIN_JOB_KIND, prompt: DEFAULT_CHECKIN_PROMPT }
-        });
+        const stored = this.cron.listJobs().find((job) => job.id === CHECKIN_JOB_ID) ?? null;
+        if (!stored) {
+          this.cron.addJob({
+            id: CHECKIN_JOB_ID,
+            name: CHECKIN_JOB_NAME,
+            enabled: true,
+            task: CHECKIN_JOB_TASK,
+            intervalMs: CHECKIN_INTERVAL_MS,
+            timeoutMs: CHECKIN_JOB_TIMEOUT_MS,
+            input: { kind: CHECKIN_JOB_KIND, prompt: DEFAULT_CHECKIN_PROMPT }
+          });
+        } else if (stored.task !== CHECKIN_JOB_TASK || stored.input?.kind !== CHECKIN_JOB_KIND) {
+          const prompt = typeof stored.input?.prompt === "string" && stored.input.prompt.trim() ? stored.input.prompt : DEFAULT_CHECKIN_PROMPT;
+          this.cron.updateJob(CHECKIN_JOB_ID, { task: CHECKIN_JOB_TASK, input: { ...(stored.input ?? {}), kind: CHECKIN_JOB_KIND, prompt } });
+        }
       }
       // Daily deterministic cleanup drains legacy duplicate/dead suggestions
       // in bounded reversible passes. BacklogTriage caps and budget-bounds the
@@ -1025,7 +1037,7 @@ export class AbiRuntime {
       });
     }
 
-    return this.cron.runDue((job) => this.runJobTask(job, now), now, {
+    return this.cron.runDue((job) => this.runJobTask(job, now, { scheduled: true }), now, {
       onTimeout: (job, timeoutMs) => {
         this.events?.emit?.("cron-job-timeout", {
           at: nowIso(),
@@ -1067,7 +1079,12 @@ export class AbiRuntime {
   // EVERYTHING else to runScheduledPrompt(), so "Run now" on backlog-triage
   // fired an agent chat turn with the text "(empty scheduled prompt)" and
   // never called backlogTriage.run(). One table, both callers.
-  async runJobTask(job, now = new Date()) {
+  //
+  // `scheduled` is set by the tick alone. The tick runs due jobs one after
+  // another, so a job whose work can take minutes and need not be waited
+  // for (the check-in review) starts it and returns; a user-initiated run
+  // overlaps other jobs anyway and waits for the result it reports.
+  async runJobTask(job, now = new Date(), { scheduled = false } = {}) {
     if (job.task === "daily-adaptation-review") {
       return this.processSignal({
         id: createId("sig"),
@@ -1075,8 +1092,11 @@ export class AbiRuntime {
         receivedAt: nowIso()
       });
     }
-    if (job.task === "prompt" && isSupervisorCheckinJob(job)) {
-      return this.runSupervisorCheckinJob(job);
+    // The check-in job, whichever task name its row carries: a row with
+    // this id that an older build or a client stored as "prompt" is still
+    // the check-in, never an ordinary scheduled prompt.
+    if (isSupervisorCheckinJob(job)) {
+      return this.runSupervisorCheckinJob(job, { scheduled });
     }
     if (job.task === "prompt") {
       return this.runScheduledPrompt(job);
@@ -1614,10 +1634,15 @@ export class AbiRuntime {
   // it posts is the delivery, and a review that fails is held and later
   // replaced by a labelled automatic summary there. So no result is sent to
   // chat from here and no failure notice either.
-  async runSupervisorCheckinJob(job) {
+  //
+  // From the tick the review is not awaited: what is known at once is
+  // returned (nothing to review, a post that would have to wait), and a
+  // review that starts is reported as started. Its outcome is in the
+  // supervisor's review history (list_cron_jobs shows it).
+  async runSupervisorCheckinJob(job, { scheduled = false } = {}) {
     const fleet = this.fleetSupervisor;
     if (typeof fleet?.runScheduledCheckin !== "function") return { skipped: true, reason: "no-fleet-supervisor" };
-    return fleet.runScheduledCheckin({ job });
+    return fleet.runScheduledCheckin({ job, detach: scheduled });
   }
 
   async runScheduledPrompt(job) {

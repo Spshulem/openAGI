@@ -1662,6 +1662,13 @@ export function createFleetRoute({ supervisor, pendingActions, dataDir, actAnswe
         if (enablesAdminMergePolicy && resolvedActor !== "owner") {
           return fail(403, "Only the owner may enable Admin Merge policies.");
         }
+        // Who words check-ins decides what a bare "yes" may answer (a
+        // template check-in can be agreed to in one word, a model-written
+        // one cannot), so only the owner switches it. A main that relays the
+        // owner's own change sends it with actor "owner".
+        if (Object.hasOwn(body, "checkinComposer") && resolvedActor !== "owner") {
+          return fail(403, "Only the owner may change who words check-ins.");
+        }
         const preferences = await supervisor.updatePreferences(body, {
           by: resolvedActor,
           ...(resolvedActorVia ? { via: resolvedActorVia } : {})

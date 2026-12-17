@@ -238,8 +238,10 @@ for (const composer of COMPOSERS) test(`check-in replay: grouped sub-decisions, 
   if (composer === "template") {
     assert.match(text, /\(1\) The video: Record narrated video or Use public screenshots \(2\) App Home: Add welcome message or Leave warning/);
   } else {
-    // The review's item keeps the same grouping, one option per line.
-    assert.match(text, /The video:\n- \*\*Record narrated video\*\*: [^\n]+\n- \*\*Use public screenshots\*\*: [^\n]+\nApp Home:\n- \*\*Add welcome message\*\*: [^\n]+\n- \*\*Leave warning\*\*: /);
+    // The review's item keeps the same grouping, one option per line. The
+    // agent stated no consequence for any of them, so each is its label alone.
+    assert.match(text, /The video:\n- \*\*Record narrated video\*\*\n- \*\*Use public screenshots\*\*\nApp Home:\n- \*\*Add welcome message\*\*\n- \*\*Leave warning\*\*\n/);
+    assert.doesNotMatch(text, /not stated/i);
   }
   assert.match(text, /Where it stands:\*\* Once I have both answers, I'll update the video field/);
   assert.doesNotMatch(text.replace(/\]\(\/fleet\?q=[^)]+\)/g, "]"), /…eady|Decisions I need from you|needs your call|session hit an error|Got it|waiting on you|\bfq_/);

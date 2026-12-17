@@ -457,7 +457,7 @@ test("Codex P1: answering a check-in via Needs You card (or resolving its refere
   assert.equal(blocked.posted, false);
   assert.equal(blocked.deferred, true);
   assert.equal(blocked.reason, "awaiting_owner_reply");
-  assert.equal(reviews.length, 2, "the second decision was reviewed; only its post waits");
+  assert.equal(reviews.length, 1, "no review turn is spent on a post the guard would hold");
 
   // 3. Owner answers q1 through Needs You card (FleetSupervisor.answerQuestion) with NO chat message!
   nowMs += 60_000;
@@ -470,7 +470,7 @@ test("Codex P1: answering a check-in via Needs You card (or resolving its refere
   const unblocked = await sup.maybePostProactiveSupervisorDigest({ started: nowMs });
   assert.equal(unblocked.posted, true);
   assert.equal(store.getSession("devices:supervisor:main").messages.length, 2);
-  assert.equal(reviews.length, 2, "the waiting item posts as reviewed, without a second review");
+  assert.equal(reviews.length, 2, "the waiting item is reviewed once its post can go out");
 
   // 5. Even without an ownerAck timestamp, if every referenced decisionKey is resolved in FleetStore, cap clears!
   const syntheticMsgs = [{

@@ -3143,6 +3143,9 @@ export function buildSupervisorDeck(
       checkinCooldownMinutes: prefs.checkinCooldownMinutes,
       checkinFormat: prefs.checkinFormat,
       checkinComposer: prefs.checkinComposer ?? "agent",
+      // What decided the composer in force. The caller knows (it is not a
+      // stored preference, so normalising drops it).
+      ...(typeof preferences?.checkinComposerReason === "string" ? { checkinComposerReason: preferences.checkinComposerReason } : {}),
       defaultAgentLocation: prefs.defaultAgentLocation ?? "openagi",
       defaultAgentHost: prefs.defaultAgentHost ?? null,
       defaultProvider: prefs.defaultProvider,

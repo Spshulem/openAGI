@@ -331,9 +331,28 @@ export const CHECKIN_COMPOSERS = Object.freeze(["agent", "template"]);
 // not be able to mask it. Read here, never saved, so removing the variable
 // returns to the owner's own choice.
 export function effectiveCheckinComposer(preferences, env = process.env) {
+  return checkinComposerInForce(preferences, { env }).composer;
+}
+
+// The composer in force and what decided it:
+//   "environment"      the operator's variable holds it;
+//   "worker-only-node" this computer is paired worker-only, so its check-ins
+//                      stay in its own Supervisor chat and never reach the
+//                      owner's chat on the main: it uses the fixed form and
+//                      runs no review turn for a check-in nobody is shown.
+//                      Only the variable set to "agent" changes that;
+//   "owner-setting"    the stored preference.
+export const CHECKIN_COMPOSER_REASONS = Object.freeze({
+  "owner-setting": "The owner's saved setting.",
+  environment: "OPENAGI_SUPERVISOR_CHECKIN_COMPOSER is set on the computer that runs check-ins and holds until it is removed.",
+  "worker-only-node": "The computer that runs check-ins is paired worker-only: its check-ins stay in its own Supervisor chat and never reach the owner's chat on the main, so it uses the fixed form and runs no review turn. Only OPENAGI_SUPERVISOR_CHECKIN_COMPOSER=agent on that computer changes this."
+});
+
+export function checkinComposerInForce(preferences, { env = process.env, workerOnlyNode = false } = {}) {
   const forced = String(env?.OPENAGI_SUPERVISOR_CHECKIN_COMPOSER ?? "").trim().toLowerCase();
-  if (CHECKIN_COMPOSERS.includes(forced)) return forced;
-  return preferences?.checkinComposer === "template" ? "template" : "agent";
+  if (CHECKIN_COMPOSERS.includes(forced)) return { composer: forced, reason: "environment" };
+  if (workerOnlyNode) return { composer: "template", reason: "worker-only-node" };
+  return { composer: preferences?.checkinComposer === "template" ? "template" : "agent", reason: "owner-setting" };
 }
 
 export function defaultPreferences(env = process.env) {

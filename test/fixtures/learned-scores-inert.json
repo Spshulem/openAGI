@@ -1894,7 +1894,7 @@
       "id": "supervisor-checkin",
       "name": "Supervisor check-in",
       "enabled": true,
-      "task": "prompt"
+      "task": "supervisor-checkin"
     },
     {
       "id": "task-activity-scan",

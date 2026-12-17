@@ -193,6 +193,14 @@ main's dashboard for those routes.
   and digests, stay in its local Supervisor chat. They do not reach the main's.
   The main still shows its questions, cards, and needs-you state through the
   control channel.
+- Its check-ins are not written by a Supervisor review. Because nobody reads
+  them on the main, it posts the fixed four-part form and runs no review turn
+  for them, whatever the saved "who words check-ins" setting says. (The send
+  gate still votes on each post, as before.) The "Supervisor check-in" job on
+  it reports `composer-template` with the reason `worker-only-node`, and
+  `fleet_status` shows the same. To have a review write them anyway, set
+  `OPENAGI_SUPERVISOR_CHECKIN_COMPOSER=agent` in that computer's service
+  environment.
 - Fleet routes that the main answers itself are refused locally. Examples are
   catch-up, goals, brief schedule, and accountability.
 - Glasses codes, Workbench sign-in sync, and voice relay through this computer

@@ -59,7 +59,7 @@ import { CodingAuthBroker } from "./coding/auth-broker.js";
 import { BrowserSessionBroker } from "./coding/browser/broker.js";
 import { attachCodingBrowserRelay } from "./coding/browser/relay.js";
 import { createHubProactiveGuard, isProactiveSupervisorText, latestProactiveMessageAtMs } from "./fleet/proactive-gate.js";
-import { CHECKIN_JOB_ID, CHECKIN_JOB_NAME } from "./fleet/checkin-compose.js";
+import { CHECKIN_JOB_ID, CHECKIN_JOB_KIND, CHECKIN_JOB_NAME, CHECKIN_JOB_TASK } from "./fleet/checkin-compose.js";
 import { classifyParallelTurnWithDecisions } from "./fleet/decisions-gate.js";
 import { DEFAULTS as FLEET_DEFAULTS, isThreadKey } from "./fleet/contracts.js";
 import { answerActorForInitiator } from "./fleet/store.js";
@@ -4556,11 +4556,15 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
         const body = await readJson(req);
         let days;
         try { days = parseScheduleDays(body.days); } catch (error) { return sendJson(res, 400, { error: error.message }); }
+        // A client that saves the built-in check-in row back keeps it the
+        // check-in: its own task name (which older code skips) and kind,
+        // never an ordinary scheduled prompt.
+        const savesCheckinJob = body.id === CHECKIN_JOB_ID;
         const job = runtime.cron.addJob({
           id: body.id,
           name: body.name ?? "manual-prompt",
           enabled: body.enabled ?? true,
-          task: body.task ?? "prompt",
+          task: savesCheckinJob ? CHECKIN_JOB_TASK : body.task ?? "prompt",
           replace: true,
           input: {
             ...(body.input ?? {
@@ -4570,6 +4574,7 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
               agentId: body.agentId ?? "main",
               sessionId: body.sessionId
             }),
+            ...(savesCheckinJob ? { kind: CHECKIN_JOB_KIND } : {}),
             oneShot: Boolean(body.delaySeconds),
             // This route is owner-authenticated, so the schedule is the
             // owner's, whichever input shape the client posted.

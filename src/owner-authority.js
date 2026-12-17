@@ -484,6 +484,37 @@ export function isBareAssent(intent) {
   return (spoken?.decision === "approve" && spoken.code === null) || CONVERSATIONAL_ASSENT_RE.test(value);
 }
 
+// The owner's own words ask for a change to a schedule or to the check-ins:
+// "change the check-in prompt to ...", "pause the check-ins", "run the
+// check-in every hour", "stop that schedule". A command verb said as a
+// command, as for the families above, with the schedule or check-in as what
+// it acts on: within a few words of the verb, in the same clause, and not
+// with a person as its object ("update me at the next check-in" asks for
+// nothing). On unquoted text only, and not on what somebody else is reported
+// to say ("the agent says: pause the check-ins"). Deliberately narrow: a
+// wish in other words ("no more check-ins please") is read back once on a
+// turn that read other text, because a remark that merely mentions a
+// schedule must never count.
+const SAME_CLAUSE = String.raw`(?:(?!\b(?:and|then|but|or|so)\b)[^.,;:!?\n]){0,40}?`;
+const SCHEDULE_CHANGE_RE = new RegExp(`${LEAD}(?:` + [
+  String.raw`(?:change|update|edit|rewrite|reword|replace|set(?!\s+up\b)|make|adjust|fix|pause|unpause|resume|stop|halt|disable|enable|restart|mute|unmute|silence|slow(?:\s+down)?|speed\s+up|space\s+out|reschedule|turn(?:\s+(?:on|off))?|switch(?:\s+(?:on|off))?|run)\b(?!\s+(?:me|us|him|her|them|it)\b)${SAME_CLAUSE}\b(?:check[- ]?ins?|schedules?|scheduled\s+(?:jobs?|runs?|prompts?|checks?)|cron(?:\s+jobs?)?|supervisor[- ]checkin)\b`,
+  String.raw`(?:check\s+in|ping)\s+(?:with\s+)?me\b[^.!?\n]{0,60}?\b(?:every|less|more|hourly|daily|once|twice)\b`
+].join("|") + ")", "i");
+// From a reporting verb to the end of its sentence: somebody else's words.
+const REPORTED_SPEECH_RE = /\b(?:says?|said|saying|wrote|writes|asks?|asked|suggest(?:s|ed)?|recommend(?:s|ed)?|told|tells?|reads?|claims?|claimed|wants?|wanted|according\s+to)\b[^.!?\n]*/gi;
+
+export function intentAsksScheduleChange(intent) {
+  return SCHEDULE_CHANGE_RE.test(stripQuotedText(String(intent ?? "")).replace(REPORTED_SPEECH_RE, " "));
+}
+
+// The owner's own unquoted words say something about the check-ins, the
+// notifications or how they read. Not a command test: it only tells a
+// message about them from one that names nothing ("thanks", a thumbs-up).
+const CHECKIN_SETTINGS_TOPIC_RE = /\b(?:check[- ]?ins?|notif\w*|updates?|pings?|pinging|alerts?|digests?|reports?|summar\w*|messages?|cadence|cooldown|format\w*|bullets?|headings?|shorter|longer|brief\w*|detail\w*|quiet\w*|mute\w*|unmute\w*|silen\w*|pause\w*|snooz\w*|stop\w*|enough|less|fewer|more|often|frequen\w*|too\s+(?:many|much)|spam\w*|bother\w*|bugging|interrupt\w*|disturb\w*|busy|leave\s+me)\b/i;
+export function intentMentionsCheckinSettings(intent) {
+  return CHECKIN_SETTINGS_TOPIC_RE.test(stripQuotedText(String(intent ?? "")));
+}
+
 // Principle-based Supervisor Auto-Approve check: allows natural owner directives
 // (including pronouns like "have them run that", conversational "yes" to a
 // question, or typos) in the Supervisor chat while still blocking passive
