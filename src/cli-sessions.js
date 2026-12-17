@@ -1,9 +1,14 @@
 import { redactCodingText } from "./coding/redact.js";
 
+const CONTROL_OR_FORMAT_RE = (() => {
+  try { return new RegExp(String.raw`[\p{Cc}\p{Cf}]`, "gu"); }
+  catch { return /[\u0000-\u001F\u007F-\u009F\u00AD\u061C\u180E\u200B-\u200F\u202A-\u202E\u2060-\u206F\uFE00-\uFE0F\uFEFF]/gu; }
+})();
+
 // Project only the fields needed to find a session. No transcript previews,
 // raw prompts, credentials, or server-provided errors in terminal output.
 const clean = value => typeof value === "string"
-  ? redactCodingText(value).text.replace(/[\p{Cc}\p{Cf}]/gu, " ").trim().slice(0, 240) : "";
+  ? redactCodingText(value).text.replace(CONTROL_OR_FORMAT_RE, " ").trim().slice(0, 240) : "";
 
 export async function listSessions(client, { coding = false, query = "", limit = Infinity } = {}) {
   const rows = new Map();

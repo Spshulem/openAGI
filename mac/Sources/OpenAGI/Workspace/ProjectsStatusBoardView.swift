@@ -2443,6 +2443,8 @@ struct ProjectDetailInspectorView: View {
       // Scrollable Inspector Sections
       ScrollView {
         VStack(alignment: .leading, spacing: 14) {
+              outcomeSummaryCard
+
           // 0. Strategic Charter (Goal & Strategy)
           ProjectStrategicCharterCard(
             projectName: item.name,
@@ -2720,6 +2722,83 @@ struct ProjectDetailInspectorView: View {
         .font(.system(size: 11.5, weight: .semibold))
         .foregroundStyle(appearance.ink)
     }
+  }
+
+  private var outcomeSummaryCard: some View {
+    let tint = item.stage.color(for: appearance)
+    let goal = item.goal?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
+      ? item.goal!
+      : "No explicit goal recorded yet."
+    let next = item.stageReason
+
+    return VStack(alignment: .leading, spacing: 9) {
+      HStack(alignment: .firstTextBaseline, spacing: 8) {
+        HStack(spacing: 5) {
+          Image(systemName: "scope")
+            .font(.system(size: 11, weight: .semibold))
+            .foregroundStyle(tint)
+          Text("Project outcome")
+            .font(.system(size: 11.5, weight: .semibold))
+            .foregroundStyle(appearance.ink)
+        }
+        Spacer(minLength: 4)
+        Text(item.stage.label)
+          .font(.system(size: 10, weight: .semibold))
+          .foregroundStyle(tint)
+          .padding(.horizontal, 7)
+          .padding(.vertical, 3)
+          .background(tint.opacity(0.13), in: Capsule())
+      }
+
+      VStack(alignment: .leading, spacing: 3) {
+        Text("GOAL")
+          .font(.system(size: 9, weight: .bold))
+          .foregroundStyle(appearance.muted)
+          .tracking(0.3)
+        Text(goal)
+          .font(.system(size: 12, weight: .medium))
+          .foregroundStyle(appearance.ink)
+          .fixedSize(horizontal: false, vertical: true)
+      }
+
+      HStack(spacing: 10) {
+        outcomeMetric("Needs you", value: item.totalNeedsYou, tint: appearance.caution)
+        outcomeMetric("Running", value: item.runningCount, tint: appearance.accent)
+        outcomeMetric("Open PRs", value: item.openPRs.count, tint: appearance.muted)
+      }
+
+      VStack(alignment: .leading, spacing: 3) {
+        Text("NEXT")
+          .font(.system(size: 9, weight: .bold))
+          .foregroundStyle(appearance.muted)
+          .tracking(0.3)
+        Text(next)
+          .font(.system(size: 10.5))
+          .foregroundStyle(appearance.inkSecondary)
+          .fixedSize(horizontal: false, vertical: true)
+      }
+    }
+    .padding(11)
+    .frame(maxWidth: .infinity, alignment: .leading)
+    .background(appearance.surfaceActive.opacity(0.55), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+    .overlay(
+      RoundedRectangle(cornerRadius: 8, style: .continuous)
+        .strokeBorder(tint.opacity(0.24), lineWidth: 0.5)
+    )
+    .accessibilityIdentifier("project-detail-outcome-summary")
+  }
+
+  private func outcomeMetric(_ title: String, value: Int, tint: Color) -> some View {
+    VStack(alignment: .leading, spacing: 2) {
+      Text("\(value)")
+        .font(.system(size: 15, weight: .semibold).monospacedDigit())
+        .foregroundStyle(tint)
+      Text(title)
+        .font(.system(size: 9.5))
+        .foregroundStyle(appearance.muted)
+        .lineLimit(1)
+    }
+    .frame(maxWidth: .infinity, alignment: .leading)
   }
 
   private var quietProjectBar: some View {

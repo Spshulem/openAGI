@@ -26,6 +26,14 @@
       <a href="#supervisor">Supervisor</a><a href="#principles">How it works</a><a href="onboarding.html">Get started</a><a href="#install">Install</a><a href="#compare">Compare</a><a href="https://github.com/Spshulem/openAGI">GitHub ↗</a>
     </div>
   </header>
+  <div class="platform-bar" aria-label="OpenAGI downloads">
+    <span class="platform-bar-label">Get OpenAGI for</span>
+    <a href="https://github.com/Spshulem/openAGI/releases/latest">Mac</a>
+    <a href="https://github.com/Spshulem/openAGI/tree/main/mobile">iPhone / Duo</a>
+    <a href="https://github.com/Spshulem/openAGI/releases/latest">Windows</a>
+    <a href="https://github.com/Spshulem/openAGI/releases/latest">Linux</a>
+    <a class="platform-bar-all" href="#install">All download paths ↓</a>
+  </div>
 
   <main id="main">
     <section class="hero" id="top">
@@ -52,6 +60,23 @@
 
     <section class="proof-strip" aria-label="OpenAGI properties">
       <span>Runs on your computer</span><span>Bring your own model</span><span>Local-first by default</span><span>You choose permissions</span>
+    </section>
+
+    <section class="device-proof" aria-labelledby="device-proof-title">
+      <div class="section device-proof-head">
+        <div><p class="eyebrow">The Supervisor, across two screens</p><h2 id="device-proof-title">A Mac preview.<br><em>A Duo preview.</em></h2></div>
+        <p>These are responsive website previews, clearly labeled rather than presented as app captures. The companion site introduces the full fleet view and the iPhone Duo layout for keeping the next decision close at hand.</p>
+      </div>
+      <div class="device-proof-grid">
+        <figure class="device-proof-card device-proof-desktop">
+          <img src="assets/supervisor/site-preview-desktop.png" alt="OpenAGI companion website preview in a desktop layout" loading="lazy">
+          <figcaption><b>Desktop · companion site preview</b><span>The homepage introduces projects, sessions, requests, and evidence.</span></figcaption>
+        </figure>
+        <figure class="device-proof-card device-proof-mobile">
+          <img src="assets/supervisor/site-preview-mobile.png" alt="OpenAGI companion website preview in a narrow mobile layout" loading="lazy">
+          <figcaption><b>Mobile · companion site preview</b><span>The responsive layout previews how the next decision can stay close at hand.</span></figcaption>
+        </figure>
+      </div>
     </section>
 
     <section class="section intro" id="supervisor">
@@ -97,6 +122,7 @@
         <div class="install-grid">
           <a class="install-card featured" href="https://github.com/Spshulem/openAGI/releases/latest"><span class="install-icon">⌘</span><span class="install-label">macOS · latest release</span><h3>Download the Mac app</h3><p>DMG → Applications → launch. Native menu bar app, bundled runtime, updates, and optional screen/computer access.</p><b>Get the latest DMG ↗</b></a>
           <a class="install-card" href="https://github.com/Spshulem/openAGI/releases/latest"><span class="install-icon">⊞</span><span class="install-label">Windows x64 · latest release</span><h3>Download the portable ZIP</h3><p>Extract the whole archive and run Start-OpenAGI.cmd. No Node or Git needed for the published bundle.</p><b>Get OpenAGI-Windows-x64.zip ↗</b></a>
+          <a class="install-card" href="https://github.com/Spshulem/openAGI/tree/main/mobile"><span class="install-icon">◉</span><span class="install-label">iPhone / Duo · QA build</span><h3>Use OpenAGI on iPhone</h3><p>Pair the iPhone app with your Mac or hub. The Duo layout keeps Supervisor decisions and live work visible on a real phone screen.</p><b>Open mobile setup ↗</b></a>
           <article class="install-card"><span class="install-icon">⌁</span><span class="install-label">Linux x64 / arm64 · latest release</span><h3>Download or use Docker</h3><p>Use the portable tarball, the inspected installer, or Docker. Raspberry Pi needs a compatible 64-bit arm64 OS.</p><a class="install-doc-link" href="https://github.com/Spshulem/openAGI/blob/main/docs/INSTALL.md#docker">Open the full Docker command ↗</a><a class="install-download" href="https://github.com/Spshulem/openAGI/releases/latest">Get the Linux x64 / arm64 tarball ↗</a></article>
           <a class="install-card" href="https://github.com/Spshulem/openAGI/blob/main/docs/INSTALL.md"><span class="install-icon">$</span><span class="install-label">Source · Docker · all paths</span><h3>Follow the install guide</h3><p>Source installs use Node.js 22+. The guide covers Docker, model setup, updates, state, Windows PowerShell, and recovery.</p><b>Read docs/INSTALL.md ↗</b></a>
         </div>

@@ -19,6 +19,11 @@ import { iconsToWords, stripEmphasis } from "./decision-view.js";
 import { isServiceTurn } from "./goal-contract.js";
 import { clampText, parsePrRef, redactSecrets } from "./contracts.js";
 
+const WORD_CHAR_RE = (() => {
+  try { return new RegExp(String.raw`[\p{L}\p{N}]`, "u"); }
+  catch { return /[A-Za-z0-9\u0080-\uFFFF]/u; }
+})();
+
 // How long a new ask is held back while its owning agent supplies missing
 // context. After this it surfaces anyway, with the gaps named, so nothing is
 // lost because an agent never answered.
@@ -301,7 +306,7 @@ export function parseAgentSuppliedContext(text) {
     // restated), not more recommendation. A heading with its text on the
     // next paragraph has none yet, and labeled parts written after the
     // recommendation are still read.
-    if (!field && afterBlank && current === "recommendation" && /[\p{L}\p{N}]/u.test(out.recommendation ?? "")) {
+    if (!field && afterBlank && current === "recommendation" && WORD_CHAR_RE.test(out.recommendation ?? "")) {
       current = null;
       pastRecommendation = true;
     }
