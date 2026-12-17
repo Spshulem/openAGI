@@ -136,10 +136,14 @@ test("the memory of a considered ask survives a restart and holds only sessions 
 
   const saved = JSON.parse(fs.readFileSync(path.join(dir, "state.json"), "utf8"));
   assert.equal(saved.questions.some((q) => q.id === first.questionId), false);
-  assert.deepEqual(Object.keys(saved.consideredAsks), [SESSION], "300+ notices closed or expired and none is in it");
-  assert.deepEqual(saved.consideredAsks[SESSION], {
-    at: Date.parse(askedAt), closedAt: Date.parse("2026-12-16T03:00:00Z"), outcome: "review", kind: "agent-ask", reason: REVIEW_REASON, prRef: null, head: null, questionId: first.questionId
-  });
+  // The session's record, which holds the sweep, and the standing close of
+  // the agent's own question, which holds the scan's ask.
+  assert.deepEqual(Object.keys(saved.consideredAsks), [SESSION, `ask:${SESSION}`], "300+ notices closed or expired and none is in it");
+  for (const record of Object.values(saved.consideredAsks)) {
+    assert.deepEqual(record, {
+      at: Date.parse(askedAt), closedAt: Date.parse("2026-12-16T03:00:00Z"), outcome: "review", kind: "agent-ask", reason: REVIEW_REASON, prRef: null, head: null, questionId: first.questionId
+    });
+  }
 
   const restarted = new FleetStore({ dir, now: () => clock.now });
   assert.equal(sweep(restarted, clock).length, 0, "not carded again after a restart");
@@ -413,7 +417,7 @@ test("the memory is bounded: the session closed longest ago goes first", (t) => 
   const { dir, clock } = storeAt(t, "2026-12-16T03:00:00Z");
   const consideredAsks = {};
   for (let i = 0; i < 2000; i += 1) {
-    consideredAsks[`paseo:srv.s${i}`] = { at: clock.now - DAY + i, closedAt: clock.now - HOUR + i, outcome: "expired", reason: null, prRef: null, head: null, questionId: `fq_${i}` };
+    consideredAsks[`paseo:srv.s${i}`] = { at: clock.now - DAY + i, closedAt: clock.now - HOUR + i, outcome: "expired", kind: "agent-ask", reason: null, prRef: null, head: null, questionId: `fq_${i}` };
   }
   fs.writeFileSync(path.join(dir, "state.json"), JSON.stringify({ questions: [], consideredAsks }));
   const store = new FleetStore({ dir, now: () => clock.now });

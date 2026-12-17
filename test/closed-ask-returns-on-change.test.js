@@ -16,6 +16,7 @@ import path from "node:path";
 import { FleetStore, isQuestionSnoozed } from "../src/fleet/store.js";
 import { agentAskKey } from "../src/fleet/policy.js";
 import { reconcileOrphanedDecisions } from "../src/fleet/portfolio.js";
+import { slimHttpState } from "../src/fleet/routes.js";
 import { FleetSupervisor } from "../src/fleet/supervisor.js";
 
 const HOUR = 3_600_000;
@@ -96,15 +97,22 @@ for (const [ending, end] of Object.entries(endings)) {
     }
     assert.deepEqual(store.openQuestions(), []);
 
-    // The closed card leaves the history. The session's record alone holds.
+    // Not asked for a day (its source was down), the closed card leaves the
+    // history. Its record alone holds the ask, and puts the card back as it
+    // was, closed, so the owner still has something to reopen.
     clock.now += 25 * HOUR;
     flood(store, clock);
     assert.equal(store.question(first.id), null, "the closed card fell out of the history");
     const later = store.upsertQuestion(scanAsk(askedAt));
-    assert.deepEqual([later.suppressed, later.id, later.status], [true, null, closedAs[ending]]);
+    assert.deepEqual([later.suppressed, later.id, later.status], [true, first.id, closedAs[ending]]);
     assert.equal(store.upsertQuestion(rewordedAsk(askedAt)).suppressed, true);
     assert.deepEqual(sweep(store, clock), []);
-    assert.deepEqual(agentCards(store), [], "no card was made for it again");
+    assert.deepEqual(agentCards(store).map((q) => [q.id, q.status]), [[first.id, closedAs[ending]]], "no card was made for it again");
+    assert.deepEqual(store.reviewClosed().map((q) => q.id), [first.id], "and it is on the Cleared list");
+    // Asked every scan from here on, it stays in the history whatever else
+    // comes and goes.
+    flood(store, clock);
+    assert.equal(store.question(first.id).status, closedAs[ending]);
   });
 
   test(`a question ${ending} comes back when the agent posts a newer message`, (t) => {
@@ -192,7 +200,15 @@ test("the owner reopening a review close brings the question back, and it stays"
   const asked = store.upsertQuestion(scanAsk(askedAt));
   assert.deepEqual([asked.id, asked.status, asked.suppressed], [first.id, "open", undefined], "the scan's ask is the reopened card");
   assert.equal(store.closeByReview(first.id, { category: "stale", reason: "Still nothing asked." }), null, "the review cannot close it again");
+  // The judge words the same agent message its own way, under its own key:
+  // still the question the owner brought back.
+  const reworded = store.upsertQuestion(rewordedAsk(askedAt));
+  assert.deepEqual([reworded.id, reworded.pinned], [first.id, true]);
+  assert.equal(store.closeByReview(first.id, { category: "stale", reason: "Still nothing asked." }), null, "nor after the judge reworded it");
   assert.deepEqual(sup.getState().questions.map((q) => q.id), [first.id]);
+  // A newer agent message is another ask: the review looks at that one.
+  const newer = store.upsertQuestion(scanAsk(iso(clock.now - 60_000), { body: "The bank reversed it. Close the ticket or keep it open?" }));
+  assert.deepEqual([newer.id, newer.pinned], [first.id, false]);
 });
 
 test("an owner answer that never reached the agent puts the question back, as before", (t) => {
@@ -257,8 +273,11 @@ test("a restart keeps all of it: what is closed stays closed, a change still bri
   clock.now += 25 * HOUR;
   assert.equal(store.question(expired.id).status, "expired");
 
-  // Restarted a day later with both closed cards still in the file.
+  // Restarted a day later with both closed cards still in the file. The
+  // service ran until then: its last write is from that minute.
   clock.now += DAY;
+  const rows = store.state.snapshot.threads;
+  show(store, clock, rows);
   const second = new FleetStore({ dir, now: () => clock.now });
   assert.deepEqual([reviewed.id, expired.id].map((id) => second.question(id).status), ["resolved", "expired"]);
   assert.equal(second.upsertQuestion(scanAsk(askedAt, {}, REVIEWED)).suppressed, true);
@@ -271,35 +290,42 @@ test("a restart keeps all of it: what is closed stays closed, a change still bri
   flood(second, clock);
   assert.deepEqual([reviewed.id, expired.id].map((id) => second.question(id)), [null, null]);
   clock.now += 7 * DAY;
+  show(second, clock, rows);
   const saved = JSON.parse(fs.readFileSync(path.join(dir, "state.json"), "utf8"));
-  assert.deepEqual([saved.consideredAsks[REVIEWED].outcome, saved.consideredAsks[EXPIRED].outcome], ["review", "expired"]);
+  assert.deepEqual([saved.consideredAsks[`ask:${REVIEWED}`].outcome, saved.consideredAsks[`ask:${EXPIRED}`].outcome], ["review", "expired"]);
   const third = new FleetStore({ dir, now: () => clock.now });
+  assert.equal(third.question(later.id).status, "expired", "the Later ended on its day and the question lived one day more");
+  assert.equal(third.question(later.id).expiredAt >= iso(laterEnds + DAY), true);
   assert.equal(third.upsertQuestion(scanAsk(askedAt, {}, REVIEWED)).suppressed, true, "review close, after a restart");
   assert.equal(third.upsertQuestion(scanAsk(askedAt, { prRef: PR, askedHead: HEAD_A }, EXPIRED)).suppressed, true, "expiry, after a restart");
   assert.deepEqual(sweep(third, clock), []);
-  assert.equal(third.question(later.id).status, "expired", "the Later ended on its day and the question lived one day more");
-  assert.equal(third.question(later.id).expiredAt >= iso(laterEnds + DAY), true);
 
   // The three changes still get through after a restart.
   assert.equal(third.upsertQuestion(scanAsk(iso(clock.now - 60_000), {}, REVIEWED)).status, "open", "a newer agent message");
   assert.equal(third.upsertQuestion(scanAsk(askedAt, { prRef: PR, askedHead: HEAD_B }, EXPIRED)).status, "open", "a new commit");
 });
 
-test("the record is bounded: held by it alone after a restart, and free again once 2,000 later sessions pushed it out", (t) => {
+test("the record is bounded: held by it alone after a restart, and free again once 2,000 later closes pushed it out", (t) => {
   const { dir, clock } = storeAt(t);
   const askedAt = iso(clock.now - 3 * DAY);
-  const consideredAsks = { [SESSION]: { at: Date.parse(askedAt), closedAt: clock.now - 2 * DAY, outcome: "expired", reason: null, prRef: null, head: null, questionId: "fq_gone" } };
-  for (let i = 0; i < 1999; i += 1) {
-    consideredAsks[`paseo:srv.s${i}`] = { at: clock.now - DAY + i, closedAt: clock.now - HOUR + i, outcome: "expired", reason: null, prRef: null, head: null, questionId: `fq_${i}` };
-  }
+  const closed = (i) => ({ at: clock.now - DAY + i, closedAt: clock.now - HOUR + i, outcome: "expired", kind: "agent-ask", reason: null, prRef: null, head: null, questionId: `fq_${i}` });
+  const consideredAsks = { [`ask:${SESSION}`]: { ...closed(0), at: Date.parse(askedAt), closedAt: clock.now - 2 * DAY, questionId: "fq_gone" } };
+  for (let i = 0; i < 1999; i += 1) consideredAsks[`ask:paseo:srv.s${i}`] = closed(i);
   fs.writeFileSync(path.join(dir, "state.json"), JSON.stringify({ questions: [], consideredAsks }));
   const store = new FleetStore({ dir, now: () => clock.now });
-  assert.equal(store.upsertQuestion(scanAsk(askedAt)).suppressed, true, "no closed card anywhere: the record holds it");
+  const held = store.upsertQuestion(scanAsk(askedAt));
+  assert.deepEqual([held.suppressed, held.id, held.status], [true, "fq_gone", "expired"], "no closed card anywhere: the record holds it and puts the card back");
 
   const newer = store.upsertQuestion(scanAsk(iso(clock.now - 60_000), {}, "paseo:srv.newest"));
-  store.dismissQuestion(newer.id);
-  assert.equal(store.state.consideredAsks[SESSION], undefined, "the session closed longest ago is dropped");
-  assert.equal(store.upsertQuestion(scanAsk(askedAt)).status, "open", "what the record forgot can be asked once more");
+  store.closeByReview(newer.id, { category: "stale", reason: "Nothing asked." });
+  assert.equal(store.state.consideredAsks[`ask:${SESSION}`], undefined, "the close made longest ago is dropped");
+  assert.equal(Object.keys(store.state.consideredAsks).length, 2000);
+  // The card that was put back holds the ask for as long as the history
+  // keeps it. With that gone too, what the record forgot is asked once more.
+  assert.equal(store.upsertQuestion(scanAsk(askedAt)).suppressed, true);
+  flood(store, clock);
+  assert.equal(store.question("fq_gone"), null);
+  assert.equal(store.upsertQuestion(scanAsk(askedAt)).status, "open");
 });
 
 test("only an ask on one session about a known agent message is held by that session's record", (t) => {
@@ -429,6 +455,360 @@ test("cards that are not an agent's own question keep their clocks, on a session
   assert.equal(agentCards(store).filter((q) => q.status === "open").length, 0);
 });
 
+// What two reviews of the first version of this change found. Each of the
+// tests from here to the full scans failed on it.
+
+test("a question closed before its PR could be read still comes back on a commit to that PR", (t) => {
+  const { store, clock } = storeAt(t);
+  const askedAt = iso(clock.now - HOUR);
+  const REVIEWED = "paseo:srv.reviewed";
+  const EXPIRED = "paseo:srv.expired";
+  // The ask names its PR and GitHub does not answer: no commit is known.
+  const ask = (session, head = null) => scanAsk(askedAt, { prRef: PR, ...(head ? { askedHead: head } : {}) }, session);
+  show(store, clock, [row(askedAt, {}, REVIEWED), row(askedAt, {}, EXPIRED)]);
+  const reviewed = store.upsertQuestion(ask(REVIEWED));
+  const expired = store.upsertQuestion(ask(EXPIRED));
+  store.closeByReview(reviewed.id, { category: "stale", reason: "The agent only reports; nothing is asked of the owner." });
+  clock.now += 25 * HOUR;
+  assert.equal(store.question(expired.id).status, "expired");
+  clock.now += 2 * DAY;
+  for (const session of [REVIEWED, EXPIRED]) assert.equal(store.upsertQuestion(ask(session)).suppressed, true, "still unread, still closed");
+
+  // GitHub answers. The review judged the ask without seeing its PR, so it
+  // looks once more. Closed again with the PR in view, the close stands at
+  // that commit.
+  const again = store.upsertQuestion(ask(REVIEWED, HEAD_A));
+  assert.deepEqual([again.status, again.suppressed], ["open", undefined]);
+  store.closeByReview(again.id, { category: "stale", reason: "Still nothing asked." });
+  clock.now += DAY;
+  assert.equal(store.upsertQuestion(ask(REVIEWED, HEAD_A)).suppressed, true);
+  assert.equal(store.upsertQuestion(ask(REVIEWED, HEAD_B)).status, "open", "the next commit");
+
+  // Nobody judged the one that ran out. The first commit read is the one it
+  // stood at, and the next one brings it back.
+  assert.equal(store.upsertQuestion(ask(EXPIRED, HEAD_A)).suppressed, true);
+  clock.now += DAY;
+  assert.equal(store.upsertQuestion(ask(EXPIRED, HEAD_A)).suppressed, true);
+  assert.equal(store.upsertQuestion(ask(EXPIRED, HEAD_B)).status, "open", "the next commit");
+});
+
+test("every closed agent question still asked is offered for reopening, however many; the Supervisor's other cleared cards stay capped", (t) => {
+  const { dir, clock } = storeAt(t);
+  const sup = new FleetSupervisor({ dataDir: dir, config: { paseo: { enabled: false } }, deps: { now: () => clock.now } });
+  const store = sup.store;
+  const askedAt = iso(clock.now - HOUR);
+  const close = (q) => store.closeByReview(q.id, { category: "stale", reason: "Nothing asked." });
+  for (let i = 0; i < 30; i += 1) {
+    clock.now += 60_000;
+    close(store.upsertQuestion(scanAsk(askedAt, {}, `paseo:srv.s${i}`)));
+    close(store.upsertQuestion({ dedupeKey: `stuck:paseo:srv.s${i}`, kind: "stuck", threadKey: `paseo:srv.s${i}`, title: "Stuck: no progress", body: "No progress for an hour.", options: ["ok"] }));
+  }
+  const kinds = (list) => [list.filter((q) => q.kind === "agent-ask").length, list.filter((q) => q.kind === "stuck").length];
+  assert.deepEqual(kinds(store.reviewClosed()), [30, 30]);
+  // No clock brings an agent question back, so this list is the only way to
+  // the 26th: until 2026-12-17 it showed the newest 25 closes of any kind.
+  assert.deepEqual(kinds(sup.getState().reviewClosed), [30, 25], "the page's state");
+  assert.deepEqual(kinds(slimHttpState(sup.getState()).reviewClosed), [30, 25], "what the route sends");
+});
+
+test("the owner can reopen an agent question nobody answered, also after its card left the history, and it lives a new day", (t) => {
+  const { dir, clock } = storeAt(t);
+  const sup = new FleetSupervisor({ dataDir: dir, config: { paseo: { enabled: false } }, deps: { now: () => clock.now } });
+  const store = sup.store;
+  const askedAt = iso(clock.now - HOUR);
+  const REVIEWED = "paseo:srv.reviewed";
+  show(store, clock, [row(askedAt), row(askedAt, {}, REVIEWED)]);
+  const first = store.upsertQuestion(scanAsk(askedAt));
+  const reviewed = store.upsertQuestion(scanAsk(askedAt, {}, REVIEWED));
+  store.closeByReview(reviewed.id, { category: "stale", reason: "The agent only reports; nothing is asked of the owner." });
+  clock.now += 25 * HOUR;
+  assert.equal(store.question(first.id).status, "expired");
+
+  // Their source is down for two days: neither is asked, neither is listed,
+  // and both cards leave the history.
+  clock.now += 2 * DAY;
+  flood(store, clock);
+  assert.deepEqual([store.question(first.id), store.question(reviewed.id)], [null, null]);
+  assert.deepEqual(sup.getState().reviewClosed, []);
+  // Asked again, each is closed still and back on the Cleared list as it was.
+  assert.equal(store.upsertQuestion(scanAsk(askedAt)).suppressed, true);
+  assert.equal(store.upsertQuestion(scanAsk(askedAt, {}, REVIEWED)).suppressed, true);
+  const listed = sup.getState().reviewClosed.map((q) => [q.id, q.status, q.title, q.reviewReason ?? null]);
+  assert.deepEqual(listed, [
+    [first.id, "expired", "Billing export: asks you. Answer?", null],
+    [reviewed.id, "resolved", "Billing export: asks you. Answer?", "The agent only reports; nothing is asked of the owner."]
+  ]);
+
+  for (const id of [first.id, reviewed.id]) {
+    const reopened = sup.reopenReviewed(id);
+    assert.deepEqual([reopened.id, reopened.status, reopened.pinned, reopened.expiredAt], [id, "open", true, undefined]);
+  }
+  assert.deepEqual(sup.getState().questions.filter((q) => q.kind === "agent-ask").map((q) => q.id).sort(), [first.id, reviewed.id].sort());
+  assert.deepEqual(sup.getState().reviewClosed, []);
+  const asked = store.upsertQuestion(scanAsk(askedAt));
+  assert.deepEqual([asked.id, asked.suppressed], [first.id, undefined], "the scan's ask is the reopened card");
+
+  // Its day runs from the reopen. Unanswered again, it closes again and is
+  // offered again.
+  clock.now += 23 * HOUR;
+  assert.equal(store.question(first.id).status, "open");
+  clock.now += 2 * HOUR;
+  assert.equal(store.upsertQuestion(scanAsk(askedAt)).suppressed, true);
+  assert.deepEqual(sup.getState().reviewClosed.filter((q) => q.threadKey === SESSION).map((q) => [q.id, q.status]), [[first.id, "expired"]]);
+  // Only what the review closed, or an agent question nobody answered.
+  const notice = store.upsertQuestion({ dedupeKey: `stuck:${SESSION}`, kind: "stuck", threadKey: SESSION, title: "Stuck", body: "No progress.", options: ["ok"] });
+  clock.now += 25 * HOUR;
+  assert.equal(store.question(notice.id).status, "expired");
+  assert.equal(sup.reopenReviewed(notice.id), null);
+});
+
+test("time the service was not running is not counted against an open agent question", (t) => {
+  const { dir, clock, store } = storeAt(t);
+  const askedAt = iso(clock.now - HOUR);
+  const sessions = Array.from({ length: 20 }, (_, i) => `paseo:srv.s${i}`);
+  const asks = sessions.map((session) => store.upsertQuestion(scanAsk(askedAt, {}, session)));
+  const stuck = store.upsertQuestion({ dedupeKey: `stuck:${SESSION}`, kind: "stuck", threadKey: SESSION, title: "Stuck", body: "No progress.", options: ["ok"] });
+  const later = store.upsertQuestion(scanAsk(askedAt, {}, "paseo:srv.later"));
+  const start = clock.now;
+  store.snoozeQuestion(later.id, start + 30 * HOUR);
+
+  // Ten hours of scans, then the node is off for 26 hours. Counted by the
+  // wall clock, every open question would be past its day on the first read
+  // after, with nothing left to bring it back.
+  clock.now = start + 10 * HOUR;
+  show(store, clock, []);
+  clock.now = start + 36 * HOUR;
+  const restarted = new FleetStore({ dir, now: () => clock.now });
+  assert.deepEqual(asks.map((q) => restarted.question(q.id).status), sessions.map(() => "open"), "the owner had ten hours with them, not a day");
+  assert.equal(restarted.question(stuck.id).status, "expired", "an operational card keeps its clock");
+  // The owner's Later ended when the owner said, while the node was off: the
+  // question is shown from the restart and has its day from there.
+  assert.equal(isQuestionSnoozed(restarted.question(later.id), clock.now), false);
+
+  // The fourteen hours they had left, then they expire and stay closed.
+  clock.now = start + 49 * HOUR;
+  assert.deepEqual(asks.map((q) => restarted.question(q.id).status), sessions.map(() => "open"));
+  clock.now = start + 51 * HOUR;
+  assert.deepEqual(asks.map((q) => restarted.question(q.id).status), sessions.map(() => "expired"));
+  assert.equal(restarted.question(later.id).status, "open");
+  clock.now = start + 61 * HOUR;
+  assert.equal(restarted.question(later.id).status, "expired");
+  assert.equal(restarted.upsertQuestion(scanAsk(askedAt, {}, sessions[0])).suppressed, true);
+});
+
+test("the close of another card on the session neither frees the agent's own question nor closes one the owner never saw", (t) => {
+  const { store, clock } = storeAt(t);
+  const askedAt = iso(clock.now - HOUR);
+  const pr = (head) => ({ ref: PR, state: "OPEN", head: head.slice(0, 10) });
+  const mergeCard = (head) => ({ dedupeKey: `ready:${PR}:${head}`, kind: "ready", threadKey: SESSION, prRef: PR, askedHead: head, title: "#12 ready. Merge?", options: ["merge", "later"] });
+  // The agent's question names no PR of its own: it stands at the commit
+  // its session's PR was at.
+  show(store, clock, [row(askedAt, { pr: pr(HEAD_A) })]);
+  const own = store.upsertQuestion(scanAsk(askedAt));
+  clock.now += 25 * HOUR;
+  assert.equal(store.question(own.id).status, "expired");
+
+  // The session's merge card comes and goes three ways. Each close is the
+  // session's last one from then on, and none says anything of the question.
+  const closes = [
+    (id) => store.resolveQuestion(id, "PR no longer ready: CI running"),
+    (id) => store.answerQuestion(id, "later", { by: "owner" }),
+    (id) => { clock.now += 25 * HOUR; store.question(id); }
+  ];
+  for (const [i, close] of closes.entries()) {
+    clock.now += 2 * HOUR;
+    const card = store.upsertQuestion({ ...mergeCard(HEAD_A), dedupeKey: `ready:${PR}:${HEAD_A}:${i}` });
+    assert.equal(card.status, "open");
+    close(card.id);
+    assert.equal(store.state.consideredAsks[SESSION].questionId, card.id);
+    assert.equal(store.upsertQuestion(scanAsk(askedAt)).suppressed, true, `after close ${i}`);
+    flood(store, clock);
+    const again = store.upsertQuestion(scanAsk(askedAt));
+    assert.deepEqual([again.suppressed, again.id], [true, own.id], `after close ${i} and 200 notices: the one closed card, kept for the owner`);
+  }
+  // A commit on the session's PR still brings the question back.
+  show(store, clock, [row(askedAt, { pr: pr(HEAD_B) })]);
+  assert.equal(store.upsertQuestion(scanAsk(askedAt)).status, "open");
+
+  // A goal gate about an older message runs out after a merge card opened.
+  // The agent's newer message, written before that merge card, was never
+  // put to the owner: the merge card's opening time is not that message
+  // considered.
+  const OTHER = "paseo:srv.other";
+  const gate = store.upsertQuestion({ ...scanAsk(askedAt, {}, OTHER), dedupeKey: `goal-gate:${OTHER}:deploy_approval:abc`, title: "Ready to deploy?", meta: { goalContractId: "gc_1", ownerGate: "deploy_approval" } });
+  clock.now += 20 * HOUR;
+  const newerAt = iso(clock.now);
+  clock.now += 5 * 60_000;
+  const ready = store.upsertQuestion({ ...mergeCard(HEAD_A), threadKey: OTHER, dedupeKey: `ready:acme/app#13:${HEAD_A}`, prRef: "acme/app#13" });
+  clock.now += HOUR;
+  store.resolveQuestion(ready.id, "PR no longer ready: CI running");
+  clock.now += 4 * HOUR;
+  assert.equal(store.question(gate.id).status, "expired");
+  const never = store.upsertQuestion(scanAsk(newerAt, { body: "A question the owner has never been shown." }, OTHER));
+  assert.deepEqual([never.status, never.suppressed], ["open", undefined]);
+});
+
+test("a record kept before this change holds the agent's own question only when that is what was closed", (t) => {
+  const { dir, clock } = storeAt(t);
+  const askedAt = iso(clock.now - 3 * DAY);
+  const MERGE = "paseo:srv.merge";
+  const ASKED = "paseo:srv.asked";
+  const GONE = "paseo:srv.gone";
+  const closedAt = clock.now - DAY;
+  const expired = { status: "expired", answer: null, createdAt: iso(closedAt - DAY), expiredAt: iso(closedAt), lastAskedAt: iso(closedAt), updatedAt: iso(closedAt) };
+  const record = (questionId) => ({ at: closedAt - DAY, closedAt, outcome: "expired", reason: null, prRef: null, head: null, questionId });
+  fs.writeFileSync(path.join(dir, "state.json"), JSON.stringify({
+    snapshot: { at: iso(clock.now), threads: [MERGE, ASKED, GONE].map((session) => row(askedAt, {}, session)) },
+    questions: [
+      { id: "fq_merge", dedupeKey: `ready:${PR}:${HEAD_A}`, kind: "ready", threadKey: MERGE, prRef: PR, askedHead: HEAD_A, title: "#12 ready. Merge?", options: ["merge", "later"], ...expired },
+      { id: "fq_asked", ...scanAsk(askedAt, {}, ASKED), ...expired }
+    ],
+    // As written until 2026-12-17: one record per session, which does not
+    // say what kind of card was closed.
+    consideredAsks: { [MERGE]: record("fq_merge"), [ASKED]: record("fq_asked"), [GONE]: record("fq_gone") }
+  }));
+  const store = new FleetStore({ dir, now: () => clock.now });
+  assert.deepEqual([MERGE, ASKED, GONE].map((session) => store.state.consideredAsks[session].kind), ["ready", "agent-ask", null]);
+
+  // A merge card ran out: the agent's question on that session was never
+  // put to the owner, and is.
+  const never = store.upsertQuestion(scanAsk(askedAt, {}, MERGE));
+  assert.deepEqual([never.status, never.suppressed], ["open", undefined]);
+  // The agent's own question ran out: held, also once its card is gone.
+  assert.deepEqual([store.upsertQuestion(scanAsk(askedAt, {}, ASKED)).suppressed, store.upsertQuestion(rewordedAsk(askedAt)).suppressed], [true, undefined]);
+  flood(store, clock);
+  assert.equal(store.upsertQuestion(scanAsk(askedAt, {}, ASKED)).id, "fq_asked");
+  // Its card is gone and nothing says what it was. It counts as the agent's
+  // own question, as it did, and the owner is shown it for reopening.
+  const gone = store.upsertQuestion(scanAsk(askedAt, {}, GONE));
+  assert.deepEqual([gone.suppressed, gone.id, gone.status], [true, "fq_gone", "expired"]);
+  assert.deepEqual(store.reviewClosed().map((q) => q.id).sort(), ["fq_asked", "fq_gone"]);
+});
+
+test("a hold the Supervisor asks about is held under its own key: when what it waits on changes, it is a new ask", (t) => {
+  const { store, clock } = storeAt(t);
+  const askedAt = iso(clock.now - HOUR);
+  show(store, clock, [row(askedAt, { pr: { ref: PR, state: "OPEN", head: "aaaaaaaaaa" } })]);
+  const held = (hash, left) => scanAsk(askedAt, { dedupeKey: `held:${SESSION}:${hash}`, prRef: PR, askedHead: HEAD_A, title: "Billing export: waits on your go. OK?", body: `${PR}: the agent answered and waits on you. Left: ${left}.`, options: ["go ahead", "wait"] });
+  const waiting = store.upsertQuestion(held("ci-and-go", "CI running; owner go"));
+  store.closeByReview(waiting.id, { category: "stale", reason: "CI is still running; nothing to decide yet." });
+  clock.now += 30 * 60_000;
+  assert.equal(store.upsertQuestion(held("ci-and-go", "CI running; owner go")).suppressed, true);
+  // CI finishes on the same commit, with no new agent message: the hold is
+  // keyed on what is left, and only the owner's go is.
+  const ready = store.upsertQuestion(held("go", "owner go"));
+  assert.deepEqual([ready.status, ready.suppressed], ["open", undefined]);
+  // Left unanswered, that one stays closed under its key in its turn.
+  clock.now += 25 * HOUR;
+  assert.equal(store.question(ready.id).status, "expired");
+  flood(store, clock);
+  clock.now += 3 * DAY;
+  assert.equal(store.upsertQuestion(held("go", "owner go")).suppressed, true);
+});
+
+test("an agent question a rule closed because its PR merged or closed stays closed: no reopening, no new card", (t) => {
+  for (const reason of ["#12 merged", "#12 already merged", "#12 already closed", "PR closed"]) {
+    const { store, clock } = storeAt(t);
+    const askedAt = iso(clock.now - HOUR);
+    const mergeAsk = scanAsk(askedAt, { prRef: PR, askedHead: HEAD_A, mergeAsk: true, title: "Billing export: wants to merge. OK?", body: "Merge #12?" });
+    show(store, clock, [row(askedAt, { pr: { ref: PR, state: "OPEN", head: "aaaaaaaaaa" } })]);
+    const first = store.upsertQuestion(mergeAsk);
+    store.resolveQuestion(first.id, reason);
+    // One node, 2026-12-17: seven such cards were reopened 221 times, the
+    // rule closing each again on the next scan.
+    for (const minutes of [10, 20, 50, 120, 3 * 24 * 60]) {
+      clock.now += minutes * 60_000;
+      const again = store.upsertQuestion(mergeAsk);
+      assert.deepEqual([again.suppressed, again.id, again.status], [true, first.id, "resolved"], `${reason}: ${minutes} minutes on`);
+      assert.equal(store.upsertQuestion(rewordedAsk(askedAt)).suppressed, true, `${reason}: in other words`);
+    }
+    assert.equal(store.question(first.id).reopenHistory, undefined);
+    // The rule would close it again, so it is not offered for reopening,
+    // and its card is not kept or put back for that.
+    assert.deepEqual(store.reviewClosed(), []);
+    clock.now += 25 * HOUR;
+    flood(store, clock);
+    assert.equal(store.question(first.id), null);
+    assert.deepEqual([store.upsertQuestion(mergeAsk).suppressed, store.upsertQuestion(mergeAsk).id], [true, null], reason);
+    assert.deepEqual(agentCards(store), []);
+    // What the agent says after the merge is a new question.
+    assert.equal(store.upsertQuestion(scanAsk(iso(clock.now - 60_000), { body: "Merged. Deploy now or wait for Monday?" })).status, "open");
+  }
+});
+
+test("a goal gate nobody answered stays closed under its own key after its card left the history; a renewed gate is a new ask", (t) => {
+  const { store, clock } = storeAt(t);
+  const askedAt = iso(clock.now - HOUR);
+  show(store, clock, [row(askedAt)]);
+  const gate = (key) => ({ ...scanAsk(askedAt), dedupeKey: key, title: "Ready to deploy & QA? Billing export", meta: { goalContractId: "gc_1", ownerGate: "deploy_approval" } });
+  const KEY = `goal-gate:${SESSION}:deploy_approval:abc`;
+  const first = store.upsertQuestion(gate(KEY));
+  clock.now += 25 * HOUR;
+  assert.equal(store.question(first.id).status, "expired");
+  clock.now += 2 * DAY;
+  flood(store, clock);
+  assert.equal(store.question(first.id), null, "the expired gate fell out of the history");
+  for (let scan = 1; scan <= 30; scan += 1) {
+    clock.now += 10 * 60_000;
+    const again = store.upsertQuestion(gate(KEY));
+    assert.deepEqual([again.suppressed, again.id, again.status], [true, first.id, "expired"], `scan ${scan}`);
+    if (scan % 10 === 0) flood(store, clock);
+  }
+  assert.deepEqual(store.reviewClosed().map((q) => q.id), [first.id], "offered for reopening");
+
+  // The agent's own question about the same message is another decision:
+  // neither close holds the other's ask.
+  const own = store.upsertQuestion(scanAsk(askedAt));
+  assert.equal(own.status, "open");
+  store.closeByReview(own.id, { category: "stale", reason: "The agent only reports; nothing is asked of the owner." });
+  assert.deepEqual([store.upsertQuestion(gate(KEY)).id, store.upsertQuestion(scanAsk(askedAt)).id], [first.id, own.id]);
+  // Another round of the gate has another key.
+  assert.equal(store.upsertQuestion(gate(`goal-gate:${SESSION}:deploy_approval:r1:abc`)).status, "open");
+});
+
+test("a mute ending returns the ask, also when an earlier close of the same message is remembered", (t) => {
+  // A state written before this change: the ask ran out once, came back on
+  // the old clock and is open. The session's record is still that expiry.
+  const { dir, clock } = storeAt(t);
+  const askedAt = iso(clock.now - 3 * DAY);
+  const ranOutAt = clock.now - 2 * DAY;
+  const card = (id, extra) => ({ id, ...scanAsk(askedAt), answer: null, updatedAt: iso(clock.now - HOUR), ...extra });
+  fs.writeFileSync(path.join(dir, "state.json"), JSON.stringify({
+    questions: [
+      card("fq_ran_out", { status: "expired", createdAt: iso(ranOutAt - DAY), expiredAt: iso(ranOutAt), lastAskedAt: iso(clock.now - DAY) }),
+      card("fq_back", { status: "open", createdAt: iso(clock.now - HOUR), lastAskedAt: iso(clock.now - 60_000), expiresAt: iso(clock.now + 23 * HOUR) })
+    ],
+    consideredAsks: { [SESSION]: { at: Date.parse(askedAt), closedAt: ranOutAt, outcome: "expired", reason: null, prRef: null, head: null, questionId: "fq_ran_out" } }
+  }));
+  const store = new FleetStore({ dir, now: () => clock.now });
+  const muteThenAsk = (id, ask, session = SESSION) => {
+    store.mute(session, clock.now + 2 * HOUR);
+    store.resolveQuestion(id, "muted by owner");
+    clock.now += 2 * HOUR + 5 * 60_000;
+    return store.upsertQuestion(ask);
+  };
+  assert.equal(store.upsertQuestion(scanAsk(askedAt)).id, "fq_back");
+  const back = muteThenAsk("fq_back", scanAsk(askedAt));
+  assert.deepEqual([back.status, back.suppressed], ["open", undefined], "the mute is over: the ask is owed again");
+  assert.deepEqual(sweep(store, clock), []);
+
+  // The same on this build: the ask ran out, a commit brought it back, the
+  // owner muted the session. The first card's expiry is not the ask's last
+  // close any more.
+  const OTHER = "paseo:srv.other";
+  const pr = (head) => ({ ref: PR, state: "OPEN", head: head.slice(0, 10) });
+  show(store, clock, [row(askedAt, { pr: pr(HEAD_A) }, OTHER)]);
+  const first = store.upsertQuestion(scanAsk(askedAt, {}, OTHER));
+  clock.now += 25 * HOUR;
+  assert.equal(store.question(first.id).status, "expired");
+  show(store, clock, [row(askedAt, { pr: pr(HEAD_B) }, OTHER)]);
+  const second = store.upsertQuestion(scanAsk(askedAt, {}, OTHER));
+  assert.equal(second.status, "open", "a new commit");
+  const third = muteThenAsk(second.id, scanAsk(askedAt, {}, OTHER), OTHER);
+  assert.deepEqual([third.status, third.suppressed], ["open", undefined]);
+  assert.notEqual(third.id, first.id);
+});
+
 // One Paseo chat that stopped on a question.
 function paseoChat(state) {
   const agent = () => ({
@@ -459,7 +839,7 @@ function paseoChat(state) {
   });
 }
 
-test("full scans: an unanswered question is carded once in four days, its history forgotten or not, and a new message is carded", async (t) => {
+test("full scans: an unanswered question is carded once in four days and stays on the Cleared list, and a new message is carded", async (t) => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "ask-returns-scan-"));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   const clock = { now: Date.parse("2026-12-17T03:00:00Z") };
@@ -481,14 +861,15 @@ test("full scans: an unanswered question is carded once in four days, its histor
   const [first] = cards;
   // Four days of scans, nobody answers. It expires after a day; before
   // 2026-12-17 it was carded again once a quiet day had passed, or within
-  // minutes when its closed card had left the history.
+  // minutes when its closed card had left the history. Now the closed card
+  // stays, whatever else comes and goes, for the owner to reopen.
   for (let hour = 3; hour <= 96; hour += 3) {
     clock.now += 3 * HOUR;
     await scan();
-    if (hour === 27) {
-      assert.equal(sup.store.question(first).status, "expired");
+    if (hour >= 27) {
       flood(sup.store, clock);
-      assert.equal(sup.store.question(first), null, "the expired card fell out of the history");
+      assert.equal(sup.store.question(first).status, "expired", `hour ${hour}`);
+      assert.deepEqual(sup.getState().reviewClosed.map((q) => q.id), [first], `hour ${hour}: on the Cleared list`);
     }
     assert.equal(cards.size, 1, `hour ${hour}: still the one card`);
   }

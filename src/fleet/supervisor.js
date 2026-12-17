@@ -33,7 +33,7 @@ import { BUNDLED_PLAYBOOKS_DIR, loadOwnerNotes, loadPlaybooks, renderTemplate, u
 import { agentAskKey, asksToMergePr, chooseRoute, classifyDeliveryFailure, decideInfra, decideThread, dedupeDecisions, deliveryFailureLabel, infraHealth, ownerActiveUntil, ownerDrivenUntil, ownerLabel, repeatsLastSend, sharedBlocker } from "./policy.js";
 import { REVIEW_MAX_QUESTIONS, createReviewRunner, questionPrRefs, reviewContext, reviewFingerprint, reviewQuestions } from "./review.js";
 import { StorageManager } from "./storage.js";
-import { FleetStore, answerActorForInitiator, formatSnoozeEnd, isQuestionSnoozed, questionLinksOf, snoozeUntilFor } from "./store.js";
+import { FleetStore, answerActorForInitiator, clearedShown, formatSnoozeEnd, isQuestionSnoozed, questionLinksOf, snoozeUntilFor } from "./store.js";
 import { SuggestionManager, createDiagnoseModels, diagnoseDue, runDiagnosis } from "./suggestions.js";
 import { localDay } from "./diagnose.js";
 import { buildCatchUpSummary, summaryCards, buildOwnerDecision, buildSupervisorDeck, computeBlockingImpact, deriveActorLabel, deriveBoardLabels, deriveCardProject, deriveSubchannel, extractExplicitQuestionPrRef, hasConflictingNamedRepoPr, isReviewerWork, needsOwnerDecision, noticeHoldScope, ownerInterruptionTier, prOnlyInRecoveryContext, resolveCanonicalCardProject } from "./cards.js";
@@ -4469,8 +4469,9 @@ Command preview: ${card.command ?? "(not supplied)"}`,
       // dismisses op "defer" for good.
       capabilities: { snooze: true },
       fixes: store.fixes(),
-      // So the owner can reopen a wrong close (capped and without bulky contextSnapshot).
-      reviewClosed: store.reviewClosed().slice(0, 25).map(({ contextSnapshot: _contextSnapshot, ...rest }) => rest),
+      // So the owner can reopen a wrong close, or an agent question nobody
+      // answered (without the bulky contextSnapshot).
+      reviewClosed: clearedShown(store.reviewClosed(), 25).map(({ contextSnapshot: _contextSnapshot, ...rest }) => rest),
       actions,
       activityEvents,
       suggestions: store.suggestions(),
@@ -5226,9 +5227,9 @@ Command preview: ${card.command ?? "(not supplied)"}`,
     } else if (due.hourly && this.forceMode !== "observe") await this.suggestionManager.refresh();
   }
 
-  // The owner reopens a question the review closed (a wrong call): same
-  // record, and its outreach copy comes back. Pinned, so the review keeps
-  // it until its ask changes.
+  // The owner reopens a question the review closed (a wrong call) or an
+  // agent question nobody answered: same record, and its outreach copy
+  // comes back. Pinned, so the review keeps it until its ask changes.
   reopenReviewed(id) {
     const question = this.store.reopenReviewed(id);
     if (!question) return null;

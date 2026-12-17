@@ -78,8 +78,8 @@ const PUSH_KEEP_MS = 24 * 60 * 60 * 1000;
 const NUDGES_KEPT = 20;
 const FACTS_KEPT = 8;
 const CLOSED_QUESTIONS_KEPT = 200;
-// One record per session an owner decision was closed for (consideredAsks):
-// several times the sessions a busy node sees in a month.
+// Records of closed owner decisions kept (consideredAsks), one or two per
+// session: several times the sessions a busy node sees in a month.
 const CONSIDERED_ASKS_KEPT = 2000;
 const OPTIONS_MAX = 4;
 const OPTION_MAX_CHARS = 40;
@@ -160,6 +160,7 @@ const BENIGN_BLOCKS = /^(owner using |turn running|frontmost app changed|waiting
 function emptyState() {
   return {
     version: 1,
+    savedAt: null,
     mode: null,
     snapshot: null,
     ledger: {},
@@ -669,8 +670,43 @@ function isReviewClosed(question) {
 // session closes, so no notice can push it out.
 const CONSIDERED_KINDS = new Set(["agent-ask", "agent-card", "ready"]);
 
+// An agent's own question is asked under a key that names its session and
+// agent message: the scan's ask, the judge's wording of it, an item of its
+// question card, the sweep's card for it. Any other question of an agent
+// kind is the Supervisor's, about a condition its key names (a goal gate, a
+// hold, a blocker): when the condition changes it is asked under a new key.
+const OWN_ASK_KEY = /^(?:ask|card|reconcile):/;
+
+// A rule's close that no later scan can undo: the PR the ask was about
+// merged or closed (settledAsk and reapGhostQuestions word these).
+const FINAL_RULE_CLOSE = /^(?:#\d+|PR) (?:already )?(?:merged|closed)\b/;
+
 function closedMs(q) {
   return toMs(q.status === "expired" ? q.expiredAt : q.answeredAt, null);
+}
+
+// How an agent question's close stands until something changes, or null for
+// a close that keeps its own hold. The review's, an expiry and a rule's
+// final close stand. A rule whose condition can come back (CI running
+// again, a mute) does not, nor does the owner's answer or dismissal.
+function standingOutcome(q) {
+  if (!AGENT_KINDS.has(q.kind)) return null;
+  if (q.status === "expired") return "expired";
+  if (isReviewClosed(q)) return "review";
+  return q.status === "resolved" && FINAL_RULE_CLOSE.test(String(q.resolveReason ?? "")) ? "resolved" : null;
+}
+
+// Where an agent question's standing close is remembered, apart from its
+// session's own record: one slot per session for the agent's own question,
+// whatever key and wording it is asked with, and one per key for a question
+// of the Supervisor's. A merge card's close, a rule's or the owner's answer
+// to another card replaces the session's record and leaves these.
+function askSlot(threadKey, key) {
+  return OWN_ASK_KEY.test(String(key ?? "")) ? ownAskSlot(threadKey) : String(key ?? "");
+}
+
+function ownAskSlot(threadKey) {
+  return `ask:${threadKey}`;
 }
 
 // The PR commit an ask stood at: the PR it named (else its session's) and
@@ -696,10 +732,13 @@ function consideredAt(q) {
 }
 
 // Another commit on the PR that was considered. Only within one PR: the head
-// of another PR the ask named is no commit on this one.
+// of another PR the ask named is no commit on this one. A review close made
+// before that PR was ever read kept no commit: its first read is news to the
+// review, which then looks at the ask once more with the PR in view.
 function newCommitSince(considered, { prRef = null, head = null } = {}) {
   const headNow = String(head ?? "").slice(0, 10);
-  return Boolean(considered.head && headNow && considered.prRef === terminalKey(prRef) && considered.head !== headNow);
+  if (!headNow || !considered.prRef || considered.prRef !== terminalKey(prRef)) return false;
+  return considered.head ? considered.head !== headNow : considered.outcome === "review";
 }
 
 // What brings back an agent's own question once it was closed or left to
@@ -750,36 +789,92 @@ function rememberConsidered(asks, q, { snapshot = null, muted = null } = {}) {
   // view on the ask: when the mute ends the ask is owed again.
   if (q.status === "resolved" && !isReviewClosed(q) && toMs(muted?.[q.threadKey], 0) > closedAt) return;
   const why = isReviewClosed(q) ? q.reviewReason ?? q.resolveReason : q.status === "resolved" ? q.resolveReason : null;
-  asks[q.threadKey] = {
-    // The agent message the session was considered up to; it only moves
-    // forward.
-    at: Math.max(consideredAt(q), asks[q.threadKey]?.at ?? 0),
+  const record = {
     closedAt,
     outcome: isReviewClosed(q) ? "review" : q.status,
-    // What was closed: a merge card's close does not speak for the agent's
-    // own question about the same message (_consideredHold).
+    // What was closed. A record kept before 2026-12-17 says none and is
+    // read once, on load (restoredConsidered).
     kind: q.kind,
     reason: clampText(redactSecrets(why), 160) || null,
     ...consideredCommit(q, snapshot),
     questionId: q.id ?? null
   };
+  // The agent message the session was considered up to; it only moves
+  // forward.
+  asks[q.threadKey] = { at: Math.max(consideredAt(q), asks[q.threadKey]?.at ?? 0), ...record };
+  rememberStanding(asks, q, record);
   boundConsidered(asks);
 }
 
+// The standing close of an agent question, in its own slot (askSlot). The
+// agent's own question is remembered by the agent message it was about and
+// by nothing else: a merge card's opening time is later than a message the
+// owner was never shown, and must not read as that message considered. One
+// that names no agent message has no slot: only its closed card holds it.
+function rememberStanding(asks, q, record) {
+  if (!standingOutcome(q)) return;
+  const slot = askSlot(q.threadKey, q.dedupeKey);
+  const askedAt = toMs(q.agentAskedAt, null);
+  if (slot !== ownAskSlot(q.threadKey)) asks[slot] = { at: consideredAt(q), ...record };
+  else if (askedAt !== null) asks[slot] = { at: Math.max(askedAt, asks[slot]?.at ?? 0), ...record };
+}
+
+// An agent question is open (again): the standing close in its slot is over.
+// For the agent's own question so is its session's record, unless that is a
+// merge card's. Else a mute's close of the open card, which is not
+// remembered, would leave the older close holding the ask when the mute
+// ends.
+function standsNoMore(asks, q) {
+  if (!AGENT_KINDS.has(q.kind) || !q.threadKey || q.threadKeys?.length) return;
+  const slot = askSlot(q.threadKey, q.dedupeKey);
+  delete asks[slot];
+  if (slot === ownAskSlot(q.threadKey) && asks[q.threadKey] && asks[q.threadKey].kind !== "ready") delete asks[q.threadKey];
+}
+
 function restoredConsidered(raw) {
+  const questions = (Array.isArray(raw.questions) ? raw.questions : []).filter(isObject);
   const asks = {};
   if (isObject(raw.consideredAsks)) {
     for (const [key, entry] of Object.entries(raw.consideredAsks)) {
       if (isObject(entry) && Number.isFinite(entry.at) && Number.isFinite(entry.closedAt)) asks[key] = entry;
     }
-    return boundConsidered(asks);
+    // A record kept before 2026-12-17 is its session's only one and does not
+    // say what was closed. Its card says, while the history still holds it:
+    // an agent question's standing close gets its slot, a merge card's gets
+    // none. With the card gone, a review close or an expiry counts as the
+    // agent's own question, as it did until now.
+    const cards = new Map(questions.map((q) => [q.id, q]));
+    for (const [key, entry] of Object.entries(asks)) {
+      if (Object.hasOwn(entry, "kind")) continue;
+      const card = cards.get(entry.questionId);
+      entry.kind = card?.kind ?? null;
+      const { at: _at, ...record } = entry;
+      if (card) rememberStanding(asks, card, record);
+      else if (entry.outcome === "review" || entry.outcome === "expired") asks[ownAskSlot(key)] ??= { ...entry };
+    }
+  } else {
+    // First start on a build that keeps this record: take what the question
+    // history still holds, oldest close first so the latest one stands.
+    const closed = questions.filter((q) => q.status !== "open");
+    const seen = { snapshot: raw.snapshot, muted: isObject(raw.muted) ? raw.muted : null };
+    for (const q of closed.sort((a, b) => (closedMs(a) ?? 0) - (closedMs(b) ?? 0))) rememberConsidered(asks, q, seen);
   }
-  // First start on a build that keeps this record: take what the question
-  // history still holds, oldest close first so the latest one stands.
-  const closed = (Array.isArray(raw.questions) ? raw.questions : []).filter((q) => isObject(q) && q.status !== "open");
-  const seen = { snapshot: raw.snapshot, muted: isObject(raw.muted) ? raw.muted : null };
-  for (const q of closed.sort((a, b) => (closedMs(a) ?? 0) - (closedMs(b) ?? 0))) rememberConsidered(asks, q, seen);
-  return asks;
+  for (const q of questions) if (q.status === "open") standsNoMore(asks, q);
+  return boundConsidered(asks);
+}
+
+// What the owner can bring back from the Cleared list: a question the
+// review closed, or an agent question nobody answered in its day.
+function reopenable(question) {
+  return isReviewClosed(question) || (question.status === "expired" && AGENT_KINDS.has(question.kind));
+}
+
+// The Cleared list as the owner is shown it. An agent question stands until
+// the owner reopens it (no clock brings it back), so none is cut. The
+// Supervisor's other cards return by themselves: the newest `max` of them.
+export function clearedShown(list, max) {
+  const others = list.filter((q) => !AGENT_KINDS.has(q?.kind)).slice(0, max);
+  return list.filter((q) => AGENT_KINDS.has(q?.kind) || others.includes(q));
 }
 
 // A dismissal holds while the same ask keeps coming, and so does an answer
@@ -818,6 +913,21 @@ function liveSinceMs(question) {
 function questionHasExpired(question, now) {
   if (question?.kind === "work-blocker") return false; // Lifetime follows the tracked goal.
   return now - liveSinceMs(question) >= questionTtlMs(question);
+}
+
+// Time the service was not running is not time the owner had. An open agent
+// question's day picks up where the last save left it. Else an outage
+// longer than what was left of that day expires every open one on the first
+// read, and no clock brings an expired agent question back. A Later still
+// ends when the owner said (liveSinceMs).
+function resumeAgentQuestions(questions, savedAt, now) {
+  const down = now - toMs(savedAt, now);
+  if (!(down > 0)) return;
+  for (const question of questions) {
+    if (question.status !== "open" || !AGENT_KINDS.has(question.kind)) continue;
+    question.liveSince = iso(Math.min(now, liveSinceMs(question) + down));
+    question.expiresAt = iso(liveSinceMs(question) + questionTtlMs(question));
+  }
 }
 
 // An open question the owner snoozed (Later) and whose snooze has not ended:
@@ -1065,13 +1175,11 @@ export class FleetStore {
 
   // meta: small facts the supervisor acts on when the owner answers (a
   // permission card's stateId, an app and the chats running in it).
-  // baseKey: an owner close of that ask holds this one too (a card item
-  // asked once more under a new key).
   // askedHead: the PR head the ask was made at (a move past it settles it).
   // An agent's own ask (agent-ask) also carries mergeAsk (it asks to merge,
   // so it holds until answered or merged) and askedBy ("judge" when the
   // judge raised it, which reads the chat only before a nudge).
-  upsertQuestion({ dedupeKey, kind = null, threadKey = null, threadKeys = null, prRef = null, title, body = "", options = [], playbook = null, askContext = null, agentAskedAt = null, originalMessage = null, meta = null, baseKey = null, askedHead = null, mergeAsk = false, askedBy = null, card = null, contextSnapshot = null, reviewBrief = null } = {}) {
+  upsertQuestion({ dedupeKey, kind = null, threadKey = null, threadKeys = null, prRef = null, title, body = "", options = [], playbook = null, askContext = null, agentAskedAt = null, originalMessage = null, meta = null, askedHead = null, mergeAsk = false, askedBy = null, card = null, contextSnapshot = null, reviewBrief = null } = {}) {
     if (hasFollowupChoice({ kind, title, body, askContext, contextSnapshot })) mergeAsk = false;
     const now = this.now();
     this._expireQuestions(now);
@@ -1195,13 +1303,14 @@ export class FleetStore {
     if (terminal) {
       return { id: null, dedupeKey: key, ...fields, status: "resolved", resolveReason: `${fields.prRef} merged`, suppressed: true, terminal: { ...terminal } };
     }
-    // What this ask is about now, for the holds on an agent's own question:
-    // the agent message it came from and the PR commit it stands at.
+    // What this ask is about now, for the holds on an agent question: the
+    // agent message it came from and the PR commit it stands at.
     const seen = { agentMs: toMs(origin.agentAskedAt, null), ...consideredCommit({ threadKey: fields.threadKey, prRef: fields.prRef, askedHead: head }, this.state.snapshot) };
-    const closed = fields.kind === "deliver"
-      ? null
-      : this._ownerClosed(key, now, fields, origin, head, seen)
-        ?? (baseKey ? this._ownerClosed(String(baseKey), now, fields, origin, head, seen) : null);
+    // An ask that ran out before its PR was ever read kept no commit. The
+    // first head read since is the one it stood at, so the next one counts.
+    const standing = AGENT_KINDS.has(fields.kind) ? this.state.consideredAsks?.[askSlot(fields.threadKey, key)] : null;
+    if (standing && standing.outcome !== "review" && !standing.head && seen.head && standing.prRef === seen.prRef) standing.head = seen.head;
+    const closed = fields.kind === "deliver" ? null : this._ownerClosed(key, now, fields, origin, head, seen);
     if (closed) {
       if (holdsWhileAsked(closed)) closed.lastAskedAt = iso(now);
       return { ...closed, suppressed: true };
@@ -1223,6 +1332,14 @@ export class FleetStore {
     // place (same id, same outreach copy, no second push).
     const superseded = this._supersedeAgentAsk(key, fields, origin, head, now, cleanContext, mergeContext);
     if (superseded) return superseded;
+    // The ask's last close still stands (the review's, an expiry, a rule's
+    // final close): nothing changed since, so it is neither a blip to reopen
+    // nor a new card.
+    const considered = this._consideredHold(key, fields, seen);
+    if (considered) {
+      const stoodOn = this._standsOn(considered, key, fields, origin, now);
+      return { id: stoodOn?.id ?? null, dedupeKey: key, ...fields, status: considered.outcome === "expired" ? "expired" : "resolved", suppressed: true };
+    }
     // Same record, same outreach copy, no second push.
     const resolved = this._recentlyResolved(key, now);
     if (resolved) {
@@ -1240,16 +1357,6 @@ export class FleetStore {
       });
       this._save();
       return { ...resolved, reopened: true };
-    }
-    // It would be a new card. Not while the session's last ask, closed by
-    // the review or left to expire, still stands for this agent message.
-    const considered = this._consideredHold(key, fields, seen);
-    if (considered) {
-      // Still asked, so the review close it stands on stays listed for the
-      // owner to reopen (reviewClosed), under whatever key it is asked now.
-      const stoodOn = this._findQuestion(considered.questionId);
-      if (stoodOn && isReviewClosed(stoodOn)) stoodOn.lastAskedAt = iso(now);
-      return { id: null, dedupeKey: key, ...fields, status: considered.outcome === "review" ? "resolved" : "expired", suppressed: true };
     }
     const question = {
       id: makeId("fq"),
@@ -1270,6 +1377,7 @@ export class FleetStore {
       outreachId: null,
       pushedAt: null
     };
+    this._reconsider(question);
     this.state.questions.push(question);
     this._pruneQuestions();
     this._save();
@@ -1510,12 +1618,13 @@ export class FleetStore {
     });
   }
 
-  // The owner brings back a question the review closed: same record, same
-  // id and outreach copy. Pinned, so the review keeps it until its ask changes.
+  // The owner brings back a question the review closed, or an agent question
+  // nobody answered in its day: same record, same id and outreach copy.
+  // Pinned, so the review keeps it until its ask changes.
   reopenReviewed(id) {
     const now = this.now();
     const question = this._findQuestion(id);
-    if (!question || !isReviewClosed(question)) return null;
+    if (!question || !reopenable(question)) return null;
     // A new copy of the same ask is already open (the hold ran out, or its
     // session changed).
     if (this.state.questions.some((q) => q.status === "open" && q.dedupeKey === question.dedupeKey)) return null;
@@ -1527,21 +1636,23 @@ export class FleetStore {
     // The owner brought it back: shown now, whatever Later it had.
     delete question.snoozedAt;
     delete question.snoozedUntil;
+    delete question.expiredAt;
     this._save();
     return { ...question };
   }
 
-  // Every review close asked in the last day, newest first and one per ask,
-  // so the owner can reopen any wrong one. One whose ask is open again (a
-  // widened group, a hold that ran out, a session that changed) is left out:
-  // it cannot be reopened.
+  // Every close the owner can undo whose ask was asked in the last day: a
+  // review close, so a wrong one can be reopened, and an agent question
+  // nobody answered, which no clock brings back. Newest first and one per
+  // ask. One whose ask is open again (a widened group, a hold that ran out,
+  // a session that changed) is left out: it cannot be reopened.
   reviewClosed() {
     const since = this.now() - QUESTION_TTL_MS;
     const openKeys = new Set(this.state.questions.filter((q) => q.status === "open").map((q) => q.dedupeKey));
     const seen = new Set();
     return this.state.questions
-      .filter((q) => isReviewClosed(q) && lastAskMs(q) > since && !openKeys.has(q.dedupeKey))
-      .sort((a, b) => toMs(b.answeredAt, 0) - toMs(a.answeredAt, 0))
+      .filter((q) => reopenable(q) && lastAskMs(q) > since && !openKeys.has(q.dedupeKey))
+      .sort((a, b) => (closedMs(b) ?? 0) - (closedMs(a) ?? 0))
       .filter((q) => !seen.has(q.dedupeKey) && seen.add(q.dedupeKey))
       .map((q) => ({ ...q }));
   }
@@ -2061,34 +2172,63 @@ export class FleetStore {
     return this.state.questions.find((q) => q.id === id) ?? null;
   }
 
-  // What a closed question had considered: the agent message it covered and
-  // the PR commit it stood at. Its session's record kept that commit when it
-  // closed, for as long as the record is still this question's; the question
+  // What a closed agent question had considered: the agent message it
+  // covered and the PR commit it stood at. Its slot kept that commit when it
+  // closed, for as long as the slot is still this question's; the question
   // itself knows only a head it was asked at.
   _consideredBy(question) {
-    const record = this.state.consideredAsks?.[question.threadKey];
+    const record = this.state.consideredAsks?.[askSlot(question.threadKey, question.dedupeKey)];
     return record?.questionId === question.id ? record : { at: consideredAt(question), ...consideredCommit(question, null) };
   }
 
-  // The session's record of its last ask (consideredAsks) holds an agent's
-  // own question the review closed or nobody answered, with no time limit:
-  // after the closed card has left the history, across a restart, and under
-  // whatever key the scan gives the same agent message (a reworded judge
-  // ask, a question card asked "once more"). Only an ask on one session
-  // that names its agent message: nothing else can be told to be the same
-  // message. Not a goal gate: its key says which gate, round and goal it
-  // is, and a renewed one is a new ask the record cannot tell apart. A
-  // rule's close and the owner's keep their own holds: a rule's condition
-  // can come back, and the owner's answer covers only what was answered.
-  // A merge card's close says nothing of the agent's own question (a record
-  // kept before 2026-12-17 does not say what was closed, and counts).
+  // The standing close of an agent question (its slot in consideredAsks)
+  // holds the same ask with no time limit: after the closed card has left
+  // the history and across a restart. The agent's own question is held
+  // under whatever key the scan gives the same agent message (the judge's
+  // wording of it, the sweep's card), so it must name that message: nothing
+  // else can be told to be the same one. A question of the Supervisor's is
+  // held under its own key only: a renewed goal gate, or a hold whose
+  // blockers changed, comes under another key and is a new ask.
   _consideredHold(key, fields, seen) {
-    if (!AGENT_KINDS.has(fields.kind) || !fields.threadKey || fields.threadKeys || seen.agentMs === null) return null;
-    if (key.startsWith("goal-gate:") || fields.meta?.goalContractId) return null;
-    const considered = this.state.consideredAsks?.[fields.threadKey];
-    if (considered?.kind === "ready" || (considered?.outcome !== "review" && considered?.outcome !== "expired")) return null;
+    if (!AGENT_KINDS.has(fields.kind) || !fields.threadKey || fields.threadKeys) return null;
+    const slot = askSlot(fields.threadKey, key);
+    if (slot === ownAskSlot(fields.threadKey) && seen.agentMs === null) return null;
     const pr = (Array.isArray(this.state.snapshot?.threads) ? this.state.snapshot.threads : []).find((row) => row?.key === fields.threadKey)?.pr;
+    const considered = this.state.consideredAsks?.[slot];
     return consideredStands(considered, { ...seen, pr }) ? considered : null;
+  }
+
+  // The closed card a standing close rests on, marked as asked just now so
+  // it stays listed for the owner to reopen (reviewClosed) under whatever
+  // key the ask comes. A card the history has dropped is put back as its
+  // record remembers it, closed: with no clock to bring the ask back, that
+  // list is the owner's only way to it. A rule's final close is not listed
+  // (reopened, it would close again), so none is put back for it.
+  _standsOn(considered, key, fields, origin, now) {
+    let card = this._findQuestion(considered.questionId);
+    if (!card && considered.outcome !== "resolved") {
+      const closedAt = iso(considered.closedAt);
+      card = {
+        id: considered.questionId ?? makeId("fq"),
+        dedupeKey: key,
+        ...fields,
+        ...((origin.askContext || origin.agentAskedAt || origin.originalMessage) ? origin : {}),
+        ...(considered.outcome === "review"
+          ? { status: "resolved", resolvedBy: "review", answeredAt: closedAt, reviewReason: considered.reason, resolveReason: clampText(`review: ${considered.reason ?? "no longer needs you"}`, 160) }
+          : { status: "expired", answeredAt: null, expiredAt: closedAt }),
+        answer: null,
+        createdAt: iso(considered.at),
+        updatedAt: iso(now),
+        lastAskedAt: iso(now),
+        outreachId: null,
+        pushedAt: null
+      };
+      considered.questionId = card.id;
+      this.state.questions.push(card);
+      this._pruneQuestions();
+    }
+    if (card) card.lastAskedAt = iso(now);
+    return card;
   }
 
   // An owner close, or a review close of the same ask, still holding it back.
@@ -2134,30 +2274,32 @@ export class FleetStore {
       // A review-close of an older ask must never silence a newer agent message
       // posted strictly after the review closed the previous question.
       if (isReviewClosed(question) && incomingAskedAt !== null && incomingAskedAt > closedAt) continue;
-      // Nor another commit on the PR of an agent's own question: no clock
-      // ends that close, so the commit is what brings the ask back.
-      if (isReviewClosed(question) && AGENT_KINDS.has(question.kind) && newCommitSince(this._consideredBy(question), seen)) continue;
+      // Nor another commit on the PR of an agent question: no clock ends
+      // that close, so the commit is what brings the ask back.
+      if (isReviewClosed(question) && AGENT_KINDS.has(question.kind) && (newCommitSince(this._consideredBy(question), seen) || this._cameBackSince(question, closedAt))) continue;
       if (!latest || heldSinceMs(question) > heldSinceMs(latest)) latest = question;
     }
     return latest;
   }
 
   // The latest expiry of this ask, while it still holds the ask back: for a
-  // TTL, or for an agent's own question until its session changes.
+  // TTL, or for an agent question until its session changes.
   _expiredHold(key, now, fields = {}, seen = {}) {
     let latest = null;
     for (const question of this.state.questions) {
       if (question.dedupeKey !== key || question.status !== "expired" || widens(question, fields)) continue;
       const expiredAt = toMs(question.expiredAt ?? question.updatedAt, null);
       if (expiredAt === null) continue;
-      if (AGENT_KINDS.has(question.kind) ? changedSince(this._consideredBy(question), seen) : now - expiredAt >= QUESTION_TTL_MS) continue;
+      if (AGENT_KINDS.has(question.kind) ? changedSince(this._consideredBy(question), seen) || this._cameBackSince(question, expiredAt) : now - expiredAt >= QUESTION_TTL_MS) continue;
       if (!latest || expiredAt > toMs(latest.expiredAt ?? latest.updatedAt, 0)) latest = question;
     }
     return latest;
   }
 
   // An open agent ask on the same thread from an older agent message takes
-  // this newer ask in place. Its review and wording start over. The same
+  // this newer ask in place. Its review and wording start over; the owner's
+  // reopen (pinned) holds while the ask is still about the same agent
+  // message, which the judge words under a key of its own. The same
   // question restated (both ask to merge, or the same words, about the same
   // PR) keeps its push and its expiry; a different one is put to the owner
   // anew, with its own day and push (milan: a new decision 23 h into an old
@@ -2195,7 +2337,7 @@ export class FleetStore {
     }
     Object.assign(older, fields, origin, {
       ...(mergedSnap ? { contextSnapshot: mergedSnap } : {}),
-      dedupeKey: key, askedAs: null, pinned: false, reviewedAt: null, reviewFingerprint: null, reviewReason: null, reviewCategory: null, reviewStreak: 0, reviewBrief: null,
+      dedupeKey: key, askedAs: null, pinned: older.pinned === true && toMs(older.agentAskedAt, null) === askedAt, reviewedAt: null, reviewFingerprint: null, reviewReason: null, reviewCategory: null, reviewStreak: 0, reviewBrief: null,
       supersededAt: iso(now), updatedAt: iso(now), lastAskedAt: iso(now), scanAskedAt: iso(now), ...(head ? { askedHead: head } : {}),
       ...(restated ? {} : { liveSince: iso(now), expiresAt: iso(now + QUESTION_TTL_MS), pushedAt: null })
     });
@@ -2318,12 +2460,24 @@ export class FleetStore {
     return false;
   }
 
-  // A closed ask is open again (the owner brought it back, its answer never
-  // reached the agent, or its close was a blip): what was remembered of that
-  // close no longer stands.
+  // An ask is open (again): a new card after a change, the owner brought
+  // it back, its answer never reached the agent, or its close was a blip.
+  // What was remembered of its last close no longer stands.
   _reconsider(question) {
     const asks = this.state.consideredAsks;
-    if (asks?.[question.threadKey]?.questionId === question.id) delete asks[question.threadKey];
+    if (!asks) return;
+    if (asks[question.threadKey]?.questionId === question.id) delete asks[question.threadKey];
+    standsNoMore(asks, question);
+  }
+
+  // The ask of a closed agent question came back since as another card (a
+  // commit landed). However that later card ended, this close is no longer
+  // the ask's last: a rule or a mute that closed the later one returns the
+  // ask as rules and mutes do.
+  _cameBackSince(question, closedAt) {
+    const slot = question.threadKey && !question.threadKeys?.length ? askSlot(question.threadKey, question.dedupeKey) : null;
+    return this.state.questions.some((q) => q !== question && AGENT_KINDS.has(q.kind) && toMs(q.createdAt, 0) >= closedAt
+      && (slot ? q.threadKey === question.threadKey && !q.threadKeys?.length && askSlot(q.threadKey, q.dedupeKey) === slot : q.dedupeKey === question.dedupeKey));
   }
 
   _closeQuestion(id, status, answer, extra = {}) {
@@ -2388,12 +2542,14 @@ export class FleetStore {
       ...(Array.isArray(this.state.queuedOwnerMessages) ? this.state.queuedOwnerMessages : []),
       ...(Array.isArray(this.state.undeliveredOwnerReplies) ? this.state.undeliveredOwnerReplies : [])
     ].flatMap((item) => questionLinksOf(item).map((link) => link.questionId)));
-    // So is a review close the considered record stands on, while it is
-    // still listed for the owner to reopen (reviewClosed): nothing asks
-    // about that session again, so this card is the owner's only way back.
+    // So is a close a considered record stands on, while it is still listed
+    // for the owner to reopen (reviewClosed): nothing asks about that
+    // session again, so this card is the owner's only way back.
     const since = this.now() - QUESTION_TTL_MS;
-    const reopenable = (q) => isReviewClosed(q) && lastAskMs(q) > since && this.state.consideredAsks?.[q.threadKey]?.questionId === q.id;
-    const closed = this.state.questions.filter((q) => q.status !== "open" && !q.pendingDelivery && !awaited.has(q.id) && !reopenable(q)).sort((a, b) => lastAskMs(a) - lastAskMs(b));
+    const asks = this.state.consideredAsks;
+    const stoodOn = (q) => asks?.[q.threadKey]?.questionId === q.id || (AGENT_KINDS.has(q.kind) && asks?.[askSlot(q.threadKey, q.dedupeKey)]?.questionId === q.id);
+    const listed = (q) => reopenable(q) && lastAskMs(q) > since && stoodOn(q);
+    const closed = this.state.questions.filter((q) => q.status !== "open" && !q.pendingDelivery && !awaited.has(q.id) && !listed(q)).sort((a, b) => lastAskMs(a) - lastAskMs(b));
     if (closed.length <= CLOSED_QUESTIONS_KEPT) return;
     const drop = new Set(closed.slice(0, closed.length - CLOSED_QUESTIONS_KEPT));
     this.state.questions = this.state.questions.filter((q) => !drop.has(q));
@@ -2410,12 +2566,14 @@ export class FleetStore {
       this.lastWriteError = error?.message ?? String(error);
     }
     if (!isObject(raw)) return base;
+    const questions = Array.isArray(raw.questions) ? raw.questions.filter(isObject) : [];
+    resumeAgentQuestions(questions, raw.savedAt, this.now());
     return {
       ...base,
       mode: MODES.includes(raw.mode) ? raw.mode : null,
       snapshot: raw.snapshot ?? null,
       ledger: isObject(raw.ledger) ? raw.ledger : {},
-      questions: Array.isArray(raw.questions) ? raw.questions.filter(isObject) : [],
+      questions,
       dismissedAgentTurns: restoredDismissals(raw),
       consideredAsks: restoredConsidered(raw),
       actions: Array.isArray(raw.actions) ? raw.actions.filter(isObject) : [],
@@ -3772,6 +3930,9 @@ export class FleetStore {
   }
 
   _save() {
+    // When the state was last written: what the service was down for after
+    // it is not counted against an open agent question (_load).
+    this.state.savedAt = iso(this.now());
     try {
       writeJsonAtomic(this.statePath, this.state);
       this.lastWriteError = null;

@@ -2393,6 +2393,44 @@ test("a review close of an agent's ask is not raised again on a clock; an unread
   assert.equal(cleared[0].lastAskedAt, new Date(now).toISOString());
 });
 
+test("a review close made while the PR could not be read is looked at once more when it reads, and again on its next commit", async (t) => {
+  let now = NOW;
+  // The commit GitHub answers with; none while the PR cannot be read.
+  let head = null;
+  const model = fakeModel((entries) => entries.map((e) => ({ id: e.id, decision: "close", category: "stale", reason: "optional offer" })));
+  const { supervisor, notified } = fixture(t, {
+    threads: [asking({ prRefs: ["acme/app#7"] })], now: () => now, review: REVIEW_ON,
+    deps: {
+      runModel: model.runModel,
+      readLocalGit: async () => ({ head: head ?? HEAD, branch: "spencer/fix", upstream: "origin/spencer/fix", ahead: 0, remote: "acme/app" }),
+      fetchPrStates: async (refs, config, { unread }) => {
+        if (head) return new Map([["acme/app#7", makePr({ headOid: head })]]);
+        for (const ref of refs) unread.add(ref);
+        return new Map();
+      }
+    }
+  });
+  const hours = async (count) => {
+    for (let hour = 0; hour < count; hour += 1) {
+      now += 60 * MIN;
+      await supervisor.tick();
+    }
+  };
+  await supervisor.tick();
+  await hours(11);
+  assert.equal(model.calls.length, 1, "closed without its PR in view, and not raised again while it cannot be read");
+  // That close kept no commit to compare with, so no later commit could
+  // ever bring the ask back: the first read counts as the change.
+  head = HEAD;
+  await hours(24);
+  assert.equal(model.calls.length, 2, "the PR reads: reviewed once with it in view, then held at that commit");
+  head = "c".repeat(40);
+  await hours(36);
+  assert.equal(model.calls.length, 3, "a new commit: reviewed once more");
+  assert.equal(notified.length, 0);
+  assert.equal(supervisor.store.openQuestions().filter((q) => q.kind === "agent-ask").length, 0);
+});
+
 test("an owner answer in flight wins over a review that closes the question", async (t) => {
   let release = null;
   const sent = [];

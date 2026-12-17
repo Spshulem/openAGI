@@ -1438,21 +1438,23 @@ test("acknowledgement items never ping; five options and long labels stay whole 
   assert.notEqual(run(acks).classified.state, "needs-human");
 });
 
-test("a Codex card open past a day is asked once more under a new key, then dropped", () => {
+test("a Codex card open past a day is the same one ask, not asked once more; past two days it is dropped", () => {
   const item = (msAgo) => [{ index: 0, itemId: "call_x:0", header: null, question: "May I delete the posts?", options: ["Confirm", "Leave"], freeText: true, at: ago(msAgo) }];
   const codex = (msAgo) => cardThread({ kind: "codex", key: "codex:t1", id: "t1" }, { app: "codex", cardId: "turn-a", count: 1, items: item(msAgo) });
-  assert.equal(run(codex(60 * MIN)).decision.question.dedupeKey, "card:codex:t1:call_x:0");
-  const late = run(codex(25 * 60 * MIN)).decision.question;
-  assert.equal(late.dedupeKey, "card:codex:t1:call_x:0:late");
-  assert.equal(late.baseKey, "card:codex:t1:call_x:0");
-  assert.match(late.title, /^Still open: /);
+  const fresh = run(codex(60 * MIN)).decision.question;
+  assert.equal(fresh.dedupeKey, "card:codex:t1:call_x:0");
+  // Until 2026-12-17 a card a day old was asked once more, as "Still open",
+  // under a key of its own. The owner decided no clock asks an agent
+  // question again: the day-old card is the ask it was.
+  const dayOld = run(codex(25 * 60 * MIN)).decision.question;
+  assert.deepEqual([dayOld.dedupeKey, dayOld.title], [fresh.dedupeKey, fresh.title]);
   assert.notEqual(run(codex(49 * 60 * MIN)).classified.state, "needs-human");
   // A Conductor card holds its turn: it never ages out.
   const conductorOld = cardThread({}, { items: cardThread().meta.pendingCard.items.map((entry) => ({ ...entry, at: ago(49 * 60 * MIN) })) });
   assert.equal(run(conductorOld).decision.question.kind, "agent-card");
 });
 
-test("an agent that re-asks one thing six times pings once, and late once per card", () => {
+test("an agent that re-asks one thing six times pings once, and not again a day later", () => {
   // Recorder 01a10061, turn 01a12c41: six re-asks of one calendar-fixture approval.
   const asks = [
     ["call_188f", "May I create one private event for the calendar-linking QA?", ["Approve the private QA event", "Skip calendar; continue other QA"], 30],
@@ -1468,9 +1470,8 @@ test("an agent that re-asks one thing six times pings once, and late once per ca
   assert.equal(decision.question.dedupeKey, "card:codex:t1:call_188f:0");
   assert.match(decision.question.title, /: The calendar fixture is still awaiting your… \(6 open\)$/);
   assert.match(decision.question.body, /^The calendar fixture is still awaiting/);
-  // A day later, every item is late: one more ask for the card, not six.
-  const late = run(thread(1), { now: NOW + 25 * 60 * MIN }).decision.question;
-  assert.equal(late.dedupeKey, "card:codex:t1:call_188f:0:late");
+  // A day later it is still that one ask, under the same key.
+  assert.equal(run(thread(1), { now: NOW + 25 * 60 * MIN }).decision.question.dedupeKey, "card:codex:t1:call_188f:0");
 });
 
 test("automation and no-repo threads surface their cards; the supervisor's own and archived ones never do", () => {

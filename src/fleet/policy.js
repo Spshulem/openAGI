@@ -6,7 +6,7 @@
 
 import { hasFollowupChoice } from "./terminal-prs.js";
 import {
-  CARD_STALE_MS, DEFAULTS, SUPERVISOR_PREFIX, clampTail, clampText, codexExecBarred, isMainHealthCheck, kindName, liveCardItems, msSince, parsePrRef,
+  DEFAULTS, SUPERVISOR_PREFIX, clampTail, clampText, codexExecBarred, isMainHealthCheck, kindName, liveCardItems, msSince, parsePrRef,
   redactSecrets, shortHash, uiTargetFor
 } from "./contracts.js";
 import { blockedOnSection, deliberateStop, ownerStoppedNudge } from "./classify.js";
@@ -649,15 +649,15 @@ function escalatedWait(classified, pr, limits, bb3, thread = null, config = null
 // thread" is the only answer and the choices are listed in the body. Keyed
 // by the oldest open item's id: a reply closes it (and the items asked
 // before it), so a later ask is a new question; a re-ask is not. A Codex
-// card open past a day is asked once more (a new key), then its items are
-// dropped (liveCardItems).
+// card nobody answers is asked once: no clock asks it again (the owner's
+// decision, 2026-12-17), and past two days its items are dropped
+// (liveCardItems).
 function cardIntent(ctx, card) {
   const { thread, now, limits } = ctx;
   const items = liveCardItems(card, now);
   if (!items.length) return { type: "none", reason: "question card: nothing left to ask" };
   const oldest = items[0];
   const item = card.app === "codex" ? items.at(-1) : items[0];
-  const late = card.app === "codex" && now - Date.parse(oldest.at ?? "") >= CARD_STALE_MS;
   const namedHeader = item.header && !/^question\s+\d+$/i.test(String(item.header).trim()) ? item.header : null;
   const head = clampText(namedHeader || item.question, 50);
   const choices = item.options.map((label, i) => `${i + 1}. ${label}`).join("\n");
@@ -684,7 +684,7 @@ function cardIntent(ctx, card) {
         : ["Dismiss", "open thread"])
     : ["open thread"];
   const question = {
-    ...clampQuestion({ title: `${late ? "Still open: " : ""}${ctx.facts.label}: ${head}${count}`, body: stripTags(redactSecrets(body)), options: inlineOptions, dedupeKey: late ? `${key}:late` : key, kind: "agent-card" }, { ...limits, bodyMax: Math.max(limits.cardBodyMax ?? 900, 1200) }),
+    ...clampQuestion({ title: `${ctx.facts.label}: ${head}${count}`, body: stripTags(redactSecrets(body)), options: inlineOptions, dedupeKey: key, kind: "agent-card" }, { ...limits, bodyMax: Math.max(limits.cardBodyMax ?? 900, 1200) }),
     // The raw labels, for answering in the app later; never sent to an agent.
     meta: {
       app: card.app, cardId: String(card.cardId), itemId: String(item.itemId), itemIds: items.map((open) => String(open.itemId)),
@@ -699,7 +699,6 @@ function cardIntent(ctx, card) {
       count: String(items.length), freeText: (card.app === "paseo" ? item.freeText !== false : Boolean(item.freeText)) ? "1" : "0", multiSelect: item.multiSelect ? "1" : "0", labels: [...item.options],
       ...(card.requestId ? { paseoPermissionId: String(card.requestId) } : {})
     },
-    ...(late ? { baseKey: key } : {}),
     agentAskedAt: item.at ?? null
   };
   return { type: "ask", reason: "agent asks: question card", question, card: true };
