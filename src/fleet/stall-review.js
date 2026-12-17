@@ -776,11 +776,14 @@ export class StallReviewer {
       failed.push(key);
       this.store.noteStallReviewFailure(key, hash, { now: started, reason: why });
     };
+    // One session whose evidence cannot be put together is a failure for
+    // that session alone: the others in the turn are still reviewed.
+    const build = typeof this.deps.buildStallEvidence === "function" ? this.deps.buildStallEvidence : buildStallEvidence;
     const candidates = [];
     for (const { entry, group, hash } of picked.candidates) {
       const { row, facts, record, continuations } = read.get(entry.key);
       try {
-        const bundle = await buildStallEvidence(row, context);
+        const bundle = await build(row, context);
         const expect = stallExpectation({ handle: bundle.handle, row, group, hash, facts, record, continuations, bundle });
         candidates.push({ handle: bundle.handle, key: entry.key, hash, expect, block: stallEvidenceBlock(bundle, expect) });
       } catch (error) {

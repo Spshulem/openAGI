@@ -10,6 +10,7 @@ import { writeNodeConfig } from "../src/cli-client.js";
 import { CHECKIN_TOOL_ALLOWLIST } from "../src/fleet/checkin-compose.js";
 import { applyPreferencePatch, defaultPreferences, normalizePreferences, stallReviewInForce } from "../src/fleet/preferences.js";
 import { reviewRetryDelayMs } from "../src/fleet/review-run.js";
+import { buildStallEvidence } from "../src/fleet/stall-evidence.js";
 import { FleetStore } from "../src/fleet/store.js";
 import {
   DEFAULT_STALL_REVIEW_PROMPT, STALL_FIELD_MAX, STALL_READING_NOTE, STALL_REVIEW_ORIGIN, STALL_REVIEW_PER_TURN, STALL_REVIEW_PREAMBLE, STALL_REVIEW_SESSION_ID, STALL_SUBMIT_TOOL,
@@ -18,7 +19,7 @@ import {
 } from "../src/fleet/stall-review.js";
 import { STALL_REVIEWS_MAX, normalizeStallReviews } from "../src/fleet/stall-review-state.js";
 import { fleetStatus, fleetThread } from "../src/fleet/tools.js";
-import { DAY, HOUR, NOW, agent, ago, appendToTimeline, failed, iso, paseoKey, user } from "./support/stall-fixtures.js";
+import { DAY, HOUR, NOW, agent, ago, appendToTimeline, failed, iso, paseoKey, tmp, user, writePaseoHome } from "./support/stall-fixtures.js";
 import { cannotTellRow, stalled, stalledFleet, typed } from "./support/stall-review.js";
 
 const MIN = 60_000;
@@ -145,6 +146,37 @@ test("candidates are chosen by code alone: unread or changed sessions, never one
   // not put before a model.
   hashes.delete("paseo:s.b");
   assert.deepEqual(pick().candidates.map((item) => item.entry.handle), ["S-a", "S-c", "S-z"]);
+});
+
+test("nothing is reviewed before every session has been read: a run that runs out of reading time asks no model, and a later run carries on from where it stopped", async (t) => {
+  const dir = tmp(t);
+  const sessions = Array.from({ length: 24 }, (_, index) => stalled(`s${index}`, { daysAgo: 2 + (index % 6) }));
+  const paseoHome = writePaseoHome(dir, sessions.map((session) => session.agent));
+  // A clock the test moves: every look at it is a quarter of a second of the
+  // reader's work, so one pass over the list gets through only a few sessions.
+  let worked = 0;
+  const f = stalledFleet(t, sessions, { dir, paseoHome, deps: { stallReader: { home: dir, paseoHome, clock: () => (worked += 250) } } });
+  const first = await f.run();
+  assert.deepEqual({ deferred: first.deferred, reason: first.reason, reviewed: first.reviewed }, { deferred: true, reason: "still-reading", reviewed: 0 });
+  assert.ok(first.notReadYet > 0 && first.notReadYet < 24, `${first.notReadYet} sessions were not read yet`);
+  assert.equal(f.calls.length, 0, "no model is asked about a list that is not whole");
+  assert.deepEqual(f.sup.store.stallReviews(), {});
+  assert.equal(f.sup.store.stallReviewRuns().turns, 0, "and the run counts against no limit");
+
+  // Each later run reads on; the first one that has read everything reviews.
+  const runs = [first];
+  while (runs.at(-1).reason === "still-reading" && runs.length < 30) runs.push(await f.run());
+  for (let index = 1; index < runs.length - 1; index += 1) assert.ok(runs[index].notReadYet < runs[index - 1].notReadYet, `run ${index + 1} read on`);
+  assert.ok(runs.length >= 2, `${runs.length} runs`);
+  assert.deepEqual({ listed: runs.at(-1).listed, reviewed: runs.at(-1).reviewed }, { listed: 24, reviewed: 4 });
+  assert.equal(f.calls.length, 1);
+});
+
+test("before the Supervisor's first scan there is no list of sessions, so the review waits and asks no model", async (t) => {
+  const f = stalledFleet(t, []);
+  const waiting = await f.run();
+  assert.deepEqual({ deferred: waiting.deferred, reason: waiting.reason }, { deferred: true, reason: "no-scan-yet" });
+  assert.equal(f.calls.length, 0);
 });
 
 // ---------- the checks on what the turn submits ----------
@@ -442,6 +474,33 @@ test("a failed review leaves the session as it was shown before, and the session
   assert.equal((await f.run()).reviewed, 1);
   assert.equal(f.sup.store.stallReviewFailure(paseoKey("fails")), null);
   assert.equal(f.rowOf("fails").stallReview.verdict, "cannot_tell");
+});
+
+test("a session whose evidence cannot be put together fails alone: the others in the turn are reviewed, and it waits out its back-off", async (t) => {
+  const unreadable = paseoKey("unreadable");
+  const f = stalledFleet(t, [stalled("fine"), stalled("unreadable", { daysAgo: 5 })], {
+    deps: { buildStallEvidence: async (row, context) => { if (row.key === unreadable) throw new Error("the transcript went away"); return buildStallEvidence(row, context); } }
+  });
+  const run = await f.run();
+  assert.deepEqual({ candidates: run.candidates, reviewed: run.reviewed, failed: run.failed }, { candidates: 1, reviewed: 1, failed: 1 });
+  assert.deepEqual(f.calls[0].candidates.map((candidate) => candidate.handle), [f.handleOf("fine")]);
+  assert.ok(f.reviewOf("fine"));
+  assert.equal(f.reviewOf("unreadable"), null);
+  assert.equal(f.rowOf("unreadable").stallReview, undefined, "it shows the fixed rule's label alone, as before");
+  const failure = f.sup.store.stallReviewFailure(unreadable);
+  assert.equal(failure.count, 1);
+  assert.match(failure.reason, /^the evidence for the review could not be put together: the transcript went away/);
+  // Until the back-off has passed no model is asked about it again.
+  f.clock.now += MIN;
+  assert.equal((await f.run()).reason, "waiting-out-failures");
+  assert.equal(f.calls.length, 1);
+
+  // When no session of a turn has evidence, no model is asked at all.
+  const alone = stalledFleet(t, [stalled("unreadable")], { deps: { buildStallEvidence: async () => { throw new Error("the transcript went away"); } } });
+  const none = await alone.run();
+  assert.deepEqual({ reason: none.reason, failed: none.failed, reviewed: none.reviewed }, { reason: "no-evidence", failed: 1, reviewed: 0 });
+  assert.equal(alone.calls.length, 0);
+  assert.equal(alone.sup.store.stallReviewRuns().turns, 0, "and the run counts against no limit");
 });
 
 test("when a second reading fails, the first one stays, marked as older than the evidence", async (t) => {
