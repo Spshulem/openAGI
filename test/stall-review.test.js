@@ -470,6 +470,18 @@ test("'finished' is confirmed only by the session's own pull request, merged aft
   assert.equal(confirmedView.inWords, "Finished");
   assert.equal(confirmedView.onRecord, "Pull request acme/app#7, opened in this session's repository from its own branch, was merged on 2026-12-16, after the last message asking for work in this session (as the Supervisor read it on 2026-12-17). Whether it covers everything that was asked is the review's judgment.");
   assert.equal(confirmedView.notConfirmed, undefined);
+  // The record backs the verdict about the evidence it was read with. Once
+  // that evidence has changed (a new request, a later message) the verdict
+  // is shown as not confirmed until the session is read again.
+  const outdated = stallReviewView({ ...confirmed, changedAt: iso(NOW) });
+  assert.equal(outdated.inWords, "Finished (not confirmed)");
+  assert.equal(outdated.confirmed, false);
+  assert.equal(outdated.onRecord, undefined);
+  assert.equal(outdated.notConfirmed, "A record backed this verdict when the session was read, and the session's evidence has changed since. Nothing confirms it as the session stands now.");
+  assert.equal(outdated.changedSince, "The session's evidence has changed since this reading. It will be read again.");
+  assert.equal(compactStallReview(outdated), "Supervisor's unverified reading: Finished (not confirmed); the evidence has changed since");
+  // The stored reading is untouched: only what is shown changes.
+  assert.equal(confirmed.confirmed, true);
 
   // A merged pull request the session only names is other work as often as
   // not: no record ties it to this session.

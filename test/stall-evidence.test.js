@@ -494,6 +494,40 @@ test("a last report too long for the bundle loses its start, never its middle or
   assert.deepEqual([bundle.transcript.recent.messages, bundle.transcript.recent.olderMessagesNotShown], [[], messages.length]);
 });
 
+test("a bundle short of room keeps the recent conversation: the Supervisor's repeated messages give way before it, are not printed twice, and room a step leaves over goes back to it", async (t) => {
+  const dir = tmp(t);
+  const long = (label, words) => `${label} ${"word ".repeat(words)}${label}-END`;
+  const messages = [];
+  for (let index = 0; index < 3; index += 1) messages.push(user(ago(10 * DAY - index * HOUR), long(`REQUEST-${index}`, 400)), agent(ago(10 * DAY - index * HOUR - 60_000), long(`REPLY-${index}`, 400)));
+  for (let index = 0; index < 40; index += 1) messages.push(agent(ago(9 * DAY - index * 60_000), `Checkpoint ${index}: ${"verified one more table against the old job. ".repeat(4)}`));
+  for (let index = 0; index < 6; index += 1) messages.push(user(ago(8 * DAY - index * HOUR), `${KEEP_ALIVE} ${"Continue with the next safe step. ".repeat(30)}`));
+  messages.push(agent(ago(7 * DAY), long("LAST-REPORT", 1_000)));
+  const row = { key: "codex:crowded", kind: "codex", title: "Warehouse export", state: "needs-human", meta: { file: writeCodex(dir, "crowded", messages) } };
+  const bundle = await buildStallEvidence(row, { now: NOW, reader: readerFor(t, dir), state: {}, snapshot: { threads: [row] } });
+  const size = JSON.stringify(bundle).length;
+  assert.ok(size <= STALL_BUNDLE_CHARS, `the bundle is ${size} characters`);
+  const shown = bundle.transcript;
+  // What says most about the session is all there: the owner's three
+  // requests, and the agent's last report whole.
+  assert.equal(shown.ownersWords.length, 3);
+  assert.equal(shown.agentLastRealMessage.shownWhole, true);
+  // The Supervisor's six keep-alive messages say one thing six times: the
+  // last three are shown, short.
+  assert.equal(shown.supervisorMessagesInTheRead, 6);
+  assert.equal(shown.supervisorMessagesNearTheEnd.length, 3);
+  for (const message of shown.supervisorMessagesNearTheEnd) assert.ok(message.text.length < 400, `${message.text.length} characters`);
+  // The recent conversation is still there, and counted against the whole.
+  const recent = shown.recent;
+  assert.ok(recent.messages.length >= 4, `${recent.messages.length} recent messages are shown`);
+  assert.equal(recent.messages.length + recent.olderMessagesNotShown, messages.length);
+  assert.deepEqual(recent.messages.at(-1), { from: "agent", at: ago(7 * DAY), text: "[shown above under agentLastRealMessage]" });
+  // It does not print the Supervisor's messages a second time.
+  assert.deepEqual(recent.messages.slice(-4, -1).map((message) => message.text), Array(3).fill("[shown above under supervisorMessagesNearTheEnd]"));
+  assert.equal(recent.messages.filter((message) => message.text.includes("Continue with the next safe step.")).length, recent.messages.length - 4, "an earlier keep-alive, not shown above, is shown here");
+  // The room the fitting step left over was spent on it.
+  assert.ok(STALL_BUNDLE_CHARS - size < 1_500, `${STALL_BUNDLE_CHARS - size} characters of the bound are unused`);
+});
+
 test("a bundle says when the search for the owner's messages stopped at the read budget, which is not the same as finding none", async (t) => {
   const dir = tmp(t);
   const file = path.join(dir, "deep.jsonl");
@@ -655,24 +689,31 @@ test("a bundle's pull request names each field for what it holds and carries the
   assert.deepEqual([settled.state, settled.mergedAt, settled.mayHaveChangedSinceRead], ["MERGED", ago(6 * DAY), undefined]);
 });
 
-test("a pull request is tied to a session only when it was opened from the session's branch in the session's own repository: a branch of the same name in another repository ties nothing", async (t) => {
+test("a pull request is tied to a session only when it was opened from the session's working branch in the session's own repository: a branch of the same name in another repository ties nothing, and neither does a trunk's name", async (t) => {
   const dir = tmp(t);
   const file = writeCodex(dir, "branch", [user(ago(4 * DAY), "Get the export merged."), agent(ago(3 * DAY), "Blocked on: an approving review.")]);
-  const state = { lastPrReads: { "acme/app#42": { ref: "acme/app#42", state: "MERGED", headRef: "main", mergedAt: ago(DAY), readAt: ago(HOUR) } } };
-  const tied = async (session) => {
+  const tied = async (session, headRef = "fix/export") => {
+    const state = { lastPrReads: { "acme/app#42": { ref: "acme/app#42", state: "MERGED", headRef, mergedAt: ago(DAY), readAt: ago(HOUR) } } };
     const row = { key: "codex:branch", kind: "codex", title: "Export", state: "idle-no-pr", pr: { ref: "acme/app#42", state: "MERGED" }, meta: { file }, ...session };
     return (await buildStallEvidence(row, { now: NOW, reader: readerFor(t, dir), state, snapshot: { threads: [row] } })).pullRequest.openedFromThisSessionsBranch;
   };
-  assert.equal(await tied({ repo: "acme/app", branch: "main" }), true);
-  assert.equal(await tied({ repo: "Acme/App", branch: "main" }), true, "a repository's name is the same in any letter case");
-  // Every repository has a branch called main.
-  assert.equal(await tied({ repo: "acme/tools", branch: "main" }), false);
-  assert.equal(await tied({ repo: "acme/app", branch: "fix/export" }), false);
+  assert.equal(await tied({ repo: "acme/app", branch: "fix/export" }), true);
+  assert.equal(await tied({ repo: "Acme/App", branch: "fix/export" }), true, "a repository's name is the same in any letter case");
+  // A branch of the same name in another repository is other work.
+  assert.equal(await tied({ repo: "acme/tools", branch: "fix/export" }), false);
+  assert.equal(await tied({ repo: "acme/app", branch: "fix/other" }), false);
   // With no repository on record for the session, a matching branch name
   // proves nothing either way; a different one still shows it is other work.
-  assert.equal(await tied({ repo: null, branch: "main" }), null);
-  assert.equal(await tied({ repo: null, branch: "fix/export" }), false);
+  assert.equal(await tied({ repo: null, branch: "fix/export" }), null);
+  assert.equal(await tied({ repo: null, branch: "fix/other" }), false);
   assert.equal(await tied({ repo: "acme/app", branch: null }), null);
+  // Every repository has a main, and a session sits on it before it
+  // branches: a pull request whose head is a trunk (one from a fork, one
+  // for a release) is tied to no session by that name, even in the same
+  // repository, which for some sessions is taken from the pull request.
+  for (const trunk of ["main", "master", "develop", "staging"]) assert.equal(await tied({ repo: "acme/app", branch: trunk }, trunk), null, trunk);
+  assert.equal(await tied({ repo: "acme/tools", branch: "main" }, "main"), false);
+  assert.equal(await tied({ repo: "acme/app", branch: "fix/export" }, "main"), false);
 });
 
 // ---------- reach ----------

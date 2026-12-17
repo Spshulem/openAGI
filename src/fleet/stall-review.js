@@ -799,6 +799,11 @@ const notReadWhy = (failure) => NOT_READ_WHY.find(([pattern]) => pattern.test(fa
 // What is said beside a "finished" or "replaced" verdict no record backs.
 const JUDGMENT_ALONE = "No record the Supervisor itself read backs this verdict. It is the review's judgment alone.";
 
+// What is said beside a verdict a record did back, once the session's
+// evidence has changed: the record was read with the earlier evidence, and
+// a new request or a later message may have undone what it showed.
+const CONFIRMED_BEFORE_THE_CHANGE = "A record backed this verdict when the session was read, and the session's evidence has changed since. Nothing confirms it as the session stands now.";
+
 // The record behind a confirmed verdict, in words, written by code: the
 // facts as the Supervisor's records hold them and nothing a session or a
 // model wrote (no title, no quoted text), not a statement that the review
@@ -826,7 +831,11 @@ function recordInWords(record) {
 export function stallReviewView(review, { ofTheWholeChat = false, gaveUp = null } = {}) {
   if (!review) return null;
   const claims = review.verdict === "finished" || review.verdict === "replaced";
-  const confirmed = claims ? review.confirmed === true : null;
+  // A record confirms a verdict about the evidence it was read with. When
+  // that evidence has changed, the verdict is shown as not confirmed until
+  // the session is read again.
+  const outdated = claims && review.confirmed === true && Boolean(review.changedAt);
+  const confirmed = claims ? review.confirmed === true && !outdated : null;
   const fields = Object.fromEntries(STALL_TEXT_FIELDS.filter((name) => review[name]).map((name) => [name, review[name]]));
   return {
     preface: STALL_READING_PREFACE,
@@ -834,7 +843,7 @@ export function stallReviewView(review, { ofTheWholeChat = false, gaveUp = null 
     inWords: `${VERDICT_WORDS[review.verdict]}${confirmed === false ? " (not confirmed)" : ""}`,
     ...(claims ? { confirmed } : {}),
     ...(confirmed ? { onRecord: recordInWords(review.record) } : {}),
-    ...(confirmed === false ? { notConfirmed: [JUDGMENT_ALONE, review.whyNotConfirmed].filter(Boolean).join(" ") } : {}),
+    ...(confirmed === false ? { notConfirmed: outdated ? CONFIRMED_BEFORE_THE_CHANGE : [JUDGMENT_ALONE, review.whyNotConfirmed].filter(Boolean).join(" ") } : {}),
     ...fields,
     ...(fields.nextStep ? { nextStepNote: "Stored for the owner. Nothing was sent to the agent." } : {}),
     line: review[LINE_FIELD[review.verdict]] ?? review.stands ?? review.reason ?? null,

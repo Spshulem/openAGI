@@ -1072,16 +1072,26 @@ function namedPullRequests(texts, row, context) {
   };
 }
 
+// The names a repository's trunk goes by. A session sits on one before it
+// branches, and a pull request from a fork or for a release has one as its
+// head, so two of these matching says nothing about whose work it is.
+const TRUNK_BRANCH_NAMES = new Set(["main", "master", "HEAD", "develop", "staging"]);
+
 // Whether a record ties a pull request to a session's own work: it was
 // opened from the branch the session is on (`headBranch`), in the session's
 // own repository. A branch name alone ties nothing: "main" is a branch of
-// every repository. Null when a branch is not on record, or when the names
-// match and the session's repository is not on record.
+// every repository. Null when a branch is not on record, when the names
+// match and the session's repository is not on record, or when the name
+// they share is a trunk's: for some sessions the repository on record is
+// taken from the pull request itself, so only a working branch's name
+// tells one session's pull request from another's.
 function openedFromOwnBranch(row, pr, headBranch) {
   if (!headBranch || !row.branch) return null;
   if (headBranch !== row.branch) return false;
   const repo = parsePrRef(pr.ref)?.repo ?? null;
-  return repo && row.repo ? sameRef(repo) === sameRef(row.repo) : null;
+  if (!repo || !row.repo) return null;
+  if (sameRef(repo) !== sameRef(row.repo)) return false;
+  return TRUNK_BRANCH_NAMES.has(headBranch) ? null : true;
 }
 
 // The pull request the Supervisor attached to the session, with each field
@@ -1586,19 +1596,30 @@ function triedShown(tried, tight) {
 const stretchLabel = ({ at, text, ...label }) => label;
 
 // What a bundle may spend on each part, from roomy to tight. The recent
-// stretch gives way first, then the replies and the quoted messages, then
-// the Supervisor's record and the related sessions. The agent's last real
+// stretch shortens first. Before it is left out altogether, the parts that
+// say least about the session give way (`side`): the Supervisor's own
+// messages near the end, which repeat one another, and the related
+// sessions past the first three. Then the replies and the quoted messages
+// shorten, then the Supervisor's record (`tight`). The agent's last real
 // message is shown whole in every step; only when nothing else is left to
 // shorten does it lose its start, never its middle.
 const BUNDLE_STEPS = Object.freeze([
-  { stretch: 8_000, perMessage: 2_000, wish: 1_500, reply: 1_800, quoted: 3, tight: 0 },
-  { stretch: 5_000, perMessage: 1_500, wish: 1_200, reply: 1_400, quoted: 3, tight: 0 },
-  { stretch: 2_500, perMessage: 1_000, wish: 1_000, reply: 1_000, quoted: 3, tight: 0 },
-  { stretch: 0, perMessage: 600, wish: 800, reply: 700, quoted: 3, tight: 0 },
-  { stretch: 0, perMessage: 300, wish: 500, reply: 400, quoted: 2, tight: 1 },
-  { stretch: 0, perMessage: 300, wish: 300, reply: 200, quoted: 1, tight: 1 },
-  { stretch: 0, perMessage: 300, wish: 300, reply: 200, quoted: 1, tight: 2 }
+  { stretch: 8_000, perMessage: 2_000, wish: 1_500, reply: 1_800, quoted: 3, side: 0, tight: 0 },
+  { stretch: 5_000, perMessage: 1_500, wish: 1_200, reply: 1_400, quoted: 3, side: 0, tight: 0 },
+  { stretch: 5_000, perMessage: 1_500, wish: 1_200, reply: 1_400, quoted: 3, side: 1, tight: 0 },
+  { stretch: 2_500, perMessage: 1_000, wish: 1_000, reply: 1_000, quoted: 3, side: 1, tight: 0 },
+  { stretch: 0, perMessage: 600, wish: 800, reply: 700, quoted: 3, side: 1, tight: 0 },
+  { stretch: 0, perMessage: 300, wish: 500, reply: 400, quoted: 2, side: 1, tight: 1 },
+  { stretch: 0, perMessage: 300, wish: 300, reply: 200, quoted: 1, side: 1, tight: 1 },
+  { stretch: 0, perMessage: 300, wish: 300, reply: 200, quoted: 1, side: 1, tight: 2 }
 ]);
+
+// The steps are coarse, so the one that fits can leave room unused. Room
+// worth having goes back to the recent stretch, the part that gave way
+// first: these shares of it are tried, largest first (a stretch of n
+// characters of text takes more than n in the bundle, for its labels).
+const STRETCH_REFILL_WORTH = 600;
+const STRETCH_REFILL_SHARES = Object.freeze([0.85, 0.6, 0.35]);
 
 // The last resort for a bundle that is still over its bound: its longest
 // texts lose their middle, each with a mark, a little more each round. The
@@ -1655,8 +1676,12 @@ export async function buildStallEvidence(row, context = {}) {
     const quotedUnproven = facts.available ? facts.unproven.slice(-step.quoted) : [];
     const lastReal = facts.available ? facts.agent.lastReal : null;
     const quote = (message) => quotedMessage(message, step, reader, unit.key, lastReal);
+    // The Supervisor's own messages near the end: fewer and shorter once
+    // the bundle is short of room, for they repeat one another.
+    const supervisorShown = facts.available ? facts.supervisor.nearEnd.slice(step.side ? -3 : -6) : [];
     // A message quoted above is not printed again in the recent stretch.
     const shownAbove = new Map([
+      ...supervisorShown.map((message) => [message.id, "under supervisorMessagesNearTheEnd"]),
       ...(facts.available && facts.first ? [[facts.first.id, "under firstMessage"]] : []),
       ...quotedUnproven.map((message) => [message.id, "under unprovenUserSideMessages"]),
       ...quotedOwner.map((message) => [message.id, "under ownersWords"]),
@@ -1721,7 +1746,7 @@ export async function buildStallEvidence(row, context = {}) {
           lastLine: cut(facts.agent.errorsAfter.last.text, 600)
         } : null,
         lastTurnStopped: facts.lastStop,
-        supervisorMessagesNearTheEnd: facts.supervisor.nearEnd.slice(step.tight ? -3 : -6).map((message) => shownMessage(message, step.tight ? 300 : 700, { detail: false })),
+        supervisorMessagesNearTheEnd: supervisorShown.map((message) => shownMessage(message, step.side ? 300 : 700, { detail: false })),
         supervisorMessagesInTheRead: facts.supervisor.countInRead,
         clocks,
         recent: {
@@ -1737,7 +1762,7 @@ export async function buildStallEvidence(row, context = {}) {
       pullRequestsNamedInTheConversation: named,
       supervisorAlreadyTried: triedShown(tried, step.tight),
       reach,
-      relatedSessions: step.tight ? { sessions: related.sessions.slice(0, 3), notShown: related.notShown + Math.max(0, related.sessions.length - 3) } : related
+      relatedSessions: step.side ? { sessions: related.sessions.slice(0, 3), notShown: related.notShown + Math.max(0, related.sessions.length - 3) } : related
     };
   };
 
@@ -1772,7 +1797,17 @@ export async function buildStallEvidence(row, context = {}) {
   let bundle = null;
   for (const step of BUNDLE_STEPS) {
     bundle = finish(assemble(step, wholeReport));
-    if (JSON.stringify(bundle).length <= maxChars) return bundle;
+    const spare = maxChars - JSON.stringify(bundle).length;
+    if (spare < 0) continue;
+    // The roomiest step needs no more, and neither does a stretch that
+    // already shows every message there is (or a session with none read).
+    const leftOut = bundle.transcript?.recent?.olderMessagesNotShown ?? 0;
+    if (step === BUNDLE_STEPS[0] || !leftOut || spare < STRETCH_REFILL_WORTH) return bundle;
+    for (const share of STRETCH_REFILL_SHARES) {
+      const fuller = finish(assemble({ ...step, stretch: step.stretch + Math.floor(spare * share) }, wholeReport));
+      if (JSON.stringify(fuller).length <= maxChars) return fuller;
+    }
+    return bundle;
   }
   // Everything else is as short as it gets: the last report gives up its
   // start, by as much as the bundle is over.
