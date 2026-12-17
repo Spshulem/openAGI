@@ -53,7 +53,7 @@ function textOf(content) {
     .map((part) => part.text).join("\n");
 }
 
-function questionText(input) {
+export function questionText(input) {
   const questions = Array.isArray(input?.questions) ? input.questions : [];
   return questions.filter((q) => q && typeof (q.question ?? q.title) === "string").map((q) => [q.question ?? q.title,
     ...(Array.isArray(q.options) ? q.options : []).map((o) => typeof o === "string" ? o : o?.label)
@@ -66,7 +66,7 @@ function claudeQuestionText(content) {
     .map((block) => questionText(block.input)).filter(Boolean).join("\n\n");
 }
 
-function claudeAssistantText(content) {
+export function claudeAssistantText(content) {
   const blocks = Array.isArray(content) ? content : [];
   // Only a reply sent to a session socket is owner-visible. Other tool
   // inputs, including messages to subagents, stay out of the conversation.
@@ -485,7 +485,7 @@ function collectThreadAliases(thread) {
   return parsed;
 }
 
-function findLinkedTranscript(thread, config) {
+export function findLinkedTranscript(thread, config) {
   const home = config?.paths?.home || os.homedir();
   const aliases = collectThreadAliases(thread);
   const cwd = typeof thread?.meta?.paseoCwd === "string" ? thread.meta.paseoCwd.trim() : "";

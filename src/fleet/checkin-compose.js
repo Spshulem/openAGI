@@ -129,7 +129,7 @@ export function isSupervisorCheckinJob(job) {
 const SUPERVISOR_MESSAGE_RE = /^\s*(?:\[openagi supervisor\]|openagi supervisor:|DECISION CONTEXT REQUEST)/i;
 
 // A long text with its middle left out and said so, never a silent cut.
-function middleOmitted(text, max) {
+export function middleOmitted(text, max) {
   if (text.length <= max) return { text, omitted: 0 };
   const head = Math.floor(max * 0.6);
   const tail = max - head;
@@ -137,9 +137,21 @@ function middleOmitted(text, max) {
   return { text: `${text.slice(0, head)}\n[… ${omitted.toLocaleString("en-US")} characters left out here …]\n${text.slice(-tail)}`, omitted };
 }
 
+// Who a check-in transcript message is from. In a coding chat the
+// Supervisor's own nudges arrive as user messages.
+function checkinLabel(message, text) {
+  return {
+    role: message.role === "supervisor" || (message.role === "user" && SUPERVISOR_MESSAGE_RE.test(text)) ? "supervisor"
+      : message.role === "user" ? "owner" : "agent"
+  };
+}
+
 // Whole messages, newest first, until the cap: a message is never cut unless
 // it alone is over the cap, and then its middle is left out and marked.
-function recentTranscript(messages, max) {
+// `labelOf` gives the fields that say who a message is from; the
+// stalled-session evidence passes its own, which reads authorship from the
+// raw transcript.
+export function recentTranscript(messages, max, labelOf = checkinLabel) {
   const kept = [];
   let used = 0;
   let index = messages.length - 1;
@@ -147,24 +159,24 @@ function recentTranscript(messages, max) {
     const message = messages[index];
     const text = String(message?.text ?? "").trim();
     if (!text) continue;
-    // In a coding chat the Supervisor's own nudges arrive as user messages.
-    const role = message.role === "supervisor" || (message.role === "user" && SUPERVISOR_MESSAGE_RE.test(text)) ? "supervisor"
-      : message.role === "user" ? "owner" : "agent";
+    const label = labelOf(message, text);
     if (used + text.length > max) {
       if (kept.length) break;
       const cut = middleOmitted(text, max);
-      kept.unshift({ role, at: message.at ?? null, text: cut.text, middleLeftOut: true });
+      kept.unshift({ ...label, at: message.at ?? null, text: cut.text, middleLeftOut: true });
       index -= 1;
       break;
     }
-    kept.unshift({ role, at: message.at ?? null, text });
+    kept.unshift({ ...label, at: message.at ?? null, text });
     used += text.length;
   }
   const omittedOlder = messages.slice(0, Math.max(0, index + 1)).filter((m) => String(m?.text ?? "").trim()).length;
   return { messages: kept, omittedOlder };
 }
 
-function redactDeep(value) {
+// Every string in a value, however deep, through the product's secret
+// redaction.
+export function redactDeep(value) {
   if (typeof value === "string") return redactSecrets(value);
   if (Array.isArray(value)) return value.map(redactDeep);
   if (value && typeof value === "object") return Object.fromEntries(Object.entries(value).map(([key, entry]) => [key, redactDeep(entry)]));
