@@ -537,9 +537,23 @@ on; the same outreach item updates in place. The supervisor's own questions
   for the next review.
 - At most a quarter of a batch (3 at least) closes per review; the rest wait
   for the next one. A close needs a reason.
-- A closed question stays closed while the same ask repeats, for up to 6
-  hours. Then the same ask is a new question, reviewed again before it pings.
-  A changed ask is a new question.
+- A closed question stays closed while the same ask repeats. An agent's own
+  question comes back only when something changes: the agent posts a newer
+  message, the PR it was about gets a new commit, or you reopen it. No clock
+  brings it back, and the same holds for one nobody answered in its day
+  (owner decision 2026-12-17). Time the service was not running, or the
+  host slept for more than 10 minutes, does not count toward that day: the
+  expiry shown moves out by that much, and the card itself does not change.
+  One a rule closed because its PR merged or closed stays closed the same
+  way (the rule says so on the close); any other rule's close, and a mute,
+  still return the ask when the rule's condition or the mute ends. A close
+  made while the PR could not be read is reviewed once more when it reads,
+  and so is a review's close that cites a PR merged before the agent asked;
+  the close of that second look stands. A Codex question
+  card is asked once, not again after a day. The supervisor's own questions
+  (ready, stuck, limits) stay closed for up to 6 hours; then the same ask is
+  a new question, reviewed again before it pings. A changed ask is a new
+  question.
 - If the model fails, questions go out as before. With the default timeouts,
   the Codex attempt can take 3 minutes and the Claude fallback another 6 minutes
   (about 9 minutes total, plus process termination grace), and the
@@ -548,6 +562,10 @@ on; the same outreach item updates in place. The supervisor's own questions
   **Needs you** lists every close asked in the last day, one per ask, with
   category, reason and time; **Reopen** brings one back as
   the same item and pins it, so the review keeps it until its ask changes.
+  An agent's question nobody answered in its day is listed there too
+  (**No answer**), for as long as its session still asks it: Reopen gives it
+  a new day. Agent questions on that list are never cut; the supervisor's
+  own cleared cards show the newest 25.
   An open question shows the review's reason under it. API:
   `POST /fleet/api/questions/<id>` with `{ "reopen": true }`.
 - It runs in every mode. It only edits the supervisor's own list; it never

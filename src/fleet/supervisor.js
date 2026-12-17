@@ -33,7 +33,7 @@ import { BUNDLED_PLAYBOOKS_DIR, loadOwnerNotes, loadPlaybooks, renderTemplate, u
 import { agentAskKey, asksToMergePr, chooseRoute, classifyDeliveryFailure, decideInfra, decideThread, dedupeDecisions, deliveryFailureLabel, infraHealth, ownerActiveUntil, ownerDrivenUntil, ownerLabel, repeatsLastSend, sharedBlocker } from "./policy.js";
 import { REVIEW_MAX_QUESTIONS, createReviewRunner, questionPrRefs, reviewContext, reviewFingerprint, reviewQuestions } from "./review.js";
 import { StorageManager } from "./storage.js";
-import { FleetStore, answerActorForInitiator, formatSnoozeEnd, isQuestionSnoozed, questionLinksOf, snoozeUntilFor } from "./store.js";
+import { FleetStore, answerActorForInitiator, clearedShown, formatSnoozeEnd, isQuestionSnoozed, questionLinksOf, snoozeUntilFor } from "./store.js";
 import { SuggestionManager, createDiagnoseModels, diagnoseDue, runDiagnosis } from "./suggestions.js";
 import { localDay } from "./diagnose.js";
 import { buildCatchUpSummary, summaryCards, buildOwnerDecision, buildSupervisorDeck, computeBlockingImpact, deriveActorLabel, deriveBoardLabels, deriveCardProject, deriveSubchannel, extractExplicitQuestionPrRef, hasConflictingNamedRepoPr, isReviewerWork, needsOwnerDecision, noticeHoldScope, ownerInterruptionTier, prOnlyInRecoveryContext, resolveCanonicalCardProject } from "./cards.js";
@@ -151,6 +151,8 @@ const MAX_NEW_BRANCH_LOOKUPS = 48;
 const BRANCH_LOOKUP_CONCURRENCY = 6;
 const BRANCH_LOOKUP_TTL_MS = 30 * MIN;
 const START_DELAY_MS = 5_000;
+// How often the running service tells its store so (FleetStore.markRunning).
+const RUNNING_MARK_MS = 60_000;
 const AUTO_TRACK_OWNER_REQUEST_RE = /\b(?:fix|build|create|implement|add|remove|delete|deploy|ship|merge|send|tell|nudge|ping|rewrite|push|upload|record|submit|publish|install|start|run|update|verify|audit|investigate|check|review|make\s+sure|get\s+(?:this|it)|keep\s+(?:on|this)|follow\s+up|finish|complete)\b/i;
 const AUTO_TRACK_STATUS_ONLY_RE = /^(?:what(?:'s| is| happened)|why\b|how(?:'s| is)|where\b|when\b|is\b|are\b|did\b|do\b|does\b|can\s+you\s+explain|any\s+update|status\b|quick\s+question|what\s+do\s+you\s+need)/i;
 const AUTO_TRACK_STOP_WORDS = new Set(["this", "that", "with", "from", "have", "what", "when", "where", "which", "about", "please", "make", "sure", "into", "your", "them", "they", "their", "there", "here", "then", "than", "just", "also", "need", "needs", "want", "check", "update", "status", "still", "should", "would", "could", "after", "before", "being", "been", "were", "will", "does", "doing", "done", "over", "only", "some", "more", "most", "very", "like", "know", "found", "find", "session", "sessions", "agent", "agents", "thread", "threads", "work", "working", "thing", "things", "stuff", "right", "going", "already", "actually", "really", "maybe", "looks", "look", "show", "showing", "tell", "told", "asked", "asking", "give", "getting", "project", "projects", "issue", "issues", "change", "changes", "build", "today", "yesterday", "message", "messages", "chat", "chats", "reply", "open", "closed", "active", "latest", "current", "earlier", "request", "quick", "concrete", "progress", "retry", "follow", "through", "regarding"]);
@@ -185,6 +187,9 @@ const TRUNK_BRANCHES = new Set(["main", "master", "HEAD", "develop", "staging"])
 const INFRA_KINDS = ["bb3", "lb"];
 const BLOCKED_STATES = new Set(["infra-blocked", "waiting-ci"]);
 const SETTLED_PR_STATES = new Set(["MERGED", "CLOSED"]);
+// How a rule tells the store that its close is final: the question's PR
+// merged or closed, which no later scan can undo (FleetStore.resolveQuestion).
+const PR_CLOSED = Object.freeze({ final: true });
 // A thread naming several PRs is read for this many of its newest, and the
 // newest open one is its PR (a merged one never reopens, so it is kept).
 const MAX_PR_CANDIDATES = 4;
@@ -640,7 +645,16 @@ function isPrMergeOrApprovalQuestion(question) {
   return Boolean(question.prRef) && PR_APPROVAL_QUESTION_RE.test(text);
 }
 
-export function settledAsk(question, { thread = null, pr = null, prMissing = false, threadGone = false, muted = false, notReady = null, now = null, retriesExhausted = false } = {}) {
+export function settledAsk(question, seen = {}) {
+  return askSettlement(question, seen)?.reason ?? null;
+}
+
+// settledAsk's reason with how the store is to close on it: final when the
+// reason is the ask's PR having merged or closed (PR_CLOSED), which no later
+// scan can undo. Every other reason is a condition that can come back.
+function askSettlement(question, { thread = null, pr = null, prMissing = false, threadGone = false, muted = false, notReady = null, now = null, retriesExhausted = false } = {}) {
+  const settled = (reason) => ({ reason });
+  const prClosed = (reason) => ({ reason, how: PR_CLOSED });
   const effectiveAskedAt = Date.parse(
     question.agentAskedAt
     ?? thread?.lastAgentAt
@@ -650,12 +664,12 @@ export function settledAsk(question, { thread = null, pr = null, prMissing = fal
     ?? ""
   );
   const askedAt = Number.isFinite(effectiveAskedAt) ? effectiveAskedAt : Date.parse(question.createdAt ?? "");
-  if (question.kind === "ready" && prMissing) return "PR not found";
+  if (question.kind === "ready" && prMissing) return settled("PR not found");
   if (question.kind === "ready" && pr?.state === "OPEN" && pr.stackParent && !hasFollowupChoice(question)) {
-    return `Waiting for parent PR ${pr.stackParent}`;
+    return settled(`Waiting for parent PR ${pr.stackParent}`);
   }
   if (question.kind === "ready" && pr?.state === "OPEN" && pr.defaultBranch && pr.baseRef !== pr.defaultBranch && !hasFollowupChoice(question)) {
-    return "Verify non-default target branch before requesting a merge";
+    return settled("Verify non-default target branch before requesting a merge");
   }
   if (pr && SETTLED_PR_STATES.has(pr.state) && !hasFollowupChoice(question)) {
     // An ask made after the merge (a release, QA on it) is not about it —
@@ -666,15 +680,15 @@ export function settledAsk(question, { thread = null, pr = null, prMissing = fal
     const prNum = parsePrRef(pr.ref)?.number;
     if (isGoalGateQuestion(question)) {
       if (isNonDeployGoalGate(question)) {
-        return `${prNum ? `#${prNum}` : "PR"} ${pr.state === "MERGED" ? "merged" : "closed"}`;
+        return prClosed(`${prNum ? `#${prNum}` : "PR"} ${pr.state === "MERGED" ? "merged" : "closed"}`);
       }
       if (isDeployApprovalGoalGate(question)) {
-        if (pr.state === "CLOSED") return `${prNum ? `#${prNum}` : "PR"} closed`;
+        if (pr.state === "CLOSED") return prClosed(`${prNum ? `#${prNum}` : "PR"} closed`);
         if (pr.state === "MERGED") {
-          if (isNonDeployPrTitle(pr.title)) return `${prNum ? `#${prNum}` : "PR"} merged (non-deploy PR)`;
+          if (isNonDeployPrTitle(pr.title)) return prClosed(`${prNum ? `#${prNum}` : "PR"} merged (non-deploy PR)`);
           const replyText = thread?.lastAgentFull || thread?.lastAgentText || question.askContext || "";
           if (replyText && isExternallyMergedCompleteWithoutDeployAsk(replyText)) {
-            return `${prNum ? `#${prNum}` : "PR"} complete and merged externally`;
+            return prClosed(`${prNum ? `#${prNum}` : "PR"} complete and merged externally`);
           }
         }
       }
@@ -691,47 +705,47 @@ export function settledAsk(question, { thread = null, pr = null, prMissing = fal
       || !Number.isFinite(settledAt)
       || !Number.isFinite(askedAt)
       || settledAt >= askedAt;
-    if (after) return `${prNum ? `#${prNum}` : "PR"} ${pr.state === "MERGED" ? "merged" : "closed"}`;
+    if (after) return prClosed(`${prNum ? `#${prNum}` : "PR"} ${pr.state === "MERGED" ? "merged" : "closed"}`);
   }
   if (question.kind === "session-error") {
-    if (muted) return "muted by owner";
-    if (threadGone) return `thread ${thread?.excluded ?? "left the scan"}`;
+    if (muted) return settled("muted by owner");
+    if (threadGone) return settled(`thread ${thread?.excluded ?? "left the scan"}`);
     if (thread) {
       const healthy = thread.agentStatus !== "error" && !thread.error && thread.meta?.attentionReason !== "error";
       const errorAt = Date.parse(question.agentAskedAt ?? question.contextSnapshot?.lastAgentAt ?? question.createdAt ?? "");
       const spokeAt = Date.parse(agentReply(thread).at ?? thread.lastAgentAt ?? "");
       if (healthy && Number.isFinite(spokeAt) && Number.isFinite(errorAt) && spokeAt > errorAt) {
-        return "session recovered: newer healthy reply";
+        return settled("session recovered: newer healthy reply");
       }
       if (healthy && thread.agentStatus === "running") {
         const ownerAt = Date.parse(thread.lastUserAt ?? "");
         if (Number.isFinite(ownerAt) && Number.isFinite(errorAt) && ownerAt > errorAt) {
-          return "session recovered: running after follow-up";
+          return settled("session recovered: running after follow-up");
         }
       }
     }
     return null;
   }
-  if (pr?.state === "OPEN" && question.askedHead && pr.headOid && pr.headOid !== question.askedHead) return `PR head moved past ${String(question.askedHead).slice(0, 10)}`;
+  if (pr?.state === "OPEN" && question.askedHead && pr.headOid && pr.headOid !== question.askedHead) return settled(`PR head moved past ${String(question.askedHead).slice(0, 10)}`);
   if ((question.kind === "ready" || isPrMergeOrApprovalQuestion(question)) && notReady) {
     if (!(retriesExhausted && question.kind === "agent-ask" && question.mergeAsk === true)) {
-      return `PR no longer ready: ${notReady}`;
+      return settled(`PR no longer ready: ${notReady}`);
     }
   }
   if (question.kind !== "agent-ask") return null;
-  if (muted) return "muted by owner";
+  if (muted) return settled("muted by owner");
   // A multi-question ask the owner has started answering stays open until
   // every question is delivered: the agent's reply to some answers is not
   // the agent moving on from the rest.
   const itemAnswers = question.meta?.itemAnswers;
   if (itemAnswers && typeof itemAnswers === "object" && Object.keys(itemAnswers).length > 0) return null;
-  if (threadGone) return `thread ${thread?.excluded ?? "left the scan"}`;
+  if (threadGone) return settled(`thread ${thread?.excluded ?? "left the scan"}`);
   const spokeAt = Date.parse(agentReply(thread).at ?? "");
-  if (!question.mergeAsk && thread && Number.isFinite(spokeAt) && Number.isFinite(askedAt) && spokeAt > askedAt) return "agent moved on: no longer asks";
+  if (!question.mergeAsk && thread && Number.isFinite(spokeAt) && Number.isFinite(askedAt) && spokeAt > askedAt) return settled("agent moved on: no longer asks");
   const ownerAt = Date.parse(thread?.lastUserAt ?? "");
   const ownerDirect = Boolean(thread && !String(thread.lastUserText ?? "").startsWith(SUPERVISOR_PREFIX));
   if (!question.mergeAsk && ownerDirect && Number.isFinite(ownerAt) && Number.isFinite(askedAt) && ownerAt > askedAt && thread.agentStatus === "running") {
-    return "owner followed up: agent is working";
+    return settled("owner followed up: agent is working");
   }
   return null;
 }
@@ -1925,8 +1939,8 @@ export class FleetSupervisor {
       store.migrateJudgeAskKeys(agentAskKey);
       this._store = store;
       const origResolveQuestion = store.resolveQuestion.bind(store);
-      store.resolveQuestion = (id, reason = null) => {
-        const resolved = origResolveQuestion(id, reason);
+      store.resolveQuestion = (id, reason = null, how = undefined) => {
+        const resolved = origResolveQuestion(id, reason, how);
         if (resolved) this.emitFleet("requests-updated");
         return resolved;
       };
@@ -2307,7 +2321,7 @@ export class FleetSupervisor {
         const prInfo = this.resolveKnownPrForQuestion(question, known, inferredRef);
         const number = parsePrRef(prInfo.ref ?? inferredRef ?? question.prRef)?.number;
         if (isNonDeployGoalGate(question) && (prInfo.state === "MERGED" || prInfo.state === "CLOSED")) {
-          this.store.resolveQuestion(question.id, `${number ? `#${number}` : "PR"} ${prInfo.state.toLowerCase()}`);
+          this.store.resolveQuestion(question.id, `${number ? `#${number}` : "PR"} ${prInfo.state.toLowerCase()}`, PR_CLOSED);
           this.resolveOutreach(question, "resolved", "dismissed");
           continue;
         }
@@ -2319,17 +2333,19 @@ export class FleetSupervisor {
             continue;
           }
           if (prInfo.state === "CLOSED") {
-            this.store.resolveQuestion(question.id, `${number ? `#${number}` : "PR"} closed`);
+            this.store.resolveQuestion(question.id, `${number ? `#${number}` : "PR"} closed`, PR_CLOSED);
             this.resolveOutreach(question, "resolved", "dismissed");
             continue;
           }
           if (prInfo.state === "MERGED" && isNonDeployPrTitle(prInfo.title)) {
-            this.store.resolveQuestion(question.id, `${number ? `#${number}` : "PR"} merged (non-deploy PR)`);
+            this.store.resolveQuestion(question.id, `${number ? `#${number}` : "PR"} merged (non-deploy PR)`, PR_CLOSED);
             this.resolveOutreach(question, "resolved", "dismissed");
             continue;
           }
           if (prInfo.state !== "OPEN" && replyText && isExternallyMergedCompleteWithoutDeployAsk(replyText)) {
-            this.store.resolveQuestion(question.id, `${number ? `#${number}` : "PR"} complete and merged externally`);
+            // Final only on a read of the PR: with none, the merge is the
+            // agent's word, and a later read may still show the PR open.
+            this.store.resolveQuestion(question.id, `${number ? `#${number}` : "PR"} complete and merged externally`, SETTLED_PR_STATES.has(prInfo.state) ? PR_CLOSED : undefined);
             this.resolveOutreach(question, "resolved", "dismissed");
             continue;
           }
@@ -2339,7 +2355,7 @@ export class FleetSupervisor {
       if (!entry) continue;
       // The same wording as settledAsk ("#7 merged").
       const number = parsePrRef(inferredRef ?? question.prRef)?.number;
-      this.store.resolveQuestion(question.id, `${number ? `#${number}` : "PR"} merged`);
+      this.store.resolveQuestion(question.id, `${number ? `#${number}` : "PR"} merged`, PR_CLOSED);
       this.resolveOutreach(question, "resolved", "dismissed");
     }
   }
@@ -4031,6 +4047,11 @@ export class FleetSupervisor {
     this.timer.unref?.();
     this.kickTimer = setTimeout(() => fire("start"), START_DELAY_MS);
     this.kickTimer.unref?.();
+    // A host that sleeps without a restart stops these marks: the store
+    // reads the gap as time the service was not running.
+    this.store.markRunning();
+    this.runningTimer = setInterval(() => this.store.markRunning(), RUNNING_MARK_MS);
+    this.runningTimer.unref?.();
     if (!(this.config.paseo?.enabled && this.config.paseo.only) && this.config.idleDrain?.enabled && (this.config.delivery ?? "cli") !== "cli") {
       this.idleTimer = setInterval(() => { this.idleCheck().catch(() => { /* next poll */ }); }, this.config.idleDrain.pollMs ?? 15_000);
       this.idleTimer.unref?.();
@@ -4044,10 +4065,15 @@ export class FleetSupervisor {
     this._stallReviewer?.close();
     if (this.timer) clearInterval(this.timer);
     if (this.kickTimer) clearTimeout(this.kickTimer);
+    if (this.runningTimer) {
+      clearInterval(this.runningTimer);
+      this.store.markStopped();
+    }
     if (this.idleTimer) clearInterval(this.idleTimer);
     if (this.queuedOwnerTimer) clearTimeout(this.queuedOwnerTimer);
     this.timer = null;
     this.kickTimer = null;
+    this.runningTimer = null;
     this.idleTimer = null;
     this.queuedOwnerTimer = null;
     this.hookFollowUp = null;
@@ -4293,7 +4319,7 @@ export class FleetSupervisor {
           if (!keepPostMerge) {
             const prNum = parsePrRef(settled.ref)?.number;
             const reason = `${prNum ? `#${prNum}` : "PR"} already ${settled.state.toLowerCase()}`;
-            store.resolveQuestion(q.id, reason);
+            store.resolveQuestion(q.id, reason, PR_CLOSED);
             this.resolveOutreach(q, "resolved", "dismissed");
             reaped.push({ id: q.id, reason });
             continue;
@@ -4484,8 +4510,9 @@ Command preview: ${card.command ?? "(not supplied)"}`,
       // its last run found. The readings themselves are on the rows.
       stallReview: this.stallReviewer.readOut(),
       fixes: store.fixes(),
-      // So the owner can reopen a wrong close (capped and without bulky contextSnapshot).
-      reviewClosed: store.reviewClosed().slice(0, 25).map(({ contextSnapshot: _contextSnapshot, ...rest }) => rest),
+      // So the owner can reopen a wrong close, or an agent question nobody
+      // answered (without the bulky contextSnapshot).
+      reviewClosed: clearedShown(store.reviewClosed(), 25).map(({ contextSnapshot: _contextSnapshot, ...rest }) => rest),
       actions,
       activityEvents,
       suggestions: store.suggestions(),
@@ -5245,9 +5272,9 @@ Command preview: ${card.command ?? "(not supplied)"}`,
     } else if (due.hourly && this.forceMode !== "observe") await this.suggestionManager.refresh();
   }
 
-  // The owner reopens a question the review closed (a wrong call): same
-  // record, and its outreach copy comes back. Pinned, so the review keeps
-  // it until its ask changes.
+  // The owner reopens a question the review closed (a wrong call) or an
+  // agent question nobody answered: same record, and its outreach copy
+  // comes back. Pinned, so the review keeps it until its ask changes.
   reopenReviewed(id) {
     const question = this.store.reopenReviewed(id);
     if (!question) return null;
@@ -13280,11 +13307,11 @@ Command preview: ${card.command ?? "(not supplied)"}`,
       const pr = prRef ? (livePrs.get(prRef) ?? this.lastPrs.get(prRef) ?? null) : null;
       if ((pr && !unreadPrs.has(prRef)) || q.kind === "session-error") {
         const notReady = (pr && !unreadPrs.has(prRef)) ? notReadyBlocker(pr) : null;
-        const prSettledReason = settledAsk(q, { thread, pr: (pr && !unreadPrs.has(prRef)) ? pr : null, notReady, now });
-        if (prSettledReason) {
-          this.store.resolveQuestion(q.id, prSettledReason);
+        const prSettled = askSettlement(q, { thread, pr: (pr && !unreadPrs.has(prRef)) ? pr : null, notReady, now });
+        if (prSettled) {
+          this.store.resolveQuestion(q.id, prSettled.reason, prSettled.how);
           this.resolveOutreach(q, "resolved", "dismissed");
-          closed.push({ id: q.id, reason: prSettledReason });
+          closed.push({ id: q.id, reason: prSettled.reason });
           continue;
         }
       }
@@ -13527,7 +13554,7 @@ Command preview: ${card.command ?? "(not supplied)"}`,
     const cleared = [];
     for (const other of this.openMergeQuestionsFor(prRef, cards)) {
       if (other.id === exceptId) continue;
-      const resolved = this.store.resolveQuestion(other.id, `${prRef} merged (${via})`);
+      const resolved = this.store.resolveQuestion(other.id, `${prRef} merged (${via})`, PR_CLOSED);
       if (resolved) {
         this.resolveOutreach(other, "merged", "acted");
         cleared.push(other.id);
@@ -13783,7 +13810,7 @@ Command preview: ${card.command ?? "(not supplied)"}`,
       });
       let cleared = [];
       if (merged) {
-        this.store.resolveQuestion(target.question.id, outcome.status === "merged" ? `admin merged ${issued.prRef}` : `merged ${issued.prRef}`);
+        this.store.resolveQuestion(target.question.id, outcome.status === "merged" ? `admin merged ${issued.prRef}` : `merged ${issued.prRef}`, PR_CLOSED);
         this.resolveOutreach(target.question, "merged", "acted");
         cleared = this.clearMergedPrCards(issued.prRef, { exceptId: target.question.id, via: "admin merge" });
         this.store.savePreferences(recordPreferenceSignal(this.store.preferences(), {
@@ -14039,7 +14066,7 @@ Command preview: ${card.command ?? "(not supplied)"}`,
           if (markOption) {
             this.store.answerQuestion(question.id, markOption, cardAnswerActor);
           } else {
-            this.store.resolveQuestion(question.id, mergeOutcome.adminMerged ? `admin merged ${prRef}` : `merged ${prRef}`);
+            this.store.resolveQuestion(question.id, mergeOutcome.adminMerged ? `admin merged ${prRef}` : `merged ${prRef}`, PR_CLOSED);
           }
           this.resolveOutreach(question, "merged", "acted");
           // The PR's other cards (a duplicate ask) go too: it is merged.
@@ -18028,7 +18055,7 @@ Command preview: ${card.command ?? "(not supplied)"}`,
         if (autoMergeOut && (autoMergeOut.status === "merged" || autoMergeOut.status === "already_merged")) {
           this._autoAdminMergeCooldown.delete(autoMergeAttemptKey);
           this.recordPrOutcome(autoMergeOut.prRef ?? askPrRef, this.mergeOutcomeRecord(autoMergeOut, autoMergeOut.headRefOid ?? autoExpectedHeadSha), { via: "live-action" });
-          store.resolveQuestion(question.id, `auto admin merged ${askPrRef}`);
+          store.resolveQuestion(question.id, `auto admin merged ${askPrRef}`, PR_CLOSED);
           this.resolveOutreach(question, "merged", "acted");
           this.clearMergedPrCards(autoMergeOut.prRef ?? askPrRef, { exceptId: question.id });
           const { prefs: updatedPrefs } = recordAutonomousSliceAction(store.preferences(), {
@@ -18976,9 +19003,9 @@ Command preview: ${card.command ?? "(not supplied)"}`,
           qLedger
           && (qLedger.attemptsWithoutProgress ?? 0) >= (config.limits.maxNudgesWithoutProgress ?? DEFAULTS.maxNudgesWithoutProgress)
         );
-        const reason = settledAsk(question, { thread: known, pr: prs.get(ref), prMissing, threadGone, muted: decided?.reason === "muted by owner", notReady, now: this.now(), retriesExhausted });
-        if (reason) {
-          store.resolveQuestion(question.id, reason);
+        const settlement = askSettlement(question, { thread: known, pr: prs.get(ref), prMissing, threadGone, muted: decided?.reason === "muted by owner", notReady, now: this.now(), retriesExhausted });
+        if (settlement) {
+          store.resolveQuestion(question.id, settlement.reason, settlement.how);
           this.resolveOutreach(question, "resolved", "dismissed");
         }
         continue;

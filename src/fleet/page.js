@@ -800,8 +800,10 @@ textarea.reply{display:block;width:100%;min-height:76px;margin-top:10px;padding:
   }
 
   // Questions the supervisor's review cleared in the last day (or still
-  // holding back an ask that keeps coming), newest first. Reopen brings one
-  // back and the review keeps it from then on.
+  // holding back an ask that keeps coming), and agent questions nobody
+  // answered in their day, newest first. Reopen brings one back and the
+  // review keeps it from then on: for an agent's question it is the only
+  // way back short of a new message or commit, since no clock returns it.
   function renderReviewed(list, open) {
     var box = $('reviewedList');
     box.replaceChildren();
@@ -815,7 +817,9 @@ textarea.reply{display:block;width:100%;min-height:76px;margin-top:10px;padding:
       var b = button('Reopen', 'btn sm', head, function () { return reopen(q, b); });
       var sub = el('div', 'sub', null, row);
       if (q.reviewCategory) el('span', 'chip dim', CLEARED_LABEL[q.reviewCategory] || q.reviewCategory, sub);
+      if (q.status === 'expired') el('span', 'chip dim', 'No answer', sub);
       if (q.answeredAt) el('span', null, 'cleared ' + ago(q.answeredAt), sub).title = when(q.answeredAt);
+      if (q.status === 'expired' && q.expiredAt) el('span', null, 'expired ' + ago(q.expiredAt), sub).title = when(q.expiredAt);
       if (q.duplicateOf && titles.has(q.duplicateOf)) el('span', null, 'same as: ' + clip(titles.get(q.duplicateOf), 80), sub);
       if (typeof q.reviewReason === 'string' && q.reviewReason) el('p', 'why', clip(q.reviewReason, 200), row);
     });
