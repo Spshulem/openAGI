@@ -22,6 +22,11 @@ const HEARTBEAT_PATTERN = /<heartbeat>|<automation_id>/;
 // their status tables quote other chats' asks.
 const EXEC_SOURCE = "exec";
 const CHAT_CHECKER_PATTERN = /\bchecking the user['’]s existing agent chats\b/i;
+
+// Full-fleet inventory can contain thousands of rows. Yield between bounded
+// batches so the OpenAGI HTTP/SSE loop remains responsive while the read-only
+// scan continues.
+const yieldToEventLoop = () => new Promise((resolve) => setImmediate(resolve));
 // request_user_input titles are sometimes an encrypted blob ("gAAAAAB...").
 const FERNET_PATTERN = /^gAAAAA[A-Za-z0-9_=-]{20,}$/;
 const BASE64_PATTERN = /^[A-Za-z0-9+/_-]{80,}={0,2}$/;
@@ -847,9 +852,10 @@ function capThreads(threads, max) {
 // bounded rollout tail when the index is missing or cannot say for a row.
 // Every row whose card the index settled (read, or one that never asks)
 // joins cardScanned.
-function readCardedRows(db, history, after, { config, now, cutoff, pageSize, tailBytes, cardScanned }) {
+async function readCardedRows(db, history, after, { config, now, cutoff, pageSize, tailBytes, cardScanned }) {
   const carded = [];
   for (let page = 0; after && page < CARD_SCAN_PAGES; page += 1) {
+    if (page > 0) await yieldToEventLoop();
     const rows = readThreadRows(db, cutoff, pageSize, after);
     carded.push(...rows.filter((row) => {
       const key = threadKey("codex", String(row.id));
@@ -868,9 +874,17 @@ function readCardedRows(db, history, after, { config, now, cutoff, pageSize, tai
     }));
     after = rows.length < pageSize ? null : rows.at(-1);
   }
+  // Attachment lookup can scan a large migrated table. Give the HTTP server a
+  // chance to answer before doing that synchronous SQLite read.
+  await yieldToEventLoop();
   const attachments = readPrAttachments(db, carded.map((row) => String(row.id)));
-  return carded.map((row) => buildThread(row, { config, now, attachments, history, tailBytes }))
-    .filter((thread) => Date.parse(thread.lastActivityAt ?? "") >= cutoff);
+  const out = [];
+  for (const [index, row] of carded.entries()) {
+    if (index > 0 && index % 4 === 0) await yieldToEventLoop();
+    const thread = buildThread(row, { config, now, attachments, history, tailBytes });
+    if (Date.parse(thread.lastActivityAt ?? "") >= cutoff) out.push(thread);
+  }
+  return out;
 }
 
 export async function listCodexThreads(config, options = {}) {
@@ -903,7 +917,11 @@ export async function listCodexThreads(config, options = {}) {
       const rows = readThreadRows(db, cutoff, pageSize, after, only);
       const attachments = readPrAttachments(db, rows.map((row) => String(row.id)));
       const context = { config, now, attachments, history, tailBytes: options.tailBytes ?? TAIL_BYTES };
-      for (const row of rows) {
+      for (const [rowIndex, row] of rows.entries()) {
+        // Rollout tails and history projection reads are synchronous. Yield
+        // for every row so a large first inventory never starves /health or
+        // the mobile supervisor while the catalog is being built.
+        await yieldToEventLoop();
         const thread = buildThread(row, context);
         // The catalog query lets settings-only writes through; the last turn decides.
         if (Date.parse(thread.lastActivityAt ?? "") < cutoff) continue;
@@ -929,12 +947,14 @@ export async function listCodexThreads(config, options = {}) {
     // capThreads keeps any thread with an open card, so the older rows the
     // loop stopped before are checked for one too, page by page to the
     // lookback: in the history index, else in the bounded rollout tail.
-    if (unread) built.push(...readCardedRows(db, history, unread, { config, now, cutoff, pageSize, tailBytes: options.tailBytes ?? TAIL_BYTES, cardScanned }));
+    if (unread) built.push(...await readCardedRows(db, history, unread, { config, now, cutoff, pageSize, tailBytes: options.tailBytes ?? TAIL_BYTES, cardScanned }));
     // A failed title scan marks nothing shared; identity checks still see
     // every thread the supervisor retained.
+    await yieldToEventLoop();
     let shared = { names: new Set(), labels: new Map() };
     try { shared = readSharedTitles(db, limits); } catch { /* older schema */ }
-    for (const thread of built) {
+    for (const [threadIndex, thread] of built.entries()) {
+      if (threadIndex > 0 && threadIndex % 4 === 0) await yieldToEventLoop();
       // Another thread labelled by its first message can show our name too.
       const name = identityToken(thread.title);
       if (shared.names.has(name) || [...(shared.labels.get(name) ?? [])].some((id) => id !== thread.id)) thread.meta.codexTitleShared = true;

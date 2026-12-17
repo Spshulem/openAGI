@@ -670,7 +670,10 @@ final class WorkspaceInfraStore: ObservableObject {
     let path = force ? "/fleet/api/load-balancer?refresh=1" : "/fleet/api/load-balancer"
     var req = URLRequest(url: AppState.buildURL(base: AppState.shared.baseURL, path: path))
     req.httpMethod = "GET"
-    req.timeoutInterval = force ? 20 : 12
+    // The authenticated BuildBot3 catalog may scan account state before
+    // replying. It has taken about 74s under load; shorter UI deadlines make
+    // a healthy pool look empty and hide newly advertised models.
+    req.timeoutInterval = 90
     authed(&req)
     do {
       let (data, response) = try await URLSession.shared.data(for: req)

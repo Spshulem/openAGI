@@ -590,6 +590,33 @@ test("surfaces representative Active Work fixtures distinctly from sidebar hiera
   }
 });
 
+test("an explicit Active Work scan queues behind a periodic scan when its options differ", async () => {
+  const ctx = seedRepresentativeFixtures();
+  try {
+    const calls = [];
+    let release;
+    const gate = new Promise((resolve) => { release = resolve; });
+    ctx.supervisor.activeWork.scanInventory = async (options) => {
+      calls.push(options);
+      if (calls.length === 1) await gate;
+      return { verified: 0 };
+    };
+
+    const periodic = ctx.supervisor.scanActiveWork({ pageSize: 12, maxRepoChecks: 2 });
+    await Promise.resolve();
+    const explicit = ctx.supervisor.scanActiveWork({ pageSize: 40, maxRepoChecks: 8, resetCursor: true });
+    assert.notEqual(explicit, periodic);
+    release();
+    await Promise.all([periodic, explicit]);
+    assert.deepEqual(calls, [
+      { pageSize: 12, maxRepoChecks: 2 },
+      { pageSize: 40, maxRepoChecks: 8, resetCursor: true }
+    ]);
+  } finally {
+    ctx.cleanup();
+  }
+});
+
 test("dedupe, scan pagination, evidence freshness, snooze, and completed work open until verified + archive proposal", async () => {
   const archiveCalls = [];
   const ctx = seedRepresentativeFixtures({ paseoArchiveCalls: archiveCalls });

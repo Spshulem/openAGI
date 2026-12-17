@@ -4,8 +4,14 @@ import SupervisorChannelsKit
 extension DaemonClient {
     public func codingBrowserSessions(chatId: String? = nil, projectId: String? = nil) async throws -> [CodingBrowserSession] {
         var items: [URLQueryItem] = []
-        if let chatId, !chatId.isEmpty { items.append(URLQueryItem(name: "chatId", value: chatId)) }
-        if let projectId, !projectId.isEmpty { items.append(URLQueryItem(name: "projectId", value: projectId)) }
+        // Browser sessions are shared at project scope. Prefer the project
+        // query when a chat is selected so sibling chats can see the same
+        // authenticated session and live takeover.
+        if let projectId, !projectId.isEmpty {
+            items.append(URLQueryItem(name: "projectId", value: projectId))
+        } else if let chatId, !chatId.isEmpty {
+            items.append(URLQueryItem(name: "chatId", value: chatId))
+        }
         let req = try authorizedRequest(path: "/coding/api/browser/sessions", method: "GET", queryItems: items)
         let (data, _) = try await perform(req)
         return try Self.decodeJSON(CodingBrowserSessionsResponse.self, from: data).sessions

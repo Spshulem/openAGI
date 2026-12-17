@@ -32,6 +32,9 @@ const firstPrompts = new Map();
 const PROC_START_SKEW_MS = 10 * 60_000;
 // Account limits: one agent's limit stops every agent on the account.
 const ACCOUNT_LIMITS = new Set(["session-limit", "usage-limit"]);
+// Transcript parsing is read-only but can cover hundreds of files. Keep the
+// hub's request/event loop responsive during a full fleet inventory.
+const yieldToEventLoop = () => new Promise((resolve) => setImmediate(resolve));
 
 function safeAlive(isPidAlive, pid) {
   try { return Boolean(isPidAlive(pid)); } catch { return false; }
@@ -459,8 +462,11 @@ export async function listClaudeThreads(config, options = {}) {
   const peers = options.peers ?? readLivePeers(config, { isPidAlive });
   const threads = [];
   let inScope = 0;
-  for (const entry of files) {
+  for (const [entryIndex, entry] of files.entries()) {
     if (!only && inScope >= config.limits.maxThreads) break;
+    // Transcript tails are read synchronously. Yield between every file so
+    // the daemon remains responsive while a dense first inventory is built.
+    await yieldToEventLoop();
     try {
       const summary = summarizeTranscript(parseJsonLines(readTail(entry.file, tailBytes)));
       summary.firstUserText = firstPromptOf(entry, summary, tailBytes, options.firstPrompts ?? firstPrompts);

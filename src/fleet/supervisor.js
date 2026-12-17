@@ -144,7 +144,7 @@ const CHECKIN_PER_DECISION = 1400;
 const CHECKIN_WHY = "_Picked because each is new or changed since the last check-in, waits on your call, and its context is verified from the source; everything else is handled by the Supervisor or unchanged._";
 const CHECKIN_UNAVAILABLE_NOTE = "_Automatic summary: the Supervisor's review was unavailable._";
 const CHECKIN_UNSURE_NOTE = "_Automatic summary: the Supervisor's review could not settle this one._";
-const SOURCE_TIMEOUT_MS = 90_000;
+const SOURCE_TIMEOUT_MS = 5 * MIN;
 const GIT_CONCURRENCY = 8;
 const MAX_BRANCH_LOOKUPS = 8;
 const MAX_NEW_BRANCH_LOOKUPS = 48;
@@ -1619,6 +1619,7 @@ export class FleetSupervisor {
     this.running = null;
     this.lastTickAt = null;
     this.lastError = null;
+    this.lastFreshSources = new Set();
     this.lastThreads = new Map();
     this.knownThreads = new Map();
     this.allDiscoveredThreads = new Map();
@@ -1719,6 +1720,12 @@ export class FleetSupervisor {
     // devices:supervisor:main. Cache their normalized messages by lastSeq so
     // every fleet tick can reconcile them without rereading unchanged logs.
     this._codingOwnerMessagesCache = new Map();
+    this._fastRequestsCache = null;
+    // Active Work inventory can take minutes across the imported fleet. Keep
+    // it serialized, but do not make the live fleet scan wait for it: the
+    // snapshot and its freshness are useful while the follow-through pass is
+    // still catching up.
+    this._activeWorkScanPromise = null;
   }
 
   now() {
@@ -4196,7 +4203,7 @@ export class FleetSupervisor {
     const store = this._store;
     const snapshot = store?.snapshot ?? null;
     const freshness = buildFreshness(store?.state?.sourceHealth, {
-      now, lastTickAt: snapshot?.at, scanIntervalMs: this.scanIntervalMs, enabled: Boolean(this.config.enabled)
+      now, lastTickAt: snapshot?.at, scanIntervalMs: this.scanIntervalMs, enabled: Boolean(this.config.enabled), running: Boolean(this.running), freshSources: this.lastFreshSources
     });
     const questions = store?.activityQuestions(now).filter((question) => {
       if (this.awaitingReview.has(question.id) || isQuestionSnoozed(question, now)) return false;
@@ -4577,7 +4584,7 @@ Command preview: ${card.command ?? "(not supplied)"}`,
     try { this.loadLastPrReads(); } catch { /* an unknown read time reads "not rechecked" */ }
     const freshness = part("freshness", () => {
       if (this.config.enabled) this.noteModelHealth({ fromRead: true });
-      return buildFreshness(store.sourceHealthState(), { now: this.now(), lastTickAt: lastTickIso, scanIntervalMs: this.scanIntervalMs, enabled: Boolean(this.config.enabled) });
+      return buildFreshness(store.sourceHealthState(), { now: this.now(), lastTickAt: lastTickIso, scanIntervalMs: this.scanIntervalMs, enabled: Boolean(this.config.enabled), running: Boolean(this.running), freshSources: this.lastFreshSources });
     }, null);
     // Per card: GitHub paused for everyone, or this card's own PR left
     // unread by a partial read. asOf is that PR's own last read.
@@ -10553,11 +10560,33 @@ Command preview: ${card.command ?? "(not supplied)"}`,
     return threads;
   }
 
+  _backgroundIndexCards() {
+    try {
+      const questions = this.store.openQuestions()
+        .map((question) => this.questionForOwner(question))
+        .filter(Boolean);
+      if (!questions.length) return [];
+      return this.ownerDecisionDeck(questions, this.store.snapshot)?.cards ?? [];
+    } catch {
+      return [];
+    }
+  }
+
   _refreshSessionIndexBackground() {
     if (this._indexingPromise || this.stops > 0 && !this.timer) return null;
     this._indexingPromise = (async () => {
       try {
-        const state = this.getState();
+        // Indexing is deliberately detached from the presentation path. A
+        // full getState() rebuilds every question/card and can monopolize the
+        // event loop immediately after a large scan, making even /health look
+        // dead. The index only needs the persisted snapshot plus the bounded
+        // work ledger; use those directly and let the next normal state read
+        // handle presentation cleanup.
+        await new Promise((resolve) => setImmediate(resolve));
+        const state = {
+          snapshot: this.store?.snapshot ?? null,
+          cards: this._backgroundIndexCards()
+        };
         const threads = this._collectIndexThreads(state);
         await this.sessionIndex.indexThreads(threads, {
           cards: state?.cards ?? [],
@@ -11239,7 +11268,7 @@ Command preview: ${card.command ?? "(not supplied)"}`,
     // The same freshness the state shows: a portfolio read from old
     // evidence says so (no model or API call; cached state only).
     try {
-      portfolio.freshness = buildFreshness(this.store.sourceHealthState(), { now: this.now(), lastTickAt: this.lastTickAt ?? snap?.at ?? null, scanIntervalMs: this.scanIntervalMs, enabled: Boolean(this.config.enabled) });
+      portfolio.freshness = buildFreshness(this.store.sourceHealthState(), { now: this.now(), lastTickAt: this.lastTickAt ?? snap?.at ?? null, scanIntervalMs: this.scanIntervalMs, enabled: Boolean(this.config.enabled), running: Boolean(this.running), freshSources: this.lastFreshSources });
     } catch { portfolio.freshness = null; }
     return portfolio;
   }
@@ -11402,6 +11431,7 @@ Command preview: ${card.command ?? "(not supplied)"}`,
       windowDays: 90,
       now
     });
+    this._fastRequestsCache = { cachedAt: now, windowDays: 90, result: requestLedger };
 
     let tracked = 0;
     for (const request of requestLedger.items ?? []) {
@@ -11516,6 +11546,77 @@ Command preview: ${card.command ?? "(not supplied)"}`,
       windowDays,
       now: this.now()
     });
+  }
+
+  // The dashboard must stay responsive while the background intake walk is
+  // reading hundreds of coding transcripts. The walk persists captured owner
+  // requests; this read reuses that ledger and only refreshes live state used
+  // to close or reclassify existing rows. New transcript intake continues in
+  // reconcileOwnerRequestIntake() on the normal fleet cadence.
+  getRequestsFast({ limit = 250, status = null, project = null, windowDays = 14 } = {}) {
+    const now = this.now();
+    const cached = this._fastRequestsCache;
+    if (cached && cached.windowDays >= windowDays && now - cached.cachedAt < 15_000) {
+      return this._filterFastRequests(cached.result, { limit, status, project, windowDays, now });
+    }
+    const state = this.getState();
+    const portfolio = this.getPortfolio({ limit: 100 });
+    // Use the persisted goal rows directly. projectAllItems() performs
+    // source enrichment intended for a full audit and can take seconds on a
+    // migrated fleet; the dashboard read only needs stable owner bindings.
+    const activeWork = this.activeWork?.state?.items ?? [];
+    const result = this.requestsLedger.reconcile({
+      messages: [],
+      state,
+      portfolio,
+      activeWork,
+      ...this.requestDirectiveOptions(),
+      followThroughWatches: this.store.state.followThroughWatches,
+      // Cache the full bounded dashboard view; apply the caller's limit only
+      // when returning it so a first small request cannot truncate later
+      // refreshes for the Requests page.
+      limit: 400,
+      statusFilter: status,
+      projectFilter: project,
+      windowDays: Math.max(90, windowDays),
+      now
+    });
+    this._fastRequestsCache = { cachedAt: now, windowDays, result };
+    return this._filterFastRequests(result, { limit, status, project, windowDays, now });
+  }
+
+  _filterFastRequests(result, { limit = 250, status = null, project = null, windowDays = 14, now = this.now() } = {}) {
+    const cutoff = now - Math.max(1, Math.min(90, Number(windowDays) || 14)) * 86_400_000;
+    const normStatus = typeof status === "string" ? status.trim().toLowerCase() : "";
+    const normProject = typeof project === "string" ? project.trim().toLowerCase() : "";
+    const items = (result?.items ?? []).filter(item => {
+      const created = Date.parse(item.createdAt ?? "");
+      if (Number.isFinite(created) && created < cutoff) return false;
+      if (normProject && !String(item.project ?? "").toLowerCase().includes(normProject)) return false;
+      if (!normStatus || normStatus === "all") return true;
+      if (normStatus === "open" || normStatus === "active") return item.stage !== "done";
+      if (normStatus === "blocked") return ["blocked", "retrying", "unblocking"].includes(item.status);
+      return item.stage === normStatus || item.status === normStatus;
+    });
+    const max = Math.max(1, Math.min(400, Number(limit) || 250));
+    const filteredCounts = {
+      total: items.length,
+      open: items.filter(item => item.stage !== "done").length,
+      waitingOnYou: items.filter(item => item.stage === "waiting_on_you").length,
+      movingForward: items.filter(item => item.stage === "moving_forward").length,
+      done: items.filter(item => item.stage === "done" && item.status !== "dismissed").length,
+      dismissed: items.filter(item => item.status === "dismissed").length
+    };
+    const counts = !normStatus && !normProject && result?.counts
+      ? { ...result.counts }
+      : filteredCounts;
+    return {
+      ...(result ?? {}),
+      at: new Date(now).toISOString(),
+      windowDays,
+      counts,
+      items: items.slice(0, max)
+    };
   }
 
   updateRequestStatus(id, { status, note = null, updatedBy = "owner" } = {}) {
@@ -12996,20 +13097,41 @@ Command preview: ${card.command ?? "(not supplied)"}`,
   }
 
   async scanActiveWork(options = {}) {
-    const beforeDone = new Set(
-      (this.activeWork.getActiveWork?.({ includeDone: true, limit: 200 })?.items ?? [])
-        .filter((it) => it?.state === "done" || it?.outcomeVerified === true)
-        .map((it) => it.id)
-    );
-    const pass = await this.activeWork.scanInventory(options);
-    this.syncWorkBlockers();
-    this.emitFleet("active-work-scanned");
-    const afterDone = (this.activeWork.getActiveWork?.({ includeDone: true, limit: 200 })?.items ?? [])
-      .filter((it) => it?.state === "done" || it?.outcomeVerified === true);
-    if (afterDone.some((it) => !beforeDone.has(it.id)) || (pass?.verified ?? 0) > 0) {
-      this.emitFleet("requests-updated");
+    const requestedOptions = { ...(options ?? {}) };
+    const optionsKey = JSON.stringify(Object.keys(requestedOptions).sort().map((key) => [key, requestedOptions[key]]));
+    if (this._activeWorkScanPromise) {
+      if (this._activeWorkScanOptionsKey === optionsKey) return this._activeWorkScanPromise;
+      const active = this._activeWorkScanPromise;
+      return active.then(
+        () => this.scanActiveWork(requestedOptions),
+        () => this.scanActiveWork(requestedOptions)
+      );
     }
-    return pass;
+    this._activeWorkScanOptionsKey = optionsKey;
+    const run = async () => {
+      const beforeDone = new Set(
+        (this.activeWork.getActiveWork?.({ includeDone: true, limit: 200 })?.items ?? [])
+          .filter((it) => it?.state === "done" || it?.outcomeVerified === true)
+          .map((it) => it.id)
+      );
+      const pass = await this.activeWork.scanInventory(requestedOptions);
+      this.syncWorkBlockers();
+      this.emitFleet("active-work-scanned");
+      const afterDone = (this.activeWork.getActiveWork?.({ includeDone: true, limit: 200 })?.items ?? [])
+        .filter((it) => it?.state === "done" || it?.outcomeVerified === true);
+      if (afterDone.some((it) => !beforeDone.has(it.id)) || (pass?.verified ?? 0) > 0) {
+        this.emitFleet("requests-updated");
+      }
+      return pass;
+    };
+    const promise = run();
+    const tracked = promise.finally(() => {
+      if (this._activeWorkScanPromise !== tracked) return;
+      this._activeWorkScanPromise = null;
+      this._activeWorkScanOptionsKey = null;
+    });
+    this._activeWorkScanPromise = tracked;
+    return tracked;
   }
 
   async actActiveWork(id, input = {}, sendOptions = {}) {
@@ -14692,6 +14814,7 @@ Command preview: ${card.command ?? "(not supplied)"}`,
 
   noteSourceHealth({ paseoOnly, storageOn, sourceErrors, unknownPrefixes = [], offlineHosts = null, readHosts = null, probes = {}, at }) {
     const health = this.sourceHealth;
+    const freshSources = new Set();
     const asked = [
       ...(paseoOnly ? [] : ["codex", "claude", "conductor", "antigravity"]),
       ...(this.config.paseo?.enabled ? ["paseo"] : []),
@@ -14723,7 +14846,10 @@ Command preview: ${card.command ?? "(not supplied)"}`,
       if (notConfigured(source)) { health.forget(source); continue; }
       const failed = sourceErrors[source] ?? probeFailure(source) ?? (source === "storage" ? storageFailure() : null);
       if (failed) health.error(source, { detail: failed, nextRetryAt: new Date(at + this.scanIntervalMs).toISOString(), at });
-      else health.ok(source, { at });
+      else {
+        health.ok(source, { at });
+        freshSources.add(source);
+      }
     }
     // A source this configuration no longer reads (storage off, Paseo-only,
     // GitHub skipped, Paseo off) leaves the list: a deliberate change is
@@ -14753,11 +14879,14 @@ Command preview: ${card.command ?? "(not supplied)"}`,
       const read = Array.isArray(readHosts) ? readHosts : [];
       for (const host of read) {
         if (!host?.serverId || offline.has(host.serverId)) continue;
-        health.ok(`paseo-host:${host.serverId}`, { at, detail: host.label && host.label !== host.serverId ? `${host.label} (${host.serverId})` : host.serverId });
+        const source = `paseo-host:${host.serverId}`;
+        health.ok(source, { at, detail: host.label && host.label !== host.serverId ? `${host.label} (${host.serverId})` : host.serverId });
+        freshSources.add(source);
       }
       const known = new Set([...offline.keys(), ...read.map((host) => host?.serverId).filter(Boolean)].map((id) => `paseo-host:${id}`));
       for (const key of health.keys()) if (key.startsWith("paseo-host:") && !known.has(key)) health.forget(key);
     }
+    this.lastFreshSources = freshSources;
     this.noteModelHealth();
   }
 
@@ -15261,10 +15390,14 @@ Command preview: ${card.command ?? "(not supplied)"}`,
     );
     if (dueRechecks || periodicInventoryDue) {
       this._lastInventoryScanAt = finished;
-      try {
-        await this.scanActiveWork({ pageSize: 12, maxRepoChecks: 2, maxDecisionItems: 4, maxPromptsPerPass: 1 });
-      } catch (error) {
-        store.saveDiagnosis({ error: clampText(redactSecrets(`active-work recheck: ${error?.message}`), 200) });
+      const scan = this.scanActiveWork({ pageSize: 12, maxRepoChecks: 2, maxDecisionItems: 4, maxPromptsPerPass: 1 });
+      if (dueRechecks) {
+        try { await scan; }
+        catch (error) { store.saveDiagnosis({ error: clampText(redactSecrets(`active-work recheck: ${error?.message}`), 200) }); }
+      } else {
+        void scan.catch((error) => {
+          store.saveDiagnosis({ error: clampText(redactSecrets(`active-work recheck: ${error?.message}`), 200) });
+        });
       }
     }
     finalUsage();
@@ -17271,10 +17404,14 @@ Command preview: ${card.command ?? "(not supplied)"}`,
       const errOptions = isSwitchableErr
         ? ["Switch model", "Try another provider", "Retry", "Got it"]
         : (isErr ? ["Retry", "Got it"] : ["Got it"]);
+      const autoRecoveryAttempts = isErr
+        ? Number(store.ledgerFor(thread.key)?.attemptsWithoutProgress ?? 0)
+        : 0;
       const errMeta = {
         ...(thread.meta?.hasPlanArtifact ? { hasPlanArtifact: "true" } : {}),
         ...(isErr ? {
           errorKind: String(thread.error?.kind ?? "session-error"),
+          ...(Number.isFinite(autoRecoveryAttempts) ? { autoRecoveryAttempts: String(autoRecoveryAttempts), ...(autoRecoveryAttempts >= 2 ? { autoRecoveryExhausted: "true" } : {}) } : {}),
           ...(thread.meta?.model ? { failedModel: String(thread.meta.model) } : {}),
           ...(thread.meta?.provider ? { failedProvider: String(thread.meta.provider).trim().toLowerCase() } : {})
         } : {})
@@ -19265,6 +19402,8 @@ Command preview: ${card.command ?? "(not supplied)"}`,
         // and facts, or the judge's), what the owner's Push now sends.
         decision: decision ? { action: decision.action, playbook: decision.playbook, reason: clampText(decision.reason, 160), notBefore: decision.notBefore ?? null, message: SENDING.has(decision.action) && decision.message ? clampText(decision.message, 500) : null } : null,
         lastAgentAt: thread.lastAgentAt ?? null,
+        ...(thread.meta?.turnStartedAt ? { runningSince: thread.meta.turnStartedAt } : {}),
+        ...(thread.meta?.lastTool ? { lastTool: String(thread.meta.lastTool) } : {}),
         lastOwnerAt: ownerSpokeAt(thread),
         lastOwnerBy: ownerAttribution(thread),
         // When the supervisor itself last wrote there (a time, no text), so

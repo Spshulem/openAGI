@@ -22,6 +22,15 @@ function config(overrides = {}) {
   });
 }
 
+test("resolveFleetConfig skips empty higher-priority load-balancer credentials", () => {
+  const resolved = resolveFleetConfig({
+    CODEX_LB_API_KEY: "  ",
+    OPENAI_API_KEY: "",
+    ANTHROPIC_AUTH_TOKEN: "private-pool-key"
+  }, { home: "/home/fixture" });
+  assert.equal(resolved.lbApiKey, "private-pool-key");
+});
+
 // Captured from one real read-only probe of BuildBot3 on 2026-09-26 08:30Z.
 // Long wrapper command lines are cut at 200 chars and the gate history is
 // trimmed to two entries; everything else is verbatim.
@@ -273,6 +282,21 @@ test("probeBuildBot3 runs one batch-mode ssh and parses it", async () => {
   assert.equal(bb3.runs.length, 17);
 });
 
+test("probeBuildBot3 runs the read-only probe locally for a local BuildBot3 daemon", async () => {
+  const calls = [];
+  const local = await probeBuildBot3(config({ bb3Host: "local" }), {
+    run: async (bin, args, options) => {
+      calls.push({ bin, args, options });
+      return { code: 0, stdout: CAPTURED_PROBE, stderr: "", timedOut: false, error: null };
+    },
+    now: NOW
+  });
+  assert.equal(local.reachable, true);
+  assert.deepEqual(calls.map((call) => call.bin), ["/bin/bash"]);
+  assert.equal(calls[0].args[0], "-lc");
+  assert.equal(calls[0].args[1], BB3_PROBE_SCRIPT);
+});
+
 test("probeBuildBot3 reports unreachable hosts without throwing", async () => {
   const refused = await probeBuildBot3(config(), {
     now: NOW,
@@ -327,6 +351,28 @@ test("checkLb reports health from /health and the last lb-watch line", async () 
   assert.equal(lb.healthy, true);
   assert.equal(lb.detail, "200 v1.24.0");
   assert.equal(lb.watchLine, "2026-09-26T08:05:54Z healthy=no 93 req since start, v1.24.0, problems: report is 406 min old; lb-health timer dead?");
+});
+
+test("checkLb falls back to an authenticated cli-proxy model catalog", async () => {
+  const urls = [];
+  const fetchImpl = async (url, init) => {
+    urls.push({ url, authorization: init.headers?.Authorization ?? null });
+    if (url.endsWith("/health")) return fakeResponse(404);
+    return {
+      ok: true,
+      status: 200,
+      headers: new Headers(),
+      json: async () => ({ data: [{ id: "gpt-6.3-astra" }, { id: "claude-opus-5-5" }] }),
+      text: async () => ""
+    };
+  };
+  const lb = await checkLb(config({ lbUrl: "http://100.117.20.46:8318", lbApiKey: "pool-key" }), { fetchImpl, readFile: () => "", now: NOW });
+  assert.deepEqual(urls, [
+    { url: "http://100.117.20.46:8318/health", authorization: "Bearer pool-key" },
+    { url: "http://100.117.20.46:8318/v1/models", authorization: "Bearer pool-key" }
+  ]);
+  assert.equal(lb.healthy, true);
+  assert.equal(lb.detail, "200 models=2");
 });
 
 test("checkLb marks errors, bad statuses, and timeouts unhealthy", async () => {

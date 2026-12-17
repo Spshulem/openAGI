@@ -5023,8 +5023,8 @@ struct SupervisorWorkspaceView: View {
     case "low", "minimal": return "Low"
     case "medium", "med", "default", "normal": return "Medium"
     case "high": return "High"
-    case "xhigh", "extra_high", "extra-high": return "Extra High"
-    case "max": return "Max"
+    case "xhigh", "extra_high", "extra-high": return "Max"
+    case "max", "ultra": return "Ultra"
     default: return id.prefix(1).uppercased() + id.dropFirst()
     }
   }
@@ -5046,6 +5046,19 @@ struct SupervisorWorkspaceView: View {
       return "Read-only"
     default:
       return id.replacingOccurrences(of: "_", with: " ").replacingOccurrences(of: "-", with: " ").capitalized
+    }
+  }
+
+  private func friendlyServiceTierLabel(_ raw: String?) -> String {
+    guard let id = raw?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(), !id.isEmpty else {
+      return "Speed"
+    }
+    switch id {
+    case "default", "normal": return "Normal"
+    case "flex": return "Flex"
+    case "priority", "fast": return "Fast"
+    case "ultrafast", "ultra-fast", "ultra": return "Ultrafast"
+    default: return id.replacingOccurrences(of: "_", with: " ").replacingOccurrences(of: "-", with: " ").capitalized
     }
   }
 
@@ -5705,6 +5718,46 @@ struct SupervisorWorkspaceView: View {
       .disabled(isUpdating)
       .help("Select agent model")
 
+      // Speed Picker
+      let speedChoices = (settings?.availableServiceTiers ?? []).filter(\.selectable)
+      let speedLabel = friendlyServiceTierLabel(settings?.serviceTier)
+      let canEditSpeed = !speedChoices.isEmpty && !isUpdating
+      Menu {
+        if speedChoices.isEmpty {
+          Text("Speed choices unavailable for this session.")
+        } else {
+          ForEach(speedChoices) { opt in
+            Button {
+              Task { _ = await fleet.updateSessionSettings(threadKey, serviceTier: opt.id) }
+            } label: {
+              let label = friendlyServiceTierLabel(opt.label.isEmpty ? opt.id : opt.label)
+              if settings?.serviceTier?.lowercased() == opt.id.lowercased() {
+                Label(label, systemImage: "checkmark")
+              } else {
+                Text(label)
+              }
+            }
+          }
+        }
+      } label: {
+        HStack(spacing: 4) {
+          Image(systemName: "bolt.fill")
+            .font(.system(size: 10, weight: .semibold))
+          Text(speedLabel)
+            .font(.caption2.weight(.medium))
+            .lineLimit(1)
+        }
+        .padding(.horizontal, 8)
+        .padding(.vertical, 3)
+        .background(WorkspaceTheme.surfaceFill, in: Capsule())
+        .overlay(Capsule().strokeBorder(WorkspaceTheme.edge, lineWidth: 0.5))
+        .foregroundStyle(WorkspaceTheme.ink)
+      }
+      .menuStyle(.borderlessButton)
+      .fixedSize()
+      .disabled(!canEditSpeed)
+      .help("Processing speed (Normal / Flex / Fast)")
+
       // Reasoning Effort Picker
       Menu {
         ForEach(effortChoices) { opt in
@@ -5736,7 +5789,7 @@ struct SupervisorWorkspaceView: View {
       .menuStyle(.borderlessButton)
       .fixedSize()
       .disabled(isUpdating)
-      .help("Reasoning effort (Low / Medium / High / Max)")
+      .help("Reasoning effort (Low / Medium / High / Max / Ultra)")
 
       // Access / Permission Mode Picker
       Menu {

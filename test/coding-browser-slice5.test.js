@@ -8,6 +8,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import crypto from "node:crypto";
+import { EventEmitter } from "node:events";
 import fs from "node:fs";
 import http from "node:http";
 import os from "node:os";
@@ -21,7 +22,7 @@ import { GoogleClient, registerGoogleTools } from "../src/integrations/google.js
 import { HashBagEmbedder } from "../src/embeddings.js";
 import { CodingAuthBroker } from "../src/coding/auth-broker.js";
 import { BrowserSessionBroker } from "../src/coding/browser/broker.js";
-import { HttpBrowserDriver } from "../src/coding/browser/cdp-engine.js";
+import { CdpBrowserEngine, HttpBrowserDriver, createCdpPageHandle } from "../src/coding/browser/cdp-engine.js";
 import { validateLoopbackPreviewUrl } from "../src/coding/browser/preview-proxy.js";
 import { SteelCdpAdapter, validateSteelConfig } from "../src/coding/browser/steel-adapter.js";
 import { BROWSER_RELAY_PROTOCOL } from "../src/coding/browser/relay.js";
@@ -150,6 +151,9 @@ async function createTestHub(t, { googleFetchImpl = null, steelAdapter = null } 
   const capturedEvents = [];
   const broker = new BrowserSessionBroker({
     dataDir: dir,
+    // Keep this acceptance suite deterministic; production defaults to real
+    // Chromium/CDP and falls back to HTTP only when no browser is installed.
+    engine: new CdpBrowserEngine({ driver: new HttpBrowserDriver() }),
     steelAdapter,
     onEvent: (name, payload) => capturedEvents.push({ name, payload })
   });
@@ -190,6 +194,189 @@ function authHeaders(token, nodeId = null) {
   };
 }
 
+test("real CDP browser uploads files through the selected file input, while HTTP fallback refuses", async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "openagi-browser-upload-"));
+  const filePath = path.join(dir, "demo.mp4");
+  fs.writeFileSync(filePath, "demo");
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+
+  const calls = [];
+  const client = {
+    on() { return () => {}; },
+    async send(method, params) {
+      calls.push({ method, params });
+      if (method === "DOM.getDocument") return { root: { nodeId: 1 } };
+      if (method === "DOM.querySelector") return { nodeId: 2 };
+      return {};
+    },
+    async close() {}
+  };
+  const page = createCdpPageHandle({ client, cdpSessionId: "cdp-test" });
+  await assert.doesNotReject(() => page.upload({ selector: "#video", filePaths: [filePath] }));
+  const setFiles = calls.find((call) => call.method === "DOM.setFileInputFiles");
+  assert.deepEqual(setFiles?.params, { nodeId: 2, files: [filePath] });
+  await page.close();
+
+  const http = new HttpBrowserDriver();
+  const fallback = await http.launchSession({ sessionId: "bsess_upload_fallback" });
+  await assert.rejects(
+    () => fallback.upload({ filePaths: [filePath] }),
+    (error) => error.status === 501 && error.code === "upload_requires_browser"
+  );
+  await fallback.close();
+});
+
+test("real CDP profile export persists only scoped authentication state", async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "openagi-cdp-profile-export-"));
+  const target = path.join(dir, "saved");
+  const calls = [];
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+
+  const page = createCdpPageHandle({
+    client: {
+      on() { return () => {}; },
+      async send(method) {
+        calls.push(method);
+        if (method === "Network.getAllCookies") {
+          return { cookies: [
+            { name: "allowed", value: "yes", domain: "app.example.test", secure: true },
+            { name: "parent-host-only", value: "no", domain: "example.test", secure: true },
+            { name: "outside", value: "no", domain: "other.example.test", secure: true }
+          ] };
+        }
+        if (method === "Runtime.evaluate") {
+          return calls.filter((item) => item === "Runtime.evaluate").length === 1
+            ? { result: { value: "https://app.example.test" } }
+            : { result: { value: JSON.stringify({ theme: "dark" }) } };
+        }
+        return {};
+      },
+      async close() {}
+    },
+    cdpSessionId: "cdp-profile-export",
+  });
+  const result = await page.exportStateTo(target, { allowedOrigins: ["https://app.example.test"] });
+  assert.deepEqual(result, { exportedOrigins: ["https://app.example.test"], exportedCookies: 1 });
+  assert.deepEqual(JSON.parse(fs.readFileSync(path.join(target, "browser-state.json"), "utf8")), {
+    version: 1,
+    cookies: [{ name: "allowed", value: "yes", domain: "app.example.test", secure: true }],
+    localStorage: { "https://app.example.test": { theme: "dark" } }
+  });
+  assert.ok(calls.includes("Network.getAllCookies"));
+  await page.close();
+
+  const restoreCalls = [];
+  const restoredPage = createCdpPageHandle({
+    client: {
+      on() { return () => {}; },
+      async send(method, params) {
+        restoreCalls.push({ method, params });
+        if (method === "Runtime.evaluate" && params?.expression === "location.origin") {
+          return { result: { value: "https://app.example.test" } };
+        }
+        if (method === "Runtime.evaluate" && params?.expression?.startsWith("JSON.stringify({ url:")) {
+          return { result: { value: JSON.stringify({ url: "https://app.example.test/dashboard", title: "Dashboard" }) } };
+        }
+        if (method === "Runtime.evaluate" && params?.expression?.includes("Object.entries")) {
+          return { result: { value: true } };
+        }
+        return {};
+      },
+      async close() {}
+    },
+    cdpSessionId: "cdp-profile-restore"
+  });
+  const restored = await restoredPage.importStateFrom(target);
+  assert.equal(restored.restoredCookies, 1);
+  assert.deepEqual(restored.restoredOrigins, ["https://app.example.test"]);
+  assert.equal(restoreCalls.some((call) => call.method === "Page.addScriptToEvaluateOnNewDocument"), true);
+  await restoredPage.navigate("https://app.example.test/dashboard");
+  assert.equal(restoreCalls.some((call) => call.method === "Runtime.evaluate" && call.params?.expression?.includes("sessionStorage.setItem")), true);
+  const restoredAgain = await restoredPage.importStateFrom(target);
+  assert.deepEqual(restoredAgain, { restoredCookies: 0, restoredOrigins: ["https://app.example.test"] });
+  await restoredPage.close();
+
+  const legacyDir = path.join(dir, "legacy");
+  fs.mkdirSync(legacyDir, { recursive: true });
+  fs.writeFileSync(path.join(legacyDir, "cookies.json"), JSON.stringify({ "https://app.example.test": { legacy: "cookie" } }));
+  const legacyCalls = [];
+  const legacyPage = createCdpPageHandle({
+    client: {
+      on() { return () => {}; },
+      async send(method, params) { legacyCalls.push({ method, params }); return {}; },
+      async close() {}
+    },
+    cdpSessionId: "cdp-legacy-restore"
+  });
+  const legacyRestored = await legacyPage.importStateFrom(legacyDir);
+  assert.equal(legacyRestored.restoredCookies, 1);
+  assert.deepEqual(legacyCalls.find((call) => call.method === "Network.setCookies")?.params?.cookies, [
+    { name: "legacy", value: "cookie", url: "https://app.example.test" }
+  ]);
+  await legacyPage.close();
+});
+
+test("saved-profile CDP startup is shared when launches overlap", async () => {
+  let spawnCount = 0;
+  let killCount = 0;
+  const attached = [];
+  const engine = new CdpBrowserEngine({
+    executablePath: "/fake/chromium",
+    spawnImpl: () => {
+      spawnCount += 1;
+      const child = new EventEmitter();
+      child.stderr = new EventEmitter();
+      child.kill = () => { killCount += 1; };
+      setImmediate(() => child.stderr.emit("data", "DevTools listening on ws://profile-race\n"));
+      return child;
+    }
+  });
+  engine.attachToCdpEndpoint = async (wsUrl, options) => {
+    attached.push(wsUrl);
+    return { close: async () => options.onCloseCleanup?.() };
+  };
+
+  const opts = { kind: "owner_authorized", userDataDir: "/tmp/openagi-shared-profile-race" };
+  const first = engine.launchSession({ ...opts, initialUrl: "https://one.example.test" });
+  const second = engine.launchSession({ ...opts, initialUrl: "https://two.example.test" });
+  const [firstPage, secondPage] = await Promise.all([first, second]);
+
+  assert.equal(spawnCount, 1);
+  assert.deepEqual(attached, ["ws://profile-race", "ws://profile-race"]);
+  await firstPage.close();
+  assert.equal(killCount, 0, "the shared Chromium process stays alive for the second page");
+  await secondPage.close();
+  assert.equal(killCount, 1);
+});
+
+test("saved-profile CDP entry is evicted when Chromium exits after startup", async () => {
+  let spawnCount = 0;
+  const children = [];
+  const engine = new CdpBrowserEngine({
+    executablePath: "/fake/chromium",
+    spawnImpl: () => {
+      spawnCount += 1;
+      const child = new EventEmitter();
+      child.stderr = new EventEmitter();
+      child.kill = () => {};
+      children.push(child);
+      setImmediate(() => child.stderr.emit("data", `DevTools listening on ws://profile-${spawnCount}\n`));
+      return child;
+    }
+  });
+  engine.attachToCdpEndpoint = async (wsUrl, options) => ({ close: async () => options.onCloseCleanup?.(), wsUrl });
+  const opts = { kind: "owner_authorized", userDataDir: "/tmp/openagi-shared-profile-exit" };
+
+  const first = await engine.launchSession(opts);
+  children[0].emit("exit", 0);
+  const second = await engine.launchSession(opts);
+
+  assert.equal(spawnCount, 2);
+  assert.equal(second.wsUrl, "ws://profile-2");
+  await first.close();
+  await second.close();
+});
+
 test("AT-13 + AT-14 + AT-15 + AT-16: full Phone+Web takeover, Private Login blindfold, scoped profile reuse, ephemeral QA default, loopback preview proxy, and audit/revoke/logout", async (t) => {
   const demo = await startSyntheticDemoApp();
   t.after(() => demo.close());
@@ -224,6 +411,7 @@ test("AT-13 + AT-14 + AT-15 + AT-16: full Phone+Web takeover, Private Login blin
   assert.equal(sess.profileKind, "ephemeral_qa");
   assert.equal(sess.controlMode, "agent_control");
   const initialToken = sess.fencingToken;
+  const originalEphemeralDir = hub.broker.sessions.get(sess.sessionId).userDataDir;
 
   // Agent sees the unauthenticated login page initially.
   const snapBefore = await hub.broker.agentAction(sess.sessionId, { op: "snapshot", agentId: "codex" });
@@ -521,6 +709,7 @@ test("AT-13 + AT-14 + AT-15 + AT-16: full Phone+Web takeover, Private Login blin
 
   // userDataDir is physically deleted from disk!
   assert.equal(fs.existsSync(profUserDataDir), false);
+  assert.equal(fs.existsSync(originalEphemeralDir), false);
 
   // Active reused session is now revoked and cannot be used.
   assert.equal(hub.broker.getSession(reusedSess.sessionId).controlMode, "revoked");

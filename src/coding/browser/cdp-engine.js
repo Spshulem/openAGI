@@ -259,6 +259,62 @@ export function createCdpPageHandle({
   });
 
   const cdpSend = (method, params = {}) => client.send(method, params, { sessionId: cdpSessionId });
+  let pendingLocalStorage = {};
+  let bootstrapMarkerPath = null;
+  let bootstrapState = { version: 1, cookiesBootstrapped: false, localStorageOrigins: [] };
+  const persistBootstrapState = () => {
+    if (!bootstrapMarkerPath) return;
+    writeJsonAtomic(bootstrapMarkerPath, bootstrapState, FILE_MODE);
+  };
+  const storageSeedMarker = (origin) => `__openagi_profile_state_seeded_v1:${origin}`;
+  const seedLocalStorageForCurrentDocument = async () => {
+    if (!Object.keys(pendingLocalStorage).length) return false;
+    let origin = null;
+    try {
+      const response = await cdpSend("Runtime.evaluate", { expression: "location.origin", returnByValue: true });
+      origin = String(response?.result?.value ?? "").trim().toLowerCase() || null;
+    } catch { return false; }
+    if (!origin || bootstrapState.localStorageOrigins.includes(origin) || !pendingLocalStorage[origin]) return false;
+    const values = JSON.stringify(pendingLocalStorage[origin]);
+    const marker = JSON.stringify(storageSeedMarker(origin));
+    try {
+      const response = await cdpSend("Runtime.evaluate", {
+        expression: `(() => { try { if (sessionStorage.getItem(${marker}) === "1") return "already"; for (const [key, value] of Object.entries(${values})) localStorage.setItem(key, String(value ?? "")); sessionStorage.setItem(${marker}, "1"); return "seeded"; } catch { return false; } })()`,
+        returnByValue: true
+      });
+      if (response?.result?.value !== "seeded" && response?.result?.value !== "already") return false;
+      bootstrapState.localStorageOrigins = [...new Set([...bootstrapState.localStorageOrigins, origin])];
+      persistBootstrapState();
+      return true;
+    } catch { return false; }
+  };
+  const normalizeAllowedOrigins = (allowedOrigins) => [...new Set((Array.isArray(allowedOrigins) ? allowedOrigins : [])
+    .map((value) => {
+      try { return new URL(String(value)).origin.toLowerCase(); } catch { return null; }
+    })
+    .filter(Boolean))];
+  const cookieMatchesOrigin = (cookie, origin) => {
+    let parsed;
+    try { parsed = new URL(origin); } catch { return false; }
+    const rawDomain = String(cookie?.domain ?? "").trim().toLowerCase();
+    const domainCookie = rawDomain.startsWith(".");
+    const domain = rawDomain.replace(/^\./, "");
+    const host = parsed.hostname.toLowerCase();
+    if (!domain || (domainCookie ? !(host === domain || host.endsWith(`.${domain}`)) : host !== domain)) return false;
+    return !cookie.secure || parsed.protocol === "https:";
+  };
+  const elementLookup = ({ selector = null, name = null } = {}) => {
+    const selectorLiteral = JSON.stringify(typeof selector === "string" && selector.trim() ? selector.trim() : null);
+    const nameLiteral = JSON.stringify(typeof name === "string" && name.trim() ? name.trim() : null);
+    return `(() => {
+      const selector = ${selectorLiteral};
+      const name = ${nameLiteral};
+      if (selector) return document.querySelector(selector);
+      if (!name) return document.activeElement && document.activeElement !== document.body ? document.activeElement : null;
+      return Array.from(document.querySelectorAll(${JSON.stringify('input, textarea, select, [contenteditable="true"]')}))
+        .find((candidate) => candidate.name === name || candidate.id === name) || null;
+    })()`;
+  };
 
   return {
     engineKind: "cdp",
@@ -275,6 +331,7 @@ export function createCdpPageHandle({
         if (parsed.url) currentUrl = parsed.url;
         if (typeof parsed.title === "string") currentTitle = parsed.title;
       } catch { /* best-effort */ }
+      await seedLocalStorageForCurrentDocument();
       return { url: currentUrl, title: currentTitle, status: 200 };
     },
     async snapshot() {
@@ -303,10 +360,13 @@ export function createCdpPageHandle({
     async click({ x = 10, y = 10, selector = null } = {}) {
       if (selector) {
         const safeSel = JSON.stringify(String(selector));
-        await cdpSend("Runtime.evaluate", {
+        const result = await cdpSend("Runtime.evaluate", {
           expression: `(() => { const el = document.querySelector(${safeSel}); if (el) el.click(); return Boolean(el); })()`,
           returnByValue: true
         });
+        if (result?.result?.value !== true) {
+          throw new BrowserEngineError("element_not_found", "The requested browser element was not found.", { status: 400 });
+        }
       } else {
         await cdpSend("Input.dispatchMouseEvent", { type: "mousePressed", x, y, button: "left", clickCount: 1 });
         await cdpSend("Input.dispatchMouseEvent", { type: "mouseReleased", x, y, button: "left", clickCount: 1 });
@@ -322,19 +382,41 @@ export function createCdpPageHandle({
       }
       return { ok: true };
     },
-    async type({ text = "" } = {}) {
-      for (const ch of String(text)) {
-        await cdpSend("Input.dispatchKeyEvent", { type: "char", text: ch });
-      }
-      return { ok: true };
-    },
-    async fill({ selector, value = "" } = {}) {
-      const safeSel = JSON.stringify(String(selector ?? ""));
-      const safeVal = JSON.stringify(String(value));
-      await cdpSend("Runtime.evaluate", {
-        expression: `(() => { const el = document.querySelector(${safeSel}); if (!el) return false; el.value = ${safeVal}; el.dispatchEvent(new Event("input", { bubbles: true })); el.dispatchEvent(new Event("change", { bubbles: true })); return true; })()`,
+    async type({ selector = null, name = null, text = "" } = {}) {
+      const focus = await cdpSend("Runtime.evaluate", {
+        expression: `(() => { const el = ${elementLookup({ selector, name })}; if (!el) return false; el.focus(); return true; })()`,
         returnByValue: true
       });
+      if (focus?.result?.value !== true) {
+        throw new BrowserEngineError("element_not_found", "The requested browser input was not found.", { status: 400 });
+      }
+      await cdpSend("Input.insertText", { text: String(text) });
+      return { ok: true };
+    },
+    async fill({ selector = null, name = null, value = "" } = {}) {
+      const safeVal = JSON.stringify(String(value));
+      const result = await cdpSend("Runtime.evaluate", {
+        expression: `(() => {
+          const el = ${elementLookup({ selector, name })};
+          if (!el) return false;
+          el.focus();
+          if (el.isContentEditable) el.textContent = ${safeVal};
+          else {
+            const proto = el instanceof HTMLTextAreaElement
+              ? HTMLTextAreaElement.prototype
+              : (el instanceof HTMLSelectElement ? HTMLSelectElement.prototype : HTMLInputElement.prototype);
+            const setter = Object.getOwnPropertyDescriptor(proto, "value")?.set;
+            if (setter) setter.call(el, ${safeVal}); else el.value = ${safeVal};
+          }
+          el.dispatchEvent(new Event("input", { bubbles: true }));
+          el.dispatchEvent(new Event("change", { bubbles: true }));
+          return true;
+        })()`,
+        returnByValue: true
+      });
+      if (result?.result?.value !== true) {
+        throw new BrowserEngineError("element_not_found", "The requested browser input was not found.", { status: 400 });
+      }
       return { ok: true };
     },
     async pressKey({ key = "Enter" } = {}) {
@@ -351,8 +433,32 @@ export function createCdpPageHandle({
       const res = await cdpSend("Runtime.evaluate", { expression: String(expression), returnByValue: true });
       return { value: res?.result?.value ?? null };
     },
-    async upload() {
-      return { ok: true };
+    async upload({ selector = "input[type=file]", filePaths = [], files = [] } = {}) {
+      const requested = Array.isArray(filePaths) && filePaths.length > 0 ? filePaths : files;
+      if (!Array.isArray(requested) || requested.length === 0) {
+        throw new BrowserEngineError("upload_files_required", "Browser upload requires at least one local file.", { status: 400 });
+      }
+      const resolvedFiles = requested.map((raw) => {
+        if (typeof raw !== "string" || !raw.trim()) {
+          throw new BrowserEngineError("upload_file_invalid", "Browser upload file paths must be non-empty strings.", { status: 400 });
+        }
+        const filePath = path.resolve(raw.trim());
+        try {
+          if (!fs.statSync(filePath).isFile()) throw new Error("not a file");
+        } catch {
+          throw new BrowserEngineError("upload_file_unavailable", "One or more browser upload files are unavailable.", { status: 400 });
+        }
+        return filePath;
+      });
+
+      await cdpSend("DOM.enable");
+      const document = await cdpSend("DOM.getDocument", { depth: 0 });
+      const rootNodeId = document?.root?.nodeId;
+      if (!rootNodeId) throw new BrowserEngineError("upload_document_unavailable", "The browser document was unavailable for upload.", { status: 502 });
+      const target = await cdpSend("DOM.querySelector", { nodeId: rootNodeId, selector: String(selector || "input[type=file]") });
+      if (!target?.nodeId) throw new BrowserEngineError("upload_target_not_found", "The browser file input was not found.", { status: 400 });
+      await cdpSend("DOM.setFileInputFiles", { nodeId: target.nodeId, files: resolvedFiles });
+      return { ok: true, fileCount: resolvedFiles.length };
     },
     async logs() {
       return { console: [...consoleLogs], network: [...networkLogs] };
@@ -382,6 +488,106 @@ export function createCdpPageHandle({
     async stopScreencast() {
       if (screencastOff) { screencastOff(); screencastOff = null; }
       try { await cdpSend("Page.stopScreencast", {}); } catch { /* ignore */ }
+    },
+    // Export only scoped authentication state. Chromium's profile database is
+    // not safe to copy while the browser is running and would retain cookies
+    // for origins outside the profile's declared scope.
+    async exportStateTo(targetUserDataDir, { allowedOrigins = null } = {}) {
+      const target = targetUserDataDir ? path.resolve(targetUserDataDir) : null;
+      if (!target) {
+        throw new BrowserEngineError("browser_state_unavailable", "The target Chromium profile directory is unavailable.", { status: 503 });
+      }
+      ensureDir(target, DIR_MODE);
+      const origins = normalizeAllowedOrigins(allowedOrigins);
+      let cookies = [];
+      try {
+        await cdpSend("Network.enable");
+        const response = await cdpSend("Network.getAllCookies");
+        cookies = (Array.isArray(response?.cookies) ? response.cookies : [])
+          .filter((cookie) => origins.some((origin) => cookieMatchesOrigin(cookie, origin)));
+      } catch {
+        // A browser that cannot expose its cookie store must not claim a
+        // persistent profile was saved successfully.
+        throw new BrowserEngineError("browser_state_unavailable", "Chromium authentication state could not be read.", { status: 503 });
+      }
+
+      const localStorage = {};
+      let documentOrigin = null;
+      try {
+        const response = await cdpSend("Runtime.evaluate", {
+          expression: "location.origin",
+          returnByValue: true
+        });
+        documentOrigin = String(response?.result?.value ?? "").trim().toLowerCase() || null;
+      } catch { /* about:blank or a page that is not ready */ }
+      if (documentOrigin && origins.includes(documentOrigin)) {
+        try {
+          const response = await cdpSend("Runtime.evaluate", {
+            expression: "JSON.stringify(Object.fromEntries(Object.keys(localStorage).map((key) => [key, localStorage.getItem(key)])))",
+            returnByValue: true
+          });
+          const parsed = JSON.parse(response?.result?.value ?? "{}");
+          if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) localStorage[documentOrigin] = parsed;
+        } catch { /* Some pages deny localStorage; cookies remain exportable. */ }
+      }
+
+      writeJsonAtomic(path.join(target, "browser-state.json"), {
+        version: 1,
+        cookies,
+        localStorage
+      }, FILE_MODE);
+      try { fs.rmSync(path.join(target, ".openagi-browser-state-bootstrapped"), { force: true }); } catch { /* best-effort */ }
+      return { exportedOrigins: origins, exportedCookies: cookies.length };
+    },
+    // Restore the scoped state before the first navigation so a saved profile
+    // opens already authenticated on its allowed origins.
+    async importStateFrom(sourceUserDataDir) {
+      if (!sourceUserDataDir) return { restoredCookies: 0, restoredOrigins: [] };
+      bootstrapMarkerPath = path.join(sourceUserDataDir, ".openagi-browser-state-bootstrapped");
+      const persistedMarker = readJsonFile(bootstrapMarkerPath, null);
+      if (persistedMarker && typeof persistedMarker === "object") {
+        bootstrapState = {
+          version: 1,
+          cookiesBootstrapped: persistedMarker.cookiesBootstrapped === true,
+          localStorageOrigins: Array.isArray(persistedMarker.localStorageOrigins) ? persistedMarker.localStorageOrigins : []
+        };
+      }
+      const state = readJsonFile(path.join(sourceUserDataDir, "browser-state.json"), null);
+      let cookies = state && typeof state === "object" && Array.isArray(state.cookies) ? state.cookies : [];
+      if (!state || typeof state !== "object") {
+        const legacy = readJsonFile(path.join(sourceUserDataDir, "cookies.json"), null);
+        if (legacy && typeof legacy === "object") {
+          cookies = Object.entries(legacy).flatMap(([origin, jar]) => {
+            try { new URL(origin); } catch { return []; }
+            if (!jar || typeof jar !== "object") return [];
+            return Object.entries(jar)
+              .filter(([name, value]) => String(name).trim() && value !== undefined && value !== null)
+              .map(([name, value]) => ({ name: String(name), value: String(value), url: origin }));
+          });
+        }
+      }
+      let restoredCookies = 0;
+      if (cookies.length && !bootstrapState.cookiesBootstrapped) {
+        await cdpSend("Network.enable");
+        await cdpSend("Network.setCookies", { cookies });
+        bootstrapState.cookiesBootstrapped = true;
+        persistBootstrapState();
+        restoredCookies = cookies.length;
+      }
+      const localStorage = state && typeof state === "object" && state.localStorage && typeof state.localStorage === "object"
+        ? state.localStorage
+        : {};
+      pendingLocalStorage = localStorage;
+      const pendingOrigins = Object.fromEntries(Object.entries(localStorage)
+        .filter(([origin]) => !bootstrapState.localStorageOrigins.includes(String(origin).toLowerCase())));
+      if (Object.keys(pendingOrigins).length) {
+        const serialized = JSON.stringify(pendingOrigins);
+        await cdpSend("Page.addScriptToEvaluateOnNewDocument", {
+          source: `(() => { const state = ${serialized}; const origin = String(location.origin || "").trim().toLowerCase(); const values = state[origin]; if (!values) return; try { const marker = ${JSON.stringify("__openagi_profile_state_seeded_v1:")} + origin; if (sessionStorage.getItem(marker) === "1") return; for (const [key, value] of Object.entries(values)) localStorage.setItem(key, String(value ?? "")); sessionStorage.setItem(marker, "1"); } catch {} })();`
+        });
+      }
+      if (!Object.keys(localStorage).length) persistBootstrapState();
+      return { restoredCookies, restoredOrigins: Object.keys(localStorage) };
     },
     async close() {
       if (closed) return;
@@ -679,7 +885,11 @@ export class HttpBrowserDriver {
       },
       async upload() {
         if (closed) throw new BrowserEngineError("session_closed", "Browser session is closed.", { status: 410 });
-        return { ok: true };
+        throw new BrowserEngineError(
+          "upload_requires_browser",
+          "File uploads require a real Chromium/CDP browser session; the HTTP fallback cannot upload files.",
+          { status: 501 }
+        );
       },
       async evaluate({ expression = "", mode = "agent" } = {}) {
         if (closed) throw new BrowserEngineError("session_closed", "Browser session is closed.", { status: 410 });
@@ -758,12 +968,13 @@ export class CdpBrowserEngine {
     this.spawnImpl = spawnImpl;
     this.wsFactory = wsFactory;
     this.headless = headless;
+    this.profileProcesses = new Map();
   }
 
   async attachToCdpEndpoint(wsUrl, { initialUrl = null, userDataDir = null, viewport = { width: 1280, height: 800 }, childProcess = null, onCloseCleanup = null } = {}) {
     const client = new CdpProtocolClient(wsUrl, { wsFactory: this.wsFactory });
     await client.connect();
-    const { targetId } = await client.send("Target.createTarget", { url: initialUrl || "about:blank" });
+    const { targetId } = await client.send("Target.createTarget", { url: "about:blank" });
     const { sessionId: cdpSessionId } = await client.send("Target.attachToTarget", { targetId, flatten: true });
     await client.send("Page.enable", {}, { sessionId: cdpSessionId });
     await client.send("Runtime.enable", {}, { sessionId: cdpSessionId });
@@ -776,6 +987,7 @@ export class CdpBrowserEngine {
       viewport,
       onCloseCleanup
     });
+    await page.importStateFrom?.(userDataDir);
     if (initialUrl) await page.navigate(initialUrl);
     return page;
   }
@@ -783,6 +995,32 @@ export class CdpBrowserEngine {
   async launchSession(opts = {}) {
     if (this.driver && typeof this.driver.launchSession === "function") {
       return this.driver.launchSession(opts);
+    }
+    const sharedProfile = opts.kind === "owner_authorized" && opts.userDataDir ? path.resolve(opts.userDataDir) : null;
+    const releaseSharedProfile = (key, expectedEntry) => {
+      const entry = this.profileProcesses.get(key);
+      if (!entry || entry !== expectedEntry) return;
+      entry.references -= 1;
+      if (entry.references > 0) return;
+      this.profileProcesses.delete(key);
+      entry.released = true;
+      try { entry.childProcess?.kill("SIGTERM"); } catch { /* best-effort */ }
+    };
+    const existing = sharedProfile ? this.profileProcesses.get(sharedProfile) : null;
+    if (existing) {
+      existing.references += 1;
+      try {
+        const wsUrl = await existing.ready;
+        return await this.attachToCdpEndpoint(wsUrl, {
+          initialUrl: opts.initialUrl,
+          userDataDir: opts.userDataDir,
+          viewport: opts.viewport,
+          onCloseCleanup: () => releaseSharedProfile(sharedProfile, existing)
+        });
+      } catch (error) {
+        releaseSharedProfile(sharedProfile, existing);
+        throw error;
+      }
     }
     const binary = this.executablePath || findLocalChromiumBinary(this.env);
     if (!binary) {
@@ -801,7 +1039,7 @@ export class CdpBrowserEngine {
       ...(opts.userDataDir ? [`--user-data-dir=${opts.userDataDir}`] : [])
     ];
     const child = this.spawnImpl(binary, args, { stdio: ["ignore", "ignore", "pipe"] });
-    const wsUrl = await new Promise((resolve, reject) => {
+    const ready = new Promise((resolve, reject) => {
       let buf = "";
       const timer = setTimeout(() => {
         try { child.kill("SIGTERM"); } catch { /* ignore */ }
@@ -823,6 +1061,36 @@ export class CdpBrowserEngine {
       });
     });
 
+    if (sharedProfile) {
+      // Publish the pending startup before awaiting it. A second session for
+      // the same saved profile must join this promise instead of spawning a
+      // second Chromium process during the startup window.
+      const entry = { ready: null, childProcess: child, references: 1, released: false };
+      this.profileProcesses.set(sharedProfile, entry);
+      child.once("exit", () => {
+        if (this.profileProcesses.get(sharedProfile) !== entry) return;
+        this.profileProcesses.delete(sharedProfile);
+        entry.exited = true;
+      });
+      entry.ready = ready.catch((error) => {
+        if (this.profileProcesses.get(sharedProfile) === entry) this.profileProcesses.delete(sharedProfile);
+        entry.released = true;
+        try { child.kill("SIGTERM"); } catch { /* best-effort */ }
+        throw error;
+      });
+      try {
+        const wsUrl = await entry.ready;
+        return await this.attachToCdpEndpoint(wsUrl, {
+          initialUrl: opts.initialUrl,
+          userDataDir: opts.userDataDir,
+          viewport: opts.viewport,
+          onCloseCleanup: () => releaseSharedProfile(sharedProfile, entry)
+        });
+      } catch (error) {
+        releaseSharedProfile(sharedProfile, entry);
+        throw error;
+      }
+    }
     return this.attachToCdpEndpoint(wsUrl, {
       initialUrl: opts.initialUrl,
       userDataDir: opts.userDataDir,

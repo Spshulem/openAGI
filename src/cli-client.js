@@ -6,6 +6,7 @@ import { randomBytes } from "node:crypto";
 import { resolveDataDir } from "./data-dir.js";
 import { pinnedRemoteOrigin } from "./node-control.js";
 import { writeJsonAtomic } from "./file-utils.js";
+import { inferProviderFamilyFromModel, isPrivateProxyUrl } from "./fleet/proxy-health.js";
 
 // Client used by the `openagi` CLI to talk to a daemon — either the LOCAL one
 // (default) or a REMOTE "main" hub that holds all the integrations. A device
@@ -715,7 +716,11 @@ export async function liveModels(client, selected, { worker = false } = {}) {
   if (worker) {
     if (selected !== undefined) throw new Error("Use the owner client on main to select a model.");
     const result = await client.request("GET", "/fleet/api/load-balancer?refresh=1");
-    if (!result.ok || !Array.isArray(result.json?.providers)) throw new Error("Worker pool discovery unavailable.");
+    if (!result.ok || !Array.isArray(result.json?.providers)) {
+      const fallback = await readWorkerProxyCatalog();
+      if (fallback) return fallback;
+      throw new Error("Worker pool discovery unavailable.");
+    }
     return { active: { provider: "worker inventory only", model: "main default unknown" },
       catalogs: result.json.providers.map(p => ({ provider: p.id, source: "worker pool", models: p.models ?? [], issue: result.json.catalogIssue })) };
   }
@@ -754,4 +759,49 @@ export async function liveModels(client, selected, { worker = false } = {}) {
     }
   }
   return { active: { provider: view.active.provider, model: view.active.model }, catalogs: catalogs() };
+}
+
+// A worker must not ask the main to change Supervisor settings, but it can
+// still report the current private pool catalog. The fleet route can be busy
+// during a long Paseo hydration scan, so use the same authenticated proxy
+// catalog as a bounded read-only fallback. Never fall back to a public URL.
+async function readWorkerProxyCatalog({ fetchImpl = globalThis.fetch, timeoutMs = 10_000 } = {}) {
+  const candidates = [
+    { url: process.env.OPENAGI_FLEET_LB_URL, key: process.env.CODEX_LB_API_KEY || process.env.OPENAI_API_KEY || process.env.ANTHROPIC_AUTH_TOKEN || process.env.ANTHROPIC_API_KEY },
+    { url: process.env.OPENAI_BASE_URL, key: process.env.CODEX_LB_API_KEY || process.env.OPENAI_API_KEY || process.env.ANTHROPIC_AUTH_TOKEN || process.env.ANTHROPIC_API_KEY },
+    { url: process.env.ANTHROPIC_BASE_URL, key: process.env.ANTHROPIC_AUTH_TOKEN || process.env.CODEX_LB_API_KEY || process.env.ANTHROPIC_API_KEY }
+  ];
+  const candidate = candidates.find((entry) => isPrivateProxyUrl(entry.url));
+  if (!candidate || typeof fetchImpl !== "function") return null;
+  const base = String(candidate.url).trim().replace(/\/+$/, "").replace(/\/v1$/i, "");
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  timer.unref?.();
+  try {
+    const headers = { accept: "application/json" };
+    if (candidate.key) headers.authorization = `Bearer ${candidate.key}`;
+    const response = await fetchImpl(`${base}/v1/models`, { headers, redirect: "error", signal: controller.signal });
+    if (!response.ok) return null;
+    const body = await response.json();
+    const raw = Array.isArray(body?.data) ? body.data : Array.isArray(body?.models) ? body.models : [];
+    const providers = new Map();
+    for (const item of raw) {
+      const id = (typeof item === "string" ? item : item?.id)?.trim();
+      if (!id) continue;
+      const provider = inferProviderFamilyFromModel(id, item?.owned_by ?? item?.provider);
+      if (!provider) continue;
+      const models = providers.get(provider) ?? [];
+      if (!models.includes(id)) models.push(id);
+      providers.set(provider, models);
+    }
+    if (!providers.size) return null;
+    return {
+      active: { provider: "worker inventory only", model: "main default unknown" },
+      catalogs: [...providers.entries()].map(([provider, models]) => ({ provider, source: "live load balancer", models }))
+    };
+  } catch {
+    return null;
+  } finally {
+    clearTimeout(timer);
+  }
 }
