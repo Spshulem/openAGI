@@ -1072,10 +1072,12 @@ function namedPullRequests(texts, row, context) {
   };
 }
 
-// The names a repository's trunk goes by. A session sits on one before it
-// branches, and a pull request from a fork or for a release has one as its
-// head, so two of these matching says nothing about whose work it is.
-const TRUNK_BRANCH_NAMES = new Set(["main", "master", "HEAD", "develop", "staging"]);
+// The names a repository's long-lived branches go by, in lower case: the
+// ones the pull request audit calls generic, and the usual names of a
+// trunk or a release line. A session sits on one before it branches, and a
+// pull request from a fork or for a release has one as its head, so two of
+// these matching says nothing about whose work it is.
+const TRUNK_BRANCH_NAMES = new Set(["main", "master", "head", "trunk", "develop", "development", "dev", "staging", "stage", "prod", "production", "release"]);
 
 // Whether a record ties a pull request to a session's own work: it was
 // opened from the branch the session is on (`headBranch`), in the session's
@@ -1091,7 +1093,7 @@ function openedFromOwnBranch(row, pr, headBranch) {
   const repo = parsePrRef(pr.ref)?.repo ?? null;
   if (!repo || !row.repo) return null;
   if (sameRef(repo) !== sameRef(row.repo)) return false;
-  return TRUNK_BRANCH_NAMES.has(headBranch) ? null : true;
+  return TRUNK_BRANCH_NAMES.has(headBranch.toLowerCase()) ? null : true;
 }
 
 // The pull request the Supervisor attached to the session, with each field
@@ -1678,10 +1680,14 @@ export async function buildStallEvidence(row, context = {}) {
     const quote = (message) => quotedMessage(message, step, reader, unit.key, lastReal);
     // The Supervisor's own messages near the end: fewer and shorter once
     // the bundle is short of room, for they repeat one another.
-    const supervisorShown = facts.available ? facts.supervisor.nearEnd.slice(step.side ? -3 : -6) : [];
+    const supervisorShown = (facts.available ? facts.supervisor.nearEnd.slice(step.side ? -3 : -6) : [])
+      .map((message) => ({ message, shown: shownMessage(message, step.side ? 300 : 700, { detail: false }) }));
     // A message quoted above is not printed again in the recent stretch.
+    // One of the Supervisor's is pointed to only where its copy above is
+    // whole: a goal check or a hand-over note keeps its facts in its
+    // middle, and a pointer to a cut copy would leave them nowhere.
     const shownAbove = new Map([
-      ...supervisorShown.map((message) => [message.id, "under supervisorMessagesNearTheEnd"]),
+      ...supervisorShown.filter(({ message, shown }) => shown.text === message.text).map(({ message }) => [message.id, "under supervisorMessagesNearTheEnd"]),
       ...(facts.available && facts.first ? [[facts.first.id, "under firstMessage"]] : []),
       ...quotedUnproven.map((message) => [message.id, "under unprovenUserSideMessages"]),
       ...quotedOwner.map((message) => [message.id, "under ownersWords"]),
@@ -1746,7 +1752,7 @@ export async function buildStallEvidence(row, context = {}) {
           lastLine: cut(facts.agent.errorsAfter.last.text, 600)
         } : null,
         lastTurnStopped: facts.lastStop,
-        supervisorMessagesNearTheEnd: supervisorShown.map((message) => shownMessage(message, step.side ? 300 : 700, { detail: false })),
+        supervisorMessagesNearTheEnd: supervisorShown.map(({ shown }) => shown),
         supervisorMessagesInTheRead: facts.supervisor.countInRead,
         clocks,
         recent: {

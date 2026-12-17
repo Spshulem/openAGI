@@ -494,13 +494,26 @@ test("a last report too long for the bundle loses its start, never its middle or
   assert.deepEqual([bundle.transcript.recent.messages, bundle.transcript.recent.olderMessagesNotShown], [[], messages.length]);
 });
 
-test("a bundle short of room keeps the recent conversation: the Supervisor's repeated messages give way before it, are not printed twice, and room a step leaves over goes back to it", async (t) => {
+// A goal check as the Supervisor sends one: what it still wants done stands
+// in the middle, between the goal and the standing instructions.
+const goalCheck = (before, after) => `[OpenAGI supervisor] Goal completion check for "Move every nightly export job to the new warehouse and keep the old job running until the tables match.": The previous sub-step finished, but in-scope milestones are still open. ${"The goal is tracked until every milestone is closed. ".repeat(before)}Remaining open milestones: MIDDLE-FACT the cutover of the invoices table is the one step left. ${"Keep progressing every safe in-scope step until the full goal is done. ".repeat(after)}If a genuine owner step blocks progress, say so.`;
+
+// A message of the Supervisor's as a bundle holds it: its label is kept
+// beside the text, not in it.
+const unlabelled = (text) => text.replace("[OpenAGI supervisor] ", "");
+
+test("a bundle short of room keeps the recent conversation: the Supervisor's repeated messages give way before it, and room a step leaves over goes back to it", async (t) => {
   const dir = tmp(t);
   const long = (label, words) => `${label} ${"word ".repeat(words)}${label}-END`;
   const messages = [];
   for (let index = 0; index < 3; index += 1) messages.push(user(ago(10 * DAY - index * HOUR), long(`REQUEST-${index}`, 400)), agent(ago(10 * DAY - index * HOUR - 60_000), long(`REPLY-${index}`, 400)));
   for (let index = 0; index < 40; index += 1) messages.push(agent(ago(9 * DAY - index * 60_000), `Checkpoint ${index}: ${"verified one more table against the old job. ".repeat(4)}`));
-  for (let index = 0; index < 6; index += 1) messages.push(user(ago(8 * DAY - index * HOUR), `${KEEP_ALIVE} ${"Continue with the next safe step. ".repeat(30)}`));
+  // Six messages of the Supervisor's own near the end: three long
+  // keep-alives, a goal check, and two short keep-alives.
+  for (let index = 0; index < 3; index += 1) messages.push(user(ago(8 * DAY - index * HOUR), `${KEEP_ALIVE} ${"Continue with the next safe step. ".repeat(30)}`));
+  const check = goalCheck(2, 1);
+  assert.ok(check.length > 500 && check.length < 600, `the goal check is ${check.length} characters`);
+  messages.push(user(ago(8 * DAY - 3 * HOUR), check), user(ago(8 * DAY - 4 * HOUR), KEEP_ALIVE), user(ago(8 * DAY - 5 * HOUR), KEEP_ALIVE));
   messages.push(agent(ago(7 * DAY), long("LAST-REPORT", 1_000)));
   const row = { key: "codex:crowded", kind: "codex", title: "Warehouse export", state: "needs-human", meta: { file: writeCodex(dir, "crowded", messages) } };
   const bundle = await buildStallEvidence(row, { now: NOW, reader: readerFor(t, dir), state: {}, snapshot: { threads: [row] } });
@@ -511,21 +524,55 @@ test("a bundle short of room keeps the recent conversation: the Supervisor's rep
   // requests, and the agent's last report whole.
   assert.equal(shown.ownersWords.length, 3);
   assert.equal(shown.agentLastRealMessage.shownWhole, true);
-  // The Supervisor's six keep-alive messages say one thing six times: the
-  // last three are shown, short.
+  // The Supervisor's six messages give way first: the last three are
+  // shown, short, and the goal check loses its middle there.
   assert.equal(shown.supervisorMessagesInTheRead, 6);
   assert.equal(shown.supervisorMessagesNearTheEnd.length, 3);
-  for (const message of shown.supervisorMessagesNearTheEnd) assert.ok(message.text.length < 400, `${message.text.length} characters`);
+  const [checkAbove, ...keepAlivesAbove] = shown.supervisorMessagesNearTheEnd.map((message) => message.text);
+  assert.match(checkAbove, /characters left out here/);
+  assert.equal(checkAbove.includes("MIDDLE-FACT"), false);
+  assert.deepEqual(keepAlivesAbove, [unlabelled(KEEP_ALIVE), unlabelled(KEEP_ALIVE)]);
   // The recent conversation is still there, and counted against the whole.
   const recent = shown.recent;
-  assert.ok(recent.messages.length >= 4, `${recent.messages.length} recent messages are shown`);
+  assert.ok(recent.messages.length >= 5, `${recent.messages.length} recent messages are shown`);
   assert.equal(recent.messages.length + recent.olderMessagesNotShown, messages.length);
   assert.deepEqual(recent.messages.at(-1), { from: "agent", at: ago(7 * DAY), text: "[shown above under agentLastRealMessage]" });
-  // It does not print the Supervisor's messages a second time.
-  assert.deepEqual(recent.messages.slice(-4, -1).map((message) => message.text), Array(3).fill("[shown above under supervisorMessagesNearTheEnd]"));
-  assert.equal(recent.messages.filter((message) => message.text.includes("Continue with the next safe step.")).length, recent.messages.length - 4, "an earlier keep-alive, not shown above, is shown here");
-  // The room the fitting step left over was spent on it.
+  // A keep-alive whose copy above is whole is not printed a second time.
+  assert.deepEqual(recent.messages.slice(-3, -1).map((message) => message.text), Array(2).fill("[shown above under supervisorMessagesNearTheEnd]"));
+  // The goal check's copy above is cut, so it is printed here, with the
+  // milestone only its middle names.
+  assert.equal(recent.messages.at(-4).text, unlabelled(check));
+  // The room the fitting step left over was spent on the recent messages.
   assert.ok(STALL_BUNDLE_CHARS - size < 1_500, `${STALL_BUNDLE_CHARS - size} characters of the bound are unused`);
+});
+
+test("a Supervisor message is pointed to from the recent conversation only where its copy above is whole: a cut copy would leave its middle nowhere", async (t) => {
+  const dir = tmp(t);
+  // Long enough that its copy in the Supervisor's own list is cut even in a
+  // bundle with room to spare.
+  const check = goalCheck(5, 10);
+  assert.ok(check.length > 1_000 && check.length < 2_000, `the goal check is ${check.length} characters`);
+  const messages = [
+    user(ago(6 * DAY), "Move every nightly export job to the new warehouse."),
+    agent(ago(6 * DAY - 60_000), "Started: three of four tables are moved."),
+    user(ago(5 * DAY), check),
+    agent(ago(5 * DAY - 60_000), "Working on it."),
+    user(ago(4 * DAY), KEEP_ALIVE),
+    agent(ago(4 * DAY - 60_000), "Nothing has changed since my last message.")
+  ];
+  const row = { key: "codex:small", kind: "codex", title: "Warehouse export", state: "needs-human", meta: { file: writeCodex(dir, "small", messages) } };
+  const bundle = await buildStallEvidence(row, { now: NOW, reader: readerFor(t, dir), state: {}, snapshot: { threads: [row] } });
+  assert.ok(JSON.stringify(bundle).length < STALL_BUNDLE_CHARS / 2, "the bundle has room to spare");
+  const above = bundle.transcript.supervisorMessagesNearTheEnd.map((message) => message.text);
+  assert.equal(above.length, 2);
+  assert.match(above[0], /characters left out here/);
+  assert.equal(above[0].includes("MIDDLE-FACT"), false);
+  assert.equal(above[1], unlabelled(KEEP_ALIVE));
+  const recent = bundle.transcript.recent.messages.map((message) => message.text);
+  // The goal check is printed whole in the recent conversation; the
+  // keep-alive, whole above, is a pointer.
+  assert.equal(recent[2], unlabelled(check));
+  assert.equal(recent[4], "[shown above under supervisorMessagesNearTheEnd]");
 });
 
 test("a bundle says when the search for the owner's messages stopped at the read budget, which is not the same as finding none", async (t) => {
@@ -711,7 +758,7 @@ test("a pull request is tied to a session only when it was opened from the sessi
   // branches: a pull request whose head is a trunk (one from a fork, one
   // for a release) is tied to no session by that name, even in the same
   // repository, which for some sessions is taken from the pull request.
-  for (const trunk of ["main", "master", "develop", "staging"]) assert.equal(await tied({ repo: "acme/app", branch: trunk }, trunk), null, trunk);
+  for (const trunk of ["main", "master", "develop", "staging", "dev", "production", "trunk", "release", "Main", "MASTER"]) assert.equal(await tied({ repo: "acme/app", branch: trunk }, trunk), null, trunk);
   assert.equal(await tied({ repo: "acme/tools", branch: "main" }, "main"), false);
   assert.equal(await tied({ repo: "acme/app", branch: "fix/export" }, "main"), false);
 });

@@ -531,6 +531,17 @@ test("'replaced' is confirmed only when the records show the work moved: a recor
   assert.equal(view.inWords, "Replaced by another session");
   assert.equal(view.notConfirmed, undefined);
   assert.equal(view.onRecord, "The Supervisor's failover record of 2026-12-15 names the other session as the one that carries this session on. The other session's agent last spoke on 2026-12-16 at 05:40 UTC, after this session's agent last spoke (2026-12-14 at 05:40 UTC) and after the last message asking for work here (2026-12-13 at 05:40 UTC). Whether it carries the same work further is the review's judgment.");
+  // Once this session's evidence has changed, the record no longer speaks
+  // for the session as it stands: not confirmed until it is read again,
+  // and the same while the review has given up reading it again.
+  for (const options of [{}, { gaveUp: { count: 4, reason: "The review turn failed." } }]) {
+    const outdated = stallReviewView({ ...moved, changedAt: iso(NOW) }, options);
+    assert.equal(outdated.inWords, "Replaced by another session (not confirmed)");
+    assert.equal(outdated.confirmed, false);
+    assert.equal(outdated.onRecord, undefined);
+    assert.equal(outdated.notConfirmed, "A record backed this verdict when the session was read, and the session's evidence has changed since. Nothing confirms it as the session stands now.");
+    assert.match(outdated.changedSince, options.gaveUp ? /^The session's evidence has changed since this reading\. The review tried 4 times to read it again and failed each time/ : /It will be read again\.$/);
+  }
   // The record is kept as it is over a restart, and only in this shape.
   assert.deepEqual(normalizeStallReviews({ k: moved }, NOW).k.record, moved.record);
   const readBack = (record) => normalizeStallReviews({ k: { ...moved, record } }, NOW).k;
