@@ -11598,18 +11598,22 @@ Command preview: ${card.command ?? "(not supplied)"}`,
       return item.stage === normStatus || item.status === normStatus;
     });
     const max = Math.max(1, Math.min(400, Number(limit) || 250));
+    const filteredCounts = {
+      total: items.length,
+      open: items.filter(item => item.stage !== "done").length,
+      waitingOnYou: items.filter(item => item.stage === "waiting_on_you").length,
+      movingForward: items.filter(item => item.stage === "moving_forward").length,
+      done: items.filter(item => item.stage === "done" && item.status !== "dismissed").length,
+      dismissed: items.filter(item => item.status === "dismissed").length
+    };
+    const counts = !normStatus && !normProject && result?.counts
+      ? { ...result.counts }
+      : filteredCounts;
     return {
       ...(result ?? {}),
       at: new Date(now).toISOString(),
       windowDays,
-      counts: {
-        total: items.length,
-        open: items.filter(item => item.stage !== "done").length,
-        waitingOnYou: items.filter(item => item.stage === "waiting_on_you").length,
-        movingForward: items.filter(item => item.stage === "moving_forward").length,
-        done: items.filter(item => item.stage === "done" && item.status !== "dismissed").length,
-        dismissed: items.filter(item => item.status === "dismissed").length
-      },
+      counts,
       items: items.slice(0, max)
     };
   }
