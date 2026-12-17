@@ -4907,6 +4907,9 @@ export class GoalContractStore {
   // A scan syncs every thread in a row, and rewriting the whole file for each
   // one blocked the process for seconds. Nested batches write once, at the end
   // of the outermost one. If fn throws, its error is the one reported.
+  // fn must be synchronous: an async fn would close the batch at once (each
+  // change then writes as before). A failed write is reported only after fn
+  // has finished all its changes in memory.
   batch(fn) {
     this._batchDepth = (this._batchDepth ?? 0) + 1;
     let finished = false;

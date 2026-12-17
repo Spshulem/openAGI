@@ -324,6 +324,10 @@ function addMatcherVariants(set, raw) {
   }
 }
 
+// Returns a fresh list for each build. Project detection caches what it
+// worked out about a list by the list's identity (projectListInfo), so
+// neither the list nor its projects' matchers, ids or pinning may be changed
+// once it is in use: build a new list instead.
 function collectProjects(portfolio, state) {
   const aliasesMap = mergedProjectAliasesMap(portfolio, state);
   const byId = new Map();
