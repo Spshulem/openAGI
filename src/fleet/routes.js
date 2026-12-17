@@ -835,6 +835,19 @@ export function createFleetRoute({ supervisor, pendingActions, dataDir, actAnswe
           if (project.length > 120) {
             return fail(400, "Pass project up to 120 characters.");
           }
+          // The hosted main already reconciles transcript intake in the
+          // background. Keep this dashboard read bounded by using the
+          // persisted ledger instead of synchronously walking every coding
+          // transcript on each refresh. Lightweight route tests and worker
+          // routes retain the canonical full-intake path below.
+          if (runtime && typeof supervisor.getRequestsFast === "function") {
+            return ok(await supervisor.getRequestsFast({
+              limit,
+              status: status || null,
+              project: project || null,
+              windowDays
+            }));
+          }
           if (typeof getSupervisorChatMessages === "function" || typeof supervisor.getRequests !== "function") {
             // Prefer the Supervisor's canonical intake, which combines the
             // main conversation with owner turns from every OpenAGI/Paseo

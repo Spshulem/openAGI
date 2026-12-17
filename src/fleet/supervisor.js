@@ -11545,6 +11545,30 @@ Command preview: ${card.command ?? "(not supplied)"}`,
     });
   }
 
+  // The dashboard must stay responsive while the background intake walk is
+  // reading hundreds of coding transcripts. The walk persists captured owner
+  // requests; this read reuses that ledger and only refreshes live state used
+  // to close or reclassify existing rows. New transcript intake continues in
+  // reconcileOwnerRequestIntake() on the normal fleet cadence.
+  getRequestsFast({ limit = 250, status = null, project = null, windowDays = 14 } = {}) {
+    const state = this.getState();
+    const portfolio = this.getPortfolio({ limit: 100 });
+    const activeWork = this.activeWork.projectAllItems();
+    return this.requestsLedger.reconcile({
+      messages: [],
+      state,
+      portfolio,
+      activeWork,
+      ...this.requestDirectiveOptions(),
+      followThroughWatches: this.store.state.followThroughWatches,
+      limit,
+      statusFilter: status,
+      projectFilter: project,
+      windowDays,
+      now: this.now()
+    });
+  }
+
   updateRequestStatus(id, { status, note = null, updatedBy = "owner" } = {}) {
     const override = this.requestsLedger.setStatus(id, { status, note, updatedBy, now: this.now() });
     this.emitFleet("requests-updated");
