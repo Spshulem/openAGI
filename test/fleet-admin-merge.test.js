@@ -832,3 +832,41 @@ test("fleet_admin_merge lets the authenticated owner run two-step Admin Merge fr
     t.cleanup();
   }
 });
+
+test("a merge closes the PR's questions for good: the agent's own ask to merge it is not opened again by the next scan", async () => {
+  const SESSION = "paseo:host1.agent-1";
+  // The agent's question beside the merge card. The scan asks it again as
+  // long as the agent's message stands.
+  const own = {
+    dedupeKey: `ask:${SESSION}:ready`, kind: "agent-ask", threadKey: SESSION, prRef: PR,
+    title: "webapp: ready to merge #42?", body: "CI is green. Merge #42?", options: ["merge", "later"],
+    agentAskedAt: new Date(Date.now() - 60 * 60_000).toISOString()
+  };
+  const merges = {
+    // The owner's Admin Merge on the merge card, through the route.
+    "Admin Merge": async (t) => {
+      const preview = await t.post(t.question.id, { preview: true });
+      return (await t.post(t.question.id, { consent: preview.body.result.consent })).body.result;
+    },
+    // The owner's ordinary Merge on the agent's question itself.
+    "Merge": (t, ask) => t.supervisor.actCard(ask.id, { op: "merge" })
+  };
+  const hubs = { "Admin Merge": fakeGh(), "Merge": fakeGh({ view: { mergeStateStatus: "CLEAN", reviewDecision: "APPROVED" }, plainMerge: { code: 0, stdout: "Merged", stderr: "" } }) };
+  for (const [name, merge] of Object.entries(merges)) {
+    const t = tempSupervisor(hubs[name]);
+    try {
+      const store = t.supervisor.store;
+      const ask = store.upsertQuestion(own);
+      assert.equal((await merge(t, ask)).status, "merged", name);
+      // Both closes say they are final. Their reasons name the merge four
+      // ways, none of them the two wordings the store told a merge by until
+      // 2026-12-17, so the agent's question came back on the next scan.
+      assert.deepEqual([t.question.id, ask.id].map((id) => [store.question(id).status, store.question(id).resolvedFinal]), [["resolved", true], ["resolved", true]], name);
+      const again = store.upsertQuestion(own);
+      assert.deepEqual([again.suppressed, again.status, again.reopened], [true, "resolved", undefined], name);
+      assert.deepEqual(store.openQuestions(), [], name);
+    } finally {
+      t.cleanup();
+    }
+  }
+});

@@ -16,7 +16,7 @@ import path from "node:path";
 import { FleetStore, isQuestionSnoozed } from "../src/fleet/store.js";
 import { agentAskKey } from "../src/fleet/policy.js";
 import { reconcileOrphanedDecisions } from "../src/fleet/portfolio.js";
-import { slimHttpState } from "../src/fleet/routes.js";
+import { createFleetRoute, slimHttpState } from "../src/fleet/routes.js";
 import { FleetSupervisor } from "../src/fleet/supervisor.js";
 
 const HOUR = 3_600_000;
@@ -580,6 +580,11 @@ test("time the service was not running is not counted against an open agent ques
   clock.now = start + 36 * HOUR;
   const restarted = new FleetStore({ dir, now: () => clock.now });
   assert.deepEqual(asks.map((q) => restarted.question(q.id).status), sessions.map(() => "open"), "the owner had ten hours with them, not a day");
+  // The outage is kept apart from the questions. Each still says when it was
+  // put to the owner, and shows the time it will really run out.
+  assert.deepEqual(restarted.state.downtime, [{ from: start + 10 * HOUR, to: start + 36 * HOUR }]);
+  assert.deepEqual(asks.map((q) => [restarted.question(q.id).liveSince, restarted.question(q.id).createdAt, restarted.question(q.id).expiresAt]),
+    asks.map((q) => [undefined, q.createdAt, iso(start + 50 * HOUR)]));
   assert.equal(restarted.question(stuck.id).status, "expired", "an operational card keeps its clock");
   // The owner's Later ended when the owner said, while the node was off: the
   // question is shown from the restart and has its day from there.
@@ -594,6 +599,138 @@ test("time the service was not running is not counted against an open agent ques
   clock.now = start + 61 * HOUR;
   assert.equal(restarted.question(later.id).status, "expired");
   assert.equal(restarted.upsertQuestion(scanAsk(askedAt, {}, sessions[0])).suppressed, true);
+});
+
+test("a restart or a reload of the state file changes no card's revision, and a reload moves no question's day: the owner's tap still lands", async (t) => {
+  const { dir, clock } = storeAt(t);
+  // One running service: the Supervisor and the route a device talks to.
+  const boot = () => {
+    const sup = new FleetSupervisor({ dataDir: dir, config: { paseo: { enabled: false } }, deps: { now: () => clock.now } });
+    const route = createFleetRoute({ supervisor: sup });
+    return { store: sup.store, call: (method, at, body = null) => route(method, at, new URL(`http://localhost${at}`), async () => body) };
+  };
+  let node = boot();
+  const askedAt = iso(clock.now - HOUR);
+  show(node.store, clock, [row(askedAt)]);
+  const ask = node.store.upsertQuestion(scanAsk(askedAt));
+  const stuck = node.store.upsertQuestion({ dedupeKey: `stuck:${SESSION}`, kind: "stuck", threadKey: SESSION, title: "Stuck", body: "No progress.", options: ["keep going", "stop"] });
+  clock.now += 10 * 60_000;
+  show(node.store, clock, [row(askedAt)]);
+  // The revision of each card as a device is shown it, and the question's
+  // day: when it was put to the owner and when it runs out.
+  const revisions = async () => {
+    const { cards } = (await node.call("GET", "/fleet/api/state")).body;
+    return [ask, stuck].map((q) => cards.find((card) => card.questionId === q.id).revision);
+  };
+  const day = () => {
+    const q = node.store.question(ask.id);
+    return [q.liveSince, q.createdAt, q.expiresAt];
+  };
+  const shown = await revisions();
+  const expiresAt = Date.parse(ask.expiresAt);
+  assert.deepEqual(day(), [undefined, ask.createdAt, iso(expiresAt)]);
+
+  // The service restarted twenty times on 2026-12-16. Each restart gave every
+  // open agent question a new revision, so the owner's next tap was refused
+  // with "This decision changed since it was shown".
+  let down = 0;
+  for (const off of [20_000, 3 * HOUR]) {
+    clock.now += off;
+    down += off;
+    node = boot();
+    assert.deepEqual(await revisions(), shown, `after ${off / 1000} seconds off: the same decisions`);
+    assert.deepEqual(day(), [undefined, ask.createdAt, iso(expiresAt + down)], "put to the owner when it was; it runs out later by the time off");
+  }
+
+  // The running service reads its state file again each time it claims a
+  // provider failover. Nothing was down: no question's day moves at all.
+  const before = JSON.stringify([day(), node.store.state.downtime]);
+  for (let claim = 0; claim < 6; claim += 1) {
+    clock.now += 4 * 60_000;
+    node.store.claimFailoverIntent(`paseo:srv.other${claim}`, { detail: "probe" });
+  }
+  assert.equal(JSON.stringify([day(), node.store.state.downtime]), before);
+  assert.deepEqual(await revisions(), shown);
+
+  // The tap carries the revision the device was shown before the restarts.
+  const act = (revision) => node.call("POST", `/fleet/api/cards/${ask.id}/act`, { op: "primary", expected: { revision } });
+  const tap = await act(shown[0]);
+  assert.deepEqual([tap.status, tap.body.code === "stale"], [200, false], "not refused as a changed decision");
+  const other = await act("0".repeat(16));
+  assert.deepEqual([other.status, other.body.reason], [409, "superseded"], "another decision's revision still is");
+});
+
+test("the first start on this build reads the outage from the state file's age, which an older build did not write down", (t) => {
+  const { dir, clock } = storeAt(t);
+  const file = path.join(dir, "state.json");
+  // Both cards were put to the owner forty hours ago. The file was last
+  // written thirty hours ago, so the service ran for ten of them.
+  const open = { status: "open", answer: null, createdAt: iso(clock.now - 40 * HOUR), updatedAt: iso(clock.now - 30 * HOUR), lastAskedAt: iso(clock.now - 30 * HOUR), expiresAt: iso(clock.now - 16 * HOUR) };
+  fs.writeFileSync(file, JSON.stringify({
+    questions: [
+      { id: "fq_ask", ...scanAsk(iso(clock.now - 41 * HOUR)), ...open },
+      { id: "fq_stuck", dedupeKey: `stuck:${SESSION}`, kind: "stuck", threadKey: SESSION, title: "Stuck", body: "No progress.", options: ["ok"], ...open }
+    ]
+  }));
+  // The file's age is on the machine's clock, as its timestamp is.
+  const written = new Date(Date.now() - 30 * HOUR);
+  fs.utimesSync(file, written, written);
+  const store = new FleetStore({ dir, now: () => clock.now });
+  assert.equal(store.question("fq_ask").status, "open", "the owner had ten hours with it");
+  assert.equal(store.question("fq_stuck").status, "expired", "an operational card keeps its clock");
+  clock.now += 13 * HOUR;
+  assert.equal(store.question("fq_ask").status, "open");
+  clock.now += 2 * HOUR;
+  assert.equal(store.question("fq_ask").status, "expired", "its fourteen hours are over");
+});
+
+test("a host that slept without a restart did not give the owner that time: the service's minute marks stopped, and the gap is left out", (t) => {
+  const { dir, clock } = storeAt(t);
+  const sup = new FleetSupervisor({ dataDir: dir, config: { enabled: true, mode: "observe", storage: { enabled: false }, paseo: { enabled: false } }, deps: { now: () => clock.now } });
+  t.after(() => sup.stop());
+  const store = sup.store;
+  const askedAt = iso(clock.now - HOUR);
+  const ask = store.upsertQuestion(scanAsk(askedAt));
+  const stuck = store.upsertQuestion({ dedupeKey: `stuck:${SESSION}`, kind: "stuck", threadKey: SESSION, title: "Stuck", body: "No progress.", options: ["ok"] });
+  const start = clock.now;
+  // The started service marks itself running, and then once a minute.
+  assert.equal(sup.start(), true);
+
+  // The laptop lid closes for sixty hours. The process is the same one when
+  // it wakes, and whatever touches the store first sees the marks stopped.
+  // Until 2026-12-17 every open agent question expired on that first read
+  // and nothing brought it back.
+  clock.now += 60 * HOUR;
+  assert.equal(store.question(ask.id).status, "open");
+  assert.equal(store.question(stuck.id).status, "expired", "an operational card keeps its clock");
+  assert.deepEqual(store.state.downtime, [{ from: start, to: start + 60 * HOUR }]);
+  assert.deepEqual([store.question(ask.id).liveSince, store.question(ask.id).expiresAt], [undefined, iso(start + 84 * HOUR)]);
+
+  // Awake, the timer marks every minute (here the test is that timer). The
+  // question has its whole day, then runs out and stays closed.
+  const run = (minutes) => {
+    for (let minute = 0; minute < minutes; minute += 1) {
+      clock.now += 60_000;
+      store.markRunning();
+    }
+  };
+  run(23 * 60);
+  assert.equal(store.question(ask.id).status, "open");
+  run(2 * 60);
+  assert.equal(store.question(ask.id).status, "expired");
+  assert.equal(store.upsertQuestion(scanAsk(askedAt)).suppressed, true);
+  assert.equal(store.state.downtime.length, 1, "a service that runs leaves nothing more out");
+
+  // A mark nine minutes late is a slow minute, not a sleep.
+  const next = store.upsertQuestion(scanAsk(askedAt, {}, "paseo:srv.next"));
+  clock.now += 9 * 60_000;
+  store.markRunning();
+  assert.equal(store.state.downtime.length, 1);
+  // Stopped on purpose, no marks are due: a quiet day is a day again.
+  sup.stop();
+  clock.now += 25 * HOUR;
+  assert.equal(store.question(next.id).status, "expired");
+  assert.equal(store.state.downtime.length, 1);
 });
 
 test("the close of another card on the session neither frees the agent's own question nor closes one the owner never saw", (t) => {
@@ -707,13 +844,15 @@ test("a hold the Supervisor asks about is held under its own key: when what it w
 });
 
 test("an agent question a rule closed because its PR merged or closed stays closed: no reopening, no new card", (t) => {
-  for (const reason of ["#12 merged", "#12 already merged", "#12 already closed", "PR closed"]) {
+  // The rule says that its close is final. Its reason is for people, and
+  // the Supervisor words it many ways for one merged PR.
+  for (const reason of ["#12 merged", "#12 already closed", "#12 complete and merged externally", "acme/app#12 merged (admin merge)", "merged acme/app#12", "auto admin merged acme/app#12"]) {
     const { store, clock } = storeAt(t);
     const askedAt = iso(clock.now - HOUR);
     const mergeAsk = scanAsk(askedAt, { prRef: PR, askedHead: HEAD_A, mergeAsk: true, title: "Billing export: wants to merge. OK?", body: "Merge #12?" });
     show(store, clock, [row(askedAt, { pr: { ref: PR, state: "OPEN", head: "aaaaaaaaaa" } })]);
     const first = store.upsertQuestion(mergeAsk);
-    store.resolveQuestion(first.id, reason);
+    store.resolveQuestion(first.id, reason, { final: true });
     // One node, 2026-12-17: seven such cards were reopened 221 times, the
     // rule closing each again on the next scan.
     for (const minutes of [10, 20, 50, 120, 3 * 24 * 60]) {
@@ -733,6 +872,103 @@ test("an agent question a rule closed because its PR merged or closed stays clos
     assert.deepEqual(agentCards(store), []);
     // What the agent says after the merge is a new question.
     assert.equal(store.upsertQuestion(scanAsk(iso(clock.now - 60_000), { body: "Merged. Deploy now or wait for Monday?" })).status, "open");
+  }
+});
+
+test("a rule's close is final only when the rule says so; its wording decides only for a close recorded before this change", (t) => {
+  // A rule that does not say so closed on a condition that can come back,
+  // however its reason reads: asked again, the question is back.
+  const { dir, clock, store } = storeAt(t);
+  const askedAt = iso(clock.now - HOUR);
+  show(store, clock, [row(askedAt)]);
+  const unsaid = store.upsertQuestion(scanAsk(askedAt));
+  store.resolveQuestion(unsaid.id, "#12 merged");
+  clock.now += 10 * 60_000;
+  const back = store.upsertQuestion(scanAsk(askedAt));
+  assert.deepEqual([back.id, back.status, back.reopened], [unsaid.id, "open", true]);
+
+  // Two closes an older build recorded. Neither says whether it is final.
+  // The first is worded as that build worded a merged PR, and stands; the
+  // other is a rule whose condition ended, and its ask is owed again.
+  const MERGED = "paseo:srv.merged";
+  const CI = "paseo:srv.ci";
+  const closedAt = clock.now - 2 * HOUR;
+  const closed = (session, resolveReason) => ({
+    ...scanAsk(askedAt, {}, session), status: "resolved", answer: null, resolveReason,
+    createdAt: iso(closedAt - HOUR), answeredAt: iso(closedAt), updatedAt: iso(closedAt), lastAskedAt: iso(closedAt)
+  });
+  const legacy = path.join(dir, "legacy");
+  fs.mkdirSync(legacy);
+  fs.writeFileSync(path.join(legacy, "state.json"), JSON.stringify({
+    snapshot: { at: iso(clock.now), threads: [row(askedAt, {}, MERGED), row(askedAt, {}, CI)] },
+    questions: [
+      { id: "fq_merged", ...closed(MERGED, "#12 already merged") },
+      { id: "fq_ci", ...closed(CI, "PR no longer ready: CI running") }
+    ]
+  }));
+  const older = new FleetStore({ dir: legacy, now: () => clock.now });
+  const held = older.upsertQuestion(scanAsk(askedAt, {}, MERGED));
+  assert.deepEqual([held.suppressed, held.id, held.status], [true, "fq_merged", "resolved"]);
+  const owed = older.upsertQuestion(scanAsk(askedAt, {}, CI));
+  assert.deepEqual([owed.status, owed.suppressed], ["open", undefined]);
+});
+
+test("every rule of the Supervisor that closes a question on a merged or closed PR says the close is final", (t) => {
+  // Each case is one rule, run on an open question as a scan or the owner's
+  // Merge runs it. Until 2026-12-17 the store told a final close by two
+  // wordings, and the three marked "missed" reopened on the next scan.
+  const mergedAt = (clock) => iso(clock.now - 10 * 60_000);
+  const gate = (askedAt) => scanAsk(askedAt, {
+    dedupeKey: `goal-gate:${SESSION}:deploy_approval:abc`, prRef: PR, title: "Ready to deploy & QA? Billing export", meta: { goalContractId: "gc_1", ownerGate: "deploy_approval" }
+  });
+  const gateRule = (title, reply) => (sup) => {
+    sup.lastPrs.set(PR, { ref: PR, state: "MERGED", title });
+    sup.lastThreads.set(SESSION, { key: SESSION, lastAgentFull: reply, lastAgentText: reply, prRefs: [PR] });
+    sup.settleMergedMergeCards();
+  };
+  const cases = [
+    {
+      name: "the PR's other cards after a merge (missed)", reason: "acme/app#12 merged (admin merge)",
+      ask: (askedAt) => scanAsk(askedAt, { prRef: PR, title: "Billing export: ready to merge #12?", body: "CI is green. Merge #12?", options: ["merge", "later"] }),
+      rule: (sup) => sup.clearMergedPrCards(PR, { via: "admin merge" })
+    },
+    {
+      name: "a deploy gate whose PR was merged by someone else (missed)", reason: "#12 complete and merged externally",
+      ask: gate, rule: gateRule("Feature: billing export", "PR #12 is complete and was merged externally. Nothing else to do.")
+    },
+    {
+      name: "a deploy gate whose PR deploys nothing", reason: "#12 merged (non-deploy PR)",
+      ask: gate, rule: gateRule("docs: fix a typo in the README", "Pushed the docs.")
+    },
+    {
+      name: "a question about a PR found merged", reason: "#12 already merged",
+      ask: (askedAt) => scanAsk(askedAt, { prRef: PR }),
+      rule: (sup, clock) => sup.reapGhostQuestions({ prs: new Map([[PR, { ref: PR, state: "MERGED", mergedAt: mergedAt(clock) }]]) })
+    },
+    {
+      name: "a merge ask whose PR is verified merged", reason: "#12 merged",
+      ask: (askedAt) => scanAsk(askedAt, { prRef: PR, mergeAsk: true, title: "Billing export: wants to merge. OK?", body: "Merge #12?" }),
+      again: (askedAt) => scanAsk(askedAt, { prRef: PR }),
+      rule: (sup, clock) => {
+        sup.store.recordTerminalPr(PR, { state: "MERGED", mergedAt: mergedAt(clock) });
+        sup.settleMergedMergeCards();
+      }
+    }
+  ];
+  for (const { name, reason, ask, again = ask, rule } of cases) {
+    const { dir, clock } = storeAt(t);
+    const sup = new FleetSupervisor({ dataDir: dir, config: { paseo: { enabled: false } }, deps: { now: () => clock.now } });
+    const askedAt = iso(clock.now - HOUR);
+    const first = sup.store.upsertQuestion(ask(askedAt));
+    rule(sup, clock);
+    const closed = sup.store.question(first.id);
+    assert.deepEqual([closed.status, closed.resolveReason, closed.resolvedFinal], ["resolved", reason, true], name);
+    for (const minutes of [10, 120, 3 * 24 * 60]) {
+      clock.now += minutes * 60_000;
+      const asked = sup.store.upsertQuestion(again(askedAt));
+      assert.deepEqual([asked.suppressed, asked.status], [true, "resolved"], `${name}: ${minutes} minutes on`);
+    }
+    assert.deepEqual(agentCards(sup.store).map((q) => [q.id, q.status, q.reopenHistory]), [[first.id, "resolved", undefined]], name);
   }
 });
 
@@ -807,6 +1043,88 @@ test("a mute ending returns the ask, also when an earlier close of the same mess
   const third = muteThenAsk(second.id, scanAsk(askedAt, {}, OTHER), OTHER);
   assert.deepEqual([third.status, third.suppressed], ["open", undefined]);
   assert.notEqual(third.id, first.id);
+});
+
+for (const [ending, end] of Object.entries(endings)) {
+  test(`a question ${ending} stays closed when the agent raises a newer question card that is then answered or closed by a rule`, (t) => {
+    const settles = {
+      "the owner answers the card": (store, id) => store.answerQuestion(id, "A", { by: "owner" }),
+      "a rule closes the card": (store, id) => store.resolveQuestion(id, "question card already answered in Paseo")
+    };
+    for (const [settled, settle] of Object.entries(settles)) {
+      const { store, clock } = storeAt(t);
+      const askedAt = iso(clock.now - HOUR);
+      show(store, clock, [row(askedAt)]);
+      const first = store.upsertQuestion(scanAsk(askedAt));
+      end(store, clock, first.id);
+
+      // The agent raises a question card: a newer ask, which opens.
+      clock.now += 2 * HOUR;
+      const card = store.upsertQuestion({ dedupeKey: `card:${SESSION}:item1`, kind: "agent-card", threadKey: SESSION, title: "Billing export: pick", body: "A or B?", options: ["open thread"], agentAskedAt: iso(clock.now - 60_000) });
+      assert.deepEqual([card.status, card.suppressed], ["open", undefined]);
+      settle(store, card.id);
+
+      // The agent wrote nothing new, so the scan asks about its older message
+      // again. Nothing changed about that one: its close stands.
+      clock.now += 3 * HOUR;
+      const again = store.upsertQuestion(scanAsk(askedAt));
+      assert.deepEqual([again.suppressed, again.id], [true, first.id], settled);
+      assert.equal(store.upsertQuestion(rewordedAsk(askedAt)).suppressed, true, `${settled}: the same message in other words`);
+      assert.deepEqual(sweep(store, clock), [], settled);
+      // Also once both cards have left the history.
+      clock.now += 25 * HOUR;
+      flood(store, clock);
+      assert.deepEqual([store.question(first.id), store.question(card.id)], [null, null]);
+      const later = store.upsertQuestion(scanAsk(askedAt));
+      assert.deepEqual([later.suppressed, later.id, later.status], [true, first.id, closedAs[ending]], settled);
+      assert.deepEqual(agentCards(store).map((q) => q.id), [first.id], `${settled}: no card was made for the older message again`);
+    }
+  });
+}
+
+test("a review close that cites a PR merged before the agent asked brings the question back once, and the close of that second card stands", (t) => {
+  // Each scan the review closes what the scan before opened, the scan asks
+  // under its key and the sweep under its own. `ask` and `sweeps` say which
+  // of the two run.
+  const scans = ({ ask, sweeps }) => {
+    const { store, clock } = storeAt(t);
+    const askedAt = iso(clock.now - HOUR);
+    // The agent asked two hours after its PR merged, and the review's reason
+    // cites that merge: it says nothing about this ask.
+    const threads = [row(askedAt, { pr: { ref: PR, state: "MERGED", mergedAt: iso(clock.now - 3 * HOUR), head: "aaaaaaaaaa" } })];
+    const cards = [];
+    const fresh = [];
+    for (let scan = 1; scan <= 48; scan += 1) {
+      clock.now += HOUR;
+      show(store, clock, threads);
+      for (const id of fresh.splice(0)) store.closeByReview(id, { category: "stale", reason: "PR #12 is merged; nothing left to decide" });
+      const opened = [
+        ...(ask ? [store.upsertQuestion(scanAsk(askedAt, { prRef: PR }))] : []),
+        ...(sweeps ? sweep(store, clock).map((surfaced) => store.question(surfaced.questionId)) : [])
+      ].filter((q) => q.status === "open" && !q.suppressed && !cards.includes(q.id));
+      for (const q of opened) {
+        cards.push(q.id);
+        fresh.push(q.id);
+      }
+    }
+    return { store, clock, askedAt, cards };
+  };
+  // Until 2026-12-17 the two took turns for good: each one's new card ended
+  // what was remembered of the other's close. 47 cards in these two days.
+  const both = scans({ ask: true, sweeps: true });
+  assert.equal(both.cards.length, 2, "the scan's card, and one more look from the sweep");
+  const [first, second] = both.cards.map((id) => both.store.question(id));
+  assert.deepEqual([first.resolvedBy, first.secondLook, second.resolvedBy, second.secondLook], ["review", undefined, "review", true]);
+  assert.equal(both.store.state.consideredAsks[SESSION].secondLook, true);
+  assert.deepEqual(both.store.openQuestions(), []);
+  // Either one alone asks once, as before.
+  assert.equal(scans({ ask: true, sweeps: false }).cards.length, 1);
+  assert.equal(scans({ ask: false, sweeps: true }).cards.length, 1);
+
+  // A newer agent message is a change, and a new question.
+  const newerAt = iso(both.clock.now - 60_000);
+  const newer = both.store.upsertQuestion(scanAsk(newerAt, { prRef: PR, body: "Merged. Deploy now or wait for Monday?" }));
+  assert.deepEqual([newer.status, newer.suppressed, newer.secondLook], ["open", undefined, undefined]);
 });
 
 // One Paseo chat that stopped on a question.

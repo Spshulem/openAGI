@@ -541,11 +541,15 @@ on; the same outreach item updates in place. The supervisor's own questions
   question comes back only when something changes: the agent posts a newer
   message, the PR it was about gets a new commit, or you reopen it. No clock
   brings it back, and the same holds for one nobody answered in its day
-  (owner decision 2026-12-17). Time the service was not running does not
-  count toward that day. One closed because its PR merged or closed stays
-  closed the same way; any other rule's close, and a mute, still return the
-  ask when the rule's condition or the mute ends. A close made while the PR
-  could not be read is reviewed once more when it reads. A Codex question
+  (owner decision 2026-12-17). Time the service was not running, or the
+  host slept for more than 10 minutes, does not count toward that day: the
+  expiry shown moves out by that much, and the card itself does not change.
+  One a rule closed because its PR merged or closed stays closed the same
+  way (the rule says so on the close); any other rule's close, and a mute,
+  still return the ask when the rule's condition or the mute ends. A close
+  made while the PR could not be read is reviewed once more when it reads,
+  and so is a review's close that cites a PR merged before the agent asked;
+  the close of that second look stands. A Codex question
   card is asked once, not again after a day. The supervisor's own questions
   (ready, stuck, limits) stay closed for up to 6 hours; then the same ask is
   a new question, reviewed again before it pings. A changed ask is a new

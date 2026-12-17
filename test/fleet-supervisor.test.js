@@ -2431,6 +2431,38 @@ test("a review close made while the PR could not be read is looked at once more 
   assert.equal(supervisor.store.openQuestions().filter((q) => q.kind === "agent-ask").length, 0);
 });
 
+test("a PR that merges while the agent's question is open closes it for good: the scan's rule says its close is final", async (t) => {
+  let now = NOW;
+  let state = { state: "OPEN" };
+  const model = fakeModel((entries) => entries.map((e) => ({ id: e.id, decision: "keep", reason: "needs the owner" })));
+  const { supervisor } = fixture(t, {
+    threads: [makeThread({ lastAgentText: "The export found a double charge. Which do you want: (A) refund the customer now, or (B) hold until Monday? I need your decision before I continue." })],
+    now: () => now, review: REVIEW_ON,
+    deps: {
+      runModel: model.runModel,
+      readLocalGit: async () => ({ head: HEAD, branch: "spencer/fix", upstream: "origin/spencer/fix", ahead: 0, remote: "acme/app" }),
+      fetchPrStates: async () => new Map([["acme/app#7", makePr(state)]])
+    }
+  });
+  const asks = () => supervisor.store.state.questions.filter((q) => q.kind === "agent-ask");
+  await supervisor.tick();
+  assert.deepEqual(asks().map((q) => q.status), ["open"]);
+  // A scan every twenty minutes for a day. The PR merges five hours in: the
+  // agent asked before that, so the merge settles its question.
+  let openAgain = 0;
+  for (let scan = 1; scan <= 72; scan += 1) {
+    now += 20 * MIN;
+    if (scan === 15) state = { state: "MERGED", mergedAt: new Date(now).toISOString() };
+    await supervisor.tick();
+    if (scan > 15 && supervisor.store.openQuestions().some((q) => q.kind === "agent-ask")) openAgain += 1;
+  }
+  // The agent's message still stands, so every scan asks it again. Until
+  // 2026-12-17 a rule's close lapsed after ten minutes and the ask was a
+  // new card that the rule closed on the next scan, scan after scan.
+  assert.deepEqual(asks().map((q) => [q.status, q.resolveReason, q.resolvedFinal, q.reopenHistory]), [["resolved", "#7 merged", true, undefined]]);
+  assert.equal(openAgain, 0);
+});
+
 test("an owner answer in flight wins over a review that closes the question", async (t) => {
   let release = null;
   const sent = [];
