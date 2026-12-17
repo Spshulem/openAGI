@@ -11571,14 +11571,17 @@ Command preview: ${card.command ?? "(not supplied)"}`,
       activeWork,
       ...this.requestDirectiveOptions(),
       followThroughWatches: this.store.state.followThroughWatches,
-      limit,
+      // Cache the full bounded dashboard view; apply the caller's limit only
+      // when returning it so a first small request cannot truncate later
+      // refreshes for the Requests page.
+      limit: 400,
       statusFilter: status,
       projectFilter: project,
-      windowDays,
+      windowDays: Math.max(90, windowDays),
       now
     });
     this._fastRequestsCache = { cachedAt: now, windowDays, result };
-    return result;
+    return this._filterFastRequests(result, { limit, status, project, windowDays, now });
   }
 
   _filterFastRequests(result, { limit = 250, status = null, project = null, windowDays = 14, now = this.now() } = {}) {
