@@ -601,6 +601,38 @@ test("time the service was not running is not counted against an open agent ques
   assert.equal(restarted.upsertQuestion(scanAsk(askedAt, {}, sessions[0])).suppressed, true);
 });
 
+test("a service that keeps crashing on start is one outage, however many starts it takes: the owner had none of that time", (t) => {
+  const { dir, clock, store } = storeAt(t);
+  const ask = store.upsertQuestion(scanAsk(iso(clock.now - HOUR)));
+  const start = clock.now;
+  // An hour of scans, then thirty hours in which the service is started every
+  // thirty seconds and dies five seconds later, each start opening the state.
+  clock.now = start + HOUR;
+  show(store, clock, []);
+  let last = store;
+  for (let at = start + HOUR + 30_000; at <= start + 31 * HOUR; at += 30_000) {
+    clock.now = at;
+    last = new FleetStore({ dir, now: () => clock.now });
+    clock.now = at + 5_000;
+    show(last, clock, []);
+  }
+  assert.equal(last.question(ask.id).status, "open", "an hour was all the owner had");
+  assert.equal(last.state.downtime.length, 1, "3,600 starts of one outage are one span, not the 500 the list keeps");
+  assert.deepEqual(last.state.downtime[0], { from: start + HOUR, to: start + 31 * HOUR });
+  // It runs again: the twenty-three hours left, then the question expires.
+  clock.now = start + 31 * HOUR + 22 * HOUR;
+  assert.equal(last.question(ask.id).status, "open");
+  clock.now = start + 31 * HOUR + 24 * HOUR;
+  assert.equal(last.question(ask.id).status, "expired");
+  // A stop that follows more than a minute of running is its own outage.
+  const again = last.upsertQuestion(scanAsk(iso(clock.now), {}, "paseo:srv.other"));
+  show(last, clock, []);
+  clock.now += 3 * HOUR;
+  const later = new FleetStore({ dir, now: () => clock.now });
+  assert.equal(later.state.downtime.length, 2);
+  assert.equal(later.question(again.id).status, "open");
+});
+
 test("a restart or a reload of the state file changes no card's revision, and a reload moves no question's day: the owner's tap still lands", async (t) => {
   const { dir, clock } = storeAt(t);
   // One running service: the Supervisor and the route a device talks to.

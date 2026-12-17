@@ -85,6 +85,11 @@ const CONSIDERED_ASKS_KEPT = 2000;
 // of restarts on a node that restarts twenty times a day. Past that the
 // oldest span is forgotten and its time counts against a question's day.
 const DOWNTIME_SPANS_KEPT = 500;
+// A stop that begins within a minute of the last one's end is the same
+// outage: a service that crashes on start runs for seconds between stops,
+// and the owner had none of that time. Joined, so one crash loop takes one
+// span and cannot push earlier outages off the list.
+const DOWNTIME_JOIN_MS = 60 * 1000;
 // The service marks itself running once a minute (markRunning). A mark this
 // late means the process did not run in between: its host slept. Ten missed
 // marks are no hiccup of a running process, and a sleep too short to notice
@@ -2626,7 +2631,10 @@ export class FleetStore {
     if (!Number.isFinite(from) || !(to > from)) return;
     const waiting = this.state.questions.filter((q) => q.status === "open" && AGENT_KINDS.has(q.kind) && liveSinceMs(q) < to);
     if (!waiting.length) return;
-    this.state.downtime = [...this.state.downtime, { from, to }].slice(-DOWNTIME_SPANS_KEPT);
+    const last = this.state.downtime.at(-1);
+    this.state.downtime = last && from - last.to <= DOWNTIME_JOIN_MS
+      ? [...this.state.downtime.slice(0, -1), { from: Math.min(last.from, from), to: Math.max(last.to, to) }]
+      : [...this.state.downtime, { from, to }].slice(-DOWNTIME_SPANS_KEPT);
     for (const question of waiting) question.expiresAt = iso(expiryMs(question, this.state.downtime));
     this._save();
   }
