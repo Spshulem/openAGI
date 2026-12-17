@@ -1891,6 +1891,12 @@
       "task": "self-update"
     },
     {
+      "id": "supervisor-checkin",
+      "name": "Supervisor check-in",
+      "enabled": true,
+      "task": "supervisor-checkin"
+    },
+    {
       "id": "task-activity-scan",
       "name": "Auto-detect task completion / progress from screen",
       "enabled": true,

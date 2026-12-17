@@ -20,6 +20,7 @@ import { registerFleetTools } from "../src/fleet/tools.js";
 import { createFleetRoute } from "../src/fleet/routes.js";
 import { ToolRegistry } from "../src/tool-registry.js";
 import { PendingActionStore } from "../src/pending-actions.js";
+import { echoCheckinTurn } from "./support/checkin-turn.js";
 
 const NOW = Date.parse("2026-12-02T05:00:00.000Z");
 
@@ -228,6 +229,9 @@ test("only current P0/P1 owner decisions interrupt main; routine review and reca
   supervisor.proactiveSupervisorChat = true;
   const posted = [];
   supervisor.postSupervisorChatUpdate = async (text) => { posted.push(text); return { posted: true }; };
+  // The check-in's review turn, stubbed: it restates what it is handed.
+  const reviews = [];
+  supervisor.deps.checkinTurn = echoCheckinTurn({ calls: reviews });
 
   const ask = (key, priority, title, body, options, meta = {}) => supervisor.store.upsertQuestion({
     kind: "agent-ask", dedupeKey: key, threadKey: `coding:${key}`, title, body, options,
@@ -262,12 +266,18 @@ test("only current P0/P1 owner decisions interrupt main; routine review and reca
   const first = await supervisor.maybePostProactiveSupervisorDigest({ started: NOW });
   assert.equal(first.posted, true);
   assert.equal(posted.length, 1);
-  assert.match(posted[0], /30 days.*90 days/i);
+  assert.match(posted[0], /30 days[\s\S]*90 days/i);
   assert.match(posted[0], /Open decision and original source/);
   assert.doesNotMatch(posted[0], /assign|delimiter|deployment/i);
+  // Chosen by code before any review: the quiet ask, the reviewer's work and
+  // the Supervisor's own recap never reach the turn that words the check-in.
+  assert.equal(reviews.length, 1);
+  assert.equal(reviews[0].candidates.length, 1);
+  assert.doesNotMatch(reviews[0].text, /assign an independent reviewer|CSV delimiter|Approve a deployment/i);
   const second = await supervisor.maybePostProactiveSupervisorDigest({ started: NOW + 60_000 });
   assert.equal(second.posted, false);
   assert.equal(posted.length, 1);
+  assert.equal(reviews.length, 1, "nothing new, so no second review");
   assert.equal(supervisor.store.question(important.id).status, "open");
 });
 

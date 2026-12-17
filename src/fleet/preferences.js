@@ -320,6 +320,41 @@ export function parseAutoSlicesEnv(raw) {
   return Object.fromEntries(keys.map((key) => [key, enabled.has(key) ? "auto" : "ask"]));
 }
 
+// Who words a Supervisor check-in: "agent" (a read-only Supervisor turn
+// reads the evidence and writes each item) or "template" (code fills the
+// four-part form, as before).
+export const CHECKIN_COMPOSERS = Object.freeze(["agent", "template"]);
+
+// The composer in force. OPENAGI_SUPERVISOR_CHECKIN_COMPOSER, when set to a
+// valid value, holds whatever is stored: it is the operator's switch, and
+// the stored preference (which the first save fills with the default) must
+// not be able to mask it. Read here, never saved, so removing the variable
+// returns to the owner's own choice.
+export function effectiveCheckinComposer(preferences, env = process.env) {
+  return checkinComposerInForce(preferences, { env }).composer;
+}
+
+// The composer in force and what decided it:
+//   "environment"      the operator's variable holds it;
+//   "worker-only-node" this computer is paired worker-only, so its check-ins
+//                      stay in its own Supervisor chat and never reach the
+//                      owner's chat on the main: it uses the fixed form and
+//                      runs no review turn for a check-in nobody is shown.
+//                      Only the variable set to "agent" changes that;
+//   "owner-setting"    the stored preference.
+export const CHECKIN_COMPOSER_REASONS = Object.freeze({
+  "owner-setting": "The owner's saved setting.",
+  environment: "OPENAGI_SUPERVISOR_CHECKIN_COMPOSER is set on the computer that runs check-ins and holds until it is removed.",
+  "worker-only-node": "The computer that runs check-ins is paired worker-only: its check-ins stay in its own Supervisor chat and never reach the owner's chat on the main, so it uses the fixed form and runs no review turn. Only OPENAGI_SUPERVISOR_CHECKIN_COMPOSER=agent on that computer changes this."
+});
+
+export function checkinComposerInForce(preferences, { env = process.env, workerOnlyNode = false } = {}) {
+  const forced = String(env?.OPENAGI_SUPERVISOR_CHECKIN_COMPOSER ?? "").trim().toLowerCase();
+  if (CHECKIN_COMPOSERS.includes(forced)) return { composer: forced, reason: "environment" };
+  if (workerOnlyNode) return { composer: "template", reason: "worker-only-node" };
+  return { composer: preferences?.checkinComposer === "template" ? "template" : "agent", reason: "owner-setting" };
+}
+
 export function defaultPreferences(env = process.env) {
   const rawAuto = String(env?.OPENAGI_SUPERVISOR_AUTO_APPROVE ?? "").trim().toLowerCase();
   const autoApprove = !["0", "false", "no", "off", "ask"].includes(rawAuto);
@@ -352,6 +387,7 @@ export function defaultPreferences(env = process.env) {
     cadence,
     checkinCooldownMinutes: null,
     checkinFormat: null,
+    checkinComposer: "agent",
     defaultAgentLocation,
     defaultAgentHost: null,
     defaultProvider: "claude",
@@ -407,6 +443,7 @@ export function normalizePreferences(raw) {
   const checkinFormat = typeof raw.checkinFormat === "string" && raw.checkinFormat.trim()
     ? clampTextLines(redactSecrets(raw.checkinFormat.trim()), 600)
     : null;
+  const checkinComposer = CHECKIN_COMPOSERS.includes(raw.checkinComposer) ? raw.checkinComposer : base.checkinComposer;
   const rawAgentLocation = typeof raw.defaultAgentLocation === "string" ? raw.defaultAgentLocation.trim().toLowerCase() : "";
   const defaultAgentLocation = AGENT_LOCATIONS.includes(rawAgentLocation) ? rawAgentLocation : base.defaultAgentLocation;
   const defaultAgentHost = typeof raw.defaultAgentHost === "string" && raw.defaultAgentHost.trim()
@@ -520,6 +557,7 @@ export function normalizePreferences(raw) {
     cadence,
     checkinCooldownMinutes,
     checkinFormat,
+    checkinComposer,
     defaultAgentLocation,
     defaultAgentHost,
     defaultProvider,
@@ -930,6 +968,7 @@ export function applyPreferencePatch(rawPrefs, patch = {}, { now = Date.now() } 
   } else if (typeof patch.checkinFormat === "string" && patch.checkinFormat.trim()) {
     prefs.checkinFormat = clampTextLines(redactSecrets(patch.checkinFormat.trim()), 600);
   }
+  if (CHECKIN_COMPOSERS.includes(patch.checkinComposer)) prefs.checkinComposer = patch.checkinComposer;
   if (typeof patch.defaultAgentLocation === "string") {
     const cleanLocation = patch.defaultAgentLocation.trim().toLowerCase();
     if (AGENT_LOCATIONS.includes(cleanLocation)) {

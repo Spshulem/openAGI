@@ -27,7 +27,7 @@ import { extractBlockerSignals, findUnblockingSiblings, planBlockerUnblock } fro
 import { createExecutor, isPresenceBlock } from "./executor.js";
 import { JUDGED_PLAYBOOKS, agentReply, createNudgeJudge } from "./judge.js";
 import { createNotifier, isQuietHour, resolveQuietTimeZone } from "./notify.js";
-import { buildContextRequestMessage, classifyAsk, decisionContextFromQuestion, groupItemName, isFailoverHold, renderDecisionContext, shouldHoldForContext, stripInternalIds } from "./decision-context.js";
+import { buildContextRequestMessage, classifyAsk, decisionContextFromQuestion, decisionSource, groupItemName, isFailoverHold, renderDecisionContext, shouldHoldForContext, stripInternalIds } from "./decision-context.js";
 import { classifyErrorText } from "./errors.js";
 import { BUNDLED_PLAYBOOKS_DIR, loadOwnerNotes, loadPlaybooks, renderTemplate, userPlaybooksDir } from "./playbooks.js";
 import { agentAskKey, asksToMergePr, chooseRoute, classifyDeliveryFailure, decideInfra, decideThread, dedupeDecisions, deliveryFailureLabel, infraHealth, ownerActiveUntil, ownerDrivenUntil, ownerLabel, repeatsLastSend, sharedBlocker } from "./policy.js";
@@ -42,8 +42,32 @@ import { MergeAttempts, mergeAttemptKey } from "./merge-attempts.js";
 import { HANDOFF_RETRY_MS, HandoffQueue, handoffStaleReason } from "./handoff-queue.js";
 import { HandoffWatchStore, evaluateHandoffWatch, formatCharterHeaderForWorker } from "./handoff-watch.js";
 import { throttleFor } from "./github-throttle.js";
-import { AFFIRMATIVE_ANSWERS, applyPreferencePatch, classifyQuestionSlice, effectiveCheckinCooldownMs, isSuppressedByQuietCadence, isSuppressedFromProactiveChat, SAFE_SLICES, autoSliceAnswer, recordAutonomousSliceAction, recordPreferenceSignal, syncLearnedMergeHabitsToPreferences } from "./preferences.js";
-import { dedupeDecisionDeltas, reviewProactiveUpdateWithAgent } from "./proactive-gate.js";
+import { AFFIRMATIVE_ANSWERS, applyPreferencePatch, classifyQuestionSlice, effectiveCheckinCooldownMs, isSuppressedByQuietCadence, isSuppressedFromProactiveChat, SAFE_SLICES, autoSliceAnswer, recordAutonomousSliceAction, recordPreferenceSignal, syncLearnedMergeHabitsToPreferences, checkinComposerInForce } from "./preferences.js";
+import { dedupeDecisionDeltas, reviewProactiveUpdateWithAgent, isProactiveCheckinMessage } from "./proactive-gate.js";
+import {
+  CHECKIN_DRAFT_TTL_MS,
+  CHECKIN_FAILURES_BEFORE_FALLBACK,
+  CHECKIN_ORIGIN,
+  CHECKIN_REJUDGE_MS,
+  CHECKIN_REJUDGE_URGENT_MS,
+  CHECKIN_RUN_STALE_MS,
+  CHECKIN_SESSION_ID,
+  CHECKIN_SKIP_VERDICTS,
+  CHECKIN_SUBMIT_ATTEMPTS,
+  CHECKIN_SUBMIT_TOOL,
+  CHECKIN_TURN_TIMEOUT_MS,
+  assembleCheckinBundle,
+  checkinExpectation,
+  checkinFacts,
+  checkinRetryDelayMs,
+  checkinSkipSupport,
+  checkinSubmitTool,
+  renderCheckinTurnText,
+  renderComposedItem,
+  runCheckinTurn,
+  validateCheckinSubmission
+} from "./checkin-compose.js";
+import { formatProjectChartersContext } from "./project-charters.js";
 import { batchActCards, inspectRepoStatus, listWorkspaces, readChatTranscript, startNativeCodingSession, startPaseoSession, startSession } from "./coordinator.js";
 import { archiveSessions, listCleanupCandidates, requestSessionCloseout, summarizeCleanupForStatus } from "./cleanup.js";
 import { buildSessionLifecycleAudit } from "./session-lifecycle.js";
@@ -111,6 +135,15 @@ import {
 import { HistoryPrecedentMiner } from "./history-precedent-miner.js";
 
 const MIN = 60_000;
+// A check-in: at most four decisions and 6,000 characters, each with a fixed
+// share. No counts, backlog, FYIs or routine recovery: only what needs the
+// owner now.
+const CHECKIN_MAX_DECISIONS = 4;
+const CHECKIN_DIGEST_MAX = 6000;
+const CHECKIN_PER_DECISION = 1400;
+const CHECKIN_WHY = "_Picked because each is new or changed since the last check-in, waits on your call, and its context is verified from the source; everything else is handled by the Supervisor or unchanged._";
+const CHECKIN_UNAVAILABLE_NOTE = "_Automatic summary: the Supervisor's review was unavailable._";
+const CHECKIN_UNSURE_NOTE = "_Automatic summary: the Supervisor's review could not settle this one._";
 const SOURCE_TIMEOUT_MS = 90_000;
 const GIT_CONCURRENCY = 8;
 const MAX_BRANCH_LOOKUPS = 8;
@@ -1223,6 +1256,9 @@ function buildQuestionContextSnapshot(thread, pr) {
     paseoWorkspaceId: thread?.meta?.workspaceId ?? null,
     paseoHasWorkspaceId: Boolean(thread?.meta && Object.prototype.hasOwnProperty.call(thread.meta, "workspaceId") && thread.meta.workspaceId !== undefined),
     serverId: thread?.meta?.serverId ?? null,
+    // Kept with the question: whose session it is must still be known when
+    // the session itself is not listed (its host unreachable after a restart).
+    ...(thread?.kind === "paseo" && typeof thread.meta?.isLocalHost === "boolean" ? { remoteHost: !thread.meta.isLocalHost } : {}),
     aliases: Array.isArray(thread?.meta?.aliases) ? thread.meta.aliases.slice(0, 4) : [],
     agentSummary: snapshotAgentSummary(thread),
     lastUserText: clampTailLines(redactSecrets(thread?.lastUserText || ""), 600) || null,
@@ -1611,6 +1647,20 @@ export class FleetSupervisor {
     this.unreadPrRefs = new Set();
     // Refs GitHub reported MERGED: final, so never read again as candidates.
     this.mergedPrs = new Set();
+    // The check-in review in flight (one at a time), and reviewed items
+    // whose post was deferred: decisionKey -> { kind, row, ..., at }, so a
+    // cooldown or quiet hour does not cost a second review of the same thing.
+    this.checkinRun = null;
+    this.checkinDrafts = new Map();
+    this.checkinReviews = [];
+    // The scheduled run that is past its instant part (asking the hub,
+    // reviewing, at the gate, posting), awaited or not: a promise of its
+    // summary. A run that arrives meanwhile waits for the next time.
+    this.checkinInFlight = null;
+    this.checkinInFlightSince = 0;
+    // A scheduled check-in that arrived before a scan had finished: it runs
+    // when that scan does, from what the scan found.
+    this.checkinAfterScan = null;
     // Conductor thread key -> the PR the last scan that read GitHub picked.
     this.conductorPicks = new Map();
     this.answering = new Set();
@@ -4458,7 +4508,9 @@ Command preview: ${card.command ?? "(not supplied)"}`,
       try { return build(); } catch (error) { degrade(name, error); return fallback; }
     };
     const deck = part("deck", () => buildSupervisorDeck(baseState, {
-      preferences: store.preferences(),
+      // The composer read out is the one in force, with what decided it
+      // (the environment or a worker-only pairing can hold it).
+      preferences: { ...store.preferences(), ...this.checkinComposerReadOut() },
       now: this.now(),
       threadsByKey: new Map([...this.knownThreads, ...this.lastThreads]),
       prsByKey: this.lastPrs,
@@ -8901,6 +8953,9 @@ Command preview: ${card.command ?? "(not supplied)"}`,
             ...(Array.isArray(metadata?.decisionKeys) ? { decisionKeys: metadata.decisionKeys } : {}),
             ...(Array.isArray(metadata?.decisionTokens) ? { decisionTokens: metadata.decisionTokens } : {}),
             ...(Array.isArray(metadata?.decisionKinds) ? { decisionKinds: metadata.decisionKinds } : {}),
+            // Who worded a check-in. Stored with the message: the assent
+            // check reads it to tell code-built text from model-written.
+            ...(["agent", "template"].includes(metadata?.composedBy) ? { composedBy: metadata.composedBy } : {}),
             ...(reviewedFlag ? { agentReviewed: true } : {})
           }
         : null;
@@ -8994,6 +9049,7 @@ Command preview: ${card.command ?? "(not supplied)"}`,
           suppressed: true,
           deferred: isDeferred,
           agentReviewed,
+          ...(verdict.alreadyPosted === true ? { alreadyPosted: true } : {}),
           reason: verdict.reason || "suppressed_by_hub"
         };
       }
@@ -9029,6 +9085,7 @@ Command preview: ${card.command ?? "(not supplied)"}`,
     let deliveredRemote = false;
     let suppressedRemote = false;
     let deferredRemote = false;
+    let alreadyPostedRemote = false;
     let remoteReason = null;
     if (remoteRequired) {
       try {
@@ -9062,6 +9119,7 @@ Command preview: ${card.command ?? "(not supplied)"}`,
                 if (body?.suppressed === true) {
                   suppressedRemote = true;
                   deferredRemote = Boolean(body?.deferred === true || body?.reason === "hub_cooldown");
+                  alreadyPostedRemote = body?.alreadyPosted === true;
                   remoteReason = typeof body?.reason === "string" ? body.reason : null;
                 }
               } catch { /* non-JSON ok response */ }
@@ -9093,6 +9151,7 @@ Command preview: ${card.command ?? "(not supplied)"}`,
         posted: false,
         suppressed: true,
         deferred: deferredRemote,
+        ...(alreadyPostedRemote ? { alreadyPosted: true } : {}),
         ...(remoteReason ? { reason: remoteReason } : {}),
         deliveredRemote: true,
         deliveredLocal: false,
@@ -9466,9 +9525,72 @@ Command preview: ${card.command ?? "(not supplied)"}`,
     };
   }
 
-  async maybePostProactiveSupervisorDigest({ started, snapshot = null }) {
+  checkinComposer() {
+    return this.checkinComposerInForce().composer;
+  }
+
+  // The composer in force and what decided it (see checkinComposerInForce
+  // in preferences.js). A worker-only node is one paired to a main without
+  // the owner's credential: what it posts stays in its own Supervisor chat.
+  checkinComposerInForce() {
+    let workerOnlyNode = false;
+    try {
+      const nodeConfig = this.dataDir ? readNodeConfig(this.dataDir) : null;
+      workerOnlyNode = Boolean(nodeConfig?.remote && !nodeConfig?.ownerProxyToken);
+    } catch { workerOnlyNode = false; }
+    return checkinComposerInForce(this.store.preferences(), { workerOnlyNode });
+  }
+
+  // The two fields state and fleet_status show for it.
+  checkinComposerReadOut() {
+    const inForce = this.checkinComposerInForce();
+    return { checkinComposer: inForce.composer, checkinComposerReason: inForce.reason };
+  }
+
+  // On a node paired to a hub the owner's next "yes" is read by the hub.
+  // Only a hub that stores who worded a check-in keeps a model-written one
+  // out of that reading, so the hub is asked before one is written: an
+  // append with no messages changes nothing, and a hub from before the
+  // mark existed refuses it. No clear answer means the fixed form.
+  async hubKeepsComposerMark() {
+    const nodeConfig = this.dataDir ? readNodeConfig(this.dataDir) : null;
+    if (!(nodeConfig?.remote && nodeConfig?.ownerProxyToken)) return true;
+    const fetchFn = this.deps.supervisorChatFetch ?? this.deps.fetchImpl ?? globalThis.fetch;
+    if (typeof fetchFn !== "function") return false;
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 10_000);
+    timer.unref?.();
+    try {
+      const res = await fetchFn(`${String(nodeConfig.remote).replace(/\/+$/, "")}/conversations/supervisor/append`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "Authorization": `Bearer ${nodeConfig.ownerProxyToken}`,
+          "X-OpenAGI-Node-ID": readOrCreateIdentity(this.dataDir).nodeId
+        },
+        body: JSON.stringify({ conversationId: "main", messages: [], probe: true }),
+        signal: controller.signal
+      });
+      if (!res?.ok || typeof res.json !== "function") return false;
+      const body = await res.json();
+      return Array.isArray(body?.keeps) && body.keeps.includes("composedBy");
+    } catch {
+      return false;
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  // Which open decisions a check-in may raise right now. Every permission
+  // rule lives here and runs before any model is asked anything: check-ins
+  // enabled, quiet hours, cadence, cooldown, mutes, owner holds, the
+  // single-publisher rule, verified context, and the surfaced-decision
+  // ledger (new or materially changed only). Returns { stop, result } when
+  // there is nothing to consider, else the top candidates and every
+  // eligible one.
+  selectCheckinCandidates({ started, snapshot = null }) {
     const enabled = Boolean(this.timer) || this.proactiveSupervisorChat || this.config?.proactiveSupervisorChat === true;
-    if (!enabled) return null;
+    if (!enabled) return { stop: true, result: null };
     const nodeConfig = this.dataDir ? readNodeConfig(this.dataDir) : null;
     const remoteHubManaged = Boolean(nodeConfig?.remote && nodeConfig?.ownerProxyToken);
     const explicitQuietConfig = this.proactiveQuietHoursExplicit
@@ -9484,12 +9606,12 @@ Command preview: ${card.command ?? "(not supplied)"}`,
       const quiet = this.proactiveQuietHours ?? this.config?.notify?.quietHours ?? this.config?.limits?.quietHours ?? DEFAULTS.quietHours;
       const tz = this.proactiveTimeZone ?? resolveQuietTimeZone(this.runtime, this.config);
       if (isQuietHour(new Date(started), quiet, tz)) {
-        return { posted: false, deferred: true, reason: "quiet_hours" };
+        return { stop: true, result: { posted: false, deferred: true, reason: "quiet_hours" } };
       }
     }
 
     const notifyPrefs = this.store.preferences();
-    if (notifyPrefs.cadence === "off") return { posted: false, reason: "cadence-off" };
+    if (notifyPrefs.cadence === "off") return { stop: true, result: { posted: false, reason: "cadence-off" } };
     const nowMs = this.now();
     // Enforce global cooldown between check-ins on live daemons or whenever an
     // explicit checkinCooldownMinutes preference / proactiveCooldownMs is configured.
@@ -9512,7 +9634,7 @@ Command preview: ${card.command ?? "(not supplied)"}`,
     const contexts = new Map();
     const openQs = this.store.openQuestions().map(q => this.questionForOwner(q)).filter(Boolean).filter((q) => !this.awaitingReview.has(q.id) && !q.snoozedAt
       && !(isDeployApprovalGoalGate(q) && this.isStaleGoalGateQuestion(q)));
-    if (!openQs.length) return { posted: false, reason: "no-delta" };
+    if (!openQs.length) return { stop: true, open: cooling ? null : new Map(), result: { posted: false, reason: "no-delta" } };
     // Reuse the card projection, including live PR state, context holds,
     // canonical deduplication, and the same owner-only classification.
     const deck = this.ownerDecisionDeck(openQs, snapshot ?? this.store.state.snapshot, { onCardError: () => {} });
@@ -9537,7 +9659,10 @@ Command preview: ${card.command ?? "(not supplied)"}`,
       if (q.threadKey) {
         if (this.store.providerFailoverFor?.(q.threadKey)) return false;
         const thread = this.lastThreads.get(q.threadKey) ?? this.knownThreads.get(q.threadKey) ?? null;
-        if (thread && thread.kind === "paseo" && this.config?.paseo?.manageRemoteHosts !== true && thread.meta?.isLocalHost === false) return false;
+        // A session not listed in this process (its host unreachable since a
+        // restart) is judged by what its question recorded when it was.
+        const remote = thread ? thread.kind === "paseo" && thread.meta?.isLocalHost === false : q.contextSnapshot?.remoteHost === true;
+        if (remote && this.config?.paseo?.manageRemoteHosts !== true) return false;
       }
       const ctx = card.decisionContext;
       contexts.set(q.id, ctx);
@@ -9555,10 +9680,32 @@ Command preview: ${card.command ?? "(not supplied)"}`,
       const ctx = contexts.get(q.id);
       return Boolean(ctx && !ctx.missing.includes("decision") && (ctx.goal || ctx.itemName) && (ctx.blocked || ctx.status));
     });
-    const { deltas: rawDeltas } = this.store.diffSurfacedDecisions(verified, { now: started });
+    const { deltas: unsurfaced } = this.store.diffSurfacedDecisions(verified, { now: started });
+    // Every decision a check-in could still raise in its present state, for
+    // pruneCheckinDrafts. Not known while the cooldown hides all but the
+    // urgent ones.
+    const open = cooling ? null : new Map(unsurfaced.map((delta) => [delta.decisionKey, delta.materialHash]));
+    // A decision the check-in already looked at and did not post is not
+    // judged again while it is unchanged: until its material hash changes or
+    // the re-judge window passes (shorter for an urgent one).
+    const skipped = [];
+    // The fixed form asks no review, so a review's earlier verdict does not
+    // hide anything from it: switching the composer off also switches off
+    // what the review decided. The gate's own votes still stand.
+    const reviewJudges = this.checkinComposer() === "agent";
+    const rawDeltas = unsurfaced.filter((delta) => {
+      const record = this.store.checkinVerdict(delta.decisionKey);
+      if (!record || record.materialHash !== delta.materialHash) return true;
+      if (record.by === "agent" && !reviewJudges) return true;
+      const windowMs = urgentIds.has(delta.question.id) ? CHECKIN_REJUDGE_URGENT_MS : CHECKIN_REJUDGE_MS;
+      if (nowMs - (Date.parse(record.decidedAt) || 0) >= windowMs) return true;
+      skipped.push(delta.decisionKey);
+      return false;
+    });
+    this.store.touchCheckinVerdicts(skipped, { now: started });
     if (!rawDeltas.length) {
-      if (cooling) return { posted: false, reason: "cooldown" };
-      return { posted: false, reason: "no-delta" };
+      if (cooling) return { stop: true, result: { posted: false, reason: "cooldown" } };
+      return { stop: true, open, result: { posted: false, reason: "no-delta" } };
     }
 
     // The top few, most consequential first: merge/ready asks, then agent
@@ -9568,71 +9715,583 @@ Command preview: ${card.command ?? "(not supplied)"}`,
     const sortedDeltas = [...rawDeltas].sort((a, b) => Number(urgentIds.has(b.question.id)) - Number(urgentIds.has(a.question.id)) || rank(a.question) - rank(b.question) || changedAt(b.question) - changedAt(a.question));
     // Collapse duplicate sessions targeting the exact same project/title or PR
     // so identical items never appear back-to-back in one check-in.
-    const deltas = dedupeDecisionDeltas(sortedDeltas, (q) => contexts.get(q.id));
-    if (!deltas.length) return { posted: false, reason: "no-delta" };
+    const deltas = dedupeDecisionDeltas(sortedDeltas, (q) => contexts.get(q.id))
+      .map((delta) => ({ ...delta, ctx: contexts.get(delta.question.id) ?? this.decisionContextFor(delta.question), urgent: urgentIds.has(delta.question.id) }));
+    if (!deltas.length) return { stop: true, open, result: { posted: false, reason: "no-delta" } };
+    // At most four per check-in; the rest stay pending for the next one.
+    return { stop: false, open, deltas: deltas.slice(0, CHECKIN_MAX_DECISIONS), eligible: deltas };
+  }
 
-    // At most four, each with a fixed share of the message; only what fits is
-    // sent, and unsent decisions stay pending. No counts, backlog, FYIs or
-    // routine recovery: the check-in is only what needs the owner now.
-    const MAX_DECISIONS = 4;
-    const DIGEST_MAX = 6000;
-    const PER_DECISION = 1400;
+  // The fixed four-part form for one decision: the whole check-in when the
+  // composer is "template", and the fallback when the review could not word
+  // an item. `note` says why the owner is reading the form.
+  renderTemplateItem({ question: q, change, ctx }, { note = null } = {}) {
+    const badge = change === "updated" ? "Changed" : "New";
+    const name = ctx?.itemName || stripInternalIds(q.title) || "Untitled decision";
+    // Context may be shortened to the per-decision share; the decision and
+    // every option never are (shown whole, or deferred by the size check).
+    const body = renderDecisionContext(ctx, { markdown: true, compact: true, maxChars: CHECKIN_PER_DECISION, preserveDecision: true })
+      ?? renderDecisionContext(ctx, { markdown: true, compact: true });
+    return [`**${badge}: ${clampText(name, 140)}**`, ...(note ? [note] : []), body,
+      `[Open decision and original source](/fleet?q=${encodeURIComponent(q.id)})`];
+  }
+
+  // Earlier check-ins that named this decision, oldest first, each with what
+  // the owner said in the Supervisor chat before the next check-in. Matched
+  // by the stored decision key; failing that by the same PR or session name
+  // in the text, and labelled as the weaker match it is.
+  earlierCheckinsFor({ question, decisionKey }, thread = null) {
+    const store = this.runtime?.agentHost?.store;
+    if (typeof store?.getSession !== "function") return [];
+    const sessionId = "devices:supervisor:main";
+    let session = null;
+    let archived = [];
+    try {
+      session = store.getSession(sessionId);
+      archived = Array.isArray(session?.archivedMessages) ? session.archivedMessages
+        : (typeof store.archivedMessages === "function" ? store.archivedMessages(sessionId) ?? [] : []);
+    } catch { return []; }
+    const messages = [...archived, ...(session?.messages ?? [])].filter((m) => m && typeof m.content === "string");
+    const ownerRepliesElsewhere = this.ownerRepliesElsewhere();
+    const storedKey = String(decisionKey).slice(0, 160);
+    const prNumber = parsePrRef(question.prRef)?.number ?? null;
+    const prRe = prNumber ? new RegExp(`(?:\\bPR\\s*#|/pull/)${prNumber}\\b`, "i") : null;
+    const title = String(thread?.title ?? question.contextSnapshot?.threadTitle ?? "").trim().toLowerCase();
+    const out = [];
+    messages.forEach((message, index) => {
+      if (message.role !== "assistant" || !isProactiveCheckinMessage(message)) return;
+      const keys = message.metadata?.proactiveMeta?.decisionKeys;
+      const relation = Array.isArray(keys) && keys.includes(storedKey) ? "same_key"
+        : prRe?.test(message.content) ? "same_pr"
+        : title.length >= 8 && message.content.toLowerCase().includes(title) ? "same_session"
+        : null;
+      if (!relation) return;
+      const ownerAfter = [];
+      const otherAfter = [];
+      for (const later of messages.slice(index + 1)) {
+        if (later.role === "assistant" && isProactiveCheckinMessage(later)) break;
+        if (later.role !== "user") continue;
+        // The owner's reply is a message the transport authenticated as the
+        // owner's. A scheduled run's prompt or a message another device
+        // appended sits in the same chat and is shown as what it is.
+        if (later.metadata?.authority?.kind === "owner") ownerAfter.push({ at: later.createdAt ?? null, text: later.content });
+        else otherAfter.push({ at: later.createdAt ?? null, text: later.content,
+          source: later.metadata?.scheduledJobName ? `scheduled run "${later.metadata.scheduledJobName}"` : (later.metadata?.sourceName ?? "unverified") });
+      }
+      out.push({ at: message.createdAt ?? null, relation, text: message.content,
+        ...(ownerRepliesElsewhere ? { ownerAfterUnavailable: true } : { ownerAfter, otherAfter }) });
+    });
+    return out;
+  }
+
+  // On a node paired to a main the owner talks to the main, so this node's
+  // copy of the Supervisor chat does not hold the owner's replies, whether
+  // or not it may also post there.
+  ownerRepliesElsewhere() {
+    try { return Boolean(this.dataDir && readNodeConfig(this.dataDir)?.remote); } catch { return false; }
+  }
+
+  // Everything code knows about one candidate, for the review turn to read,
+  // and what its answer will be checked against.
+  buildCheckinBundle(delta, handle) {
+    const question = delta.question;
+    const key = question.threadKey ?? null;
+    const thread = key ? (this.lastThreads.get(key) ?? this.knownThreads.get(key) ?? null) : null;
+    const live = Array.isArray(thread?.meta?.conversation) && thread.meta.conversation.length ? thread.meta.conversation : null;
+    const stored = Array.isArray(question.contextSnapshot?.recentMessages) ? question.contextSnapshot.recentMessages : [];
+    // The question's own PR only: a workspace's latest PR is not evidence
+    // for a different task.
+    const prRef = question.prRef ?? question.contextSnapshot?.pr?.ref ?? null;
+    let pr = null;
+    if (prRef) {
+      const known = this.resolveKnownPrForQuestion(question, null, prRef);
+      const read = this.lastPrs.get(prRef) ?? this.lastPrReads.get(prRef) ?? null;
+      const snap = question.contextSnapshot?.pr?.ref === prRef ? question.contextSnapshot.pr : null;
+      const readAt = this.prReadAt.get(prRef);
+      pr = { ...(snap ?? {}), ...(read ?? {}), ref: prRef, state: known.state ?? read?.state ?? snap?.state ?? null,
+        readAt: Number.isFinite(readAt) ? new Date(readAt).toISOString() : (read?.readAt ?? null) };
+    }
+    let goal = null;
+    try { goal = key || question.prRef ? this.activeWork.findActiveGoalForThread(key, question.prRef ?? null) : null; } catch { goal = null; }
+    let charter = null;
+    try {
+      const project = this.ownerDecisionProject(question, thread, this.store.organization());
+      // The project's own line only: the block's header and closing note are
+      // written for the chat turn that can edit charters.
+      charter = project?.charter
+        ? formatProjectChartersContext([project], { maxChars: 1500 }).split("\n").filter((line) => line.startsWith("- ")).join("\n")
+        : null;
+    } catch { charter = null; }
+    const ledger = this.store.surfacedDecisions()[delta.decisionKey] ?? null;
+    const earlierCheckins = this.earlierCheckinsFor(delta, thread);
+    const facts = checkinFacts({ question, messages: live ?? stored, earlierCheckins, ledger, pr, ownerRepliesElsewhere: this.ownerRepliesElsewhere() });
+    const bundle = assembleCheckinBundle({
+      handle,
+      change: delta.change,
+      urgent: delta.urgent,
+      question,
+      ctx: delta.ctx,
+      origin: decisionSource(question, thread),
+      messages: live ?? stored,
+      transcriptSource: live ? "live" : "stored",
+      threadKey: key,
+      pr,
+      goal,
+      charter,
+      earlierCheckins,
+      ledger,
+      previousHash: delta.previousHash,
+      priorVerdict: this.store.checkinVerdict(delta.decisionKey),
+      facts,
+      templateRendering: renderDecisionContext(delta.ctx, { markdown: true })
+    });
+    const expect = checkinExpectation({ handle, decisionKey: delta.decisionKey, materialHash: delta.materialHash, question, ctx: delta.ctx, threadKey: key, pr, facts });
+    return { bundle, expect };
+  }
+
+  // The submit tool's handler. Only the review turn of an open run may hand
+  // rows in, at most twice; a call from any other turn is refused, and once
+  // the run closes the tool itself is gone.
+  submitCheckin(rows, context = {}) {
+    const run = this.checkinRun;
+    if (!run || context?.origin !== CHECKIN_ORIGIN || context?.sessionId !== CHECKIN_SESSION_ID) {
+      throw new Error("fleet_submit_checkin is only for the scheduled Supervisor check-in review, and no review is waiting for an answer.");
+    }
+    if (run.attempts >= CHECKIN_SUBMIT_ATTEMPTS) throw new Error("This review has already used its attempts. Reply \"Submitted.\" and stop.");
+    run.attempts += 1;
+    const final = run.attempts >= CHECKIN_SUBMIT_ATTEMPTS;
+    const { valid, problems } = validateCheckinSubmission(rows, run.expectByHandle, { final });
+    // A row accepted on either attempt stands; a later bad row for the same
+    // handle does not undo it.
+    for (const [handle, row] of valid) run.valid.set(handle, row);
+    run.problems = problems;
+    return {
+      accepted: problems.length === 0,
+      ...(problems.length ? { problems, ...(final ? { note: "No attempts left. Rows with problems will not be posted." } : { note: "Fix these rows and call fleet_submit_checkin once more with every row." }) } : {})
+    };
+  }
+
+  // Runs the review turn over the candidates and sorts its answer into what
+  // to post. Per candidate: ask -> the agent's own item; unsure with an item
+  // -> that item with what could not be confirmed; unsure without one, or a
+  // skip the record does not bear out -> the form, labelled; already asked /
+  // answered / moot that the record supports -> a skip record, nothing
+  // posted; no usable row -> held, and after repeated failures (at once for
+  // an urgent one) the form, labelled as an automatic summary.
+  async composeCheckinWithAgent({ deltas, instruction = null, job = null, started }) {
+    if (this.checkinRun) return { deferred: "checkin-in-progress" };
+    const byKey = new Map();
+    const verdicts = [];
+    let held = 0;
+    let fallback = 0;
+    const note = (delta, verdict, reason) => verdicts.push({ title: clampText(delta.ctx?.itemName || delta.question.title || "Untitled decision", 140), verdict, reason: reason ?? null });
+    const fromDraft = (delta, draft) => (draft.row?.item
+      ? { delta, composedBy: "agent", lines: renderComposedItem({ badge: delta.change === "updated" ? "Changed" : "New", row: draft.row, expect: draft.expect, questionId: delta.question.id }).split("\n") }
+      : { delta, composedBy: "template", lines: this.renderTemplateItem(delta, { note: CHECKIN_UNSURE_NOTE }) });
+    // What a review decided for a decision is kept until it is posted, so a
+    // post that has to wait (cooldown, quiet hours, the owner's unanswered
+    // check-ins, an unreachable hub) never costs another review.
+    const keep = (delta, draft) => {
+      const kept = { ...draft, materialHash: delta.materialHash, at: started };
+      this.checkinDrafts.set(delta.decisionKey, kept);
+      byKey.set(delta.decisionKey, fromDraft(delta, kept));
+    };
+    const fallBack = (delta, why) => {
+      byKey.set(delta.decisionKey, { delta, composedBy: "template", lines: this.renderTemplateItem(delta, { note: CHECKIN_UNAVAILABLE_NOTE }) });
+      fallback += 1;
+      note(delta, "fallback", `${why}; automatic summary used`);
+    };
+    // A review that gave nothing usable for a decision: counted, and held
+    // until it has failed often enough (at once for an urgent one) to put
+    // up the automatic summary instead.
+    const failed = (delta, why) => {
+      const failures = this.store.noteCheckinFailure(delta.decisionKey, delta.materialHash, { now: started, reason: why });
+      if (delta.urgent || failures >= CHECKIN_FAILURES_BEFORE_FALLBACK) fallBack(delta, why);
+      else {
+        held += 1;
+        note(delta, "held", `${why}; trying again next run`);
+      }
+    };
+    const pending = [];
+    for (const delta of deltas) {
+      const draft = this.checkinDrafts.get(delta.decisionKey);
+      if (draft && draft.materialHash === delta.materialHash && started - draft.at < CHECKIN_DRAFT_TTL_MS) {
+        byKey.set(delta.decisionKey, fromDraft(delta, draft));
+        note(delta, draft.kind, draft.row?.reason ?? "reviewed earlier; the post was waiting");
+        continue;
+      }
+      this.checkinDrafts.delete(delta.decisionKey);
+      // A review that failed for this decision is not asked again at once:
+      // each failure in a row doubles the wait, so an outage costs a few
+      // turns, not one every run. Until then the decision is held, or its
+      // automatic summary is put up again with no review.
+      const failure = this.store.checkinFailure(delta.decisionKey);
+      const waiting = failure?.materialHash === delta.materialHash && started - (Date.parse(failure.lastAt) || 0) < checkinRetryDelayMs(failure.count);
+      if (!waiting) pending.push(delta);
+      else if (delta.urgent || failure.count >= CHECKIN_FAILURES_BEFORE_FALLBACK) fallBack(delta, "the review failed earlier and is not retried yet");
+      else {
+        held += 1;
+        note(delta, "held", "the review failed earlier; trying again later");
+      }
+    }
+    if (pending.length) {
+      if (this.modelBudgetPause()) {
+        this.usage.model("checkin", { skipped: "budget" });
+        return { deferred: "model_budget" };
+      }
+      // The evidence for one decision can fail to come together (a record in
+      // a shape nothing expected). That is a failed review of that decision
+      // alone: held, then the labelled automatic summary, like any other.
+      const candidates = [];
+      for (const delta of pending) {
+        const handle = `D${candidates.length + 1}`;
+        try {
+          candidates.push({ handle, delta, ...this.buildCheckinBundle(delta, handle) });
+        } catch (error) {
+          failed(delta, `the evidence for the review could not be put together: ${clampText(redactSecrets(String(error?.message ?? error ?? "unknown error")), 160)}`);
+        }
+      }
+      if (!candidates.length) return { items: deltas.map((delta) => byKey.get(delta.decisionKey)).filter(Boolean), verdicts, held, fallback };
+      const run = { expectByHandle: new Map(candidates.map((c) => [c.handle, c.expect])), attempts: 0, valid: new Map(), problems: [] };
+      this.checkinRun = run;
+      const controller = new AbortController();
+      let timer = null;
+      let turnError = null;
+      // The submit tool exists only while this review is open.
+      const registry = typeof this.deps.checkinTurn === "function" ? null : this.runtime?.tools;
+      try {
+        registry?.register?.(checkinSubmitTool((rows, context) => this.submitCheckin(rows, context)));
+        const prefs = this.store.preferences();
+        let guidanceText = "";
+        try { guidanceText = supervisorOwnerGuidance(this.runtime, { dataDir: this.dataDir, includeSkills: true }).text; } catch { guidanceText = ""; }
+        const text = renderCheckinTurnText({
+          job, now: this.now(), timeZone: this.proactiveTimeZone ?? resolveQuietTimeZone(this.runtime, this.config),
+          instruction, checkinFormat: prefs.checkinFormat, guidanceText, bundles: candidates.map((c) => c.bundle)
+        });
+        const turn = typeof this.deps.checkinTurn === "function"
+          ? this.deps.checkinTurn({
+              text, instruction, signal: controller.signal,
+              candidates: candidates.map(({ handle, bundle, expect, delta }) => ({ handle, bundle, expect, ctx: delta.ctx })),
+              submit: (rows) => this.submitCheckin(rows, { origin: CHECKIN_ORIGIN, sessionId: CHECKIN_SESSION_ID })
+            })
+          : runCheckinTurn({ agentHost: this.runtime?.agentHost, text, job, signal: controller.signal });
+        // The turn is given a bounded time. Past it the run closes, so a late
+        // answer from the abandoned turn finds nothing to submit to.
+        const timedOut = new Promise((_, reject) => {
+          timer = setTimeout(() => {
+            controller.abort(new Error("The check-in review timed out."));
+            reject(new Error("The check-in review timed out."));
+          }, Number(this.deps.checkinTurnTimeoutMs) > 0 ? Number(this.deps.checkinTurnTimeoutMs) : CHECKIN_TURN_TIMEOUT_MS);
+          timer.unref?.();
+        });
+        await Promise.race([Promise.resolve(turn), timedOut]);
+      } catch (error) {
+        // Counted per decision below; rows the turn did submit still stand.
+        turnError = clampText(redactSecrets(String(error?.message ?? error ?? "the turn failed")), 200);
+      } finally {
+        if (timer) clearTimeout(timer);
+        this.checkinRun = null;
+        registry?.unregister?.(CHECKIN_SUBMIT_TOOL);
+      }
+      this.usage.model("checkin", { calls: 1, items: candidates.length, ok: run.valid.size > 0, model: this.runtime?.agentHost?.modelProvider?.model ?? null });
+      const refused = (handle) => run.problems.filter((entry) => entry.key === handle).map((entry) => clampText(stripInternalIds(redactSecrets(entry.problem)), 200));
+      // One line per run that lost a decision, saying which kind of failure:
+      // a provider outage and a row the checks refused look the same from
+      // the chat.
+      if (candidates.some((c) => !run.valid.has(c.handle))) {
+        try {
+          console.error(JSON.stringify({ event: "fleet.checkin_review_failed", error: turnError,
+            refused: candidates.filter((c) => !run.valid.has(c.handle)).map((c) => ({ handle: c.handle, problems: refused(c.handle).slice(0, 3) })) }));
+        } catch { /* logging never blocks */ }
+      }
+      const skips = [];
+      for (const { handle, delta, expect } of candidates) {
+        const row = run.valid.get(handle);
+        if (!row) {
+          const problems = refused(handle);
+          const why = problems.length ? `the review's row was refused: ${problems[0]}`
+            : turnError ? `the review failed: ${turnError}` : "the review gave no row for it";
+          failed(delta, why);
+          continue;
+        }
+        this.store.clearCheckinFailures([delta.decisionKey]);
+        const skip = CHECKIN_SKIP_VERDICTS.includes(row.verdict);
+        // A skip keeps a decision from the owner for the whole re-judge
+        // window, so it stands only when the record agrees with it.
+        const unsupported = skip ? checkinSkipSupport(row.verdict, expect.facts ?? {}) : null;
+        if (skip && !unsupported) {
+          note(delta, row.verdict, row.reason);
+          skips.push({ decisionKey: delta.decisionKey, materialHash: delta.materialHash, verdict: row.verdict, reason: row.reason, by: "agent", questionId: delta.question.id });
+        } else if (row.verdict === "ask" || (row.verdict === "unsure" && row.item)) {
+          // An unsure decision the review still worded is shown in its
+          // words, with its reason as what it could not confirm.
+          note(delta, row.verdict, row.reason);
+          keep(delta, { kind: row.verdict, row, expect: { recordedRecommendation: expect.recordedRecommendation } });
+        } else {
+          const reason = unsupported ? `${row.reason} (The review said "${row.verdict}", but ${unsupported}, so the owner is shown it.)` : row.reason;
+          note(delta, "unsure", reason);
+          keep(delta, { kind: "unsure", row: { reason } });
+        }
+      }
+      this.store.recordCheckinVerdicts(skips, { now: started });
+    }
+    return { items: deltas.map((delta) => byKey.get(delta.decisionKey)).filter(Boolean), verdicts, held, fallback };
+  }
+
+  // Posts the chosen items as one check-in through the guarded path, and
+  // records what became of them. Code writes the header; an item's own lines
+  // are never shortened here: what does not fit waits for the next check-in.
+  async postCheckin({ items, started, why = false }) {
     const header = (n) => (n === 1
       ? "**Supervisor check-in: one decision needs you.**"
       : `**Supervisor check-in: ${n} decisions need you.**`);
-    const WHY = "_Picked because each is new or changed since the last check-in, waits on your call, and its context is verified from the source; everything else is handled by the Supervisor or unchanged._";
-    const renderDelta = ({ question: q, change }) => {
-      const ctx = contexts.get(q.id) ?? this.decisionContextFor(q);
-      const badge = change === "updated" ? "Changed" : "New";
-      const name = ctx?.itemName || stripInternalIds(q.title) || "Untitled decision";
-      // Context may be shortened to the per-decision share; the decision and
-      // every option never are (shown whole, or deferred by the size check).
-      const body = renderDecisionContext(ctx, { markdown: true, compact: true, maxChars: PER_DECISION, preserveDecision: true })
-        ?? renderDecisionContext(ctx, { markdown: true, compact: true });
-      return ["", `**${badge}: ${clampText(name, 140)}**`, body,
-        `[Open decision and original source](/fleet?q=${encodeURIComponent(q.id)})`];
-    };
-    let shownDeltas = deltas.slice(0, MAX_DECISIONS);
+    let shown = items.slice(0, CHECKIN_MAX_DECISIONS);
     let lines;
     for (;;) {
-      lines = [header(shownDeltas.length), WHY, ...shownDeltas.flatMap(renderDelta)];
-      if (lines.join("\n").length <= DIGEST_MAX) break;
+      lines = [header(shown.length), ...(why ? [CHECKIN_WHY] : []), ...shown.flatMap((item) => ["", ...item.lines])];
+      if (lines.join("\n").length <= CHECKIN_DIGEST_MAX) break;
       // A single decision too long to send whole is deferred, never cut and
       // marked delivered.
-      if (shownDeltas.length <= 1) return { posted: false, reason: "decision-too-long" };
-      shownDeltas = shownDeltas.slice(0, -1);
+      if (shown.length <= 1) return { posted: false, reason: "decision-too-long" };
+      shown = shown.slice(0, -1);
     }
+    const shownDeltas = shown.map((item) => item.delta);
+    const shownKeys = shownDeltas.map((d) => d.decisionKey);
 
+    // The id names the decisions and their material state, not the wording:
+    // two nodes that word the same decision differently still de-duplicate.
     const canonicalPairs = shownDeltas
       .map((d) => [d.decisionKey, d.materialHash])
       .sort((a, b) => a[0].localeCompare(b[0]) || a[1].localeCompare(b[1]));
     const deltaSig = shortHash(JSON.stringify(canonicalPairs));
     const messageId = `msg_sup_delta_${deltaSig}`;
+    const dedupeKey = `delta:${deltaSig}`;
 
     const res = await this.postSupervisorChatUpdate(lines.join("\n"), {
-      dedupeKey: `delta:${deltaSig}`,
+      dedupeKey,
       messageId,
-      maxChars: 6000,
-      minGapMs: 24 * 60 * MIN,
+      maxChars: CHECKIN_DIGEST_MAX,
+      // The same gap as the re-judge window, so a decision that comes up
+      // again after its window is really put to the gate again and not
+      // dropped here as a repeat.
+      minGapMs: shownDeltas.some((d) => d.urgent) ? CHECKIN_REJUDGE_URGENT_MS : CHECKIN_REJUDGE_MS,
       metadata: {
         kind: "proactive_supervisor_delta",
         deltaCount: shownDeltas.length,
-        decisionKeys: shownDeltas.map((d) => d.decisionKey),
+        decisionKeys: shownKeys,
         decisionTokens: shownDeltas.map((d) => `${d.decisionKey}:${d.materialHash || ""}`),
-        decisionKinds: shownDeltas.map(({ question }) => {
-          if (question.mergeAsk || question.kind === "ready") return "ready";
-          if (question.risky) return "risky";
-          return "urgent-project";
-        })
+        decisionKinds: this.checkinDecisionKinds(shownDeltas),
+        composedBy: shown.some((item) => item.composedBy === "agent") ? "agent" : "template"
       }
     });
-    // Only what was shown, and only once it reached the owner's copy (or was
-    // deliberately suppressed — NOT temporarily deferred by hub cooldown); the
-    // rest stays pending for the next check-in.
-    if ((res?.posted || (res?.suppressed && !res?.deferred)) && (!res.remoteRequired || res.deliveredRemote)) {
+    // Surfaced means the owner's copy has it: posted now (confirmed by the
+    // hub on a paired node), or this same check-in is already there.
+    const delivered = Boolean(res?.posted) && (!res.remoteRequired || res.deliveredRemote);
+    const sameNotice = res?.reason === "deduped" ? this.store.lastSupervisorChatNotice(dedupeKey) : null;
+    const alreadyThere = res?.alreadyPosted === true || Boolean(sameNotice && !/^suppressed\b/i.test(sameNotice.summary ?? ""));
+    const votedDown = (res?.suppressed && !res?.deferred) || Boolean(sameNotice);
+    if (delivered || alreadyThere) {
       this.store.commitSurfacedDecisions(shownDeltas, { now: started });
+      this.store.clearCheckinVerdicts(shownKeys);
+      this.store.clearCheckinFailures(shownKeys);
+      for (const key of shownKeys) this.checkinDrafts.delete(key);
+    } else if (votedDown) {
+      // Deliberately not sent (the gate's vote, cadence, a duplicate that was
+      // itself voted down). Not shown, so not surfaced; a skip record keeps
+      // the same unchanged decision from being put up again every run.
+      //
+      // This differs from the code before the agent-written check-in, for
+      // the fixed form too. That code committed a decision the gate voted
+      // down to the surfaced ledger as if it had been shown, so the owner
+      // never saw it in a check-in unless it changed. Here it is put to the
+      // gate again once its window passes (24 hours, 1 hour for an urgent
+      // one): at most one more gate vote per decision per window, and a
+      // decision the gate once rejected can still be shown later.
+      const reason = res?.reason === "deduped" ? (sameNotice?.summary ?? "suppressed earlier") : (res?.reason ?? "suppressed");
+      this.store.recordCheckinVerdicts(shownDeltas.map((d) => ({
+        decisionKey: d.decisionKey, materialHash: d.materialHash, verdict: "suppressed", reason, by: "gate", questionId: d.question.id
+      })), { now: started });
     }
+    // Not delivered, for whatever reason: reviewed items keep their drafts,
+    // so putting them up again costs no second review.
     return res;
+  }
+
+  // What kind of decision each one is, as the chat's guard is told.
+  checkinDecisionKinds(deltas) {
+    return deltas.map(({ question }) => {
+      if (question.mergeAsk || question.kind === "ready") return "ready";
+      if (question.risky) return "risky";
+      return "urgent-project";
+    });
+  }
+
+  // Why a check-in for these decisions could not be posted now, for a
+  // reason that needs no model (check-ins off, quiet hours, the cooldown,
+  // the owner's unanswered check-ins, the owner's command still pending),
+  // or null. Asked before a review so no review turn is spent on a post
+  // that has to wait. Only where the guard that will judge the post is in
+  // this process, and in the guard's own words: on a node that posts
+  // through its hub the hub's guard decides, and is asked at post time.
+  checkinPostWouldWait(deltas) {
+    const guard = this.runtime?.hubProactiveGuard;
+    if (typeof guard?.precheck !== "function" || typeof guard?.evaluate !== "function") return null;
+    try {
+      const nodeConfig = this.dataDir ? readNodeConfig(this.dataDir) : null;
+      if (nodeConfig?.remote && nodeConfig?.ownerProxyToken) return null;
+      const verdict = guard.precheck({ kind: "proactive_supervisor_delta", decisionKinds: this.checkinDecisionKinds(deltas) });
+      return verdict && verdict.send === false ? String(verdict.reason || "suppressed_by_hub") : null;
+    } catch { return null; }
+  }
+
+  // A kept draft is dropped once it can no longer be posted: it is past its
+  // time, or its decision is no longer open to a check-in in the state the
+  // review read (answered, closed, muted, shown, or changed). `open` is
+  // selectCheckinCandidates' map of those decisions; without one (the run
+  // stopped before it looked) only the time limit applies.
+  pruneCheckinDrafts(started, open = null) {
+    for (const [key, draft] of this.checkinDrafts) {
+      if (started - draft.at >= CHECKIN_DRAFT_TTL_MS || (open && open.get(key) !== draft.materialHash)) this.checkinDrafts.delete(key);
+    }
+  }
+
+  // The part of a check-in that waits on nothing: which decisions are
+  // candidates, and every reason known without a model or a network call
+  // why there is nothing to do now. Returns { result } when that settles
+  // the run, else { selection, inForce } for reviewAndPostCheckin.
+  planCheckin({ started, snapshot = null }) {
+    const selection = this.selectCheckinCandidates({ started, snapshot });
+    this.pruneCheckinDrafts(started, selection.open ?? null);
+    if (selection.stop) return { result: selection.result };
+    const inForce = this.checkinComposerInForce();
+    if (inForce.composer === "agent") {
+      if (this.checkinRun) return { result: { posted: false, deferred: true, reason: "checkin-in-progress" } };
+      const waits = this.checkinPostWouldWait(selection.deltas);
+      if (waits) return { result: { posted: false, deferred: true, reason: waits } };
+    }
+    return { selection, inForce };
+  }
+
+  // The part that can take minutes: the question to the hub, the review
+  // turn, the gate's vote and the post.
+  async reviewAndPostCheckin({ selection, inForce, started, snapshot = null, instruction = null, job = null }) {
+    const template = () => this.postCheckin({
+      items: selection.deltas.map((delta) => ({ delta, composedBy: "template", lines: this.renderTemplateItem(delta) })),
+      started,
+      why: true
+    });
+    if (inForce.composer === "template") {
+      const res = await template();
+      // The fixed form because this is a worker-only node, not because the
+      // owner chose it: said in the result.
+      return res && inForce.reason === "worker-only-node" ? { ...res, composer: "template", composerReason: inForce.reason } : res;
+    }
+    if (!(await this.hubKeepsComposerMark())) {
+      return { ...(await template()), composer: "template", composerReason: "hub-does-not-keep-composer-mark", review: { candidates: selection.deltas.length, verdicts: [], held: 0, fallback: 0 } };
+    }
+    const composed = await this.composeCheckinWithAgent({ deltas: selection.deltas, instruction, job, started });
+    if (composed.deferred) return { posted: false, deferred: true, reason: composed.deferred };
+    const review = { candidates: selection.deltas.length, verdicts: composed.verdicts, held: composed.held, fallback: composed.fallback };
+    // The review took time. Post only what is still a candidate with the
+    // same material state: answered, muted, held or changed meanwhile is not.
+    const again = this.selectCheckinCandidates({ started: this.now(), snapshot });
+    if (again.stop && composed.items.length) return { ...again.result, review };
+    const current = new Map((again.eligible ?? []).map((delta) => [delta.decisionKey, delta.materialHash]));
+    const items = composed.items.filter((item) => current.get(item.delta.decisionKey) === item.delta.materialHash);
+    if (!items.length) {
+      return { posted: false, reason: composed.items.length ? "no-longer-current" : (composed.held ? "review-held" : "nothing-to-ask"), review };
+    }
+    const res = await this.postCheckin({ items, started });
+    return { ...res, review };
+  }
+
+  async maybePostProactiveSupervisorDigest({ started, snapshot = null, instruction = null, job = null }) {
+    const plan = this.planCheckin({ started, snapshot });
+    if (!plan.selection) return plan.result;
+    return this.reviewAndPostCheckin({ ...plan, started, snapshot, instruction, job });
+  }
+
+  // What a run reports: to the scheduler's run list, and (when it reviewed
+  // something) to the short history kept here.
+  checkinRunSummary(res) {
+    if (!res) return { skipped: true, reason: "checkins-not-enabled" };
+    const clean = (value) => (value ? stripInternalIds(redactSecrets(String(value))) : null);
+    const summary = {
+      composer: res.composer ?? "agent",
+      ...(res.composerReason ? { composerReason: res.composerReason } : {}),
+      candidates: res.review?.candidates ?? 0,
+      posted: res.posted === true,
+      ...(res.deferred ? { deferred: true } : {}),
+      ...(res.reason ? { reason: String(res.reason) } : {}),
+      verdicts: (res.review?.verdicts ?? []).map((entry) => ({ title: clean(entry.title), verdict: entry.verdict, reason: clean(entry.reason) })),
+      held: res.review?.held ?? 0,
+      fallback: res.review?.fallback ?? 0
+    };
+    // Most runs find nothing to review and would push the ones that did out
+    // of the scheduler's short run list, so those are kept here.
+    if (summary.candidates > 0) this.checkinReviews = [{ at: new Date(this.now()).toISOString(), ...summary }, ...this.checkinReviews].slice(0, 10);
+    return summary;
+  }
+
+  // One line for a run nobody was waiting on that failed, so it is not lost.
+  logCheckinRunFailure(error) {
+    try {
+      console.error(JSON.stringify({ event: "fleet.checkin_run_failed", reason: clampText(redactSecrets(String(error?.message ?? error ?? "unknown error")), 200) }));
+    } catch { /* logging never blocks */ }
+  }
+
+  // The "Supervisor check-in" scheduled job's work. `job.input.prompt` is
+  // the owner's instruction for the review. Does nothing, and asks no model,
+  // when no decision is a candidate. Never throws for a failed review: that
+  // is handled by holding and, later, the labelled automatic summary.
+  // It works from a finished scan: before this process has completed one it
+  // knows no sessions (so not whose they are), and during one the new
+  // questions are not yet reviewed. A run that arrives then is taken up by
+  // that scan when it ends (`afterScan`), without the scan waiting for it.
+  //
+  // `detach` is for a caller that must not wait: the scheduler's tick, which
+  // runs due jobs one after another, and a scan's end. Whatever is known
+  // without waiting is answered at once (nothing to review, a post that
+  // would have to wait). Otherwise the review is started, this returns a
+  // deferred summary, and the run's own summary goes to the review history
+  // when it ends; if it fails, one log line says so. One run at a time,
+  // whoever started it; a run that never comes back stops counting as one
+  // after CHECKIN_RUN_STALE_MS.
+  async runScheduledCheckin({ job = null, afterScan = false, detach = false } = {}) {
+    const inForce = this.checkinComposerInForce();
+    if (inForce.composer === "template") {
+      return { skipped: true, reason: "composer-template", ...(inForce.reason === "worker-only-node" ? { composerReason: inForce.reason } : {}) };
+    }
+    const waiting = (reason, candidates = 0) => ({ composer: "agent", candidates, posted: false, deferred: true, reason, verdicts: [], held: 0, fallback: 0 });
+    if (!afterScan && (this.running || !this.lastTickAt)) {
+      this.checkinAfterScan = { job };
+      return waiting(this.running ? "scan-in-progress" : "no-scan-yet");
+    }
+    if (this.checkinInFlight) {
+      // Measured on the wall clock: this is about a promise that never
+      // settled, not about the supervisor's own notion of now.
+      const staleMs = Number(this.deps.checkinRunStaleMs) > 0 ? Number(this.deps.checkinRunStaleMs) : CHECKIN_RUN_STALE_MS;
+      if (Date.now() - this.checkinInFlightSince < staleMs) return waiting("checkin-in-progress");
+      this.logCheckinRunFailure(new Error(`a check-in run was still out after ${Math.round(staleMs / 60_000)} minutes and is taken to be stuck; the next run was let through`));
+      this.checkinInFlight = null;
+    }
+    const started = this.now();
+    const plan = this.planCheckin({ started });
+    if (!plan.selection) return this.checkinRunSummary(plan.result);
+    const work = this.reviewAndPostCheckin({ ...plan, started, instruction: job?.input?.prompt ?? null, job })
+      .then((res) => this.checkinRunSummary(res))
+      .finally(() => { if (this.checkinInFlight === work) this.checkinInFlight = null; });
+    this.checkinInFlight = work;
+    this.checkinInFlightSince = Date.now();
+    if (!detach) return work;
+    work.catch((error) => this.logCheckinRunFailure(error));
+    return waiting("review-started", plan.selection.deltas.length);
+  }
+
+  // The last few check-in runs that reviewed something, newest first: what
+  // each decided per decision and why. Since this process started.
+  checkinReviewHistory() {
+    return this.checkinReviews.map((entry) => ({ ...entry, verdicts: entry.verdicts.map((verdict) => ({ ...verdict })) }));
   }
 
   // One thread, expanded for the owner: the agent's last message and when,
@@ -14569,11 +15228,20 @@ Command preview: ${card.command ?? "(not supplied)"}`,
           await this.reconcileHandoffWatches(byKey);
         } catch { /* handoff watch reconciliation never breaks a tick */ }
       }
-      await this.maybePostProactiveSupervisorDigest({
-        snapshot,
-        started,
-        autoResolvedSummaries: this._lastTickAutoResolved ?? []
-      });
+      // The agent-written check-in runs on its own schedule (the "Supervisor
+      // check-in" job), so a scan never waits for a review turn. A run that
+      // came due before this scan finished starts now, not awaited.
+      if (this.checkinComposer() === "template") {
+        await this.maybePostProactiveSupervisorDigest({
+          snapshot,
+          started,
+          autoResolvedSummaries: this._lastTickAutoResolved ?? []
+        });
+      } else if (this.checkinAfterScan) {
+        const { job } = this.checkinAfterScan;
+        this.checkinAfterScan = null;
+        void this.runScheduledCheckin({ job, afterScan: true, detach: true }).catch((error) => this.logCheckinRunFailure(error));
+      }
     } catch { /* proactive supervisor chat bridge never breaks a tick */ }
     try { await this.diagnoseTick(); } catch (error) {
       store.saveDiagnosis({ error: clampText(redactSecrets(error?.message), 200) });

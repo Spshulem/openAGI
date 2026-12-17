@@ -16,6 +16,7 @@ import {
   latestProactiveMessageAtMs,
   reviewProactiveUpdateWithAgent
 } from "../src/fleet/proactive-gate.js";
+import { echoCheckinTurn, hubKeepsMarkReply } from "./support/checkin-turn.js";
 
 function makeTmpDir(t, prefix = "proactive-antispam-") {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
@@ -52,6 +53,7 @@ test("FleetSupervisor live daemon respects default quiet hours in owner timezone
   const pst9am = Date.parse("2026-11-25T17:00:00.000Z"); // 09:00 PST (17:00 UTC)
   let nowMs = pst2am;
   const msgs = [];
+  const reviews = [];
   const store = {
     sessions: new Map([["devices:supervisor:main", { id: "devices:supervisor:main", messages: [] }]]),
     getSession(id) { return this.sessions.get(id) ?? { id, messages: [] }; },
@@ -70,6 +72,7 @@ test("FleetSupervisor live daemon respects default quiet hours in owner timezone
     config: { enabled: true, mode: "auto", proactiveSupervisorChat: true },
     deps: {
       now: () => nowMs,
+      checkinTurn: echoCheckinTurn({ calls: reviews }),
       judgeProactiveUpdate: async () => ({ send: true, message: "Morning heads-up: PR #77 is ready for your merge call." })
     }
   });
@@ -102,14 +105,17 @@ test("FleetSupervisor live daemon respects default quiet hours in owner timezone
   assert.equal(quietRes.deferred, true);
   assert.equal(quietRes.reason, "quiet_hours");
   assert.equal(msgs.length, 0);
+  assert.equal(reviews.length, 0, "quiet hours stop the check-in before any model is asked");
   assert.equal(sup.store.diffSurfacedDecisions(sup.store.openQuestions(), { now: nowMs }).deltas.length, 1);
 
   // At 09:00 PST, quiet hours are over and the decision posts cleanly.
   nowMs = pst9am;
   const awakeRes = await sup.maybePostProactiveSupervisorDigest({ started: nowMs });
   assert.equal(awakeRes.posted, true);
+  assert.equal(reviews.length, 1);
   assert.equal(msgs.length, 1);
   assert.match(msgs[0].content, /PR #77/);
+  assert.doesNotMatch(msgs[0].content, /Morning heads-up/, "the gate's vote does not reword the check-in");
 });
 
 test("reviewProactiveUpdateWithAgent fails closed on LLM error / unparseable JSON / failClosed missing provider, without blocking follow_through_verification", async () => {
@@ -390,6 +396,7 @@ test("POST /conversations/supervisor/append on hosted-interface enforces quiet h
 test("Codex P1: answering a check-in via Needs You card (or resolving its referenced decisionKeys) clears awaiting_owner_reply without a chat message", async (t) => {
   const dir = makeTmpDir(t, "card-ack-clear-");
   let nowMs = Date.parse("2026-11-25T17:00:00.000Z"); // 09:00 PST
+  const reviews = [];
   const store = new InMemoryAgentStore();
   store.saveSession({ id: "devices:supervisor:main", messages: [], metadata: {} });
   const runtime = {
@@ -403,6 +410,7 @@ test("Codex P1: answering a check-in via Needs You card (or resolving its refere
     config: { enabled: true, mode: "auto", proactiveSupervisorChat: true },
     deps: {
       now: () => nowMs,
+      checkinTurn: echoCheckinTurn({ calls: reviews }),
       judgeProactiveUpdate: async ({ candidateText }) => ({ send: true, message: candidateText })
     }
   });
@@ -449,6 +457,7 @@ test("Codex P1: answering a check-in via Needs You card (or resolving its refere
   assert.equal(blocked.posted, false);
   assert.equal(blocked.deferred, true);
   assert.equal(blocked.reason, "awaiting_owner_reply");
+  assert.equal(reviews.length, 1, "no review turn is spent on a post the guard would hold");
 
   // 3. Owner answers q1 through Needs You card (FleetSupervisor.answerQuestion) with NO chat message!
   nowMs += 60_000;
@@ -461,6 +470,7 @@ test("Codex P1: answering a check-in via Needs You card (or resolving its refere
   const unblocked = await sup.maybePostProactiveSupervisorDigest({ started: nowMs });
   assert.equal(unblocked.posted, true);
   assert.equal(store.getSession("devices:supervisor:main").messages.length, 2);
+  assert.equal(reviews.length, 2, "the waiting item is reviewed once its post can go out");
 
   // 5. Even without an ownerAck timestamp, if every referenced decisionKey is resolved in FleetStore, cap clears!
   const syntheticMsgs = [{
@@ -492,7 +502,10 @@ test("Codex P2: paired UTC worker defers quiet hours to authoritative owner-time
     config: { enabled: true, mode: "auto", proactiveSupervisorChat: true },
     deps: {
       now: () => utcQuietButPstAfternoon,
+      checkinTurn: echoCheckinTurn(),
       supervisorChatFetch: async (url, init) => {
+        const asked = hubKeepsMarkReply(init);
+        if (asked) return asked;
         hubCalls.push({ url, body: JSON.parse(init.body) });
         return { ok: true, status: 200, async json() { return { ok: true, appended: [{ id: "m1" }], proactiveGuarded: true }; } };
       }

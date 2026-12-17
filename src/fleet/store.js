@@ -186,6 +186,8 @@ function emptyState() {
     lastProactiveChatAt: null,
     lastOwnerAckAt: null,
     surfacedDecisions: {},
+    checkinVerdicts: {},
+    checkinFailures: {},
     dismissedAgentTurns: {},
     consideredAsks: {},
     providerFailovers: {},
@@ -365,6 +367,53 @@ function normalizeSurfacedDecisions(raw, nowMs = Date.now()) {
       surfacedAt: typeof val.surfacedAt === "string" ? val.surfacedAt : iso(nowMs),
       lastSeenAt: typeof val.lastSeenAt === "string" ? val.lastSeenAt : (typeof val.surfacedAt === "string" ? val.surfacedAt : iso(nowMs)),
       questionId: typeof val.questionId === "string" ? val.questionId : null
+    };
+  }
+  return out;
+}
+
+const CHECKIN_SKIP_VERDICTS = new Set(["already_asked", "already_answered", "moot", "suppressed"]);
+
+// Decisions the check-in considered and did not post, each with why and for
+// which material hash, so an unchanged one is not judged again every run.
+// Separate from surfacedDecisions: nothing here says the owner saw it.
+function normalizeCheckinVerdicts(raw, nowMs = Date.now()) {
+  if (!isObject(raw)) return {};
+  const out = {};
+  const entries = Object.entries(raw)
+    .filter(([key, val]) => Boolean(key) && isObject(val) && typeof val.materialHash === "string" && CHECKIN_SKIP_VERDICTS.has(val.verdict))
+    .filter(([, val]) => {
+      const seenMs = toMs(val.lastSeenAt ?? val.decidedAt, 0);
+      return seenMs === 0 || nowMs - seenMs < QUESTION_TTL_MS;
+    })
+    .slice(-SURFACED_DECISIONS_MAX);
+  for (const [key, val] of entries) {
+    const decidedAt = typeof val.decidedAt === "string" ? val.decidedAt : iso(nowMs);
+    out[key] = {
+      verdict: val.verdict,
+      reason: clampText(redactSecrets(String(val.reason ?? "")), 400),
+      materialHash: String(val.materialHash),
+      decidedAt,
+      lastSeenAt: typeof val.lastSeenAt === "string" ? val.lastSeenAt : decidedAt,
+      by: val.by === "gate" ? "gate" : "agent",
+      questionId: typeof val.questionId === "string" ? val.questionId : null
+    };
+  }
+  return out;
+}
+
+// Consecutive failed reviews per decision, for the same material hash.
+function normalizeCheckinFailures(raw, nowMs = Date.now()) {
+  if (!isObject(raw)) return {};
+  const out = {};
+  const entries = Object.entries(raw)
+    .filter(([key, val]) => Boolean(key) && isObject(val) && typeof val.materialHash === "string" && Number(val.count) > 0)
+    .filter(([, val]) => nowMs - toMs(val.lastAt, nowMs) < QUESTION_TTL_MS)
+    .slice(-SURFACED_DECISIONS_MAX);
+  for (const [key, val] of entries) {
+    out[key] = {
+      count: Math.min(99, Math.round(Number(val.count))), materialHash: String(val.materialHash), lastAt: typeof val.lastAt === "string" ? val.lastAt : iso(nowMs),
+      ...(typeof val.reason === "string" && val.reason ? { reason: clampText(redactSecrets(val.reason), 240) } : {})
     };
   }
   return out;
@@ -2195,7 +2244,11 @@ export class FleetStore {
     // automatic supervisor resolves retain the slot across transient close/reissue churn.
     if (OWNER_CLOSED.has(status) && isObject(this.state.surfacedDecisions)) {
       const dKey = actionableDecisionKey(question);
-      if (dKey) delete this.state.surfacedDecisions[dKey];
+      if (dKey) {
+        delete this.state.surfacedDecisions[dKey];
+        delete this.state.checkinVerdicts?.[dKey];
+        delete this.state.checkinFailures?.[dKey];
+      }
     }
     this._save();
     return { ...question };
@@ -2293,6 +2346,8 @@ export class FleetStore {
       surfacedDecisions: isObject(raw.surfacedDecisions)
         ? normalizeSurfacedDecisions(raw.surfacedDecisions, this.now())
         : seedSurfacedDecisionsFromExisting(raw.questions, raw.supervisorChatNotices, this.now()),
+      checkinVerdicts: normalizeCheckinVerdicts(raw.checkinVerdicts, this.now()),
+      checkinFailures: normalizeCheckinFailures(raw.checkinFailures, this.now()),
       providerFailovers: isObject(raw.providerFailovers) ? raw.providerFailovers : {},
       failoverIntents: isObject(raw.failoverIntents) ? raw.failoverIntents : {},
       failoverHoldRounds: isObject(raw.failoverHoldRounds) ? raw.failoverHoldRounds : {},
@@ -2975,6 +3030,88 @@ export class FleetStore {
     }
     if (committed > 0) this._save();
     return committed;
+  }
+
+  // The check-in's skip record for one decision: verdict, reason, material
+  // hash, when. null when there is none. Reading refreshes nothing.
+  checkinVerdict(decisionKey) {
+    const entry = this.state.checkinVerdicts?.[decisionKey];
+    return isObject(entry) ? { ...entry } : null;
+  }
+
+  // Records decisions the check-in looked at and did not post. A skip is
+  // only a note for the next run: it never changes a question's status, so
+  // the Needs You card stays open.
+  recordCheckinVerdicts(records = [], { now = this.now() } = {}) {
+    const nowMs = toMs(now, this.now());
+    const nowIso = iso(nowMs);
+    this.state.checkinVerdicts = normalizeCheckinVerdicts(this.state.checkinVerdicts, nowMs);
+    let recorded = 0;
+    for (const record of Array.isArray(records) ? records : []) {
+      if (!record?.decisionKey || typeof record.materialHash !== "string" || !CHECKIN_SKIP_VERDICTS.has(record.verdict)) continue;
+      this.state.checkinVerdicts[record.decisionKey] = {
+        verdict: record.verdict,
+        reason: clampText(redactSecrets(String(record.reason ?? "")), 400),
+        materialHash: record.materialHash,
+        decidedAt: nowIso,
+        lastSeenAt: nowIso,
+        by: record.by === "gate" ? "gate" : "agent",
+        questionId: typeof record.questionId === "string" ? record.questionId : null
+      };
+      recorded += 1;
+    }
+    if (recorded > 0) this._save();
+    return recorded;
+  }
+
+  // A skipped decision that is still open is still remembered: without this
+  // its record would lapse after a day unseen and be judged again as new.
+  touchCheckinVerdicts(decisionKeys = [], { now = this.now() } = {}) {
+    const nowIso = iso(toMs(now, this.now()));
+    let touched = false;
+    for (const key of decisionKeys) {
+      const entry = this.state.checkinVerdicts?.[key];
+      if (!isObject(entry) || entry.lastSeenAt === nowIso) continue;
+      entry.lastSeenAt = nowIso;
+      touched = true;
+    }
+    if (touched) this._save();
+  }
+
+  clearCheckinVerdicts(decisionKeys = []) {
+    let cleared = false;
+    for (const key of decisionKeys) {
+      if (this.state.checkinVerdicts?.[key]) { delete this.state.checkinVerdicts[key]; cleared = true; }
+    }
+    if (cleared) this._save();
+  }
+
+  // The failed reviews in a row for one decision: how many, for which
+  // material hash, when the last one was and why. null when there are none.
+  checkinFailure(decisionKey) {
+    const entry = this.state.checkinFailures?.[decisionKey];
+    return isObject(entry) ? { ...entry } : null;
+  }
+
+  // One more failed review of this decision at this material hash; a
+  // changed decision starts its count again. Returns the count.
+  noteCheckinFailure(decisionKey, materialHash, { now = this.now(), reason = null } = {}) {
+    if (!decisionKey || typeof materialHash !== "string") return 0;
+    const nowMs = toMs(now, this.now());
+    this.state.checkinFailures = normalizeCheckinFailures(this.state.checkinFailures, nowMs);
+    const prior = this.state.checkinFailures[decisionKey];
+    const count = prior?.materialHash === materialHash ? prior.count + 1 : 1;
+    this.state.checkinFailures[decisionKey] = { count, materialHash, lastAt: iso(nowMs), ...(reason ? { reason: clampText(redactSecrets(String(reason)), 240) } : {}) };
+    this._save();
+    return count;
+  }
+
+  clearCheckinFailures(decisionKeys = []) {
+    let cleared = false;
+    for (const key of decisionKeys) {
+      if (this.state.checkinFailures?.[key]) { delete this.state.checkinFailures[key]; cleared = true; }
+    }
+    if (cleared) this._save();
   }
 
   // Which replacement session took over a failed one, for which failure. A

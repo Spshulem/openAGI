@@ -18,6 +18,7 @@ import { isSupervisorActionableDirective, ownerPrincipal } from "../src/owner-au
 import { ToolRegistry, registerCoreTools } from "../src/tool-registry.js";
 import { PendingActionStore } from "../src/pending-actions.js";
 import { InMemoryAgentStore } from "../src/agent-store.js";
+import { echoAskRow, echoCheckinTurn, hubKeepsMarkReply } from "./support/checkin-turn.js";
 
 const NOW = Date.parse("2026-11-24T19:00:00.000Z");
 
@@ -274,12 +275,23 @@ test("Proactive check-ins: single-publisher local-host filter, duplicate project
 
   let agentDecision = { send: false, reason: "Spencer just said he already saw this" };
   const judgedInputs = [];
+  const reviews = [];
+  const supervisorWording = "Quick heads-up: PR #400 (Voice rollout) is green and ready for your merge call.";
   const sup = new FleetSupervisor({
     dataDir: dir,
     runtime,
     config: { enabled: true, mode: "auto", proactiveSupervisorChat: true },
     deps: {
       now: () => nowMs,
+      // The review words the PR #400 item itself and restates the rest.
+      checkinTurn: echoCheckinTurn({
+        calls: reviews,
+        rows: (candidate) => {
+          if (!/#400/.test(candidate.ctx?.itemName ?? "")) return undefined;
+          const row = echoAskRow(candidate);
+          return { ...row, item: { ...row.item, status: supervisorWording } };
+        }
+      }),
       judgeProactiveUpdate: async (payload) => {
         judgedInputs.push(payload);
         return agentDecision;
@@ -358,10 +370,27 @@ test("Proactive check-ins: single-publisher local-host filter, duplicate project
   assert.equal((judgedInputs[0].candidateText.match(/\*\*New: /g) ?? []).length, 1, "duplicate & zombie & remote items collapsed before agent review");
   assert.equal(judgedInputs[0].candidateText.includes("Remote host task"), false);
   assert.equal(msgs.length, 2, "nothing posted when agent judged it unhelpful");
+  assert.equal(reviews.length, 1);
+  assert.equal(reviews[0].candidates.length, 1, "the review is handed the one collapsed local item");
+  // Voted down is not shown: the decision stays unsurfaced in the ledger, and
+  // a skip record (not a ledger entry) keeps it from being reviewed every run.
+  const appfolioKeys = sup.store.diffSurfacedDecisions(sup.store.openQuestions(), { now: nowMs }).deltas
+    .filter((delta) => [liveAppfolio1.key, liveAppfolio2.key].includes(delta.question.threadKey))
+    .map((delta) => delta.decisionKey);
+  assert.equal(appfolioKeys.length, 2, "a decision the gate voted down is not marked surfaced");
+  const gateSkips = appfolioKeys.map((key) => sup.store.checkinVerdict(key)).filter(Boolean);
+  assert.equal(gateSkips.length, 1);
+  assert.equal(gateSkips[0].by, "gate");
+  assert.equal(gateSkips[0].verdict, "suppressed");
+  const againRes = await sup.maybePostProactiveSupervisorDigest({ started: nowMs });
+  assert.equal(againRes.posted, false);
+  assert.equal(reviews.length, 1, "an unchanged decision the gate voted down is not reviewed again");
+  assert.equal(judgedInputs.length, 1);
+  assert.equal(msgs.length, 2);
 
-  // 2. The judge may approve delivery, but the recorded decision is preserved.
+  // 2. The gate votes on delivery only: the Supervisor's own wording is what posts.
   nowMs += 60_000;
-  agentDecision = { send: true, reason: "New merge-ready PR", message: "Quick heads-up: PR #400 (Voice rollout) is green and ready for your merge call." };
+  agentDecision = { send: true, reason: "New merge-ready PR", message: "Rewritten by the gate: just merge PR #400 now." };
   const readyThread = {
     key: "paseo:srv_1.voice_400",
     kind: "paseo",
@@ -382,11 +411,14 @@ test("Proactive check-ins: single-publisher local-host filter, duplicate project
   assert.equal(approvedRes.posted, true);
   assert.equal(approvedRes.agentReviewed, true);
   assert.equal(msgs.length, 3);
+  assert.equal(reviews.length, 2);
   assert.match(msgs[2].content, /Voice rollout PR #400/);
-  assert.match(msgs[2].content, /Options: Merge.*Hold/i);
-  assert.doesNotMatch(msgs[2].content, /Quick heads-up/);
+  assert.ok(msgs[2].content.includes(supervisorWording), "the review's own sentence is posted as written");
+  assert.match(msgs[2].content, /\*\*Merge\*\*[\s\S]*\*\*Hold\*\*/, "every recorded option is still offered");
+  assert.doesNotMatch(msgs[2].content, /Rewritten by the gate/, "the gate's vote never rewords the check-in");
   assert.equal(msgs[2].metadata.proactive, true);
   assert.equal(msgs[2].metadata.proactiveMeta.agentReviewed, true);
+  assert.equal(msgs[2].metadata.proactiveMeta.composedBy, "agent");
 
   // 3. cadence: 'off' suppresses everything; quiet_until_ready suppresses routine agent-ask but keeps merge-ready.
   assert.equal(isSuppressedFromProactiveChat({ kind: "ready", mergeAsk: true }, { cadence: "off" }), true);
@@ -701,12 +733,14 @@ test("Codex review fixes: hub cooldown stays pending, material changes pass dedu
   const sessionStore = new InMemoryAgentStore({ storePath: path.join(dir, "sessions.json") });
   sessionStore.saveSession({ id: "devices:supervisor:main", messages: [], metadata: {} });
   let remoteMode = "defer";
+  const hubReviews = [];
   const sup = new FleetSupervisor({
     dataDir: dir,
     runtime: { agentHost: { store: sessionStore } },
     config: { mode: "propose", proactiveSupervisorChat: true, paseo: { enabled: true, only: true } },
     deps: {
-      supervisorChatFetch: async () => ({
+      checkinTurn: echoCheckinTurn({ calls: hubReviews }),
+      supervisorChatFetch: async (_url, init) => hubKeepsMarkReply(init) ?? ({
         ok: true,
         json: async () => (remoteMode === "defer"
           ? { ok: true, suppressed: true, deferred: true, reason: "hub_cooldown" }
@@ -748,6 +782,7 @@ test("Codex review fixes: hub cooldown stays pending, material changes pass dedu
   remoteMode = "post";
   const secondAttempt = await sup.maybePostProactiveSupervisorDigest({ started: Date.now() + 60_000 });
   assert.equal(secondAttempt.posted, true, "cooldown-deferred decision must remain pending until posted");
+  assert.equal(hubReviews.length, 1, "the reviewed item waits out the hub's cooldown and posts without a second review");
 });
 
 test("Codex review fixes: queued drain holds on permission prompt, preserves >4000-char directives, and new-work sessions stay distinct", async (t) => {
@@ -1218,7 +1253,10 @@ test("Codex round-3 fixes: confirm_done stays gated, follow-through notices bypa
     dataDir: dir4,
     runtime: { agentHost: { store: sessionStore4 }, events: { emit() {} } },
     config: { mode: "propose", proactiveSupervisorChat: true, paseo: { enabled: true, only: true, manageRemoteHosts: true } },
-    deps: { judgeProactiveUpdate: async ({ candidateText }) => ({ send: true, text: candidateText, reason: "ok" }) }
+    deps: {
+      checkinTurn: echoCheckinTurn(),
+      judgeProactiveUpdate: async ({ candidateText }) => ({ send: true, text: candidateText, reason: "ok" })
+    }
   });
   const remoteRow = {
     key: "paseo:remote-host.agent-r1",

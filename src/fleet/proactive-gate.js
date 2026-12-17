@@ -60,6 +60,15 @@ export function isProactiveCheckinMessage(message) {
   return true;
 }
 
+// A decision check-in specifically ("Supervisor check-in: N decisions need
+// you"), by its stored kind or, for a copy that lost its metadata, by the
+// header code always writes.
+export function isDecisionCheckinMessage(message) {
+  if (!isProactiveSupervisorMessage(message)) return false;
+  const kind = message.metadata?.proactiveMeta?.kind ?? message.proactiveMeta?.kind ?? null;
+  return kind === "proactive_supervisor_delta" || /^\s*\*\*Supervisor check-in\b/i.test(String(message.content ?? message.text ?? ""));
+}
+
 export function latestProactiveMessageAtMs(messages = [], { nowMs = Date.now() } = {}) {
   if (!Array.isArray(messages) || !messages.length) return 0;
   let latest = 0;
@@ -365,20 +374,104 @@ export function createHubProactiveGuard({
   let evalChain = Promise.resolve();
   const recentFingerprints = new Map();
   const recentDecisionTokens = new Map();
+  // Which of the tracked fingerprints and tokens reached the chat, as
+  // opposed to being voted down: a duplicate of a posted check-in is already
+  // in front of the owner, a duplicate of a suppressed one is not.
+  const posted = new Set();
 
+  const forget = (map, key) => { map.delete(key); posted.delete(key); };
   const prune = (nowMs) => {
     for (const [k, at] of recentFingerprints) {
-      if (nowMs - at >= HUB_DEDUPE_TTL_MS) recentFingerprints.delete(k);
+      if (nowMs - at >= HUB_DEDUPE_TTL_MS) forget(recentFingerprints, k);
     }
     for (const [k, at] of recentDecisionTokens) {
-      if (nowMs - at >= HUB_DEDUPE_TTL_MS) recentDecisionTokens.delete(k);
+      if (nowMs - at >= HUB_DEDUPE_TTL_MS) forget(recentDecisionTokens, k);
     }
     while (recentFingerprints.size > MAX_TRACKED_KEYS) {
-      recentFingerprints.delete(recentFingerprints.keys().next().value);
+      forget(recentFingerprints, recentFingerprints.keys().next().value);
     }
     while (recentDecisionTokens.size > MAX_TRACKED_KEYS) {
-      recentDecisionTokens.delete(recentDecisionTokens.keys().next().value);
+      forget(recentDecisionTokens, recentDecisionTokens.keys().next().value);
     }
+  };
+
+  // Cadence, quiet hours, the cooldown and the cap on unanswered check-ins
+  // do not apply to a post-send verification notice on an owner-directed
+  // watch: a one-shot truth report, resolved once the watch settles.
+  const bypassesCooldown = (kind, skipCooldown) => skipCooldown === true || kind === "follow_through_verification";
+
+  // The reasons a post is not sent, or must wait, that need no model and do
+  // not depend on its wording: check-ins off, the owner's own command still
+  // unanswered, the quiet cadence, quiet hours, and the cap on unanswered
+  // check-ins. evaluate() applies them first; precheck() answers from the
+  // same code, so a caller can ask before it spends a model turn on a post
+  // these would stop. Returns the refusal (or null) and the chat it read.
+  const standingRefusal = ({ kind, decisionKinds, skipCooldown, nowMs, prefs }) => {
+    if (prefs?.cadence === "off") {
+      return { refusal: { send: false, reason: "cadence_off" } };
+    }
+
+    // Never in place of the result of the owner's own command, not even a
+    // post-send verification notice: held until it is answered (or holdMs).
+    const recentMessages = getRecentMessages?.() ?? [];
+    if (ownerCommandAwaitingAnswer(recentMessages, { nowMs })) {
+      return { refusal: { send: false, deferred: true, reason: "owner_command_pending" }, recentMessages };
+    }
+
+    const bypassCooldown = bypassesCooldown(kind, skipCooldown);
+
+    // Enforce the hub's authoritative quiet_until_ready cadence even when a
+    // paired node still has a diverged local cadence (e.g. "balanced").
+    const cleanKinds = Array.isArray(decisionKinds)
+      ? decisionKinds.map((k) => String(k ?? "").trim().toLowerCase()).filter(Boolean)
+      : [];
+    if (!bypassCooldown && prefs?.cadence === "quiet_until_ready" && cleanKinds.length > 0) {
+      const hasCritical = cleanKinds.some((k) => CRITICAL_DECISION_KINDS.has(k));
+      if (!hasCritical) {
+        return { refusal: { send: false, reason: "cadence_quiet_until_ready" }, recentMessages };
+      }
+    }
+
+    // Quiet hours check (timezone-aware): defer check-ins until quiet hours end
+    // without permanently suppressing them.
+    if (!bypassCooldown && typeof getQuietHours === "function") {
+      const quiet = getQuietHours(prefs);
+      if (quiet && isQuietHour(new Date(nowMs), quiet, getTimeZone?.() ?? null)) {
+        return { refusal: { send: false, deferred: true, reason: "quiet_hours" }, recentMessages };
+      }
+    }
+
+    // Stop dripping check-ins when prior proactive check-in(s) are still
+    // unanswered by the owner (e.g. overnight or while away). Answering a
+    // Needs You card or resolving every referenced decision clears the cap.
+    if (!bypassCooldown && typeof getMaxUnansweredProactive === "function") {
+      const cap = Number(getMaxUnansweredProactive(prefs));
+      if (Number.isFinite(cap) && cap > 0) {
+        const externalAckMs = Number(getLastOwnerAckAtMs?.()) || 0;
+        const effectiveAckMs = Math.max(lastOwnerAckAtMs, externalAckMs);
+        const resolvedDecisionKeys = typeof getResolvedDecisionKeys === "function" ? getResolvedDecisionKeys() : null;
+        const unanswered = countUnansweredProactiveMessages(recentMessages, {
+          lastOwnerAckAtMs: effectiveAckMs,
+          resolvedDecisionKeys
+        });
+        if (unanswered >= cap) {
+          return { refusal: { send: false, deferred: true, reason: "awaiting_owner_reply" }, recentMessages };
+        }
+      }
+    }
+    return { refusal: null, recentMessages };
+  };
+
+  // The minimum gap between check-ins. Also model-free and wording-free;
+  // evaluate() applies it after its duplicate checks.
+  const cooldownRefusal = ({ kind, skipCooldown, nowMs, prefs }) => {
+    const externalLastPosted = Number(getLastPostedAtMs?.()) || 0;
+    const effectiveLastPostedAtMs = Math.max(lastPostedAtMs, externalLastPosted);
+    const cooldownMs = effectiveCheckinCooldownMs(prefs);
+    if (!bypassesCooldown(kind, skipCooldown) && cooldownMs > 0 && effectiveLastPostedAtMs > 0 && nowMs - effectiveLastPostedAtMs < cooldownMs) {
+      return { send: false, deferred: true, reason: "hub_cooldown" };
+    }
+    return null;
   };
 
   const evaluateSerialized = async ({
@@ -397,66 +490,14 @@ export function createHubProactiveGuard({
     const nowMs = now();
     prune(nowMs);
     const prefs = getPreferences?.() ?? {};
-    if (prefs?.cadence === "off") {
-      return { send: false, reason: "cadence_off" };
-    }
-
-    // Never in place of the result of the owner's own command, not even a
-    // post-send verification notice: held until it is answered (or holdMs).
-    if (ownerCommandAwaitingAnswer(getRecentMessages?.() ?? [], { nowMs })) {
-      return { send: false, deferred: true, reason: "owner_command_pending" };
-    }
-
-    // Post-send verification failure notices on owner-directed watches are
-    // one-shot truth reports (resolved once the watch settles), so exempt them
-    // from check-in cadence/quiet-hours/cooldown/unanswered caps.
-    const bypassCooldown = skipCooldown === true || kind === "follow_through_verification";
-
-    // Enforce the hub's authoritative quiet_until_ready cadence even when a
-    // paired node still has a diverged local cadence (e.g. "balanced").
-    const cleanKinds = Array.isArray(decisionKinds)
-      ? decisionKinds.map((k) => String(k ?? "").trim().toLowerCase()).filter(Boolean)
-      : [];
-    if (!bypassCooldown && prefs?.cadence === "quiet_until_ready" && cleanKinds.length > 0) {
-      const hasCritical = cleanKinds.some((k) => CRITICAL_DECISION_KINDS.has(k));
-      if (!hasCritical) {
-        return { send: false, reason: "cadence_quiet_until_ready" };
-      }
-    }
-
-    // Quiet hours check (timezone-aware): defer check-ins until quiet hours end
-    // without permanently suppressing them.
-    if (!bypassCooldown && typeof getQuietHours === "function") {
-      const quiet = getQuietHours(prefs);
-      if (quiet && isQuietHour(new Date(nowMs), quiet, getTimeZone?.() ?? null)) {
-        return { send: false, deferred: true, reason: "quiet_hours" };
-      }
-    }
-
-    const recentMessages = getRecentMessages?.() ?? [];
-
-    // Stop dripping check-ins when prior proactive check-in(s) are still
-    // unanswered by the owner (e.g. overnight or while away). Answering a
-    // Needs You card or resolving every referenced decision clears the cap.
-    if (!bypassCooldown && typeof getMaxUnansweredProactive === "function") {
-      const cap = Number(getMaxUnansweredProactive(prefs));
-      if (Number.isFinite(cap) && cap > 0) {
-        const externalAckMs = Number(getLastOwnerAckAtMs?.()) || 0;
-        const effectiveAckMs = Math.max(lastOwnerAckAtMs, externalAckMs);
-        const resolvedDecisionKeys = typeof getResolvedDecisionKeys === "function" ? getResolvedDecisionKeys() : null;
-        const unanswered = countUnansweredProactiveMessages(recentMessages, {
-          lastOwnerAckAtMs: effectiveAckMs,
-          resolvedDecisionKeys
-        });
-        if (unanswered >= cap) {
-          return { send: false, deferred: true, reason: "awaiting_owner_reply" };
-        }
-      }
-    }
+    const standing = standingRefusal({ kind, decisionKinds, skipCooldown, nowMs, prefs });
+    if (standing.refusal) return standing.refusal;
+    const bypassCooldown = bypassesCooldown(kind, skipCooldown);
+    const recentMessages = standing.recentMessages;
 
     const fp = contentFingerprint(cleanText);
     if (recentFingerprints.has(fp)) {
-      return { send: false, reason: "hub_deduped" };
+      return { send: false, reason: "hub_deduped", ...(posted.has(fp) ? { alreadyPosted: true } : {}) };
     }
     const cleanKeys = Array.isArray(decisionKeys)
       ? decisionKeys.map((k) => String(k ?? "").trim()).filter(Boolean)
@@ -468,15 +509,11 @@ export function createHubProactiveGuard({
       ? decisionTokens.map((t) => String(t ?? "").trim()).filter(Boolean)
       : cleanKeys;
     if (cleanTokens.length > 0 && cleanTokens.every((t) => recentDecisionTokens.has(t))) {
-      return { send: false, reason: "hub_decisions_deduped" };
+      return { send: false, reason: "hub_decisions_deduped", ...(cleanTokens.every((t) => posted.has(t)) ? { alreadyPosted: true } : {}) };
     }
 
-    const externalLastPosted = Number(getLastPostedAtMs?.()) || 0;
-    const effectiveLastPostedAtMs = Math.max(lastPostedAtMs, externalLastPosted);
-    const cooldownMs = effectiveCheckinCooldownMs(prefs);
-    if (!bypassCooldown && cooldownMs > 0 && effectiveLastPostedAtMs > 0 && nowMs - effectiveLastPostedAtMs < cooldownMs) {
-      return { send: false, deferred: true, reason: "hub_cooldown" };
-    }
+    const cooling = cooldownRefusal({ kind, skipCooldown, nowMs, prefs });
+    if (cooling) return cooling;
 
     let finalText = cleanText;
     let agentReviewed = Boolean(alreadyAgentReviewed);
@@ -533,9 +570,11 @@ export function createHubProactiveGuard({
       lastPostedAtMs = nowMs;
       try { onPosted?.(nowMs); } catch { /* best-effort */ }
     }
+    const finalFp = contentFingerprint(finalText);
     recentFingerprints.set(fp, nowMs);
-    recentFingerprints.set(contentFingerprint(finalText), nowMs);
+    recentFingerprints.set(finalFp, nowMs);
     for (const t of cleanTokens) recentDecisionTokens.set(t, nowMs);
+    for (const key of [fp, finalFp, ...cleanTokens]) posted.add(key);
     return { send: true, text: finalText, agentReviewed, modelCalled, ...(persistResult != null ? { persistResult } : {}) };
   };
 
@@ -547,6 +586,16 @@ export function createHubProactiveGuard({
       );
       evalChain = next.catch(() => {});
       return next;
+    },
+    // What evaluate() would answer for a post of this kind, whatever its
+    // wording, while one of the standing reasons or the cooldown applies;
+    // null when none does. Asks no model and records nothing. A null is not
+    // a promise: evaluate() still decides (duplicates, the model's vote).
+    precheck({ kind = "proactive_supervisor_delta", decisionKinds = [], skipCooldown = false } = {}) {
+      const nowMs = now();
+      const prefs = getPreferences?.() ?? {};
+      return standingRefusal({ kind, decisionKinds, skipCooldown, nowMs, prefs }).refusal
+        ?? cooldownRefusal({ kind, skipCooldown, nowMs, prefs });
     },
     noteOwnerActivity(atMs = now()) {
       const ts = Number(atMs);
@@ -561,6 +610,7 @@ export function createHubProactiveGuard({
       lastReviewFailureAtMs = 0;
       recentFingerprints.clear();
       recentDecisionTokens.clear();
+      posted.clear();
     }
   };
 }

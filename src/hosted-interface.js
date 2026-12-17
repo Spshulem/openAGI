@@ -59,6 +59,7 @@ import { CodingAuthBroker } from "./coding/auth-broker.js";
 import { BrowserSessionBroker } from "./coding/browser/broker.js";
 import { attachCodingBrowserRelay } from "./coding/browser/relay.js";
 import { createHubProactiveGuard, isProactiveSupervisorText, latestProactiveMessageAtMs } from "./fleet/proactive-gate.js";
+import { CHECKIN_JOB_ID, CHECKIN_JOB_KIND, CHECKIN_JOB_NAME, CHECKIN_JOB_TASK } from "./fleet/checkin-compose.js";
 import { classifyParallelTurnWithDecisions } from "./fleet/decisions-gate.js";
 import { DEFAULTS as FLEET_DEFAULTS, isThreadKey } from "./fleet/contracts.js";
 import { answerActorForInitiator } from "./fleet/store.js";
@@ -157,6 +158,7 @@ import { MobilePushStore, validatePushRegistration } from "./mobile-push-store.j
 import { MobilePush } from "./mobile-push.js";
 import { isMobileProfile, mobileDisabledCronJobs, mobileRefusedUpgrades, mobileRouteRefusal } from "./mobile-profile.js";
 import {
+  CHECKIN_MARKS_KEPT,
   SharedConversationError,
   isSharedThread,
   lifelogMoments,
@@ -3191,11 +3193,18 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
         try {
           const conversationId = typeof body.conversationId === "string" ? body.conversationId : "main";
           const rawMessages = Array.isArray(body.messages) ? body.messages : body.messages;
+          // A node asking what this hub keeps of a check-in, before it
+          // writes one. Nothing is appended. (A hub from before this answer
+          // existed refuses an empty append, which the node reads as "no".)
+          if (body.probe === true && Array.isArray(rawMessages) && rawMessages.length === 0) {
+            return sendJson(res, 200, { ok: true, thread: "supervisor", conversationId, appended: [], keeps: [...CHECKIN_MARKS_KEPT] });
+          }
           let filteredMessages = rawMessages;
           let suppressedCount = 0;
           let deferredCount = 0;
           let proactiveEvaluatedCount = 0;
           let lastSuppressReason = null;
+          let alreadyPostedCount = 0;
           if (conversationId === "main" && Array.isArray(rawMessages)) {
             const sourceName = typeof body.sourceName === "string" ? body.sourceName : null;
             const sourceNodeId = typeof body.sourceNodeId === "string" ? body.sourceNodeId : null;
@@ -3249,6 +3258,7 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
                 if (verdict.error) throw verdict.error;
                 suppressedCount += 1;
                 if (verdict.deferred === true) deferredCount += 1;
+                if (verdict.alreadyPosted === true) alreadyPostedCount += 1;
                 lastSuppressReason = verdict.reason ?? "suppressed";
                 continue;
               }
@@ -3275,6 +3285,9 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
                 appended: [],
                 suppressed: true,
                 deferred: deferredCount > 0 && deferredCount === suppressedCount,
+                // Not sent because the same check-in is already in this chat
+                // (a node may then record its decisions as shown).
+                ...(alreadyPostedCount === suppressedCount ? { alreadyPosted: true } : {}),
                 reason: lastSuppressReason,
                 proactiveGuarded: true
               });
@@ -4543,11 +4556,15 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
         const body = await readJson(req);
         let days;
         try { days = parseScheduleDays(body.days); } catch (error) { return sendJson(res, 400, { error: error.message }); }
+        // A client that saves the built-in check-in row back keeps it the
+        // check-in: its own task name (which older code skips) and kind,
+        // never an ordinary scheduled prompt.
+        const savesCheckinJob = body.id === CHECKIN_JOB_ID;
         const job = runtime.cron.addJob({
           id: body.id,
           name: body.name ?? "manual-prompt",
           enabled: body.enabled ?? true,
-          task: body.task ?? "prompt",
+          task: savesCheckinJob ? CHECKIN_JOB_TASK : body.task ?? "prompt",
           replace: true,
           input: {
             ...(body.input ?? {
@@ -4557,6 +4574,7 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
               agentId: body.agentId ?? "main",
               sessionId: body.sessionId
             }),
+            ...(savesCheckinJob ? { kind: CHECKIN_JOB_KIND } : {}),
             oneShot: Boolean(body.delaySeconds),
             // This route is owner-authenticated, so the schedule is the
             // owner's, whichever input shape the client posted.
@@ -4576,6 +4594,11 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
       }
       if (method === "DELETE" && pathname.startsWith("/cron/")) {
         const id = decodeURIComponent(pathname.slice("/cron/".length));
+        // Built in: a removed row comes back enabled, with the default
+        // prompt, at the next start. Pausing is what stops it.
+        if (id === CHECKIN_JOB_ID) {
+          return sendJson(res, 409, { removed: false, error: "built-in-job", message: `"${CHECKIN_JOB_NAME}" is built in and cannot be removed. Pause it, or turn check-ins off.` });
+        }
         const removed = runtime.cron.removeJob(id);
         events.emit("cron", { op: "remove", id });
         return sendJson(res, 200, { removed });

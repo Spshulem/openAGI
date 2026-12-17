@@ -14,6 +14,7 @@ import test from "node:test";
 import { buildSupervisorCard } from "../src/fleet/cards.js";
 import { resolveFleetConfig } from "../src/fleet/contracts.js";
 import {
+  buildContextRequestMessage,
   buildDecisionContext,
   classifyAsk,
   decisionContextFromQuestion,
@@ -24,6 +25,7 @@ import {
 import { createNotifier } from "../src/fleet/notify.js";
 import { FleetStore } from "../src/fleet/store.js";
 import { FleetSupervisor } from "../src/fleet/supervisor.js";
+import { echoCheckinTurn } from "./support/checkin-turn.js";
 
 const INTERNAL_ID_RE = /\b(?:fq|ftw|tw|out)_[0-9a-z]{4,}\b|paseo:srv_|\bsess_[a-z]/i;
 
@@ -148,7 +150,9 @@ test("an old unanswered question is reworked in place with recovered context, wi
   assert.equal(diff.deltas.length, 0, "an unchanged old ask is not re-announced in a check-in");
 });
 
-test("a context-poor new card is held while its owning agent supplies context, then surfaces once", async (t) => {
+// Holding a context-poor ask is the same whoever words the check-in: the fixed
+// form posted by the scan, or the Supervisor's review (stubbed) on its run.
+for (const composer of ["template", "agent"]) test(`a context-poor new card is held while its owning agent supplies context, then surfaces once (${composer} composer)`, async (t) => {
   const dir = tempDir(t);
   let nowMs = NOW;
   const home = path.join(dir, "home");
@@ -157,6 +161,7 @@ test("a context-poor new card is held while its owning agent supplies context, t
   const pushes = [];
   const delivered = [];
   const chat = [];
+  const reviews = [];
   const outreach = fakeOutreach();
   const runtime = {
     outreach,
@@ -211,6 +216,7 @@ test("a context-poor new card is held while its owning agent supplies context, t
     },
     deps: {
       now: () => nowMs,
+      checkinTurn: echoCheckinTurn({ calls: reviews }),
       fetchImpl: async (_url, init) => { pushes.push(JSON.parse(init.body)); return { ok: true, status: 200 }; },
       listPaseoThreads: async () => threads,
       fetchPrStates: async () => new Map(),
@@ -222,7 +228,9 @@ test("a context-poor new card is held while its owning agent supplies context, t
     }
   });
 
-  await sup._tick("timer");
+  if (composer === "template") sup.updatePreferences({ checkinComposer: "template" });
+  const scan = async () => { await sup._tick("timer"); await sup.runScheduledCheckin(); };
+  await scan();
   const open = sup.store.openQuestions().filter((q) => q.threadKey === "paseo:srv_local.sess_poor");
   assert.equal(open.length, 1, "the ask is tracked");
   const held = open[0];
@@ -238,13 +246,14 @@ test("a context-poor new card is held while its owning agent supplies context, t
   assert.equal(pushes.length, 0, "not pushed while held");
   assert.equal(outreach.calls.append, 0, "no outreach copy while held");
   assert.equal(chat.length, 0, "no check-in while held");
+  assert.equal(reviews.length, 0, "and nothing is put to the review while held");
   const heldCard = sup.getState().cards.find((c) => c.questionId === held.id);
   assert.equal(heldCard?.contextStatus, "requested");
   assert.equal(heldCard?.needsYou, false, "held out of Needs You until context arrives");
 
   // A second scan with no reply: no second request, still held.
   nowMs += 60_000;
-  await sup._tick("timer");
+  await scan();
   assert.equal(delivered.filter((d) => d.playbook === "context-request").length, 1, "one request per set of gaps");
   assert.equal(pushes.length, 0);
 
@@ -271,7 +280,7 @@ test("a context-poor new card is held while its owning agent supplies context, t
     { role: "user", text: "[OpenAGI Supervisor] Before your question goes to Spencer…", at: new Date(nowMs - 90_000).toISOString() },
     { role: "assistant", text: reply, at: new Date(nowMs - 30_000).toISOString() }
   ])];
-  await sup._tick("timer");
+  await scan();
 
   const surfaced = sup.store.openQuestions().find((q) => q.threadKey === "paseo:srv_local.sess_poor");
   assert.ok(surfaced, "the ask is still open");
@@ -285,19 +294,32 @@ test("a context-poor new card is held while its owning agent supplies context, t
   assert.match(pushes[0].body, /Re-send October's corrected CSV/);
   assert.equal(chat.length, 1, "one check-in for the new decision");
   assert.match(chat[0], /one decision needs you/i);
-  assert.match(chat[0], /1\. \*\*Goal:\*\* .*double-counting refunds/);
-  assert.match(chat[0], /2\. \*\*You asked the agent to:\*\* Fix the refund double-count/);
-  assert.match(chat[0], /3\. \*\*Where it stands:\*\* Export job dedupes refunds by charge id\. Shipping it rewrites last month's already-sent CSV, which only Spencer can approve\.\n/);
-  assert.match(chat[0], /4\. \*\*Decision now:\*\* Re-send October's corrected CSV.*Recommendation: proceed/);
+  if (composer === "template") {
+    assert.match(chat[0], /1\. \*\*Goal:\*\* .*double-counting refunds/);
+    assert.match(chat[0], /2\. \*\*You asked the agent to:\*\* Fix the refund double-count/);
+    assert.match(chat[0], /3\. \*\*Where it stands:\*\* Export job dedupes refunds by charge id\. Shipping it rewrites last month's already-sent CSV, which only Spencer can approve\.\n/);
+    // The agent restated its ask after the block; that is not part of its recommendation.
+    assert.match(chat[0], /4\. \*\*Decision now:\*\* Re-send October's corrected CSV.*Recommendation: proceed, because finance closes on the corrected numbers\.\n/);
+    assert.match(chat[0], /Picked because each is new or changed since the last check-in/);
+    assert.equal(reviews.length, 0, "the fixed form asks no review");
+  } else {
+    assert.equal(reviews.length, 1, "reviewed once, after the context arrived");
+    // The review reads what the agent first asked and, whole, what it said
+    // when asked for context.
+    const { bundle } = reviews[0].candidates[0];
+    assert.equal(bundle.originalMessage.text, ask);
+    assert.ok(bundle.transcript.messages.some((m) => m.role === "agent" && m.text === reply));
+    assert.ok(bundle.transcript.messages.some((m) => m.role === "supervisor"), "the Supervisor's own context request is labelled as such");
+    assert.match(chat[0], /\*\*Decision:\*\* Re-send October's corrected CSV to finance, or only fix going forward\?\n- \*\*Proceed\*\*: October's CSV is regenerated and re-sent to finance\.\n- \*\*Hold\*\*: only November onward uses the fix; October stays as sent\.\n\*\*The agent recommends:\*\* proceed, because finance closes on the corrected numbers\./);
+  }
   // No status or backlog counts in a check-in; only the decisions and why.
   assert.doesNotMatch(chat[0], /Decisions waiting on you|Sessions running|tracked goals|more new or changed/);
-  assert.match(chat[0], /Picked because each is new or changed since the last check-in/);
   assert.doesNotMatch(chat[0].replace(/\]\(\/fleet\?q=[^)]+\)/g, "]"), INTERNAL_ID_RE, "visible check-in prose uses names, not ids");
 
   // Unchanged afterwards: nothing repeats.
   for (let i = 0; i < 2; i += 1) {
     nowMs += 60_000;
-    await sup._tick("timer");
+    await scan();
   }
   assert.equal(pushes.length, 1);
   assert.equal(chat.length, 1);
@@ -445,6 +467,143 @@ test("review fixes: stale agent context, permission approvals, reviewed recommen
   const text = renderDecisionContext(big, { maxChars: 1400 });
   assert.ok(text.length <= 1400, `bounded (${text.length})`);
   assert.match(text, /4\. Decision now: Pick a region\? Options: Us-east; Eu-west\./);
+});
+
+// Live 2026-12-16: an agent's context reply ended with "Restating my
+// question:", which the parser read as more Recommendation. The extra text
+// pushed the item over its share, and the cut glued parts 1-3 into one line
+// ending in "…" with "Where it stands" gone.
+const RESTATING_REPLY = [
+  "DECISION CONTEXT",
+  "Goal: Keep the staging cluster usable for the sales demo on Thursday. The demo covers the new import flow.",
+  "Assigned: Move the import workers to the new queue and prove nothing is lost. Keep the old queue until the owner says otherwise.",
+  "Verified: Replayed 4,000 jobs on staging; none were lost.",
+  "Changed: Workers now read from the new queue behind a flag. The old queue is still draining.",
+  "Blocked: Turning the flag on for everyone stops the old queue, which only the owner can approve.",
+  "Decision: Turn the new queue on for everyone now, or wait until after the demo?",
+  "Options:",
+  "- Turn it on now — the old queue stops; a rollback takes about ten minutes",
+  "- Wait until Friday — the demo runs on the old queue; the flag stays off",
+  "Recommendation: Wait until Friday, because the demo is the riskier day.",
+  "",
+  "Restating my question: should I turn the new queue on for everyone now, or wait until after Thursday's demo? Options are turn it on now, or wait until Friday. I will keep waiting for your answer and will not change the flag before then."
+].join("\n");
+
+test("a trailing 'Restating my question' paragraph is not part of the Recommendation", () => {
+  const parsed = parseAgentSuppliedContext(RESTATING_REPLY);
+  assert.equal(parsed.recommendation, "Wait until Friday, because the demo is the riskier day.");
+  // Same when the agent restates without the lead-in words.
+  const bare = parseAgentSuppliedContext(RESTATING_REPLY.replace("Restating my question: should", "Should"));
+  assert.equal(bare.recommendation, "Wait until Friday, because the demo is the riskier day.");
+  // A recommendation that wraps onto a second line is still one recommendation.
+  const wrapped = parseAgentSuppliedContext("DECISION CONTEXT\nDecision: Ship?\nOptions:\n- ship — it ships\n- hold — nothing ships\nRecommendation: ship,\nbecause staging is green.");
+  assert.equal(wrapped.recommendation, "ship, because staging is green.");
+  // A labeled part written after the recommendation still counts.
+  const late = parseAgentSuppliedContext("DECISION CONTEXT\nDecision: Ship?\nRecommendation: ship\n\nBlocked: needs the owner's approval");
+  assert.equal(late.blocked, "needs the owner's approval");
+});
+
+test("the recommendation's end does not end the block: a heading with its text below, parts written after it, and a restated option list", () => {
+  // A heading-style reply: the label on its own line, the sentence after a blank one.
+  const heading = parseAgentSuppliedContext([
+    "DECISION CONTEXT", "**Decision:** Ship today, or hold for the audit?", "**Options:**", "- Ship today — customers get the fix now", "- Hold — one more day of testing", "",
+    "**Recommendation:**", "", "Ship today, the tests are green.", "", "So, which would you like?"
+  ].join("\n"));
+  assert.equal(heading.recommendation, "Ship today, the tests are green.");
+  assert.equal(heading.decision, "Ship today, or hold for the audit?");
+
+  // The recommendation first, some talk, then the decision and its options.
+  const first = parseAgentSuppliedContext([
+    "DECISION CONTEXT", "Recommendation: Ship today, the tests are green.", "", "For the record, here is the rest.", "",
+    "Decision: Ship today, or hold for the audit?", "Options:", "- Ship today — customers get the fix now", "- Hold — one more day of testing"
+  ].join("\n"));
+  assert.equal(first.recommendation, "Ship today, the tests are green.", "the talk in between is not part of it");
+  assert.equal(first.decision, "Ship today, or hold for the audit?");
+  assert.deepEqual(first.options.map((o) => o.label), ["Ship today", "Hold"]);
+  assert.equal(first.options[0].consequence, "customers get the fix now");
+
+  // Options listed again where the agent restates its question are not added twice.
+  const restated = parseAgentSuppliedContext([
+    "DECISION CONTEXT", "Decision: Ship today, or hold for the audit?", "Options:", "- Ship today — customers get the fix now", "- Hold — one more day of testing",
+    "Recommendation: Ship today.", "", "So, to be clear about what I need:", "Options:", "- Ship today", "- Hold"
+  ].join("\n"));
+  assert.deepEqual(restated.options.map((o) => o.label), ["Ship today", "Hold"]);
+  assert.equal(restated.recommendation, "Ship today.");
+});
+
+test("the context request asks for the restatement under a heading the parser stops at", () => {
+  const request = buildContextRequestMessage({ missing: ["goal"] });
+  assert.match(request, /end your reply with a line "Original question:" followed by your original question and its options unchanged/);
+  const reply = RESTATING_REPLY.replace("Restating my question:", "Original question:");
+  assert.equal(parseAgentSuppliedContext(reply).recommendation, "Wait until Friday, because the demo is the riskier day.");
+});
+
+test("over-budget rendering keeps one line per part, each ending on a sentence, with Where it stands present", () => {
+  const ctx = buildDecisionContext({
+    question: { kind: "agent-ask", threadKey: "paseo:s.queue", title: "Import queue: turn it on?", options: ["turn it on now", "wait until Friday"] },
+    sessionTitle: "Import queue move",
+    recentMessages: [{ role: "user", text: "Move the import workers to the new queue" }, { role: "assistant", text: RESTATING_REPLY }]
+  });
+  const full = renderDecisionContext(ctx, { markdown: true });
+  for (const budget of [full.length - 1, full.length - 120, full.length - 260]) {
+    const text = renderDecisionContext(ctx, { markdown: true, compact: true, maxChars: budget, preserveDecision: true });
+    assert.ok(text && text.length <= budget, `bounded at ${budget}`);
+    const lines = text.split("\n");
+    assert.match(lines[0], /^1\. \*\*Goal:\*\* /);
+    assert.match(lines[1], /^2\. \*\*You asked the agent to:\*\* /);
+    assert.match(lines[2], /^3\. \*\*Where it stands:\*\* /, "Where it stands is never dropped");
+    assert.match(lines[3], /^4\. \*\*Decision now:\*\* Turn the new queue on for everyone now, or wait until after the demo\?/);
+    for (const line of lines.slice(0, 3)) {
+      assert.doesNotMatch(line, /…/, "no part is cut mid-sentence");
+      assert.match(line, /[.!?)]$/, "each part ends on a whole sentence");
+    }
+    assert.match(text, /Turn it on now[\s\S]*Wait until Friday[\s\S]*Recommendation: Wait until Friday/, "part 4 is whole");
+  }
+  // A part with no sentence short enough says so instead of being cut.
+  const long = "x".repeat(900);
+  const big = buildDecisionContext({
+    question: { kind: "agent-ask", title: "Pick a region?", options: ["us-east", "eu-west"] },
+    recentMessages: [{ role: "user", text: `Move the database ${long}` }, { role: "assistant", text: `Blocked: needs your call on region ${long}. Pick a region?` }]
+  });
+  const cut = renderDecisionContext(big, { maxChars: 600 });
+  assert.match(cut, /^3\. Where it stands: \(long; open the source to read it\)$/m);
+  assert.doesNotMatch(cut, /x…/);
+});
+
+test("under budget too, a long Where it stands ends on a whole sentence in the compact form", () => {
+  const sentences = [
+    "Staging has matched production row for row on each of the last three nightly runs.",
+    "The cutover script was rehearsed twice against a copy of last month's data and finished inside the window both times.",
+    "What is left is the production switch itself, which needs a quiet hour and somebody on call for the rollback."
+  ];
+  const base = { askType: "decision", itemName: "Billing export", goal: "Move the nightly export to the new warehouse.", assignment: null, decision: "Cut over tonight?", options: [{ label: "Cut over", consequence: "The new export runs from tomorrow." }], groups: null, recommendation: null, sources: [], missing: [] };
+  const status = sentences.join(" ");
+  assert.ok(status.length > 220);
+  const text = renderDecisionContext({ ...base, status }, { markdown: true, compact: true, maxChars: 1400, preserveDecision: true });
+  assert.ok(text.length < 1400, "the whole item is inside its budget");
+  const line = text.split("\n").find((entry) => entry.startsWith("3. "));
+  assert.equal(line, `3. **Where it stands:** ${sentences.slice(0, 2).join(" ")}`, "whole sentences up to the compact length, never a cut one");
+  assert.doesNotMatch(text, /…/);
+  // A short status is untouched, and the full form still prints all of it.
+  assert.match(renderDecisionContext({ ...base, status: sentences[0] }, { compact: true }), new RegExp(`^3\\. Where it stands: ${sentences[0].replace(/\./g, "\\.")}$`, "m"));
+  assert.ok(renderDecisionContext({ ...base, status }, { markdown: true }).includes(status));
+  // One sentence longer than the compact length is kept whole, not cut.
+  const one = `${"The export job was moved step by step and every step was checked against the row counts of the old job ".repeat(3).trim()}.`;
+  assert.ok(one.length > 220);
+  assert.ok(renderDecisionContext({ ...base, status: `${one} Nothing else is pending.` }, { compact: true, maxChars: 1400 }).includes(`3. Where it stands: ${one}\n`));
+});
+
+test("the goal is not printed when it only repeats the item name, and a title ending in an ellipsis takes no second mark", () => {
+  const base = { askType: "decision", assignment: null, status: "Waiting on the owner.", decision: "Merge it?", options: [{ label: "Merge", consequence: "It merges." }], groups: null, recommendation: null, sources: [], missing: [] };
+  const repeated = renderDecisionContext({ ...base, itemName: "Pull all AI sessions into one list for the weekly review", goal: "Pull all AI sessions into one list for the weekly review." });
+  assert.equal(repeated.split("\n")[0], "1. Goal: Pull all AI sessions into one list for the weekly review.");
+  const distinct = renderDecisionContext({ ...base, itemName: "Session inventory", goal: "Pull all AI sessions into one list for the weekly review." });
+  assert.equal(distinct.split("\n")[0], "1. Goal: Session inventory. Pull all AI sessions into one list for the weekly review.");
+  const clipped = renderDecisionContext({ ...base, itemName: "Billing export: fix the refund double-count before the month-end re…", goal: "Finance closes on correct numbers." });
+  assert.equal(clipped.split("\n")[0], "1. Goal: Billing export: fix the refund double-count before the month-end re… Finance closes on correct numbers.");
+  assert.doesNotMatch(clipped, /…\./);
+  const clippedAlone = renderDecisionContext({ ...base, itemName: "Billing export: fix the refund double-count before the month-end re…", goal: null });
+  assert.equal(clippedAlone.split("\n")[0], "1. Goal: Billing export: fix the refund double-count before the month-end re…");
 });
 
 test("the hosted hub mirror honors a context hold and shows the four-part summary", async () => {
