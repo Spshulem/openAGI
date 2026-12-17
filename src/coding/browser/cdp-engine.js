@@ -266,6 +266,7 @@ export function createCdpPageHandle({
     if (!bootstrapMarkerPath) return;
     writeJsonAtomic(bootstrapMarkerPath, bootstrapState, FILE_MODE);
   };
+  const storageSeedMarker = (origin) => `__openagi_profile_state_seeded_v1:${origin}`;
   const seedLocalStorageForCurrentDocument = async () => {
     if (!Object.keys(pendingLocalStorage).length) return false;
     let origin = null;
@@ -275,12 +276,13 @@ export function createCdpPageHandle({
     } catch { return false; }
     if (!origin || bootstrapState.localStorageOrigins.includes(origin) || !pendingLocalStorage[origin]) return false;
     const values = JSON.stringify(pendingLocalStorage[origin]);
+    const marker = JSON.stringify(storageSeedMarker(origin));
     try {
       const response = await cdpSend("Runtime.evaluate", {
-        expression: `(() => { try { for (const [key, value] of Object.entries(${values})) localStorage.setItem(key, String(value ?? "")); return true; } catch { return false; } })()`,
+        expression: `(() => { try { if (sessionStorage.getItem(${marker}) === "1") return "already"; for (const [key, value] of Object.entries(${values})) localStorage.setItem(key, String(value ?? "")); sessionStorage.setItem(${marker}, "1"); return "seeded"; } catch { return false; } })()`,
         returnByValue: true
       });
-      if (response?.result?.value !== true) return false;
+      if (response?.result?.value !== "seeded" && response?.result?.value !== "already") return false;
       bootstrapState.localStorageOrigins = [...new Set([...bootstrapState.localStorageOrigins, origin])];
       persistBootstrapState();
       return true;
@@ -576,6 +578,14 @@ export function createCdpPageHandle({
         ? state.localStorage
         : {};
       pendingLocalStorage = localStorage;
+      const pendingOrigins = Object.fromEntries(Object.entries(localStorage)
+        .filter(([origin]) => !bootstrapState.localStorageOrigins.includes(String(origin).toLowerCase())));
+      if (Object.keys(pendingOrigins).length) {
+        const serialized = JSON.stringify(pendingOrigins);
+        await cdpSend("Page.addScriptToEvaluateOnNewDocument", {
+          source: `(() => { const state = ${serialized}; const origin = String(location.origin || "").trim().toLowerCase(); const values = state[origin]; if (!values) return; try { const marker = ${JSON.stringify("__openagi_profile_state_seeded_v1:")} + origin; if (sessionStorage.getItem(marker) === "1") return; for (const [key, value] of Object.entries(values)) localStorage.setItem(key, String(value ?? "")); sessionStorage.setItem(marker, "1"); } catch {} })();`
+        });
+      }
       if (!Object.keys(localStorage).length) persistBootstrapState();
       return { restoredCookies, restoredOrigins: Object.keys(localStorage) };
     },

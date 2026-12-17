@@ -289,9 +289,9 @@ test("real CDP profile export persists only scoped authentication state", async 
   const restored = await restoredPage.importStateFrom(target);
   assert.equal(restored.restoredCookies, 1);
   assert.deepEqual(restored.restoredOrigins, ["https://app.example.test"]);
-  assert.equal(restoreCalls.some((call) => call.method === "Page.addScriptToEvaluateOnNewDocument"), false);
+  assert.equal(restoreCalls.some((call) => call.method === "Page.addScriptToEvaluateOnNewDocument"), true);
   await restoredPage.navigate("https://app.example.test/dashboard");
-  assert.equal(restoreCalls.some((call) => call.method === "Runtime.evaluate" && call.params?.expression?.includes("localStorage.setItem")), true);
+  assert.equal(restoreCalls.some((call) => call.method === "Runtime.evaluate" && call.params?.expression?.includes("sessionStorage.setItem")), true);
   const restoredAgain = await restoredPage.importStateFrom(target);
   assert.deepEqual(restoredAgain, { restoredCookies: 0, restoredOrigins: ["https://app.example.test"] });
   await restoredPage.close();
