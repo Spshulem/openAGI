@@ -295,7 +295,7 @@ test("Requests Ledger: backfills substantive requests, filters noise, deduplicat
     { id: "m_q_r", role: "assistant", content: "Checked buildbetter-app/buildbetter#10700 in paseo:s1.billing.", createdAt: "2026-12-09T15:01:00.000Z" }
   ];
 
-  const sup = new FleetSupervisor({ dataDir: dir, now: () => now, config: { paseo: { enabled: false } } });
+  const sup = new FleetSupervisor({ dataDir: dir, deps: { now: () => now }, config: { paseo: { enabled: false } } });
   sup.upsertProject({ name: "Vocaleo", pinned: true, priority: "asap" });
   sup.upsertProject({ name: "BuildBetter", pinned: true, priority: "high", matchers: ["buildbetter-app/buildbetter"] });
   sup.upsertProject({ name: "OpenAGI", pinned: true, priority: "high", matchers: ["Spshulem/openAGI"] });
@@ -1307,7 +1307,7 @@ test("Requests Ledger: non-inverted stages, 'yes 261' confirmation follow-up, re
   const defaultLedger = buildOwnerRequestsLedger({ messages: manyMessages, now });
   assert.equal(defaultLedger.items.length, 140, "default limit=250 returns all 140 requests across ~6 days instead of capping at 80");
 
-  const sup = new FleetSupervisor({ dataDir: dir, now: () => now, config: { paseo: { enabled: false } } });
+  const sup = new FleetSupervisor({ dataDir: dir, deps: { now: () => now }, config: { paseo: { enabled: false } } });
   const route = createFleetRoute({ supervisor: sup, dataDir: dir, getSupervisorChatMessages: () => manyMessages });
   const routeDefault = await route("GET", "/fleet/api/requests", new URL("http://127.0.0.1/fleet/api/requests"), async () => ({}));
   assert.equal(routeDefault.status, 200);

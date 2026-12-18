@@ -15,4 +15,67 @@ final class DaemonHealthTests: XCTestCase {
     XCTAssertFalse(try healthy(#"{"ok":true}"#, status: 503))
     XCTAssertFalse(try healthy("<html>Sign in</html>"))
   }
+
+  func testShouldAutoRestartRespectsStartupGraceAndExponentialBackoff() {
+    // Alive child inside 120s startup grace period is never killed.
+    XCTAssertFalse(AppState.shouldAutoRestart(
+      consecutiveFailures: 6,
+      processRunning: true,
+      timeSinceLastRestart: 120,
+      timeSinceLastSpawn: 90,
+      backoffCount: 0
+    ))
+    // Alive child requires >= 5 consecutive failures.
+    XCTAssertFalse(AppState.shouldAutoRestart(
+      consecutiveFailures: 4,
+      processRunning: true,
+      timeSinceLastRestart: 120,
+      timeSinceLastSpawn: 180,
+      backoffCount: 0
+    ))
+    // Exponential backoff: 60s, 120s, 240s, 480s, capped at 600s.
+    XCTAssertTrue(AppState.shouldAutoRestart(
+      consecutiveFailures: 5,
+      processRunning: true,
+      timeSinceLastRestart: 61,
+      timeSinceLastSpawn: 180,
+      backoffCount: 0
+    ))
+    XCTAssertFalse(AppState.shouldAutoRestart(
+      consecutiveFailures: 5,
+      processRunning: true,
+      timeSinceLastRestart: 100,
+      timeSinceLastSpawn: 180,
+      backoffCount: 1
+    ))
+    XCTAssertTrue(AppState.shouldAutoRestart(
+      consecutiveFailures: 5,
+      processRunning: true,
+      timeSinceLastRestart: 121,
+      timeSinceLastSpawn: 180,
+      backoffCount: 1
+    ))
+    XCTAssertFalse(AppState.shouldAutoRestart(
+      consecutiveFailures: 5,
+      processRunning: true,
+      timeSinceLastRestart: 599,
+      timeSinceLastSpawn: 800,
+      backoffCount: 4
+    ))
+    XCTAssertTrue(AppState.shouldAutoRestart(
+      consecutiveFailures: 5,
+      processRunning: true,
+      timeSinceLastRestart: 601,
+      timeSinceLastSpawn: 800,
+      backoffCount: 4
+    ))
+    // Dead child recovers after 3 failures and 60s even within 120s of spawn.
+    XCTAssertTrue(AppState.shouldAutoRestart(
+      consecutiveFailures: 3,
+      processRunning: false,
+      timeSinceLastRestart: 61,
+      timeSinceLastSpawn: 20,
+      backoffCount: 2
+    ))
+  }
 }

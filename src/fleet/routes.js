@@ -841,7 +841,7 @@ export function createFleetRoute({ supervisor, pendingActions, dataDir, actAnswe
         return ok(result);
       }
       if (parts[0] === "requests" && (parts.length === 1 || (parts.length === 3 && parts[2] === "status"))) {
-        const clock = () => (typeof supervisor?.now === "function" ? supervisor.now() : Date.now());
+        const clock = () => (typeof supervisor?.now === "function" ? supervisor.now() : (typeof supervisor?.deps?.now === "function" ? supervisor.deps.now() : Date.now()));
         if (parts.length === 1) {
           if (method !== "GET") return fail(405, "Use GET.");
           const limit = Number(url?.searchParams?.get("limit") ?? 250);
@@ -976,7 +976,7 @@ export function createFleetRoute({ supervisor, pendingActions, dataDir, actAnswe
         let outcomesComplete = true;
         const seen = catchUpCursor.read();
         // The supervisor's own clock (tests pin it), else the wall clock.
-        const clock = () => (typeof supervisor.now === "function" ? supervisor.now() : Date.now());
+        const clock = () => (typeof supervisor.now === "function" ? supervisor.now() : (typeof supervisor.deps?.now === "function" ? supervisor.deps.now() : Date.now()));
         const outcomesReadAt = clock();
         if (typeof supervisor.getActiveWork === "function") {
           try {
