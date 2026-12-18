@@ -1,0 +1,461 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+
+import { DEFAULTS, resolveFleetConfig } from "../src/fleet/contracts.js";
+import { FleetStore } from "../src/fleet/store.js";
+import { FleetSupervisor } from "../src/fleet/supervisor.js";
+import { GoalContractStore } from "../src/fleet/goal-contract.js";
+import { RequestsLedgerStore } from "../src/fleet/requests-ledger.js";
+import { FleetSessionIndex } from "../src/fleet/session-index.js";
+import { createTailCache } from "../src/fleet/sources/tail-cache.js";
+import { listClaudeThreads } from "../src/fleet/sources/claude.js";
+import { OutreachStore } from "../src/outreach-store.js";
+
+// A scan rewrote state.json and the multi-MB outreach file once per change
+// (about 50 outreach writes a scan), rewrote the Requests ledger when nothing
+// in it changed, re-parsed every session row per search and every transcript
+// tail per scan, and dropped the threads a capped scan deferred from its rows
+// (the Requests ledger flipped on alternate scans). These tests hold the
+// cheaper paths to what the old ones produced.
+
+const NOW = Date.parse("2026-12-18T05:00:00Z");
+const MIN = 60_000;
+const ago = (ms) => new Date(NOW - ms).toISOString();
+const HEAD = "b".repeat(40);
+const turn = () => new Promise((resolve) => setImmediate(resolve));
+
+function tempDir(t, prefix) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  return dir;
+}
+
+// Completed atomic writes (temp file renamed over the target) per path.
+function countRenames(t) {
+  const counts = new Map();
+  const original = fs.renameSync;
+  fs.renameSync = function countingRename(from, to) {
+    const result = original.call(this, from, to);
+    counts.set(String(to), (counts.get(String(to)) ?? 0) + 1);
+    return result;
+  };
+  t.after(() => { fs.renameSync = original; });
+  return { get: (file) => counts.get(String(file)) ?? 0 };
+}
+
+const sameIds = (text) => text.replace(/"fa_[0-9a-f]{16}"/g, "\"fa_id\"");
+
+function record(store, n) {
+  return store.recordAction({ kind: "decisions", threadKey: `codex:t${n}`, playbook: "status-check", status: "done", reason: `verdict ${n}` });
+}
+
+test("a held FleetStore writes state.json once per synchronous run, with every change, and at release", async (t) => {
+  const now = () => NOW;
+  const renames = countRenames(t);
+  const plain = new FleetStore({ dir: tempDir(t, "openagi-hold-plain-"), now });
+  for (let n = 0; n < 4; n += 1) record(plain, n);
+  plain.setInfraDown("bb3", true);
+  assert.equal(renames.get(plain.statePath), 5);
+
+  const held = new FleetStore({ dir: tempDir(t, "openagi-hold-"), now });
+  const release = held.holdWrites();
+  for (let n = 0; n < 4; n += 1) record(held, n);
+  // A batch inside a hold joins the held write.
+  held.batch(() => held.setInfraDown("bb3", true));
+  await null;
+  assert.equal(renames.get(held.statePath), 0, "nothing is written while this run of code goes on");
+  assert.equal(held.actions(10).length, 4, "reads see every change");
+  await turn();
+  assert.equal(renames.get(held.statePath), 1, "written once the event loop gets a turn");
+  assert.equal(sameIds(fs.readFileSync(held.statePath, "utf8")), sameIds(fs.readFileSync(plain.statePath, "utf8")));
+  assert.equal(sameIds(fs.readFileSync(held.journalPath, "utf8")), sameIds(fs.readFileSync(plain.journalPath, "utf8")));
+
+  // A caller that checks its write (acquireFixLock) is written at once.
+  record(held, 4);
+  assert.equal(held.acquireFixLock("fix-1", "store"), true);
+  assert.equal(renames.get(held.statePath), 2);
+  assert.equal(JSON.parse(fs.readFileSync(held.statePath, "utf8")).actions.length, 5, "with what the hold kept back");
+  await turn();
+  assert.equal(renames.get(held.statePath), 2, "nothing left to write");
+
+  // Release writes what is pending at once.
+  record(held, 5);
+  release();
+  release();
+  assert.equal(renames.get(held.statePath), 3);
+  assert.equal(JSON.parse(fs.readFileSync(held.statePath, "utf8")).actions.length, 6);
+  await turn();
+  assert.equal(renames.get(held.statePath), 3);
+  // Released: every change writes at once again.
+  record(held, 6);
+  assert.equal(renames.get(held.statePath), 4);
+});
+
+test("a held OutreachStore writes its snapshot once per synchronous run and never throws a held write's error", async (t) => {
+  const dir = tempDir(t, "openagi-outreach-hold-");
+  const renames = countRenames(t);
+  const file = path.join(dir, "snapshot.json");
+  const outreach = new OutreachStore({ dir });
+  const release = outreach.holdWrites();
+  const ids = [1, 2, 3].map((n) => outreach.append({ type: "fleet-question", sourceRef: { kind: "fleet", id: `q${n}` }, title: `Question ${n}` }).id);
+  for (const id of ids) outreach.recordDelivery(id, { status: "blocked", reason: "push-off", at: new Date(NOW) });
+  outreach.update(ids[0], { title: "Question 1, reworded" });
+  assert.equal(renames.get(file), 0);
+  await turn();
+  assert.equal(renames.get(file), 1);
+  const written = JSON.parse(fs.readFileSync(file, "utf8"));
+  assert.deepEqual(written.items, [...outreach.items.values()]);
+  assert.equal(written.nextSeq, outreach.nextSeq);
+
+  // A held write that fails is kept for the next write instead of throwing.
+  const realWrite = outreach._writeSnapshot.bind(outreach);
+  let failures = 0;
+  outreach._writeSnapshot = () => { failures += 1; throw new Error("disk full"); };
+  outreach.markSeen([ids[1]]);
+  await turn();
+  assert.equal(failures, 1);
+  assert.match(outreach.lastWriteError, /disk full/);
+  outreach._writeSnapshot = realWrite;
+  release();
+  assert.equal(renames.get(file), 2, "the release retries it");
+  assert.equal(JSON.parse(fs.readFileSync(file, "utf8")).items.find((item) => item.id === ids[1]).status, "seen");
+  assert.equal(outreach.lastWriteError, null);
+  // Released: every change writes at once again.
+  outreach.markSeen([ids[2]]);
+  assert.equal(renames.get(file), 3);
+  // A reload reads what was written.
+  assert.deepEqual([...new OutreachStore({ dir }).items.values()], [...outreach.items.values()]);
+});
+
+function asker(n) {
+  return {
+    key: `codex:ask${n}`, kind: "codex", id: `ask${n}`, title: `Ask ${n}`, cwd: `/work/ask${n}`, repo: "acme/app",
+    branch: `spencer/ask${n}`, workspace: null, claudeSessionId: null, agentStatus: "idle",
+    lastActivityAt: ago((60 + n) * MIN), lastAgentText: `Ready on task ${n}. Want me to merge with --admin or wait for Nikhil's approval?`,
+    lastAgentAt: ago((60 + n) * MIN), lastUserText: "continue", lastUserAt: ago(120 * MIN), error: null, openTasks: [], prRefs: [],
+    live: null, writerLocked: false, archived: false, excluded: null, meta: { source: "cli" }
+  };
+}
+
+function scanFixture(t, { threads, limits = {}, hold = true }) {
+  const dataDir = tempDir(t, "openagi-scan-writes-");
+  const outreach = new OutreachStore({ dir: path.join(dataDir, "outreach") });
+  const config = resolveFleetConfig({ OPENAGI_FLEET_STORAGE: "0" }, { home: dataDir, mode: "observe", limits: { ...DEFAULTS, ...limits }, managerRef: "none" });
+  const supervisor = new FleetSupervisor({
+    dataDir,
+    config,
+    runtime: { outreach },
+    deps: {
+      now: () => NOW,
+      executor: { deliver: async (args) => ({ status: "sent", route: args.route, detail: "ok" }), inFlight: () => [], whenIdle: async () => {} },
+      readLivePeers: () => new Map(),
+      listCodexThreads: async () => threads.filter((thread) => thread.kind === "codex"),
+      listClaudeThreads: async () => threads.filter((thread) => thread.kind === "claude"),
+      listConductorThreads: async () => [],
+      listAntigravityThreads: async () => [],
+      readCodexLbErrors: async () => [],
+      findLocalHeavyVerification: async () => [],
+      readLocalGit: async () => ({ head: HEAD, branch: "spencer/fix", upstream: null, ahead: 0, remote: "acme/app" }),
+      findPrForBranch: async () => null,
+      fetchPrStates: async () => new Map(),
+      fetchPrStateLite: async () => new Map(),
+      probeBuildBot3: async () => null,
+      checkLb: async () => ({ healthy: true, detail: "200", watchLine: null }),
+      findManagerSession: () => null
+    }
+  });
+  if (!hold) supervisor.holdScanWrites = () => () => {};
+  return { supervisor, outreach, dataDir };
+}
+
+test("a scan writes state.json and the outreach file once per run without waits, as the per-change writes left them", async (t) => {
+  const renames = countRenames(t);
+  const threads = [0, 1, 2, 3, 4].map(asker);
+  const held = scanFixture(t, { threads });
+  const plain = scanFixture(t, { threads, hold: false });
+  const files = (fx) => ({ state: fx.supervisor.store.statePath, outreach: path.join(fx.dataDir, "outreach", "snapshot.json") });
+  for (const fx of [held, plain]) await fx.supervisor.tick({ reason: "interval" });
+
+  const plainCount = { state: renames.get(files(plain).state), outreach: renames.get(files(plain).outreach) };
+  const heldCount = { state: renames.get(files(held).state), outreach: renames.get(files(held).outreach) };
+  assert.ok(plainCount.outreach >= 10, `per change: ${plainCount.outreach} outreach writes`);
+  assert.ok(plainCount.state >= 5, `per change: ${plainCount.state} state writes`);
+  assert.equal(heldCount.outreach, 1);
+  assert.equal(heldCount.state, 1);
+
+  // What is on disk is the stores' state after the scan, the same in both.
+  for (const fx of [held, plain]) {
+    const saved = JSON.parse(fs.readFileSync(files(fx).outreach, "utf8"));
+    assert.deepEqual(saved.items, [...fx.outreach.items.values()]);
+    assert.deepEqual(JSON.parse(fs.readFileSync(files(fx).state, "utf8")), JSON.parse(JSON.stringify(fx.supervisor.store.state)));
+  }
+  const shape = (fx) => [...fx.outreach.items.values()].map((item) => [item.title, item.status, item.delivery.status, item.delivery.attempts, item.delivery.reason]).sort();
+  assert.ok(shape(held).length >= 5);
+  assert.deepEqual(shape(held), shape(plain));
+  const questions = (fx) => fx.supervisor.store.openQuestions().map((q) => [q.dedupeKey, q.status, Boolean(q.outreachId)]).sort();
+  assert.deepEqual(questions(held), questions(plain));
+
+  // A second scan: again one write each, and the hold is gone afterwards.
+  await held.supervisor.tick({ reason: "interval" });
+  assert.equal(renames.get(files(held).outreach), 2);
+  assert.equal(renames.get(files(held).state), 2);
+  assert.ok(!(held.supervisor.store._holdDepth > 0));
+  assert.ok(!(held.outreach._holdDepth > 0));
+});
+
+test("a scan's writes go out each time it waits, so a long wait keeps nothing back", async (t) => {
+  const renames = countRenames(t);
+  const threads = [0, 1].map(asker);
+  const fx = scanFixture(t, { threads });
+  let reachedWait = null;
+  let finishWait = null;
+  const list = fx.supervisor.deps.listClaudeThreads;
+  fx.supervisor.deps.listClaudeThreads = async (...args) => {
+    reachedWait?.();
+    await new Promise((resolve) => { finishWait = resolve; });
+    return list(...args);
+  };
+  const waiting = new Promise((resolve) => { reachedWait = resolve; });
+  const statePath = fx.supervisor.store.statePath;
+  // A change made before the scan reaches its wait.
+  const scan = fx.supervisor.tick({ reason: "interval" });
+  fx.supervisor.store.setInfraDown("lb", true);
+  await waiting;
+  await turn();
+  assert.ok(renames.get(statePath) >= 1, "written while the scan waits");
+  assert.equal(JSON.parse(fs.readFileSync(statePath, "utf8")).infraDown.lb, new Date(NOW).toISOString(), "with the change made before the wait");
+  finishWait();
+  await scan;
+  assert.deepEqual(JSON.parse(fs.readFileSync(statePath, "utf8")), JSON.parse(JSON.stringify(fx.supervisor.store.state)));
+});
+
+// The prune as it ran on every save before.
+function referencePrune(contracts, max = 300) {
+  const entries = Object.entries(contracts);
+  if (entries.length <= max) return contracts;
+  const active = entries.filter(([, c]) => c?.status !== "verified_done");
+  const done = entries.filter(([, c]) => c?.status === "verified_done")
+    .sort((a, b) => String(b[1]?.updatedAt ?? "").localeCompare(String(a[1]?.updatedAt ?? "")));
+  return Object.fromEntries([...active, ...done.slice(0, Math.max(0, max - active.length))]);
+}
+
+test("goal contracts are pruned exactly as before, and an identical rebuild is skipped", (t) => {
+  const store = new GoalContractStore({ dir: tempDir(t, "openagi-contracts-"), now: () => NOW });
+  const contract = (n, status, minutes) => ({ threadKey: `codex:c${n}`, status, updatedAt: ago(minutes * MIN) });
+  const fill = (list) => { store.state.contracts = Object.fromEntries(list.map((c) => [c.threadKey, c])); };
+  const check = (label) => {
+    const before = store.state.contracts;
+    const expected = referencePrune({ ...before });
+    store.batch(() => store._save());
+    assert.deepEqual(Object.keys(store.state.contracts), Object.keys(expected), label);
+    assert.deepEqual(store.state.contracts, expected, label);
+    return before;
+  };
+  // 320 open contracts: nothing to drop, already in order: kept as the same object.
+  fill(Array.from({ length: 320 }, (_, n) => contract(n, "active", n)));
+  const kept = check("all open");
+  assert.equal(store.state.contracts, kept, "no rebuild");
+  // Done contracts out of order, some over the budget: pruned and ordered as before.
+  fill([
+    ...Array.from({ length: 290 }, (_, n) => contract(n, "active", n)),
+    ...Array.from({ length: 20 }, (_, n) => contract(400 + n, "verified_done", (n * 7) % 20))
+  ]);
+  check("done over budget");
+  assert.equal(Object.keys(store.state.contracts).length, 300);
+  // A second save keeps them as they are.
+  const settled = check("settled");
+  assert.equal(store.state.contracts, settled);
+  // An open contract added after the done ones is moved before them, as before.
+  store.state.contracts["codex:late"] = contract(999, "active", 1);
+  check("open after done");
+  assert.equal(Object.keys(store.state.contracts).length, 300);
+  // Done ones within the budget but out of order are ordered, as before.
+  fill([
+    ...Array.from({ length: 295 }, (_, n) => contract(n, "active", n)),
+    ...[3, 1, 2].map((m, n) => contract(500 + n, "verified_done", m))
+  ]);
+  check("done within budget, unordered");
+  // At or under the cap nothing changes.
+  fill([contract(1, "verified_done", 5), contract(2, "active", 1)]);
+  const small = check("under the cap");
+  assert.equal(store.state.contracts, small);
+});
+
+test("the Requests ledger file is rewritten only when its content changes", (t) => {
+  const renames = countRenames(t);
+  const filePath = path.join(tempDir(t, "openagi-ledger-"), "requests-ledger.json");
+  const ledger = new RequestsLedgerStore({ filePath });
+  const row = (id, stage = "doing") => ({ id, text: `request ${id}`, stage, status: "active", updatedAt: ago(MIN), mergedIds: [id] });
+  ledger.recordCaptured([row("req_a"), row("req_b")]);
+  assert.equal(renames.get(filePath), 1);
+  // The file read back gains an empty retired list: written as it changes.
+  ledger.scrubHistory((text) => text);
+  assert.equal(renames.get(filePath), 2);
+  const first = fs.readFileSync(filePath, "utf8");
+  ledger.scrubHistory((text) => text);
+  ledger.scrubHistory((text) => text);
+  assert.equal(renames.get(filePath), 2, "a scrub that changes nothing writes nothing");
+  assert.equal(fs.readFileSync(filePath, "utf8"), first);
+  // A real change is written, in the same format as before.
+  ledger.recordCaptured([row("req_a", "done")]);
+  assert.equal(renames.get(filePath), 3);
+  const doc = JSON.parse(fs.readFileSync(filePath, "utf8"));
+  assert.equal(doc.captured.req_a.stage, "done");
+  assert.equal(fs.readFileSync(filePath, "utf8"), `${JSON.stringify(doc, null, 2)}\n`);
+  ledger.setStatus("req_b", { status: "dismissed", now: NOW });
+  assert.equal(renames.get(filePath), 4);
+  ledger.setStatus("req_b", { status: "dismissed", now: NOW });
+  assert.equal(renames.get(filePath), 4, "the same override again is not rewritten");
+});
+
+function rotating() {
+  return [["codex", "a", 1], ["codex", "b", 2], ["claude", "c", 3], ["claude", "d", 4]].map(([kind, id, n]) => ({
+    ...asker(n), key: `${kind}:${id}`, kind, id, title: `Chat ${id}`, cwd: `/work/${id}`, lastAgentText: "Pushed the fix.",
+    lastActivityAt: ago((60 + n) * MIN), lastAgentAt: ago((60 + n) * MIN), meta: kind === "codex" ? { source: "cli" } : {}
+  }));
+}
+
+test("a capped scan keeps a deferred thread's last row, marked deferred, and counts only what it read", async (t) => {
+  const fx = scanFixture(t, { threads: rotating(), limits: { maxThreads: 2 } });
+  const rowsOf = (snapshot) => new Map(snapshot.threads.map((row) => [row.key, row]));
+  const first = await fx.supervisor.tick({ reason: "test" });
+  // Nothing read before: no last row to keep.
+  assert.deepEqual(first.threads.map((row) => [row.key, row.deferred === true]), [["codex:a", false], ["codex:b", false]]);
+  const second = await fx.supervisor.tick({ reason: "test" });
+  const rows2 = rowsOf(second);
+  assert.deepEqual([...rows2.keys()], ["claude:c", "claude:d", "codex:a", "codex:b"], "read first, kept after");
+  for (const key of ["codex:a", "codex:b"]) {
+    const { deferred, ...row } = rows2.get(key);
+    assert.equal(deferred, true);
+    assert.deepEqual(row, rowsOf(first).get(key), "the row of its last read");
+  }
+  assert.equal(second.counts.inScope, 2);
+  assert.equal(second.counts.eligible, 4);
+  assert.equal(second.counts.deferred, 2);
+  assert.equal(Object.values(second.counts.byState).reduce((sum, n) => sum + n, 0), 2, "states count the threads read");
+  const third = await fx.supervisor.tick({ reason: "test" });
+  const rows3 = rowsOf(third);
+  assert.equal(rows3.get("codex:a").deferred, undefined, "read again: a fresh row");
+  assert.equal(rows3.get("claude:c").deferred, true);
+  // Every eligible thread stays in the state the Requests ledger reads.
+  for (let scan = 0; scan < 2; scan += 1) {
+    await fx.supervisor.tick({ reason: "test" });
+    assert.deepEqual(fx.supervisor.getState().snapshot.threads.map((row) => row.key).sort(), ["claude:c", "claude:d", "codex:a", "codex:b"]);
+  }
+});
+
+const sessionThreads = [
+  { key: "paseo:s1.a1", kind: "paseo", title: "Stripe invoice retry handler", repo: "acme/app", branch: "fix/stripe-retry", pr: { ref: "acme/app#701", title: "Retry failed Stripe invoices" }, state: "running", live: true, lastActivityAt: "2026-12-04T15:00:00.000Z", lastAgentText: "Added exponential backoff for failed Stripe webhook charges" },
+  { key: "paseo:s1.a2", kind: "paseo", title: "Realtime microphone relay", repo: "acme/openagi", branch: "feat/hub-voice", state: "idle", live: false, lastActivityAt: "2026-12-04T16:00:00.000Z", lastAgentText: "Shared audio relay across paired Macs and phones" },
+  { key: "paseo:s1.a3", kind: "paseo", title: "Legacy EKS cluster audit", repo: "acme/infra", state: "archived", archived: true, lastActivityAt: "2026-11-01T10:00:00.000Z", lastAgentText: "Audited terraform permissions" }
+];
+
+test("session search reuses its parsed rows and vectors until the index changes", async (t) => {
+  const dir = tempDir(t, "openagi-search-corpus-");
+  const index = new FleetSessionIndex({ dir, forceHash: true });
+  t.after(() => index.close());
+  await index.indexThreads(sessionThreads, { embedBudget: 20 });
+  let parsed = 0;
+  const rowFromDb = index._rowFromDb.bind(index);
+  index._rowFromDb = (row) => { parsed += 1; return rowFromDb(row); };
+  const strip = (res) => ({ ...res, elapsedMs: 0 });
+  const first = await index.searchHybrid("stripe invoice retry", { limit: 5 });
+  assert.equal(first.results[0]?.key, "paseo:s1.a1");
+  const afterFirst = parsed;
+  assert.ok(afterFirst >= sessionThreads.length);
+  // A caller changing a result never reaches the shared rows.
+  first.results[0].audit.deliverables.push("changed by a caller");
+  first.results[0].title = "changed";
+  const second = await index.searchHybrid("stripe invoice retry", { limit: 5 });
+  assert.equal(parsed, afterFirst, "no row parsed again");
+  const fresh = new FleetSessionIndex({ dir, forceHash: true });
+  t.after(() => fresh.close());
+  assert.deepEqual(strip(second), strip(await fresh.searchHybrid("stripe invoice retry", { limit: 5 })), "the same answer as a first search");
+  const archived = await index.searchHybrid("terraform audit", { limit: 5, includeArchived: false });
+  assert.ok(!archived.results.some((row) => row.key === "paseo:s1.a3"));
+
+  // A change to the index is read by the next search.
+  await index.indexThreads([{ ...sessionThreads[1], title: "Realtime microphone relay for invoices" }], { embedBudget: 20 });
+  const changed = await index.searchHybrid("microphone relay invoices", { limit: 5 });
+  assert.ok(parsed > afterFirst, "rows parsed again after a write");
+  assert.equal(changed.results.find((row) => row.key === "paseo:s1.a2")?.title, "Realtime microphone relay for invoices");
+  index.setArchived("paseo:s1.a1", true);
+  const unarchivedOnly = await index.searchHybrid("stripe invoice retry", { limit: 5, includeArchived: false });
+  assert.ok(!unarchivedOnly.results.some((row) => row.key === "paseo:s1.a1"));
+  // A write by another connection is seen too.
+  await fresh.indexThreads([{ ...sessionThreads[0], title: "Stripe invoice retry handler v2" }], { embedBudget: 20 });
+  const external = await index.searchHybrid("stripe invoice retry", { limit: 5 });
+  assert.equal(external.results.find((row) => row.key === "paseo:s1.a1")?.title, "Stripe invoice retry handler v2");
+});
+
+test("a transcript tail is parsed again only when its file changes", async (t) => {
+  const dir = tempDir(t, "openagi-tail-cache-");
+  const file = path.join(dir, "rollout.jsonl");
+  fs.writeFileSync(file, "{\"a\":1}\n");
+  const cache = createTailCache({ max: 2 });
+  let parses = 0;
+  const parse = (text) => { parses += 1; return { text }; };
+  const first = cache.read(file, 1024, parse);
+  assert.equal(cache.read(file, 1024, parse), first, "unchanged: the same summary");
+  assert.equal(parses, 1);
+  assert.equal(cache.read(file, 4, parse).text, "{\"a\":1}\n".slice(-4).slice("{\"a\":1}\n".slice(-4).indexOf("\n") + 1), "another tail length is its own entry");
+  assert.equal(parses, 2);
+  fs.appendFileSync(file, "{\"b\":2}\n");
+  assert.equal(cache.read(file, 1024, parse).text, "{\"a\":1}\n{\"b\":2}\n");
+  assert.equal(parses, 3);
+  // Rewritten in place to the same size: ctime moves, so it is read again.
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  fs.writeFileSync(file, "{\"c\":3}\n{\"d\":4}\n");
+  assert.equal(cache.read(file, 1024, parse).text, "{\"c\":3}\n{\"d\":4}\n");
+  assert.equal(parses, 4);
+  // A result keep() turns down is parsed every time.
+  const other = path.join(dir, "other.jsonl");
+  fs.writeFileSync(other, "x\n");
+  cache.read(other, 1024, parse, { keep: () => false });
+  cache.read(other, 1024, parse, { keep: () => false });
+  assert.equal(parses, 6);
+  // A missing file is read as before (empty), uncached.
+  assert.equal(cache.read(path.join(dir, "missing.jsonl"), 1024, parse).text, "");
+  assert.ok(cache.size <= 2, "bounded");
+});
+
+test("Claude threads from an unchanged transcript are the same as from a fresh parse", async (t) => {
+  const home = tempDir(t, "openagi-claude-tail-");
+  const config = resolveFleetConfig({}, { home });
+  const project = path.join(config.paths.claudeHome, "projects", "-work-app");
+  fs.mkdirSync(project, { recursive: true });
+  const file = path.join(project, "11111111-2222-3333-4444-555555555555.jsonl");
+  const row = (type, text, minutes, extra = {}) => ({ type, timestamp: ago(minutes * MIN), cwd: "/work/app", gitBranch: "spencer/feature", sessionId: "s", isSidechain: false, entrypoint: "cli", message: type === "user" ? { role: "user", content: text } : { role: "assistant", stop_reason: "end_turn", content: [{ type: "text", text }] }, ...extra });
+  const rows = [];
+  for (let n = 0; n < 6; n += 1) rows.push(row("user", `Step ${n} please`, 60 - n * 2), row("assistant", `Done step ${n}.`, 59 - n * 2));
+  rows.push({ type: "pr-link", timestamp: ago(40 * MIN), prUrl: "https://github.com/acme/app/pull/9", prNumber: 9, prRepository: "acme/app" });
+  // A background task the live session still runs.
+  rows.push(
+    { ...row("assistant", "", 39), message: { role: "assistant", stop_reason: "tool_use", content: [{ type: "tool_use", id: "t1", name: "Bash", input: { command: "checks", description: "Run checks", run_in_background: true } }] } },
+    { ...row("user", "", 39), message: { role: "user", content: [{ type: "tool_result", tool_use_id: "t1", content: "Command running in background with ID: bg1." }] }, toolUseResult: { backgroundTaskId: "bg1" } },
+    row("assistant", "Checks running.", 38)
+  );
+  fs.writeFileSync(file, rows.map((r) => JSON.stringify(r)).join("\n") + "\n");
+  const peers = new Map([["11111111-2222-3333-4444-555555555555", { peerName: "app-1", pid: 1, status: "idle" }]]);
+  const read = () => listClaudeThreads(config, { now: NOW, peers, firstPrompts: new Map() });
+  const first = structuredClone(await read());
+  assert.equal(first.length, 1);
+  const second = await read();
+  assert.deepEqual(second, first);
+  assert.notEqual(second[0], first[0], "a new thread object each scan");
+  assert.deepEqual(first[0].prRefs, ["acme/app#9"]);
+  assert.deepEqual(first[0].openTasks.map((task) => task.description), ["Run checks"]);
+  second[0].prRefs.push("acme/app#10");
+  second[0].openTasks[0].description = "changed by a caller";
+  assert.deepEqual(await read(), first, "a caller's change never reaches the kept summary");
+  fs.appendFileSync(file, [
+    row("assistant", "All steps finished.", 1),
+    { type: "pr-link", timestamp: ago(MIN), prUrl: "https://github.com/acme/app/pull/12", prNumber: 12, prRepository: "acme/app" }
+  ].map((r) => JSON.stringify(r)).join("\n") + "\n");
+  const third = await read();
+  assert.match(third[0].lastAgentText, /All steps finished/);
+  assert.deepEqual(third[0].prRefs, ["acme/app#12", "acme/app#9"]);
+});

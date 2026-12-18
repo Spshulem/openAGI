@@ -4168,6 +4168,9 @@ export class FleetSupervisor {
     }
     if (this.running) return this.running;
     this.runningReason = reason;
+    // state.json and the outreach file are written once per stretch of the
+    // scan that runs without waiting, not once per change (holdScanWrites).
+    const releaseWrites = this.holdScanWrites();
     this.running = this._tick(reason, { deferUi })
       // A scan refreshes which chats and hosts are reachable: held handoffs
       // whose host is back go out now (only when the Paseo scan itself succeeded).
@@ -4182,8 +4185,35 @@ export class FleetSupervisor {
         this.lastError = clampText(error?.message ?? String(error), 300);
         throw error;
       })
-      .finally(() => { this.running = null; });
+      .finally(() => {
+        releaseWrites();
+        this.running = null;
+      });
     return this.running;
+  }
+
+  // Holds the scan's writes of state.json and of the outreach file
+  // (FleetStore.holdWrites, OutreachStore.holdWrites): each is written once
+  // when the scan's code gives the event loop back, and on release. A scan
+  // asks, notifies and closes dozens of questions in one synchronous run, and
+  // every change rewrote a whole multi-MB file (about 50 outreach writes a
+  // scan). What reaches the disk is the same; only the number of rewrites
+  // drops. Returns release(); calling it again does nothing.
+  holdScanWrites() {
+    const releases = [];
+    for (const target of [this.store, this.runtime?.outreach]) {
+      try {
+        if (typeof target?.holdWrites === "function") releases.push(target.holdWrites());
+      } catch { /* an unheld store writes as before */ }
+    }
+    let released = false;
+    return () => {
+      if (released) return;
+      released = true;
+      for (const release of releases) {
+        try { release(); } catch { /* a failed write is the store's to report */ }
+      }
+    };
   }
 
   // Event-driven hook fired by CodingWriteRouter (locally or forwarded from
@@ -15447,7 +15477,7 @@ Command preview: ${card.command ?? "(not supplied)"}`,
     this.trackInfraBlocked(health, items, blockedKeys, { recovering: infraDecisions, attempted, unknownKinds, unknownPrefixes, mode, now: started, deferred });
 
     const finished = this.now();
-    const snapshot = this.buildSnapshot({ reason, started, finished, mode, threads, inScope, items, decisions, infra, sourceErrors, unknownPrefixes, manager, delivery, storage: storageOn ? this.storage.summary() : null, previous });
+    const snapshot = this.buildSnapshot({ reason, started, finished, mode, threads, inScope, items, decisions, infra, sourceErrors, unknownPrefixes, manager, delivery, storage: storageOn ? this.storage.summary() : null, previous, deferred });
     // What this scan spent, and whether it changed anything (usage-meter.js).
     try {
       const after = this.usage.counters();
@@ -19448,7 +19478,7 @@ Command preview: ${card.command ?? "(not supplied)"}`,
     }
   }
 
-  buildSnapshot({ reason, started, finished, mode, threads, inScope, items, decisions, infra, sourceErrors, unknownPrefixes = [], manager, delivery = null, storage = null, previous = null }) {
+  buildSnapshot({ reason, started, finished, mode, threads, inScope, items, decisions, infra, sourceErrors, unknownPrefixes = [], manager, delivery = null, storage = null, previous = null, deferred = null }) {
     this.syncTaskWatchdogs(items, finished);
     const byState = {};
     const byWatch = Object.fromEntries(WATCH_GROUPS.map((group) => [group, 0]));
@@ -19606,6 +19636,22 @@ Command preview: ${card.command ?? "(not supplied)"}`,
           byWatch[prevRow.watch.group] = (byWatch[prevRow.watch.group] ?? 0) + 1;
           seen.add(prevRow.key);
         }
+      }
+    }
+    // An eligible thread a capped scan did not read this time (it rotates
+    // through the threads past maxThreads) keeps its last row, marked
+    // deferred, instead of leaving the snapshot until its next read. Left
+    // out, the threads past the cap came and went on alternate scans, and
+    // everything built from the rows (the Requests ledger, the Fleet list)
+    // flipped with them. The counts stay those of the threads read.
+    if (deferred?.size) {
+      const previousRows = new Map((Array.isArray(previous?.threads) ? previous.threads : []).filter((row) => row?.key).map((row) => [row.key, row]));
+      for (const key of deferred) {
+        if (rowKeys.has(key)) continue;
+        const last = previousRows.get(key) ?? this.knownRows.get(key) ?? null;
+        if (!last?.key) continue;
+        rowKeys.add(key);
+        rows.push(last.deferred === true ? last : { ...last, deferred: true });
       }
     }
     for (const r of rows) setBounded(this.knownRows, r.key, r);

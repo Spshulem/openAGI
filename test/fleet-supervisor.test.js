@@ -287,7 +287,8 @@ test("a card-overflow thread is stamped as scanned and never takes a quiet threa
   const rotated = [];
   for (let scan = 0; scan < 3; scan++) {
     const snapshot = await supervisor.tick({ reason: "test" });
-    const keys = snapshot.threads.map((row) => row.key);
+    // Rows of the threads this scan read (a deferred one keeps its last row, marked deferred).
+    const keys = snapshot.threads.filter((row) => !row.deferred).map((row) => row.key);
     assert.ok(keys.includes("codex:carded"), "the card is read every scan");
     assert.equal(snapshot.counts.inScope, 2, "one rotation slot plus the card overflow");
     rotated.push(...keys.filter((key) => key !== "codex:carded"));
@@ -335,7 +336,7 @@ test("a capped scan keeps a deferred thread's proposal open and sendable", async
   const proposed = supervisor.getState().actions.find((a) => a.status === "proposed" && a.threadKey === "codex:a");
   assert.ok(proposed);
   const snapshot = await supervisor.tick({ reason: "test" });
-  assert.ok(!snapshot.threads.some((row) => row.key === "codex:a"), "codex:a was deferred");
+  assert.ok(!snapshot.threads.some((row) => row.key === "codex:a" && !row.deferred), "codex:a was deferred");
   assert.equal(supervisor.store.action(proposed.id).status, "proposed");
   const result = await supervisor.sendProposed(proposed.id);
   assert.equal(result?.delivery.status, "sent");
@@ -352,7 +353,7 @@ test("a deferred proposal goes stale when discovery shows its thread moved on", 
   // The owner moved codex:a on to PR #8 and it is running again.
   threads[0] = makeThread({ ...threads[0], agentStatus: "running", prRefs: ["acme/app#8"], lastUserText: "Switch to #8 and finish the migration.", lastUserAt: ago(0), lastActivityAt: ago(0) });
   const snapshot = await supervisor.tick({ reason: "test" });
-  assert.ok(!snapshot.threads.some((row) => row.key === "codex:a"), "codex:a was deferred");
+  assert.ok(!snapshot.threads.some((row) => row.key === "codex:a" && !row.deferred), "codex:a was deferred");
   assert.equal(supervisor.store.action(proposed.id).status, "stale");
   await supervisor.sendProposed(proposed.id);
   assert.equal(delivered.length, 0, "the #7 instructions never reach the #8 conversation");
@@ -383,7 +384,7 @@ test("a deferred proposal goes stale once the owner mutes its thread, and sendPr
   assert.match(early.action.detail, /muted by owner/);
   supervisor.store.updateAction(proposed.id, { status: "proposed" });
   const snapshot = await supervisor.tick({ reason: "test" });
-  assert.deepEqual(snapshot.threads.map((row) => row.key), ["codex:b"], "codex:a was deferred");
+  assert.deepEqual(snapshot.threads.filter((row) => !row.deferred).map((row) => row.key), ["codex:b"], "codex:a was deferred");
   assert.equal(supervisor.store.action(proposed.id).status, "stale");
   assert.equal(await supervisor.sendProposed(proposed.id), null);
   assert.equal(delivered.length, 0, "nothing goes into the muted chat");
@@ -418,7 +419,7 @@ test("a capped scan keeps a deferred thread's outage recovery until it is read",
   assert.deepEqual(supervisor.store.infraBlocked("lb"), ["codex:t1"]);
   healthy = true;
   const recovery = await supervisor.tick({ reason: "test" });
-  assert.deepEqual(recovery.threads.map((row) => row.key), ["claude:x"]);
+  assert.deepEqual(recovery.threads.filter((row) => !row.deferred).map((row) => row.key), ["claude:x"]);
   assert.deepEqual(supervisor.store.infraBlocked("lb"), ["codex:t1"], "deferred, not reassessed");
   threads[0] = makeThread({ ...blocked, error: null });
   await supervisor.tick({ reason: "test" });
@@ -465,7 +466,7 @@ test("a capped scan counts a deferred chat when deciding whether a checkout is s
   const { supervisor } = fixture(t, { threads: [...clone, own], limits: { maxThreads: 2 }, deps: { findPrForBranch: async (repo, branch) => { looked.push(branch); return branch === "feature/canvas" ? "acme/app#7" : null; } } });
   await supervisor.tick({ reason: "test" });
   const second = await supervisor.tick({ reason: "test" });
-  assert.equal(second.threads.length, 2);
+  assert.equal(second.threads.filter((row) => !row.deferred).length, 2);
   assert.ok(!looked.includes("feature/canvas"), "the shared checkout's branch is never looked up");
   for (const thread of clone) assert.deepEqual(thread.prRefs, [], thread.key);
 });

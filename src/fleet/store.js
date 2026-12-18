@@ -3875,11 +3875,11 @@ export class FleetStore {
         }
         if (fd === null && error?.code !== "EEXIST") throw error;
       }
-      // Inside a batch (FleetStore.batch) the state in memory holds changes
-      // not yet written; the reload below would drop them. Write them first,
-      // and if that fails keep them (the batch's own write retries) and
-      // claim nothing.
-      if (this._batchDepth > 0 && this._batchDirty) {
+      // Inside a batch (FleetStore.batch) or a hold (holdWrites) the state in
+      // memory holds changes not yet written; the reload below would drop
+      // them. Write them first, and if that fails keep them (the batch's or
+      // the hold's own write retries) and claim nothing.
+      if ((this._batchDepth > 0 || this._holdDepth > 0) && this._batchDirty) {
         this._write();
         if (this.lastWriteError) return { claimed: false, status: "write-failed" };
         this._batchDirty = false;
@@ -4131,6 +4131,13 @@ export class FleetStore {
       this._batchDirty = true;
       return;
     }
+    // While writes are held (holdWrites): once, when the code running now
+    // gives the event loop back.
+    if (this._holdDepth > 0) {
+      this._batchDirty = true;
+      this._queueHeldWrite();
+      return;
+    }
     this._write();
   }
 
@@ -4141,14 +4148,53 @@ export class FleetStore {
   // at its end tries again (the caller has undone only its own change).
   // claimFailoverIntent reloads state.json under its lock: inside a batch it
   // writes the batch's changes before that reload, so none is lost.
-  // Outside a batch it is _save().
+  // Outside a batch it is _save(). While writes are held it is written at
+  // once too, with what the hold kept back; a failed write is tried again
+  // when the held write runs.
   _saveNow() {
-    if (!(this._batchDepth > 0)) {
+    if (!(this._batchDepth > 0) && !(this._holdDepth > 0)) {
       this._save();
       return;
     }
     this._write();
     this._batchDirty = Boolean(this.lastWriteError);
+    if (this._batchDirty && !(this._batchDepth > 0)) this._queueHeldWrite();
+  }
+
+  // Hold state.json writes while a scan runs: a change made while held
+  // updates the state in memory as usual, and the file is written once when
+  // the code running now gives the event loop back (process.nextTick: before
+  // any other request, timer or signal is handled), and at the latest when
+  // the last hold is released. A scan asks, notifies and closes dozens of
+  // questions without waiting on anything in between, and each change
+  // rewrote the whole 6 MB file. Unlike batch(), a hold may span awaits: a
+  // change is never kept back past the synchronous run that made it.
+  // Returns release(); calling it again does nothing.
+  holdWrites() {
+    this._holdDepth = (this._holdDepth ?? 0) + 1;
+    let released = false;
+    return () => {
+      if (released) return;
+      released = true;
+      this._holdDepth -= 1;
+      if (!(this._holdDepth > 0)) this._writeHeld();
+    };
+  }
+
+  _queueHeldWrite() {
+    if (this._heldWriteQueued) return;
+    this._heldWriteQueued = true;
+    process.nextTick(() => {
+      this._heldWriteQueued = false;
+      this._writeHeld();
+    });
+  }
+
+  _writeHeld() {
+    // A batch still open writes when it ends.
+    if (this._batchDepth > 0 || !this._batchDirty) return;
+    this._batchDirty = false;
+    this._write();
   }
 
   _write() {
@@ -4192,8 +4238,13 @@ export class FleetStore {
     } finally {
       this._batchDepth -= 1;
       if (this._batchDepth === 0 && this._batchDirty) {
-        this._batchDirty = false;
-        this._write();
+        // Inside a hold the write joins the held one.
+        if (this._holdDepth > 0) {
+          this._queueHeldWrite();
+        } else {
+          this._batchDirty = false;
+          this._write();
+        }
       }
     }
   }

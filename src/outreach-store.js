@@ -173,13 +173,62 @@ export class OutreachStore {
     return item.delivery;
   }
 
+  // Every change writes the whole file. While writes are held
+  // (holdWrites) it is written once, when the code running now gives the
+  // event loop back, with every change made meanwhile.
   snapshot() {
+    if (this._holdDepth > 0) {
+      this._dirty = true;
+      if (!this._heldWriteQueued) {
+        this._heldWriteQueued = true;
+        process.nextTick(() => {
+          this._heldWriteQueued = false;
+          this._writeHeld();
+        });
+      }
+      return;
+    }
+    this._writeSnapshot();
+  }
+
+  // A scan notifies dozens of questions without waiting on anything in
+  // between, and each delivery record rewrote the whole multi-MB file. Held,
+  // the changes stay in memory as usual and the file is written once before
+  // any other request, timer or signal is handled (process.nextTick), and at
+  // the latest when the last hold is released. A hold may span awaits: a
+  // change is never kept back past the synchronous run that made it.
+  // Returns release(); calling it again does nothing.
+  holdWrites() {
+    this._holdDepth = (this._holdDepth ?? 0) + 1;
+    let released = false;
+    return () => {
+      if (released) return;
+      released = true;
+      this._holdDepth -= 1;
+      if (!(this._holdDepth > 0)) this._writeHeld();
+    };
+  }
+
+  // A held write that fails is not thrown at whoever runs next: its error is
+  // kept in lastWriteError and the changes stay pending for the next write.
+  _writeHeld() {
+    if (!this._dirty) return;
+    try {
+      this._writeSnapshot();
+    } catch (error) {
+      this.lastWriteError = error?.message ?? String(error);
+    }
+  }
+
+  _writeSnapshot() {
     writeJsonAtomic(path.join(this.dir, "snapshot.json"), {
       version: 1,
       writtenAt: nowIso(),
       nextSeq: this.nextSeq,
       items: [...this.items.values()]
     });
+    this._dirty = false;
+    this.lastWriteError = null;
   }
 
   _load() {

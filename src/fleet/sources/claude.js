@@ -7,6 +7,7 @@ import { scheduledRunLabel } from "../../scheduled-message.js";
 import fs from "node:fs";
 import path from "node:path";
 import { classifyErrorText } from "../errors.js";
+import { createTailCache } from "./tail-cache.js";
 import {
   SUPERVISOR_PREFIX, clampTail, clampTailLines, clampText, isPidAlive as defaultIsPidAlive, isSupervisorOwnPrompt, parseJsonLines, parsePrRef, prRefKey,
   readTail, redactSecrets, threadKey, toIso
@@ -35,6 +36,11 @@ const ACCOUNT_LIMITS = new Set(["session-limit", "usage-limit"]);
 // Transcript parsing is read-only but can cover hundreds of files. Keep the
 // hub's request/event loop responsive during a full fleet inventory.
 const yieldToEventLoop = () => new Promise((resolve) => setImmediate(resolve));
+// Parsed transcript tails of unchanged files, across scans (tail-cache.js).
+const transcriptTails = createTailCache();
+const parseTranscriptTail = (text) => summarizeTranscript(parseJsonLines(text));
+// workflowLimitOf reads the clock only for a report row without a time.
+const readsTextOnly = (summary) => !(summary.workflowLimit && summary.workflowLimit.at === null);
 
 function safeAlive(isPidAlive, pid) {
   try { return Boolean(isPidAlive(pid)); } catch { return false; }
@@ -468,7 +474,12 @@ export async function listClaudeThreads(config, options = {}) {
     // the daemon remains responsive while a dense first inventory is built.
     await yieldToEventLoop();
     try {
-      const summary = summarizeTranscript(parseJsonLines(readTail(entry.file, tailBytes)));
+      // A summary of an unchanged transcript is reused (tail-cache.js). It
+      // is copied before firstUserText is set on it, with its open tasks,
+      // which reach the thread as they are. One that read the clock (a
+      // limit report with no time) is parsed every time, as before.
+      const kept = transcriptTails.read(entry.file, tailBytes, parseTranscriptTail, { keep: readsTextOnly });
+      const summary = { ...kept, tasks: new Map([...kept.tasks].map(([id, task]) => [id, { ...task }])) };
       summary.firstUserText = firstPromptOf(entry, summary, tailBytes, options.firstPrompts ?? firstPrompts);
       const thread = buildThread(entry, summary, { config, now, peers });
       // The mtime pre-filter lets metadata-only writes through; the last turn decides.
