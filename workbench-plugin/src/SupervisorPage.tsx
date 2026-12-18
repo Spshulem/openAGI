@@ -119,6 +119,8 @@ const CHAT_SUGGESTIONS = [
   "What needs me?"
 ];
 
+const EMPTY_FLEET_THREADS: FleetThread[] = [];
+
 const SCAN_PROMPT =
   "Triage the fleet right now (use supervisor__triage_fleet and my_decisions). Summarize blockers, stalled/errored sessions, and what needs a decision, respecting the active mode.";
 
@@ -383,7 +385,7 @@ export function SupervisorPage(): React.JSX.Element {
 
   const oaConnected = Boolean(oaState?.connected);
   const oaCards = oaConnected ? (oaState?.cards ?? []) : [];
-  const oaThreads = oaConnected ? (oaState?.threads ?? []) : [];
+  const oaThreads = oaConnected ? (oaState?.threads ?? EMPTY_FLEET_THREADS) : EMPTY_FLEET_THREADS;
 
   const filteredWbSessions = useMemo(() => {
     const q = threadFilter.trim().toLowerCase();
