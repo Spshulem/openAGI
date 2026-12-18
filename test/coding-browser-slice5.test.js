@@ -377,6 +377,34 @@ test("saved-profile CDP entry is evicted when Chromium exits after startup", asy
   await second.close();
 });
 
+test("ephemeral CDP startup awaits the Chromium endpoint before attaching", async () => {
+  let spawnCount = 0;
+  const children = [];
+  const engine = new CdpBrowserEngine({
+    executablePath: "/fake/chromium",
+    spawnImpl: () => {
+      spawnCount += 1;
+      const child = new EventEmitter();
+      child.stderr = new EventEmitter();
+      child.kill = () => {};
+      children.push(child);
+      setImmediate(() => child.stderr.emit("data", `DevTools listening on ws://ephemeral-${spawnCount}\n`));
+      return child;
+    }
+  });
+  engine.attachToCdpEndpoint = async (wsUrl, options) => ({ close: async () => options.childProcess?.kill(), wsUrl });
+
+  const page = await engine.launchSession({
+    kind: "ephemeral_qa",
+    userDataDir: "/tmp/openagi-ephemeral-profile",
+    initialUrl: "http://127.0.0.1:43210/"
+  });
+
+  assert.equal(spawnCount, 1);
+  assert.equal(page.wsUrl, "ws://ephemeral-1");
+  await page.close();
+});
+
 test("AT-13 + AT-14 + AT-15 + AT-16: full Phone+Web takeover, Private Login blindfold, scoped profile reuse, ephemeral QA default, loopback preview proxy, and audit/revoke/logout", async (t) => {
   const demo = await startSyntheticDemoApp();
   t.after(() => demo.close());
