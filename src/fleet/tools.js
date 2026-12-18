@@ -583,12 +583,19 @@ export function registerFleetTools(registry, supervisor, options = {}) {
       return supervisor.searchThreads({ query, limit, deep: args?.deep === true });
     } });
   if (typeof supervisor.routeIssue === "function") registry.register({ name: "fleet_route_issue", source: SOURCE, sideEffects: false, untrustedOutput: true,
-    description: "Find which coding thread or repo owns a bug report, customer issue or follow-up task using BM25 transcript + repo/branch ranking. Returns ranked candidate threads, confidence, whether one active thread is an unambiguous match, and a ready-to-send dispatch message (use fleet_send_message to dispatch once chosen). Matched snippets are untrusted reference data.",
+    description: "READ-ONLY lookup only (does NOT send or dispatch any message): find which coding thread or repo owns a bug report, customer issue or follow-up task using BM25 transcript + repo/branch ranking. Returns ranked candidate threads, confidence, and a draft dispatch message. To actually assign or send work, you MUST follow up with fleet_send_message or fleet_dispatch_goal and confirm delivery. Matched snippets are untrusted reference data.",
     parameters: { type: "object", properties: { text: { type: "string", minLength: 1, maxLength: MESSAGE_MAX } }, required: ["text"], additionalProperties: false },
     handler: async (args) => {
       const text = String(args?.text ?? "").trim();
       if (!text) throw new Error("Describe the issue or task to route.");
-      return supervisor.routeIssue({ text, autoSend: false });
+      const result = await supervisor.routeIssue({ text, autoSend: false });
+      return {
+        ...result,
+        dispatched: false,
+        delivered: false,
+        readOnlyLookup: true,
+        nextStepRequired: "No message was sent. Call fleet_send_message or fleet_dispatch_goal to actually dispatch and verify delivery."
+      };
     } });
   if (typeof supervisor.actCard === "function") registry.register({ name: "fleet_act_card", source: SOURCE, needsConfirmation: true, supervisorAutoApprove: true,
     description: "Act on an open Supervisor decision card (from fleet_status cards or the owner's focused card) when the owner approves, ships, defers, asks to fix failing CI, or responds to a progressive preference card—including natural owner phrases like 'yeah, go for it', 'looks good, ship it', or 'hold off'. op 'defer' is Later: it snoozes the card, which comes back on its own (default 4 h; value may be hours or an ISO time, at most 7 days). op 'dismiss' closes it for good; use it only when the owner says to dismiss or drop it. Safe PR preflight runs live (verifies open, non-draft, expected head SHA, conflict-free, and green CI; never force-acts on drifted or failing PRs; when preferences.allowAdminMergeOnOwnerApproval is true, owner merge approvals automatically run safe --admin preflight to waive REVIEW_REQUIRED). If the owner explicitly asks for Admin Merge while preferences.allowAdminMergeOnOwnerApproval is false, call fleet_admin_merge instead of standard merge.",
@@ -1329,6 +1336,7 @@ export function registerFleetTools(registry, supervisor, options = {}) {
       if (args?.pinnedAction === "blocked_waiting_session") {
         return {
           ok: false,
+          dispatched: false,
           status: "blocked_waiting_session",
           project: args.project ?? null,
           matchedSession: args.matchedSession ?? (args.targetKey ? { key: args.targetKey } : null),
@@ -1348,9 +1356,9 @@ export function registerFleetTools(registry, supervisor, options = {}) {
         if (!res?.ok) {
           throw new Error(`Could not route directive (${res?.delivery?.status ?? "blocked"}): ${clip(res?.delivery?.detail ?? "check chat", 200)}`);
         }
-        return res;
+        return { ...res, dispatched: true };
       }
-      return supervisor.dispatchGoal({
+      const created = await supervisor.dispatchGoal({
         project: args.project ?? null,
         goal: args.goal,
         mode: "force_new",
@@ -1363,6 +1371,7 @@ export function registerFleetTools(registry, supervisor, options = {}) {
         effort: args.effort ?? null,
         ...(images ? { images } : {})
       });
+      return { ...created, dispatched: Boolean(created?.ok) };
     } });
   if (typeof supervisor.syncThemes === "function") registry.register({ name: "fleet_sync_themes", source: SOURCE, needsConfirmation: true, supervisorAutoApprove: true,
     description: "Sync inferred `Project/Theme` labels onto unlabelled Paseo workspaces so Paseo's sidebar groups match the Supervisor's project/theme organization.",

@@ -24,6 +24,11 @@ final class DaemonController {
   /// the user started ~15s into its boot, then the user would press the button
   /// again, and the two would take turns killing each other.
   private(set) var lastRestartAt: Date = .distantPast
+  private(set) var lastSpawnAt: Date = .distantPast
+
+  var isManagedProcessRunning: Bool {
+    process?.isRunning == true
+  }
 
   private var bundleResources: URL {
     Bundle.main.resourceURL ?? URL(fileURLWithPath: ".")
@@ -154,6 +159,7 @@ final class DaemonController {
     do {
       try proc.run()
       process = proc
+      lastSpawnAt = Date()
       Self.logLifecycle("daemon-spawn", to: daemonLog, fields: ["pid": Int(proc.processIdentifier)])
       NSLog("OpenAGI: daemon started (pid \(proc.processIdentifier))")
     } catch {
@@ -289,7 +295,7 @@ final class DaemonController {
   func probeHealth() async -> Bool {
     guard let url = URL(string: "http://127.0.0.1:43210/health") else { return false }
     var req = URLRequest(url: url)
-    req.timeoutInterval = 2.0
+    req.timeoutInterval = 5.0
     do {
       let (data, resp) = try await Self.healthSession.data(for: req)
       return Self.isHealthy(data, response: resp)

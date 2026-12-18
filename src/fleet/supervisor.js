@@ -117,6 +117,7 @@ import {
   APPROVAL_DEPENDENT_PREFIX_RE,
   APPROVAL_DEPENDENT_SUFFIX_RE,
   GoalContractStore,
+  isGenericDirectiveGoal,
   isServiceTurn,
   isTrivialFollowup,
   evaluateGoalCompletion,
@@ -8017,6 +8018,26 @@ Command preview: ${card.command ?? "(not supplied)"}`,
         } catch { /* fall through to direct runner */ }
       }
 
+      const registerCodingWatch = () => {
+        if (resume) return null;
+        const watchThread = this.lastThreads.get(effectiveKey) ?? this.knownThreads.get(effectiveKey) ?? {
+          key: effectiveKey,
+          kind: "coding",
+          title: chat?.title || chat?.cwd || effectiveKey,
+          workspace: chat?.workspace || (chat?.cwd ? path.basename(chat.cwd) : null),
+          prRefs: [],
+          lastAgentAt: null,
+          lastActivityAt: null
+        };
+        return this.registerFollowThroughWatch(watchThread, safeDurableText, {
+          source: "owner-message",
+          goalId,
+          originMessageId: originMessageId ?? replyToMessageId ?? null,
+          threadRootId: threadRootId ?? originMessageId ?? replyToMessageId ?? null,
+          originTextSnippet: originTextSnippet ?? null
+        });
+      };
+
       if (bridgeViaPaseo && transferredPaseoRef) {
         redirectedFrom = effectiveKey;
         effectiveKey = transferredPaseoRef;
@@ -8064,6 +8085,7 @@ Command preview: ${card.command ?? "(not supplied)"}`,
               route: "coding-send",
               detail: "queued via OpenAGI native coding queue"
             });
+            const watch = registerCodingWatch();
             return {
               delivery: {
                 status: "sent",
@@ -8071,7 +8093,8 @@ Command preview: ${card.command ?? "(not supplied)"}`,
                 chatId,
                 requestId: enq?.receipt?.requestId ?? requestId,
                 receipt: enq?.receipt ?? null,
-                actionId: action?.id ?? null
+                actionId: action?.id ?? null,
+                ...(watch?.id ? { followThroughWatchId: watch.id } : {})
               }
             };
           }
@@ -8097,6 +8120,7 @@ Command preview: ${card.command ?? "(not supplied)"}`,
             route: "coding-send",
             detail: "sent via OpenAGI native coding write router"
           });
+          const watch = registerCodingWatch();
           return {
             delivery: {
               status: "sent",
@@ -8104,7 +8128,8 @@ Command preview: ${card.command ?? "(not supplied)"}`,
               chatId,
               requestId,
               result: res,
-              actionId: action?.id ?? null
+              actionId: action?.id ?? null,
+              ...(watch?.id ? { followThroughWatchId: watch.id } : {})
             }
           };
         } catch (err) {
@@ -10646,6 +10671,7 @@ Command preview: ${card.command ?? "(not supplied)"}`,
           activeWork: this._activeWorkItems(),
           embedBudget: 30
         });
+        this._lastSearchIndexSyncAt = Date.now();
       } catch { /* background indexing never breaks supervisor */ }
       finally { this._indexingPromise = null; }
     })();
@@ -10697,12 +10723,13 @@ Command preview: ${card.command ?? "(not supplied)"}`,
     let threads = this._collectIndexThreads(state);
 
     // Incrementally sync live in-memory threads into the persistent audit index (skips unchanged rows in O(1)).
-    // Keep remote embedding backfill off the lexical search critical path, and skip
-    // blocking sync re-indexing when the index was already synced within 60s so
-    // Command-K Deep Search returns immediately instead of hanging for seconds.
+    // Keep remote embedding backfill off the lexical search critical path, and never
+    // block live search on an inline re-index once the SQLite index is already populated:
+    // let _refreshSessionIndexBackground() sync asynchronously instead of stalling requests.
     const activeWork = this._activeWorkItems();
-    const lastSearchSyncAgeMs = Date.now() - (this._lastSearchIndexSyncAt ?? 0);
-    const shouldSyncInline = forceDeep || lastSearchSyncAgeMs > 60_000 || !this._lastSearchIndexSyncAt;
+    const preStats = !forceDeep ? await this.sessionIndex.stats().catch(() => null) : null;
+    const indexWarm = Boolean(this._lastSearchIndexSyncAt || (preStats?.total ?? 0) > 0);
+    const shouldSyncInline = forceDeep || !indexWarm;
     if (shouldSyncInline) {
       await this.sessionIndex.indexThreads(threads, {
         cards: state?.cards ?? [],
@@ -12047,7 +12074,7 @@ Command preview: ${card.command ?? "(not supplied)"}`,
       if (!thread?.key || thread.excluded || thread.archived) continue;
       if (thread.watchOnly || thread.meta?.watchOnly) continue;
       const existingContract = this.goalContracts.get(thread.key);
-      const indexedSession = !existingContract || existingContract.missingOwnerGoal || isTrivialFollowup(existingContract.goal)
+      const indexedSession = !existingContract || existingContract.missingOwnerGoal || isGenericDirectiveGoal(existingContract.goal)
         ? resolveIndexedSession(thread.key) : null;
       const fallbackPrRef = itemPr?.ref ?? thread.prRefs?.[0] ?? existingContract?.prRef ?? indexedSession?.prRefs?.[0] ?? null;
       const activeGoal = (() => {

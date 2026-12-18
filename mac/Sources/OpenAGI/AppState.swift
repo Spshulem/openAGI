@@ -113,6 +113,26 @@ final class AppState: ObservableObject {
 
   @Published var lastError: String? = nil
   @Published var consecutiveFailures: Int = 0
+  private var autoRestartBackoffCount: Int = 0
+
+  nonisolated static func shouldAutoRestart(
+    consecutiveFailures: Int,
+    processRunning: Bool,
+    timeSinceLastRestart: TimeInterval,
+    timeSinceLastSpawn: TimeInterval,
+    backoffCount: Int
+  ) -> Bool {
+    if processRunning {
+      // Give a freshly spawned Node daemon time to finish startup SQLite/index
+      // warmup before health-probe failures can terminate it, and back off
+      // exponentially so transient event-loop pauses never cause a restart storm.
+      guard timeSinceLastSpawn >= 120 else { return false }
+      guard consecutiveFailures >= 5 else { return false }
+      let requiredCooldown = min(600.0, 60.0 * pow(2.0, Double(min(max(0, backoffCount), 4))))
+      return timeSinceLastRestart > requiredCooldown
+    }
+    return consecutiveFailures >= 3 && timeSinceLastRestart > 60
+  }
 
   struct Finding: Identifiable, Codable {
     var id: String { "\(severity):\(area):\(note)" }
@@ -259,7 +279,7 @@ final class AppState: ObservableObject {
       // healthy is the worst state this surface can be in. Under the poll
       // interval, so a wedge shows up on the next tick; local /health answers
       // in ~0.3s, so the headroom is ~13x.
-      let h: HealthResponse = try await get("/health", timeout: 4)
+      let h: HealthResponse = try await get("/health", timeout: 6)
       guard h.ok == true else { throw URLError(.badServerResponse) }
       let recoveredFromOutage = consecutiveFailures > 0
       let nextStatus = computeStatus(h)
@@ -288,6 +308,7 @@ final class AppState: ObservableObject {
       if memoryLong != nextLong { memoryLong = nextLong }
       if lastError != nil { lastError = nil }
       consecutiveFailures = 0
+      autoRestartBackoffCount = 0
       // First successful /health of the launch — now, and not before, the
       // daemon is definitely up and serving. The collapsed pill's badge counts
       // brief items, so without this it reads 0 until the user opens the
@@ -361,13 +382,22 @@ final class AppState: ObservableObject {
       // private to AppState, so a restart the USER just triggered from the tray
       // also holds this off — otherwise the poller would kill their booting
       // daemon 15s in, every time.
-      if consecutiveFailures >= 3,
-         Date().timeIntervalSince(DaemonController.shared.lastRestartAt) > 60 {
+      let now = Date()
+      let controller = DaemonController.shared
+      if Self.shouldAutoRestart(
+        consecutiveFailures: consecutiveFailures,
+        processRunning: controller.isManagedProcessRunning,
+        timeSinceLastRestart: now.timeIntervalSince(controller.lastRestartAt),
+        timeSinceLastSpawn: now.timeIntervalSince(controller.lastSpawnAt),
+        backoffCount: autoRestartBackoffCount
+      ) {
         NSLog("OpenAGI: daemon /health failing — auto-restarting")
-        // force: 3 failed health polls is enough evidence to replace a bundled
+        // force: failed health polls are enough evidence to replace a bundled
         // daemon this app no longer has a Process handle for. DaemonController
         // still refuses to terminate externally managed listeners.
-        DaemonController.shared.restart(force: true)
+        if controller.restart(force: true) {
+          autoRestartBackoffCount += 1
+        }
       }
       return false
     }

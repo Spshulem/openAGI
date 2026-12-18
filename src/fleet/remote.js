@@ -1189,20 +1189,36 @@ export class RemoteFleetSupervisor {
       limit: fetchLimit,
       ...(peerNodes.length > 0 ? { includeScores: true } : {})
     };
+    const timeoutMs = options?.deep === true ? 20_000 : 15_000;
+    const peerTimeoutMs = options?.deep === true ? 10_000 : 6_000;
+    const isTimeoutErr = (err) => /timeout|timed out|abort/i.test(String(err?.message ?? err ?? ''));
+    const coverage = {
+      primaryNodeId: this.nodeId ?? 'primary',
+      nodesQueried: [this.nodeId ?? 'primary'],
+      nodesSucceeded: [],
+      nodesTimedOut: [],
+      nodesFailed: []
+    };
     let primaryRes = null;
     let primaryError = null;
     const primaryPromise = (async () => {
       try {
-        primaryRes = await this.request('GET', '/fleet/api/search', fetchOptions, { timeoutMs: 8000 });
+        primaryRes = await this.request('GET', '/fleet/api/search', fetchOptions, { timeoutMs });
+        coverage.nodesSucceeded.push(this.nodeId ?? 'primary');
       } catch (error) {
         if (error.unsupportedRoute || error.status === 404) {
           if (!this.questionsAuthoritative) await this.request('GET', '/fleet/api/state').catch(() => {});
           if (this.questionsAuthoritative) this.state.lastError = null;
           primaryRes = searchFleet(this.getState(), { natural: true, ...fetchOptions });
+          coverage.nodesSucceeded.push(this.nodeId ?? 'primary');
         } else if (peerNodes.length === 0 || (error.reached && error.status === 400)) {
+          if (isTimeoutErr(error)) coverage.nodesTimedOut.push(this.nodeId ?? 'primary');
+          else coverage.nodesFailed.push(this.nodeId ?? 'primary');
           throw error;
         } else {
           primaryError = error;
+          if (isTimeoutErr(error)) coverage.nodesTimedOut.push(this.nodeId ?? 'primary');
+          else coverage.nodesFailed.push(this.nodeId ?? 'primary');
         }
       }
     })();
@@ -1211,33 +1227,41 @@ export class RemoteFleetSupervisor {
       await primaryPromise;
       return {
         ...primaryRes,
-        results: (primaryRes?.results ?? []).slice(0, limit)
+        results: (primaryRes?.results ?? []).slice(0, limit),
+        searchCoverage: coverage
       };
     }
 
     // Fan out to peer nodes IN PARALLEL with the primary hub search using a
-    // bounded 3.5s budget so one slow/offline peer can never stall Command-K
-    // Deep Search for 28+ seconds.
+    // bounded budget so one slow/offline peer can never stall Command-K Deep Search.
     let peerResponded = false;
     const peerPromise = Promise.all(peerNodes.slice(0, 4).map(async (peer) => {
+      coverage.nodesQueried.push(peer.nodeId);
       try {
         const res = await this.runtime.nodeCapabilities.dispatch(
           peer.nodeId,
           'fleet-supervisor',
           'request',
           { method: 'GET', path: '/fleet/api/search', body: fetchOptions },
-          { timeoutMs: 3500 }
+          { timeoutMs: peerTimeoutMs }
         );
         if (res?.response?.status === 200 && Array.isArray(res.response.body?.results)) {
           peerResponded = true;
+          coverage.nodesSucceeded.push(peer.nodeId);
           return res.response.body.scoredResults ?? res.response.body.results;
         }
-        if (res?.response?.status !== 404 && !res?.unsupportedRoute) return [];
+        if (res?.response?.status !== 404 && !res?.unsupportedRoute) {
+          coverage.nodesFailed.push(peer.nodeId);
+          return [];
+        }
       } catch (err) {
         // Only fall back to /fleet/api/state for legacy nodes that don't expose
         // /fleet/api/search — never burn another timeout when a peer already timed out.
         const msg = String(err?.message ?? '');
-        if (/timeout|timed out|abort/i.test(msg)) return [];
+        if (/timeout|timed out|abort/i.test(msg)) {
+          coverage.nodesTimedOut.push(peer.nodeId);
+          return [];
+        }
       }
       try {
         const stateRes = await this.runtime.nodeCapabilities.dispatch(
@@ -1245,20 +1269,27 @@ export class RemoteFleetSupervisor {
           'fleet-supervisor',
           'request',
           { method: 'GET', path: '/fleet/api/state' },
-          { timeoutMs: 2500 }
+          { timeoutMs: Math.min(4000, peerTimeoutMs) }
         );
         if (stateRes?.state) {
           peerResponded = true;
+          coverage.nodesSucceeded.push(peer.nodeId);
           return searchFleet(stateRes.state, { natural: true, ...fetchOptions, includeScores: true }).scoredResults
             ?? searchFleet(stateRes.state, { natural: true, ...fetchOptions }).results;
         }
-      } catch { /* peer offline or unreachable */ }
+      } catch (err) {
+        if (isTimeoutErr(err)) coverage.nodesTimedOut.push(peer.nodeId);
+        else coverage.nodesFailed.push(peer.nodeId);
+      }
       return [];
     }));
 
     const [, peerLists] = await Promise.all([primaryPromise, peerPromise]);
 
     if (primaryError && !peerResponded) {
+      if (coverage.nodesTimedOut.length > 0 && !/timed? out/i.test(String(primaryError?.message ?? ''))) {
+        primaryError.message = `${primaryError.message} (timed out nodes: ${coverage.nodesTimedOut.join(', ')})`;
+      }
       throw primaryError;
     }
 
@@ -1277,6 +1308,10 @@ export class RemoteFleetSupervisor {
       [...(primaryRes?.scoredResults ?? primaryRes?.results ?? fallbackCachedResults), ...peerLists.flat()],
       options?.query ?? ''
     );
+    const incompleteNodes = [...new Set([...coverage.nodesTimedOut, ...coverage.nodesFailed])];
+    const warning = incompleteNodes.length > 0
+      ? `Partial search coverage: ${incompleteNodes.join(', ')} did not respond (${coverage.nodesTimedOut.length ? 'timeout' : 'unavailable'}). Do not guess missing items from stale context.`
+      : null;
     const { scoredResults: _droppedScores, ...cleanPrimary } = primaryRes ?? {};
     return {
       query: String(options?.query ?? '').trim(),
@@ -1285,6 +1320,8 @@ export class RemoteFleetSupervisor {
       ...cleanPrimary,
       results: ranked.slice(0, limit),
       total: ranked.length,
+      searchCoverage: coverage,
+      ...(incompleteNodes.length > 0 ? { partial: true, warning } : {}),
       ...(primaryError ? { partial: true, primaryError: primaryError.message } : {})
     };
   }

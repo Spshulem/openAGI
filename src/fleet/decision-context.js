@@ -378,6 +378,31 @@ export function isDecisionBoilerplate(text) {
   return isServiceTurn(text) || /^(?:remaining open milestones:|keep progressing every safe in-scope step)/i.test(String(text ?? "").trim());
 }
 
+const DEFAULT_DONE_CRITERIA_RE = /^(?:Complete all in-scope work and verification until ready for owner review\/sign-off\.?|Owner evidence confirms the requested outcome and the owner check is verified\.?)$/i;
+const GENERIC_GOAL_PHRASE_RE = /^(?:(?:please\s+)?(?:finish(?:\s+(?:work|this|it|up))?|resolve\s+(?:pr\s+)?comments?|address\s+(?:pr\s+|review\s+)?comments?|fix\s+(?:ci|tests?|build|lint)|check\s+(?:status|ci|pr)|recheck|push(?:\s+fix)?|merge(?:\s+pr)?|continue|keep\s+going|resume|work\s+on\s+this|rerun\s+this|status\??))[\s.!?,:;]*$/i;
+
+export function isLowSignalGoal(text, { sessionTitle = null, project = null } = {}) {
+  const cleaned = prose(text, 600);
+  if (!cleaned) return true;
+  if (isDecisionBoilerplate(cleaned) || TRIVIAL_USER_MSG_RE.test(cleaned) || GENERIC_GOAL_PHRASE_RE.test(cleaned)) {
+    return true;
+  }
+  const title = prose(sessionTitle, 160);
+  const proj = prose(project, 80);
+  const combinedLabel = [proj, title].filter(Boolean).join(" · ");
+  if (title && (similar(cleaned, title) || (combinedLabel && similar(cleaned, combinedLabel)))) {
+    return true;
+  }
+  // Strip a leading "<project> · <sessionTitle>." prefix and check if only a generic phrase remains.
+  for (const prefix of [combinedLabel, title].filter(Boolean)) {
+    if (cleaned.toLowerCase().startsWith(prefix.toLowerCase())) {
+      const rest = cleaned.slice(prefix.length).replace(/^[\s.·:\-–—]+/, "").trim();
+      if (!rest || GENERIC_GOAL_PHRASE_RE.test(rest) || TRIVIAL_USER_MSG_RE.test(rest)) return true;
+    }
+  }
+  return false;
+}
+
 function sourceRequest(messages) {
   const userMsgs = (messages ?? [])
     .filter((m) => m && m.role === "user" && typeof m.text === "string")
@@ -634,7 +659,21 @@ function agentQuestionSentence(agentSummary, messages) {
 function prUserStory(body) {
   const raw = String(body ?? "");
   const m = /(?:^|\n)##+\s*(?:User\s+story|Why|Goal|Problem|Context|Summary)\s*\n+([\s\S]*?)(?=\n##+\s|$)/i.exec(raw);
-  return m?.[1] ? prose(m[1], 600) : null;
+  if (m?.[1]) {
+    const cleaned = prose(m[1], 600);
+    if (cleaned && !GENERIC_GOAL_PHRASE_RE.test(cleaned)) return cleaned;
+  }
+  // Fall back to the first substantive paragraph when a PR body lacks standard headings.
+  const withoutComments = raw.replace(/<!--[\s\S]*?-->/g, "");
+  for (const para of withoutComments.split(/\n\s*\n/)) {
+    const trimmed = para.trim();
+    if (!trimmed || /^#{1,6}\s/.test(trimmed) || /^[-*]\s*\[[ xX]\]/.test(trimmed)) continue;
+    const cleaned = prose(trimmed, 600);
+    if (cleaned && cleaned.length >= 24 && !GENERIC_GOAL_PHRASE_RE.test(cleaned) && !isDecisionBoilerplate(cleaned)) {
+      return cleaned;
+    }
+  }
+  return null;
 }
 
 export function realDecisionOptions(options) {
@@ -1007,19 +1046,35 @@ export function buildDecisionContext({
     || null;
 
   // 1. Goal + what this is.
-  const goalFromTracked = activeGoal?.goal && !isDecisionBoilerplate(activeGoal.goal)
+  const rawGoalFromTracked = activeGoal?.goal && !isDecisionBoilerplate(activeGoal.goal)
     ? prose(activeGoal.goal, 600) : null;
+  const lowSignalTrackedGoal = rawGoalFromTracked
+    ? isLowSignalGoal(rawGoalFromTracked, { sessionTitle, project })
+    : false;
+  const goalFromTracked = lowSignalTrackedGoal ? null : rawGoalFromTracked;
+  const storyFromPr = prUserStory(prMeta?.rawBody ?? prMeta?.bodySummary);
+  const substantiveFirstReq = req.first && !isLowSignalGoal(req.first, { sessionTitle, project }) ? req.first : null;
+  const substantiveReviewContext = reviewBrief?.context && !/^you asked/i.test(String(reviewBrief.context)) && !isDecisionBoilerplate(reviewBrief.context) && !isLowSignalGoal(reviewBrief.context, { sessionTitle, project })
+    ? prose(reviewBrief.context, 600)
+    : null;
+  const prGoalLine = prName && prTitle && !isLowSignalGoal(prTitle) ? `${prName}: ${prTitle}` : null;
   const goal = supplied?.goal
     || goalFromTracked
-    || prUserStory(prMeta?.rawBody ?? prMeta?.bodySummary)
+    || storyFromPr
+    || substantiveFirstReq
+    || substantiveReviewContext
+    || prGoalLine
+    || rawGoalFromTracked
     || req.first
-    || (reviewBrief?.context && !/^you asked/i.test(String(reviewBrief.context)) && !isDecisionBoilerplate(reviewBrief.context) ? prose(reviewBrief.context, 600) : null)
     || (prName && prTitle ? `${prName}: ${prTitle}` : null)
     || null;
 
   // 2. What the owner assigned the agent.
+  const cleanDoneCriteria = activeGoal?.doneCriteria && !DEFAULT_DONE_CRITERIA_RE.test(String(activeGoal.doneCriteria).trim())
+    ? prose(activeGoal.doneCriteria, 160)
+    : null;
   const trackedAssignment = activeGoal
-    ? [activeGoal.nextAction ? prose(activeGoal.nextAction, 200) : null, activeGoal.doneCriteria ? `done when ${prose(activeGoal.doneCriteria, 160)}` : null].filter(Boolean).join("; ")
+    ? [activeGoal.nextAction ? prose(activeGoal.nextAction, 200) : null, cleanDoneCriteria ? `done when ${cleanDoneCriteria}` : null].filter(Boolean).join("; ")
     : null;
   const assignment = supplied?.assignment
     || (req.first && req.first !== goal ? req.first : null)

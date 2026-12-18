@@ -1314,6 +1314,11 @@ export function mergeThreadsWithArchives(liveThreads = new Map(), archiveThreads
 
 const HOUR_MS = 60 * 60 * 1000;
 const DAY_MS = 24 * HOUR_MS;
+const RECENCY_INTENT_RE = /\b(?:latest|newest|recent(?:ly)?|last\s+week|this\s+week|yesterday|today|new|current)\b/i;
+
+export function hasRecencyIntent(query) {
+  return RECENCY_INTENT_RE.test(String(query ?? ""));
+}
 const RUNNING_OR_NEEDS_HUMAN_STATES = new Set([
   "running",
   "working",
@@ -1354,7 +1359,7 @@ function compareLastActivityDesc(aRow, bRow) {
   return bIso.localeCompare(aIso);
 }
 
-export function computeSearchRankingAdjustment(row, nowMs = Date.now()) {
+export function computeSearchRankingAdjustment(row, nowMs = Date.now(), { recencyIntent = false } = {}) {
   const state = String(row?.state ?? "").trim().toLowerCase();
   const agentStatus = String(row?.agentStatus ?? "").trim().toLowerCase();
   const isArchived = Boolean(row?.archived || state === "archived");
@@ -1385,13 +1390,15 @@ export function computeSearchRankingAdjustment(row, nowMs = Date.now()) {
   if (Number.isFinite(ts)) {
     const ageMs = Math.max(0, nowMs - ts);
     if (ageMs < DAY_MS) {
-      adj += 4.0;
+      adj += recencyIntent ? 8.0 : 4.0;
     } else if (ageMs < 3 * DAY_MS) {
-      adj += 2.0;
+      adj += recencyIntent ? 5.0 : 2.0;
     } else if (ageMs < 7 * DAY_MS) {
-      adj += 0.8;
+      adj += recencyIntent ? 3.0 : 0.8;
+    } else if (ageMs > 30 * DAY_MS && !isRunningOrNeedsHuman) {
+      adj -= recencyIntent ? 6.0 : 1.5;
     } else if (ageMs > 14 * DAY_MS && !isRunningOrNeedsHuman) {
-      adj -= 1.5;
+      adj -= recencyIntent ? 4.0 : 1.5;
     }
   }
   return adj;
@@ -1434,6 +1441,7 @@ export function searchFleet(state, { query, limit = 20, natural = false, include
   if (!Number.isInteger(limit) || limit < 1 || limit > 50) {
     throw new Error("Limit must be 1-50.");
   }
+  const recencyIntent = hasRecencyIntent(query);
   const { rawTerms, effectiveTerms, useNaturalSubset } = extractQueryTerms(query, { natural });
   const nonProviderCount = effectiveTerms.filter((t) => !PROVIDER_TERMS.has(t)).length;
 
@@ -1473,7 +1481,7 @@ export function searchFleet(state, { query, limit = 20, natural = false, include
     const exactBonus = allRawMatch ? 6 : 0;
     const coverageBonus = matchedTerms > 1 ? matchedTerms * 2.5 : 0;
     const lexicalScore = score + exactBonus + coverageBonus;
-    const rankingAdjustment = computeSearchRankingAdjustment(doc.row, now);
+    const rankingAdjustment = computeSearchRankingAdjustment(doc.row, now, { recencyIntent });
     const isArchived = Boolean(doc.row.archived || doc.row.state === "archived");
 
     const createdBySupervisor = Boolean(
@@ -1512,6 +1520,7 @@ export function searchFleet(state, { query, limit = 20, natural = false, include
       score: lexicalScore + rankingAdjustment,
       _lexicalScore: lexicalScore,
       _rankingAdjusted: true,
+      _recencyIntentAdjusted: recencyIntent,
       matchedTerms
     });
   }
@@ -1537,6 +1546,7 @@ export function searchFleet(state, { query, limit = 20, natural = false, include
 
 export function rankCombinedSearchResults(rows = [], query = "", { now = Date.now() } = {}) {
   const weights = { title: 4.5, prTitle: 3.5, workspace: 2.5, repo: 2.5, branch: 2.5, pr: 3, text: 1.5 };
+  const recencyIntent = hasRecencyIntent(query);
   const qLower = normalize(String(query ?? "").trim());
   const { effectiveTerms } = extractQueryTerms(query, { natural: true });
   const contentTerms = effectiveTerms.filter((t) => !PROVIDER_TERMS.has(t));
@@ -1569,11 +1579,13 @@ export function rankCombinedSearchResults(rows = [], query = "", { now = Date.no
       }
     }
     if (!row._rankingAdjusted) {
-      score += computeSearchRankingAdjustment(row, now);
+      score += computeSearchRankingAdjustment(row, now, { recencyIntent });
+    } else if (recencyIntent && !row._recencyIntentAdjusted) {
+      score += computeSearchRankingAdjustment(row, now, { recencyIntent: true }) - computeSearchRankingAdjustment(row, now, { recencyIntent: false });
     }
     const prev = byKey.get(row.key);
     if (!prev || score > prev.score) {
-      const { score: _omit, _lexicalScore: _lex, _rankingAdjusted: _adj, ...cleanRow } = row;
+      const { score: _omit, _lexicalScore: _lex, _rankingAdjusted: _adj, _recencyIntentAdjusted: _recAdj, ...cleanRow } = row;
       byKey.set(row.key, { score, row: cleanRow });
     }
   }

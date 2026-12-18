@@ -1642,6 +1642,38 @@ export function isTrivialFollowup(text) {
   return false;
 }
 
+const GENERIC_DIRECTIVE_GOAL_RE = /^(?:(?:please\s+)?(?:finish(?:\s+(?:work|this|it|up))?|resolve\s+(?:pr\s+)?comments?|address\s+(?:pr\s+|review\s+)?comments?|fix\s+(?:ci|tests?|build|lint)|check\s+(?:status|ci|pr)|recheck|push(?:\s+fix)?|merge(?:\s+pr)?|work\s+on\s+this|rerun\s+this|status\??))[\s.!?,:;]*$/i;
+
+export function isGenericDirectiveGoal(text) {
+  const s = String(text ?? "").replace(/\s+/g, " ").trim();
+  return !s || isTrivialFollowup(s) || GENERIC_DIRECTIVE_GOAL_RE.test(s);
+}
+
+function prGoalDescription(pr) {
+  if (!pr || typeof pr !== "object") return null;
+  const rawBody = String(pr.body ?? pr.bodySummary ?? "");
+  const sectionMatch = /(?:^|\n)##+\s*(?:User\s+story|Why|Goal|Problem|Context|Summary)\s*\n+([\s\S]*?)(?=\n##+\s|$)/i.exec(rawBody);
+  if (sectionMatch?.[1]) {
+    const cleaned = cleanLine(sectionMatch[1], 360);
+    if (cleaned && !isGenericDirectiveGoal(cleaned)) return { text: cleaned, source: "pr_story" };
+  }
+  const withoutComments = rawBody.replace(/<!--[\s\S]*?-->/g, "");
+  for (const para of withoutComments.split(/\n\s*\n/)) {
+    const trimmed = para.trim();
+    if (!trimmed || /^#{1,6}\s/.test(trimmed) || /^[-*]\s*\[[ xX]\]/.test(trimmed)) continue;
+    const cleaned = cleanLine(trimmed, 360);
+    if (cleaned && cleaned.length >= 24 && !isGenericDirectiveGoal(cleaned)) {
+      return { text: cleaned, source: "pr_story" };
+    }
+  }
+  const title = cleanLine(pr.title ?? "", 200);
+  if (title && !isGenericDirectiveGoal(title)) {
+    const label = pr.ref ? `${pr.ref}: ${title}` : title;
+    return { text: cleanLine(label, 360), source: "pr_title" };
+  }
+  return null;
+}
+
 // Returns true if ANY sentence/clause in `text` affirmatively matches `pattern`
 // (not immediately preceded by a negation/prohibition prefix). Unlike
 // `hasAffirmativeSentenceMatch` (which lets a trailing negated sentence flip
@@ -2017,9 +2049,27 @@ export function deriveGoalContract(
     thread?.meta?.initialOwnerPrompt, indexedSession?.meta?.initialOwnerPrompt,
     !truncatedRepair && firstUserMsg, !truncatedRepair && rawUserPrompt
   ].find((text) => text && !isTrivialFollowup(text));
-  const fallback = [indexedSession?.jobToBeDone, thread?.title, thread?.workspace, thread.key]
-    .find((text) => text && !isTrivialFollowup(text));
-  const rawAnchoredGoal = redactSecrets(String(ownerGoal || fallback || "").replace(/\s+/g, " ").trim()).slice(0, 4000);
+  const prGoal = prGoalDescription(pr);
+  const indexedJtbd = indexedSession?.jobToBeDone && !isGenericDirectiveGoal(indexedSession.jobToBeDone)
+    ? indexedSession.jobToBeDone
+    : null;
+  let resolvedGoalText = ownerGoal || null;
+  let goalSource = ownerGoal ? (isGenericDirectiveGoal(ownerGoal) ? "generic_directive" : "owner_prompt") : null;
+  if (!resolvedGoalText || isGenericDirectiveGoal(resolvedGoalText)) {
+    if (prGoal?.text) {
+      resolvedGoalText = prGoal.text;
+      goalSource = prGoal.source;
+    } else if (indexedJtbd) {
+      resolvedGoalText = indexedJtbd;
+      goalSource = "indexed_jtbd";
+    } else {
+      const titleFallback = [indexedSession?.jobToBeDone, thread?.title, thread?.workspace, thread.key]
+        .find((text) => text && !isTrivialFollowup(text));
+      resolvedGoalText = resolvedGoalText || titleFallback || "";
+      if (!goalSource) goalSource = "session_title";
+    }
+  }
+  const rawAnchoredGoal = redactSecrets(String(resolvedGoalText || "").replace(/\s+/g, " ").trim()).slice(0, 4000);
   const anchoredGoal = clampText(rawAnchoredGoal, 360);
   const goalDigest = shortHash(rawAnchoredGoal);
   const activeAcceptance = formatAcceptanceCriteria(activeGoal);
@@ -2955,6 +3005,7 @@ export function deriveGoalContract(
     ...(ownerHistoryUnverified ? { ownerHistoryUnverified: true } : {}),
     ...(ownerHistoryUnverified && Object.keys(retainedScopeHolds).length ? { retainedScopeHolds } : {}),
     ...(rawAnchoredGoal.length > 360 ? { rawGoal: rawAnchoredGoal } : {}),
+    goalSource,
     goalDigest,
     scopeAmendments,
     acceptanceCriteriaExplicit: activeGoal ? activeGoal.acceptanceCriteriaExplicit === true : (!goalChanged && existingContract?.acceptanceCriteriaExplicit === true),
