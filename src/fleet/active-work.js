@@ -865,7 +865,40 @@ export class ActiveWorkManager {
   }
 
   _save() {
+    if (this._batchDepth > 0) {
+      this._batchDirty = true;
+      return;
+    }
     writeJsonAtomic(this.file, this.state);
+  }
+
+  // Run fn with file writes deferred: changes inside it apply in memory as
+  // usual and the file is written once (with the same atomic write) when fn
+  // finishes, also when it throws. The owner-request intake updates dozens of
+  // rows in one sweep, and each save rewrote the whole file. Nested batches
+  // write once, at the end of the outermost one. If fn throws, its error is
+  // the one reported.
+  // fn must be synchronous: an async fn would close the batch at once (each
+  // change then writes as before). A failed write is reported only after fn
+  // has finished all its changes in memory.
+  batch(fn) {
+    this._batchDepth = (this._batchDepth ?? 0) + 1;
+    let finished = false;
+    try {
+      const result = fn();
+      finished = true;
+      return result;
+    } finally {
+      this._batchDepth -= 1;
+      if (this._batchDepth === 0 && this._batchDirty) {
+        this._batchDirty = false;
+        try {
+          writeJsonAtomic(this.file, this.state);
+        } catch (error) {
+          if (finished) throw error;
+        }
+      }
+    }
   }
 
   _recordAudit(entry) {
