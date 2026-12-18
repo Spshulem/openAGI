@@ -208,6 +208,8 @@ final class NeedsYouReviewTests: XCTestCase {
         XCTAssertFalse(labelled(app, "paseo:").exists, "No internal routing on the card")
         let choiceStrip = element(app, "supervisor-card-choice-strip")
         XCTAssertTrue(choiceStrip.waitForExistence(timeout: 5), "Decision choices use a horizontally scrollable strip")
+        choiceStrip.swipeLeft()
+        XCTAssertTrue(labelled(app, "merge or wait").exists, "Scrolling choices does not page to another decision")
         let recommended = element(app, "supervisor-card-choice-0")
         XCTAssertTrue(recommended.waitForExistence(timeout: 5))
         XCTAssertEqual(recommended.label, "Wait for teammate review")

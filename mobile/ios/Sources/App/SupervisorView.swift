@@ -3471,7 +3471,12 @@ private struct SupervisorCardDeckView: View {
         .highPriorityGesture(
             DragGesture(minimumDistance: 24, coordinateSpace: .local)
                 .onEnded { value in
-                    guard cards.count > 1, abs(value.translation.width) > abs(value.translation.height) * 1.2 else { return }
+                    // Decision choices have their own horizontal scroll surface.
+                    // Keep card paging off for those cards so a swipe toward an
+                    // offscreen answer cannot advance to a different decision.
+                    guard cards.count > 1,
+                          DecisionContract.choices(for: card).isEmpty,
+                          abs(value.translation.width) > abs(value.translation.height) * 1.2 else { return }
                     if value.translation.width < -28, index < cards.count - 1 {
                         onSelectIndex(index + 1)
                     } else if value.translation.width > 28, index > 0 {
