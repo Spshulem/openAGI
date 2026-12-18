@@ -582,7 +582,10 @@ export function createFleetRoute({ supervisor, pendingActions, dataDir, actAnswe
   // deadlineAt: when a remote caller stops waiting (ms, this clock); app
   // sends end before it. remote: the request came through the node broker.
   // actor/actorVia: server-verified initiator ("owner", "session:<id>", "agent:<id>", "client:<name>", "api-token") and optional device/surface ("node:<id>", "client:openagi-mac", "ui").
-  return async function fleetRoute(method, pathname, url, readBody, { deadlineAt = null, remote = false, actor = null, actorVia = null } = {}) {
+  // keepState (the fleet capability's reply to the main): the state read
+  // GET /fleet/api/state answered from, as getState() returned it, so the
+  // reply's envelope carries that same read instead of building it again.
+  return async function fleetRoute(method, pathname, url, readBody, { deadlineAt = null, remote = false, actor = null, actorVia = null, keepState = null } = {}) {
     const resolvedActor = typeof actor === "object" && actor !== null
       ? (actor.by || (remote ? "remote-node" : "api-client"))
       : (actor || (remote ? "remote-node" : "api-client"));
@@ -1911,7 +1914,10 @@ export function createFleetRoute({ supervisor, pendingActions, dataDir, actAnswe
         if (url?.searchParams?.get("reconcile") === "1" && typeof supervisor.reconcileOpenQuestions === "function") {
           await supervisor.reconcileOpenQuestions().catch(() => {});
         }
-        return ok(state());
+        // state(), with the read it was built from kept for the caller.
+        const read = supervisor.getState();
+        if (keepState) keepState.state = read;
+        return ok(slimHttpState(withCardRevisions(read)));
       }
       if (parts.length === 1 && parts[0] === "reconcile") {
         if (method !== "POST") return fail(405, "Use POST.");

@@ -442,7 +442,8 @@ export function createNodeControlWorker({
     timer = setTimeout(finish, ms);
     retryWakeups.add(finish);
   });
-  const post = async (path, body, timeout, consume) => {
+  // text: body already serialised (a result envelope), sent as is.
+  const post = async (path, body, timeout, consume, text = null) => {
     const controller = new AbortController();
     controllers.add(controller);
     const timer = setTimeout(() => controller.abort(), timeout);
@@ -451,7 +452,7 @@ export function createNodeControlWorker({
       const response = await fetchImpl(`${base}${path}`, {
         method: "POST",
         headers,
-        body: JSON.stringify(body),
+        body: text ?? JSON.stringify(body),
         redirect: "manual",
         signal: controller.signal
       });
@@ -461,6 +462,11 @@ export function createNodeControlWorker({
       controllers.delete(controller);
     }
   };
+
+  // A result envelope's JSON, made once for the size check and sent as is:
+  // a fleet state reply is ~9 MB, and serialising it again for the upload
+  // blocked the process a second time. Held only until it is delivered.
+  const serializedResults = new WeakMap();
 
   const enqueueResult = (envelope) => {
     if (queuedResultIds.has(envelope.commandId)) return;
@@ -484,6 +490,7 @@ export function createNodeControlWorker({
     } else {
       let result = null;
       let error = null;
+      let text = null;
       const executionController = new AbortController();
       executionControllers.add(executionController);
       try {
@@ -491,7 +498,11 @@ export function createNodeControlWorker({
         if (commandExpiry <= Date.now()) {
           throw Object.assign(new Error("node command expired during execution"), { code: "node-command-expired" });
         }
-        if (Buffer.byteLength(JSON.stringify({ nodeId, commandId: command.id, result })) > MAX_NODE_RESULT_BYTES) {
+        // The same keys in the same order as the envelope below: this is the
+        // exact body uploaded.
+        text = JSON.stringify({ nodeId, commandId: command.id, result });
+        if (Buffer.byteLength(text) > MAX_NODE_RESULT_BYTES) {
+          text = null;
           throw Object.assign(new Error("node command result exceeded the transport limit"), {
             code: "node-result-too-large", nodeSequenceConsumed: true
           });
@@ -506,6 +517,7 @@ export function createNodeControlWorker({
         commandId: command.id,
         ...(error ? { error } : { result })
       };
+      if (!error && text !== null) serializedResults.set(envelope, text);
     }
     rememberCompleted(command.id, envelope);
     enqueueResult(envelope);
@@ -619,18 +631,20 @@ export function createNodeControlWorker({
           const outcome = { accepted: delivered.ok, status: delivered.status };
           try { await delivered.body?.cancel?.(); } catch { /* the ACK body is intentionally ignored */ }
           return outcome;
-        });
+        }, serializedResults.get(envelope) ?? null);
         if (status === 413 && !envelope.error) {
           // A proxy or an older hub can have a lower limit. Deliver a small
           // terminal error for this command without ever repeating its work.
           const failure = { nodeId, commandId: envelope.commandId, error: "node-result-too-large" };
           rememberCompleted(envelope.commandId, failure);
+          serializedResults.delete(envelope);
           resultQueue[0] = failure;
           continue;
         }
         if (!accepted) throw new Error(`control result rejected: ${status}`);
         resultQueue.shift();
         queuedResultIds.delete(envelope.commandId);
+        serializedResults.delete(envelope);
       } catch (error) {
         if (stopped) break;
         // Results are matched by command ID. A stalled upload must not block

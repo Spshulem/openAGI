@@ -5115,6 +5115,23 @@ test("Push now previews a paced row and sends exactly those words once in observ
   assert.equal(delivered.length, 1);
 });
 
+test("Push now is not offered while an open question waits on the row's thread, alone or in a group", async (t) => {
+  const thread = makeThread({ lastUserAt: ago(MIN) });
+  const other = makeThread({ key: "codex:t2", id: "t2", title: "Other", cwd: "/repo/two", lastUserAt: ago(MIN) });
+  const { supervisor } = fixture(t, { threads: [thread, other] });
+  await supervisor.tick();
+  const preview = (key) => supervisor.getState().snapshot.threads.find((row) => row.key === key)?.pushPreview ?? null;
+  assert.ok(preview(thread.key)?.message);
+  assert.ok(preview(other.key)?.message);
+  const group = supervisor.store.upsertQuestion({ kind: "limit", dedupeKey: "limit:group-push", title: "Two threads capped", options: ["wait"], threadKeys: [other.key] });
+  assert.equal(preview(other.key), null, "a group question lists the thread");
+  assert.ok(preview(thread.key)?.message, "a question about another thread holds nothing back");
+  supervisor.store.upsertQuestion({ kind: "agent-ask", dedupeKey: "ask:t1-push", threadKey: thread.key, title: "Which branch?", options: ["main"] });
+  assert.equal(preview(thread.key), null, "its own question");
+  supervisor.store.resolveQuestion(group.id, "test");
+  assert.ok(preview(other.key)?.message, "offered again once the question is closed");
+});
+
 test("a nudge already delivered automatically cannot be pushed again", async (t) => {
   const { supervisor, delivered } = fixture(t, { mode: "auto" });
   await supervisor.tick();

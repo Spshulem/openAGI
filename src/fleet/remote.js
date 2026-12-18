@@ -154,19 +154,24 @@ export function createFleetCapability(supervisor) {
         if (payload.body?.limit !== undefined && payload.body?.limit !== null) url.searchParams.set('limit', String(payload.body.limit));
         if (typeof payload.body?.before === 'string' && payload.body.before.trim()) url.searchParams.set('before', payload.body.before.trim());
       }
+      // GET /fleet/api/state (the main's refresh, every 30 s) keeps the state
+      // read its body was built from: the envelope sends that same read
+      // rather than building the whole state a second time.
+      const kept = {};
       const response = await route(payload.method, payload.path, url, async () => payload.body ?? {},
         {
           deadlineAt: Number.isFinite(deadlineAt) ? deadlineAt : null,
           remote: true,
           actor: typeof payload.actor === 'string' && payload.actor.trim() ? payload.actor.trim() : null,
-          actorVia: typeof payload.actorVia === 'string' && payload.actorVia.trim() ? payload.actorVia.trim() : null
+          actorVia: typeof payload.actorVia === 'string' && payload.actorVia.trim() ? payload.actorVia.trim() : null,
+          keepState: payload.method === 'GET' && payload.path === '/fleet/api/state' ? kept : null
         });
       if (payload.lightweight === true) {
         return { response, lightweight: true };
       }
       return {
         response,
-        state: supervisor.getState(),
+        state: kept.state ?? supervisor.getState(),
         activeWork: typeof supervisor.getActiveWork === 'function' ? supervisor.getActiveWork() : null
       };
     }

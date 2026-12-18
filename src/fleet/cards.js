@@ -1650,7 +1650,7 @@ function redactStringsInPlace(value) {
 
 export function buildSupervisorCard(
   question,
-  { rowsByKey = new Map(), threadsByKey = new Map(), prsByKey = new Map(), knownRepos = null, knownPrRefs = null, actions = [], prefs = normalizePreferences(null), blockingResolver = null, activeGoalResolver = null, organizationProjects = [], projectAliases = null, orgOverride = null, now = Date.now() } = {}
+  { rowsByKey = new Map(), threadsByKey = new Map(), prsByKey = new Map(), knownRepos = null, knownPrRefs = null, knownComplete = false, actions = [], prefs = normalizePreferences(null), blockingResolver = null, activeGoalResolver = null, organizationProjects = [], projectAliases = null, orgOverride = null, now = Date.now() } = {}
 ) {
   const primaryKey = question.threadKey ?? question.threadKeys?.[0] ?? null;
   let row = primaryKey ? rowsByKey.get(primaryKey) ?? null : null;
@@ -1658,15 +1658,18 @@ export function buildSupervisorCard(
   const origin = decisionSource(question, thread);
   const snap = question.contextSnapshot && typeof question.contextSnapshot === "object" ? question.contextSnapshot : null;
   const allKnownRepos = new Set(knownRepos ?? []);
-  const allKnownPrRefs = new Set();
-  for (const ref of knownPrRefs ?? []) addKnownPrRef(allKnownPrRefs, ref);
-  for (const [k, v] of prsByKey ?? []) {
+  // knownComplete: the deck's own sets, already built from these same PRs,
+  // rows and threads (in canonical form): nothing below would add to them,
+  // so the loops over every row and thread are not run again for each card.
+  const allKnownPrRefs = knownComplete ? new Set(knownPrRefs ?? []) : new Set();
+  if (!knownComplete) for (const ref of knownPrRefs ?? []) addKnownPrRef(allKnownPrRefs, ref);
+  if (!knownComplete) for (const [k, v] of prsByKey ?? []) {
     const ref = v?.ref ?? k;
     addKnownPrRef(allKnownPrRefs, ref);
     const r = parsePrRef(ref)?.repo;
     if (r) allKnownRepos.add(r);
   }
-  for (const r of rowsByKey?.values?.() ?? []) {
+  if (!knownComplete) for (const r of rowsByKey?.values?.() ?? []) {
     if (r?.repo) allKnownRepos.add(r.repo);
     addKnownPrRef(allKnownPrRefs, r?.pr?.ref);
     const prRepo = parsePrRef(r?.pr?.ref)?.repo;
@@ -1683,7 +1686,7 @@ export function buildSupervisorCard(
       if (pRepo) allKnownRepos.add(pRepo);
     }
   }
-  for (const t of threadsByKey?.values?.() ?? []) {
+  if (!knownComplete) for (const t of threadsByKey?.values?.() ?? []) {
     if (t?.repo) allKnownRepos.add(t.repo);
     addKnownPrRef(allKnownPrRefs, t?.pr?.ref);
     const tPrRepo = parsePrRef(t?.pr?.ref)?.repo;
@@ -2912,6 +2915,7 @@ export function buildSupervisorDeck(
           prsByKey,
           knownRepos: deckKnownRepos,
           knownPrRefs: deckKnownPrRefs,
+          knownComplete: true,
           actions,
           prefs,
           blockingResolver,

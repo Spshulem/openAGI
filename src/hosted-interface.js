@@ -929,7 +929,8 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
   events.on("coding-event", (data) => {
     broadcast("coding-event", data);
     // Coding/Paseo owner turns must enter the durable Requests/Active Work
-    // intake immediately, even when the owner never opens the Fleet page.
+    // intake even when the owner never opens the Fleet page: within
+    // OWNER_REQUEST_INTAKE_COALESCE_MS, one run for a burst of turns.
     if (data?.type === "message" && data?.event?.role === "user") {
       runtime.fleetSupervisor?.scheduleOwnerRequestIntake?.();
     }
