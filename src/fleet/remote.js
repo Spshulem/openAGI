@@ -1817,26 +1817,52 @@ export class RemoteFleetSupervisor {
     if (!cleanKey) throw new Error('Pass a session key.');
     const path = `/fleet/api/threads/${encodeURIComponent(cleanKey)}/transcript`;
     try {
-      const body = await this.request('GET', path, { limit });
+      const body = await this.request('GET', path, { limit }, { timeoutMs: 10_000 });
       if (body?.transcript) return body.transcript;
     } catch (error) {
-      if (error.status !== 404 && error.reached !== false) throw error;
+      if (error.status !== 404 && error.reached !== false && !error.timedOut) throw error;
     }
     const peerNodes = (this.runtime?.nodeCapabilities?.list?.('fleet-supervisor') ?? [])
-      .filter((n) => n?.nodeId && n.nodeId !== this.nodeId && typeof this.runtime?.nodeCapabilities?.dispatch === 'function');
-    for (const peer of peerNodes.slice(0, 4)) {
-      try {
-        const res = await this.runtime.nodeCapabilities.dispatch(
+      .filter((n) => n?.nodeId && n.nodeId !== this.nodeId && typeof this.runtime?.nodeCapabilities?.dispatch === 'function')
+      .slice(0, 4);
+    if (peerNodes.length > 0) {
+      const settled = await Promise.allSettled(peerNodes.map((peer) =>
+        this.runtime.nodeCapabilities.dispatch(
           peer.nodeId,
           'fleet-supervisor',
           'request',
           { method: 'GET', path, body: { limit } },
-          { timeoutMs: 15000 }
-        );
-        if (res?.response?.status === 200 && res.response.body?.transcript) {
-          return res.response.body.transcript;
+          { timeoutMs: 6_000 }
+        )
+      ));
+      for (const entry of settled) {
+        if (entry.status === 'fulfilled' && entry.value?.response?.status === 200 && entry.value.response.body?.transcript) {
+          return entry.value.response.body.transcript;
         }
-      } catch { /* try next peer */ }
+      }
+    }
+    const snap = (this.state.snapshot?.threads ?? []).find((t) => t?.key === cleanKey);
+    if (snap) {
+      const conv = Array.isArray(snap.meta?.conversation) ? snap.meta.conversation : [];
+      const messages = conv.slice(-Math.min(60, Math.max(1, Number(limit) || 20)));
+      if (messages.length === 0) {
+        if (snap.lastUserText) messages.push({ role: 'user', text: snap.lastUserText, at: snap.lastUserAt ?? snap.lastActivityAt ?? null });
+        if (snap.lastAgentText) messages.push({ role: 'assistant', text: snap.lastAgentText, at: snap.lastAgentAt ?? snap.lastActivityAt ?? null });
+      }
+      return {
+        key: snap.key,
+        kind: snap.kind ?? null,
+        title: snap.title ?? null,
+        workspace: snap.workspace ?? null,
+        repo: snap.repo ?? null,
+        prRefs: snap.prRefs ?? [],
+        status: snap.agentStatus ?? snap.state ?? null,
+        messageCount: messages.length,
+        messages,
+        source: 'snapshot-fallback',
+        partial: true,
+        warning: 'Live transcript timed out; returned latest fleet snapshot.'
+      };
     }
     throw new Error(`No session found with key "${cleanKey.slice(0, 120)}".`);
   }
@@ -2139,26 +2165,40 @@ export class RemoteFleetSupervisor {
         }
       } catch { /* pre-upgrade worker or read outage: use the regular route */ }
     }
+    let primaryTimedOut = false;
     try {
-      return (await (hasQuery ? this.request('GET', reqPath, queryBody) : this.request('GET', reqPath))).thread ?? null;
+      return (await (hasQuery
+        ? this.request('GET', reqPath, queryBody, { timeoutMs: 10_000 })
+        : this.request('GET', reqPath, null, { timeoutMs: 10_000 }))).thread ?? null;
     } catch (error) {
-      if (error.status !== 404) throw error;
+      if (error.status !== 404 && !error.timedOut && error.reached !== false) throw error;
+      primaryTimedOut = Boolean(error.timedOut || error.reached === false);
     }
     const peerNodes = (this.runtime?.nodeCapabilities?.list?.('fleet-supervisor') ?? [])
-      .filter((n) => n?.nodeId && n.nodeId !== this.nodeId && typeof this.runtime?.nodeCapabilities?.dispatch === 'function');
-    for (const peer of peerNodes.slice(0, 4)) {
-      try {
-        const res = await this.runtime.nodeCapabilities.dispatch(
+      .filter((n) => n?.nodeId && n.nodeId !== this.nodeId && typeof this.runtime?.nodeCapabilities?.dispatch === 'function')
+      .slice(0, 4);
+    if (peerNodes.length > 0) {
+      const settled = await Promise.allSettled(peerNodes.map((peer) =>
+        this.runtime.nodeCapabilities.dispatch(
           peer.nodeId,
           'fleet-supervisor',
           'request',
           { method: 'GET', path: reqPath, lightweight: true, ...(hasQuery ? { body: queryBody } : {}) },
-          { timeoutMs: 15000 }
-        );
-        if (res?.response?.status === 200 && res.response.body?.thread) {
-          return res.response.body.thread;
+          { timeoutMs: 6_000 }
+        )
+      ));
+      for (const entry of settled) {
+        if (entry.status === 'fulfilled' && entry.value?.response?.status === 200 && entry.value.response.body?.thread) {
+          return entry.value.response.body.thread;
         }
-      } catch { /* try next peer */ }
+      }
+    }
+    if (primaryTimedOut) {
+      const snap = (this.state.snapshot?.threads ?? []).find((t) => t?.key === threadKey);
+      if (snap) {
+        const questions = (this.state.questions ?? []).filter((q) => q.threadKey === threadKey || q.threadKeys?.includes(threadKey));
+        return { ...snap, questions, scannedAt: this.state.snapshot?.at ?? null, partial: true, warning: 'Live thread read timed out; returned latest fleet snapshot.' };
+      }
     }
     return null;
   }
@@ -2205,7 +2245,7 @@ export class RemoteFleetSupervisor {
     return this.request('GET', '/fleet/api/sessions/lifecycle', input);
   }
   async auditOpenPrs(input = {}) {
-    return this.request('GET', '/fleet/api/prs/audit', input);
+    return this.request('GET', '/fleet/api/prs/audit', input, { timeoutMs: input?.refresh ? 20_000 : 10_000 });
   }
   async setSessionLifecycleTag(key, tag, { note = null } = {}) {
     return (await this.request('POST', '/fleet/api/sessions/tag', { key, tag, note })).tag ?? null;

@@ -2212,16 +2212,17 @@ export function createFleetRoute({ supervisor, pendingActions, dataDir, actAnswe
             convOptions.before = rawBefore.trim().slice(0, 128);
           }
           const hasConvOpts = Object.keys(convOptions).length > 0;
+          const isAsyncThreadDetail = supervisor.threadDetail?.constructor?.name === "AsyncFunction";
           const initialThread = await (hasConvOpts
             ? supervisor.threadDetail(threadKey, convOptions)
             : supervisor.threadDetail(threadKey));
           if (!initialThread) return fail(404, "No thread with that key in the last scan.");
-          const conversation = await (hasConvOpts
-            ? supervisor.threadConversation?.(threadKey, convOptions)
-            : supervisor.threadConversation?.(threadKey));
+          const conversation = initialThread.conversation?.messages?.length && isAsyncThreadDetail
+            ? initialThread.conversation
+            : await (supervisor.threadConversation?.(threadKey, { ...convOptions, timeoutMs: 8_000 }));
           // Live Paseo reads may update knownThreads (e.g. idle -> running or a new reply);
-          // re-read threadDetail only for Paseo so coding:* progressive loads avoid double scans.
-          const thread = initialThread.kind === "paseo"
+          // re-read threadDetail only when local/sync so remote relays avoid double round-trips.
+          const thread = initialThread.kind === "paseo" && !isAsyncThreadDetail
             ? (await (hasConvOpts
                 ? supervisor.threadDetail(threadKey, convOptions)
                 : supervisor.threadDetail(threadKey))) ?? initialThread
