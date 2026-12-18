@@ -617,7 +617,7 @@ export class RemoteFleetSupervisor {
     if (count <= 1) this.pendingOutreachDecisions.delete(id);
     else this.pendingOutreachDecisions.set(id, count - 1);
   }
-  async request(method, path, body, { actor = null, actorVia = null, timeoutMs = null } = {}) {
+  async request(method, path, body, { actor = null, actorVia = null, timeoutMs = null, allowFailover = true } = {}) {
     const sequence = ++this.requestSequence;
     const pollStartedAt = Date.now();
     let reached = false;
@@ -648,7 +648,7 @@ export class RemoteFleetSupervisor {
         const primaryOffline = /selected node is not connected|no poll in|not connected/i.test(primaryMsg);
         // Pool credentials and paginated session inventories belong to one
         // computer. A healthy peer is not evidence about the selected host.
-        const failoverSafe = primaryOffline && !hostInventory && (
+        const failoverSafe = allowFailover && primaryOffline && !hostInventory && (
           method === 'GET'
           || path === '/fleet/api/send'
           || path === '/fleet/api/sessions/start'
@@ -1201,13 +1201,14 @@ export class RemoteFleetSupervisor {
     };
     let primaryRes = null;
     let primaryError = null;
+    const allowPrimaryFailover = peerNodes.length === 0;
     const primaryPromise = (async () => {
       try {
-        primaryRes = await this.request('GET', '/fleet/api/search', fetchOptions, { timeoutMs });
+        primaryRes = await this.request('GET', '/fleet/api/search', fetchOptions, { timeoutMs, allowFailover: allowPrimaryFailover });
         coverage.nodesSucceeded.push(this.nodeId ?? 'primary');
       } catch (error) {
         if (error.unsupportedRoute || error.status === 404) {
-          if (!this.questionsAuthoritative) await this.request('GET', '/fleet/api/state').catch(() => {});
+          if (!this.questionsAuthoritative) await this.request('GET', '/fleet/api/state', null, { allowFailover: allowPrimaryFailover }).catch(() => {});
           if (this.questionsAuthoritative) this.state.lastError = null;
           primaryRes = searchFleet(this.getState(), { natural: true, ...fetchOptions });
           coverage.nodesSucceeded.push(this.nodeId ?? 'primary');

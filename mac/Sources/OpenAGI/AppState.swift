@@ -279,7 +279,7 @@ final class AppState: ObservableObject {
       // healthy is the worst state this surface can be in. Under the poll
       // interval, so a wedge shows up on the next tick; local /health answers
       // in ~0.3s, so the headroom is ~13x.
-      let h: HealthResponse = try await get("/health", timeout: 6)
+      let h: HealthResponse = try await get("/health", timeout: 4)
       guard h.ok == true else { throw URLError(.badServerResponse) }
       let recoveredFromOutage = consecutiveFailures > 0
       let nextStatus = computeStatus(h)
@@ -383,19 +383,14 @@ final class AppState: ObservableObject {
       // also holds this off — otherwise the poller would kill their booting
       // daemon 15s in, every time.
       let now = Date()
-      let controller = DaemonController.shared
-      if Self.shouldAutoRestart(
-        consecutiveFailures: consecutiveFailures,
-        processRunning: controller.isManagedProcessRunning,
-        timeSinceLastRestart: now.timeIntervalSince(controller.lastRestartAt),
-        timeSinceLastSpawn: now.timeIntervalSince(controller.lastSpawnAt),
-        backoffCount: autoRestartBackoffCount
-      ) {
+      if consecutiveFailures >= 3,
+         Self.shouldAutoRestart(
+           consecutiveFailures: consecutiveFailures, processRunning: DaemonController.shared.isManagedProcessRunning,
+           timeSinceLastRestart: now.timeIntervalSince(DaemonController.shared.lastRestartAt),
+           timeSinceLastSpawn: now.timeIntervalSince(DaemonController.shared.lastSpawnAt), backoffCount: autoRestartBackoffCount
+         ) {
         NSLog("OpenAGI: daemon /health failing — auto-restarting")
-        // force: failed health polls are enough evidence to replace a bundled
-        // daemon this app no longer has a Process handle for. DaemonController
-        // still refuses to terminate externally managed listeners.
-        if controller.restart(force: true) {
+        if DaemonController.shared.restart(force: true) {
           autoRestartBackoffCount += 1
         }
       }

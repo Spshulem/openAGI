@@ -2073,6 +2073,14 @@ export function deriveGoalContract(
   const anchoredGoal = clampText(rawAnchoredGoal, 360);
   const goalDigest = shortHash(rawAnchoredGoal);
   const activeAcceptance = formatAcceptanceCriteria(activeGoal);
+  const enrichingGenericGoal = Boolean(
+    existingContract
+    && !replacementTurn
+    && !activeGoal?.goal
+    && previousGoal
+    && isGenericDirectiveGoal(previousGoal)
+    && (goalSource === "pr_story" || goalSource === "pr_title" || goalSource === "indexed_jtbd" || goalSource === "session_title")
+  );
 
   const combinedIntent = [
     rawAnchoredGoal,
@@ -2106,10 +2114,13 @@ export function deriveGoalContract(
     && existingContract
     && (activeAcceptance || null) !== (existingContract.acceptanceCriteria ?? null)
   );
-  const goalChanged = Boolean(
-    (existingContract?.goalDigest
+  const goalDigestChanged = Boolean(
+    existingContract?.goalDigest
       ? existingContract.goalDigest !== goalDigest
-      : (existingContract?.goal && anchoredGoal && existingContract.goal !== anchoredGoal))
+      : (existingContract?.goal && anchoredGoal && existingContract.goal !== anchoredGoal)
+  );
+  const goalChanged = Boolean(
+    (goalDigestChanged && !enrichingGenericGoal)
     || (activeGoal?.goalUpdatedAt && existingContract?.goalUpdatedAt && activeGoal.goalUpdatedAt !== existingContract.goalUpdatedAt)
     || acceptanceChanged
     || Boolean(existingContract && replacementTurn && replacementIsNew)

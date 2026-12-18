@@ -227,3 +227,72 @@ test("Step 5: searchThreads does not block on inline reindex when warm, searchFl
   assert.deepEqual(partialRes.searchCoverage.nodesSucceeded, ["node-mac"]);
   assert.equal(partialRes.results[0].key, "paseo:mac.sales");
 });
+
+test("Codex P1: enriching a generic directive goal with PR story preserves owner restrictions", () => {
+  const thread = {
+    key: "paseo:srv_1.sess_stop",
+    title: "finish work",
+    workspace: "bb-website",
+    lastUserText: "Stop working on this until I say otherwise",
+    meta: {
+      initialOwnerPrompt: "finish work",
+      conversation: [
+        { role: "user", text: "finish work", at: "2026-12-18T10:00:00Z" },
+        { role: "user", text: "Stop working on this until I say otherwise", at: "2026-12-18T10:05:00Z" }
+      ]
+    }
+  };
+  const initialContract = deriveGoalContract(thread, { now: Date.parse("2026-12-18T10:06:00Z") });
+  assert.equal(initialContract.goalSource, "generic_directive");
+  assert.equal(initialContract.ownerStoppedContinuation, true);
+  assert.equal(initialContract.autoContinue, false);
+
+  const enrichedContract = deriveGoalContract(thread, {
+    existingContract: initialContract,
+    pr: {
+      ref: "buildbetter-app/bb-website#273",
+      title: "Analytics: PostHog on bbrecorder.com, conversion events",
+      body: "Track conversion events across bbrecorder.com signup flows in PostHog so marketing attribution is accurate."
+    },
+    now: Date.parse("2026-12-18T10:10:00Z")
+  });
+  assert.equal(enrichedContract.goalSource, "pr_story");
+  assert.match(enrichedContract.goal, /Track conversion events across bbrecorder\.com/);
+  assert.equal(enrichedContract.ownerStoppedContinuation, true, "enrichment must preserve owner stop hold");
+  assert.equal(enrichedContract.autoContinue, false, "enrichment must not re-enable autoContinue");
+});
+
+test("Codex P2: searchThreads bypasses implicit failover on primary so disconnected primary is reported in coverage", async (t) => {
+  const remoteDir = tempDir(t, "openagi-remote-disconnected-");
+  const runtime = {
+    events: { emit() {} },
+    nodeCapabilities: {
+      list: (cap) => (cap === "fleet-supervisor" ? [{ nodeId: "node-bb3" }, { nodeId: "node-mac" }] : []),
+      async dispatch(nodeId, _cap, _op, payload) {
+        if (nodeId === "node-bb3") {
+          throw new Error("selected node is not connected");
+        }
+        if (nodeId === "node-mac" && payload.path === "/fleet/api/search") {
+          return {
+            response: {
+              status: 200,
+              body: {
+                query: payload.body?.query,
+                results: [{ key: "paseo:mac.sales", title: "Latest Spencer sales video", state: "idle", snippet: "Rendered Spencer voice cut." }],
+                total: 1
+              }
+            }
+          };
+        }
+        return { response: { status: 200, body: {} }, state: { mode: "auto", questions: [], actions: [], snapshot: { threads: [] } } };
+      }
+    }
+  };
+  const remote = new RemoteFleetSupervisor({ runtime, nodeId: "node-bb3", dataDir: remoteDir });
+  const res = await remote.searchThreads({ query: "latest sales video" });
+  assert.deepEqual(res.searchCoverage.nodesSucceeded, ["node-mac"]);
+  assert.deepEqual(res.searchCoverage.nodesFailed, ["node-bb3"]);
+  assert.equal(res.partial, true);
+  assert.match(res.warning, /node-bb3/);
+  assert.equal(res.results[0].key, "paseo:mac.sales");
+});
