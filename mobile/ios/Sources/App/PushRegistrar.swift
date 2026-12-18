@@ -156,6 +156,20 @@ final class PushRegistrar {
 
     // Nonisolated, so each Activity is fetched and ended in one isolation
     // domain and never sent across. nil ends every one.
+    // "OpenAGI Live": the owner's own switch for the Supervisor Live
+    // Activity, on top of iOS's Live Activities setting. Off registers this
+    // phone with the hub as alerts-only and ends what is on screen now.
+    nonisolated static let liveActivityKey = "supervisor.liveActivity"
+    nonisolated static var liveActivityEnabled: Bool {
+        UserDefaults.standard.object(forKey: liveActivityKey) as? Bool ?? true
+    }
+
+    func setLiveActivity(_ on: Bool) async {
+        UserDefaults.standard.set(on, forKey: Self.liveActivityKey)
+        if !on { await Self.endActivities(ids: nil) }
+        await sync()
+    }
+
     nonisolated private static func endActivities(ids: Set<String>?) async {
         for activity in Activity<SupervisorActivityAttributes>.activities where ids?.contains(activity.id) ?? true {
             await activity.end(nil, dismissalPolicy: .immediate)
@@ -272,7 +286,7 @@ final class PushRegistrar {
         let oldActivityIDs = Set(current.retiringActivityIDs ?? [])
         // A failure here is retried on the next sync with the same pass.
         guard let result = try? await client.registerPush(pass: current.pass, key: key.base64URLEncodedString(),
-                                                         env: Self.env, activities: startToken != nil, alerts: alerts),
+                                                         env: Self.env, activities: startToken != nil && Self.liveActivityEnabled, alerts: alerts),
               stillCurrent()
         else { return }
 

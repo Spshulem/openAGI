@@ -73,7 +73,8 @@ const sinceMs = (row) => (row.since ? Date.parse(row.since) : -Infinity);
 /// Counts are disjoint session counts, not a count of questions.
 export function buildActivity(state, now = new Date()) {
   const threads = Array.isArray(state?.snapshot?.threads) ? state.snapshot.threads : [];
-  const counts = { you: 0, working: 0, waiting: 0, blocked: 0 };
+  // `ci`: of the waiting sessions, those waiting on CI (not a fifth group).
+  const counts = { you: 0, working: 0, waiting: 0, blocked: 0, ci: 0 };
   const rows = [];
   const seen = new Set();
   for (const thread of threads) {
@@ -83,6 +84,7 @@ export function buildActivity(state, now = new Date()) {
     if (!key || seen.has(key)) continue;
     seen.add(key);
     counts[group] += 1;
+    if (group === "waiting" && (thread.state === "waiting-ci" || thread.pr?.ci?.state === "pending")) counts.ci += 1;
     const title = (typeof thread.title === "string" ? thread.title.trim() : "") || key || "Untitled";
     const reason = thread.watch.waitingOn || (group === "blocked" ? thread.reason || thread.blockers?.[0] : null);
     const waitingOn = typeof reason === "string" ? reason.trim() : "";
@@ -207,7 +209,7 @@ export function buildApproval(action, { previews = "private" } = {}) {
 // The delivery timestamp alone never causes another push.
 const contentHash = (activity) =>
   crypto.createHash("sha256").update(JSON.stringify({ counts: activity.counts, rows: activity.rows, observedAt: activity.observedAt, partial: activity.partial })).digest("hex");
-const activeCount = (activity) => Object.values(activity.counts).reduce((sum, count) => sum + count, 0);
+const activeCount = (activity) => GROUPS.reduce((sum, group) => sum + (activity.counts[group] ?? 0), 0);
 
 export class MobilePush {
   constructor({

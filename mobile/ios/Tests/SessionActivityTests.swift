@@ -10,6 +10,28 @@ final class SessionActivityTests: XCTestCase {
         XCTAssertEqual(activity.countsLine, "1 needs you · 2 working · 1 waiting")
     }
 
+    // Spencer: the Live Activity should say how many things are in CI.
+    func testSessionsWaitingOnCIAreNamedApartFromOtherWaitingSessions() throws {
+        let activity = try JSONDecoder().decode(SupervisorActivityPlaintext.self,
+            from: Data(#"{"counts":{"you":1,"working":2,"waiting":3,"blocked":0,"ci":2}}"#.utf8))
+        XCTAssertEqual(activity.counts.ci, 2)
+        XCTAssertEqual(activity.countsLine, "1 needs you · 2 working · 2 in CI · 1 waiting")
+        let allCI = try JSONDecoder().decode(SupervisorActivityPlaintext.self,
+            from: Data(#"{"counts":{"waiting":1,"ci":5}}"#.utf8))
+        XCTAssertEqual(allCI.counts.ci, 1, "never more in CI than waiting")
+        XCTAssertEqual(allCI.countsLine, "1 in CI")
+    }
+
+    func testTheOpenAGILiveSwitchDefaultsOnAndIsRemembered() {
+        let key = PushRegistrar.liveActivityKey
+        let saved = UserDefaults.standard.object(forKey: key)
+        defer { if let saved { UserDefaults.standard.set(saved, forKey: key) } else { UserDefaults.standard.removeObject(forKey: key) } }
+        UserDefaults.standard.removeObject(forKey: key)
+        XCTAssertTrue(PushRegistrar.liveActivityEnabled, "on until the owner turns it off")
+        UserDefaults.standard.set(false, forKey: key)
+        XCTAssertFalse(PushRegistrar.liveActivityEnabled)
+    }
+
     func testBlockedCountsAndFreshnessUseScanInsteadOfDelivery() throws {
         let activity = try JSONDecoder().decode(SupervisorActivityPlaintext.self, from: Data(#"""
             {"at":"2026-10-28T12:00:00Z","observedAt":"2026-10-28T10:00:00Z",
