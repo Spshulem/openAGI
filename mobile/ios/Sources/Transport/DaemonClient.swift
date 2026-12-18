@@ -131,6 +131,59 @@ public struct PushRegistrationResult: Decodable, Sendable, Equatable {
     }
 }
 
+public struct PushRegistrationStatus: Decodable, Sendable, Equatable {
+    public var registered: Bool
+    public var updatedAt: Date?
+    public var alerts: Bool
+    public var questions: Bool
+    public var approvals: Bool
+    public var outcomes: Bool
+    public var activities: Bool
+    public var previews: String
+    public var renew: Bool
+    public var noLiveActivity: Bool
+    public var activityRunning: Bool
+
+    public init(registered: Bool = false, updatedAt: Date? = nil, alerts: Bool = false, questions: Bool = false,
+                approvals: Bool = false, outcomes: Bool = false, activities: Bool = false,
+                previews: String = "private", renew: Bool = false,
+                noLiveActivity: Bool = false, activityRunning: Bool = false) {
+        self.registered = registered
+        self.updatedAt = updatedAt
+        self.alerts = alerts
+        self.questions = questions
+        self.approvals = approvals
+        self.outcomes = outcomes
+        self.activities = activities
+        self.previews = previews
+        self.renew = renew
+        self.noLiveActivity = noLiveActivity
+        self.activityRunning = activityRunning
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case registered, updatedAt, alerts, questions, approvals, outcomes, activities, previews,
+             renew, noLiveActivity, activityRunning
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.init(
+            registered: (try? c.decodeIfPresent(Bool.self, forKey: .registered)) ?? false,
+            updatedAt: (try? c.decodeIfPresent(Date.self, forKey: .updatedAt)) ?? nil,
+            alerts: (try? c.decodeIfPresent(Bool.self, forKey: .alerts)) ?? false,
+            questions: (try? c.decodeIfPresent(Bool.self, forKey: .questions)) ?? true,
+            approvals: (try? c.decodeIfPresent(Bool.self, forKey: .approvals)) ?? false,
+            outcomes: (try? c.decodeIfPresent(Bool.self, forKey: .outcomes)) ?? false,
+            activities: (try? c.decodeIfPresent(Bool.self, forKey: .activities)) ?? false,
+            previews: (try? c.decodeIfPresent(String.self, forKey: .previews)) ?? "private",
+            renew: (try? c.decodeIfPresent(Bool.self, forKey: .renew)) ?? false,
+            noLiveActivity: (try? c.decodeIfPresent(Bool.self, forKey: .noLiveActivity)) ?? false,
+            activityRunning: (try? c.decodeIfPresent(Bool.self, forKey: .activityRunning)) ?? false
+        )
+    }
+}
+
 public actor DaemonClient {
     public static let sseReadIdleTimeoutSeconds: TimeInterval = 60
     public static let sseResourceTimeoutSeconds: TimeInterval = 86_400
@@ -1475,10 +1528,11 @@ public actor DaemonClient {
     // catch-up); an older daemon ignores both.
     // Keys sorted so a test can assert the body byte for byte.
     public func registerPush(pass: String, key: String, env: String, activities: Bool,
-                             alerts: Bool) async throws -> PushRegistrationResult {
+                             alerts: Bool, questions: Bool = true, approvals: Bool = true, outcomes: Bool = true,
+                             previews: String = "private") async throws -> PushRegistrationResult {
         var request = try authorizedRequest(path: "/mobile/push", method: "POST")
-        let body: [String: Any] = ["pass": pass, "key": key, "env": env, "activities": activities, "alerts": alerts,
-                                   "approvals": true, "outcomes": true]
+        let body: [String: Any] = ["pass": pass, "key": key, "env": env, "activities": activities, "alerts": alerts, "questions": questions,
+                                   "approvals": approvals, "outcomes": outcomes, "previews": previews]
         request.httpBody = try JSONSerialization.data(withJSONObject: body, options: [.sortedKeys])
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         let (data, _) = try await perform(request)
@@ -1489,6 +1543,12 @@ public actor DaemonClient {
     public func unregisterPush() async throws {
         let request = try authorizedRequest(path: "/mobile/push", method: "DELETE")
         _ = try await perform(request)
+    }
+
+    public func pushRegistrationStatus() async throws -> PushRegistrationStatus {
+        let request = try authorizedRequest(path: "/mobile/push/status", method: "GET")
+        let (data, _) = try await perform(request)
+        return try Self.decodeJSON(PushRegistrationStatus.self, from: data)
     }
 
     // `GET /events` -- the long-lived broadcast connection (mobile/PROTOCOL.md

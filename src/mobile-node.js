@@ -61,6 +61,7 @@ const EXACT = new Set([
   // The phone's own push registration (relay pass + envelope key).
   "POST /mobile/push",
   "DELETE /mobile/push",
+  "GET /mobile/push/status",
   "GET /tasks",
   "POST /tasks",
   "GET /tasks/clarifications",

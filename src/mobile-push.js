@@ -423,7 +423,7 @@ export class MobilePush {
     const notified = this.store.get(registration.nodeId).notified.filter((id) => open.has(id));
     this.store.setNotified(registration.nodeId, notified);
     // Permission affects delivery, not the history of questions that closed.
-    if (registration.alerts === false) {
+    if (registration.alerts === false || registration.questions === false) {
       return { stop: false, backlog: false };
     }
     // A question back from the owner's Later (snoozedAt) simply reappears: the

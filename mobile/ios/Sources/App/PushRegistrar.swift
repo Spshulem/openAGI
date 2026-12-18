@@ -54,6 +54,23 @@ final class PushRegistrar {
         static let startToken = "push.startToken"
     }
 
+    static let alertsEnabledKey = "notifications.alertsEnabled"
+    static let approvalsEnabledKey = "notifications.approvalsEnabled"
+    static let outcomesEnabledKey = "notifications.outcomesEnabled"
+    static let activitiesEnabledKey = "notifications.activitiesEnabled"
+    static let previewsKey = "notifications.previews"
+
+    static func preferences(defaults: UserDefaults = .standard) -> (alerts: Bool, approvals: Bool, outcomes: Bool, activities: Bool, previews: String) {
+        let previews = defaults.string(forKey: previewsKey) == "full" ? "full" : "private"
+        return (
+            defaults.object(forKey: alertsEnabledKey) as? Bool ?? true,
+            defaults.object(forKey: approvalsEnabledKey) as? Bool ?? true,
+            defaults.object(forKey: outcomesEnabledKey) as? Bool ?? true,
+            defaults.object(forKey: activitiesEnabledKey) as? Bool ?? true,
+            previews
+        )
+    }
+
     enum Step: Equatable {
         case idle
         // Get a new pass, then retire `replacing` (best effort) and post.
@@ -216,7 +233,8 @@ final class PushRegistrar {
         let deviceToken = defaults.string(forKey: Keys.deviceToken)
         // Live Activities switched off in Settings: register as alerts-only
         // rather than hand the relay a token that can start nothing.
-        let startToken = ActivityAuthorizationInfo().areActivitiesEnabled ? defaults.string(forKey: Keys.startToken) : nil
+        let preferences = Self.preferences(defaults: defaults)
+        let startToken = preferences.activities && ActivityAuthorizationInfo().areActivitiesEnabled ? defaults.string(forKey: Keys.startToken) : nil
         let relay = PushRelayClient(session: session)
         let signature = deviceToken.map {
             Self.signature(deviceToken: $0, startToken: startToken, env: Self.env, relay: relay.base)
@@ -257,7 +275,10 @@ final class PushRegistrar {
             minted = true
         }
 
-        // Re-read every sync: turning notifications on later flips it.
+        // Re-read every sync: turning notification settings on later flips them.
+        // `alerts` is the OS-level delivery permission. `questions` is the
+        // independent Needs You preference; approvals and verified outcomes
+        // must remain deliverable when only Needs You is muted.
         let alerts = Self.alertsAllowed(await authorizationStatus())
         guard stillCurrent(), let key = try? PushKeyStore.loadOrCreate() else { return }
         let client = DaemonClient(server: credentials.server, nodeID: credentials.nodeID, token: credentials.token, session: session)
@@ -272,7 +293,10 @@ final class PushRegistrar {
         let oldActivityIDs = Set(current.retiringActivityIDs ?? [])
         // A failure here is retried on the next sync with the same pass.
         guard let result = try? await client.registerPush(pass: current.pass, key: key.base64URLEncodedString(),
-                                                         env: Self.env, activities: startToken != nil, alerts: alerts),
+                                                         env: Self.env, activities: startToken != nil, alerts: alerts,
+                                                         questions: preferences.alerts,
+                                                         approvals: preferences.approvals, outcomes: preferences.outcomes,
+                                                         previews: preferences.previews),
               stillCurrent()
         else { return }
 
