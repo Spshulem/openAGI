@@ -58,7 +58,7 @@ export class OutreachStore {
     };
     this.items.set(item.id, item);
     this.snapshot();
-    this.runtime?.events?.emit?.("outreach", item);
+    this._emit("outreach", item);
     return item;
   }
 
@@ -101,7 +101,7 @@ export class OutreachStore {
     i.error = error;
     i.resolvedAt = nowIso();
     this.snapshot();
-    this.runtime?.events?.emit?.("outreach-resolved", i);
+    this._emit("outreach-resolved", i);
     return i;
   }
 
@@ -118,7 +118,7 @@ export class OutreachStore {
     i.seq = this.nextSeq++;
     i.refreshedAt = nowIso();
     this.snapshot();
-    this.runtime?.events?.emit?.("outreach", i);
+    this._emit("outreach", i);
     return i;
   }
 
@@ -146,7 +146,7 @@ export class OutreachStore {
     for (const key of changed) i[key] = next[key];
     i.seq = this.nextSeq++;
     this.snapshot();
-    this.runtime?.events?.emit?.("outreach-updated", i);
+    this._emit("outreach-updated", i);
     return i;
   }
 
@@ -190,6 +190,48 @@ export class OutreachStore {
       return;
     }
     this._writeSnapshot();
+    this._emitHeldEvents();
+  }
+
+  // The event for a change (outreach, outreach-updated, outreach-resolved),
+  // which the hosted interface sends straight on to the Mac. Outside a hold
+  // it goes out at once, after the change's write, as it always has. While
+  // held, and while events a failed write kept back are still waiting, it is
+  // queued with a copy of the item as it is now (the payload a per-change
+  // write would have sent) and goes out after the next write that succeeds,
+  // in the order the changes were made: nobody hears of an item the disk
+  // does not have yet.
+  // A write that fails keeps them queued; they go out after a later write
+  // succeeds, never before.
+  _emit(name, item) {
+    const events = this.runtime?.events;
+    if (typeof events?.emit !== "function") return;
+    if (this._holdDepth > 0 || this._heldEvents?.length) {
+      let payload = item;
+      try { payload = structuredClone(item); } catch { /* not cloneable: the item itself */ }
+      (this._heldEvents ??= []).push({ events, name, payload });
+      return;
+    }
+    events.emit(name, item);
+  }
+
+  // After a write that succeeded: every event queued until now is for a
+  // change that write put on disk. One that a listener's own change queues
+  // meanwhile waits for the write after. A listener that throws is logged and
+  // the rest still go out: this runs from a tick, a send or a release, none
+  // of which made the change.
+  _emitHeldEvents() {
+    if (!this._heldEvents?.length) return;
+    this._heldEventsWritten = this._heldEvents.length;
+    while (this._heldEventsWritten > 0 && this._heldEvents.length) {
+      this._heldEventsWritten -= 1;
+      const { events, name, payload } = this._heldEvents.shift();
+      try {
+        events.emit(name, payload);
+      } catch (error) {
+        try { console.warn(JSON.stringify({ event: "outreach.event_failed", name, error: String(error?.message ?? error).slice(0, 300) })); } catch { /* logging only */ }
+      }
+    }
   }
 
   // A scan notifies dozens of questions without waiting on anything in
@@ -201,8 +243,10 @@ export class OutreachStore {
   // between awaits of settled promises. It is also written when the last
   // hold is released, by flushHeldWrites() (FleetSupervisor calls it before
   // a send, and before every held write of state.json), and at process exit
-  // (held-writes.js). A hold may span awaits. Every caller's change waits
-  // while the store is held, not only the scan's.
+  // (held-writes.js). The events of held changes go out after that write
+  // (_emit). A hold may span awaits. Every caller's change waits while the
+  // store is held, not only the scan's: a route that changes an item and
+  // replies in the same run of code replies before the write.
   // Returns release(); calling it again does nothing.
   holdWrites() {
     this._holdDepth = (this._holdDepth ?? 0) + 1;
@@ -227,19 +271,27 @@ export class OutreachStore {
   }
 
   // A held write that fails is not thrown at whoever runs next (a tick, a
-  // send, the release): its error is kept in lastWriteError, logged once
-  // (outreach.write_failed), and the changes stay pending for the next write.
+  // send, the release): its error is kept in lastWriteError, logged
+  // (outreach.write_failed) once until a write succeeds again, however many
+  // attempts fail the same way, and the changes and their events stay
+  // pending for the next write.
   _writeHeld() {
     if (!this._dirty) return;
     try {
       this._writeSnapshot();
     } catch (error) {
       this.lastWriteError = error?.message ?? String(error);
-      if (this._loggedWriteError !== this.lastWriteError) {
-        this._loggedWriteError = this.lastWriteError;
-        try { console.warn(JSON.stringify({ event: "outreach.write_failed", error: String(this.lastWriteError).slice(0, 300) })); } catch { /* logging only */ }
+      // An open error names the temporary file, whose name carries the pid
+      // and the time of each attempt: compare the code, or the message
+      // without that part.
+      const key = error?.code ?? String(this.lastWriteError).replace(/\.\d+\.\d+\.tmp\b/g, ".tmp");
+      if (this._loggedWriteError !== key) {
+        this._loggedWriteError = key;
+        try { console.warn(JSON.stringify({ event: "outreach.write_failed", ...(error?.code ? { code: error.code } : {}), error: String(this.lastWriteError).slice(0, 300) })); } catch { /* logging only */ }
       }
+      return;
     }
+    this._emitHeldEvents();
   }
 
   _writeSnapshot() {

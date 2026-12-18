@@ -5,6 +5,7 @@ import os from "node:os";
 import path from "node:path";
 
 import { spawnSync } from "node:child_process";
+import { EventEmitter } from "node:events";
 import { fileURLToPath } from "node:url";
 
 import { DEFAULTS, resolveFleetConfig } from "../src/fleet/contracts.js";
@@ -168,6 +169,181 @@ test("a held OutreachStore writes its snapshot once per run of code, and logs a 
   assert.deepEqual([...new OutreachStore({ dir }).items.values()], [...outreach.items.values()]);
 });
 
+// Outreach events, each with whether its item was on disk when it went out:
+// the item (same id, a seq at least the event's) in the file, and the file's
+// nextSeq past the event's seq, so a restart cannot hand that seq out again.
+function watchOutreachEvents(outreach) {
+  const events = new EventEmitter();
+  const seen = [];
+  const file = path.join(outreach.dir, "snapshot.json");
+  for (const name of ["outreach", "outreach-updated", "outreach-resolved"]) {
+    events.on(name, (item) => {
+      let onDisk = false;
+      try {
+        const saved = JSON.parse(fs.readFileSync(file, "utf8"));
+        const stored = saved.items.find((entry) => entry.id === item.id);
+        onDisk = Boolean(stored) && stored.seq >= item.seq && saved.nextSeq > item.seq;
+      } catch { /* no file yet */ }
+      seen.push({ name, id: item.id, seq: item.seq, title: item.title, status: item.status, delivery: item.delivery?.status ?? null, onDisk });
+    });
+  }
+  outreach.bindRuntime({ events });
+  return seen;
+}
+
+// The same changes, held or not.
+function outreachChanges(outreach) {
+  const q1 = outreach.append({ type: "fleet-question", sourceRef: { kind: "fleet", id: "q1" }, title: "Question 1" });
+  const q2 = outreach.append({ type: "fleet-question", sourceRef: { kind: "fleet", id: "q2" }, title: "Question 2" });
+  outreach.recordDelivery(q1.id, { status: "blocked", reason: "push-off", at: new Date(NOW) });
+  outreach.update(q1.id, { title: "Question 1, reworded" });
+  outreach.resolve(q2.id, "resolved", { status: "dismissed" });
+  outreach.reopen(q2.id);
+  outreach.resolve(q1.id, { action: "do", by: "user" });
+  return [q1, q2];
+}
+const withoutIds = (seen) => seen.map(({ id, ...rest }) => rest);
+
+test("a held OutreachStore sends an item's event only once the item is on disk, in the order and with the payload the change had", async (t) => {
+  const renames = countRenames(t);
+  const plain = new OutreachStore({ dir: tempDir(t, "openagi-outreach-events-plain-") });
+  const plainSeen = watchOutreachEvents(plain);
+  outreachChanges(plain);
+
+  const outreach = new OutreachStore({ dir: tempDir(t, "openagi-outreach-events-") });
+  const seen = watchOutreachEvents(outreach);
+  const release = outreach.holdWrites();
+  t.after(release);
+  const [q1] = outreachChanges(outreach);
+  await null;
+  assert.equal(renames.get(path.join(outreach.dir, "snapshot.json")), 0);
+  assert.deepEqual(seen, [], "no event before the write");
+  await turn();
+  assert.equal(renames.get(path.join(outreach.dir, "snapshot.json")), 1);
+  assert.equal(seen.length, 6);
+  assert.ok(seen.every((event) => event.onDisk), "every event's item was on disk when it went out");
+  // The events the per-change writes sent, in the same order, each with the
+  // item as it was at its change (the first still has the first title).
+  assert.deepEqual(withoutIds(seen), withoutIds(plainSeen));
+  assert.deepEqual(seen.map((event) => [event.name, event.seq]), [["outreach", 1], ["outreach", 2], ["outreach-updated", 3], ["outreach-resolved", 2], ["outreach", 4], ["outreach-resolved", 3]]);
+  assert.equal(seen[0].title, "Question 1");
+
+  // A flush (before a send) sends them too, after its write.
+  outreach.markNudged([q1.id], { now: new Date(NOW) });
+  outreach.append({ type: "fleet-question", sourceRef: { kind: "fleet", id: "q3" }, title: "Question 3" });
+  assert.equal(seen.length, 6);
+  outreach.flushHeldWrites();
+  assert.equal(seen.length, 7);
+  assert.ok(seen[6].onDisk);
+  await turn();
+  assert.equal(seen.length, 7, "each event goes out once");
+
+  // Released: an event goes out at once, after its write, as before.
+  release();
+  outreach.append({ type: "fleet-question", sourceRef: { kind: "fleet", id: "q4" }, title: "Question 4" });
+  assert.equal(seen.length, 8);
+  assert.ok(seen[7].onDisk);
+});
+
+test("events a failed held write kept back go out after a later write succeeds, never before", async (t) => {
+  const logged = captureEvents(t);
+  const outreach = new OutreachStore({ dir: tempDir(t, "openagi-outreach-events-fail-") });
+  const seen = watchOutreachEvents(outreach);
+  const realWrite = outreach._writeSnapshot.bind(outreach);
+  let failing = true;
+  outreach._writeSnapshot = () => {
+    if (failing) throw Object.assign(new Error("ENOSPC: no space left on device, write"), { code: "ENOSPC" });
+    return realWrite();
+  };
+  const release = outreach.holdWrites();
+  outreach.append({ type: "fleet-question", sourceRef: { kind: "fleet", id: "q1" }, title: "Question 1" });
+  await turn();
+  outreach.append({ type: "fleet-question", sourceRef: { kind: "fleet", id: "q2" }, title: "Question 2" });
+  outreach.flushHeldWrites();
+  await turn();
+  release();
+  assert.deepEqual(seen, [], "nothing goes out while the writes fail, through a tick, a flush and the release");
+  assert.match(outreach.lastWriteError, /ENOSPC/);
+
+  // Released, a change outside a hold whose write fails throws as before,
+  // and its event does not go out either.
+  assert.throws(() => outreach.append({ type: "fleet-question", sourceRef: { kind: "fleet", id: "q3" }, title: "Question 3" }), /ENOSPC/);
+  assert.deepEqual(seen, []);
+
+  // The next write that succeeds (here a change outside a hold) sends them
+  // all, in order, before the event of that change.
+  failing = false;
+  outreach.append({ type: "fleet-question", sourceRef: { kind: "fleet", id: "q4" }, title: "Question 4" });
+  assert.deepEqual(seen.map((event) => [event.name, event.title]), [["outreach", "Question 1"], ["outreach", "Question 2"], ["outreach", "Question 4"]]);
+  assert.ok(seen.every((event) => event.onDisk));
+  assert.equal(outreach.lastWriteError, null);
+  assert.equal(logged.filter((entry) => entry.event === "outreach.write_failed").length, 1, "the failure was logged once");
+
+  // A listener that throws does not stop the events behind it, and is logged.
+  const second = outreach.holdWrites();
+  const events = outreach.runtime.events;
+  events.prependOnceListener("outreach", () => { throw new Error("listener broke"); });
+  outreach.append({ type: "fleet-question", sourceRef: { kind: "fleet", id: "q5" }, title: "Question 5" });
+  outreach.append({ type: "fleet-question", sourceRef: { kind: "fleet", id: "q6" }, title: "Question 6" });
+  await turn();
+  second();
+  assert.deepEqual(seen.slice(3).map((event) => event.title), ["Question 6"], "the throwing listener ran first for Question 5; the next event still went out");
+  assert.deepEqual(logged.filter((entry) => entry.event === "outreach.event_failed"), [{ event: "outreach.event_failed", name: "outreach", error: "listener broke" }]);
+});
+
+test("a held outreach write that fails on opening its temporary file logs once, not once per attempt", async (t) => {
+  const logged = captureEvents(t);
+  const outreach = new OutreachStore({ dir: tempDir(t, "openagi-outreach-open-fail-") });
+  // fs.writeFileSync of the temporary file fails the way an unwritable
+  // directory makes it: the message names the file, with the pid and time.
+  const original = fs.writeFileSync;
+  let attempts = 0;
+  fs.writeFileSync = function failingWrite(file, ...rest) {
+    if (String(file).startsWith(outreach.dir) && String(file).endsWith(".tmp")) {
+      attempts += 1;
+      throw Object.assign(new Error(`EACCES: permission denied, open '${file}'`), { code: "EACCES", syscall: "open", path: String(file) });
+    }
+    return original.call(this, file, ...rest);
+  };
+  t.after(() => { fs.writeFileSync = original; });
+  const release = outreach.holdWrites();
+  t.after(release);
+  outreach.append({ type: "fleet-question", sourceRef: { kind: "fleet", id: "q1" }, title: "Question 1" });
+  await turn();
+  for (let n = 0; n < 3; n += 1) {
+    await new Promise((resolve) => setTimeout(resolve, 3));
+    outreach.flushHeldWrites();
+  }
+  assert.equal(attempts, 4);
+  const failures = logged.filter((entry) => entry.event === "outreach.write_failed");
+  assert.equal(failures.length, 1, "one line for four attempts with four temporary file names");
+  assert.equal(failures[0].code, "EACCES");
+  assert.match(failures[0].error, /^EACCES: permission denied, open '.*snapshot\.json\.\d+\.\d+\.tmp'$/, "with the path it failed on");
+  // A different failure is logged; the same one again after a write that
+  // worked is logged again.
+  fs.writeFileSync = function otherFailure(file, ...rest) {
+    if (String(file).startsWith(outreach.dir) && String(file).endsWith(".tmp")) {
+      throw Object.assign(new Error(`EROFS: read-only file system, open '${file}'`), { code: "EROFS", syscall: "open", path: String(file) });
+    }
+    return original.call(this, file, ...rest);
+  };
+  outreach.flushHeldWrites();
+  outreach.flushHeldWrites();
+  assert.deepEqual(logged.filter((entry) => entry.event === "outreach.write_failed").map((entry) => entry.code), ["EACCES", "EROFS"]);
+  fs.writeFileSync = original;
+  outreach.flushHeldWrites();
+  assert.equal(outreach.lastWriteError, null);
+  fs.writeFileSync = function againFailure(file, ...rest) {
+    if (String(file).startsWith(outreach.dir) && String(file).endsWith(".tmp")) {
+      throw Object.assign(new Error(`EROFS: read-only file system, open '${file}'`), { code: "EROFS", syscall: "open", path: String(file) });
+    }
+    return original.call(this, file, ...rest);
+  };
+  outreach.markSeen([...outreach.items.keys()]);
+  await turn();
+  assert.deepEqual(logged.filter((entry) => entry.event === "outreach.write_failed").map((entry) => entry.code), ["EACCES", "EROFS", "EROFS"]);
+});
+
 function asker(n) {
   return {
     key: `codex:ask${n}`, kind: "codex", id: `ask${n}`, title: `Ask ${n}`, cwd: `/work/ask${n}`, repo: "acme/app",
@@ -242,6 +418,19 @@ test("a scan writes state.json and the outreach file once per run without waits,
   assert.equal(renames.get(files(held).state), 2);
   assert.ok(!(held.supervisor.store._holdDepth > 0));
   assert.ok(!(held.outreach._holdDepth > 0));
+});
+
+test("a scan's outreach events go out after their items are on disk, the same events as with the per-change writes", async (t) => {
+  const threads = [0, 1, 2, 3, 4].map(asker);
+  const held = scanFixture(t, { threads });
+  const plain = scanFixture(t, { threads, hold: false });
+  const heldSeen = watchOutreachEvents(held.outreach);
+  const plainSeen = watchOutreachEvents(plain.outreach);
+  for (const fx of [held, plain]) await fx.supervisor.tick({ reason: "interval" });
+  assert.ok(heldSeen.length >= 5, `${heldSeen.length} events`);
+  assert.ok(heldSeen.every((event) => event.onDisk), "every event's item was on disk when it went out");
+  const shape = (seen) => seen.map(({ name, seq, title, status, delivery }) => [name, seq, title, status, delivery]);
+  assert.deepEqual(shape(heldSeen), shape(plainSeen));
 });
 
 test("a scan's writes go out each time it waits, so a long wait keeps nothing back", async (t) => {

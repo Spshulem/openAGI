@@ -4206,7 +4206,13 @@ export class FleetSupervisor {
   // same way. The outreach file is always written before state.json, the
   // order the per-change writes left them in: state.json never names an
   // outreach item the disk does not have. What reaches the disk is the
-  // same; only the number of rewrites drops. Returns release(); calling it
+  // same; only the number of rewrites drops.
+  // What leaves the process: a send to a chat and a phone push go out after
+  // the held writes before them (flushScanWrites), and an outreach event
+  // (the Mac's SSE) after the write of its item (OutreachStore._emit).
+  // Anything else sent in the same run of code as a held change goes out
+  // before that run's write: an HTTP reply from a route that changed either
+  // store, a "fleet" SSE nudge (counts only). Returns release(); calling it
   // again does nothing.
   holdScanWrites() {
     const outreach = this.runtime?.outreach;
@@ -4229,9 +4235,9 @@ export class FleetSupervisor {
   }
 
   // Writes what holdScanWrites kept back, now: the outreach file, then
-  // state.json. Called before anything leaves the process (a send to a chat,
-  // a phone push), so a send never goes out ahead of the record of the one
-  // before it. Nothing to do when nothing is held.
+  // state.json. Called before a send to a chat and before a phone push, so
+  // neither goes out ahead of the record of the change before it. Nothing to
+  // do when nothing is held.
   flushScanWrites() {
     for (const target of [this.runtime?.outreach, this._store]) {
       try { target?.flushHeldWrites?.(); } catch { /* a failed write is the store's to report */ }
