@@ -544,12 +544,19 @@ export function SupervisorPage(): React.JSX.Element {
     if (!client) return;
     setActingCardId(card.id);
     try {
-      await client.actCard(card.id, {
+      const response = await client.actCard(card.id, {
         op: option.op ?? option.action ?? "answer",
         value: option.value ?? option.answer ?? option.label,
         confirmed,
         ...(card.cardRevision ? { cardRevision: card.cardRevision } : {})
       });
+      const result = (response as { result?: Record<string, unknown> } | null)?.result;
+      if (result?.kind === "open_chat" && typeof result.threadKey === "string") {
+        setSelectedRef({ source: "openagi", key: result.threadKey });
+        setTab("threads");
+      } else if (option.op === "open_chat" && card.openChat?.workbenchPath) {
+        go(card.openChat.workbenchPath);
+      }
       notify.success(`Applied "${option.label}".`);
       await refreshOpenAGIState();
     } catch (err) {

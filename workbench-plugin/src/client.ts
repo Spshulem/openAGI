@@ -135,7 +135,17 @@ export class OpenAGIClient {
       cardRevision?: string;
     }
   ): Promise<unknown> {
-    return this.request("POST", `/fleet/api/cards/${encodeURIComponent(id)}/act`, payload);
+    const response = await this.request<Record<string, unknown>>(
+      "POST",
+      `/fleet/api/cards/${encodeURIComponent(id)}/act`,
+      payload
+    );
+    const result = response?.result;
+    if (result && typeof result === "object" && (result as Record<string, unknown>).ok === false) {
+      const detail = (result as Record<string, unknown>).detail;
+      throw new Error(typeof detail === "string" && detail.trim() ? detail : "OpenAGI could not apply this action.");
+    }
+    return response;
   }
 
   async readThread(key: string, limit = 40): Promise<ThreadTranscriptMessage[]> {
