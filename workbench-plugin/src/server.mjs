@@ -26,6 +26,19 @@ function refLabel(session) {
   return session.item_title ? `${prefix} "${session.item_title}"` : prefix
 }
 
+function failureKey(session, kind) {
+  // Deliberately excludes updated_at: a watcher may touch that column while
+  // the underlying failure is unchanged. A changed status, wait reason, or
+  // last message is a new condition and should be surfaced again.
+  return [
+    kind,
+    session?.status ?? '',
+    session?.status_note ?? '',
+    session?.waiting_on ?? '',
+    session?.last_message ?? ''
+  ].map((part) => String(part ?? '').trim()).join('|').slice(0, 1000)
+}
+
 async function getSupervisorMode(wb) {
   try {
     const raw = await wb.kv.get('supervisor-mode', { scope: 'workspace' })
@@ -108,12 +121,13 @@ async function maybeAutoWake(wb, ownerId, reasons = []) {
 
 async function openProposalsBySession(wb) {
   const page = await wb.data.query('proposals', {
-    where: { status: { eq: 'open' } },
-    limit: 100
+    limit: 200
   })
   const bySession = new Map()
   for (const rec of page.records || []) {
-    bySession.set(rec.data.session_id, rec)
+    const current = bySession.get(rec.data.session_id) || []
+    current.push(rec)
+    bySession.set(rec.data.session_id, current)
   }
   return { records: page.records || [], bySession }
 }
@@ -141,7 +155,8 @@ async function scanFleet(wb, opts = {}) {
 
 async function reconcileProposals(wb) {
   const scan = await scanFleet(wb, { limit: 100 })
-  const { records: existingOpen, bySession } = await openProposalsBySession(wb)
+  const { records: existing, bySession } = await openProposalsBySession(wb)
+  const existingOpen = existing.filter((rec) => rec?.data?.status === 'open')
   const seenAttention = new Set()
   const wakeReasonsByOwner = new Map()
   const queueWakeReason = (ownerId, reason) => {
@@ -153,7 +168,6 @@ async function reconcileProposals(wb) {
 
   for (const s of [...scan.errored, ...scan.stalled]) {
     seenAttention.add(s.id)
-    if (bySession.has(s.id)) continue
     const kind = s.status === 'error' ? 'error' : 'stalled'
     const label = refLabel(s)
     const title =
@@ -168,6 +182,15 @@ async function reconcileProposals(wb) {
         ? `Inspect error details on "${s.title}" and send a recovery instruction.`
         : `Check blockers on "${s.title}" or nudge it forward.`
 
+    const currentFailureKey = failureKey(s, kind)
+    const prior = bySession.get(s.id) || []
+    const alreadyAcknowledged = prior.some((rec) => {
+      if (rec?.data?.status === 'open') return true
+      if (rec?.data?.failure_key && rec.data.failure_key === currentFailureKey) return true
+      return rec?.data?.kind === kind && rec?.data?.title === title && rec?.data?.summary === summary
+    })
+    if (alreadyAcknowledged) continue
+
     await wb.data.create('proposals', {
       data: {
         session_id: s.id,
@@ -179,6 +202,7 @@ async function reconcileProposals(wb) {
         kind,
         status: 'open',
         suggested_action,
+        failure_key: currentFailureKey,
         created_at: scan.nowIso,
         resolved_at: null
       }
@@ -193,14 +217,16 @@ async function reconcileProposals(wb) {
   }
 
   const byId = new Map(scan.sessions.map((s) => [s.id, s]))
-  for (const [sid, rec] of bySession.entries()) {
+  for (const [sid, recs] of bySession.entries()) {
     const live = byId.get(sid)
     if (live && !seenAttention.has(sid) && (live.status === 'done' || live.status === 'idle')) {
-      await wb.data.update('proposals', rec.id, {
-        ...rec.data,
-        status: 'dismissed',
-        resolved_at: scan.nowIso
-      })
+      for (const rec of recs.filter((item) => item?.data?.status === 'open')) {
+        await wb.data.update('proposals', rec.id, {
+          ...rec.data,
+          status: 'dismissed',
+          resolved_at: scan.nowIso
+        })
+      }
     }
   }
 
@@ -231,7 +257,12 @@ export default function (wb) {
       })
       const session = await wb.agents.get(event.session_id)
       if (!session) return
-      if (!(existing.records || []).some((r) => r.data.status === 'open')) {
+      const errorText = event.payload?.reply ? String(event.payload.reply).slice(0, 400) : ''
+      const currentFailureKey = failureKey({ ...session, last_message: errorText }, 'error')
+      const alreadyAcknowledged = (existing.records || []).some((r) =>
+        r.data.status === 'open' || (r.data.failure_key && r.data.failure_key === currentFailureKey)
+      )
+      if (!alreadyAcknowledged) {
         const nowIso = new Date().toISOString()
         await wb.data.create('proposals', {
           data: {
@@ -240,11 +271,10 @@ export default function (wb) {
             bench_id: session.bench_id ?? null,
             owner_id: session.owner_id,
             title: `Turn errored in "${session.title}"`,
-            summary: event.payload?.reply
-              ? String(event.payload.reply).slice(0, 400)
-              : 'The last turn ended with an error status.',
+            summary: errorText || 'The last turn ended with an error status.',
             kind: 'error',
             status: 'open',
+            failure_key: failureKey(session, 'error'),
             suggested_action: `Review the failure in "${session.title}" and retry or redirect.`,
             created_at: nowIso,
             resolved_at: null

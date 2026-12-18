@@ -293,12 +293,18 @@ export class WorkbenchClient {
   }
 
   _readServerRunnerAuthRecord() {
+    const records = [];
     for (const file of [this.runnerAuthPath, this.managedAuthPath]) {
       const raw = readJsonSafe(file);
       const found = extractWorkbenchServerAuthFromRunnerFile(raw);
-      if (found) return { file, raw, storageKey: found.key, session: found.session };
+      if (found) records.push({ file, raw, storageKey: found.key, session: found.session });
     }
-    return null;
+    // Password sign-in writes a renewed server session to managedAuthPath.
+    // Prefer that valid replacement over an older expired runner record.
+    const managed = records.find((record) => record.file === this.managedAuthPath);
+    const managedExp = managed?.session?.expires_at ? Date.parse(String(managed.session.expires_at)) : null;
+    if (managed && (!managedExp || managedExp > this.now())) return managed;
+    return records[0] ?? null;
   }
 
   _resolveEndpoint() {

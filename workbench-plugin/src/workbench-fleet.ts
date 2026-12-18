@@ -31,6 +31,7 @@ export function useWorkbenchFleet() {
   const [managerThreads, setManagerThreads] = useState<Session[]>([]);
   const [loading, setLoading] = useState(true);
   const refreshTimer = useRef<number | null>(null);
+  const supervisorCreateRef = useRef<Promise<Session> | null>(null);
 
   const refresh = useCallback(async (): Promise<void> => {
     try {
@@ -150,13 +151,22 @@ export function useWorkbenchFleet() {
       if (!me) throw new Error("Sign in to message the Supervisor.");
       let thread = supervisorThread;
       if (!thread) {
-        thread = await rpc.sessions.createAndGet({
-          scope: "manager",
-          item_id: null,
-          owner_id: me,
-          agent_role: "supervisor",
-          title: text.split("\n")[0].slice(0, 60) || "Supervisor"
-        });
+        let creating = supervisorCreateRef.current;
+        if (!creating) {
+          creating = rpc.sessions
+            .createAndGet({
+              scope: "manager",
+              item_id: null,
+              owner_id: me,
+              agent_role: "supervisor",
+              title: text.split("\n")[0].slice(0, 60) || "Supervisor"
+            })
+            .finally(() => {
+              if (supervisorCreateRef.current === creating) supervisorCreateRef.current = null;
+            });
+          supervisorCreateRef.current = creating;
+        }
+        thread = await creating;
       }
       await rpc.sessions.sendUserMessage(thread.id, me, text, { supervisor_mode: mode });
       await refresh();

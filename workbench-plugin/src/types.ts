@@ -14,6 +14,8 @@ export type OpenChatLink = {
 
 export type SupervisorOption = {
   label: string;
+  op?: string;
+  value?: string | number | null;
   action?: string;
   answer?: string;
   primary?: boolean;
@@ -49,6 +51,9 @@ export type SupervisorCard = {
   recommendation?: string;
   cardRevision?: string;
   options?: Array<string | SupervisorOption>;
+  primaryAction?: SupervisorOption | null;
+  secondaryAction?: SupervisorOption | null;
+  extraActions?: SupervisorOption[];
   brief?: SupervisorBrief;
   openChat?: OpenChatLink | null;
 };
@@ -123,6 +128,7 @@ export type OpenAGIConnection = {
 
 export type OpenAGISearchHit = {
   id: string;
+  chatId?: string | null;
   kind: string;
   title: string;
   subtitle?: string | null;
@@ -167,7 +173,7 @@ export type CharterData = {
   external_id?: string | null;
   project: string;
   repo?: string | null;
-  mode: "observe" | "propose" | "auto" | "off";
+  mode: "continuous_iteration" | "milestone_ship" | "ongoing_ops";
   cadence?: string | null;
   objective?: string | null;
   strategy?: string | null;

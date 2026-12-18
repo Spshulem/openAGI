@@ -129,9 +129,8 @@ export class OpenAGIClient {
   async actCard(
     id: string,
     payload: {
-      action?: string;
-      answer?: string;
-      reply?: string;
+      op?: string;
+      value?: string | number | null;
       confirmed?: boolean;
       cardRevision?: string;
     }
@@ -161,7 +160,36 @@ export class OpenAGIClient {
   }
 
   async sendThread(key: string, message: string): Promise<unknown> {
-    return this.request("POST", "/fleet/api/send", { key, message });
+    return this.request("POST", "/fleet/api/send", { threadKey: key, message });
+  }
+
+  async readCodingChat(chatId: string, limit = 100): Promise<ThreadTranscriptMessage[]> {
+    const res = await this.request<Record<string, unknown>>(
+      "GET",
+      `/coding/api/chats/${encodeURIComponent(chatId)}/events?limit=${Math.max(1, Math.min(200, limit))}`
+    );
+    const events = Array.isArray(res?.events) ? (res.events as Record<string, unknown>[]) : [];
+    return events.map((event) => ({
+      role: typeof event.role === "string" ? event.role : "assistant",
+      text:
+        typeof event.text === "string"
+          ? event.text
+          : typeof event.content === "string"
+            ? event.content
+            : typeof event.message === "string"
+              ? event.message
+              : "",
+      timestamp:
+        typeof event.at === "string"
+          ? event.at
+          : typeof event.createdAt === "string"
+            ? event.createdAt
+            : null
+    }));
+  }
+
+  async sendCodingChat(chatId: string, message: string): Promise<unknown> {
+    return this.request("POST", `/coding/api/chats/${encodeURIComponent(chatId)}/reply`, { text: message });
   }
 
   async getChatHistory(limit = 60): Promise<{ messages: ChatMessage[]; active: unknown[] }> {
@@ -208,7 +236,7 @@ export class OpenAGIClient {
   async listTasks(queue = "user"): Promise<SupervisorTask[]> {
     const res = await this.request<Record<string, unknown>>(
       "GET",
-      `/tasks?queue=${encodeURIComponent(queue)}`
+      `/tasks?queue=${encodeURIComponent(queue)}&status=active`
     );
     return Array.isArray(res?.tasks) ? (res.tasks as SupervisorTask[]) : [];
   }
@@ -320,9 +348,14 @@ export class OpenAGIClient {
       });
     }
 
-    const threads = Array.isArray(fleetRes?.threads)
-      ? (fleetRes!.threads as Record<string, unknown>[])
-      : [];
+    const snapshot = fleetRes?.snapshot && typeof fleetRes.snapshot === "object"
+      ? (fleetRes.snapshot as Record<string, unknown>)
+      : null;
+    const threads = Array.isArray(snapshot?.threads)
+      ? (snapshot.threads as Record<string, unknown>[])
+      : Array.isArray(fleetRes?.threads)
+        ? (fleetRes!.threads as Record<string, unknown>[])
+        : [];
     for (const t of threads) {
       const key = String(t.key ?? "");
       if (!key) continue;
@@ -408,6 +441,7 @@ export class OpenAGIClient {
             return rawHits.slice(0, limit).map((h, i) => {
               const sourceKind = String(h.sourceKind ?? "openagi");
               const threadKey = typeof h.threadKey === "string" ? h.threadKey : "";
+              const chatId = typeof h.chatId === "string" ? h.chatId : null;
               const project = typeof h.project === "string" ? h.project : null;
               const title = String(h.title ?? project ?? "OpenAGI session");
               const path =
@@ -415,9 +449,12 @@ export class OpenAGIClient {
                   ? "/home?item=plugin:supervisor&tab=chat"
                   : threadKey
                     ? `/home?item=plugin:supervisor&tab=threads&thread=${encodeURIComponent(threadKey)}`
+                    : chatId
+                      ? `/home?item=plugin:supervisor&tab=threads&chatId=${encodeURIComponent(chatId)}`
                     : `/home?item=plugin:supervisor&tab=threads&q=${encodeURIComponent(trimmed)}`;
               return {
                 id: String(h.eventId ?? h.messageId ?? `${sourceKind}:${i}:${title}`),
+                chatId: typeof h.chatId === "string" ? h.chatId : null,
                 kind: sourceKind,
                 title,
                 subtitle: [project, h.role].filter(Boolean).join(" · ") || null,

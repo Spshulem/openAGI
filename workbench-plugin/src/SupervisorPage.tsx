@@ -88,7 +88,8 @@ type PendingConfirm = {
 
 type SelectedThreadRef =
   | { source: "workbench"; id: string }
-  | { source: "openagi"; key: string };
+  | { source: "openagi"; key: string }
+  | { source: "coding"; chatId: string };
 
 type ProposalData = {
   session_id: string;
@@ -102,6 +103,7 @@ type ProposalData = {
   suggested_action?: string;
   created_at: string;
   resolved_at?: string | null;
+  failure_key?: string | null;
 };
 
 const MODES: { id: SupervisorMode; label: string }[] = [
@@ -122,7 +124,22 @@ const SCAN_PROMPT =
 
 function normalizeOptions(card: SupervisorCard): SupervisorOption[] {
   if (!Array.isArray(card.options) || card.options.length === 0) return [];
-  return card.options.map((opt) => (typeof opt === "string" ? { label: opt, answer: opt } : opt));
+  const actions = [card.primaryAction, card.secondaryAction, ...(card.extraActions ?? [])].filter(Boolean);
+  return card.options.map((raw) => {
+    const label = typeof raw === "string" ? raw : raw.label;
+    const existing = typeof raw === "string" ? null : raw;
+    const action = actions.find((candidate) =>
+      candidate && (candidate.label?.toLowerCase() === label.toLowerCase()
+        || (candidate.value != null && String(candidate.value).toLowerCase() === label.toLowerCase()))
+    );
+    const selected = action ?? existing;
+    return {
+      ...(selected ?? {}),
+      label,
+      op: selected?.op ?? selected?.action ?? "answer",
+      value: selected?.value ?? selected?.answer ?? label
+    };
+  });
 }
 
 function formatMessageText(m: ThreadTranscriptMessage): string {
@@ -165,8 +182,8 @@ function normContractStatus(raw: unknown): ContractData["status"] {
 }
 
 function normCharterMode(raw: unknown): CharterData["mode"] {
-  if (raw === "observe" || raw === "propose" || raw === "auto" || raw === "off") return raw;
-  return "propose";
+  if (raw === "continuous_iteration" || raw === "milestone_ship" || raw === "ongoing_ops") return raw;
+  return "ongoing_ops";
 }
 
 function stringList(raw: unknown): string[] {
@@ -190,7 +207,11 @@ export function SupervisorPage(): React.JSX.Element {
           legacyModeKv.value === "propose"
         ? legacyModeKv.value
         : "propose";
-  const proposalsCol = useCollection<ProposalData>("proposals", { benchId: null, limit: 50 });
+  const proposalsCol = useCollection<ProposalData>("proposals", {
+    benchId: null,
+    where: { status: { eq: "open" } },
+    limit: 200
+  });
   const precedentsCol = useCollection<PrecedentData>("precedents", { benchId: null, limit: 100 });
   const contractsCol = useCollection<ContractData>("contracts", { benchId: null, limit: 100 });
   const chartersCol = useCollection<CharterData>("charters", { benchId: null, limit: 100 });
@@ -243,6 +264,8 @@ export function SupervisorPage(): React.JSX.Element {
     }
     const reqThread = searchParams.get("thread");
     if (reqThread) setSelectedRef({ source: "openagi", key: reqThread });
+    const reqChatId = searchParams.get("chatId");
+    if (reqChatId) setSelectedRef({ source: "coding", chatId: reqChatId });
     const reqSession = searchParams.get("session");
     if (reqSession) setSelectedRef({ source: "workbench", id: reqSession });
     const reqQ = searchParams.get("q");
@@ -262,6 +285,10 @@ export function SupervisorPage(): React.JSX.Element {
       const reqThread = params.get("thread");
       if (reqThread) {
         setSelectedRef({ source: "openagi", key: reqThread });
+      }
+      const reqChatId = params.get("chatId");
+      if (reqChatId) {
+        setSelectedRef({ source: "coding", chatId: reqChatId });
       }
       const reqSession = params.get("session");
       if (reqSession) {
@@ -384,6 +411,7 @@ export function SupervisorPage(): React.JSX.Element {
   const resolvedSelection = useMemo<
     | { source: "workbench"; session: WorkbenchSessionView }
     | { source: "openagi"; thread: FleetThread }
+    | { source: "coding"; chatId: string }
     | null
   >(() => {
     if (selectedRef?.source === "workbench") {
@@ -393,6 +421,9 @@ export function SupervisorPage(): React.JSX.Element {
     if (selectedRef?.source === "openagi") {
       const hit = filteredOaThreads.find((t) => t.key === selectedRef.key);
       if (hit) return { source: "openagi", thread: hit };
+    }
+    if (selectedRef?.source === "coding") {
+      return { source: "coding", chatId: selectedRef.chatId };
     }
     if (filteredWbSessions[0]) return { source: "workbench", session: filteredWbSessions[0] };
     if (filteredOaThreads[0]) return { source: "openagi", thread: filteredOaThreads[0] };
@@ -411,7 +442,11 @@ export function SupervisorPage(): React.JSX.Element {
         const msgs = await wb.loadSessionMessages(resolvedSelection.session.id);
         setWbTranscript(msgs);
         setOaTranscript([]);
-      } else if (client) {
+      } else if (resolvedSelection.source === "coding" && client) {
+        const msgs = await client.readCodingChat(resolvedSelection.chatId, 100);
+        setOaTranscript(msgs);
+        setWbTranscript([]);
+      } else if (resolvedSelection.source === "openagi" && client) {
         const msgs = await client.readThread(resolvedSelection.thread.key, 40);
         setOaTranscript(msgs);
         setWbTranscript([]);
@@ -421,7 +456,7 @@ export function SupervisorPage(): React.JSX.Element {
     } finally {
       setTranscriptLoading(false);
     }
-  }, [resolvedSelection, wb, client]);
+  }, [resolvedSelection, wb.loadSessionMessages, client]);
 
   useEffect(() => {
     if (tab === "threads" && resolvedSelection) {
@@ -504,8 +539,8 @@ export function SupervisorPage(): React.JSX.Element {
     setActingCardId(card.id);
     try {
       await client.actCard(card.id, {
-        ...(option.action ? { action: option.action } : {}),
-        ...(option.answer !== undefined ? { answer: option.answer } : {}),
+        op: option.op ?? option.action ?? "answer",
+        value: option.value ?? option.answer ?? option.label,
         confirmed,
         ...(card.cardRevision ? { cardRevision: card.cardRevision } : {})
       });
@@ -535,7 +570,8 @@ export function SupervisorPage(): React.JSX.Element {
     setActingCardId(card.id);
     try {
       await client.actCard(card.id, {
-        reply,
+        op: "reply",
+        value: reply,
         ...(card.cardRevision ? { cardRevision: card.cardRevision } : {})
       });
       setCardReplies((prev) => ({ ...prev, [card.id]: "" }));
@@ -556,7 +592,10 @@ export function SupervisorPage(): React.JSX.Element {
       if (resolvedSelection.source === "workbench") {
         await wb.nudgeWorkbenchSession(resolvedSelection.session.id, msg);
         notify.success("Sent message to session.");
-      } else if (client) {
+      } else if (resolvedSelection.source === "coding" && client) {
+        await client.sendCodingChat(resolvedSelection.chatId, msg);
+        notify.success("Sent message to coding chat.");
+      } else if (resolvedSelection.source === "openagi" && client) {
         await client.sendThread(resolvedSelection.thread.key, msg);
         notify.success("Sent message to fleet thread.");
       }
@@ -1747,6 +1786,51 @@ export function SupervisorPage(): React.JSX.Element {
                     </Button>
                   </div>
                 </>
+              ) : resolvedSelection.source === "coding" ? (
+                <>
+                  <div className="flex items-center justify-between gap-3 border-b border-subtle px-4 py-3">
+                    <div className="min-w-0">
+                      <div className="truncate text-[14px] font-semibold text-fg-primary">Coding chat</div>
+                      <div className="truncate text-[12px] text-fg-tertiary">{resolvedSelection.chatId}</div>
+                    </div>
+                    <Button variant="outline" size="icon-sm" onClick={() => void loadSelectedTranscript()}>
+                      <RefreshCw className="size-3.5" />
+                    </Button>
+                  </div>
+                  <div className="min-h-0 flex-1 overflow-y-auto p-4 flex flex-col gap-2.5">
+                    {transcriptLoading ? (
+                      <div className="text-[13px] text-fg-tertiary">Loading transcript…</div>
+                    ) : oaTranscript.length === 0 ? (
+                      <div className="text-[13px] text-fg-tertiary">No transcript messages available for this chat.</div>
+                    ) : oaTranscript.map((m, idx) => {
+                      const text = formatMessageText(m);
+                      if (!text) return null;
+                      return (
+                        <div key={idx} className={`rounded-lg border border-subtle p-3 text-[13px] ${m.role === "user" ? "bg-surface-hover" : "bg-page"}`}>
+                          <div className="mb-1 text-[11px] font-medium uppercase text-fg-tertiary">{m.role || "agent"}</div>
+                          <Markdown markdown={text} />
+                        </div>
+                      );
+                    })}
+                  </div>
+                  <div className="flex gap-2 border-t border-subtle p-3">
+                    <Input
+                      value={nudgeText}
+                      onChange={(e) => setNudgeText(e.target.value)}
+                      onKeyDown={(e) => {
+                        if (e.key === "Enter" && !e.shiftKey) {
+                          e.preventDefault();
+                          void handleSendNudge();
+                        }
+                      }}
+                      placeholder="Send a follow-up to this chat…"
+                    />
+                    <Button size="sm" disabled={nudging || !nudgeText.trim()} onClick={() => void handleSendNudge()}>
+                      {nudging ? <Loader2 className="size-3.5 animate-spin" /> : <Send className="size-3.5" />}
+                      <span>Send</span>
+                    </Button>
+                  </div>
+                </>
               ) : (
                 <>
                   <div className="flex items-center justify-between gap-3 border-b border-subtle px-4 py-3">
@@ -2140,7 +2224,11 @@ export function SupervisorRowLine(): React.JSX.Element {
 
 /** Live open-proposal badge rendered on the Supervisor Home row when proposals wait triage. */
 export function SupervisorRowBadge(): React.JSX.Element | null {
-  const proposalsCol = useCollection<ProposalData>("proposals", { benchId: null, limit: 50 });
+  const proposalsCol = useCollection<ProposalData>("proposals", {
+    benchId: null,
+    where: { status: { eq: "open" } },
+    limit: 200
+  });
   const openCount = useMemo(
     () => proposalsCol.records.filter((r) => r.data.status === "open").length,
     [proposalsCol.records]

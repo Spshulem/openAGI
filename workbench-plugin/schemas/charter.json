@@ -8,7 +8,7 @@
     "repo": { "type": ["string", "null"] },
     "mode": {
       "type": "string",
-      "enum": ["observe", "propose", "auto", "off"]
+      "enum": ["continuous_iteration", "milestone_ship", "ongoing_ops"]
     },
     "cadence": { "type": ["string", "null"] },
     "objective": { "type": ["string", "null"] },
