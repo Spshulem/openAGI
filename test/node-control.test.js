@@ -3,7 +3,10 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
+import zlib from "node:zlib";
+import { Readable } from "node:stream";
 import { createNodeControlWorker, NodeControlBroker, sanitizeNodeCapabilities, matchNodeSelector } from "../src/node-control.js";
+import { readJsonMaybeGzipLimited } from "../src/hosted-interface.js";
 import { NodeRegistry } from "../src/node-registry.js";
 
 const capability = () => [{
@@ -694,4 +697,138 @@ test("a loose node name picks a node only when exactly one ready node matches", 
   assert.equal(matchNodeSelector(nodes, "imac"), null);
   assert.equal(matchNodeSelector(nodes, null), null, "no selector with two nodes");
   assert.equal(matchNodeSelector([pro], null), pro);
+});
+
+test("dual-lane result uploader delivers small replies immediately while a large upload is stalled", { timeout: 5000 }, async (t) => {
+  const ids = ["large-state", "small-reply"];
+  const releaseLarge = Promise.withResolvers();
+  const largeStarted = Promise.withResolvers();
+  const smallDelivered = Promise.withResolvers();
+  const deliveredOrder = [];
+
+  const worker = createNodeControlWorker({
+    remote: "https://main.example.test",
+    token: "scoped",
+    nodeId: "node-a",
+    capabilities: async () => [],
+    retryMs: 5,
+    execute: async ({ id }) => (id === "large-state" ? "A".repeat(300 * 1024) : "ok"),
+    fetchImpl: async (url, { signal, body }) => {
+      if (url.endsWith("/poll")) {
+        if (!ids.length) return new Promise((_, reject) => signal.addEventListener("abort", reject));
+        return Response.json({
+          command: {
+            id: ids.shift(),
+            nodeId: "node-a",
+            operation: "request",
+            expiresAt: new Date(Date.now() + 30_000).toISOString()
+          }
+        });
+      }
+      const env = JSON.parse(body);
+      if (env.commandId === "large-state") {
+        largeStarted.resolve();
+        await releaseLarge.promise;
+        deliveredOrder.push("large-state");
+        return Response.json({ ok: true });
+      }
+      deliveredOrder.push(env.commandId);
+      smallDelivered.resolve();
+      return Response.json({ ok: true });
+    }
+  });
+  t.after(() => worker.stop());
+  worker.start();
+
+  await largeStarted.promise;
+  await smallDelivered.promise;
+  assert.deepEqual(deliveredOrder, ["small-reply"]);
+  releaseLarge.resolve();
+});
+
+test("worker negotiates gzip for >=4KB results, leaves small results plain, and falls back on HTTP 415", { timeout: 5000 }, async (t) => {
+  const ids = ["small", "big-gzip", "fallback-415", "after-415"];
+  const seen = [];
+  const runs = [];
+  const done = Promise.withResolvers();
+  let rejected415 = false;
+
+  const worker = createNodeControlWorker({
+    remote: "https://main.example.test",
+    token: "scoped",
+    nodeId: "node-a",
+    capabilities: async () => [],
+    retryMs: 5,
+    execute: async ({ id }) => {
+      runs.push(id);
+      return id === "small" ? "tiny" : "z".repeat(6 * 1024);
+    },
+    fetchImpl: async (url, { signal, body, headers }) => {
+      if (url.endsWith("/poll")) {
+        if (!ids.length) return new Promise((_, reject) => signal.addEventListener("abort", reject));
+        return Response.json({
+          acceptsGzip: true,
+          command: {
+            id: ids.shift(),
+            nodeId: "node-a",
+            operation: "request",
+            expiresAt: new Date(Date.now() + 30_000).toISOString()
+          }
+        });
+      }
+      const enc = headers?.["content-encoding"] ?? null;
+      const decoded = enc === "gzip"
+        ? JSON.parse(zlib.gunzipSync(Buffer.from(body)).toString("utf8"))
+        : JSON.parse(body);
+      if (decoded.commandId === "fallback-415" && enc === "gzip" && !rejected415) {
+        rejected415 = true;
+        return new Response(null, { status: 415 });
+      }
+      seen.push({ id: decoded.commandId, enc, len: decoded.result.length });
+      if (seen.length === 4) done.resolve();
+      return Response.json({ ok: true });
+    }
+  });
+  t.after(() => worker.stop());
+  worker.start();
+  await done.promise;
+
+  assert.deepEqual(runs, ["small", "big-gzip", "fallback-415", "after-415"]);
+  assert.deepEqual(seen, [
+    { id: "small", enc: null, len: 4 },
+    { id: "big-gzip", enc: "gzip", len: 6144 },
+    { id: "fallback-415", enc: null, len: 6144 },
+    { id: "after-415", enc: null, len: 6144 }
+  ]);
+});
+
+test("readJsonMaybeGzipLimited decodes gzip, rejects zip bombs over maxBytes, and rejects unsupported encodings", async () => {
+  const mkReq = (buf, encoding = null) => {
+    const req = Readable.from([buf]);
+    req.headers = encoding ? { "content-encoding": encoding } : {};
+    return req;
+  };
+
+  // Uncompressed JSON
+  const plain = await readJsonMaybeGzipLimited(mkReq(Buffer.from('{"ok":true}')), 1024);
+  assert.deepEqual(plain, { ok: true });
+
+  // Valid gzip JSON
+  const payload = { nodeId: "n1", commandId: "c1", result: "x".repeat(5000) };
+  const gz = zlib.gzipSync(Buffer.from(JSON.stringify(payload)));
+  const decoded = await readJsonMaybeGzipLimited(mkReq(gz, "gzip"), 10_000);
+  assert.deepEqual(decoded, payload);
+
+  // Zip bomb: tiny compressed size, decompressed exceeds maxBytes
+  assert.ok(gz.length < 1000, `expected small compressed size, got ${gz.length}`);
+  await assert.rejects(
+    () => readJsonMaybeGzipLimited(mkReq(gz, "gzip"), 1000),
+    /request body too large/
+  );
+
+  // Unsupported content-encoding
+  await assert.rejects(
+    () => readJsonMaybeGzipLimited(mkReq(Buffer.from("{}"), "br"), "br"),
+    (err) => err?.code === "unsupported_encoding"
+  );
 });

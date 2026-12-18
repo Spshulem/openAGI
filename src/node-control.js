@@ -1,10 +1,18 @@
 import crypto from "node:crypto";
+import { gzip } from "node:zlib";
+import { promisify } from "node:util";
+
+const gzipAsync = promisify(gzip);
 
 const DEFAULT_ONLINE_MS = 90_000;
 const DEFAULT_COMMAND_TIMEOUT_MS = 30_000;
 const DEFAULT_POLL_MS = 20_000;
 // The hub limits the complete POST body, including node and command IDs.
 export const MAX_NODE_RESULT_BYTES = 12 * 1024 * 1024;
+const GZIP_MIN_BYTES = 4 * 1024;
+const SMALL_RESULT_MAX_BYTES = 256 * 1024;
+const SMALL_RESULT_TIMEOUT_MS = 10_000;
+const LARGE_RESULT_TIMEOUT_MS = 25_000;
 // A worker logs a result past this share of the limit (createNodeControlWorker).
 const LARGE_RESULT_WARN_BYTES = Math.floor(MAX_NODE_RESULT_BYTES * 0.8);
 const LARGE_RESULT_LOG_MS = 10 * 60 * 1000;
@@ -423,9 +431,12 @@ export function createNodeControlWorker({
   const inFlight = new Map();
   const revocationsInFlight = new Set();
   const sessionTails = new Map();
-  const resultQueue = [];
+  const smallResultQueue = [];
+  const largeResultQueue = [];
   const queuedResultIds = new Set();
-  let wakeResultSender = null;
+  let serverAcceptsGzip = false;
+  let wakeSmallResultSender = null;
+  let wakeLargeResultSender = null;
   let wakeRevocationWaiter = null;
   const retryWakeups = new Set();
   const base = pinnedRemoteOrigin(remote, { allowInsecureRemote });
@@ -446,7 +457,7 @@ export function createNodeControlWorker({
     retryWakeups.add(finish);
   });
   // text: body already serialised (a result envelope), sent as is.
-  const post = async (path, body, timeout, consume, text = null) => {
+  const post = async (path, body, timeout, consume, text = null, extraHeaders = null, rawBody = null) => {
     const controller = new AbortController();
     controllers.add(controller);
     const timer = setTimeout(() => controller.abort(), timeout);
@@ -454,8 +465,8 @@ export function createNodeControlWorker({
     try {
       const response = await fetchImpl(`${base}${path}`, {
         method: "POST",
-        headers,
-        body: text ?? JSON.stringify(body),
+        headers: extraHeaders ? { ...headers, ...extraHeaders } : headers,
+        body: rawBody ?? text ?? JSON.stringify(body),
         redirect: "manual",
         signal: controller.signal
       });
@@ -507,11 +518,19 @@ export function createNodeControlWorker({
 
   const enqueueResult = (envelope) => {
     if (queuedResultIds.has(envelope.commandId)) return;
-    resultQueue.push(envelope);
     queuedResultIds.add(envelope.commandId);
-    const wake = wakeResultSender;
-    wakeResultSender = null;
-    wake?.();
+    const bytes = serializedResults.get(envelope)?.bytes ?? 0;
+    if (!envelope.error && bytes >= SMALL_RESULT_MAX_BYTES) {
+      largeResultQueue.push(envelope);
+      const wake = wakeLargeResultSender;
+      wakeLargeResultSender = null;
+      wake?.();
+    } else {
+      smallResultQueue.push(envelope);
+      const wake = wakeSmallResultSender;
+      wakeSmallResultSender = null;
+      wake?.();
+    }
   };
 
   const rememberCompleted = (commandId, envelope) => {
@@ -651,6 +670,7 @@ export function createNodeControlWorker({
           if (!response.ok) throw new Error(`control poll rejected: ${response.status}`);
           return await readJsonResponseLimited(response, MAX_POLL_RESPONSE_BYTES);
         });
+        if (body?.acceptsGzip === true) serverAcceptsGzip = true;
         const command = body?.command;
         if (!command || typeof command.id !== "string") {
           // A long poll that came back empty at once (a replaced poll, a
@@ -669,32 +689,46 @@ export function createNodeControlWorker({
     }
   };
 
-  const resultLoop = async () => {
+  const runResultLane = async (queue, { setWake, timeoutMs }) => {
     while (!stopped) {
-      if (!resultQueue.length) {
-        await new Promise((resolve) => { wakeResultSender = resolve; });
+      if (!queue.length) {
+        await new Promise((resolve) => { setWake(resolve); });
         continue;
       }
-      const envelope = resultQueue[0];
+      const envelope = queue[0];
+      let usedGzip = false;
       try {
-        const { accepted, status } = await post(historyOnly ? "/nodes/history/result" : "/nodes/control/result", envelope, 10_000, async (delivered) => {
+        const serialized = serializedResults.get(envelope);
+        const text = serialized?.text ?? JSON.stringify(envelope);
+        const rawBytes = serialized?.bytes ?? Buffer.byteLength(text);
+        let extraHeaders = null;
+        let rawBody = null;
+        if (serverAcceptsGzip && rawBytes >= GZIP_MIN_BYTES) {
+          rawBody = await gzipAsync(Buffer.from(text, "utf8"), { level: 1 });
+          extraHeaders = { "content-encoding": "gzip" };
+          usedGzip = true;
+        }
+        const { accepted, status } = await post(historyOnly ? "/nodes/history/result" : "/nodes/control/result", envelope, timeoutMs, async (delivered) => {
           const outcome = { accepted: delivered.ok, status: delivered.status };
           try { await delivered.body?.cancel?.(); } catch { /* the ACK body is intentionally ignored */ }
           return outcome;
-        }, serializedResults.get(envelope)?.text ?? null);
+        }, text, extraHeaders, rawBody);
+        if (usedGzip && status === 415) {
+          serverAcceptsGzip = false;
+          continue;
+        }
         if (status === 413 && !envelope.error) {
           // A proxy or an older hub can have a lower limit. Deliver a small
           // terminal error for this command without ever repeating its work.
-          const serialized = serializedResults.get(envelope);
           noteLargeResult(describeCommand(serialized?.command), serialized?.bytes ?? null, { sent: false, rejectedStatus: 413 });
           const failure = { nodeId, commandId: envelope.commandId, error: "node-result-too-large" };
           rememberCompleted(envelope.commandId, failure);
           serializedResults.delete(envelope);
-          resultQueue[0] = failure;
+          queue[0] = failure;
           continue;
         }
         if (!accepted) throw new Error(`control result rejected: ${status}`);
-        resultQueue.shift();
+        queue.shift();
         queuedResultIds.delete(envelope.commandId);
         serializedResults.delete(envelope);
         settleCompleted(envelope);
@@ -702,7 +736,7 @@ export function createNodeControlWorker({
         if (stopped) break;
         // Results are matched by command ID. A stalled upload must not block
         // every other reply (including stop acknowledgements) on this node.
-        if (resultQueue.length > 1) resultQueue.push(resultQueue.shift());
+        if (queue.length > 1) queue.push(queue.shift());
         await sleep(retryMs);
       }
     }
@@ -712,16 +746,23 @@ export function createNodeControlWorker({
     start() {
       if (!stopped) return;
       stopped = false;
-      loopPromise = Promise.all([pollLoop(), resultLoop()]);
+      loopPromise = Promise.all([
+        pollLoop(),
+        runResultLane(smallResultQueue, { setWake: (fn) => { wakeSmallResultSender = fn; }, timeoutMs: SMALL_RESULT_TIMEOUT_MS }),
+        runResultLane(largeResultQueue, { setWake: (fn) => { wakeLargeResultSender = fn; }, timeoutMs: LARGE_RESULT_TIMEOUT_MS })
+      ]);
     },
     async stop() {
       stopped = true;
       const executions = [...inFlight.values()];
       for (const controller of controllers) controller.abort();
       for (const controller of executionControllers) controller.abort();
-      const wake = wakeResultSender;
-      wakeResultSender = null;
-      wake?.();
+      const wakeSmall = wakeSmallResultSender;
+      wakeSmallResultSender = null;
+      wakeSmall?.();
+      const wakeLarge = wakeLargeResultSender;
+      wakeLargeResultSender = null;
+      wakeLarge?.();
       const wakeRevocation = wakeRevocationWaiter;
       wakeRevocationWaiter = null;
       wakeRevocation?.();
