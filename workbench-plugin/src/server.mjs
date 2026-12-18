@@ -234,12 +234,19 @@ async function reconcileProposals(wb) {
   for (const [sid, recs] of bySession.entries()) {
     const live = byId.get(sid)
     if (live && !seenAttention.has(sid) && (live.status === 'done' || live.status === 'idle')) {
-      for (const rec of recs.filter((item) => item?.data?.status === 'open')) {
-        await wb.data.update('proposals', rec.id, {
-          ...rec.data,
-          status: 'dismissed',
-          resolved_at: scan.nowIso
-        })
+      // A healthy session marks the end of the previous failure episode. Clear
+      // failure keys from both open and already-dismissed proposals so the same
+      // failure is surfaced again if it recurs after this recovery boundary.
+      for (const rec of recs.filter((item) =>
+        item?.data?.status === 'open' || item?.data?.failure_key
+      )) {
+        const recovered = { ...rec.data }
+        if (recovered.status === 'open') {
+          recovered.status = 'dismissed'
+          recovered.resolved_at = scan.nowIso
+        }
+        recovered.failure_key = null
+        await wb.data.update('proposals', rec.id, recovered)
       }
     }
   }
