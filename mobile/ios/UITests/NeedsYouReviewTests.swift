@@ -206,6 +206,8 @@ final class NeedsYouReviewTests: XCTestCase {
         XCTAssertTrue(labelled(app, "merge or wait").waitForExistence(timeout: 5), "The regression card leads")
         XCTAssertEqual(pipeTexts(in: deck).count, 0, "No raw Markdown table on the card")
         XCTAssertFalse(labelled(app, "paseo:").exists, "No internal routing on the card")
+        let choiceStrip = element(app, "supervisor-card-choice-strip")
+        XCTAssertTrue(choiceStrip.waitForExistence(timeout: 5), "Decision choices use a horizontally scrollable strip")
         let recommended = element(app, "supervisor-card-choice-0")
         XCTAssertTrue(recommended.waitForExistence(timeout: 5))
         XCTAssertEqual(recommended.label, "Wait for teammate review")
