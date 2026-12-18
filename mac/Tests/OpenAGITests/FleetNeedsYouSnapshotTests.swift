@@ -14,6 +14,7 @@ import XCTest
 @MainActor
 final class FleetNeedsYouSnapshotTests: XCTestCase {
   private var outputDirectory: URL?
+  private var savedColorMode: WorkspaceAppearanceMode?
 
   override func setUp() async throws {
     guard let dir = ProcessInfo.processInfo.environment["OPENAGI_UI_SNAPSHOT_DIR"], !dir.isEmpty else {
@@ -29,6 +30,7 @@ final class FleetNeedsYouSnapshotTests: XCTestCase {
   }
 
   override func tearDown() async throws {
+    if let mode = savedColorMode { WorkspaceAppearanceStore.shared.colorMode = mode }
     // Leave the shared consumer as other tests expect it: no supervisor.
     FleetConsumer.shared.apply(try JSONDecoder().decode(FleetState.self, from: Data("{}".utf8)))
   }
@@ -58,6 +60,11 @@ final class FleetNeedsYouSnapshotTests: XCTestCase {
 
   private func render<V: View>(_ view: V, appearance: NSAppearance.Name, file: String) throws {
     guard let dir = outputDirectory else { return }
+    // The workspace applies the app's saved appearance over the window's, so
+    // "dark" rendered light on a light-mode runner. Set the app's own mode.
+    let store = WorkspaceAppearanceStore.shared
+    if savedColorMode == nil { savedColorMode = store.colorMode }
+    store.colorMode = appearance == .darkAqua ? .dark : .light
     try WorkspaceSnapshotRenderer.render(view, appearance: appearance, directory: dir, name: (file as NSString).deletingPathExtension)
   }
 }

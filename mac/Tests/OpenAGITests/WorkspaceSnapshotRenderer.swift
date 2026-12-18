@@ -40,7 +40,22 @@ enum WorkspaceSnapshotRenderer {
 
     let frameView = window.contentView?.superview ?? window.contentView!
     let bounds = frameView.bounds
-    if let rep = frameView.bitmapImageRepForCachingDisplay(in: bounds) {
+    // Draw at Retina scale even on a 1x runner display, so the images stay
+    // sharp when shown large (site, store, review).
+    let scale: CGFloat = 2
+    if let rep = NSBitmapImageRep(
+      bitmapDataPlanes: nil,
+      pixelsWide: Int(bounds.width * scale),
+      pixelsHigh: Int(bounds.height * scale),
+      bitsPerSample: 8,
+      samplesPerPixel: 4,
+      hasAlpha: true,
+      isPlanar: false,
+      colorSpaceName: .deviceRGB,
+      bytesPerRow: 0,
+      bitsPerPixel: 0
+    ) {
+      rep.size = bounds.size
       frameView.cacheDisplay(in: bounds, to: rep)
       if let png = rep.representation(using: .png, properties: [:]) {
         try png.write(to: directory.appendingPathComponent("\(name).png"))
