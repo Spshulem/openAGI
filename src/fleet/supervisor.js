@@ -152,11 +152,13 @@ const MAX_NEW_BRANCH_LOOKUPS = 48;
 const BRANCH_LOOKUP_CONCURRENCY = 6;
 const BRANCH_LOOKUP_TTL_MS = 30 * MIN;
 const START_DELAY_MS = 5_000;
-// An owner turn in a coding or Paseo chat runs the request intake this long
-// after it (scheduleOwnerRequestIntake): every turn of a burst is read by one
-// run, and a scan's own intake that ran after the last of them stands in for
-// it. A request typed in a chat reaches Requests up to this much later.
-export const OWNER_REQUEST_INTAKE_COALESCE_MS = 15_000;
+// An owner turn in a coding or Paseo chat runs the request intake
+// OWNER_REQUEST_INTAKE_DELAY_MS after it, but never sooner than
+// OWNER_REQUEST_INTAKE_MIN_GAP_MS after the last intake ended (a chat turn's
+// or a scan's): it costs seconds on a large fleet. Turns that arrive while a
+// run waits are read by that one run (scheduleOwnerRequestIntake).
+export const OWNER_REQUEST_INTAKE_DELAY_MS = 250;
+export const OWNER_REQUEST_INTAKE_MIN_GAP_MS = 15_000;
 // How often the running service tells its store so (FleetStore.markRunning).
 const RUNNING_MARK_MS = 60_000;
 const AUTO_TRACK_OWNER_REQUEST_RE = /\b(?:fix|build|create|implement|add|remove|delete|deploy|ship|merge|send|tell|nudge|ping|rewrite|push|upload|record|submit|publish|install|start|run|update|verify|audit|investigate|check|review|make\s+sure|get\s+(?:this|it)|keep\s+(?:on|this)|follow\s+up|finish|complete)\b/i;
@@ -11469,6 +11471,7 @@ Command preview: ${card.command ?? "(not supplied)"}`,
     const messages = this.getSupervisorChatMessages();
     if (!messages.length) {
       this._ownerTurnsRead = Math.max(this._ownerTurnsRead ?? 0, turnsSignalled);
+      this._ownerIntakeEndedAt = Date.now();
       return { captured: 0, tracked: 0, requests: 0 };
     }
     const portfolio = this.getPortfolio({ limit: 100 });
@@ -11585,22 +11588,28 @@ Command preview: ${card.command ?? "(not supplied)"}`,
       this.emitFleet("active-work-updated");
       this.emitFleet("requests-updated");
     }
+    this._ownerIntakeEndedAt = Date.now();
     return { captured: requestLedger.items?.length ?? 0, tracked, requests: requestLedger };
   }
 
   // An owner turn arrived in a coding or Paseo chat. The intake reads every
-  // chat and rebuilds the whole ledger (seconds on a large fleet), so a burst
-  // of turns runs it once, OWNER_REQUEST_INTAKE_COALESCE_MS after the first;
-  // and not at all when a run since the last turn (the scan's own, at its
-  // end) has already read them.
+  // chat and rebuilds the whole ledger (seconds on a large fleet). It runs
+  // OWNER_REQUEST_INTAKE_DELAY_MS after the turn, or
+  // OWNER_REQUEST_INTAKE_MIN_GAP_MS after the last intake ended if that is
+  // later; turns arriving meanwhile join that run, and it is skipped when an
+  // intake since (the scan's own, at its end) has already read every turn.
   scheduleOwnerRequestIntake() {
     this._ownerTurnsSignalled = (this._ownerTurnsSignalled ?? 0) + 1;
     if (this._ownerRequestIntakeTimer) return;
+    const delayMs = this.deps.ownerRequestIntakeDelayMs ?? OWNER_REQUEST_INTAKE_DELAY_MS;
+    const gapMs = this.deps.ownerRequestIntakeMinGapMs ?? OWNER_REQUEST_INTAKE_MIN_GAP_MS;
+    const sinceLastMs = Number.isFinite(this._ownerIntakeEndedAt) ? Date.now() - this._ownerIntakeEndedAt : Infinity;
     this._ownerRequestIntakeTimer = setTimeout(() => {
       this._ownerRequestIntakeTimer = null;
       if ((this._ownerTurnsRead ?? 0) >= this._ownerTurnsSignalled) return;
       try { this.reconcileOwnerRequestIntake(); } catch { /* intake must never break the coding event path */ }
-    }, this.deps.ownerRequestIntakeCoalesceMs ?? OWNER_REQUEST_INTAKE_COALESCE_MS);
+      finally { this._ownerIntakeEndedAt = Date.now(); }
+    }, Math.max(delayMs, Math.min(gapMs, gapMs - sinceLastMs)));
     this._ownerRequestIntakeTimer.unref?.();
   }
 
@@ -16713,9 +16722,12 @@ Command preview: ${card.command ?? "(not supplied)"}`,
       // Allow live idle threads to expire stale unconfirmed receipt holds
       // after cooldown before policy/delivery evaluation.
       try {
-        for (const key of store.retryUndelivered(started, { threadsByKey: byKey })) {
-          store.recordAction({ kind: "nudge", playbook: "delivery-retry", threadKey: key, status: "done", reason: "stale delivery hold expired after live idle confirmation; Supervisor resumes automatically" });
-        }
+        // One state.json write for the retries and their records.
+        this.batchStoreWrites(() => {
+          for (const key of store.retryUndelivered(started, { threadsByKey: byKey })) {
+            store.recordAction({ kind: "nudge", playbook: "delivery-retry", threadKey: key, status: "done", reason: "stale delivery hold expired after live idle confirmation; Supervisor resumes automatically" });
+          }
+        });
       } catch { /* best-effort */ }
 
       let failoversThisTick = 0;

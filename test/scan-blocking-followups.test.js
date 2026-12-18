@@ -5,9 +5,10 @@ import os from "node:os";
 import path from "node:path";
 
 import { FleetStore } from "../src/fleet/store.js";
-import { FleetSupervisor, OWNER_REQUEST_INTAKE_COALESCE_MS } from "../src/fleet/supervisor.js";
-import { createFleetCapability } from "../src/fleet/remote.js";
-import { createNodeControlWorker } from "../src/node-control.js";
+import { FleetSupervisor, OWNER_REQUEST_INTAKE_DELAY_MS, OWNER_REQUEST_INTAKE_MIN_GAP_MS } from "../src/fleet/supervisor.js";
+import { createFleetCapability, RemoteFleetSupervisor } from "../src/fleet/remote.js";
+import { createFleetRoute, STATE_IN_ENVELOPE } from "../src/fleet/routes.js";
+import { createNodeControlWorker, MAX_NODE_RESULT_BYTES } from "../src/node-control.js";
 import { buildSupervisorCard } from "../src/fleet/cards.js";
 import { requestMatchingForTests as m } from "../src/fleet/requests-ledger.js";
 
@@ -120,6 +121,25 @@ test("a write whose caller checks it lands at once inside a batch, and a failed 
   assert.equal(fs.readFileSync(store.journalPath, "utf8").trim().split("\n").length, 3);
 });
 
+test("a checked write that fails inside a batch leaves the batch's earlier changes for its own write", (t) => {
+  const dir = tempDir(t, "openagi-store-checked-fail-");
+  const store = new FleetStore({ dir, now: () => NOW });
+  const statePath = store.statePath;
+  const blocked = path.join(dir, "blocked");
+  fs.mkdirSync(path.join(blocked, "inside"), { recursive: true });
+  store.batch(() => {
+    record(store, 1);
+    store.statePath = blocked;
+    assert.throws(() => store.setMode("auto"), /could not be saved/);
+    assert.notEqual(store.state.mode, "auto", "the mode change is undone");
+    store.statePath = statePath;
+  });
+  assert.equal(store.lastWriteError, null);
+  const saved = JSON.parse(fs.readFileSync(statePath, "utf8"));
+  assert.deepEqual(saved.actions.map(a => a.threadKey), ["codex:t1"], "the record made before the failed write reached the disk");
+  assert.notEqual(saved.mode, "auto");
+});
+
 function gateSupervisor(t, { batch = true } = {}) {
   const dir = tempDir(t, "openagi-gate-");
   const verdicts = ["wait", "ask-owner", "send", "error"];
@@ -170,26 +190,56 @@ test("the decisions pass writes state.json once for all its new verdicts, record
   assert.deepEqual(batched.items.map(item => item.decision), plain.items.map(item => item.decision));
 });
 
-test("the fleet capability builds the state once for a GET /fleet/api/state reply, and sends the same reply", async () => {
+test("the fleet capability's state reply carries the state once, in its envelope, and the main applies it as before", async (t) => {
   let reads = 0;
   // Every read returns an equal but separate object, as getState() does.
   const state = () => ({
-    mode: "observe", snapshot: { threads: [{ key: "codex:t1" }] }, actions: [],
+    mode: "observe", enabled: true, lastError: null, snapshot: { threads: [{ key: "codex:t1" }] }, actions: [],
     questions: [{ id: "fq_1", status: "open", title: "Merge?", contextSnapshot: { repo: "acme/app" } }],
     reviewClosed: [{ id: "fq_0", status: "answered", answeredAt: "2026-12-17T00:00:00Z", contextSnapshot: { repo: "acme/app" } }],
-    cards: [{ id: "fq_1", questionId: "fq_1", headline: "Merge?" }]
+    cards: [{ id: "fq_1", questionId: "fq_1", headline: "Merge?" }],
+    ledger: { "codex:t1": { nudges: 1 } }, lastPrReads: { "acme/app#1": "2026-12-18T04:00:00Z" }
   });
-  const supervisor = { getState: () => { reads += 1; return state(); }, getActiveWork: () => ({ items: [] }), trackWork: () => ({ id: "aw_1" }) };
+  const activeWork = () => ({ items: [{ id: "aw_1" }], prompts: [{ id: "p1", mark: "m1" }] });
+  const supervisor = { getState: () => { reads += 1; return state(); }, getActiveWork: activeWork, trackWork: () => ({ id: "aw_1" }) };
   const capability = createFleetCapability(supervisor);
   const wire = await capability.invoke("request", { method: "GET", path: "/fleet/api/state" });
-  assert.equal(reads, 1);
-  // What the old reply held: the route's body, then a second, separate read.
-  const route = createFleetCapability({ ...supervisor, getState: state });
-  const old = await route.invoke("request", { method: "GET", path: "/fleet/api/state" });
-  assert.equal(JSON.stringify(wire), JSON.stringify({ response: old.response, state: state(), activeWork: { items: [] } }));
+  assert.equal(reads, 1, "one state read per reply");
+  assert.deepEqual(wire.response, { status: 200, body: STATE_IN_ENVELOPE });
   assert.deepEqual(wire.state, state());
-  assert.equal(wire.response.status, 200);
-  assert.ok(wire.response.body.cards[0].revision);
+  assert.deepEqual(wire.activeWork, activeWork());
+
+  // What the old reply held: the route's full answer as its body (the HTTP
+  // route still answers with it), then a second read in the envelope.
+  const route = createFleetRoute({ supervisor: { ...supervisor, getState: state } });
+  const body = (await route("GET", "/fleet/api/state", new URL("http://localhost/fleet/api/state"), async () => ({}))).body;
+  assert.ok(body.cards[0].revision, "the HTTP route's own answer is unchanged");
+  assert.equal(body.ledger, undefined);
+  const old = { response: { status: 200, body }, state: state(), activeWork: activeWork() };
+  assert.ok(JSON.stringify(wire).length < JSON.stringify(old).length * 0.75);
+
+  // The main applies either reply the same way: same state, same mirrored
+  // Active Work, same answer from its own state route.
+  const mains = [old, wire].map((reply) => {
+    const dir = tempDir(t, "openagi-main-");
+    const runtime = { nodeCapabilities: { dispatch: async () => JSON.parse(JSON.stringify(reply)) } };
+    const main = new RemoteFleetSupervisor({ runtime, nodeId: "worker-a", dataDir: dir });
+    t.after(() => main.stop());
+    return main;
+  });
+  const routes = mains.map((main) => createFleetRoute({ supervisor: main }));
+  const answers = [];
+  for (const [n, main] of mains.entries()) {
+    // The state read still answers with the state (here, the one applied).
+    const returned = await main.request("GET", "/fleet/api/state");
+    assert.equal(returned.questions[0].id, "fq_1");
+    assert.equal(returned.mode, "observe");
+    const answer = await routes[n]("GET", "/fleet/api/state", new URL("http://localhost/fleet/api/state"), async () => ({}));
+    answers.push({ state: main.getState(), activeWork: main.activeWorkSignature, answer: answer.body, status: answer.status });
+  }
+  assert.equal(answers[1].status, 200);
+  assert.deepEqual(answers[1], answers[0]);
+  assert.equal(answers[1].state.questions[0].id, "fq_1");
 
   // Any other request still reads the state for the envelope after the route.
   reads = 0;
@@ -197,11 +247,12 @@ test("the fleet capability builds the state once for a GET /fleet/api/state repl
   assert.deepEqual(other.response.body, { id: "aw_1" });
   assert.deepEqual(other.state, state());
   assert.equal(reads, 1);
-  // A lightweight read sends no state at all.
+  // A lightweight state read sends no envelope state: its body is the full answer.
   reads = 0;
   const light = await capability.invoke("request", { method: "GET", path: "/fleet/api/state", lightweight: true });
   assert.equal(light.lightweight, true);
   assert.equal(light.state, undefined);
+  assert.deepEqual(light.response.body, body);
   assert.equal(reads, 1);
 });
 
@@ -233,6 +284,40 @@ test("a node result is serialised once, and the upload is exactly that serialisa
   assert.equal(serialised, 1, "the size check's JSON is the one sent");
   assert.equal(typeof uploaded, "string");
   assert.equal(uploaded, JSON.stringify({ nodeId: "node-a", commandId: "state-read", result: result.toJSON() }));
+});
+
+test("a node result near the transport limit is logged with its size, still sent", async (t) => {
+  const warnings = [];
+  t.mock.method(console, "warn", (line) => warnings.push(line));
+  const result = { blob: "x".repeat(Math.ceil(MAX_NODE_RESULT_BYTES * 0.85)) };
+  let handOut = true;
+  let uploaded = 0;
+  let done;
+  const delivered = new Promise((resolve) => { done = resolve; });
+  const worker = createNodeControlWorker({
+    remote: "https://main.example.test", token: "scoped", nodeId: "node-a",
+    capabilities: async () => [], retryMs: 1,
+    execute: async () => result,
+    fetchImpl: async (url, { signal, body }) => {
+      if (url.endsWith("/poll")) {
+        if (!handOut) return new Promise((_, reject) => signal.addEventListener("abort", reject));
+        handOut = false;
+        return Response.json({ command: { id: "state-read", nodeId: "node-a", capability: "fleet-supervisor", operation: "request",
+          payload: { method: "GET", path: "/fleet/api/state" }, expiresAt: new Date(Date.now() + 30_000).toISOString() } });
+      }
+      uploaded = Buffer.byteLength(body);
+      done();
+      return Response.json({ ok: true });
+    }
+  });
+  t.after(() => worker.stop());
+  worker.start();
+  await delivered;
+  assert.equal(warnings.length, 1);
+  const logged = JSON.parse(warnings[0]);
+  assert.deepEqual({ ...logged, bytes: undefined }, { event: "node.result_large", capability: "fleet-supervisor", operation: "request",
+    method: "GET", path: "/fleet/api/state", bytes: undefined, limitBytes: MAX_NODE_RESULT_BYTES, sent: true });
+  assert.equal(logged.bytes, uploaded);
 });
 
 test("a card built from the deck's complete known sets equals one that rebuilds them", () => {
@@ -296,61 +381,98 @@ test("the match index lists a thread's Active Work rows in their original order"
   }
 });
 
-function intakeSupervisor(t, delayMs) {
-  const dir = tempDir(t, "openagi-intake-coalesce-");
+function intakeSupervisor(t) {
+  const dir = tempDir(t, "openagi-intake-schedule-");
   const sup = new FleetSupervisor({
     dataDir: dir,
     runtime: { codingStore: { listAllChats: () => [], readAllEvents: () => [] } },
     config: { paseo: { enabled: false } },
-    deps: { getSupervisorChatMessages: () => [], ...(delayMs === undefined ? {} : { ownerRequestIntakeCoalesceMs: delayMs }) }
+    deps: { getSupervisorChatMessages: () => [] }
   });
   let runs = 0;
   const intake = sup.reconcileOwnerRequestIntake.bind(sup);
   sup.reconcileOwnerRequestIntake = (...args) => { runs += 1; return intake(...args); };
+  t.mock.timers.enable({ apis: ["setTimeout", "Date"], now: NOW });
   t.after(() => sup.stop());
   return { sup, runs: () => runs };
 }
 
-const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+const DELAY = OWNER_REQUEST_INTAKE_DELAY_MS;
+const GAP = OWNER_REQUEST_INTAKE_MIN_GAP_MS;
 
-test("owner chat turns run the request intake once per burst, after the coalescing delay", async (t) => {
-  assert.equal(OWNER_REQUEST_INTAKE_COALESCE_MS, 15_000);
-  const { sup, runs } = intakeSupervisor(t, 40);
+test("an owner chat turn runs the request intake soon after it, and turns while a run waits join it", (t) => {
+  assert.equal(DELAY, 250);
+  assert.equal(GAP, 15_000);
+  const { sup, runs } = intakeSupervisor(t);
+  // A turn with no intake in the last GAP runs as before, DELAY later.
   sup.scheduleOwnerRequestIntake();
   sup.scheduleOwnerRequestIntake();
-  await wait(10);
+  t.mock.timers.tick(DELAY - 1);
+  assert.equal(runs(), 0);
   sup.scheduleOwnerRequestIntake();
-  assert.equal(runs(), 0, "nothing runs before the delay");
-  await wait(80);
-  assert.equal(runs(), 1, "one run reads the whole burst");
-  // A later turn starts a new window.
+  t.mock.timers.tick(1);
+  assert.equal(runs(), 1, "one run reads the turns so far");
+  // A turn soon after that run waits until GAP after it ended, and every
+  // turn meanwhile joins it.
+  t.mock.timers.tick(1_000);
   sup.scheduleOwnerRequestIntake();
-  await wait(80);
-  assert.equal(runs(), 2);
+  t.mock.timers.tick(5_000);
+  sup.scheduleOwnerRequestIntake();
+  t.mock.timers.tick(GAP - 6_000 - 1);
+  assert.equal(runs(), 1, "no second run within GAP of the first");
+  t.mock.timers.tick(1);
+  assert.equal(runs(), 2, "one run, GAP after the last ended");
+  // Long after, a turn runs DELAY later again.
+  t.mock.timers.tick(GAP);
+  sup.scheduleOwnerRequestIntake();
+  t.mock.timers.tick(DELAY);
+  assert.equal(runs(), 3);
+  sup.stop();
 });
 
-test("a scan's intake after the last owner turn stands in for the turn's own run", async (t) => {
-  const { sup, runs } = intakeSupervisor(t, 40);
+test("a scan's intake spaces out the next chat-turn run, and stands in for it when it read every turn", (t) => {
+  const { sup, runs } = intakeSupervisor(t);
+  // A turn just before the scan's intake: that intake read it, so the turn's
+  // own run is skipped.
   sup.scheduleOwnerRequestIntake();
   sup.reconcileOwnerRequestIntake({ now: NOW }); // the scan's own, at its end
-  await wait(80);
+  t.mock.timers.tick(GAP);
   assert.equal(runs(), 1, "the turn was read by the scan's run: no second run");
 
-  // A turn after the scan's run is not covered by it: the window's run
-  // still goes ahead.
-  sup.scheduleOwnerRequestIntake();
-  await wait(10);
+  // A turn just after the scan's intake waits GAP from it, then runs.
   sup.reconcileOwnerRequestIntake({ now: NOW });
-  assert.equal(runs(), 2);
+  t.mock.timers.tick(2_000);
   sup.scheduleOwnerRequestIntake();
-  await wait(80);
+  t.mock.timers.tick(GAP - 2_000 - 1);
+  assert.equal(runs(), 2);
+  t.mock.timers.tick(1);
   assert.equal(runs(), 3, "the turn after the scan's run gets its own run");
+
+  // A failing run still counts for the spacing, and the next turn retries.
+  const intake = sup.reconcileOwnerRequestIntake;
+  let failing = true;
+  sup.reconcileOwnerRequestIntake = (...args) => { if (failing) { failing = false; throw new Error("intake failed"); } return intake(...args); };
+  t.mock.timers.tick(GAP);
+  sup.scheduleOwnerRequestIntake();
+  t.mock.timers.tick(DELAY);
+  assert.equal(failing, false, "the run threw and was swallowed");
+  sup.scheduleOwnerRequestIntake();
+  t.mock.timers.tick(GAP - 1);
+  assert.equal(runs(), 3);
+  t.mock.timers.tick(1);
+  assert.equal(runs(), 4, "the next turn retries after the gap");
+  sup.stop();
 });
 
-test("stopping the supervisor drops a pending chat-turn intake", async (t) => {
-  const { sup, runs } = intakeSupervisor(t, 30);
+test("stopping the supervisor drops a pending chat-turn intake", (t) => {
+  const { sup, runs } = intakeSupervisor(t);
   sup.scheduleOwnerRequestIntake();
   sup.stop();
-  await wait(60);
+  t.mock.timers.tick(GAP);
   assert.equal(runs(), 0);
+  // A later turn schedules again.
+  sup.scheduleOwnerRequestIntake();
+  t.mock.timers.tick(DELAY);
+  assert.equal(runs(), 1);
+  sup.stop();
 });

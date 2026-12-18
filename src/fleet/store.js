@@ -4128,14 +4128,16 @@ export class FleetStore {
   // For a caller that reads lastWriteError right after to learn whether its
   // change reached the disk (a mode change, a lock, a queued message, a
   // claim): written at once, also inside a batch. What the batch changed
-  // before is written with it. Outside a batch it is _save().
+  // before is written with it; if that write fails, the batch's own write
+  // at its end tries again (the caller has undone only its own change).
+  // Outside a batch it is _save().
   _saveNow() {
     if (!(this._batchDepth > 0)) {
       this._save();
       return;
     }
-    this._batchDirty = false;
     this._write();
+    this._batchDirty = Boolean(this.lastWriteError);
   }
 
   _write() {

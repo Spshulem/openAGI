@@ -319,6 +319,14 @@ function slimQuestionsForHttp(list) {
   return [...open, ...keptHistorical];
 }
 
+// The body of GET /fleet/api/state in the fleet capability's full reply to
+// the main. That reply's envelope carries the whole state, which is what
+// the main applies (RemoteFleetSupervisor.request); the body was a second
+// copy of it that the main never read (its own state route answers from the
+// envelope's state), and it doubled the reply to ~10 MB, near the 12 MiB
+// node result limit, every 30 s.
+export const STATE_IN_ENVELOPE = Object.freeze({ stateInEnvelope: true });
+
 export function slimHttpState(raw) {
   if (!raw || typeof raw !== "object") return raw;
   const out = { ...raw };
@@ -582,9 +590,10 @@ export function createFleetRoute({ supervisor, pendingActions, dataDir, actAnswe
   // deadlineAt: when a remote caller stops waiting (ms, this clock); app
   // sends end before it. remote: the request came through the node broker.
   // actor/actorVia: server-verified initiator ("owner", "session:<id>", "agent:<id>", "client:<name>", "api-token") and optional device/surface ("node:<id>", "client:openagi-mac", "ui").
-  // keepState (the fleet capability's reply to the main): the state read
-  // GET /fleet/api/state answered from, as getState() returned it, so the
-  // reply's envelope carries that same read instead of building it again.
+  // keepState (the fleet capability's full reply to the main, which carries
+  // the whole state in its envelope and never reads this route's body):
+  // GET /fleet/api/state puts its state read there, as getState() returned
+  // it, and answers with STATE_IN_ENVELOPE instead of a second copy of it.
   return async function fleetRoute(method, pathname, url, readBody, { deadlineAt = null, remote = false, actor = null, actorVia = null, keepState = null } = {}) {
     const resolvedActor = typeof actor === "object" && actor !== null
       ? (actor.by || (remote ? "remote-node" : "api-client"))
@@ -1914,10 +1923,11 @@ export function createFleetRoute({ supervisor, pendingActions, dataDir, actAnswe
         if (url?.searchParams?.get("reconcile") === "1" && typeof supervisor.reconcileOpenQuestions === "function") {
           await supervisor.reconcileOpenQuestions().catch(() => {});
         }
-        // state(), with the read it was built from kept for the caller.
-        const read = supervisor.getState();
-        if (keepState) keepState.state = read;
-        return ok(slimHttpState(withCardRevisions(read)));
+        if (keepState) {
+          keepState.state = supervisor.getState();
+          return ok(STATE_IN_ENVELOPE);
+        }
+        return ok(state());
       }
       if (parts.length === 1 && parts[0] === "reconcile") {
         if (method !== "POST") return fail(405, "Use POST.");

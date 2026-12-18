@@ -5,6 +5,9 @@ const DEFAULT_COMMAND_TIMEOUT_MS = 30_000;
 const DEFAULT_POLL_MS = 20_000;
 // The hub limits the complete POST body, including node and command IDs.
 export const MAX_NODE_RESULT_BYTES = 12 * 1024 * 1024;
+// A worker logs a result past this share of the limit (createNodeControlWorker).
+const LARGE_RESULT_WARN_BYTES = Math.floor(MAX_NODE_RESULT_BYTES * 0.8);
+const LARGE_RESULT_LOG_MS = 10 * 60 * 1000;
 const MAX_COMMAND_BYTES = 256 * 1024;
 const MAX_POLL_RESPONSE_BYTES = 256 * 1024;
 const MAX_QUEUED_COMMANDS = 20;
@@ -463,9 +466,33 @@ export function createNodeControlWorker({
     }
   };
 
+  // A result over the limit reaches the main only as node-result-too-large
+  // (for the main's 30 s state read: it keeps showing what it had), so one
+  // near or over it is logged, at most once per LARGE_RESULT_LOG_MS.
+  let largeResultLoggedAt = 0;
+  const noteLargeResult = (command, bytes) => {
+    const at = Date.now();
+    if (at - largeResultLoggedAt < LARGE_RESULT_LOG_MS) return;
+    largeResultLoggedAt = at;
+    const field = (value, max) => (typeof value === "string" ? value.slice(0, max) : null);
+    try {
+      console.warn(JSON.stringify({
+        event: "node.result_large",
+        capability: field(command.capability, 60),
+        operation: field(command.operation, 60),
+        method: field(command.payload?.method, 10),
+        path: field(command.payload?.path, 120),
+        bytes,
+        limitBytes: MAX_NODE_RESULT_BYTES,
+        sent: bytes <= MAX_NODE_RESULT_BYTES
+      }));
+    } catch { /* logging never blocks a result */ }
+  };
+
   // A result envelope's JSON, made once for the size check and sent as is:
-  // a fleet state reply is ~9 MB, and serialising it again for the upload
-  // blocked the process a second time. Held only until it is delivered.
+  // a fleet reply carries the whole state (~5 MB), and serialising it again
+  // for the upload blocked the process a second time. Held only until it is
+  // delivered.
   const serializedResults = new WeakMap();
 
   const enqueueResult = (envelope) => {
@@ -501,7 +528,9 @@ export function createNodeControlWorker({
         // The same keys in the same order as the envelope below: this is the
         // exact body uploaded.
         text = JSON.stringify({ nodeId, commandId: command.id, result });
-        if (Buffer.byteLength(text) > MAX_NODE_RESULT_BYTES) {
+        const bytes = Buffer.byteLength(text);
+        if (bytes > LARGE_RESULT_WARN_BYTES) noteLargeResult(command, bytes);
+        if (bytes > MAX_NODE_RESULT_BYTES) {
           text = null;
           throw Object.assign(new Error("node command result exceeded the transport limit"), {
             code: "node-result-too-large", nodeSequenceConsumed: true
