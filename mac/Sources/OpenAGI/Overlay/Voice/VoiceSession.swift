@@ -94,6 +94,32 @@ struct VoiceConnection {
     return octets.count == 4 && name.split(separator: ".").count == 4 && octets[0] == 100 && (64...127).contains(octets[1])
   }
 
+  enum Source: Equatable {
+    case remote(base: String, token: String)
+    /// This Mac's own daemon. On a Mac paired to a main it proxies voice
+    /// upstream with the pairing's owner credential, so the app needs none.
+    case localDaemon
+  }
+
+  /// Where Mac voice connects. An explicit capture target wins. A Mac paired
+  /// to a main goes through its local daemon (which proxies to the main with
+  /// the pairing), never a separately saved outreach token that goes stale
+  /// when the main rotates or the Mac re-pairs. Otherwise the outreach main,
+  /// then the local daemon.
+  static func source(captureURL: String, captureToken: String, nodePairing: Data?,
+                     outreachURL: String, outreachToken: String) -> Source {
+    let capture = captureURL.trimmingCharacters(in: .whitespacesAndNewlines)
+    if !capture.isEmpty { return .remote(base: capture, token: captureToken) }
+    struct Pairing: Decodable { let remote: String?; let nodeEnrollmentConfirmed: Bool? }
+    if let data = nodePairing, let pairing = try? JSONDecoder().decode(Pairing.self, from: data),
+       let remote = pairing.remote, !remote.isEmpty, pairing.nodeEnrollmentConfirmed == true {
+      return .localDaemon
+    }
+    let outreach = outreachURL.trimmingCharacters(in: .whitespacesAndNewlines)
+    if !outreach.isEmpty && !outreachToken.isEmpty { return .remote(base: outreach, token: outreachToken) }
+    return .localDaemon
+  }
+
   static func failureMessage(status: Int?) -> String {
     switch status {
     case 404: return "Voice is off on the hub. Click Enable Voice on Hub (or set OPENAGI_VOICE=1 on the hub) to enable it for all paired devices."

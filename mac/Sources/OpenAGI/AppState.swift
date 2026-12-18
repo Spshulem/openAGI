@@ -177,15 +177,13 @@ final class AppState: ObservableObject {
   }
 
   func voiceConnection() throws -> VoiceConnection {
-    let captureURL = captureRemoteURL.trimmingCharacters(in: .whitespacesAndNewlines)
-    if !captureURL.isEmpty {
-      return try VoiceConnection(base: captureURL, token: captureRemoteToken)
+    let pairing = try? Data(contentsOf: Self.dataDir().appendingPathComponent("node.json"))
+    let source = VoiceConnection.source(captureURL: captureRemoteURL, captureToken: captureRemoteToken, nodePairing: pairing,
+                                        outreachURL: outreachRemoteURL, outreachToken: outreachToken)
+    switch source {
+    case let .remote(base, token): return try VoiceConnection(base: base, token: token)
+    case .localDaemon: return try VoiceConnection(base: baseURL.absoluteString, token: authToken() ?? "")
     }
-    let outreachURL = outreachRemoteURL.trimmingCharacters(in: .whitespacesAndNewlines)
-    if !outreachURL.isEmpty && !outreachToken.isEmpty {
-      return try VoiceConnection(base: outreachURL, token: outreachToken)
-    }
-    return try VoiceConnection(base: baseURL.absoluteString, token: authToken() ?? "")
   }
 
   static func readEnvFile() -> [String: String] {
