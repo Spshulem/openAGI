@@ -10,6 +10,7 @@ import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { appendJsonLine, ensureDir, readJsonFile, writeJsonAtomic, writeTextAtomic } from "../file-utils.js";
+import { trackHeldWrites, untrackHeldWrites } from "../held-writes.js";
 import { REMEDIES, suggestionPlan } from "./remedies.js";
 import { DEFAULTS, DELIVERED_NOTHING_RE, MODES, UNCERTAIN_DELIVERY_RE, UNDELIVERED_RETRY_MS, clampTail, clampText, clampTextLines, redactSecrets, shortHash } from "./contracts.js";
 import { feedbackPatch, fixRevision, normalizeFeedback, normalizeFixRequest } from "./feedback.js";
@@ -4131,8 +4132,8 @@ export class FleetStore {
       this._batchDirty = true;
       return;
     }
-    // While writes are held (holdWrites): once, when the code running now
-    // gives the event loop back.
+    // While writes are held (holdWrites): once, from the write the first
+    // held change queued.
     if (this._holdDepth > 0) {
       this._batchDirty = true;
       this._queueHeldWrite();
@@ -4161,24 +4162,44 @@ export class FleetStore {
     if (this._batchDirty && !(this._batchDepth > 0)) this._queueHeldWrite();
   }
 
-  // Hold state.json writes while a scan runs: a change made while held
-  // updates the state in memory as usual, and the file is written once when
-  // the code running now gives the event loop back (process.nextTick: before
-  // any other request, timer or signal is handled), and at the latest when
-  // the last hold is released. A scan asks, notifies and closes dozens of
-  // questions without waiting on anything in between, and each change
-  // rewrote the whole 6 MB file. Unlike batch(), a hold may span awaits: a
-  // change is never kept back past the synchronous run that made it.
-  // Returns release(); calling it again does nothing.
-  holdWrites() {
+  // Hold state.json writes while a scan runs. A scan asks, notifies and
+  // closes dozens of questions without waiting on anything in between, and
+  // each change rewrote the whole 6 MB file. While held, a change updates the
+  // state in memory as usual, and its write is queued once (process.nextTick).
+  // That write runs when the code running now, and every promise
+  // continuation already queued behind it, are done: before any timer, I/O
+  // callback or request is handled, but not between awaits of settled
+  // promises, so a change can stay in memory for the length of that run.
+  // It is also written when the last hold is released, by flushHeldWrites()
+  // (FleetSupervisor calls it before a send leaves the process), and at
+  // process exit (held-writes.js). Unlike batch(), a hold may span awaits.
+  // writeFirst: run before every write of state.json while this hold lasts
+  // (FleetSupervisor writes the held outreach file first, the order the
+  // per-change writes left them in). Returns release(); calling it again
+  // does nothing.
+  holdWrites({ writeFirst = null } = {}) {
     this._holdDepth = (this._holdDepth ?? 0) + 1;
+    if (typeof writeFirst === "function") (this._holdWriteFirst ??= []).push(writeFirst);
+    trackHeldWrites(this);
     let released = false;
     return () => {
       if (released) return;
       released = true;
       this._holdDepth -= 1;
-      if (!(this._holdDepth > 0)) this._writeHeld();
+      if (!(this._holdDepth > 0)) {
+        this._writeHeld();
+        untrackHeldWrites(this);
+      }
+      const at = typeof writeFirst === "function" ? (this._holdWriteFirst ?? []).indexOf(writeFirst) : -1;
+      if (at >= 0) this._holdWriteFirst.splice(at, 1);
     };
+  }
+
+  // Writes what a hold kept back, now (nothing when nothing is pending).
+  // exiting (held-writes.js): not into a directory that no longer exists.
+  flushHeldWrites({ exiting = false } = {}) {
+    if (exiting && !fs.existsSync(this.dir)) return;
+    this._writeHeld();
   }
 
   _queueHeldWrite() {
@@ -4198,6 +4219,12 @@ export class FleetStore {
   }
 
   _write() {
+    // A hold's writeFirst (holdWrites) goes first; its failure is its own.
+    if (this._holdWriteFirst?.length) {
+      for (const first of [...this._holdWriteFirst]) {
+        try { first(); } catch { /* reported by its store */ }
+      }
+    }
     // When the state was last written: the next start reads from it how long
     // the service was not running (_lastWrittenMs).
     this.state.savedAt = iso(this.now());

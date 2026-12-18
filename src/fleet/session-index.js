@@ -851,6 +851,9 @@ export class FleetSessionIndex {
   // until the database changes: total_changes() counts this connection's
   // writes, PRAGMA data_version moves when another connection commits; when
   // either cannot be read the corpus is read afresh. Shared and read-only.
+  // The vectors and content hashes are parsed once for both views (with and
+  // without archived sessions), and a row parsed for one view is the same
+  // object in the other: one copy in memory, whichever view is read first.
   _searchCorpus(includeArchived) {
     let version = null;
     try {
@@ -858,41 +861,57 @@ export class FleetSessionIndex {
       const other = this.db.prepare("PRAGMA data_version").get()?.data_version;
       if (own !== undefined && other !== undefined) version = `${own}:${other}`;
     } catch { version = null; }
+    let shared = this._searchCorpusCache;
+    if (!(version !== null && shared && shared.db === this.db && shared.version === version)) {
+      shared = { db: this.db, version, views: new Map(), embeddings: null, contentHashes: new Map() };
+      this._searchCorpusCache = version !== null ? shared : null;
+    }
     const cacheKey = includeArchived ? "all" : "unarchived";
-    const cached = this._searchCorpusCache?.get(cacheKey);
-    if (version !== null && cached && cached.db === this.db && cached.version === version) return cached;
-    // Omit transcript_excerpt during full metadata scan so multi-hundred-MB
-    // session-index.db files don't deserialize every transcript into memory;
-    // excerpts are loaded on demand only for matched candidateKeys.
-    const metaRows = this.db.prepare(`
-      SELECT
-        key, fingerprint, kind, provider, title, repo, workspace, branch,
-        pr_refs_json, pr_title, status, live, archived, last_activity_at,
-        job_to_be_done, goal, task_types_json, outcome, deliverables_json,
-        description, transcript_path, transcript_mtime_ms, transcript_size,
-        open_chat_json, meta_json, indexed_at
-      FROM sessions
-      ${includeArchived ? "" : "WHERE archived = 0"}
-    `).all();
+    const kept = shared.views.get(cacheKey);
+    if (kept) return kept;
     const rowsByKey = new Map();
-    for (const row of metaRows) {
-      const parsed = this._rowFromDb(row);
-      if (!includeArchived && parsed.archived) continue;
-      rowsByKey.set(parsed.key, parsed);
+    const otherView = shared.views.get(includeArchived ? "unarchived" : "all");
+    if (!includeArchived && otherView) {
+      // archived is 0 or 1 (setArchived, upsert): the rows WHERE archived = 0
+      // are the unarchived ones of the full view, in the same (rowid) order.
+      for (const [key, parsed] of otherView.rowsByKey) if (!parsed.archived) rowsByKey.set(key, parsed);
+    } else {
+      // Omit transcript_excerpt during full metadata scan so multi-hundred-MB
+      // session-index.db files don't deserialize every transcript into memory;
+      // excerpts are loaded on demand only for matched candidateKeys.
+      const metaRows = this.db.prepare(`
+        SELECT
+          key, fingerprint, kind, provider, title, repo, workspace, branch,
+          pr_refs_json, pr_title, status, live, archived, last_activity_at,
+          job_to_be_done, goal, task_types_json, outcome, deliverables_json,
+          description, transcript_path, transcript_mtime_ms, transcript_size,
+          open_chat_json, meta_json, indexed_at
+        FROM sessions
+        ${includeArchived ? "" : "WHERE archived = 0"}
+      `).all();
+      for (const row of metaRows) {
+        // A row the other view parsed from the same database is the same.
+        const parsed = otherView?.rowsByKey.get(row.key) ?? this._rowFromDb(row);
+        if (!includeArchived && parsed.archived) continue;
+        rowsByKey.set(parsed.key, parsed);
+      }
     }
-    const embeddings = [];
-    for (const row of this.db.prepare(`SELECT key, embedder_name, content_hash, vector_json FROM session_embeddings`).all()) {
-      // A vector that does not parse is skipped by the search, as before.
-      let vector = null;
-      try { vector = row.vector_json ? JSON.parse(row.vector_json) : null; } catch { vector = null; }
-      embeddings.push({ key: row.key, embedder_name: row.embedder_name, content_hash: row.content_hash, vector });
+    if (!shared.embeddings) {
+      const embeddings = [];
+      for (const row of this.db.prepare(`SELECT key, embedder_name, content_hash, vector_json FROM session_embeddings`).all()) {
+        // A vector that does not parse is skipped by the search, as before.
+        let vector = null;
+        try { vector = row.vector_json ? JSON.parse(row.vector_json) : null; } catch { vector = null; }
+        embeddings.push({ key: row.key, embedder_name: row.embedder_name, content_hash: row.content_hash, vector });
+      }
+      shared.embeddings = embeddings;
     }
-    const contentHashes = new Map();
+    const { contentHashes } = shared;
     const corpus = {
       db: this.db,
       version,
       rowsByKey,
-      embeddings,
+      embeddings: shared.embeddings,
       contentHashOf: (rec) => {
         let hash = contentHashes.get(rec.key);
         if (hash === undefined) {
@@ -902,12 +921,7 @@ export class FleetSessionIndex {
         return hash;
       }
     };
-    if (version !== null) {
-      this._searchCorpusCache ??= new Map();
-      this._searchCorpusCache.set(cacheKey, corpus);
-    } else {
-      this._searchCorpusCache?.delete(cacheKey);
-    }
+    if (version !== null) shared.views.set(cacheKey, corpus);
     return corpus;
   }
 

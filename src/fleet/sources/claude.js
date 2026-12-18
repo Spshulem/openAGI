@@ -38,7 +38,14 @@ const ACCOUNT_LIMITS = new Set(["session-limit", "usage-limit"]);
 const yieldToEventLoop = () => new Promise((resolve) => setImmediate(resolve));
 // Parsed transcript tails of unchanged files, across scans (tail-cache.js).
 const transcriptTails = createTailCache();
-const parseTranscriptTail = (text) => summarizeTranscript(parseJsonLines(text));
+// toolDescriptions only names the background tasks while the tail is read;
+// nothing reads it after, so a kept summary does not hold one entry per tool
+// call of the tail.
+const parseTranscriptTail = (text) => {
+  const summary = summarizeTranscript(parseJsonLines(text));
+  summary.toolDescriptions = new Map();
+  return summary;
+};
 // workflowLimitOf reads the clock only for a report row without a time.
 const readsTextOnly = (summary) => !(summary.workflowLimit && summary.workflowLimit.at === null);
 

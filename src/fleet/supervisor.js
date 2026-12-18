@@ -2057,6 +2057,8 @@ export class FleetSupervisor {
         value: async (args) => {
           const hold = this.directiveDeliveryHold(args);
           if (hold) return { status: "blocked", route: args?.route ?? null, detail: hold };
+          // What a scan holds back reaches the disk before the send goes out.
+          this.flushScanWrites();
           const result = await executor.deliver(args);
           if (isPresenceBlock(result) && args?.playbook !== "owner-message") this.idleWorkAt = this.now();
           return result;
@@ -2478,7 +2480,7 @@ export class FleetSupervisor {
     if (this.deps.notifier) return this.deps.notifier;
     // The notifier shares the supervisor's clock, so quiet hours and push
     // caps are judged at the same time the scan runs (and are testable).
-    this._notifier ??= createNotifier({ config: this.config, store: this.store, runtime: this.runtime, fetchImpl: this.deps.fetchImpl, now: () => new Date(this.now()), contextFor: (question) => this.decisionContextFor(question), projectQuestion: (question) => this.questionForOwner(question) });
+    this._notifier ??= createNotifier({ config: this.config, store: this.store, runtime: this.runtime, fetchImpl: this.deps.fetchImpl, now: () => new Date(this.now()), contextFor: (question) => this.decisionContextFor(question), projectQuestion: (question) => this.questionForOwner(question), beforeSend: () => this.flushScanWrites() });
     return this._notifier;
   }
 
@@ -4169,7 +4171,8 @@ export class FleetSupervisor {
     if (this.running) return this.running;
     this.runningReason = reason;
     // state.json and the outreach file are written once per stretch of the
-    // scan that runs without waiting, not once per change (holdScanWrites).
+    // scan that runs without waiting, and before each send, not once per
+    // change (holdScanWrites).
     const releaseWrites = this.holdScanWrites();
     this.running = this._tick(reason, { deferUi })
       // A scan refreshes which chats and hosts are reachable: held handoffs
@@ -4192,20 +4195,29 @@ export class FleetSupervisor {
     return this.running;
   }
 
-  // Holds the scan's writes of state.json and of the outreach file
-  // (FleetStore.holdWrites, OutreachStore.holdWrites): each is written once
-  // when the scan's code gives the event loop back, and on release. A scan
-  // asks, notifies and closes dozens of questions in one synchronous run, and
-  // every change rewrote a whole multi-MB file (about 50 outreach writes a
-  // scan). What reaches the disk is the same; only the number of rewrites
-  // drops. Returns release(); calling it again does nothing.
+  // Holds the writes of state.json and of the outreach file while a scan
+  // runs (FleetStore.holdWrites, OutreachStore.holdWrites). A scan asks,
+  // notifies and closes dozens of questions in one run of code, and every
+  // change rewrote a whole multi-MB file (about 50 outreach writes a scan).
+  // Held, each file is written once when that run of code and the promise
+  // continuations queued behind it are done, before each send
+  // (flushScanWrites), on release, and at process exit. The hold covers the
+  // whole store, so a change another caller makes during a scan waits the
+  // same way. The outreach file is always written before state.json, the
+  // order the per-change writes left them in: state.json never names an
+  // outreach item the disk does not have. What reaches the disk is the
+  // same; only the number of rewrites drops. Returns release(); calling it
+  // again does nothing.
   holdScanWrites() {
+    const outreach = this.runtime?.outreach;
     const releases = [];
-    for (const target of [this.store, this.runtime?.outreach]) {
+    const hold = (target, options) => {
       try {
-        if (typeof target?.holdWrites === "function") releases.push(target.holdWrites());
+        if (typeof target?.holdWrites === "function") releases.push(target.holdWrites(options));
       } catch { /* an unheld store writes as before */ }
-    }
+    };
+    hold(outreach);
+    hold(this.store, typeof outreach?.flushHeldWrites === "function" ? { writeFirst: () => outreach.flushHeldWrites() } : undefined);
     let released = false;
     return () => {
       if (released) return;
@@ -4214,6 +4226,16 @@ export class FleetSupervisor {
         try { release(); } catch { /* a failed write is the store's to report */ }
       }
     };
+  }
+
+  // Writes what holdScanWrites kept back, now: the outreach file, then
+  // state.json. Called before anything leaves the process (a send to a chat,
+  // a phone push), so a send never goes out ahead of the record of the one
+  // before it. Nothing to do when nothing is held.
+  flushScanWrites() {
+    for (const target of [this.runtime?.outreach, this._store]) {
+      try { target?.flushHeldWrites?.(); } catch { /* a failed write is the store's to report */ }
+    }
   }
 
   // Event-driven hook fired by CodingWriteRouter (locally or forwarded from
@@ -5308,7 +5330,7 @@ Command preview: ${card.command ?? "(not supplied)"}`,
 
   diagnose(options = {}) {
     return runDiagnosis({ store: this.store, dataDir: this.dataDir, now: this.now(), storageConfig: this.config.storage, runtime: this.config.selfFix?.runtimeImprovements ? this.runtime : null,
-      state: { ...this.store.state, lastError: this.lastError, lastReview: this.lastReview }, options, models: this.suggestionManager });
+      state: { ...this.store.state, lastError: this.lastError, lastReview: this.lastReview, outreachWriteError: this.runtime?.outreach?.lastWriteError ?? null }, options, models: this.suggestionManager });
   }
 
   async diagnoseTick() {
@@ -15477,7 +15499,7 @@ Command preview: ${card.command ?? "(not supplied)"}`,
     this.trackInfraBlocked(health, items, blockedKeys, { recovering: infraDecisions, attempted, unknownKinds, unknownPrefixes, mode, now: started, deferred });
 
     const finished = this.now();
-    const snapshot = this.buildSnapshot({ reason, started, finished, mode, threads, inScope, items, decisions, infra, sourceErrors, unknownPrefixes, manager, delivery, storage: storageOn ? this.storage.summary() : null, previous, deferred });
+    const snapshot = this.buildSnapshot({ reason, started, finished, mode, threads, inScope, items, decisions, infra, sourceErrors, unknownPrefixes, manager, delivery, storage: storageOn ? this.storage.summary() : null, previous });
     // What this scan spent, and whether it changed anything (usage-meter.js).
     try {
       const after = this.usage.counters();
@@ -19478,7 +19500,7 @@ Command preview: ${card.command ?? "(not supplied)"}`,
     }
   }
 
-  buildSnapshot({ reason, started, finished, mode, threads, inScope, items, decisions, infra, sourceErrors, unknownPrefixes = [], manager, delivery = null, storage = null, previous = null, deferred = null }) {
+  buildSnapshot({ reason, started, finished, mode, threads, inScope, items, decisions, infra, sourceErrors, unknownPrefixes = [], manager, delivery = null, storage = null, previous = null }) {
     this.syncTaskWatchdogs(items, finished);
     const byState = {};
     const byWatch = Object.fromEntries(WATCH_GROUPS.map((group) => [group, 0]));
@@ -19636,22 +19658,6 @@ Command preview: ${card.command ?? "(not supplied)"}`,
           byWatch[prevRow.watch.group] = (byWatch[prevRow.watch.group] ?? 0) + 1;
           seen.add(prevRow.key);
         }
-      }
-    }
-    // An eligible thread a capped scan did not read this time (it rotates
-    // through the threads past maxThreads) keeps its last row, marked
-    // deferred, instead of leaving the snapshot until its next read. Left
-    // out, the threads past the cap came and went on alternate scans, and
-    // everything built from the rows (the Requests ledger, the Fleet list)
-    // flipped with them. The counts stay those of the threads read.
-    if (deferred?.size) {
-      const previousRows = new Map((Array.isArray(previous?.threads) ? previous.threads : []).filter((row) => row?.key).map((row) => [row.key, row]));
-      for (const key of deferred) {
-        if (rowKeys.has(key)) continue;
-        const last = previousRows.get(key) ?? this.knownRows.get(key) ?? null;
-        if (!last?.key) continue;
-        rowKeys.add(key);
-        rows.push(last.deferred === true ? last : { ...last, deferred: true });
       }
     }
     for (const r of rows) setBounded(this.knownRows, r.key, r);

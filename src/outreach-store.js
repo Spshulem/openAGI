@@ -1,8 +1,10 @@
 // src/outreach-store.js
+import fs from "node:fs";
 import path from "node:path";
 import { ensureDir, writeJsonAtomic, readJsonFile } from "./file-utils.js";
 import { createId, nowIso } from "./utils.js";
 import { resolveDataDir } from "./data-dir.js";
+import { trackHeldWrites, untrackHeldWrites } from "./held-writes.js";
 
 // Durable, cursor-indexed log of outreach items. Every item gets a monotonic
 // `seq` so a consumer can ask "everything after seq N" and never miss one.
@@ -173,9 +175,8 @@ export class OutreachStore {
     return item.delivery;
   }
 
-  // Every change writes the whole file. While writes are held
-  // (holdWrites) it is written once, when the code running now gives the
-  // event loop back, with every change made meanwhile.
+  // Every change writes the whole file. While writes are held (holdWrites)
+  // the write is queued once, with every change made meanwhile.
   snapshot() {
     if (this._holdDepth > 0) {
       this._dirty = true;
@@ -193,30 +194,51 @@ export class OutreachStore {
 
   // A scan notifies dozens of questions without waiting on anything in
   // between, and each delivery record rewrote the whole multi-MB file. Held,
-  // the changes stay in memory as usual and the file is written once before
-  // any other request, timer or signal is handled (process.nextTick), and at
-  // the latest when the last hold is released. A hold may span awaits: a
-  // change is never kept back past the synchronous run that made it.
+  // the changes stay in memory as usual and the file is written once from a
+  // process.nextTick queued by the first change. That runs when the code
+  // running now, and every promise continuation already queued behind it,
+  // are done: before any timer, I/O callback or request is handled, but not
+  // between awaits of settled promises. It is also written when the last
+  // hold is released, by flushHeldWrites() (FleetSupervisor calls it before
+  // a send, and before every held write of state.json), and at process exit
+  // (held-writes.js). A hold may span awaits. Every caller's change waits
+  // while the store is held, not only the scan's.
   // Returns release(); calling it again does nothing.
   holdWrites() {
     this._holdDepth = (this._holdDepth ?? 0) + 1;
+    trackHeldWrites(this);
     let released = false;
     return () => {
       if (released) return;
       released = true;
       this._holdDepth -= 1;
-      if (!(this._holdDepth > 0)) this._writeHeld();
+      if (!(this._holdDepth > 0)) {
+        this._writeHeld();
+        untrackHeldWrites(this);
+      }
     };
   }
 
-  // A held write that fails is not thrown at whoever runs next: its error is
-  // kept in lastWriteError and the changes stay pending for the next write.
+  // Writes what a hold kept back, now (nothing when nothing is pending).
+  // exiting (held-writes.js): not into a directory that no longer exists.
+  flushHeldWrites({ exiting = false } = {}) {
+    if (exiting && !fs.existsSync(this.dir)) return;
+    this._writeHeld();
+  }
+
+  // A held write that fails is not thrown at whoever runs next (a tick, a
+  // send, the release): its error is kept in lastWriteError, logged once
+  // (outreach.write_failed), and the changes stay pending for the next write.
   _writeHeld() {
     if (!this._dirty) return;
     try {
       this._writeSnapshot();
     } catch (error) {
       this.lastWriteError = error?.message ?? String(error);
+      if (this._loggedWriteError !== this.lastWriteError) {
+        this._loggedWriteError = this.lastWriteError;
+        try { console.warn(JSON.stringify({ event: "outreach.write_failed", error: String(this.lastWriteError).slice(0, 300) })); } catch { /* logging only */ }
+      }
     }
   }
 
@@ -229,6 +251,7 @@ export class OutreachStore {
     });
     this._dirty = false;
     this.lastWriteError = null;
+    this._loggedWriteError = null;
   }
 
   _load() {
