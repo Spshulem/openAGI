@@ -2166,6 +2166,7 @@ export class RemoteFleetSupervisor {
       } catch { /* pre-upgrade worker or read outage: use the regular route */ }
     }
     let primaryTimedOut = false;
+    let primaryErr = null;
     try {
       return (await (hasQuery
         ? this.request('GET', reqPath, queryBody, { timeoutMs: 10_000 })
@@ -2173,6 +2174,7 @@ export class RemoteFleetSupervisor {
     } catch (error) {
       if (error.status !== 404 && !error.timedOut && error.reached !== false) throw error;
       primaryTimedOut = Boolean(error.timedOut || error.reached === false);
+      if (primaryTimedOut) primaryErr = error;
     }
     const peerNodes = (this.runtime?.nodeCapabilities?.list?.('fleet-supervisor') ?? [])
       .filter((n) => n?.nodeId && n.nodeId !== this.nodeId && typeof this.runtime?.nodeCapabilities?.dispatch === 'function')
@@ -2199,6 +2201,7 @@ export class RemoteFleetSupervisor {
         const questions = (this.state.questions ?? []).filter((q) => q.threadKey === threadKey || q.threadKeys?.includes(threadKey));
         return { ...snap, questions, scannedAt: this.state.snapshot?.at ?? null, partial: true, warning: 'Live thread read timed out; returned latest fleet snapshot.' };
       }
+      throw primaryErr;
     }
     return null;
   }
