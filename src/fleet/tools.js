@@ -2410,7 +2410,7 @@ export function registerFleetTools(registry, supervisor, options = {}) {
             updatedBy: actorMeta.by
           });
         }
-        if (typeof supervisor.getRequests !== "function") {
+        if (typeof supervisor.getRequestsFast !== "function" && typeof supervisor.getRequests !== "function") {
           throw new Error("Requests Ledger listing is not available.");
         }
         const project = typeof args.project === "string" && args.project.trim() ? args.project.trim() : null;
@@ -2418,7 +2418,10 @@ export function registerFleetTools(registry, supervisor, options = {}) {
         const windowDays = Number.isInteger(args.windowDays) ? Math.max(1, Math.min(90, args.windowDays)) : 14;
         const limit = Number.isInteger(args.limit) ? Math.max(1, Math.min(200, args.limit)) : 40;
         const fetchLimit = project ? 250 : limit;
-        const ledger = await supervisor.getRequests({
+        const fetchRequests = typeof supervisor.getRequestsFast === "function"
+          ? supervisor.getRequestsFast.bind(supervisor)
+          : supervisor.getRequests.bind(supervisor);
+        const ledger = await fetchRequests({
           limit: fetchLimit,
           status: status === "all" ? null : status,
           ...(project ? { project } : {}),

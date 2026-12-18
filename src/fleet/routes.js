@@ -865,7 +865,8 @@ export function createFleetRoute({ supervisor, pendingActions, dataDir, actAnswe
           // persisted ledger instead of synchronously walking every coding
           // transcript on each refresh. Lightweight route tests and worker
           // routes retain the canonical full-intake path below.
-          if (runtime && typeof supervisor.getRequestsFast === "function") {
+          const fastParam = url.searchParams.get("fast") === "1" || url.searchParams.get("fast") === "true";
+          if ((runtime || fastParam) && typeof supervisor.getRequestsFast === "function") {
             return ok(await supervisor.getRequestsFast({
               limit,
               status: status || null,
@@ -1626,7 +1627,8 @@ export function createFleetRoute({ supervisor, pendingActions, dataDir, actAnswe
           return ok(await supervisor.auditOpenPrs({ scope, repo, org, author, status, onlyOrphaned, hasAgent, query, refresh, offset, limit }));
         } catch (err) {
           const msg = String(err?.message ?? "Open PR audit failed.").slice(0, 240);
-          const statusCode = /GitHub not queried|rate limit|timed out/i.test(msg) ? 503 : 400;
+          const statusCode = (err?.timedOut || err?.reached === false || err?.kind === "unreachable" || err?.kind === "uncertain"
+            || /GitHub not queried|rate limit|timed out|did not answer in time|unavailable/i.test(msg)) ? 503 : 400;
           return fail(statusCode, msg);
         }
       }

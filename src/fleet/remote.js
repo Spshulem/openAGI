@@ -92,8 +92,10 @@ export function createFleetCapability(supervisor) {
       }
       if (payload.path === '/fleet/api/requests' && payload.method === 'GET') {
         if (typeof payload.body?.status === 'string') url.searchParams.set('status', payload.body.status);
+        if (typeof payload.body?.project === 'string') url.searchParams.set('project', payload.body.project);
         if (payload.body?.limit !== undefined) url.searchParams.set('limit', String(payload.body.limit));
         if (payload.body?.windowDays !== undefined) url.searchParams.set('windowDays', String(payload.body.windowDays));
+        if (payload.body?.fast !== undefined) url.searchParams.set('fast', String(Boolean(payload.body.fast)));
       }
       if (payload.path === '/fleet/api/ask-supervisor') {
         if (typeof payload.body?.project === 'string') url.searchParams.set('project', payload.body.project);
@@ -368,6 +370,11 @@ export class RemoteFleetSupervisor {
     this.answerNotes = new Map();
     this._lastStateSyncAt = 0;
     this._hierarchyCache = new Map();
+    this._requestsCache = new Map();
+    this._requestsInFlight = new Map();
+    this._prAuditCache = new Map();
+    this._prAuditInFlight = new Map();
+    this._threadNodeAffinity = new Map();
     this._lbCache = null;
     this._lbRefreshPromise = null;
   }
@@ -1189,8 +1196,8 @@ export class RemoteFleetSupervisor {
       limit: fetchLimit,
       ...(peerNodes.length > 0 ? { includeScores: true } : {})
     };
-    const timeoutMs = options?.deep === true ? 20_000 : 15_000;
-    const peerTimeoutMs = options?.deep === true ? 10_000 : 6_000;
+    const timeoutMs = options?.deep === true ? 18_000 : 10_000;
+    const peerTimeoutMs = options?.deep === true ? 8_000 : 3_500;
     const isTimeoutErr = (err) => /timeout|timed out|abort/i.test(String(err?.message ?? err ?? ''));
     const coverage = {
       primaryNodeId: this.nodeId ?? 'primary',
@@ -1205,6 +1212,9 @@ export class RemoteFleetSupervisor {
     const primaryPromise = (async () => {
       try {
         primaryRes = await this.request('GET', '/fleet/api/search', fetchOptions, { timeoutMs, allowFailover: allowPrimaryFailover });
+        for (const item of primaryRes?.scoredResults ?? primaryRes?.results ?? []) {
+          this._rememberThreadOwner(item?.key, this.nodeId);
+        }
         coverage.nodesSucceeded.push(this.nodeId ?? 'primary');
       } catch (error) {
         if (error.unsupportedRoute || error.status === 404) {
@@ -1249,7 +1259,11 @@ export class RemoteFleetSupervisor {
         if (res?.response?.status === 200 && Array.isArray(res.response.body?.results)) {
           peerResponded = true;
           coverage.nodesSucceeded.push(peer.nodeId);
-          return res.response.body.scoredResults ?? res.response.body.results;
+          const peerItems = res.response.body.scoredResults ?? res.response.body.results;
+          for (const item of peerItems) {
+            this._rememberThreadOwner(item?.key, peer.nodeId);
+          }
+          return peerItems;
         }
         if (res?.response?.status !== 404 && !res?.unsupportedRoute) {
           coverage.nodesFailed.push(peer.nodeId);
@@ -1275,8 +1289,12 @@ export class RemoteFleetSupervisor {
         if (stateRes?.state) {
           peerResponded = true;
           coverage.nodesSucceeded.push(peer.nodeId);
-          return searchFleet(stateRes.state, { natural: true, ...fetchOptions, includeScores: true }).scoredResults
+          const peerItems = searchFleet(stateRes.state, { natural: true, ...fetchOptions, includeScores: true }).scoredResults
             ?? searchFleet(stateRes.state, { natural: true, ...fetchOptions }).results;
+          for (const item of peerItems) {
+            this._rememberThreadOwner(item?.key, peer.nodeId);
+          }
+          return peerItems;
         }
       } catch (err) {
         if (isTimeoutErr(err)) coverage.nodesTimedOut.push(peer.nodeId);
@@ -1386,9 +1404,61 @@ export class RemoteFleetSupervisor {
     return fetchFresh();
   }
   async getPortfolio(input = {}) { return this.request('GET', '/fleet/api/portfolio', input); }
-  async getRequests(input = {}) { return this.request('GET', '/fleet/api/requests', input); }
+  async getRequestsFast(input = {}) {
+    const cacheKey = JSON.stringify({
+      status: typeof input?.status === 'string' ? input.status.trim().toLowerCase() : null,
+      project: typeof input?.project === 'string' ? input.project.trim().toLowerCase() : null,
+      windowDays: Number.isInteger(input?.windowDays) ? input.windowDays : 14,
+      limit: Number.isInteger(input?.limit) ? input.limit : 250
+    });
+    const now = Date.now();
+    const cached = this._requestsCache.get(cacheKey);
+    const age = cached ? now - cached.at : Infinity;
+    const fetchFresh = () => {
+      const existing = this._requestsInFlight.get(cacheKey);
+      if (existing) return existing;
+      const promise = this.request('GET', '/fleet/api/requests', { ...input, fast: true }, { timeoutMs: 10_000 })
+        .then((body) => {
+          this._requestsCache.set(cacheKey, { at: Date.now(), body });
+          while (this._requestsCache.size > 12) {
+            const oldest = this._requestsCache.keys().next().value;
+            if (oldest === undefined) break;
+            this._requestsCache.delete(oldest);
+          }
+          return body;
+        })
+        .catch((err) => {
+          const fallback = this._requestsCache.get(cacheKey);
+          if (fallback && Date.now() - fallback.at < 15 * 60_000) {
+            return fallback.body;
+          }
+          throw err;
+        })
+        .finally(() => {
+          if (this._requestsInFlight.get(cacheKey) === promise) {
+            this._requestsInFlight.delete(cacheKey);
+          }
+        });
+      this._requestsInFlight.set(cacheKey, promise);
+      return promise;
+    };
+    if (cached && age < 15_000) return cached.body;
+    if (cached && age < 5 * 60_000) {
+      fetchFresh().catch(() => {});
+      return cached.body;
+    }
+    return fetchFresh();
+  }
+  async getRequests(input = {}) {
+    if (input?.fast === false) {
+      return this.request('GET', '/fleet/api/requests', input, { timeoutMs: 15_000 });
+    }
+    return this.getRequestsFast(input);
+  }
   async updateRequestStatus(id, input = {}) {
-    return this.request('POST', `/fleet/api/requests/${encodeURIComponent(id)}/status`, input);
+    const out = await this.request('POST', `/fleet/api/requests/${encodeURIComponent(id)}/status`, input);
+    this._requestsCache.clear();
+    return out;
   }
   async getSupervisorWork(input = {}) { return this.request('GET', '/fleet/api/ask-supervisor', input); }
   async getOrganization() { return (await this.request('GET', '/fleet/api/projects')).organization; }
@@ -2145,6 +2215,30 @@ export class RemoteFleetSupervisor {
   async reviseFix(id, instructions) { if (this.selfFixHub) return this.selfFixHub.revise(id, instructions); return (await this.request('POST', `/fleet/api/fixes/${id}/revise`, { instructions })).fix; }
   async stopFix(id) { if (this.selfFixHub) return this.selfFixHub.stop(id); return (await this.request('POST', `/fleet/api/fixes/${id}/stop`)).stopped ?? []; }
 
+  _rememberThreadOwner(threadKey, nodeId) {
+    if (typeof threadKey !== 'string' || !threadKey || typeof nodeId !== 'string' || !nodeId) return;
+    const setKey = (k) => {
+      if (this._threadNodeAffinity.has(k)) this._threadNodeAffinity.delete(k);
+      this._threadNodeAffinity.set(k, nodeId);
+      while (this._threadNodeAffinity.size > 500) {
+        const oldest = this._threadNodeAffinity.keys().next().value;
+        if (oldest === undefined) break;
+        this._threadNodeAffinity.delete(oldest);
+      }
+    };
+    setKey(threadKey);
+    const paseoPrefix = threadKey.match(/^(paseo:srv_[^.]+)\./)?.[1];
+    if (paseoPrefix) setKey(paseoPrefix);
+  }
+  _preferredThreadOwner(threadKey) {
+    if (typeof threadKey !== 'string' || !threadKey) return null;
+    const paseoPrefix = threadKey.match(/^(paseo:srv_[^.]+)\./)?.[1];
+    const ownerId = this._threadNodeAffinity.get(threadKey) ?? (paseoPrefix ? this._threadNodeAffinity.get(paseoPrefix) : null);
+    if (!ownerId || ownerId === this.nodeId) return null;
+    const peers = this.runtime?.nodeCapabilities?.list?.('fleet-supervisor') ?? [];
+    return peers.some((n) => n?.nodeId === ownerId) ? ownerId : null;
+  }
+
   // A thread the computer's last scan does not have is null, not an outage.
   async threadDetail(threadKey, options = {}) {
     const reqPath = `/fleet/api/threads/${encodeURIComponent(threadKey)}`;
@@ -2165,35 +2259,56 @@ export class RemoteFleetSupervisor {
         }
       } catch { /* pre-upgrade worker or read outage: use the regular route */ }
     }
+    const preferredPeerId = typeof nodes?.dispatch === 'function' ? this._preferredThreadOwner(threadKey) : null;
+    if (preferredPeerId) {
+      try {
+        const res = await nodes.dispatch(
+          preferredPeerId,
+          'fleet-supervisor',
+          'request',
+          { method: 'GET', path: reqPath, lightweight: true, ...(hasQuery ? { body: queryBody } : {}) },
+          { timeoutMs: 5_000 }
+        );
+        if (res?.response?.status === 200 && res.response.body?.thread) {
+          this._rememberThreadOwner(threadKey, preferredPeerId);
+          return res.response.body.thread;
+        }
+      } catch { /* fall through to primary and remaining peers */ }
+    }
     let primaryTimedOut = false;
     let primaryErr = null;
     try {
-      return (await (hasQuery
+      const thread = (await (hasQuery
         ? this.request('GET', reqPath, queryBody, { timeoutMs: 10_000 })
         : this.request('GET', reqPath, null, { timeoutMs: 10_000 }))).thread ?? null;
+      if (thread) this._rememberThreadOwner(threadKey, this.nodeId);
+      return thread;
     } catch (error) {
       if (error.status !== 404 && !error.timedOut && error.reached !== false) throw error;
       primaryTimedOut = Boolean(error.timedOut || error.reached === false);
       if (primaryTimedOut) primaryErr = error;
     }
     const peerNodes = (this.runtime?.nodeCapabilities?.list?.('fleet-supervisor') ?? [])
-      .filter((n) => n?.nodeId && n.nodeId !== this.nodeId && typeof this.runtime?.nodeCapabilities?.dispatch === 'function')
+      .filter((n) => n?.nodeId && n.nodeId !== this.nodeId && n.nodeId !== preferredPeerId && typeof this.runtime?.nodeCapabilities?.dispatch === 'function')
       .slice(0, 4);
     if (peerNodes.length > 0) {
-      const settled = await Promise.allSettled(peerNodes.map((peer) =>
-        this.runtime.nodeCapabilities.dispatch(
-          peer.nodeId,
-          'fleet-supervisor',
-          'request',
-          { method: 'GET', path: reqPath, lightweight: true, ...(hasQuery ? { body: queryBody } : {}) },
-          { timeoutMs: 6_000 }
-        )
-      ));
-      for (const entry of settled) {
-        if (entry.status === 'fulfilled' && entry.value?.response?.status === 200 && entry.value.response.body?.thread) {
-          return entry.value.response.body.thread;
-        }
-      }
+      try {
+        const hit = await Promise.any(peerNodes.map(async (peer) => {
+          const res = await this.runtime.nodeCapabilities.dispatch(
+            peer.nodeId,
+            'fleet-supervisor',
+            'request',
+            { method: 'GET', path: reqPath, lightweight: true, ...(hasQuery ? { body: queryBody } : {}) },
+            { timeoutMs: 4_500 }
+          );
+          if (res?.response?.status === 200 && res.response.body?.thread) {
+            return { nodeId: peer.nodeId, thread: res.response.body.thread };
+          }
+          throw new Error('Thread not found on peer');
+        }));
+        this._rememberThreadOwner(threadKey, hit.nodeId);
+        return hit.thread;
+      } catch { /* AggregateError: no peer had the thread */ }
     }
     if (primaryTimedOut) {
       const snap = (this.state.snapshot?.threads ?? []).find((t) => t?.key === threadKey);
@@ -2248,7 +2363,58 @@ export class RemoteFleetSupervisor {
     return this.request('GET', '/fleet/api/sessions/lifecycle', input);
   }
   async auditOpenPrs(input = {}) {
-    return this.request('GET', '/fleet/api/prs/audit', input, { timeoutMs: input?.refresh ? 20_000 : 10_000 });
+    const cacheKey = JSON.stringify({
+      scope: input?.scope ?? 'mine',
+      repo: input?.repo ?? null,
+      org: input?.org ?? null,
+      author: input?.author ?? null,
+      status: input?.status ?? null,
+      query: input?.query ?? null,
+      onlyOrphaned: Boolean(input?.onlyOrphaned),
+      hasAgent: typeof input?.hasAgent === 'boolean' ? input.hasAgent : null,
+      offset: Number.isInteger(input?.offset) ? input.offset : 0,
+      limit: Number.isInteger(input?.limit) ? input.limit : 50
+    });
+    const force = input?.refresh === true;
+    const now = Date.now();
+    const cached = this._prAuditCache.get(cacheKey);
+    const age = cached ? now - cached.at : Infinity;
+    const fetchFresh = () => {
+      const existing = this._prAuditInFlight.get(cacheKey);
+      if (existing) return existing;
+      const promise = this.request('GET', '/fleet/api/prs/audit', input, { timeoutMs: force ? 22_000 : 15_000 })
+        .then((body) => {
+          this._prAuditCache.set(cacheKey, { at: Date.now(), body });
+          while (this._prAuditCache.size > 8) {
+            const oldest = this._prAuditCache.keys().next().value;
+            if (oldest === undefined) break;
+            this._prAuditCache.delete(oldest);
+          }
+          return body;
+        })
+        .catch((err) => {
+          const fallback = this._prAuditCache.get(cacheKey);
+          if (fallback && Date.now() - fallback.at < 30 * 60_000) {
+            return { ...fallback.body, cached: true, stale: true, warning: 'Live PR audit timed out; returned cached audit.' };
+          }
+          throw err;
+        })
+        .finally(() => {
+          if (this._prAuditInFlight.get(cacheKey) === promise) {
+            this._prAuditInFlight.delete(cacheKey);
+          }
+        });
+      this._prAuditInFlight.set(cacheKey, promise);
+      return promise;
+    };
+    if (!force && cached && age < 60_000) {
+      return { ...cached.body, cached: true };
+    }
+    if (!force && cached && age < 15 * 60_000) {
+      fetchFresh().catch(() => {});
+      return { ...cached.body, cached: true, stale: true };
+    }
+    return fetchFresh();
   }
   async setSessionLifecycleTag(key, tag, { note = null } = {}) {
     return (await this.request('POST', '/fleet/api/sessions/tag', { key, tag, note })).tag ?? null;
