@@ -6826,6 +6826,7 @@ export function isWorkbenchPluginCorsRoute(pathname) {
     pathname.startsWith("/tasks/") ||
     pathname === "/settings/models" ||
     pathname === "/coding/api/search" ||
+    /^\/coding\/api\/chats\/[^/]+\/(?:events|reply)$/.test(pathname) ||
     pathname === "/integrations/workbench/status" ||
     pathname === "/integrations/workbench/auth" ||
     pathname.startsWith("/fleet/api/") ||

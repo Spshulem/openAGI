@@ -17,6 +17,8 @@ test("isWorkbenchPluginCorsRoute allows only supervisor/workbench plugin routes"
     "/tasks/t1/complete",
     "/settings/models",
     "/coding/api/search",
+    "/coding/api/chats/chat_123/events",
+    "/coding/api/chats/chat_123/reply",
     "/integrations/workbench/status",
     "/integrations/workbench/auth"
   ]) {
@@ -29,7 +31,8 @@ test("isWorkbenchPluginCorsRoute allows only supervisor/workbench plugin routes"
     "/settings/env",
     "/integrations/workbench/disconnect",
     "/nodes/enroll/exchange",
-    "/conversations/other/messages"
+    "/conversations/other/messages",
+    "/coding/api/chats/chat_123/diff"
   ]) {
     assert.equal(isWorkbenchPluginCorsRoute(denied), false, `expected ${denied} to be denied`);
   }

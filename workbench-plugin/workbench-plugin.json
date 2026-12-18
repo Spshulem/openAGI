@@ -158,7 +158,7 @@
           "type": "object",
           "properties": {
             "project": { "type": "string" },
-            "mode": { "type": "string", "enum": ["observe", "propose", "auto", "off"] },
+            "mode": { "type": "string", "enum": ["continuous_iteration", "milestone_ship", "ongoing_ops"] },
             "limit": { "type": "integer", "minimum": 1, "maximum": 100 }
           }
         }
