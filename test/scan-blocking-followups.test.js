@@ -140,6 +140,64 @@ test("a checked write that fails inside a batch leaves the batch's earlier chang
   assert.notEqual(saved.mode, "auto");
 });
 
+test("a failover claim inside a batch keeps the batch's earlier changes, in memory and on disk", (t) => {
+  const dir = tempDir(t, "openagi-store-claim-");
+  const store = new FleetStore({ dir, now: () => NOW });
+  record(store, 1);
+  const claim = store.batch(() => {
+    record(store, 2);
+    // The claim reloads state.json under its lock: the batch's change must
+    // reach the file first, or the reload drops it.
+    return store.claimFailoverIntent("codex:old");
+  });
+  assert.deepEqual(claim, { claimed: true, status: "pending" });
+  assert.deepEqual(store.actions(5).map(a => a.threadKey), ["codex:t2", "codex:t1"]);
+  const saved = new FleetStore({ dir, now: () => NOW });
+  assert.deepEqual(saved.actions(5).map(a => a.threadKey), ["codex:t2", "codex:t1"]);
+  assert.equal(saved.failoverIntent("codex:old")?.status, "pending");
+
+  // If that first write fails, nothing is claimed and the batch's change
+  // stays in memory for the batch's own write.
+  const statePath = store.statePath;
+  const blocked = path.join(dir, "blocked");
+  fs.mkdirSync(path.join(blocked, "inside"), { recursive: true });
+  const failed = store.batch(() => {
+    record(store, 3);
+    store.statePath = blocked;
+    const outcome = store.claimFailoverIntent("codex:other");
+    store.statePath = statePath;
+    return outcome;
+  });
+  assert.deepEqual(failed, { claimed: false, status: "write-failed" });
+  assert.equal(store.failoverIntent("codex:other"), null);
+  assert.equal(store.lastWriteError, null, "the batch's own write at its end succeeded");
+  assert.deepEqual(new FleetStore({ dir, now: () => NOW }).actions(5).map(a => a.threadKey), ["codex:t3", "codex:t2", "codex:t1"]);
+});
+
+test("a FleetStore batch refuses an async function before running it, and logs a returned promise once", async (t) => {
+  const dir = tempDir(t, "openagi-store-async-");
+  const renames = countRenames(t);
+  const store = new FleetStore({ dir, now: () => NOW });
+  let ran = false;
+  assert.throws(() => store.batch(async () => { ran = true; }), TypeError);
+  assert.equal(ran, false);
+  // The batch was never opened: a change saves on its own.
+  record(store, 1);
+  assert.equal(renames.get(store.statePath), 1);
+
+  const warnings = [];
+  t.mock.method(console, "warn", (line) => warnings.push(line));
+  const pending = store.batch(() => Promise.resolve().then(() => record(store, 2)));
+  store.batch(() => Promise.resolve());
+  await pending;
+  assert.deepEqual(warnings.map(line => JSON.parse(line).event), ["store.batch.async_fn"]);
+  // Nothing is lost: the change after the batch closed saved on its own.
+  assert.equal(new FleetStore({ dir, now: () => NOW }).actions(5).length, 2);
+  // A synchronous batch logs nothing.
+  store.batch(() => record(store, 3));
+  assert.equal(warnings.length, 1);
+});
+
 function gateSupervisor(t, { batch = true } = {}) {
   const dir = tempDir(t, "openagi-gate-");
   const verdicts = ["wait", "ask-owner", "send", "error"];
@@ -230,10 +288,12 @@ test("the fleet capability's state reply carries the state once, in its envelope
   const routes = mains.map((main) => createFleetRoute({ supervisor: main }));
   const answers = [];
   for (const [n, main] of mains.entries()) {
-    // The state read still answers with the state (here, the one applied).
+    // The state read still answers with a state: the old body, or (from a
+    // worker that sends it only in the envelope) the state this main holds.
     const returned = await main.request("GET", "/fleet/api/state");
     assert.equal(returned.questions[0].id, "fq_1");
     assert.equal(returned.mode, "observe");
+    if (n === 1) assert.equal(returned, main.state);
     const answer = await routes[n]("GET", "/fleet/api/state", new URL("http://localhost/fleet/api/state"), async () => ({}));
     answers.push({ state: main.getState(), activeWork: main.activeWorkSignature, answer: answer.body, status: answer.status });
   }
@@ -254,6 +314,49 @@ test("the fleet capability's state reply carries the state once, in its envelope
   assert.equal(light.state, undefined);
   assert.deepEqual(light.response.body, body);
   assert.equal(reads, 1);
+});
+
+test("a state read whose reply lands after a newer one's answers with the newer state the main holds", async (t) => {
+  const reply = (mode) => ({ response: { status: 200, body: STATE_IN_ENVELOPE }, state: { mode, settings: { tickMinutes: 5 }, questions: [], actions: [] }, activeWork: { items: [], prompts: [] } });
+  const releases = [];
+  const runtime = { nodeCapabilities: { dispatch: () => new Promise((resolve) => releases.push(resolve)) } };
+  const main = new RemoteFleetSupervisor({ runtime, nodeId: "worker-a", dataDir: tempDir(t, "openagi-main-order-") });
+  t.after(() => main.stop());
+  const first = main.request("GET", "/fleet/api/state");
+  const second = main.request("GET", "/fleet/api/state");
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(releases.length, 2);
+  releases[1](reply("auto"));
+  const newer = await second;
+  releases[0](reply("observe"));
+  const older = await first;
+  assert.equal(main.state.mode, "auto", "the newer reply stays applied");
+  assert.equal(older, main.state, "the older read answers with what the main holds, not its own stale state");
+  assert.equal(newer, main.state);
+  assert.equal(older.settings.remoteNode, "worker-a");
+});
+
+test("a state read leaves out a duplicate question it resolves itself, as the second read of the old reply did", async (t) => {
+  const dir = tempDir(t, "openagi-dup-questions-");
+  const sup = new FleetSupervisor({
+    dataDir: dir,
+    runtime: { codingStore: { listAllChats: () => [], readAllEvents: () => [] } },
+    config: { paseo: { enabled: false } }
+  });
+  let clock = NOW;
+  sup.now = () => clock;
+  sup.store.now = () => clock;
+  const stuck = { kind: "stuck", threadKey: "codex:t1", prRef: "acme/app#7", title: "Stuck on #7", body: "CI keeps failing.", options: ["continue", "stop"] };
+  const older = sup.store.upsertQuestion({ ...stuck, dedupeKey: "stuck-a" });
+  clock += 60_000;
+  const newer = sup.store.upsertQuestion({ ...stuck, dedupeKey: "stuck-b" });
+  assert.notEqual(older.id, newer.id);
+  assert.equal(sup.store.openQuestions().length, 2);
+  // The main's state read: the worker's only getState() for that reply.
+  const wire = await createFleetCapability(sup).invoke("request", { method: "GET", path: "/fleet/api/state" });
+  assert.equal(sup.store.question(older.id).status, "resolved");
+  assert.deepEqual(wire.state.questions.map(q => q.id), [newer.id], "the superseded question is not sent as open");
+  assert.deepEqual(sup.getState().questions.map(q => q.id), [newer.id]);
 });
 
 test("a node result is serialised once, and the upload is exactly that serialisation", async (t) => {
@@ -320,7 +423,102 @@ test("a node result near the transport limit is logged with its size, still sent
   assert.equal(logged.bytes, uploaded);
 });
 
-test("a card built from the deck's complete known sets equals one that rebuilds them", () => {
+// A worker whose transport hands out each command given to it (a poll waits
+// for the next one), and answers each result upload with the next status
+// (200 when none is left).
+function scriptedWorker(t, { statuses = [], execute }) {
+  const uploads = [];
+  const queued = [];
+  const polls = [];
+  const waiters = [];
+  const worker = createNodeControlWorker({
+    remote: "https://main.example.test", token: "scoped", nodeId: "node-a",
+    capabilities: async () => [], retryMs: 1,
+    execute,
+    fetchImpl: async (url, { signal, body }) => {
+      if (url.endsWith("/poll")) {
+        const next = queued.shift() ?? await new Promise((resolve, reject) => {
+          polls.push(resolve);
+          signal.addEventListener("abort", reject);
+        });
+        return Response.json({ command: { nodeId: "node-a", capability: "fleet-supervisor", operation: "request",
+          payload: { method: "GET", path: "/fleet/api/state" }, expiresAt: new Date(Date.now() + 30_000).toISOString(), ...next } });
+      }
+      uploads.push(body);
+      const status = statuses.shift() ?? 200;
+      for (const waiter of waiters.splice(0)) waiter();
+      return new Response(JSON.stringify(status === 200 ? { ok: true } : { error: "no" }), { status });
+    }
+  });
+  t.after(() => worker.stop());
+  const give = (command) => {
+    const poll = polls.shift();
+    if (poll) poll(command);
+    else queued.push(command);
+  };
+  // Resolves once count results were uploaded and the worker handled the
+  // last answer (a timer keeps the test's event loop alive meanwhile).
+  const uploaded = async (count) => {
+    const keepAlive = setInterval(() => {}, 1_000);
+    try {
+      while (uploads.length < count) await new Promise((resolve) => waiters.push(resolve));
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    } finally {
+      clearInterval(keepAlive);
+    }
+  };
+  return { worker, uploads, uploaded, give };
+}
+
+test("a worker keeps only a small terminal reply for a result the main accepted", async (t) => {
+  let executions = 0;
+  const result = { state: { questions: ["x".repeat(4096)] } };
+  const { worker, uploads, uploaded, give } = scriptedWorker(t, { statuses: [503], execute: async () => { executions += 1; return result; } });
+  worker.start();
+  give({ id: "cmd-1" });
+  // A failed upload keeps the whole result for its retry.
+  await uploaded(2);
+  const full = JSON.stringify({ nodeId: "node-a", commandId: "cmd-1", result });
+  assert.deepEqual(uploads, [full, full]);
+  // The same command id handed out again after its result was accepted (a
+  // revocation the main kept queued does this).
+  give({ id: "cmd-1" });
+  await uploaded(3);
+  assert.deepEqual(JSON.parse(uploads[2]), { nodeId: "node-a", commandId: "cmd-1", error: "node-result-already-delivered" });
+  assert.equal(executions, 1, "never run twice");
+});
+
+test("a node result over the limit, or refused with a 413, is logged even after a near-limit line", async (t) => {
+  const warnings = [];
+  t.mock.method(console, "warn", (line) => warnings.push(JSON.parse(line)));
+  const sizes = { near: Math.ceil(MAX_NODE_RESULT_BYTES * 0.85), over: MAX_NODE_RESULT_BYTES + 1, twice: MAX_NODE_RESULT_BYTES * 2 };
+  const { worker, uploads, uploaded, give } = scriptedWorker(t, { execute: async (command) => ({ blob: "x".repeat(sizes[command.id]) }) });
+  worker.start();
+  for (const id of ["near", "over", "twice"]) give({ id });
+  await uploaded(3);
+  assert.deepEqual(warnings.map(w => [w.event, w.sent, w.path]), [
+    ["node.result_large", true, "/fleet/api/state"],
+    ["node.result_large", false, "/fleet/api/state"]
+  ], "the first unsent result is logged although a sent one was just logged; the next waits out its window");
+  assert.ok(warnings[1].bytes > MAX_NODE_RESULT_BYTES);
+  assert.deepEqual(uploads.slice(1).map(body => JSON.parse(body).error), ["node-result-too-large", "node-result-too-large"]);
+});
+
+test("a node result a hub or proxy refuses with a 413 below the limit is logged", async (t) => {
+  const warnings = [];
+  t.mock.method(console, "warn", (line) => warnings.push(JSON.parse(line)));
+  const { worker, uploads, uploaded, give } = scriptedWorker(t, { statuses: [413], execute: async () => ({ blob: "x".repeat(MAX_NODE_RESULT_BYTES / 2) }) });
+  worker.start();
+  give({ id: "half" });
+  await uploaded(2);
+  assert.equal(warnings.length, 1);
+  assert.deepEqual({ ...warnings[0], bytes: undefined }, { event: "node.result_large", capability: "fleet-supervisor", operation: "request",
+    method: "GET", path: "/fleet/api/state", bytes: undefined, limitBytes: MAX_NODE_RESULT_BYTES, sent: false, rejectedStatus: 413 });
+  assert.equal(warnings[0].bytes, Buffer.byteLength(uploads[0]));
+  assert.deepEqual(JSON.parse(uploads[1]), { nodeId: "node-a", commandId: "half", error: "node-result-too-large" });
+});
+
+test("a card built from the deck's known sets equals one that builds them itself", () => {
   const rowsByKey = new Map([
     ["codex:a", { key: "codex:a", repo: "acme/app", pr: { ref: "acme/app#12", state: "OPEN" }, prRefs: ["acme/app#12"], openPrs: [{ repo: "acme/lib", number: 7 }] }],
     ["codex:b", { key: "codex:b", repo: "acme/lib", prRefs: ["acme/lib#7"] }]
@@ -337,7 +535,7 @@ test("a card built from the deck's complete known sets equals one that rebuilds 
   ];
   for (const q of questions) {
     const common = { rowsByKey, threadsByKey, prsByKey, knownRepos, knownPrRefs, now: NOW };
-    assert.deepEqual(buildSupervisorCard(q, { ...common, knownComplete: true }), buildSupervisorCard(q, common), q.id);
+    assert.deepEqual(buildSupervisorCard(q, { ...common, knownSets: { repos: knownRepos, prRefs: knownPrRefs } }), buildSupervisorCard(q, common), q.id);
   }
 });
 
@@ -462,6 +660,47 @@ test("a scan's intake spaces out the next chat-turn run, and stands in for it wh
   t.mock.timers.tick(1);
   assert.equal(runs(), 4, "the next turn retries after the gap");
   sup.stop();
+});
+
+test("a scan's intake while a chat-turn run waits moves that run to GAP after the scan's", (t) => {
+  const { sup, runs } = intakeSupervisor(t);
+  // Turn 1 sets a run for DELAY; the scan's intake reads it at +100 ms;
+  // turn 2 arrives after that and joins the waiting run.
+  sup.scheduleOwnerRequestIntake();
+  t.mock.timers.tick(100);
+  sup.reconcileOwnerRequestIntake({ now: NOW }); // the scan's own
+  sup.scheduleOwnerRequestIntake();
+  assert.equal(runs(), 1);
+  t.mock.timers.tick(GAP - 1);
+  assert.equal(runs(), 1, "never within GAP of the scan's intake");
+  t.mock.timers.tick(1);
+  assert.equal(runs(), 2, "turn 2 read GAP after the scan's intake");
+
+  // A run set for later: the scan's intake half way, a turn after it.
+  t.mock.timers.tick(1_000);
+  sup.scheduleOwnerRequestIntake(); // set for GAP after run 2 (14 s from now)
+  t.mock.timers.tick(6_000);
+  sup.reconcileOwnerRequestIntake({ now: NOW }); // the scan's, 7 s after run 2
+  t.mock.timers.tick(1_000);
+  sup.scheduleOwnerRequestIntake();
+  assert.equal(runs(), 3);
+  t.mock.timers.tick(GAP - 1_000 - 1);
+  sup.scheduleOwnerRequestIntake(); // still joins the waiting run
+  assert.equal(runs(), 3, "the run set for 14 s waits GAP after the scan's intake");
+  t.mock.timers.tick(1);
+  assert.equal(runs(), 4);
+  t.mock.timers.tick(GAP * 2);
+  assert.equal(runs(), 4, "one run for every turn that waited");
+
+  // Stopping while the run waits again drops it.
+  sup.scheduleOwnerRequestIntake();
+  t.mock.timers.tick(100);
+  sup.reconcileOwnerRequestIntake({ now: NOW });
+  sup.scheduleOwnerRequestIntake();
+  t.mock.timers.tick(DELAY);
+  sup.stop();
+  t.mock.timers.tick(GAP);
+  assert.equal(runs(), 5, "only the scan's intake ran");
 });
 
 test("stopping the supervisor drops a pending chat-turn intake", (t) => {

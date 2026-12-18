@@ -4425,20 +4425,11 @@ Command preview: ${card.command ?? "(not supplied)"}`,
   getState() {
     const store = this.store;
     const now = this.now();
-    const allOpen = [...store.openQuestions(), ...this.nativeApprovalHandoffs()].map(q => this.questionForOwner(q)).filter(Boolean);
-    // Snoozed (the owner's Later): off the questions, cards and every count
-    // built from them below, and back on the first read after the snooze.
-    const open = allOpen.filter((question) => {
-      if (this.awaitingReview.has(question.id) || isQuestionSnoozed(question, now)) return false;
-      if (isDeployApprovalGoalGate(question) && this.isStaleGoalGateQuestion(question)) return false;
-      const keys = question.threadKeys ?? (question.threadKey ? [question.threadKey] : []);
-      return !keys.length || keys.some((key) => !store.mutedUntil(key));
-    });
-    const snoozed = allOpen.filter((question) => !this.awaitingReview.has(question.id) && isQuestionSnoozed(question, now));
-    // A read can expire a question too (the /fleet page, the main's refresh)
-    // while no tick runs.
     // Deduplicate overlapping open session-error cards (keep newest per thread)
     // and duplicate open stuck cards for the exact same PR + head SHA.
+    // Before the open questions below are read, so this read already leaves
+    // out the ones it resolves (the main's state read is the worker's only
+    // getState() for that reply).
     const openNow = store.openQuestions().filter(q => !this.questionDirective(q));
     const sortNewestFirst = (list) => [...list].reverse().sort((a, b) =>
       (Date.parse(b.createdAt ?? b.updatedAt ?? "") || 0) - (Date.parse(a.createdAt ?? a.updatedAt ?? "") || 0)
@@ -4472,6 +4463,18 @@ Command preview: ${card.command ?? "(not supplied)"}`,
         this.resolveOutreach(older, "resolved", "dismissed");
       }
     }
+    const allOpen = [...store.openQuestions(), ...this.nativeApprovalHandoffs()].map(q => this.questionForOwner(q)).filter(Boolean);
+    // Snoozed (the owner's Later): off the questions, cards and every count
+    // built from them below, and back on the first read after the snooze.
+    const open = allOpen.filter((question) => {
+      if (this.awaitingReview.has(question.id) || isQuestionSnoozed(question, now)) return false;
+      if (isDeployApprovalGoalGate(question) && this.isStaleGoalGateQuestion(question)) return false;
+      const keys = question.threadKeys ?? (question.threadKey ? [question.threadKey] : []);
+      return !keys.length || keys.some((key) => !store.mutedUntil(key));
+    });
+    const snoozed = allOpen.filter((question) => !this.awaitingReview.has(question.id) && isQuestionSnoozed(question, now));
+    // A read can expire a question too (the /fleet page, the main's refresh)
+    // while no tick runs.
     this.closeExpired();
     this.wakeSnoozed(allOpen, now);
     const lastTickIso = this.lastTickAt ?? store.snapshot?.at ?? null;
@@ -11598,19 +11601,32 @@ Command preview: ${card.command ?? "(not supplied)"}`,
   // OWNER_REQUEST_INTAKE_MIN_GAP_MS after the last intake ended if that is
   // later; turns arriving meanwhile join that run, and it is skipped when an
   // intake since (the scan's own, at its end) has already read every turn.
+  // An intake that ended while the run waited (the scan's, with a turn
+  // after it) moves the run to OWNER_REQUEST_INTAKE_MIN_GAP_MS after that one.
   scheduleOwnerRequestIntake() {
     this._ownerTurnsSignalled = (this._ownerTurnsSignalled ?? 0) + 1;
     if (this._ownerRequestIntakeTimer) return;
     const delayMs = this.deps.ownerRequestIntakeDelayMs ?? OWNER_REQUEST_INTAKE_DELAY_MS;
     const gapMs = this.deps.ownerRequestIntakeMinGapMs ?? OWNER_REQUEST_INTAKE_MIN_GAP_MS;
-    const sinceLastMs = Number.isFinite(this._ownerIntakeEndedAt) ? Date.now() - this._ownerIntakeEndedAt : Infinity;
-    this._ownerRequestIntakeTimer = setTimeout(() => {
+    const sinceLastMs = () => (Number.isFinite(this._ownerIntakeEndedAt) ? Date.now() - this._ownerIntakeEndedAt : Infinity);
+    const wait = (ms) => {
+      this._ownerRequestIntakeTimer = setTimeout(run, ms);
+      this._ownerRequestIntakeTimer.unref?.();
+    };
+    const run = () => {
+      if ((this._ownerTurnsRead ?? 0) >= this._ownerTurnsSignalled) {
+        this._ownerRequestIntakeTimer = null;
+        return;
+      }
+      // Still set while it waits again, so new turns keep joining this run.
+      // A clock set back (since < 0) does not hold the run any longer.
+      const since = sinceLastMs();
+      if (since >= 0 && since < gapMs) return wait(gapMs - since);
       this._ownerRequestIntakeTimer = null;
-      if ((this._ownerTurnsRead ?? 0) >= this._ownerTurnsSignalled) return;
       try { this.reconcileOwnerRequestIntake(); } catch { /* intake must never break the coding event path */ }
       finally { this._ownerIntakeEndedAt = Date.now(); }
-    }, Math.max(delayMs, Math.min(gapMs, gapMs - sinceLastMs)));
-    this._ownerRequestIntakeTimer.unref?.();
+    };
+    wait(Math.max(delayMs, Math.min(gapMs, gapMs - sinceLastMs())));
   }
 
   requestDirectiveOptions() {

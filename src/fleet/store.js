@@ -3875,6 +3875,15 @@ export class FleetStore {
         }
         if (fd === null && error?.code !== "EEXIST") throw error;
       }
+      // Inside a batch (FleetStore.batch) the state in memory holds changes
+      // not yet written; the reload below would drop them. Write them first,
+      // and if that fails keep them (the batch's own write retries) and
+      // claim nothing.
+      if (this._batchDepth > 0 && this._batchDirty) {
+        this._write();
+        if (this.lastWriteError) return { claimed: false, status: "write-failed" };
+        this._batchDirty = false;
+      }
       // Reload under the lock so this process sees a claim committed by a
       // different Supervisor instance after this store was constructed. Keep
       // the two live state maps in place: freshness/usage writers retain
@@ -4130,6 +4139,8 @@ export class FleetStore {
   // claim): written at once, also inside a batch. What the batch changed
   // before is written with it; if that write fails, the batch's own write
   // at its end tries again (the caller has undone only its own change).
+  // claimFailoverIntent reloads state.json under its lock: inside a batch it
+  // writes the batch's changes before that reload, so none is lost.
   // Outside a batch it is _save().
   _saveNow() {
     if (!(this._batchDepth > 0)) {
@@ -4160,14 +4171,24 @@ export class FleetStore {
   // blocked the process for seconds. Nested batches write once, at the end
   // of the outermost one. A failed write is kept in lastWriteError like any
   // other; fn's own error is the one thrown.
-  // fn must be synchronous: an async fn would close the batch at once (each
-  // change then writes as before).
+  // fn must be synchronous: an async fn would close the batch at its first
+  // await (each later change then rewrites the whole file, as before), so
+  // one is refused before it runs, and a plain fn that returns a promise is
+  // logged once (store.batch.async_fn).
   // A crash inside fn loses that batch's changes to state.json; the actions
   // it recorded are still in the journal (actionHistory reads both).
   batch(fn) {
+    if (fn?.constructor?.name === "AsyncFunction") {
+      throw new TypeError("FleetStore.batch needs a synchronous function");
+    }
     this._batchDepth = (this._batchDepth ?? 0) + 1;
     try {
-      return fn();
+      const result = fn();
+      if (typeof result?.then === "function" && !this._batchAsyncLogged) {
+        this._batchAsyncLogged = true;
+        try { console.warn(JSON.stringify({ event: "store.batch.async_fn" })); } catch { /* logging only */ }
+      }
+      return result;
     } finally {
       this._batchDepth -= 1;
       if (this._batchDepth === 0 && this._batchDirty) {

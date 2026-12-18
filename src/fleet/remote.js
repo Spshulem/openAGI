@@ -157,10 +157,14 @@ export function createFleetCapability(supervisor) {
       // GET /fleet/api/state (the main's refresh, every 30 s): the envelope
       // below is the state the main applies, so the route puts its one state
       // read there and answers with a marker body (STATE_IN_ENVELOPE in
-      // routes.js) instead of a second, slimmed copy. No main has read this
-      // route's body (an older one's request() hands it back to refresh(),
-      // whose callers drop it), so an older main applies this reply exactly as
-      // before. A lightweight read has no envelope state: its body is the answer.
+      // routes.js) instead of a second, slimmed copy. From this route's body
+      // every main reads only body.error (on a status other than 200; the
+      // marker goes with 200) and body.activeWork (a fallback when the
+      // envelope's activeWork is null; the state body never had that key
+      // either). Otherwise an older main's request() hands the body back to
+      // refresh(), whose callers drop it. So an older main applies this reply
+      // exactly as before.
+      // A lightweight read has no envelope state: its body is the answer.
       const kept = {};
       const stateInEnvelope = payload.method === 'GET' && payload.path === '/fleet/api/state' && payload.lightweight !== true;
       const response = await route(payload.method, payload.path, url, async () => payload.body ?? {},
@@ -724,9 +728,11 @@ export class RemoteFleetSupervisor {
         this.runtime.tasks?.resumeFleetWaits?.(activeNodeId, pollStartedAt);
       }
       // A worker that sends its state only in the envelope (STATE_IN_ENVELOPE
-      // in routes.js): the state read is that state (shared with the mirror
-      // above; read it, do not change it).
-      if (result.response?.body?.stateInEnvelope === true && method === 'GET' && path === '/fleet/api/state') return result.state;
+      // in routes.js): the state read answers with the state this main now
+      // holds (the newest applied, which is this reply's unless a newer read
+      // landed first), as refresh() does when it serves a recent read. It is
+      // the live mirror: read it, do not change it.
+      if (result.response?.body?.stateInEnvelope === true && method === 'GET' && path === '/fleet/api/state') return this.state;
       return result.response.body;
     } catch (error) {
       const rawMsg = String(error?.message ?? '');

@@ -468,23 +468,33 @@ export function createNodeControlWorker({
 
   // A result over the limit reaches the main only as node-result-too-large
   // (for the main's 30 s state read: it keeps showing what it had), so one
-  // near or over it is logged, at most once per LARGE_RESULT_LOG_MS.
-  let largeResultLoggedAt = 0;
-  const noteLargeResult = (command, bytes) => {
-    const at = Date.now();
-    if (at - largeResultLoggedAt < LARGE_RESULT_LOG_MS) return;
-    largeResultLoggedAt = at;
+  // near or over it is logged. A result that was sent (sent: true) and one
+  // that was not (over the limit, or refused with a 413 by the hub or a
+  // proxy with a lower limit: sent: false) each log at most once per
+  // LARGE_RESULT_LOG_MS, so a near-limit line never hides the first failure.
+  const largeResultLoggedAt = { sent: 0, unsent: 0 };
+  const describeCommand = (command) => {
     const field = (value, max) => (typeof value === "string" ? value.slice(0, max) : null);
+    return {
+      capability: field(command?.capability, 60),
+      operation: field(command?.operation, 60),
+      method: field(command?.payload?.method, 10),
+      path: field(command?.payload?.path, 120)
+    };
+  };
+  const noteLargeResult = (about, bytes, { sent = bytes <= MAX_NODE_RESULT_BYTES, rejectedStatus = null } = {}) => {
+    const at = Date.now();
+    const kind = sent ? "sent" : "unsent";
+    if (at - largeResultLoggedAt[kind] < LARGE_RESULT_LOG_MS) return;
+    largeResultLoggedAt[kind] = at;
     try {
       console.warn(JSON.stringify({
         event: "node.result_large",
-        capability: field(command.capability, 60),
-        operation: field(command.operation, 60),
-        method: field(command.payload?.method, 10),
-        path: field(command.payload?.path, 120),
+        ...about,
         bytes,
         limitBytes: MAX_NODE_RESULT_BYTES,
-        sent: bytes <= MAX_NODE_RESULT_BYTES
+        sent,
+        ...(rejectedStatus ? { rejectedStatus } : {})
       }));
     } catch { /* logging never blocks a result */ }
   };
@@ -492,7 +502,7 @@ export function createNodeControlWorker({
   // A result envelope's JSON, made once for the size check and sent as is:
   // a fleet reply carries the whole state (~5 MB), and serialising it again
   // for the upload blocked the process a second time. Held only until it is
-  // delivered.
+  // delivered, with its size and what the command was (for a 413's log).
   const serializedResults = new WeakMap();
 
   const enqueueResult = (envelope) => {
@@ -509,6 +519,16 @@ export function createNodeControlWorker({
     while (completed.size > 100) completed.delete(completed.keys().next().value);
   };
 
+  // Once the main has accepted a result, a command it hands out again with
+  // the same id (a revocation it kept queued) needs only a terminal reply:
+  // the main has settled that id and ACKs any reply to it. So the full
+  // result (a fleet state read is ~5 MB, one every 30 s) is not kept for
+  // the last 100 commands; the entry keeps its place in the eviction order.
+  const settleCompleted = (envelope) => {
+    if (envelope.error || completed.get(envelope.commandId) !== envelope) return;
+    completed.set(envelope.commandId, { nodeId, commandId: envelope.commandId, error: "node-result-already-delivered" });
+  };
+
   const executeCommand = async (command) => {
     let envelope;
     const commandExpiry = Date.parse(command.expiresAt);
@@ -518,6 +538,7 @@ export function createNodeControlWorker({
       let result = null;
       let error = null;
       let text = null;
+      let bytes = 0;
       const executionController = new AbortController();
       executionControllers.add(executionController);
       try {
@@ -528,8 +549,8 @@ export function createNodeControlWorker({
         // The same keys in the same order as the envelope below: this is the
         // exact body uploaded.
         text = JSON.stringify({ nodeId, commandId: command.id, result });
-        const bytes = Buffer.byteLength(text);
-        if (bytes > LARGE_RESULT_WARN_BYTES) noteLargeResult(command, bytes);
+        bytes = Buffer.byteLength(text);
+        if (bytes > LARGE_RESULT_WARN_BYTES) noteLargeResult(describeCommand(command), bytes);
         if (bytes > MAX_NODE_RESULT_BYTES) {
           text = null;
           throw Object.assign(new Error("node command result exceeded the transport limit"), {
@@ -546,7 +567,7 @@ export function createNodeControlWorker({
         commandId: command.id,
         ...(error ? { error } : { result })
       };
-      if (!error && text !== null) serializedResults.set(envelope, text);
+      if (!error && text !== null) serializedResults.set(envelope, { text, bytes, command });
     }
     rememberCompleted(command.id, envelope);
     enqueueResult(envelope);
@@ -660,10 +681,12 @@ export function createNodeControlWorker({
           const outcome = { accepted: delivered.ok, status: delivered.status };
           try { await delivered.body?.cancel?.(); } catch { /* the ACK body is intentionally ignored */ }
           return outcome;
-        }, serializedResults.get(envelope) ?? null);
+        }, serializedResults.get(envelope)?.text ?? null);
         if (status === 413 && !envelope.error) {
           // A proxy or an older hub can have a lower limit. Deliver a small
           // terminal error for this command without ever repeating its work.
+          const serialized = serializedResults.get(envelope);
+          noteLargeResult(describeCommand(serialized?.command), serialized?.bytes ?? null, { sent: false, rejectedStatus: 413 });
           const failure = { nodeId, commandId: envelope.commandId, error: "node-result-too-large" };
           rememberCompleted(envelope.commandId, failure);
           serializedResults.delete(envelope);
@@ -674,6 +697,7 @@ export function createNodeControlWorker({
         resultQueue.shift();
         queuedResultIds.delete(envelope.commandId);
         serializedResults.delete(envelope);
+        settleCompleted(envelope);
       } catch (error) {
         if (stopped) break;
         // Results are matched by command ID. A stalled upload must not block

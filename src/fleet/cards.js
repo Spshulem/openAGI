@@ -73,6 +73,47 @@ function addKnownPrRef(targetSet, rawRef) {
   targetSet.add(`${parsed.repo}#${parsed.number}`);
 }
 
+// Adds to repos and prRefs (canonical owner/repo#n) every repo and PR these
+// PRs, rows and threads name, in this order. A deck builds its sets with it
+// once and hands them to each card (buildSupervisorCard's knownSets); a card
+// built on its own runs it itself, so the two cannot drift apart.
+function addKnownFromSources(repos, prRefs, { prsByKey = null, rowsByKey = null, threadsByKey = null } = {}) {
+  for (const [k, v] of prsByKey ?? []) {
+    const ref = v?.ref ?? k;
+    addKnownPrRef(prRefs, ref);
+    const r = parsePrRef(ref)?.repo;
+    if (r) repos.add(r);
+  }
+  for (const r of rowsByKey?.values?.() ?? []) {
+    if (r?.repo) repos.add(r.repo);
+    addKnownPrRef(prRefs, r?.pr?.ref);
+    const prRepo = parsePrRef(r?.pr?.ref)?.repo;
+    if (prRepo) repos.add(prRepo);
+    for (const ref of r?.prRefs ?? []) {
+      addKnownPrRef(prRefs, ref);
+      const pRepo = parsePrRef(ref)?.repo;
+      if (pRepo) repos.add(pRepo);
+    }
+    for (const pr of r?.openPrs ?? []) {
+      const ref = typeof pr === "string" ? pr : (pr?.ref ?? pr?.prRef ?? (pr?.repo && pr?.number ? `${pr.repo}#${pr.number}` : null));
+      addKnownPrRef(prRefs, ref);
+      const pRepo = parsePrRef(ref)?.repo;
+      if (pRepo) repos.add(pRepo);
+    }
+  }
+  for (const t of threadsByKey?.values?.() ?? []) {
+    if (t?.repo) repos.add(t.repo);
+    addKnownPrRef(prRefs, t?.pr?.ref);
+    const tPrRepo = parsePrRef(t?.pr?.ref)?.repo;
+    if (tPrRepo) repos.add(tPrRepo);
+    for (const ref of t?.prRefs ?? []) {
+      addKnownPrRef(prRefs, ref);
+      const prRepo = parsePrRef(ref)?.repo;
+      if (prRepo) repos.add(prRepo);
+    }
+  }
+}
+
 function buildKnownPrByNumber(knownPrRefs = null) {
   const byNumber = new Map();
   if (!knownPrRefs) return byNumber;
@@ -1650,52 +1691,21 @@ function redactStringsInPlace(value) {
 
 export function buildSupervisorCard(
   question,
-  { rowsByKey = new Map(), threadsByKey = new Map(), prsByKey = new Map(), knownRepos = null, knownPrRefs = null, knownComplete = false, actions = [], prefs = normalizePreferences(null), blockingResolver = null, activeGoalResolver = null, organizationProjects = [], projectAliases = null, orgOverride = null, now = Date.now() } = {}
+  { rowsByKey = new Map(), threadsByKey = new Map(), prsByKey = new Map(), knownRepos = null, knownPrRefs = null, knownSets = null, actions = [], prefs = normalizePreferences(null), blockingResolver = null, activeGoalResolver = null, organizationProjects = [], projectAliases = null, orgOverride = null, now = Date.now() } = {}
 ) {
   const primaryKey = question.threadKey ?? question.threadKeys?.[0] ?? null;
   let row = primaryKey ? rowsByKey.get(primaryKey) ?? null : null;
   const thread = primaryKey ? threadsByKey.get(primaryKey) ?? null : null;
   const origin = decisionSource(question, thread);
   const snap = question.contextSnapshot && typeof question.contextSnapshot === "object" ? question.contextSnapshot : null;
-  const allKnownRepos = new Set(knownRepos ?? []);
-  // knownComplete: the deck's own sets, already built from these same PRs,
-  // rows and threads (in canonical form): nothing below would add to them,
-  // so the loops over every row and thread are not run again for each card.
-  const allKnownPrRefs = knownComplete ? new Set(knownPrRefs ?? []) : new Set();
-  if (!knownComplete) for (const ref of knownPrRefs ?? []) addKnownPrRef(allKnownPrRefs, ref);
-  if (!knownComplete) for (const [k, v] of prsByKey ?? []) {
-    const ref = v?.ref ?? k;
-    addKnownPrRef(allKnownPrRefs, ref);
-    const r = parsePrRef(ref)?.repo;
-    if (r) allKnownRepos.add(r);
-  }
-  if (!knownComplete) for (const r of rowsByKey?.values?.() ?? []) {
-    if (r?.repo) allKnownRepos.add(r.repo);
-    addKnownPrRef(allKnownPrRefs, r?.pr?.ref);
-    const prRepo = parsePrRef(r?.pr?.ref)?.repo;
-    if (prRepo) allKnownRepos.add(prRepo);
-    for (const ref of r?.prRefs ?? []) {
-      addKnownPrRef(allKnownPrRefs, ref);
-      const pRepo = parsePrRef(ref)?.repo;
-      if (pRepo) allKnownRepos.add(pRepo);
-    }
-    for (const pr of r?.openPrs ?? []) {
-      const ref = typeof pr === "string" ? pr : (pr?.ref ?? pr?.prRef ?? (pr?.repo && pr?.number ? `${pr.repo}#${pr.number}` : null));
-      addKnownPrRef(allKnownPrRefs, ref);
-      const pRepo = parsePrRef(ref)?.repo;
-      if (pRepo) allKnownRepos.add(pRepo);
-    }
-  }
-  if (!knownComplete) for (const t of threadsByKey?.values?.() ?? []) {
-    if (t?.repo) allKnownRepos.add(t.repo);
-    addKnownPrRef(allKnownPrRefs, t?.pr?.ref);
-    const tPrRepo = parsePrRef(t?.pr?.ref)?.repo;
-    if (tPrRepo) allKnownRepos.add(tPrRepo);
-    for (const ref of t?.prRefs ?? []) {
-      addKnownPrRef(allKnownPrRefs, ref);
-      const prRepo = parsePrRef(ref)?.repo;
-      if (prRepo) allKnownRepos.add(prRepo);
-    }
+  // knownSets ({ repos, prRefs }): a deck's sets, already built from these
+  // same PRs, rows and threads and more (buildSupervisorDeck), so they are
+  // not rebuilt for each card.
+  const allKnownRepos = new Set(knownSets ? knownSets.repos : knownRepos ?? []);
+  const allKnownPrRefs = new Set(knownSets ? knownSets.prRefs : []);
+  if (!knownSets) {
+    for (const ref of knownPrRefs ?? []) addKnownPrRef(allKnownPrRefs, ref);
+    addKnownFromSources(allKnownRepos, allKnownPrRefs, { prsByKey, rowsByKey, threadsByKey });
   }
   const storedRef = question.prRef ?? row?.pr?.ref ?? snap?.pr?.ref ?? thread?.prRefs?.[0] ?? null;
   const rawCandidatePrRef = prOnlyInRecoveryContext(question, storedRef) ? null : storedRef;
@@ -2831,41 +2841,9 @@ export function buildSupervisorDeck(
   const prsByLowerRef = new Map();
   for (const [k, v] of prsByKey ?? []) {
     const ref = v?.ref ?? (parsePrRef(k) ? k : null);
-    if (ref) {
-      prsByLowerRef.set(String(ref).trim().toLowerCase(), v);
-      addKnownPrRef(deckKnownPrRefs, ref);
-      const r = parsePrRef(ref)?.repo;
-      if (r) deckKnownRepos.add(r);
-    }
+    if (ref) prsByLowerRef.set(String(ref).trim().toLowerCase(), v);
   }
-  for (const r of rowsByKey?.values?.() ?? []) {
-    if (r?.repo) deckKnownRepos.add(r.repo);
-    addKnownPrRef(deckKnownPrRefs, r?.pr?.ref);
-    const prRepo = parsePrRef(r?.pr?.ref)?.repo;
-    if (prRepo) deckKnownRepos.add(prRepo);
-    for (const ref of r?.prRefs ?? []) {
-      addKnownPrRef(deckKnownPrRefs, ref);
-      const pRepo = parsePrRef(ref)?.repo;
-      if (pRepo) deckKnownRepos.add(pRepo);
-    }
-    for (const pr of r?.openPrs ?? []) {
-      const ref = typeof pr === "string" ? pr : (pr?.ref ?? pr?.prRef ?? (pr?.repo && pr?.number ? `${pr.repo}#${pr.number}` : null));
-      addKnownPrRef(deckKnownPrRefs, ref);
-      const pRepo = parsePrRef(ref)?.repo;
-      if (pRepo) deckKnownRepos.add(pRepo);
-    }
-  }
-  for (const t of threadsByKey?.values?.() ?? []) {
-    if (t?.repo) deckKnownRepos.add(t.repo);
-    addKnownPrRef(deckKnownPrRefs, t?.pr?.ref);
-    const tPrRepo = parsePrRef(t?.pr?.ref)?.repo;
-    if (tPrRepo) deckKnownRepos.add(tPrRepo);
-    for (const ref of t?.prRefs ?? []) {
-      addKnownPrRef(deckKnownPrRefs, ref);
-      const prRepo = parsePrRef(ref)?.repo;
-      if (prRepo) deckKnownRepos.add(prRepo);
-    }
-  }
+  addKnownFromSources(deckKnownRepos, deckKnownPrRefs, { prsByKey, rowsByKey, threadsByKey });
   for (const pr of [...(Array.isArray(snapshot?.openPrs) ? snapshot.openPrs : []), ...(Array.isArray(state?.openPrs) ? state.openPrs : [])]) {
     const ref = typeof pr === "string" ? pr : (pr?.ref ?? pr?.prRef ?? (pr?.repo && pr?.number ? `${pr.repo}#${pr.number}` : null));
     addKnownPrRef(deckKnownPrRefs, ref);
@@ -2913,9 +2891,7 @@ export function buildSupervisorDeck(
           rowsByKey,
           threadsByKey,
           prsByKey,
-          knownRepos: deckKnownRepos,
-          knownPrRefs: deckKnownPrRefs,
-          knownComplete: true,
+          knownSets: { repos: deckKnownRepos, prRefs: deckKnownPrRefs },
           actions,
           prefs,
           blockingResolver,
