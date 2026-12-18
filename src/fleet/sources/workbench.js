@@ -134,9 +134,11 @@ export async function listWorkbenchThreads(config, { client = null, now = Date.n
   // directly in OpenAGI's Needs You deck.
   const openInboxBySession = new Map();
   try {
-    const { data: inboxRows } = await wb.rest("inbox_items", {
-      query: { select: "*", user_id: `eq.${userId}`, status: "eq.open", order: "created_at.desc", limit: 60 }
-    });
+    const { data: inboxRows } = wb._isServerTransport
+      ? await wb.serverReq("/inbox", { query: { with_done: false, limit: 60 } })
+      : await wb.rest("inbox_items", {
+          query: { select: "*", user_id: `eq.${userId}`, status: "eq.open", order: "created_at.desc", limit: 60 }
+        });
     for (const row of inboxRows ?? []) {
       if (row.session_id && !openInboxBySession.has(row.session_id)) {
         openInboxBySession.set(row.session_id, row);
@@ -150,19 +152,35 @@ export async function listWorkbenchThreads(config, { client = null, now = Date.n
   const messagesBySession = new Map();
   if (recentIds.length) {
     try {
-      const { data: msgs } = await wb.rest("messages", {
-        query: {
-          select: "id,session_id,author_type,author_id,kind,body,delivered,created_at",
-          session_id: `in.(${recentIds.join(",")})`,
-          kind: "in.(text,plan,card,page_edit,git,approval,decision)",
-          order: "created_at.desc",
-          limit: 300
+      if (wb._isServerTransport) {
+        const perSession = await Promise.all(
+          recentIds.map((sid) =>
+            wb.serverReq(`/sessions/${encodeURIComponent(sid)}/messages`, {
+              query: { kinds: "text,plan,card,page_edit,git,approval,decision", limit: 24 }
+            })
+              .then((r) => ({ sid, rows: Array.isArray(r.data?.messages) ? r.data.messages : [] }))
+              .catch(() => ({ sid, rows: [] }))
+          )
+        );
+        for (const { sid, rows } of perSession) {
+          // Store newest-first in messagesBySession so the shared `.slice().reverse()` below renders oldest-first.
+          messagesBySession.set(sid, rows.slice().reverse());
         }
-      });
-      for (const m of msgs ?? []) {
-        if (!messagesBySession.has(m.session_id)) messagesBySession.set(m.session_id, []);
-        const bucket = messagesBySession.get(m.session_id);
-        if (bucket.length < 24) bucket.push(m);
+      } else {
+        const { data: msgs } = await wb.rest("messages", {
+          query: {
+            select: "id,session_id,author_type,author_id,kind,body,delivered,created_at",
+            session_id: `in.(${recentIds.join(",")})`,
+            kind: "in.(text,plan,card,page_edit,git,approval,decision)",
+            order: "created_at.desc",
+            limit: 300
+          }
+        });
+        for (const m of msgs ?? []) {
+          if (!messagesBySession.has(m.session_id)) messagesBySession.set(m.session_id, []);
+          const bucket = messagesBySession.get(m.session_id);
+          if (bucket.length < 24) bucket.push(m);
+        }
       }
     } catch { /* message enrichment is best-effort */ }
   }

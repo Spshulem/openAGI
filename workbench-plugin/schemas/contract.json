@@ -1,0 +1,22 @@
+{
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["thread_key", "goal", "status", "created_at"],
+  "properties": {
+    "external_id": { "type": ["string", "null"] },
+    "thread_key": { "type": "string" },
+    "title": { "type": ["string", "null"] },
+    "repo": { "type": ["string", "null"] },
+    "pr_ref": { "type": ["string", "null"] },
+    "goal": { "type": "string" },
+    "done_criteria": { "type": ["string", "null"] },
+    "workflow_kind": { "type": ["string", "null"] },
+    "current_stage": { "type": ["string", "null"] },
+    "status": {
+      "type": "string",
+      "enum": ["active", "awaiting_owner_gate", "blocked_on_owner", "verified_done"]
+    },
+    "source": { "type": ["string", "null"] },
+    "created_at": { "type": "string" }
+  }
+}

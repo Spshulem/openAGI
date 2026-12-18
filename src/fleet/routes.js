@@ -1176,6 +1176,14 @@ export function createFleetRoute({ supervisor, pendingActions, dataDir, actAnswe
         }
         return ok(supervisor.getGoalContracts({ status: statusParam, limit }));
       }
+      if (parts.length === 1 && parts[0] === "precedents") {
+        if (method !== "GET") return fail(405, "Use GET.");
+        if (!supervisor.precedentMemory || typeof supervisor.precedentMemory.list !== "function") {
+          return fail(503, "Precedent memory is not available.");
+        }
+        const limit = Math.min(500, Math.max(1, Number(url?.searchParams?.get("limit") ?? 200) || 200));
+        return ok({ precedents: supervisor.precedentMemory.list({ limit }) });
+      }
       if (parts[0] === "precedents" && parts.length === 2 && parts[1] === "habits") {
         if (method !== "GET") return fail(405, "Use GET.");
         if (!supervisor.historyMiner || typeof supervisor.historyMiner.listHabits !== "function") {

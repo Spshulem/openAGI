@@ -20,6 +20,7 @@ export function createWorkbenchRoute({ runtime, client }) {
       if (method === "POST" && pathname === "/integrations/workbench/auth") {
         const body = await readBody();
         const status = client.saveLiveAuth({
+          transport: body?.transport ?? null,
           url: body?.url,
           anonKey: body?.anonKey ?? body?.key,
           accessToken: body?.accessToken,

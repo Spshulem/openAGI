@@ -195,3 +195,146 @@ test("WorkbenchClient item resolution, messaging, decisions, and runner RPC", as
   assert.deepEqual(rpc, { ok: true, prUrl: "https://github.com/acme/app/pull/5" });
   assert.equal(runnerPoll, 2);
 });
+
+test("WorkbenchClient server transport supports runner auth, env token, and workbench-server REST endpoints", async () => {
+  const dir = tmpDir();
+  const runnerAuthFile = path.join(dir, "runner-auth.json");
+  const futureIso = new Date(Date.now() + 3600_000).toISOString();
+  fs.writeFileSync(runnerAuthFile, JSON.stringify({
+    "workbench.auth": JSON.stringify({
+      token: "opaque-local-token",
+      user_id: "usr-local-1",
+      email: "local@workbench.local",
+      expires_at: futureIso,
+      server: "http://127.0.0.1:8787"
+    })
+  }), { mode: 0o600 });
+
+  const calls = [];
+  const client = new WorkbenchClient({
+    dataDir: dir,
+    authFile: runnerAuthFile,
+    fetchImpl: async (url, init = {}) => {
+      const u = new URL(String(url));
+      const method = init.method || "GET";
+      const body = init.body ? JSON.parse(init.body) : null;
+      assert.equal(init.headers.authorization ?? init.headers.Authorization, "Bearer opaque-local-token");
+      assert.equal(init.headers.apikey, undefined);
+      calls.push({ path: u.pathname, method, query: Object.fromEntries(u.searchParams), body });
+
+      if (u.pathname === "/benches") {
+        return jsonResponse([{ id: "b1", key: "BLD", slug: "build", name: "Build", pack: "build", repo_url: "/tmp/repo" }]);
+      }
+      if (u.pathname === "/profiles") {
+        return jsonResponse([{ id: "usr-local-1", name: "Shooby", email: "local@workbench.local" }]);
+      }
+      if (u.pathname === "/items" && method === "GET") {
+        return jsonResponse([{ id: "it-1", bench_id: "b1", number: 7, title: "Sync fleet", stage: "Building", branch: "wb/7-sync", updated_at: futureIso }]);
+      }
+      if (u.pathname === "/items/it-1" && method === "GET") {
+        return jsonResponse({ id: "it-1", bench_id: "b1", number: 7, title: "Sync fleet", stage: "Building", branch: "wb/7-sync" });
+      }
+      if (u.pathname === "/items/it-1/artifacts" && method === "GET") {
+        return jsonResponse([{ id: "art-main", item_id: "it-1", is_main: true, kind: "page", title: "Spec", version: 2 }]);
+      }
+      if (u.pathname === "/sessions/query" && method === "POST") {
+        return jsonResponse([{ id: "s-1", item_id: "it-1", scope: "item", owner_id: "usr-local-1", title: "Builder", status: "waiting", agent_role: "builder", branch: "wb/7-sync", updated_at: futureIso }]);
+      }
+      if (u.pathname === "/sessions/s-1" && method === "GET") {
+        return jsonResponse({ id: "s-1", item_id: "it-1", scope: "item", owner_id: "usr-local-1", title: "Builder", status: "idle", agent_role: "builder", branch: "wb/7-sync", updated_at: futureIso });
+      }
+      if (u.pathname === "/sessions/s-1/messages" && method === "GET") {
+        return jsonResponse({
+          messages: [
+            { id: "m-1", session_id: "s-1", author_type: "user", author_id: "usr-local-1", kind: "text", body: { text: "Check sync" }, delivered: true, created_at: "2026-12-16T00:00:00Z" },
+            { id: "m-2", session_id: "s-1", author_type: "agent", author_id: null, kind: "text", body: { text: "Ready to sync" }, delivered: true, created_at: "2026-12-16T00:01:00Z" }
+          ],
+          next_before: null
+        });
+      }
+      if (u.pathname === "/sessions/s-1/messages" && method === "POST") {
+        return jsonResponse({ id: "m-3", delivered: true, ...body });
+      }
+      if (u.pathname === "/messages/m-3" && method === "GET") {
+        return jsonResponse({ id: "m-3", delivered: true });
+      }
+      if (u.pathname === "/inbox" && method === "GET") {
+        return jsonResponse([{ id: "inb-1", user_id: "usr-local-1", session_id: "s-1", item_id: "it-1", kind: "decision", title: "Merge PR?", status: "open", body: { options: [{ label: "Approve" }, { label: "Wait" }] }, created_at: futureIso }]);
+      }
+      if (u.pathname === "/inbox/inb-1" && method === "GET") {
+        return jsonResponse({ id: "inb-1", user_id: "usr-local-1", session_id: "s-1", item_id: "it-1", kind: "decision", title: "Merge PR?", status: "open", body: { options: [{ label: "Approve" }] } });
+      }
+      if (u.pathname === "/inbox/inb-1/resolve" && method === "POST") {
+        return jsonResponse({ id: "inb-1", status: "done" });
+      }
+      if (u.pathname === "/events" && method === "POST") {
+        return jsonResponse({ id: "ev-1" });
+      }
+      if (u.pathname === "/runners" && method === "GET") {
+        return jsonResponse([{ id: "run-1", name: "bb3", platform: "linux", version: "0.1.0", started_at: futureIso, last_seen: futureIso, paused: false, active: 1 }]);
+      }
+      return jsonResponse([]);
+    }
+  });
+
+  const st = client.status();
+  assert.equal(st.transport, "server");
+  assert.equal(st.configured, true);
+  assert.equal(st.connected, true);
+  assert.equal(st.mode, "server-runner-session");
+  assert.equal(st.userId, "usr-local-1");
+
+  const ov = await client.overview();
+  assert.equal(ov.benches[0].key, "BLD");
+  assert.equal(ov.activeSessions[0].itemRef, "BLD-7");
+  assert.equal(ov.openDecisionsCount, 1);
+
+  const sess = await client.readSession("s-1");
+  assert.equal(sess.messages.length, 2);
+  assert.equal(sess.messages[0].text, "Check sync");
+  assert.equal(sess.messages[1].role, "assistant");
+
+  const sent = await client.sendMessage("s-1", "Continue", { confirmMs: 100 });
+  assert.equal(sent.delivered, true);
+
+  const ans = await client.answerDecision({ id: "inb-1", choice: "Approve" });
+  assert.equal(ans.choice, "Approve");
+
+  const post = await client.postTimeline({ ref: "BLD-7", text: "Posted from OpenAGI" });
+  assert.equal(post.eventId, "ev-1");
+  assert.ok(calls.every((c) => !c.path.startsWith("/rest/v1/")));
+
+  // Env token + live auth saving without anonKey also select server transport cleanly.
+  const tokenDir = tmpDir();
+  const envClient = new WorkbenchClient({
+    dataDir: tokenDir,
+    authFile: path.join(tokenDir, "missing.json"),
+    env: {
+      OPENAGI_WORKBENCH_SERVER_URL: "http://127.0.0.1:8787",
+      OPENAGI_WORKBENCH_TOKEN: "env-opaque-token"
+    },
+    fetchImpl: async (url) => {
+      if (String(url).endsWith("/auth/me")) {
+        return jsonResponse({ user: { id: "usr-me", email: "me@workbench.local" }, profile: null });
+      }
+      if (String(url).endsWith("/runners?user_id=usr-me&limit=10")) {
+        return jsonResponse([{ id: "r2", name: "mac", last_seen: futureIso }]);
+      }
+      return jsonResponse([]);
+    }
+  });
+  assert.equal(envClient.status().transport, "server");
+  assert.equal(envClient.status().mode, "server-token");
+  const runners = await envClient.listRunners();
+  assert.equal(runners.runners.length, 1);
+
+  const liveSaved = envClient.saveLiveAuth({
+    transport: "server",
+    url: "http://127.0.0.1:8787",
+    accessToken: "live-tok",
+    userId: "usr-live",
+    email: "live@workbench.local"
+  });
+  assert.equal(liveSaved.transport, "server");
+  assert.equal(liveSaved.hasAnonKey, false);
+});

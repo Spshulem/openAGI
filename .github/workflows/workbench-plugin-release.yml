@@ -1,0 +1,107 @@
+name: Workbench Plugin Release
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "workbench-plugin/**"
+      - ".github/workflows/workbench-plugin-release.yml"
+  pull_request:
+    paths:
+      - "workbench-plugin/**"
+      - ".github/workflows/workbench-plugin-release.yml"
+  workflow_dispatch:
+
+concurrency:
+  group: workbench-plugin-release-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: write
+
+jobs:
+  plugin:
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+      PLUGIN_DIR: workbench-plugin
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/setup-node@v5
+        with:
+          node-version: "22"
+
+      - name: Read manifest
+        id: plan
+        run: |
+          manifest="$PLUGIN_DIR/workbench-plugin.json"
+          id=$(jq -er '.id' "$manifest")
+          version=$(jq -er '.version' "$manifest")
+          name=$(jq -r '.name // .id' "$manifest")
+          notes=$(jq -r '.release.notes // empty' "$manifest")
+          if ! [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "::error::$manifest: version \"$version\" isn't semver"; exit 1
+          fi
+          tag="$id/v$version"
+          if gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "$tag is already released"
+            exists=true
+          else
+            exists=false
+          fi
+          {
+            echo "id=$id"
+            echo "version=$version"
+            echo "name=$name"
+            echo "notes=$notes"
+            echo "tag=$tag"
+            echo "exists=$exists"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Install, typecheck, and build zip
+        working-directory: workbench-plugin
+        run: |
+          npm install --no-audit --no-fund
+          npm run check
+
+      - name: Extract release notes
+        if: github.event_name != 'pull_request' && steps.plan.outputs.exists == 'false'
+        env:
+          NOTES: ${{ steps.plan.outputs.notes }}
+          VERSION: ${{ steps.plan.outputs.version }}
+          NAME: ${{ steps.plan.outputs.name }}
+        run: |
+          out="$RUNNER_TEMP/notes.md"
+          if [ -n "$NOTES" ] && [ -f "$PLUGIN_DIR/$NOTES" ]; then
+            awk -v v="$VERSION" '
+              /^## / {
+                h = $0; sub(/^## +\[?v?/, "", h); split(h, w, /[] ]/)
+                on = (w[1] == v); next
+              }
+              on { print }
+            ' "$PLUGIN_DIR/$NOTES" | sed -e '/./,$!d' > "$out"
+            if [ ! -s "$out" ]; then cp "$PLUGIN_DIR/$NOTES" "$out"; fi
+          else
+            echo "$NAME $VERSION" > "$out"
+          fi
+          cat "$out"
+
+      - name: Publish GitHub release for Workbench
+        if: github.event_name != 'pull_request' && steps.plan.outputs.exists == 'false'
+        env:
+          ID: ${{ steps.plan.outputs.id }}
+          VERSION: ${{ steps.plan.outputs.version }}
+          NAME: ${{ steps.plan.outputs.name }}
+          TAG: ${{ steps.plan.outputs.tag }}
+        run: |
+          zip="$PLUGIN_DIR/dist/$ID-$VERSION.zip"
+          if [ ! -f "$zip" ]; then
+            echo "::error::Build did not produce $zip"; exit 1
+          fi
+          gh release create "$TAG" "$zip" \
+            --repo "$GITHUB_REPOSITORY" \
+            --target "$GITHUB_SHA" \
+            --title "$NAME $VERSION" \
+            --notes-file "$RUNNER_TEMP/notes.md" \
+            --latest=false

@@ -1,0 +1,20 @@
+{
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["rule", "category", "created_at"],
+  "properties": {
+    "external_id": { "type": ["string", "null"] },
+    "category": { "type": "string" },
+    "repo": { "type": ["string", "null"] },
+    "project": { "type": ["string", "null"] },
+    "pattern_summary": { "type": ["string", "null"] },
+    "rule": { "type": "string" },
+    "action": { "type": ["string", "null"] },
+    "answer": { "type": ["string", "null"] },
+    "directive": { "type": ["string", "null"] },
+    "approval_count": { "type": "integer" },
+    "advisory_only": { "type": "boolean" },
+    "source": { "type": ["string", "null"] },
+    "created_at": { "type": "string" }
+  }
+}

@@ -1782,8 +1782,12 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
       const setupActive = isFirstRun();
       const setupRoutes = pathname === "/setup" || pathname === "/setup/save" || pathname === "/setup/test" || pathname === "/setup/status";
 
+      const workbenchPluginOrigin = isWorkbenchPluginCorsRoute(pathname)
+        ? allowedWorkbenchPluginOrigin(req)
+        : null;
       if (isG2NodeCorsRoute(pathname)) applyG2NodeCorsHeaders(res);
-      if (method === "OPTIONS" && isG2NodeCorsRoute(pathname)) {
+      else if (workbenchPluginOrigin) applyWorkbenchPluginCorsHeaders(res, workbenchPluginOrigin);
+      if (method === "OPTIONS" && (isG2NodeCorsRoute(pathname) || workbenchPluginOrigin)) {
         res.writeHead(204);
         return res.end();
       }
@@ -1793,10 +1797,22 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
         return res.end();
       }
 
+      const gatewayAuthToken = getAuthToken();
+      const gatewayOwnerBearerAuthenticated = Boolean(gatewayAuthToken && scopedBearer && checkAuth(
+        { headers: { authorization: req.headers.authorization } }, new URL("/", url), gatewayAuthToken
+      ).ok);
+      // Workbench's desktop app (Tauri) and dev server run on their own origin
+      // and authenticate every Supervisor plugin call with the owner's Bearer
+      // token (never cookies). Only exempt the CSRF origin check after proving
+      // that Bearer credential on an allowlisted Supervisor/Workbench route.
+      const authenticatedWorkbenchPluginCrossOrigin = Boolean(
+        workbenchPluginOrigin && gatewayOwnerBearerAuthenticated
+      );
+
       // CSRF gate — block cross-origin browser POSTs against any state-changing
       // route (always on, even before auth is configured). Webhook routes
       // self-authenticate so we exempt them.
-      if (!isPublicRoute(pathname) && !authenticatedG2CrossOrigin) {
+      if (!isPublicRoute(pathname) && !authenticatedG2CrossOrigin && !authenticatedWorkbenchPluginCrossOrigin) {
         const origin = checkOrigin(req);
         if (!origin.ok) {
           res.writeHead(403, { "content-type": "application/json; charset=utf-8" });
@@ -1807,11 +1823,7 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
       // Shared workspace requests belong to main, including requests from a
       // phone using this worker as its reachable gateway. Main validates the
       // original scoped credential. Never grant this worker broader scopes.
-      const gatewayAuthToken = getAuthToken();
       const gatewayOwnerAuthenticated = checkAuth(req, url, gatewayAuthToken).ok;
-      const gatewayOwnerBearerAuthenticated = Boolean(gatewayAuthToken && scopedBearer && checkAuth(
-        { headers: { authorization: req.headers.authorization } }, new URL("/", url), gatewayAuthToken
-      ).ok);
       const gatewayCookieAuthenticated = Boolean(gatewayAuthToken && req.headers.cookie && checkAuth(
         { headers: { cookie: req.headers.cookie } }, new URL("/", url), gatewayAuthToken
       ).ok);
@@ -6832,6 +6844,69 @@ function applyG2NodeCorsHeaders(res) {
     "access-control-allow-headers": "Authorization, Content-Type, X-OpenAGI-Node-ID",
     "access-control-max-age": "600",
     "cache-control": "no-store",
+    "vary": "Origin"
+  };
+  for (const [name, value] of Object.entries(headers)) res.setHeader(name, value);
+}
+
+const WORKBENCH_TAURI_ORIGINS = new Set([
+  "tauri://localhost",
+  "http://tauri.localhost",
+  "https://tauri.localhost"
+]);
+
+export function isWorkbenchPluginCorsRoute(pathname) {
+  return (
+    pathname === "/events" ||
+    pathname === "/message" ||
+    pathname === "/tasks" ||
+    pathname.startsWith("/tasks/") ||
+    pathname === "/settings/models" ||
+    pathname === "/coding/api/search" ||
+    /^\/coding\/api\/chats\/[^/]+\/(?:events|reply)$/.test(pathname) ||
+    pathname === "/integrations/workbench/status" ||
+    pathname === "/integrations/workbench/auth" ||
+    pathname.startsWith("/fleet/api/") ||
+    pathname.startsWith("/conversations/supervisor/")
+  );
+}
+
+export function allowedWorkbenchPluginOrigin(req, extraOriginsEnv = process.env.OPENAGI_WORKBENCH_CORS_ORIGINS) {
+  const raw = typeof req?.headers?.origin === "string" ? req.headers.origin.trim() : "";
+  if (!raw) return null;
+  if (WORKBENCH_TAURI_ORIGINS.has(raw)) return raw;
+  let parsed;
+  try {
+    parsed = new URL(raw);
+  } catch {
+    return null;
+  }
+  if (
+    parsed.protocol === "http:" &&
+    (parsed.hostname === "127.0.0.1" || parsed.hostname === "localhost" || parsed.hostname === "[::1]")
+  ) {
+    return parsed.origin;
+  }
+  if (typeof extraOriginsEnv === "string" && extraOriginsEnv.trim()) {
+    for (const entry of extraOriginsEnv.split(",")) {
+      const trimmed = entry.trim();
+      if (!trimmed) continue;
+      try {
+        if (new URL(trimmed).origin === parsed.origin) return parsed.origin;
+      } catch {
+        // Ignore malformed entries
+      }
+    }
+  }
+  return null;
+}
+
+function applyWorkbenchPluginCorsHeaders(res, origin) {
+  const headers = {
+    "access-control-allow-origin": origin,
+    "access-control-allow-methods": "GET, POST, PATCH, DELETE, OPTIONS",
+    "access-control-allow-headers": "Authorization, Content-Type, X-OpenAGI-Client",
+    "access-control-max-age": "600",
     "vary": "Origin"
   };
   for (const [name, value] of Object.entries(headers)) res.setHeader(name, value);

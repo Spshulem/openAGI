@@ -1,0 +1,175 @@
+{
+  "id": "supervisor",
+  "version": "2.2.0",
+  "name": "Supervisor",
+  "publisher": "OpenAGI",
+  "description": "Independent Fleet Supervisor for Workbench (lives right below Manager under Home when enabled): oversees every bench and project, watches for stalled or errored sessions, surfaces needs-you proposals, stores imported OpenAGI precedents/contracts/charters, wakes autonomously in Auto mode, and runs on your local CLI runner (with optional OpenAGI fleet sync).",
+  "requires": {
+    "workbench": ">=1.0.0 <2"
+  },
+  "scopes": [
+    "storage",
+    "ui.bench",
+    "ui.settings",
+    "agent.tools",
+    "agent.instructions",
+    "server.schedule",
+    "server.events",
+    "events:session.turn_finished",
+    "agents.helpers",
+    "data.items.read"
+  ],
+  "settings": {
+    "type": "object",
+    "properties": {
+      "openagiUrl": {
+        "type": "string",
+        "title": "Default OpenAGI URL",
+        "description": "Loopback (http://127.0.0.1:43210) or HTTPS address of an optional OpenAGI daemon. Each person can override this and enter their own token in Settings.",
+        "default": "http://127.0.0.1:43210"
+      },
+      "pollIntervalSec": {
+        "type": "integer",
+        "title": "Fallback poll interval (seconds)",
+        "description": "How often to refresh optional OpenAGI state if the live SSE stream is disconnected.",
+        "default": 15,
+        "minimum": 5,
+        "maximum": 300
+      }
+    }
+  },
+  "collections": {
+    "proposals": {
+      "scope": "workspace",
+      "schema": "schemas/proposal.json",
+      "indexes": ["status", "session_id", "owner_id"]
+    },
+    "precedents": {
+      "scope": "workspace",
+      "schema": "schemas/precedent.json",
+      "indexes": ["category", "repo", "external_id"]
+    },
+    "contracts": {
+      "scope": "workspace",
+      "schema": "schemas/contract.json",
+      "indexes": ["status", "repo", "external_id"]
+    },
+    "charters": {
+      "scope": "workspace",
+      "schema": "schemas/charter.json",
+      "indexes": ["project", "mode", "external_id"]
+    }
+  },
+  "agent": {
+    "tools": {
+      "triage_fleet": {
+        "description": "Scan active, stalled, and errored sessions across reachable benches along with open Supervisor proposals.",
+        "op": "handler",
+        "input": {
+          "type": "object",
+          "properties": {
+            "status": {
+              "type": "string",
+              "description": "Optional status filter (working, waiting, error, idle, done)."
+            },
+            "limit": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 100
+            }
+          }
+        }
+      },
+      "list_proposals": {
+        "description": "List proactive Supervisor proposals (stalled or errored sessions waiting for triage).",
+        "op": "handler",
+        "input": {
+          "type": "object",
+          "properties": {
+            "status": {
+              "type": "string",
+              "enum": ["open", "accepted", "dismissed"]
+            }
+          }
+        }
+      },
+      "resolve_proposal": {
+        "description": "Accept or dismiss a Supervisor proposal and optionally queue a follow-up nudge to its session.",
+        "op": "handler",
+        "input": {
+          "type": "object",
+          "properties": {
+            "id": { "type": "string" },
+            "resolution": { "type": "string", "enum": ["accepted", "dismissed"] },
+            "nudge_text": { "type": "string" }
+          },
+          "required": ["id", "resolution"]
+        }
+      },
+      "list_precedents": {
+        "description": "List Supervisor owner precedents (rules learned from OpenAGI or added in Workbench).",
+        "op": "handler",
+        "input": {
+          "type": "object",
+          "properties": {
+            "category": { "type": "string" },
+            "repo": { "type": "string" },
+            "limit": { "type": "integer", "minimum": 1, "maximum": 100 }
+          }
+        }
+      },
+      "save_precedent": {
+        "description": "Record a durable Supervisor owner rule / precedent so future triage turns follow it.",
+        "op": "handler",
+        "input": {
+          "type": "object",
+          "properties": {
+            "rule": { "type": "string", "description": "Clear actionable rule or owner preference." },
+            "category": { "type": "string" },
+            "repo": { "type": "string" },
+            "project": { "type": "string" },
+            "action": { "type": "string" },
+            "answer": { "type": "string" },
+            "directive": { "type": "string" },
+            "advisory_only": { "type": "boolean" }
+          },
+          "required": ["rule"]
+        }
+      },
+      "list_contracts": {
+        "description": "List active or imported goal contracts across sessions/projects.",
+        "op": "handler",
+        "input": {
+          "type": "object",
+          "properties": {
+            "status": {
+              "type": "string",
+              "enum": ["active", "awaiting_owner_gate", "blocked_on_owner", "verified_done"]
+            },
+            "repo": { "type": "string" },
+            "limit": { "type": "integer", "minimum": 1, "maximum": 100 }
+          }
+        }
+      },
+      "list_charters": {
+        "description": "List project charters (objectives, safe autonomy boundaries, approval gates).",
+        "op": "handler",
+        "input": {
+          "type": "object",
+          "properties": {
+            "project": { "type": "string" },
+            "mode": { "type": "string", "enum": ["continuous_iteration", "milestone_ship", "ongoing_ops"] },
+            "limit": { "type": "integer", "minimum": 1, "maximum": 100 }
+          }
+        }
+      }
+    }
+  },
+  "entries": {
+    "client": "client.js",
+    "server": "server.mjs"
+  },
+  "release": {
+    "notes": "CHANGELOG.md"
+  }
+}
