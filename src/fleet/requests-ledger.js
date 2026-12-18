@@ -902,9 +902,63 @@ function substringHitCounter(texts) {
   };
 }
 
+// A PR ref as prMatches compares it.
+function prRefForms(ref) {
+  const lower = String(ref).toLowerCase();
+  const slash = lower.includes("/");
+  return { lower, slash, leaf: slash ? lower.split("/").pop() : lower };
+}
+
+// For each entry of list, the PR refs refsOf(entry) gives, indexed once per
+// build by their lower-case form and their leaf. Returns, for a ref, the
+// positions of the entries holding at least one ref that
+// prMatches(ref, theirRef) accepts (both set), ascending and each once:
+// what a pass over every entry comparing every ref would find. Matching asks
+// this for every request, against every Active Work row and thread.
+function prRefMatcher(list, refsOf) {
+  const byLower = new Map();
+  const byLeaf = new Map();
+  const add = (map, key, value) => {
+    const entries = map.get(key);
+    if (entries) entries.push(value);
+    else map.set(key, [value]);
+  };
+  for (let i = 0; i < list.length; i += 1) {
+    for (const ref of refsOf(list[i])) {
+      if (!ref) continue;
+      const { lower, slash, leaf } = prRefForms(ref);
+      add(byLower, lower, i);
+      add(byLeaf, leaf, { position: i, slash });
+    }
+  }
+  const found = new Map();
+  return (ref) => {
+    const known = found.get(ref);
+    if (known) return known;
+    const { lower, slash, leaf } = prRefForms(ref);
+    const hits = new Set(byLower.get(lower) ?? NO_ROWS);
+    // Equal leaves match unless both refs name a repo.
+    for (const entry of byLeaf.get(leaf) ?? NO_ROWS) if (!(slash && entry.slash)) hits.add(entry.position);
+    const positions = Object.freeze([...hits].sort((a, b) => a - b));
+    found.set(ref, positions);
+    return positions;
+  };
+}
+
 // Per-build lookups for matching requests to Active Work and threads. Built
 // from the exact arrays the matchers walk, so positions line up.
 function buildMatchIndex({ activeWorkItems, threads }) {
+  const byOwner = new Map();
+  for (const aw of activeWorkItems) {
+    if (!aw) continue;
+    const ownerKey = aw.owner?.threadKey ?? aw.ownerThreadKey ?? null;
+    if (ownerKey === null) continue;
+    const rows = byOwner.get(ownerKey);
+    if (rows) rows.push(aw);
+    else byOwner.set(ownerKey, [aw]);
+  }
+  const projectSlugs = new Map();
+  let slugAliases = null;
   return {
     scope: indexActiveWorkByScope(activeWorkItems),
     activeWorkWordHits: substringHitCounter(Array.from(activeWorkItems, aw => (aw?.goal
@@ -912,7 +966,29 @@ function buildMatchIndex({ activeWorkItems, threads }) {
       : null))),
     threadTitleWordHits: substringHitCounter(Array.from(threads, t => (t?.key && t.title
       ? String(t.title).toLowerCase()
-      : null)))
+      : null))),
+    // Rows whose own PR or a PR evidence link matches (findMatchedActiveWork).
+    activeWorkWithPr: prRefMatcher(activeWorkItems, aw => (aw
+      ? [aw.prRef, ...(Array.isArray(aw.evidenceLinks) ? aw.evidenceLinks.filter(l => l?.kind === "pr").map(l => l.ref) : [])]
+      : NO_ROWS)),
+    // Rows by the thread that owns them, in their original order. Shared:
+    // callers must copy before sorting.
+    activeWorkOwnedBy: (threadKey) => byOwner.get(threadKey) ?? NO_ROWS,
+    // Threads whose PR or listed PRs match (findMatchedThread).
+    threadsWithPr: prRefMatcher(threads, t => [t?.pr?.ref, ...(Array.isArray(t?.prRefs) ? t.prRefs : [])]),
+    // An Active Work row's project, as the slug findMatchedActiveWork compares.
+    projectSlug: (name, aliasesMap) => {
+      if (aliasesMap !== slugAliases) {
+        projectSlugs.clear();
+        slugAliases = aliasesMap;
+      }
+      let slug = projectSlugs.get(name);
+      if (slug === undefined) {
+        slug = slugify(normalizeProjectAlias(name, aliasesMap) || name);
+        projectSlugs.set(name, slug);
+      }
+      return slug;
+    }
   };
 }
 
@@ -1118,30 +1194,18 @@ function findMatchedActiveWork({ text, prRef, prNumber, threadKey, project, acti
   const exact = exactScopeRows(matchIndex.scope, text);
   if (exact.length) return [...exact].sort((a, b) => (toMs(b.goalUpdatedAt ?? b.updatedAt) ?? 0) - (toMs(a.goalUpdatedAt ?? a.updatedAt) ?? 0))[0];
 
-  // 1. Exact PR match
+  // 1. Exact PR match: the first row whose PR or a PR evidence link matches.
   if (prRef) {
-    const byPr = activeWorkItems.find((aw) => {
-      if (!aw) return false;
-      if (aw.prRef && prMatches(prRef, aw.prRef, prNumber)) return true;
-      if (Array.isArray(aw.evidenceLinks)) {
-        return aw.evidenceLinks.some((l) => l?.kind === "pr" && l.ref && prMatches(prRef, l.ref, prNumber));
-      }
-      return false;
-    });
-    if (byPr) return byPr;
+    const byPr = matchIndex.activeWorkWithPr(prRef);
+    if (byPr.length) return activeWorkItems[byPr[0]];
   }
 
   const reqWords = distinctiveWords(text);
 
   // 2. Exact threadKey match (never mismatch if both have different explicit PRs)
   if (threadKey) {
-    const threadMatches = activeWorkItems.filter((aw) => {
-      if (!aw) return false;
-      const ownerKey = aw?.owner?.threadKey ?? aw?.ownerThreadKey ?? null;
-      if (ownerKey !== threadKey) return false;
-      if (prRef && aw.prRef && !prMatches(prRef, aw.prRef, prNumber)) return false;
-      return true;
-    });
+    const threadMatches = matchIndex.activeWorkOwnedBy(threadKey)
+      .filter((aw) => !(prRef && aw.prRef && !prMatches(prRef, aw.prRef, prNumber)));
     if (threadMatches.length === 1) return threadMatches[0];
     if (threadMatches.length > 1) {
       threadMatches.sort((a, b) => {
@@ -1167,12 +1231,12 @@ function findMatchedActiveWork({ text, prRef, prNumber, threadKey, project, acti
     for (let i = 0; i < activeWorkItems.length; i += 1) {
       const aw = activeWorkItems[i];
       if (!aw?.goal) continue;
-      if (prRef && aw.prRef && !prMatches(prRef, aw.prRef, prNumber)) continue;
       const hits = hitCounts[i];
       // Fewer than two hits never qualifies, whatever the project.
       if (hits < 2) continue;
+      if (prRef && aw.prRef && !prMatches(prRef, aw.prRef, prNumber)) continue;
       const awProj = aw.customer || aw.project || "";
-      const awSlug = awProj ? slugify(normalizeProjectAlias(awProj, aliasesMap) || awProj) : null;
+      const awSlug = awProj ? matchIndex.projectSlug(awProj, aliasesMap) : null;
       const sameProj = Boolean(projSlug && awSlug && projSlug === awSlug);
       const minHits = sameProj ? 2 : 3;
       if (hits < minHits) continue;
@@ -1201,13 +1265,10 @@ function findMatchedThread({ text, replyText, prRef, prNumber, project, threads,
     return { thread: { key: explicitKey, title: explicitKey, state: null }, quality: "explicit" };
   }
 
-  // 2. Match by PR ref / number
-  if (prRef || prNumber) {
-    const byPr = threads.filter((t) => {
-      const tRefs = [t.pr?.ref, ...(Array.isArray(t.prRefs) ? t.prRefs : [])].filter(Boolean);
-      return tRefs.some((ref) => prMatches(prRef, ref, prNumber));
-    });
-    if (byPr.length === 1 && prRef) return { thread: byPr[0], quality: "pr" };
+  // 2. Match by PR ref: the one thread whose PRs match.
+  if (prRef) {
+    const byPr = matchIndex.threadsWithPr(prRef);
+    if (byPr.length === 1) return { thread: threads[byPr[0]], quality: "pr" };
   }
 
   // 3. Only an actual scope match can borrow an Active Work owner.
@@ -2858,5 +2919,8 @@ export const requestMatchingForTests = Object.freeze({
   splitOwnerRequestsUncached,
   distinctiveWords,
   scopeWords,
-  substringHitCounter
+  substringHitCounter,
+  prMatches,
+  prRefMatcher,
+  buildMatchIndex
 });

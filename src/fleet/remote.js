@@ -154,19 +154,33 @@ export function createFleetCapability(supervisor) {
         if (payload.body?.limit !== undefined && payload.body?.limit !== null) url.searchParams.set('limit', String(payload.body.limit));
         if (typeof payload.body?.before === 'string' && payload.body.before.trim()) url.searchParams.set('before', payload.body.before.trim());
       }
+      // GET /fleet/api/state (the main's refresh, every 30 s): the envelope
+      // below is the state the main applies, so the route puts its one state
+      // read there and answers with a marker body (STATE_IN_ENVELOPE in
+      // routes.js) instead of a second, slimmed copy. From this route's body
+      // every main reads only body.error (on a status other than 200; the
+      // marker goes with 200) and body.activeWork (a fallback when the
+      // envelope's activeWork is null; the state body never had that key
+      // either). Otherwise an older main's request() hands the body back to
+      // refresh(), whose callers drop it. So an older main applies this reply
+      // exactly as before.
+      // A lightweight read has no envelope state: its body is the answer.
+      const kept = {};
+      const stateInEnvelope = payload.method === 'GET' && payload.path === '/fleet/api/state' && payload.lightweight !== true;
       const response = await route(payload.method, payload.path, url, async () => payload.body ?? {},
         {
           deadlineAt: Number.isFinite(deadlineAt) ? deadlineAt : null,
           remote: true,
           actor: typeof payload.actor === 'string' && payload.actor.trim() ? payload.actor.trim() : null,
-          actorVia: typeof payload.actorVia === 'string' && payload.actorVia.trim() ? payload.actorVia.trim() : null
+          actorVia: typeof payload.actorVia === 'string' && payload.actorVia.trim() ? payload.actorVia.trim() : null,
+          keepState: stateInEnvelope ? kept : null
         });
       if (payload.lightweight === true) {
         return { response, lightweight: true };
       }
       return {
         response,
-        state: supervisor.getState(),
+        state: kept.state ?? supervisor.getState(),
         activeWork: typeof supervisor.getActiveWork === 'function' ? supervisor.getActiveWork() : null
       };
     }
@@ -713,6 +727,12 @@ export class RemoteFleetSupervisor {
           && sequence === this.appliedSequence && this.questionsAuthoritative) {
         this.runtime.tasks?.resumeFleetWaits?.(activeNodeId, pollStartedAt);
       }
+      // A worker that sends its state only in the envelope (STATE_IN_ENVELOPE
+      // in routes.js): the state read answers with the state this main now
+      // holds (the newest applied, which is this reply's unless a newer read
+      // landed first), as refresh() does when it serves a recent read. It is
+      // the live mirror: read it, do not change it.
+      if (result.response?.body?.stateInEnvelope === true && method === 'GET' && path === '/fleet/api/state') return this.state;
       return result.response.body;
     } catch (error) {
       const rawMsg = String(error?.message ?? '');

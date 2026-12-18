@@ -152,6 +152,13 @@ const MAX_NEW_BRANCH_LOOKUPS = 48;
 const BRANCH_LOOKUP_CONCURRENCY = 6;
 const BRANCH_LOOKUP_TTL_MS = 30 * MIN;
 const START_DELAY_MS = 5_000;
+// An owner turn in a coding or Paseo chat runs the request intake
+// OWNER_REQUEST_INTAKE_DELAY_MS after it, but never sooner than
+// OWNER_REQUEST_INTAKE_MIN_GAP_MS after the last intake ended (a chat turn's
+// or a scan's): it costs seconds on a large fleet. Turns that arrive while a
+// run waits are read by that one run (scheduleOwnerRequestIntake).
+export const OWNER_REQUEST_INTAKE_DELAY_MS = 250;
+export const OWNER_REQUEST_INTAKE_MIN_GAP_MS = 15_000;
 // How often the running service tells its store so (FleetStore.markRunning).
 const RUNNING_MARK_MS = 60_000;
 const AUTO_TRACK_OWNER_REQUEST_RE = /\b(?:fix|build|create|implement|add|remove|delete|deploy|ship|merge|send|tell|nudge|ping|rewrite|push|upload|record|submit|publish|install|start|run|update|verify|audit|investigate|check|review|make\s+sure|get\s+(?:this|it)|keep\s+(?:on|this)|follow\s+up|finish|complete)\b/i;
@@ -4080,6 +4087,9 @@ export class FleetSupervisor {
     }
     if (this.idleTimer) clearInterval(this.idleTimer);
     if (this.queuedOwnerTimer) clearTimeout(this.queuedOwnerTimer);
+    // A pending chat-turn intake: the next scan's intake reads those turns.
+    if (this._ownerRequestIntakeTimer) clearTimeout(this._ownerRequestIntakeTimer);
+    this._ownerRequestIntakeTimer = null;
     this.timer = null;
     this.kickTimer = null;
     this.runningTimer = null;
@@ -4415,20 +4425,11 @@ Command preview: ${card.command ?? "(not supplied)"}`,
   getState() {
     const store = this.store;
     const now = this.now();
-    const allOpen = [...store.openQuestions(), ...this.nativeApprovalHandoffs()].map(q => this.questionForOwner(q)).filter(Boolean);
-    // Snoozed (the owner's Later): off the questions, cards and every count
-    // built from them below, and back on the first read after the snooze.
-    const open = allOpen.filter((question) => {
-      if (this.awaitingReview.has(question.id) || isQuestionSnoozed(question, now)) return false;
-      if (isDeployApprovalGoalGate(question) && this.isStaleGoalGateQuestion(question)) return false;
-      const keys = question.threadKeys ?? (question.threadKey ? [question.threadKey] : []);
-      return !keys.length || keys.some((key) => !store.mutedUntil(key));
-    });
-    const snoozed = allOpen.filter((question) => !this.awaitingReview.has(question.id) && isQuestionSnoozed(question, now));
-    // A read can expire a question too (the /fleet page, the main's refresh)
-    // while no tick runs.
     // Deduplicate overlapping open session-error cards (keep newest per thread)
     // and duplicate open stuck cards for the exact same PR + head SHA.
+    // Before the open questions below are read, so this read already leaves
+    // out the ones it resolves (the main's state read is the worker's only
+    // getState() for that reply).
     const openNow = store.openQuestions().filter(q => !this.questionDirective(q));
     const sortNewestFirst = (list) => [...list].reverse().sort((a, b) =>
       (Date.parse(b.createdAt ?? b.updatedAt ?? "") || 0) - (Date.parse(a.createdAt ?? a.updatedAt ?? "") || 0)
@@ -4462,6 +4463,18 @@ Command preview: ${card.command ?? "(not supplied)"}`,
         this.resolveOutreach(older, "resolved", "dismissed");
       }
     }
+    const allOpen = [...store.openQuestions(), ...this.nativeApprovalHandoffs()].map(q => this.questionForOwner(q)).filter(Boolean);
+    // Snoozed (the owner's Later): off the questions, cards and every count
+    // built from them below, and back on the first read after the snooze.
+    const open = allOpen.filter((question) => {
+      if (this.awaitingReview.has(question.id) || isQuestionSnoozed(question, now)) return false;
+      if (isDeployApprovalGoalGate(question) && this.isStaleGoalGateQuestion(question)) return false;
+      const keys = question.threadKeys ?? (question.threadKey ? [question.threadKey] : []);
+      return !keys.length || keys.some((key) => !store.mutedUntil(key));
+    });
+    const snoozed = allOpen.filter((question) => !this.awaitingReview.has(question.id) && isQuestionSnoozed(question, now));
+    // A read can expire a question too (the /fleet page, the main's refresh)
+    // while no tick runs.
     this.closeExpired();
     this.wakeSnoozed(allOpen, now);
     const lastTickIso = this.lastTickAt ?? store.snapshot?.at ?? null;
@@ -4962,6 +4975,13 @@ Command preview: ${card.command ?? "(not supplied)"}`,
     // is stored (stall-review.js). It is shown beside the row's own reason,
     // under a field whose name says it is unverified.
     const readingOf = this.stallReviewer.viewer();
+    // The threads an open question waits on, read once for every row (it was
+    // read again, and every question's expiry checked again, for each row).
+    const pendingKeys = new Set();
+    for (const q of this.store.openQuestions()) {
+      if (q.threadKey) pendingKeys.add(q.threadKey);
+      for (const key of q.threadKeys ?? []) pendingKeys.add(key);
+    }
     const liveRow = (row) => {
       if (!row?.key) return row;
       const muted = this.store.mutedUntil(row.key);
@@ -4971,7 +4991,7 @@ Command preview: ${card.command ?? "(not supplied)"}`,
       const openChat = row.openChat !== undefined ? row.openChat : openChatFor(this.lastThreads.get(row.key));
       const preview = this.lastItems.get(row.key)?.pushPreview;
       const thread = this.lastThreads.get(row.key) ?? this.knownThreads.get(row.key);
-      const pending = this.store.openQuestions().some((q) => q.threadKey === row.key || (q.threadKeys ?? []).includes(row.key));
+      const pending = pendingKeys.has(row.key);
       const canPush = preview?.action === "nudge" && preview.message && !muted && !pending
         && !this.ownerAnswerThreads(Infinity).has(row.key) && !repeatsLastSend(thread ?? row, this.store.ledgerFor(row.key), preview.messageHash);
       const actorLabel = row.actorLabel ?? deriveActorLabel(row, thread);
@@ -11448,8 +11468,15 @@ Command preview: ${card.command ?? "(not supplied)"}`,
   // Requests, while action requests get an unverified Active Work record.
   // Nothing here dispatches, retries, starts, merges, deploys, or marks done.
   reconcileOwnerRequestIntake({ now = this.now() } = {}) {
+    // The owner chat turns signalled so far are read by this run
+    // (scheduleOwnerRequestIntake skips a run they no longer need).
+    const turnsSignalled = this._ownerTurnsSignalled ?? 0;
     const messages = this.getSupervisorChatMessages();
-    if (!messages.length) return { captured: 0, tracked: 0, requests: 0 };
+    if (!messages.length) {
+      this._ownerTurnsRead = Math.max(this._ownerTurnsRead ?? 0, turnsSignalled);
+      this._ownerIntakeEndedAt = Date.now();
+      return { captured: 0, tracked: 0, requests: 0 };
+    }
     const portfolio = this.getPortfolio({ limit: 100 });
     const existingWork = this.activeWork.projectAllItems();
     const state = this.getState();
@@ -11465,6 +11492,7 @@ Command preview: ${card.command ?? "(not supplied)"}`,
       now
     });
     this._fastRequestsCache = { cachedAt: now, windowDays: 90, result: requestLedger };
+    this._ownerTurnsRead = Math.max(this._ownerTurnsRead ?? 0, turnsSignalled);
 
     let tracked = 0;
     // trackWork() rewrites the whole active-work file on every call; write it
@@ -11563,16 +11591,42 @@ Command preview: ${card.command ?? "(not supplied)"}`,
       this.emitFleet("active-work-updated");
       this.emitFleet("requests-updated");
     }
+    this._ownerIntakeEndedAt = Date.now();
     return { captured: requestLedger.items?.length ?? 0, tracked, requests: requestLedger };
   }
 
+  // An owner turn arrived in a coding or Paseo chat. The intake reads every
+  // chat and rebuilds the whole ledger (seconds on a large fleet). It runs
+  // OWNER_REQUEST_INTAKE_DELAY_MS after the turn, or
+  // OWNER_REQUEST_INTAKE_MIN_GAP_MS after the last intake ended if that is
+  // later; turns arriving meanwhile join that run, and it is skipped when an
+  // intake since (the scan's own, at its end) has already read every turn.
+  // An intake that ended while the run waited (the scan's, with a turn
+  // after it) moves the run to OWNER_REQUEST_INTAKE_MIN_GAP_MS after that one.
   scheduleOwnerRequestIntake() {
-    clearTimeout(this._ownerRequestIntakeTimer);
-    this._ownerRequestIntakeTimer = setTimeout(() => {
+    this._ownerTurnsSignalled = (this._ownerTurnsSignalled ?? 0) + 1;
+    if (this._ownerRequestIntakeTimer) return;
+    const delayMs = this.deps.ownerRequestIntakeDelayMs ?? OWNER_REQUEST_INTAKE_DELAY_MS;
+    const gapMs = this.deps.ownerRequestIntakeMinGapMs ?? OWNER_REQUEST_INTAKE_MIN_GAP_MS;
+    const sinceLastMs = () => (Number.isFinite(this._ownerIntakeEndedAt) ? Date.now() - this._ownerIntakeEndedAt : Infinity);
+    const wait = (ms) => {
+      this._ownerRequestIntakeTimer = setTimeout(run, ms);
+      this._ownerRequestIntakeTimer.unref?.();
+    };
+    const run = () => {
+      if ((this._ownerTurnsRead ?? 0) >= this._ownerTurnsSignalled) {
+        this._ownerRequestIntakeTimer = null;
+        return;
+      }
+      // Still set while it waits again, so new turns keep joining this run.
+      // A clock set back (since < 0) does not hold the run any longer.
+      const since = sinceLastMs();
+      if (since >= 0 && since < gapMs) return wait(gapMs - since);
       this._ownerRequestIntakeTimer = null;
       try { this.reconcileOwnerRequestIntake(); } catch { /* intake must never break the coding event path */ }
-    }, 250);
-    this._ownerRequestIntakeTimer.unref?.();
+      finally { this._ownerIntakeEndedAt = Date.now(); }
+    };
+    wait(Math.max(delayMs, Math.min(gapMs, gapMs - sinceLastMs())));
   }
 
   requestDirectiveOptions() {
@@ -15017,9 +15071,12 @@ Command preview: ${card.command ?? "(not supplied)"}`,
       this.store.sweepStaleFailoverIntents?.(started, 15 * MIN);
     } catch { /* best-effort */ }
     try {
-      for (const key of this.store.retryUndelivered(started)) {
-        this.store.recordAction({ kind: "nudge", playbook: "delivery-retry", threadKey: key, status: "done", reason: "sends failed without delivering; the Supervisor resumes them after a backoff" });
-      }
+      // One state.json write for the retries and their records.
+      this.batchStoreWrites(() => {
+        for (const key of this.store.retryUndelivered(started)) {
+          this.store.recordAction({ kind: "nudge", playbook: "delivery-retry", threadKey: key, status: "done", reason: "sends failed without delivering; the Supervisor resumes them after a backoff" });
+        }
+      });
     } catch { /* best-effort */ }
     const config = { ...this.config, mode, selfSessionIds: [...this.config.selfSessionIds, ...this.store.selfSessions()] };
     const sourceErrors = {};
@@ -15785,87 +15842,91 @@ Command preview: ${card.command ?? "(not supplied)"}`,
       if (gateCandidates.length > 0) {
         const gateVerdicts = await gate.evaluateBatch(gateCandidates, { started });
         const answeredAfterGate = this.ownerAnswerThreads(started);
-        for (const item of gateCandidates) {
-          const gv = gateVerdicts.get(item.thread.key);
-          if (!gv) continue;
-          if (answeredAfterGate.has(item.thread.key)) {
-            item.decision = judgeWait(item.decision, "owner answered meanwhile; no nudge");
-            continue;
-          }
-          if (gv.action === "error") {
-            if (!gv.cached) {
-              this.store.recordAction({
-                kind: "decisions",
-                threadKey: item.thread.key,
-                playbook: item.decision.playbook,
-                verdict: "failed",
-                status: "failed",
-                reason: `decisions gate unavailable: ${gv.error}`
-              });
+        // One action per thread whose verdict is new: state.json is written
+        // once for the pass, not once per thread (FleetStore.batch).
+        this.batchStoreWrites(() => {
+          for (const item of gateCandidates) {
+            const gv = gateVerdicts.get(item.thread.key);
+            if (!gv) continue;
+            if (answeredAfterGate.has(item.thread.key)) {
+              item.decision = judgeWait(item.decision, "owner answered meanwhile; no nudge");
+              continue;
             }
-            if (!judgeEnabled) {
-              item.decision = judgeWait(item.decision, `decisions gate unavailable: ${gv.error}`);
-            }
-            continue;
-          }
-          if (gv.action === "wait") {
-            if (!gv.cached) {
-              this.store.recordAction({
-                kind: "decisions",
-                threadKey: item.thread.key,
-                playbook: item.decision.playbook,
-                verdict: "wait",
-                status: "done",
-                reason: gv.reason
-              });
-            }
-            item.decision = judgeWait(item.decision, `decisions: ${gv.reason}`, false, { judgeOutcome: "wait", judgeSource: "decisions" });
-            continue;
-          }
-          if (!judgeEnabled && gv.action === "ask-owner") {
-            if (!gv.cached) {
-              this.store.recordAction({
-                kind: "decisions",
-                threadKey: item.thread.key,
-                playbook: item.decision.playbook,
-                verdict: "ask-owner",
-                status: "done",
-                reason: gv.reason
-              });
-            }
-            const reply = agentReply(item.thread);
-            item.decision = this.applyJudgeVerdict(item, {
-              action: "ask-owner",
-              reason: gv.reason,
-              question: {
-                title: "Needs your decision",
-                body: clampText(redactSecrets(reply.text || item.decision.reason || "Session is blocked on an owner decision."), 220),
-                options: ["continue", "open thread"]
+            if (gv.action === "error") {
+              if (!gv.cached) {
+                this.store.recordAction({
+                  kind: "decisions",
+                  threadKey: item.thread.key,
+                  playbook: item.decision.playbook,
+                  verdict: "failed",
+                  status: "failed",
+                  reason: `decisions gate unavailable: ${gv.error}`
+                });
               }
-            });
-            continue;
-          }
-          if (!judgeEnabled && gv.action === "send") {
-            if (!gv.cached) {
-              this.store.recordAction({
-                kind: "decisions",
-                threadKey: item.thread.key,
-                playbook: item.decision.playbook,
-                verdict: "send",
-                status: "done",
+              if (!judgeEnabled) {
+                item.decision = judgeWait(item.decision, `decisions gate unavailable: ${gv.error}`);
+              }
+              continue;
+            }
+            if (gv.action === "wait") {
+              if (!gv.cached) {
+                this.store.recordAction({
+                  kind: "decisions",
+                  threadKey: item.thread.key,
+                  playbook: item.decision.playbook,
+                  verdict: "wait",
+                  status: "done",
+                  reason: gv.reason
+                });
+              }
+              item.decision = judgeWait(item.decision, `decisions: ${gv.reason}`, false, { judgeOutcome: "wait", judgeSource: "decisions" });
+              continue;
+            }
+            if (!judgeEnabled && gv.action === "ask-owner") {
+              if (!gv.cached) {
+                this.store.recordAction({
+                  kind: "decisions",
+                  threadKey: item.thread.key,
+                  playbook: item.decision.playbook,
+                  verdict: "ask-owner",
+                  status: "done",
+                  reason: gv.reason
+                });
+              }
+              const reply = agentReply(item.thread);
+              item.decision = this.applyJudgeVerdict(item, {
+                action: "ask-owner",
+                reason: gv.reason,
+                question: {
+                  title: "Needs your decision",
+                  body: clampText(redactSecrets(reply.text || item.decision.reason || "Session is blocked on an owner decision."), 220),
+                  options: ["continue", "open thread"]
+                }
+              });
+              continue;
+            }
+            if (!judgeEnabled && gv.action === "send") {
+              if (!gv.cached) {
+                this.store.recordAction({
+                  kind: "decisions",
+                  threadKey: item.thread.key,
+                  playbook: item.decision.playbook,
+                  verdict: "send",
+                  status: "done",
+                  reason: gv.reason
+                });
+              }
+              const keepAliveMessage = item.decision.requiresJudge && !item.decision.deferredRouteDecision
+                ? "Supervisor keep-alive check: unfinished in-scope work remains in this session. Continue and verify the remaining in-scope steps now (do not merge, deploy, release, delete data, or spend without explicit owner approval). If blocked on the owner, stop and state the exact decision needed in one line."
+                : item.decision.message;
+              item.decision = this.applyJudgeVerdict(item, {
+                action: "send",
+                message: keepAliveMessage,
                 reason: gv.reason
               });
             }
-            const keepAliveMessage = item.decision.requiresJudge && !item.decision.deferredRouteDecision
-              ? "Supervisor keep-alive check: unfinished in-scope work remains in this session. Continue and verify the remaining in-scope steps now (do not merge, deploy, release, delete data, or spend without explicit owner approval). If blocked on the owner, stop and state the exact decision needed in one line."
-              : item.decision.message;
-            item.decision = this.applyJudgeVerdict(item, {
-              action: "send",
-              message: keepAliveMessage,
-              reason: gv.reason
-            });
           }
-        }
+        });
       }
     }
     if (!judgeEnabled) return;
@@ -15926,7 +15987,8 @@ Command preview: ${card.command ?? "(not supplied)"}`,
     const answeredMeanwhile = this.ownerAnswerThreads(started);
     let failed = 0;
     let ran = 0;
-    now.forEach(({ item, key }, index) => {
+    // Written once for the judge's verdicts too.
+    this.batchStoreWrites(() => now.forEach(({ item, key }, index) => {
       const result = results[index] ?? { error: "failed" };
       const { decision, thread } = item;
       if (result.later) {
@@ -15950,7 +16012,7 @@ Command preview: ${card.command ?? "(not supplied)"}`,
       const said = verdict.action === "send" ? { message: verdict.message } : verdict.action === "ask-owner" ? { message: verdict.question.title } : {};
       this.store.recordAction({ kind: "judge", threadKey: thread.key, playbook: decision.playbook, verdict: verdict.action, status: "done", reason: verdict.reason, ...said });
       item.decision = this.applyJudgeVerdict(item, verdict);
-    });
+    }));
     // Only calls that ran count: one the time cap cut off is no failure.
     // The pause runs from when the failures finished, not the scan's start.
     if (ran && failed === ran) this.judgeDownUntil = this.now() + JUDGE_DOWN_MS;
@@ -15967,6 +16029,14 @@ Command preview: ${card.command ?? "(not supplied)"}`,
     }
     for (const [key, at] of this.ownerAnsweredAt) if (at >= since) keys.add(key);
     return keys;
+  }
+
+  // Run fn (synchronous) with the store's state.json writes deferred to one
+  // write at its end (FleetStore.batch); a store without batch writes as
+  // before.
+  batchStoreWrites(fn) {
+    const store = this.store;
+    return typeof store?.batch === "function" ? store.batch(fn) : fn();
   }
 
   // A verdict turned into the thread's decision.
@@ -16668,9 +16738,12 @@ Command preview: ${card.command ?? "(not supplied)"}`,
       // Allow live idle threads to expire stale unconfirmed receipt holds
       // after cooldown before policy/delivery evaluation.
       try {
-        for (const key of store.retryUndelivered(started, { threadsByKey: byKey })) {
-          store.recordAction({ kind: "nudge", playbook: "delivery-retry", threadKey: key, status: "done", reason: "stale delivery hold expired after live idle confirmation; Supervisor resumes automatically" });
-        }
+        // One state.json write for the retries and their records.
+        this.batchStoreWrites(() => {
+          for (const key of store.retryUndelivered(started, { threadsByKey: byKey })) {
+            store.recordAction({ kind: "nudge", playbook: "delivery-retry", threadKey: key, status: "done", reason: "stale delivery hold expired after live idle confirmation; Supervisor resumes automatically" });
+          }
+        });
       } catch { /* best-effort */ }
 
       let failoversThisTick = 0;
