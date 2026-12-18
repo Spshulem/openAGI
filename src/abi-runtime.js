@@ -68,6 +68,7 @@ import { composeDigest, deliverDigest } from "./outreach-digest.js";
 import { MemorySystem } from "./memory-system.js";
 import { PropagationController } from "./propagation-controller.js";
 import { SkillRegistry } from "./skills.js";
+import { registerContextTools } from "./context-tools.js";
 import { formatSupervisorSkillSeedSummary, seedSupervisorSkills } from "./supervisor-skills.js";
 import { logOperationalEvent } from "./operational-log.js";
 import { installMobileCronFilter, isMobileProfile } from "./mobile-profile.js";
@@ -726,6 +727,7 @@ export class AbiRuntime {
       // Read-only fleet_status / fleet_thread. this.fleetSupervisor is
       // constructed above, before this block runs.
       registerFleetTools(this.tools, this.fleetSupervisor);
+      registerContextTools(this.tools, this);
       // One owner-approved file or folder from a paired computer into one
       // coding chat (local-file-handoff.js).
       if (!mobileProfile) registerLocalFileHandoffTool(this.tools, this);
