@@ -53,13 +53,11 @@ import {
   CHECKIN_RUN_STALE_MS,
   CHECKIN_SESSION_ID,
   CHECKIN_SKIP_VERDICTS,
-  CHECKIN_SUBMIT_ATTEMPTS,
   CHECKIN_SUBMIT_TOOL,
   CHECKIN_TURN_TIMEOUT_MS,
   assembleCheckinBundle,
   checkinExpectation,
   checkinFacts,
-  checkinRetryDelayMs,
   checkinSkipSupport,
   checkinSubmitTool,
   renderCheckinTurnText,
@@ -67,6 +65,8 @@ import {
   runCheckinTurn,
   validateCheckinSubmission
 } from "./checkin-compose.js";
+import { logLostRows, reviewRetryWaiting, runReviewTurn, submitReviewRows, whyNoRow } from "./review-run.js";
+import { STALL_READING_FIELD, StallReviewer } from "./stall-review.js";
 import { formatProjectChartersContext } from "./project-charters.js";
 import { batchActCards, inspectRepoStatus, listWorkspaces, readChatTranscript, startNativeCodingSession, startPaseoSession, startSession } from "./coordinator.js";
 import { archiveSessions, listCleanupCandidates, requestSessionCloseout, summarizeCleanupForStatus } from "./cleanup.js";
@@ -2393,7 +2393,11 @@ export class FleetSupervisor {
       ...(Number.isFinite(pr.additions) ? { additions: pr.additions } : {}),
       ...(Number.isFinite(pr.deletions) ? { deletions: pr.deletions } : {}),
       ...(Number.isFinite(pr.changedFiles) ? { changedFiles: pr.changedFiles } : {}),
-      createdAt: pr.createdAt ?? null, mergedAt: pr.mergedAt ?? null, closedAt: pr.closedAt ?? null
+      createdAt: pr.createdAt ?? null, mergedAt: pr.mergedAt ?? null, closedAt: pr.closedAt ?? null,
+      // What the stalled-session evidence reads and the fingerprint does not.
+      ...(pr.baseRef ? { baseRef: pr.baseRef } : {}),
+      ...(pr.author ? { author: pr.author } : {}),
+      ...(typeof pr.authoredByViewer === "boolean" ? { authoredByViewer: pr.authoredByViewer } : {})
     });
     const readAtOf = (ref) => (Number.isFinite(this.prReadAt.get(ref)) ? { readAt: new Date(this.prReadAt.get(ref)).toISOString() } : {});
     const entries = [...this.lastPrReads].slice(-400).map(([ref, pr]) => [ref, { ...compact(pr), ...readAtOf(ref) }]);
@@ -4067,6 +4071,7 @@ export class FleetSupervisor {
 
   stop() {
     this.stops = (this.stops ?? 0) + 1;
+    this._stallReviewer?.close();
     if (this.timer) clearInterval(this.timer);
     if (this.kickTimer) clearTimeout(this.kickTimer);
     if (this.runningTimer) {
@@ -4510,6 +4515,9 @@ Command preview: ${card.command ?? "(not supplied)"}`,
       // Later (op "defer") only when snooze is true: an older computer
       // dismisses op "defer" for good.
       capabilities: { snooze: true },
+      // Whether the stalled-session review is on, what decided it, and what
+      // its last run found. The readings themselves are on the rows.
+      stallReview: this.stallReviewer.readOut(),
       fixes: store.fixes(),
       // So the owner can reopen a wrong close, or an agent question nobody
       // answered (without the bulky contextSnapshot).
@@ -4950,6 +4958,10 @@ Command preview: ${card.command ?? "(not supplied)"}`,
     const fallbackNextTick = nextTickAt ?? (this.config?.enabled
       ? new Date((Number.isFinite(Date.parse(this.lastTickAt ?? snapshot?.at ?? "")) ? Date.parse(this.lastTickAt ?? snapshot.at) : this.now()) + this.scanIntervalMs).toISOString()
       : null);
+    // The Supervisor's reading of a session that is not moving, where one
+    // is stored (stall-review.js). It is shown beside the row's own reason,
+    // under a field whose name says it is unverified.
+    const readingOf = this.stallReviewer.viewer();
     const liveRow = (row) => {
       if (!row?.key) return row;
       const muted = this.store.mutedUntil(row.key);
@@ -4995,8 +5007,9 @@ Command preview: ${card.command ?? "(not supplied)"}`,
             ? watchdog.checkInDueAt
             : fallbackNextTick)
         : null;
+      const reading = readingOf(row);
       return { ...row, lastAgentText: redactSecrets(row.lastAgentText), watch, muted, openChat: openChat ?? null,
-        project, actorLabel, subchannel, labels, nextCheckAt, ...(watchdog ? { watchdog } : {}),
+        project, actorLabel, subchannel, labels, nextCheckAt, ...(watchdog ? { watchdog } : {}), ...(reading ? { [STALL_READING_FIELD]: reading } : {}),
         pushPreview: canPush ? { action: "nudge", playbook: preview.playbook, reason: preview.reason, message: preview.message } : null, pushing: this.pushing.has(row.key) };
     };
     // A row that cannot be enriched stays as the scan saved it.
@@ -9904,18 +9917,7 @@ Command preview: ${card.command ?? "(not supplied)"}`,
     if (!run || context?.origin !== CHECKIN_ORIGIN || context?.sessionId !== CHECKIN_SESSION_ID) {
       throw new Error("fleet_submit_checkin is only for the scheduled Supervisor check-in review, and no review is waiting for an answer.");
     }
-    if (run.attempts >= CHECKIN_SUBMIT_ATTEMPTS) throw new Error("This review has already used its attempts. Reply \"Submitted.\" and stop.");
-    run.attempts += 1;
-    const final = run.attempts >= CHECKIN_SUBMIT_ATTEMPTS;
-    const { valid, problems } = validateCheckinSubmission(rows, run.expectByHandle, { final });
-    // A row accepted on either attempt stands; a later bad row for the same
-    // handle does not undo it.
-    for (const [handle, row] of valid) run.valid.set(handle, row);
-    run.problems = problems;
-    return {
-      accepted: problems.length === 0,
-      ...(problems.length ? { problems, ...(final ? { note: "No attempts left. Rows with problems will not be posted." } : { note: "Fix these rows and call fleet_submit_checkin once more with every row." }) } : {})
-    };
+    return submitReviewRows(run, rows, { validate: validateCheckinSubmission, toolName: CHECKIN_SUBMIT_TOOL, lost: "Rows with problems will not be posted." });
   }
 
   // Runs the review turn over the candidates and sorts its answer into what
@@ -9973,7 +9975,7 @@ Command preview: ${card.command ?? "(not supplied)"}`,
       // turns, not one every run. Until then the decision is held, or its
       // automatic summary is put up again with no review.
       const failure = this.store.checkinFailure(delta.decisionKey);
-      const waiting = failure?.materialHash === delta.materialHash && started - (Date.parse(failure.lastAt) || 0) < checkinRetryDelayMs(failure.count);
+      const waiting = reviewRetryWaiting(failure, delta.materialHash, started);
       if (!waiting) pending.push(delta);
       else if (delta.urgent || failure.count >= CHECKIN_FAILURES_BEFORE_FALLBACK) fallBack(delta, "the review failed earlier and is not retried yet");
       else {
@@ -9999,66 +10001,41 @@ Command preview: ${card.command ?? "(not supplied)"}`,
         }
       }
       if (!candidates.length) return { items: deltas.map((delta) => byKey.get(delta.decisionKey)).filter(Boolean), verdicts, held, fallback };
-      const run = { expectByHandle: new Map(candidates.map((c) => [c.handle, c.expect])), attempts: 0, valid: new Map(), problems: [] };
-      this.checkinRun = run;
-      const controller = new AbortController();
-      let timer = null;
-      let turnError = null;
-      // The submit tool exists only while this review is open.
-      const registry = typeof this.deps.checkinTurn === "function" ? null : this.runtime?.tools;
-      try {
-        registry?.register?.(checkinSubmitTool((rows, context) => this.submitCheckin(rows, context)));
-        const prefs = this.store.preferences();
-        let guidanceText = "";
-        try { guidanceText = supervisorOwnerGuidance(this.runtime, { dataDir: this.dataDir, includeSkills: true }).text; } catch { guidanceText = ""; }
-        const text = renderCheckinTurnText({
-          job, now: this.now(), timeZone: this.proactiveTimeZone ?? resolveQuietTimeZone(this.runtime, this.config),
-          instruction, checkinFormat: prefs.checkinFormat, guidanceText, bundles: candidates.map((c) => c.bundle)
-        });
-        const turn = typeof this.deps.checkinTurn === "function"
-          ? this.deps.checkinTurn({
-              text, instruction, signal: controller.signal,
-              candidates: candidates.map(({ handle, bundle, expect, delta }) => ({ handle, bundle, expect, ctx: delta.ctx })),
-              submit: (rows) => this.submitCheckin(rows, { origin: CHECKIN_ORIGIN, sessionId: CHECKIN_SESSION_ID })
-            })
-          : runCheckinTurn({ agentHost: this.runtime?.agentHost, text, job, signal: controller.signal });
-        // The turn is given a bounded time. Past it the run closes, so a late
-        // answer from the abandoned turn finds nothing to submit to.
-        const timedOut = new Promise((_, reject) => {
-          timer = setTimeout(() => {
-            controller.abort(new Error("The check-in review timed out."));
-            reject(new Error("The check-in review timed out."));
-          }, Number(this.deps.checkinTurnTimeoutMs) > 0 ? Number(this.deps.checkinTurnTimeoutMs) : CHECKIN_TURN_TIMEOUT_MS);
-          timer.unref?.();
-        });
-        await Promise.race([Promise.resolve(turn), timedOut]);
-      } catch (error) {
-        // Counted per decision below; rows the turn did submit still stand.
-        turnError = clampText(redactSecrets(String(error?.message ?? error ?? "the turn failed")), 200);
-      } finally {
-        if (timer) clearTimeout(timer);
-        this.checkinRun = null;
-        registry?.unregister?.(CHECKIN_SUBMIT_TOOL);
-      }
-      this.usage.model("checkin", { calls: 1, items: candidates.length, ok: run.valid.size > 0, model: this.runtime?.agentHost?.modelProvider?.model ?? null });
-      const refused = (handle) => run.problems.filter((entry) => entry.key === handle).map((entry) => clampText(stripInternalIds(redactSecrets(entry.problem)), 200));
-      // One line per run that lost a decision, saying which kind of failure:
-      // a provider outage and a row the checks refused look the same from
-      // the chat.
-      if (candidates.some((c) => !run.valid.has(c.handle))) {
-        try {
-          console.error(JSON.stringify({ event: "fleet.checkin_review_failed", error: turnError,
-            refused: candidates.filter((c) => !run.valid.has(c.handle)).map((c) => ({ handle: c.handle, problems: refused(c.handle).slice(0, 3) })) }));
-        } catch { /* logging never blocks */ }
-      }
+      // The run's own steps (open, the submit tool's short life, the time
+      // limit, the usage record) are the ones every review shares
+      // (review-run.js). A failed turn is counted per decision below; rows
+      // the turn did submit still stand.
+      const { run, turnError } = await runReviewTurn({
+        expectByHandle: new Map(candidates.map((c) => [c.handle, c.expect])),
+        hold: (open) => { this.checkinRun = open; },
+        registry: typeof this.deps.checkinTurn === "function" ? null : this.runtime?.tools,
+        tool: checkinSubmitTool((rows, context) => this.submitCheckin(rows, context)),
+        timeoutMs: Number(this.deps.checkinTurnTimeoutMs) > 0 ? Number(this.deps.checkinTurnTimeoutMs) : CHECKIN_TURN_TIMEOUT_MS,
+        timedOutMessage: "The check-in review timed out.",
+        meter: (record) => this.usage.model("checkin", { ...record, model: this.runtime?.agentHost?.modelProvider?.model ?? null }),
+        turn: ({ signal }) => {
+          const prefs = this.store.preferences();
+          let guidanceText = "";
+          try { guidanceText = supervisorOwnerGuidance(this.runtime, { dataDir: this.dataDir, includeSkills: true }).text; } catch { guidanceText = ""; }
+          const text = renderCheckinTurnText({
+            job, now: this.now(), timeZone: this.proactiveTimeZone ?? resolveQuietTimeZone(this.runtime, this.config),
+            instruction, checkinFormat: prefs.checkinFormat, guidanceText, bundles: candidates.map((c) => c.bundle)
+          });
+          return typeof this.deps.checkinTurn === "function"
+            ? this.deps.checkinTurn({
+                text, instruction, signal,
+                candidates: candidates.map(({ handle, bundle, expect, delta }) => ({ handle, bundle, expect, ctx: delta.ctx })),
+                submit: (rows) => this.submitCheckin(rows, { origin: CHECKIN_ORIGIN, sessionId: CHECKIN_SESSION_ID })
+              })
+            : runCheckinTurn({ agentHost: this.runtime?.agentHost, text, job, signal });
+        }
+      });
+      logLostRows("fleet.checkin_review_failed", run, candidates.map((c) => c.handle), turnError);
       const skips = [];
       for (const { handle, delta, expect } of candidates) {
         const row = run.valid.get(handle);
         if (!row) {
-          const problems = refused(handle);
-          const why = problems.length ? `the review's row was refused: ${problems[0]}`
-            : turnError ? `the review failed: ${turnError}` : "the review gave no row for it";
-          failed(delta, why);
+          failed(delta, whyNoRow(run, handle, turnError));
           continue;
         }
         this.store.clearCheckinFailures([delta.decisionKey]);
@@ -10339,6 +10316,23 @@ Command preview: ${card.command ?? "(not supplied)"}`,
   // each decided per decision and why. Since this process started.
   checkinReviewHistory() {
     return this.checkinReviews.map((entry) => ({ ...entry, verdicts: entry.verdicts.map((verdict) => ({ ...verdict })) }));
+  }
+
+  // The stalled-session review (stall-review.js): a model reads the evidence
+  // of sessions that have stopped moving and its reading is shown beside
+  // each. It owns its run, its reader and its limits; these are the hooks.
+  get stallReviewer() {
+    this._stallReviewer ??= new StallReviewer(this);
+    return this._stallReviewer;
+  }
+
+  // The "Supervisor stalled-session review" scheduled job's work.
+  runScheduledStallReview({ job = null, detach = false } = {}) {
+    return this.stallReviewer.run({ job, detach });
+  }
+
+  stallReviewHistory() {
+    return this.stallReviewer.runHistory();
   }
 
   // One thread, expanded for the owner: the agent's last message and when,
@@ -13492,6 +13486,9 @@ Command preview: ${card.command ?? "(not supplied)"}`,
     const prev = this.store.preferences();
     const next = applyPreferencePatch(prev, patch, { now: this.now() });
     this.store.savePreferences(next);
+    // Switching the stalled-session review off stops a turn of it that is
+    // out and removes the conversation text it kept (stall-review.js).
+    if (prev.stallReview !== next.stallReview) this.stallReviewer.settingChanged();
     if (next.cadence === "quiet_until_ready") {
       for (const q of this.store.openQuestions()) {
         if (q.outreachId && isSuppressedByQuietCadence(q, next)) {
@@ -14570,6 +14567,9 @@ Command preview: ${card.command ?? "(not supplied)"}`,
       pushing: row.pushing === true,
       ...(row.prompt ? { prompt: row.prompt } : {}),
       muted: row.muted ?? null,
+      // The Supervisor's reading of a session that is not moving, beside
+      // the fixed rule's reason above, never in place of it.
+      ...(row[STALL_READING_FIELD] ? { [STALL_READING_FIELD]: row[STALL_READING_FIELD] } : {}),
       questions: matchingQuestions,
       openChat: row.openChat ?? matchingQuestions[0]?.openChat ?? null,
       scannedAt: state.snapshot?.at ?? null
@@ -19439,7 +19439,15 @@ Command preview: ${card.command ?? "(not supplied)"}`,
               unresolvedThreads: pr.unresolvedThreads,
               mergeState: pr.mergeState,
               reviewDecision: pr.reviewDecision ?? null,
-              head: String(pr.headOid ?? "").slice(0, 10)
+              head: String(pr.headOid ?? "").slice(0, 10),
+              // For the stalled-session evidence: the conflict flag apart
+              // from the merge state, who opened it, and when it settled.
+              mergeable: pr.mergeable ?? null,
+              baseRef: pr.baseRef || null,
+              author: pr.author ?? null,
+              authoredByViewer: pr.authoredByViewer ?? null,
+              mergedAt: pr.mergedAt ?? null,
+              closedAt: pr.closedAt ?? null
             }
           : (thread.prRefs?.[0] ? { ref: thread.prRefs[0], url: prUrlForRef(thread.prRefs[0]), state: null } : null),
         lastActivityAt: thread.lastActivityAt ?? null,

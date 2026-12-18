@@ -1897,6 +1897,12 @@
       "task": "supervisor-checkin"
     },
     {
+      "id": "supervisor-stall-review",
+      "name": "Supervisor stalled-session review",
+      "enabled": true,
+      "task": "supervisor-stall-review"
+    },
+    {
       "id": "task-activity-scan",
       "name": "Auto-detect task completion / progress from screen",
       "enabled": true,

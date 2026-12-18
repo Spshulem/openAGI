@@ -15,6 +15,7 @@ import { OWNER_RULE_TAG, ownerStandingRules } from "../src/owner-guidance.js";
 import { PendingActionStore } from "../src/pending-actions.js";
 import { CHECKIN_ORIGIN, CHECKIN_SESSION_ID, CHECKIN_TOOL_ALLOWLIST, checkinSubmitTool, runCheckinTurn } from "../src/fleet/checkin-compose.js";
 import { isProactiveSupervisorMessage } from "../src/fleet/proactive-gate.js";
+import { REVIEW_TURN_OUTPUT_TOKENS } from "../src/fleet/review-run.js";
 import { FleetSupervisor } from "../src/fleet/supervisor.js";
 import { registerFleetTools } from "../src/fleet/tools.js";
 import { ToolRegistry, registerCoreTools } from "../src/tool-registry.js";
@@ -179,14 +180,16 @@ test("an 'ignore' scrutiny verdict cannot strip the submit tool, and no verdict 
 
 test("the review switch does nothing for an owner's turn or a turn with no allowlist", async (t) => {
   const h = harness(t, { verdict: "ignore" });
-  await h.host.handleMessage({ text: "status?", sessionId: "s-owner", metadata: { thread: "supervisor" } }, { principal: ownerPrincipal("phone", "iphone-1"), supervisorReview: true, toolAllowlist: ["fleet_status"] });
+  await h.host.handleMessage({ text: "status?", sessionId: "s-owner", metadata: { thread: "supervisor" } }, { principal: ownerPrincipal("phone", "iphone-1"), supervisorReview: true, toolAllowlist: ["fleet_status"], maxOutputTokens: REVIEW_TURN_OUTPUT_TOKENS });
   assert.equal(h.turns.at(-1).request.context.__scrutinyPolicy, null, "an owner turn keeps the owner's access, unchanged");
   assert.ok(h.turns.at(-1).request.context.__owner);
-  await h.host.handleMessage({ text: "status?", sessionId: "s-anon", channel: "cron" }, { supervisorReview: true });
+  await h.host.handleMessage({ text: "status?", sessionId: "s-anon", channel: "cron" }, { supervisorReview: true, maxOutputTokens: REVIEW_TURN_OUTPUT_TOKENS });
   assert.equal(h.turns.at(-1).request.context.__scrutinyPolicy, "none", "without an allowlist the verdict rules as before");
   assert.equal(h.turns.at(-1).request.tools.length, 0);
-  await h.host.handleMessage({ text: "status?", sessionId: "s-sched", channel: "cron" }, { supervisorReview: true, ownerSchedule: true, toolAllowlist: [...CHECKIN_TOOL_ALLOWLIST] });
+  await h.host.handleMessage({ text: "status?", sessionId: "s-sched", channel: "cron" }, { supervisorReview: true, ownerSchedule: true, toolAllowlist: [...CHECKIN_TOOL_ALLOWLIST], maxOutputTokens: REVIEW_TURN_OUTPUT_TOKENS });
   assert.equal(h.turns.at(-1).request.context.__scrutinyPolicy, null, "it is not a second way to mark a turn owner-scheduled");
+  // The extra room to answer is a review turn's only.
+  assert.deepEqual(h.turns.slice(-3).map((turn) => turn.request.maxOutputTokens), [undefined, undefined, undefined]);
 });
 
 test("fleet_submit_checkin does not exist outside a review, and inside one refuses another session and a third call", async (t) => {
@@ -248,6 +251,7 @@ test("runCheckinTurn asks for exactly the restricted turn", async () => {
   assert.equal(options.supervisorReview, true);
   assert.equal(options.isolatedContext, true);
   assert.equal(options.implicitCapture, false, "no task, memory, outcome or specialist grows out of a review");
+  assert.equal(options.maxOutputTokens, REVIEW_TURN_OUTPUT_TOKENS, "room for the whole answer in one call");
   assert.equal(options.ownerSchedule, undefined);
   assert.equal(options.principal, undefined);
   for (const name of ["fleet_send_message", "fleet_answer_question", "fleet_act_card", "fleet_admin_merge", "fleet_preferences", "schedule_message", "update_cron_job", "remember", "send_message"]) {

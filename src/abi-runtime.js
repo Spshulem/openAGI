@@ -79,6 +79,7 @@ import { registerLocalFileHandoffTool } from "./fleet/local-file-handoff.js";
 import { MediaStore } from "./media-store.js";
 import { buildChiefOfStaffBriefPrompt, isPortfolioBriefJob, scheduledPortfolioCadence } from "./fleet/brief.js";
 import { CHECKIN_INTERVAL_MS, CHECKIN_JOB_ID, CHECKIN_JOB_KIND, CHECKIN_JOB_NAME, CHECKIN_JOB_TASK, CHECKIN_JOB_TIMEOUT_MS, DEFAULT_CHECKIN_PROMPT, isSupervisorCheckinJob } from "./fleet/checkin-compose.js";
+import { DEFAULT_STALL_REVIEW_PROMPT, STALL_REVIEW_INTERVAL_MS, STALL_REVIEW_JOB_ID, STALL_REVIEW_JOB_KIND, STALL_REVIEW_JOB_NAME, STALL_REVIEW_JOB_TASK, STALL_REVIEW_JOB_TIMEOUT_MS, isStallReviewJob } from "./fleet/stall-review.js";
 
 const AUTOPILOT_DEFAULT_PROMPT = `Autopilot pulse. Look at what's recent — sessions, memory, scheduled jobs, MCP tools you have access to.
 Decide if anything needs action right now: a follow-up to send, a memory to record, a schedule to set, a check to run.
@@ -658,6 +659,24 @@ export class AbiRuntime {
           this.cron.updateJob(CHECKIN_JOB_ID, { task: CHECKIN_JOB_TASK, input: { ...(stored.input ?? {}), kind: CHECKIN_JOB_KIND, prompt } });
         }
       }
+      // The Supervisor's stalled-session review, as a second schedule the
+      // owner can see, edit and pause: its stored prompt is the owner's
+      // instruction for reading sessions that have stopped moving. Added
+      // without replace, so an edited prompt and a paused state survive a
+      // restart. It carries its own task name, which older code skips. A run
+      // with nothing new to read asks no model
+      // (FleetSupervisor.runScheduledStallReview).
+      if (typeof this.fleetSupervisor?.runScheduledStallReview === "function" && !this.cron.listJobs().some((job) => job.id === STALL_REVIEW_JOB_ID)) {
+        this.cron.addJob({
+          id: STALL_REVIEW_JOB_ID,
+          name: STALL_REVIEW_JOB_NAME,
+          enabled: true,
+          task: STALL_REVIEW_JOB_TASK,
+          intervalMs: STALL_REVIEW_INTERVAL_MS,
+          timeoutMs: STALL_REVIEW_JOB_TIMEOUT_MS,
+          input: { kind: STALL_REVIEW_JOB_KIND, prompt: DEFAULT_STALL_REVIEW_PROMPT }
+        });
+      }
       // Daily deterministic cleanup drains legacy duplicate/dead suggestions
       // in bounded reversible passes. BacklogTriage caps and budget-bounds the
       // daily LLM judgement phase so a legacy queue drains without an
@@ -1097,6 +1116,9 @@ export class AbiRuntime {
     // the check-in, never an ordinary scheduled prompt.
     if (isSupervisorCheckinJob(job)) {
       return this.runSupervisorCheckinJob(job, { scheduled });
+    }
+    if (isStallReviewJob(job)) {
+      return this.runSupervisorStallReviewJob(job, { scheduled });
     }
     if (job.task === "prompt") {
       return this.runScheduledPrompt(job);
@@ -1643,6 +1665,18 @@ export class AbiRuntime {
     const fleet = this.fleetSupervisor;
     if (typeof fleet?.runScheduledCheckin !== "function") return { skipped: true, reason: "no-fleet-supervisor" };
     return fleet.runScheduledCheckin({ job, detach: scheduled });
+  }
+
+  // The "Supervisor stalled-session review" job. Like the check-in, not an
+  // ordinary scheduled prompt: the fleet supervisor picks the sessions and
+  // runs the review, and what it stores beside each session is the result.
+  // Nothing is sent to chat from here, on success or on failure. From the
+  // tick the review turn is not awaited; its outcome is in the supervisor's
+  // run history (list_cron_jobs shows it).
+  async runSupervisorStallReviewJob(job, { scheduled = false } = {}) {
+    const fleet = this.fleetSupervisor;
+    if (typeof fleet?.runScheduledStallReview !== "function") return { skipped: true, reason: "no-fleet-supervisor" };
+    return fleet.runScheduledStallReview({ job, detach: scheduled });
   }
 
   async runScheduledPrompt(job) {

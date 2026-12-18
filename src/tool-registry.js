@@ -21,6 +21,7 @@ import {
 import { evaluateOwnerIntentClarityWithDecisions } from "./fleet/decisions-gate.js";
 import { autoApproveCategoryForTool, isHardRedLineAction } from "./fleet/preferences.js";
 import { CHECKIN_JOB_ID, CHECKIN_JOB_NAME, isSupervisorCheckinJob } from "./fleet/checkin-compose.js";
+import { STALL_REVIEW_JOB_ID, STALL_REVIEW_JOB_NAME, isStallReviewJob, reviewTurnToolOutput } from "./fleet/stall-review.js";
 import { OWNER_POLICY_CORRECTION_RE, OWNER_RULE_TAG, SUPERVISOR_SKILL_PREFIX, extractUnquotedProposalTail, isExplicitOwnerAssent, ownerAuthorsProcedure, stripQuotedProposalText } from "./owner-guidance.js";
 import { argsDigest } from "./pending-actions.js";
 import { applySessionReasoningEffort, describeSessionReasoningEffort, normalizeReasoningEffort } from "./session-reasoning-effort.js";
@@ -389,12 +390,16 @@ export class ToolRegistry {
       // Tool results are data: they can only ever taint the turn, never
       // write any other part of the server-built context.
       taintTurn(tool, context);
-      return { ok: true, result };
+      // A Supervisor review's turn (the check-in's, the stalled-session
+      // review's) is given every result without the stalled-session
+      // readings in it, and the stalled-session review's own turn through
+      // its stricter secret gate; any other turn is given it as it is.
+      return { ok: true, result: reviewTurnToolOutput(result, context) };
     } catch (error) {
       // An error's text (an MCP error.message, a fetch failure) can be
       // written by the far side as well.
       taintTurn(tool, context);
-      return { ok: false, error: error?.message ?? String(error) };
+      return { ok: false, error: reviewTurnToolOutput(error?.message ?? String(error), context) };
     }
   }
 
@@ -1723,10 +1728,11 @@ export function registerCoreTools(registry, runtime) {
 
       let jobs = runtime.cron.listJobs();
       if (idFilter) jobs = jobs.filter((job) => job?.id === idFilter);
-      // The check-in's schedule lives with the supervisor that runs it. On a
-      // main that only mirrors a fleet computer it is read from there.
-      if (idFilter === CHECKIN_JOB_ID && !jobs.length && typeof runtime.fleetSupervisor?.checkinJob === "function") {
-        const remote = await runtime.fleetSupervisor.checkinJob().catch(fleetComputerScheduleError);
+      // A Supervisor review's schedule lives with the supervisor that runs
+      // it. On a main that only mirrors a fleet computer it is read from there.
+      const builtIn = SUPERVISOR_SCHEDULES.get(idFilter) ?? null;
+      if (builtIn && !jobs.length && typeof runtime.fleetSupervisor?.[builtIn.read] === "function") {
+        const remote = await runtime.fleetSupervisor[builtIn.read]().catch(fleetComputerScheduleError(builtIn.name));
         return remote ? [{ ...remote, runsOn: "fleet computer" }] : [];
       }
       if (enabledOnly) jobs = jobs.filter((job) => job?.enabled !== false);
@@ -1760,8 +1766,8 @@ export function registerCoreTools(registry, runtime) {
         const rawPrompt = typeof job?.input?.prompt === "string" ? job.input.prompt.trim() : "";
         if (!compact) {
           const out = { ...job, ...(project ? { project } : {}), schedule, ...(recentRuns ? { recentRuns } : {}) };
-          if (idFilter === CHECKIN_JOB_ID && typeof runtime.fleetSupervisor?.checkinReviewHistory === "function") {
-            out.recentReviews = runtime.fleetSupervisor.checkinReviewHistory();
+          if (builtIn && typeof runtime.fleetSupervisor?.[builtIn.history] === "function") {
+            out.recentReviews = runtime.fleetSupervisor[builtIn.history]();
           }
           if (!includeFull && typeof out.lastOutput === "string" && out.lastOutput.length > 1000) {
             out.lastOutput = `${out.lastOutput.slice(0, 1000)}…`;
@@ -1804,8 +1810,9 @@ export function registerCoreTools(registry, runtime) {
       requireScheduleOwner(context);
       // Built in: a removed row is added back, enabled and with the default
       // prompt, at the next start. Pausing is what actually stops it.
-      if (args.id === CHECKIN_JOB_ID) {
-        throw new Error(`"${CHECKIN_JOB_NAME}" is built in and cannot be removed. To stop it, pause it (update_cron_job with enabled: false) or turn check-ins off (fleet_preferences cadence "off").`);
+      const builtIn = SUPERVISOR_SCHEDULES.get(args.id) ?? null;
+      if (builtIn) {
+        throw new Error(`"${builtIn.name}" is built in and cannot be removed. To stop it, pause it (update_cron_job with enabled: false) or ${builtIn.off}.`);
       }
       return { id: args.id, removed: runtime.cron.removeJob(args.id) };
     }
@@ -1813,7 +1820,7 @@ export function registerCoreTools(registry, runtime) {
 
   registry.register({
     name: "update_cron_job",
-    description: "Pause, resume, or change a scheduled prompt by id: its prompt, dailyAt time, days, or interval. The Supervisor check-in (id supervisor-checkin) can also be run once now. Use list_cron_jobs first to find the id. Owner only.",
+    description: "Pause, resume, or change a scheduled prompt by id: its prompt, dailyAt time, days, or interval. The Supervisor check-in (id supervisor-checkin) can also be run once now. The Supervisor stalled-session review (id supervisor-stall-review) is changed the same way: its prompt is the owner's instruction for reading sessions that have stopped moving. Use list_cron_jobs first to find the id. Owner only.",
     parameters: {
       type: "object",
       properties: {
@@ -1829,14 +1836,14 @@ export function registerCoreTools(registry, runtime) {
       required: ["id"],
       additionalProperties: false
     },
-    // Only a change to the built-in check-in job that the owner's own words
-    // did not ask for is read back (checkinJobChangeNeedsOwner); every other
-    // call runs as before.
+    // Only a change to a built-in Supervisor review job that the owner's own
+    // words did not ask for is read back (checkinJobChangeNeedsOwner); every
+    // other call runs as before.
     needsConfirmation: true,
     confirmationRequired: (args, context) => checkinJobChangeNeedsOwner(args, context),
     ownerConfirm: (args, context) => checkinJobChangeNeedsOwner(args, context),
-    summarize: (args) => (args?.id === CHECKIN_JOB_ID
-      ? `Change the "${CHECKIN_JOB_NAME}" schedule: ${[
+    summarize: (args) => (SUPERVISOR_SCHEDULES.has(args?.id)
+      ? `Change the "${SUPERVISOR_SCHEDULES.get(args.id).name}" schedule: ${[
           args.prompt !== undefined ? `replace its instruction with "${String(args.prompt).replace(/\s+/g, " ").trim().slice(0, 70)}"` : null,
           args.enabled === false ? "pause it" : args.enabled === true ? "resume it" : null,
           args.intervalSeconds !== undefined ? `run it every ${Math.round(Number(args.intervalSeconds) / 60)} minutes` : null,
@@ -1848,13 +1855,14 @@ export function registerCoreTools(registry, runtime) {
       requireScheduleOwner(context);
       if (!runtime.cron) throw new Error("Cron scheduler is not available.");
       const job = runtime.cron.listJobs().find(row => row.id === args.id);
-      if (!job && args.id === CHECKIN_JOB_ID && typeof runtime.fleetSupervisor?.updateCheckinJob === "function") {
+      const builtIn = SUPERVISOR_SCHEDULES.get(args.id) ?? null;
+      if (!job && builtIn && typeof runtime.fleetSupervisor?.[builtIn.write] === "function") {
         // It runs on the fleet computer, on an interval: changed there.
         if (args.dailyAt !== undefined || args.days !== undefined || args.project !== undefined) {
-          throw new Error(`"${CHECKIN_JOB_NAME}" runs on an interval: change its prompt, enabled, intervalSeconds, or run it now.`);
+          throw new Error(`"${builtIn.name}" runs on an interval: ${builtIn.changes}.`);
         }
         const { id: _id, ...change } = args;
-        const updated = await runtime.fleetSupervisor.updateCheckinJob(change, { by: "owner", via: context?.__owner?.via ?? null }).catch(fleetComputerScheduleError);
+        const updated = await runtime.fleetSupervisor[builtIn.write](change, { by: "owner", via: context?.__owner?.via ?? null }).catch(fleetComputerScheduleError(builtIn.name));
         return { ...updated, runsOn: "fleet computer" };
       }
       if (!job) throw new Error(`Unknown cron job: ${args.id}`);
@@ -1863,9 +1871,9 @@ export function registerCoreTools(registry, runtime) {
       if (args.runNow === true && args.id !== CHECKIN_JOB_ID) throw new Error(`Only "${CHECKIN_JOB_NAME}" can be run now from here.`);
       const patch = {};
       if (args.prompt !== undefined) {
-        // The check-in job has its own task name; its prompt is the owner's
-        // instruction for the review and is edited like any other.
-        if (job.task !== "prompt" && !isSupervisorCheckinJob(job)) throw new Error("Only scheduled prompts have editable prompt text.");
+        // A Supervisor review job has its own task name; its prompt is the
+        // owner's instruction for the review and is edited like any other.
+        if (job.task !== "prompt" && !isSupervisorCheckinJob(job) && !isStallReviewJob(job)) throw new Error("Only scheduled prompts have editable prompt text.");
         const prompt = String(args.prompt).trim();
         if (!prompt || prompt.length > 4000) throw new Error("Provide a prompt of 1-4000 characters.");
         patch.input = { ...job.input, prompt };
@@ -3012,12 +3020,29 @@ function isScheduleOwner(context) {
   return isOwnerPrincipal(context?.__owner) || context?.__confirmed === true;
 }
 
-// What a call to update_cron_job changes about the built-in check-in job
-// that shapes or stops every later check-in: its prompt (the owner's
+// The Supervisor's built-in review schedules. Each lives with the fleet
+// supervisor that runs it, so a main that only mirrors that computer reads
+// and changes it there (`read`, `write`, `history` name the supervisor's
+// methods); none can be removed, and `off` says how to stop it for good.
+// `changes` says what a main may change about it. Running it once now from
+// chat is offered for the check-in alone.
+const SUPERVISOR_SCHEDULES = new Map([
+  [CHECKIN_JOB_ID, Object.freeze({
+    name: CHECKIN_JOB_NAME, what: "the check-in schedule", read: "checkinJob", write: "updateCheckinJob", history: "checkinReviewHistory",
+    changes: "change its prompt, enabled, intervalSeconds, or run it now", off: "turn check-ins off (fleet_preferences cadence \"off\")"
+  })],
+  [STALL_REVIEW_JOB_ID, Object.freeze({
+    name: STALL_REVIEW_JOB_NAME, what: "the stalled-session review schedule", read: "stallReviewJob", write: "updateStallReviewJob", history: "stallReviewHistory",
+    changes: "change its prompt, enabled or intervalSeconds", off: "turn the review off (fleet_preferences stallReview \"off\")"
+  })]
+]);
+
+// What a call to update_cron_job changes about a built-in Supervisor review
+// job that shapes or stops every later review: its prompt (the owner's
 // instruction for each review), a pause, or its timing. Resuming it and
 // running it once now are neither.
 function checkinJobChange(args) {
-  return args?.id === CHECKIN_JOB_ID
+  return SUPERVISOR_SCHEDULES.has(args?.id)
     && (args.prompt !== undefined || args.enabled === false || args.intervalSeconds !== undefined || args.dailyAt !== undefined || args.days !== undefined);
 }
 
@@ -3026,14 +3051,16 @@ function checkinJobChange(args) {
 // so it changes on the owner's own words only. It is read back when the
 // owner's reply was a bare assent to a model-written check-in (always), and
 // when the turn read text that is not the owner's and the owner's words ask
-// for no schedule or check-in change. "Change the check-in prompt to ..." or
-// "pause the check-ins" runs at once.
+// for no change to the job the call names. "Change the check-in prompt to
+// ..." or "pause the check-ins" runs at once for the check-in, and asks
+// nothing of the stalled-session review.
 function checkinJobChangeNeedsOwner(args, context) {
   if (!checkinJobChange(args) || !isOwnerPrincipal(context?.__owner)) return false;
   const turn = context?.__turn && typeof context.__turn === "object" ? context.__turn : null;
   if (!turn) return false;
-  if (turn.modelCheckinPending === true && isBareAssent(turn.intent ?? "")) return "your reply agreed to a check-in a model wrote, and this would change the check-in schedule itself";
-  if (turn.untrusted === true && !intentAsksScheduleChange(turn.intent ?? "")) return "this turn read text that is not yours, and your message did not plainly ask for a change to the check-in schedule";
+  const what = SUPERVISOR_SCHEDULES.get(args.id).what;
+  if (turn.modelCheckinPending === true && isBareAssent(turn.intent ?? "")) return `your reply agreed to a check-in a model wrote, and this would change ${what} itself`;
+  if (turn.untrusted === true && !intentAsksScheduleChange(turn.intent ?? "", args.id)) return `this turn read text that is not yours, and your message did not plainly ask for a change to ${what}`;
   return false;
 }
 
@@ -3043,9 +3070,10 @@ function requireScheduleOwner(context) {
 
 // The fleet computer's own refusal reads as if this computer gave it; say
 // whose it is (an older fleet computer has no such schedule to offer).
-function fleetComputerScheduleError(error) {
-  throw new Error(`The fleet computer that runs "${CHECKIN_JOB_NAME}" did not accept the request: ${String(error?.message ?? error).slice(0, 200)}`);
-}
+// `name` is the schedule's.
+const fleetComputerScheduleError = (name) => (error) => {
+  throw new Error(`The fleet computer that runs "${name}" did not accept the request: ${String(error?.message ?? error).slice(0, 200)}`);
+};
 
 function scheduleSummary(job, extra = {}) {
   const next = job.nextRunAt ? new Date(job.nextRunAt) : null;

@@ -82,7 +82,7 @@ export function agentTurnTask(input = {}) {
   if (input.origin === 'autopilot' || input.channel === 'autopilot') return 'autopilot';
   // The Supervisor's own scheduled review: it runs on a schedule, but what it
   // writes is read by the owner, so it is not small-model background work.
-  if (input.origin === 'supervisor-checkin') return 'supervisor';
+  if (input.origin === 'supervisor-checkin' || input.origin === 'supervisor-stall-review') return 'supervisor';
   if (input.origin === 'cron' || input.channel === 'cron' || input.metadata?.scheduledJobId) return 'scheduled';
   return 'chat';
 }

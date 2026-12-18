@@ -17,6 +17,7 @@ import { ACTION_LOG_MAX, DAY_MS, foldActions } from "./diagnose.js";
 import { CLOSEOUT_COMBINED_MAX_ITEMS, defaultPreferences, normalizePreferences } from "./preferences.js";
 import { hasFollowupChoice, foldTerminalOutcome, mergeCardBlocked, terminalEntry, terminalKey, prune as pruneTerminalPrs } from "./terminal-prs.js";
 import { extractCharterInput, normalizeProjectCharter } from "./project-charters.js";
+import { normalizeStallReviewFailures, normalizeStallReviewRuns, normalizeStallReviews } from "./stall-review-state.js";
 
 // A question lives this long from when it was first put to the owner, asked
 // again or not; then it expires, and the same ask stays quiet as long again.
@@ -208,6 +209,9 @@ function emptyState() {
     surfacedDecisions: {},
     checkinVerdicts: {},
     checkinFailures: {},
+    stallReviews: {},
+    stallReviewFailures: {},
+    stallReviewRuns: normalizeStallReviewRuns(null),
     dismissedAgentTurns: {},
     consideredAsks: {},
     providerFailovers: {},
@@ -2743,6 +2747,9 @@ export class FleetStore {
         : seedSurfacedDecisionsFromExisting(raw.questions, raw.supervisorChatNotices, this.now()),
       checkinVerdicts: normalizeCheckinVerdicts(raw.checkinVerdicts, this.now()),
       checkinFailures: normalizeCheckinFailures(raw.checkinFailures, this.now()),
+      stallReviews: normalizeStallReviews(raw.stallReviews, this.now()),
+      stallReviewFailures: normalizeStallReviewFailures(raw.stallReviewFailures, this.now()),
+      stallReviewRuns: normalizeStallReviewRuns(raw.stallReviewRuns),
       providerFailovers: isObject(raw.providerFailovers) ? raw.providerFailovers : {},
       failoverIntents: isObject(raw.failoverIntents) ? raw.failoverIntents : {},
       failoverHoldRounds: isObject(raw.failoverHoldRounds) ? raw.failoverHoldRounds : {},
@@ -3505,6 +3512,54 @@ export class FleetStore {
     let cleared = false;
     for (const key of decisionKeys) {
       if (this.state.checkinFailures?.[key]) { delete this.state.checkinFailures[key]; cleared = true; }
+    }
+    if (cleared) this._save();
+  }
+
+  // ─── stalled-session reviews (stall-review.js) ─────────────────────────
+
+  // Every stored reading by session key. The live table: read it, do not
+  // change it; saveStallReviews replaces it.
+  stallReviews() {
+    return this.state.stallReviews ?? {};
+  }
+
+  // Replaces the table with `reviews` (bounded and checked on the way in)
+  // and, with `runs`, the day's turn count and what the last run found.
+  saveStallReviews(reviews, runs = null) {
+    this.state.stallReviews = normalizeStallReviews(reviews, this.now());
+    if (runs) this.state.stallReviewRuns = normalizeStallReviewRuns(runs);
+    this._save();
+  }
+
+  stallReviewRuns() {
+    return { ...normalizeStallReviewRuns(this.state.stallReviewRuns) };
+  }
+
+  // The failed reviews in a row for one session: how many, for which
+  // evidence hash, when the last one was and why. null when there are none.
+  stallReviewFailure(sessionKey) {
+    const entry = this.state.stallReviewFailures?.[sessionKey];
+    return isObject(entry) ? { ...entry } : null;
+  }
+
+  // One more failed review of this session at this evidence hash; changed
+  // evidence starts its count again. Returns the count.
+  noteStallReviewFailure(sessionKey, materialHash, { now = this.now(), reason = null } = {}) {
+    if (!sessionKey || typeof materialHash !== "string") return 0;
+    const nowMs = toMs(now, this.now());
+    this.state.stallReviewFailures = normalizeStallReviewFailures(this.state.stallReviewFailures, nowMs);
+    const prior = this.state.stallReviewFailures[sessionKey];
+    const count = prior?.materialHash === materialHash ? prior.count + 1 : 1;
+    this.state.stallReviewFailures[sessionKey] = { count, materialHash, lastAt: iso(nowMs), ...(reason ? { reason: clampText(redactSecrets(String(reason)), 240) } : {}) };
+    this._save();
+    return count;
+  }
+
+  clearStallReviewFailures(sessionKeys = []) {
+    let cleared = false;
+    for (const key of sessionKeys) {
+      if (this.state.stallReviewFailures?.[key]) { delete this.state.stallReviewFailures[key]; cleared = true; }
     }
     if (cleared) this._save();
   }

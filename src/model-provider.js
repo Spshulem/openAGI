@@ -556,14 +556,24 @@ export class AnthropicProvider {
     return this.router.allowed?.(chosen) ?? chosen;
   }
 
-  async generate({ input, attachments = [], instructions, turnContext, messages = [], memoryHits = [], scrutiny, agent, toolRegistry, context = {}, model: modelOverride, tier, task, maxToolHops: maxToolHopsOverride, extendToolHops, onProgress, onTextDelta }) {
+  async generate({ input, attachments = [], instructions, turnContext, messages = [], memoryHits = [], scrutiny, agent, tools: offeredTools = null, toolRegistry, context = {}, model: modelOverride, tier, task, maxToolHops: maxToolHopsOverride, extendToolHops, maxOutputTokens, onProgress, onTextDelta }) {
     await this.refreshLiveDefault();
     if (!this.apiKey) throw new Error("ANTHROPIC_API_KEY is not configured.");
     const model = this.resolveModel({ model: modelOverride, tier, task });
     let maxToolHops = boundedToolHops(maxToolHopsOverride, this.maxToolHops);
+    const maxTokens = turnOutputTokens(maxOutputTokens, this.maxTokens);
     this.budgetGuard?.check();
 
-    const tools = toolRegistry?.toAnthropicTools?.() ?? [];
+    // The caller's list is the turn's tools (a review turn's allowlist, a
+    // read-only verdict's read tools). Offer only those, as the OpenAI path
+    // does: a call outside them is refused anyway, and the rest of the
+    // registry is about 110k characters on every request. Same order as
+    // the registry's, so an unchanged list keeps its cached prefix.
+    const registryTools = toolRegistry?.toAnthropicTools?.() ?? [];
+    const offeredNames = Array.isArray(offeredTools) && offeredTools.length > 0
+      ? new Set(offeredTools.map((tool) => tool?.name).filter(Boolean))
+      : null;
+    const tools = offeredNames ? registryTools.filter((tool) => offeredNames.has(tool.name)) : registryTools;
     // The system block is STATIC (persona + standing instructions) so this
     // cache_control prefix is byte-identical every turn and actually hits.
     // Per-turn context (memory hits, scrutiny) rides the latest user turn.
@@ -598,7 +608,7 @@ export class AnthropicProvider {
       if (inputStop) return inputStop;
       const body = {
         model,
-        max_tokens: this.maxTokens,
+        max_tokens: maxTokens,
         system,
         messages: convo,
         ...(tools.length > 0 ? { tools } : {})
@@ -648,6 +658,16 @@ export class AnthropicProvider {
         break;
       }
 
+      // A reply stopped at the output limit (or the context window) while
+      // writing a tool call: that call's input is cut off, often empty. It is
+      // not run as though it were whole; the model is told and can send it
+      // again. Calls before it in the reply were finished and run as usual.
+      // A refusal can stop a reply anywhere, so none of its calls run.
+      const stopReason = response?.stop_reason;
+      const refused = stopReason === "refusal";
+      const cutOffCall = OUTPUT_CUT_OFF_STOPS.has(stopReason) && responseContent.at(-1)?.type === "tool_use"
+        ? responseContent.at(-1)
+        : null;
       const toolResults = [];
       for (const [index, use] of toolUses.entries()) {
         context.signal?.throwIfAborted();
@@ -656,6 +676,18 @@ export class AnthropicProvider {
           overTurnLimit = true;
           unrunCalls = toolUses.slice(index).map((pending) => pending.name);
           break;
+        }
+        if (refused || use === cutOffCall) {
+          const error = refused ? refusedCallMessage(use.name) : cutOffCallMessage(use.name, maxTokens, stopReason);
+          // Not in toolCalls: that list is read as calls that already ran.
+          console.warn(`[anthropic] ${use.name} not run: the reply stopped with ${stopReason} (hop ${hop + 1}, output limit ${maxTokens}).`);
+          toolResults.push(contextWindow.mark({
+            type: "tool_result",
+            tool_use_id: use.id,
+            content: JSON.stringify({ error }),
+            is_error: true
+          }, { kind: "output", tool: use.name, hop }));
+          continue;
         }
         notifyProgress(onProgress, { stage: "tool", provider: "anthropic", model, hop: hop + 1, tool: use.name });
         const invocation = await (toolRegistry?.invoke?.(use.name, use.input ?? {}, toolContext) ?? Promise.resolve({ ok: false, error: "no toolRegistry" }));
@@ -703,7 +735,7 @@ export class AnthropicProvider {
       notifyProgress(onProgress, { stage: "model", provider: "anthropic", model, hop, maxToolHops: hop });
       const body = {
         model,
-        max_tokens: this.maxTokens,
+        max_tokens: maxTokens,
         system: [...system, { type: "text", text: FINAL_ANSWER_INSTRUCTION }],
         messages: convo
       };
@@ -818,6 +850,7 @@ export class AnthropicProvider {
       let stopped = false;
       const blocks = [];
       const partialToolJson = new Map();
+      const unparsedToolInput = new Set();
       await consumeSse(response.body, (event) => {
         idle.bump();
         const payload = parseSseJson(event.data);
@@ -859,10 +892,14 @@ export class AnthropicProvider {
             const raw = partialToolJson.get(payload.index) ?? "";
             if (raw.trim()) {
               const parsed = safeParseJson(raw);
+              // Judged once the stop reason is known: JSON cut off by the
+              // output limit is a cut-off call, anything else is an error.
               if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
-                throw new Error("Anthropic streamed invalid tool input.");
+                unparsedToolInput.add(payload.index);
+                block.input = {};
+              } else {
+                block.input = parsed;
               }
-              block.input = parsed;
             }
           }
           return;
@@ -885,6 +922,11 @@ export class AnthropicProvider {
       }, idle.bump, this.streamLimits);
       if (!message || !stopped) throw new Error("Anthropic message stream ended before message_stop.");
       message.content = blocks.filter(Boolean);
+      // Only the last block can be cut off, by the output limit, the context
+      // window or a refusal.
+      const cutOffAtLimit = (OUTPUT_CUT_OFF_STOPS.has(message.stop_reason) || message.stop_reason === "refusal")
+        && unparsedToolInput.size === 1 && unparsedToolInput.has(blocks.length - 1);
+      if (unparsedToolInput.size > 0 && !cutOffAtLimit) throw new Error("Anthropic streamed invalid tool input.");
       this.recordAnthropicUsage(message, body.model, context);
       return message;
     } finally {
@@ -1862,6 +1904,30 @@ function boundedToolHops(value, fallback) {
   return Number.isSafeInteger(requested) && requested > 0
     ? Math.min(64, requested)
     : Math.min(64, base);
+}
+
+// A turn may ask for more room to answer than the provider's default (a
+// review turn writes its whole answer as one tool call, and the model's own
+// thinking counts against the same limit). Never less than the default.
+export const MAX_TURN_OUTPUT_TOKENS = 32_000;
+export function turnOutputTokens(requested, fallback) {
+  const base = Number.isSafeInteger(fallback) && fallback > 0 ? fallback : 4096;
+  const wanted = Number(requested);
+  return Number.isSafeInteger(wanted) && wanted > base ? Math.max(base, Math.min(MAX_TURN_OUTPUT_TOKENS, wanted)) : base;
+}
+
+// Stop reasons that end a reply part-way through what the model was writing.
+const OUTPUT_CUT_OFF_STOPS = new Set(["max_tokens", "model_context_window_exceeded"]);
+
+function cutOffCallMessage(name, maxTokens, stopReason) {
+  const limit = stopReason === "model_context_window_exceeded"
+    ? "the model's context window"
+    : `the output limit of ${maxTokens} tokens`;
+  return `Not run: your reply reached ${limit} while writing this ${name} call, so its input was cut off. Send the call again, shorter if you can.`;
+}
+
+function refusedCallMessage(name) {
+  return `Not run: your reply was stopped by the provider's safety check before it finished, so this ${name} call may be incomplete.`;
 }
 
 function assertAnthropicContentBlockIndex(index) {
