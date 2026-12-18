@@ -1,6 +1,7 @@
 import { decisionsKey } from "./provider-transport.js";
 import { scheduledRunLabel } from "./scheduled-message.js";
 import os from "node:os";
+import zlib from "node:zlib";
 import { LOCAL_FILES_CAPABILITY, createLocalFilesCapability } from "./local-files-capability.js";
 import { renderPhonePairingPage } from "./phone-pairing-page.js";
 import { renderLoginPage } from "./dashboard-login.js";
@@ -2733,10 +2734,17 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
         });
         if (!historyOnly) codingChatQueue?.notifyHostOnline?.(body.nodeId);
         const command = await pollPromise;
-        return sendJson(res, 200, { command });
+        return sendJson(res, 200, { command, acceptsGzip: true });
       }
       if (method === "POST" && (pathname === "/nodes/control/result" || pathname === "/nodes/history/result")) {
-        const body = await readJsonLimited(req, MAX_NODE_RESULT_BYTES);
+        let body;
+        try {
+          body = await readJsonMaybeGzipLimited(req, MAX_NODE_RESULT_BYTES);
+        } catch (error) {
+          if (error?.message === "request body too large") return sendJson(res, 413, { error: "request body too large" });
+          if (error?.code === "unsupported_encoding") return sendJson(res, 415, { error: "unsupported content-encoding" });
+          return sendJson(res, 400, { error: "invalid control result payload" });
+        }
         if (typeof body.nodeId !== "string" || typeof body.commandId !== "string") {
           return sendJson(res, 400, { error: "nodeId and commandId are required" });
         }
@@ -7245,6 +7253,62 @@ function readJsonLimited(req, maxBytes) {
       catch (error) { reject(error); }
     });
     req.on("error", fail);
+  });
+}
+
+export function readJsonMaybeGzipLimited(req, maxBytes) {
+  const encoding = String(req.headers?.["content-encoding"] ?? "").trim().toLowerCase();
+  if (!encoding || encoding === "identity") {
+    return readJsonLimited(req, maxBytes);
+  }
+  if (encoding !== "gzip") {
+    req.resume?.();
+    return Promise.reject(Object.assign(new Error("unsupported content-encoding"), { code: "unsupported_encoding" }));
+  }
+  return new Promise((resolve, reject) => {
+    const gunzip = zlib.createGunzip();
+    const chunks = [];
+    let compressedBytes = 0;
+    let decompressedBytes = 0;
+    let settled = false;
+    const fail = (error) => {
+      if (settled) return;
+      settled = true;
+      gunzip.destroy();
+      req.resume?.();
+      reject(error);
+    };
+    req.on("data", (chunk) => {
+      if (settled) return;
+      compressedBytes += chunk.length;
+      if (compressedBytes > maxBytes) {
+        fail(new Error("request body too large"));
+        return;
+      }
+      gunzip.write(chunk);
+    });
+    req.on("end", () => {
+      if (settled) return;
+      gunzip.end();
+    });
+    req.on("error", (error) => fail(Object.assign(error, { code: error?.code ?? "invalid_json_or_gzip" })));
+    gunzip.on("data", (chunk) => {
+      if (settled) return;
+      decompressedBytes += chunk.length;
+      if (decompressedBytes > maxBytes) {
+        fail(new Error("request body too large"));
+        return;
+      }
+      chunks.push(chunk);
+    });
+    gunzip.on("end", () => {
+      if (settled) return;
+      settled = true;
+      if (!chunks.length) return resolve({});
+      try { resolve(JSON.parse(Buffer.concat(chunks).toString("utf8"))); }
+      catch (error) { reject(Object.assign(error, { code: "invalid_json_or_gzip" })); }
+    });
+    gunzip.on("error", (error) => fail(Object.assign(error, { code: "invalid_json_or_gzip" })));
   });
 }
 
