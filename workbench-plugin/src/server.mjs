@@ -272,15 +272,13 @@ export default function (wb) {
   wb.on('session.turn_finished', async (event) => {
     try {
       if (event?.payload?.status !== 'error' || !event.session_id) return
-      const existing = await wb.data.query('proposals', {
-        where: { session_id: { eq: event.session_id } },
-        limit: 20
-      })
       const session = await wb.agents.get(event.session_id)
       if (!session) return
+      const { bySession } = await openProposalsBySession(wb, [session])
+      const existing = bySession.get(session.id) || []
       const errorText = event.payload?.reply ? String(event.payload.reply).slice(0, 400) : ''
       const currentFailureKey = failureKey({ ...session, last_message: errorText }, 'error')
-      const alreadyAcknowledged = (existing.records || []).some((r) =>
+      const alreadyAcknowledged = existing.some((r) =>
         r.data.status === 'open' || (r.data.failure_key && r.data.failure_key === currentFailureKey)
       )
       if (!alreadyAcknowledged) {
