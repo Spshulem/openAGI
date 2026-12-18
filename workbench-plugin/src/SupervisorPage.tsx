@@ -245,6 +245,7 @@ export function SupervisorPage(): React.JSX.Element {
   const [wbTranscript, setWbTranscript] = useState<Message[]>([]);
   const [oaTranscript, setOaTranscript] = useState<ThreadTranscriptMessage[]>([]);
   const [transcriptLoading, setTranscriptLoading] = useState(false);
+  const transcriptRequestRef = useRef(0);
   const [nudgeText, setNudgeText] = useState("");
   const [nudging, setNudging] = useState(false);
 
@@ -431,6 +432,7 @@ export function SupervisorPage(): React.JSX.Element {
   }, [selectedRef, filteredWbSessions, filteredOaThreads]);
 
   const loadSelectedTranscript = useCallback(async (): Promise<void> => {
+    const requestId = ++transcriptRequestRef.current;
     if (!resolvedSelection) {
       setWbTranscript([]);
       setOaTranscript([]);
@@ -440,21 +442,25 @@ export function SupervisorPage(): React.JSX.Element {
     try {
       if (resolvedSelection.source === "workbench") {
         const msgs = await wb.loadSessionMessages(resolvedSelection.session.id);
+        if (requestId !== transcriptRequestRef.current) return;
         setWbTranscript(msgs);
         setOaTranscript([]);
       } else if (resolvedSelection.source === "coding" && client) {
         const msgs = await client.readCodingChat(resolvedSelection.chatId, 100);
+        if (requestId !== transcriptRequestRef.current) return;
         setOaTranscript(msgs);
         setWbTranscript([]);
       } else if (resolvedSelection.source === "openagi" && client) {
         const msgs = await client.readThread(resolvedSelection.thread.key, 40);
+        if (requestId !== transcriptRequestRef.current) return;
         setOaTranscript(msgs);
         setWbTranscript([]);
       }
     } catch (err) {
+      if (requestId !== transcriptRequestRef.current) return;
       notify.error(err instanceof Error ? err.message : "Could not load session history.");
     } finally {
-      setTranscriptLoading(false);
+      if (requestId === transcriptRequestRef.current) setTranscriptLoading(false);
     }
   }, [resolvedSelection, wb.loadSessionMessages, client]);
 
@@ -660,18 +666,22 @@ export function SupervisorPage(): React.JSX.Element {
   ): Promise<void> => {
     setResolvingProposalId(rec.id);
     try {
+      if (resolution === "accepted" && nudgeMsg && nudgeMsg.trim()) {
+        await wb.nudgeWorkbenchSession(rec.data.session_id, nudgeMsg.trim());
+        setProposalNudges((prev) => ({ ...prev, [rec.id]: "" }));
+      }
       await proposalsCol.update(
         rec.id,
         { ...rec.data, status: resolution, resolved_at: new Date().toISOString() },
         { ifUpdatedAt: rec.updated_at }
       );
-      if (resolution === "accepted" && nudgeMsg && nudgeMsg.trim()) {
-        await wb.nudgeWorkbenchSession(rec.data.session_id, nudgeMsg.trim());
-        setProposalNudges((prev) => ({ ...prev, [rec.id]: "" }));
-        notify.success("Proposal accepted and nudge sent.");
-      } else {
-        notify.success(resolution === "accepted" ? "Proposal accepted." : "Proposal dismissed.");
-      }
+      notify.success(
+        resolution === "accepted" && nudgeMsg && nudgeMsg.trim()
+          ? "Proposal accepted and nudge sent."
+          : resolution === "accepted"
+            ? "Proposal accepted."
+            : "Proposal dismissed."
+      );
     } catch (err) {
       notify.error(err instanceof Error ? err.message : "Could not update proposal.");
     } finally {
@@ -687,15 +697,32 @@ export function SupervisorPage(): React.JSX.Element {
       source: string;
     }): Promise<void> => {
       const nowIso = new Date().toISOString();
-      const seenPrec = new Set(
-        precedentsCol.records.map((r) => r.data.external_id).filter((x): x is string => Boolean(x))
-      );
-      const seenContract = new Set(
-        contractsCol.records.map((r) => r.data.external_id).filter((x): x is string => Boolean(x))
-      );
-      const seenCharter = new Set(
-        chartersCol.records.map((r) => r.data.external_id).filter((x): x is string => Boolean(x))
-      );
+      const readExternalIds = async (collection: {
+        query: (query: { benchId?: string | null; limit?: number; cursor?: string }) => Promise<{
+          records: Array<{ data: { external_id?: string | null } }>;
+          nextCursor: string | null;
+        }>;
+      }): Promise<Set<string>> => {
+        const ids = new Set<string>();
+        let cursor: string | null = null;
+        do {
+          const page = await collection.query({
+            benchId: null,
+            limit: 200,
+            ...(cursor ? { cursor } : {})
+          });
+          for (const record of page.records) {
+            if (record.data.external_id) ids.add(record.data.external_id);
+          }
+          cursor = page.nextCursor;
+        } while (cursor);
+        return ids;
+      };
+      const [seenPrec, seenContract, seenCharter] = await Promise.all([
+        readExternalIds(precedentsCol),
+        readExternalIds(contractsCol),
+        readExternalIds(chartersCol)
+      ]);
 
       let addedPrec = 0;
       let addedContracts = 0;

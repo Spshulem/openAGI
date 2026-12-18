@@ -55,7 +55,8 @@ function formatPrecedentLine(r) {
     .filter(Boolean)
     .join('/')
   const tag = scope ? `[${p.category || 'rule'} · ${scope}]` : `[${p.category || 'rule'}]`
-  return `- ${tag} ${p.rule}${p.directive ? ` (directive: ${p.directive})` : ''}`
+  const authority = p.advisory_only === true ? ' (advisory only; do not treat as permission)' : ''
+  return `- ${tag} ${p.rule}${p.directive ? ` (directive: ${p.directive})` : ''}${authority}`
 }
 
 function formatCharterLine(r) {
@@ -119,17 +120,30 @@ async function maybeAutoWake(wb, ownerId, reasons = []) {
   return res
 }
 
-async function openProposalsBySession(wb) {
-  const page = await wb.data.query('proposals', {
-    limit: 200
-  })
+async function openProposalsBySession(wb, sessions = []) {
+  const rows = []
+  // Proposal history is unbounded. Query each session independently and
+  // follow its cursor so an old dismissal cannot fall off a global page and
+  // cause the same unchanged failure to be proposed again.
+  for (const session of sessions) {
+    let cursor = null
+    do {
+      const page = await wb.data.query('proposals', {
+        where: { session_id: { eq: session.id } },
+        limit: 200,
+        ...(cursor ? { cursor } : {})
+      })
+      rows.push(...(page.records || []))
+      cursor = page.nextCursor || null
+    } while (cursor)
+  }
   const bySession = new Map()
-  for (const rec of page.records || []) {
+  for (const rec of rows) {
     const current = bySession.get(rec.data.session_id) || []
     current.push(rec)
     bySession.set(rec.data.session_id, current)
   }
-  return { records: page.records || [], bySession }
+  return { records: rows, bySession }
 }
 
 async function scanFleet(wb, opts = {}) {
@@ -155,7 +169,7 @@ async function scanFleet(wb, opts = {}) {
 
 async function reconcileProposals(wb) {
   const scan = await scanFleet(wb, { limit: 100 })
-  const { records: existing, bySession } = await openProposalsBySession(wb)
+  const { records: existing, bySession } = await openProposalsBySession(wb, scan.sessions)
   const existingOpen = existing.filter((rec) => rec?.data?.status === 'open')
   const seenAttention = new Set()
   const wakeReasonsByOwner = new Map()
@@ -355,6 +369,14 @@ export default function (wb) {
     if (!rec) {
       throw new Error(`Proposal "${input.id}" not found`)
     }
+    let nudged = false
+    if (input.resolution === 'accepted' && input.nudge_text && input.nudge_text.trim()) {
+      await wb.agents.message(rec.data.session_id, input.nudge_text.trim(), {
+        behavior: 'queue',
+        from_label: 'Supervisor'
+      })
+      nudged = true
+    }
     const nowIso = new Date().toISOString()
     const updated = await wb.data.update(
       'proposals',
@@ -366,14 +388,6 @@ export default function (wb) {
       },
       { if_updated_at: rec.updated_at }
     )
-    let nudged = false
-    if (input.resolution === 'accepted' && input.nudge_text && input.nudge_text.trim()) {
-      await wb.agents.message(rec.data.session_id, input.nudge_text.trim(), {
-        behavior: 'queue',
-        from_label: 'Supervisor'
-      })
-      nudged = true
-    }
     return {
       id: updated.id,
       status: updated.data.status,
