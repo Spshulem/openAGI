@@ -5,7 +5,8 @@ import os from "node:os";
 import path from "node:path";
 
 import { PROGRESSIVE_CORE_TOOL_NAMES, ToolRegistry, registerCoreTools } from "../src/tool-registry.js";
-import { RemoteFleetSupervisor } from "../src/fleet/remote.js";
+import { createFleetCapability, RemoteFleetSupervisor } from "../src/fleet/remote.js";
+import { createFleetRoute } from "../src/fleet/routes.js";
 import { auditOpenPrs } from "../src/fleet/pr-audit.js";
 
 function tempDir(t, prefix = "openagi-prog-speed-") {
@@ -195,4 +196,191 @@ test("auditOpenPrs serves stale cache immediately and falls back to lastPrs on c
   assert.equal(fallbackRes.partial, true);
   assert.equal(fallbackRes.source, "fleet-cache");
   assert.equal(fallbackRes.prs[0].number, 335);
+});
+
+test("RemoteFleetSupervisor.getRequestsFast forwards fast=true and project, caches reads, and clears cache on updateRequestStatus", async (t) => {
+  const dir = tempDir(t);
+  let fastCalls = 0;
+  let fullCalls = 0;
+  const workerSup = {
+    getState: () => ({ mode: "auto", questions: [], actions: [], snapshot: { threads: [] } }),
+    getRequestsFast(args) {
+      fastCalls += 1;
+      return {
+        at: "2026-12-18T22:00:00Z",
+        windowDays: args.windowDays,
+        counts: { total: 1, open: 1 },
+        items: [{ id: "req_1", project: args.project ?? "OpenAGI", stage: "waiting_on_you", status: "open" }]
+      };
+    },
+    getRequests() {
+      fullCalls += 1;
+      throw new Error("fast=true must not hit full getRequests path");
+    },
+    updateRequestStatus(id, body) {
+      return { ok: true, id, status: body.status };
+    }
+  };
+  const cap = createFleetCapability(workerSup);
+  let dispatches = 0;
+  const runtime = {
+    events: { emit() {} },
+    nodeCapabilities: {
+      list: () => [{ nodeId: "node-bb3" }],
+      async dispatch(nodeId, capability, op, payload) {
+        assert.equal(nodeId, "node-bb3");
+        dispatches += 1;
+        return cap.invoke(op, payload);
+      }
+    }
+  };
+  const remote = new RemoteFleetSupervisor({ runtime, nodeId: "node-bb3", dataDir: dir });
+
+  // Hosted route invokes supervisor.getRequestsFast without hitting requestInventory
+  const hostedRoute = createFleetRoute({ supervisor: remote, runtime: {} });
+  const r1 = await hostedRoute("GET", "/fleet/api/requests", new URL("http://127.0.0.1/fleet/api/requests?limit=10&project=BuildBetter&windowDays=30"), async () => ({}));
+  assert.equal(r1.status, 200);
+  assert.equal(r1.body.items[0].project, "BuildBetter");
+  assert.equal(fastCalls, 1);
+  assert.equal(fullCalls, 0);
+  assert.equal(dispatches, 1);
+
+  // Second read within fresh TTL returns cached value with no new dispatch
+  const r2 = await remote.getRequests({ limit: 10, project: "BuildBetter", windowDays: 30 });
+  assert.equal(r2.items[0].project, "BuildBetter");
+  assert.equal(dispatches, 1);
+
+  // Status update clears cache so subsequent read fetches fresh
+  await remote.updateRequestStatus("req_1", { status: "done" });
+  assert.equal(dispatches, 2);
+  await remote.getRequestsFast({ limit: 10, project: "BuildBetter", windowDays: 30 });
+  assert.equal(dispatches, 3);
+  assert.equal(fastCalls, 2);
+});
+
+test("RemoteFleetSupervisor.auditOpenPrs caches with SWR/error fallback and GET /fleet/api/prs/audit maps timeouts to 503", async (t) => {
+  const dir = tempDir(t);
+  let calls = 0;
+  let shouldFail = false;
+  const runtime = {
+    events: { emit() {} },
+    nodeCapabilities: {
+      list: () => [{ nodeId: "node-bb3" }],
+      async dispatch() {
+        calls += 1;
+        if (shouldFail) throw new Error("Request timed out");
+        return {
+          lightweight: true,
+          response: {
+            status: 200,
+            body: { prs: [{ ref: "buildbetter-app/bb-website#335", number: 335 }], cached: false }
+          }
+        };
+      }
+    }
+  };
+  const remote = new RemoteFleetSupervisor({ runtime, nodeId: "node-bb3", dataDir: dir });
+
+  // First cold fetch populates cache
+  const first = await remote.auditOpenPrs({ scope: "mine", query: "bb-website", limit: 10 });
+  assert.equal(first.prs[0].number, 335);
+  assert.equal(calls, 1);
+
+  // Fresh cache hit skips dispatch
+  const second = await remote.auditOpenPrs({ scope: "mine", query: "bb-website", limit: 10 });
+  assert.equal(second.cached, true);
+  assert.equal(calls, 1);
+
+  // refresh: true bypasses fresh cache and falls back to cached body on timeout
+  shouldFail = true;
+  const refreshedFallback = await remote.auditOpenPrs({ scope: "mine", query: "bb-website", limit: 10, refresh: true });
+  assert.equal(calls, 2);
+  assert.equal(refreshedFallback.cached, true);
+  assert.equal(refreshedFallback.stale, true);
+  assert.equal(refreshedFallback.prs[0].number, 335);
+
+  // GET /fleet/api/prs/audit classifies remote timeout / did-not-answer errors as 503, not 400
+  const timeoutRoute = createFleetRoute({
+    supervisor: {
+      getState: () => ({ mode: "auto", questions: [], actions: [], snapshot: { threads: [] } }),
+      auditOpenPrs: async () => {
+        throw Object.assign(new Error("The fleet computer took the request but did not answer in time; it may still have run."), {
+          timedOut: true,
+          kind: "uncertain"
+        });
+      }
+    }
+  });
+  const errRes = await timeoutRoute("GET", "/fleet/api/prs/audit", new URL("http://127.0.0.1/fleet/api/prs/audit?query=bb-website"), async () => ({}));
+  assert.equal(errRes.status, 503);
+});
+
+test("RemoteFleetSupervisor.threadDetail short-circuits via Promise.any and uses owner affinity learned from searchThreads", async (t) => {
+  const dir = tempDir(t);
+  const dispatchOrder = [];
+  const runtime = {
+    events: { emit() {} },
+    nodeCapabilities: {
+      list: (cap) => (cap === "fleet-supervisor" ? [{ nodeId: "node-bb3" }, { nodeId: "node-fast" }, { nodeId: "node-hang" }] : []),
+      async dispatch(nodeId, _cap, _op, payload) {
+        dispatchOrder.push(`${nodeId}:${payload.path}`);
+        if (payload.path === "/fleet/api/search") {
+          if (nodeId === "node-fast") {
+            return {
+              lightweight: true,
+              response: {
+                status: 200,
+                body: { results: [{ key: "paseo:srv_mac1.chat-a", title: "Sales video cut", lastActivityAt: "2026-12-18T21:00:00Z" }] }
+              }
+            };
+          }
+          if (nodeId === "node-hang") {
+            await new Promise((r) => setTimeout(r, 1500));
+            throw new Error("timed out");
+          }
+          return { lightweight: true, response: { status: 200, body: { results: [] } } };
+        }
+        if (payload.path.startsWith("/fleet/api/threads/")) {
+          if (nodeId === "node-bb3") {
+            return { lightweight: true, response: { status: 404, body: { error: "not found" } } };
+          }
+          if (nodeId === "node-hang") {
+            await new Promise((r) => setTimeout(r, 2000));
+            throw new Error("timed out");
+          }
+          if (nodeId === "node-fast") {
+            return {
+              lightweight: true,
+              response: {
+                status: 200,
+                body: { thread: { key: decodeURIComponent(payload.path.split("/").pop()), title: "Fast peer thread" } }
+              }
+            };
+          }
+        }
+        throw new Error(`unexpected ${nodeId} ${payload.path}`);
+      }
+    }
+  };
+  const remote = new RemoteFleetSupervisor({ runtime, nodeId: "node-bb3", dataDir: dir });
+
+  // First, direct Promise.any lookup for an uncached key returns immediately without waiting for node-hang
+  const t0 = Date.now();
+  const cold = await remote.threadDetail("paseo:srv_other.chat-1");
+  const coldMs = Date.now() - t0;
+  assert.equal(cold.title, "Fast peer thread");
+  assert.ok(coldMs < 900, `expected Promise.any short-circuit <900ms, got ${coldMs}ms`);
+
+  // Sibling Paseo thread on srv_other hits node-fast directly via prefix affinity (skips node-bb3 404)
+  dispatchOrder.length = 0;
+  const sibling = await remote.threadDetail("paseo:srv_other.chat-2");
+  assert.equal(sibling.key, "paseo:srv_other.chat-2");
+  assert.deepEqual(dispatchOrder, ["node-fast:/fleet/api/threads/paseo%3Asrv_other.chat-2"]);
+
+  // searchThreads records owner affinity for returned peer keys so threadDetail goes straight to node-fast
+  await remote.searchThreads({ query: "sales video", limit: 5 });
+  dispatchOrder.length = 0;
+  const fromSearch = await remote.threadDetail("paseo:srv_mac1.chat-a");
+  assert.equal(fromSearch.key, "paseo:srv_mac1.chat-a");
+  assert.deepEqual(dispatchOrder, ["node-fast:/fleet/api/threads/paseo%3Asrv_mac1.chat-a"]);
 });

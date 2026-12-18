@@ -11754,6 +11754,7 @@ Command preview: ${card.command ?? "(not supplied)"}`,
 
   updateRequestStatus(id, { status, note = null, updatedBy = "owner" } = {}) {
     const override = this.requestsLedger.setStatus(id, { status, note, updatedBy, now: this.now() });
+    this._fastRequestsCache = null;
     this.emitFleet("requests-updated");
     return { ok: true, id: override.id, override };
   }
