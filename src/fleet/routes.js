@@ -620,6 +620,11 @@ export function createFleetRoute({ supervisor, pendingActions, dataDir, actAnswe
           fetchImpl: supervisor?.deps?.fetchImpl ?? globalThis.fetch,
           preferences: supervisor?.store?.preferences?.() ?? null,
           ...(typeof supervisor?.deps?.listProcesses === "function" ? { listProcesses: supervisor.deps.listProcesses } : {}),
+          // Account/model health is the live contract for this route. Top
+          // consumer attribution scans large session files and may continue
+          // in the background, but it must never make the health/catalog read
+          // look like a dead load balancer.
+          topConsumersBudgetMs: 1000,
           ...(typeof supervisor?.now === "function" ? { now: supervisor.now() } : {}),
           forceRefresh
         }));
