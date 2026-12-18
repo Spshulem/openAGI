@@ -437,3 +437,10 @@ final class SupervisorDeviceActionTests: XCTestCase {
         XCTAssertFalse(catchUp.isEmpty)
     }
 }
+
+final class SupervisorReplyReportTests: XCTestCase {
+    func testAReplyReportRoundTripsToTheWatch() {
+        let report = SupervisorPhoneReport.reply(actionId: "watch-act-1", text: "Two decisions need you.")
+        XCTAssertEqual(SupervisorWatchLink.decode(SupervisorPhoneReport.self, from: SupervisorWatchLink.encode(report)), report)
+    }
+}

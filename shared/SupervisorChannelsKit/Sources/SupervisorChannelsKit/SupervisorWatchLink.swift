@@ -190,6 +190,9 @@ public enum SupervisorPhoneReport: Codable, Equatable, Sendable {
     /// The transcript of a hold-to-talk recording, for the owner to confirm.
     case transcript(recordingId: String, text: String)
     case transcriptFailed(recordingId: String, reason: String)
+    /// The Supervisor's answer to a message sent from the Watch, matched by
+    /// its turn id. An older Watch cannot decode it and ignores it.
+    case reply(actionId: String, text: String)
 }
 
 /// The hub's `GET /fleet/api/catch-up`.

@@ -41,6 +41,7 @@ final class WatchBridge: NSObject, WCSessionDelegate {
     }
 
     private var started = false
+    private var replyWatches: [String: Task<Void, Never>] = [:]
 
     /// Once per process (app launch, and the root view for UI tests).
     func start() {
@@ -54,6 +55,33 @@ final class WatchBridge: NSObject, WCSessionDelegate {
             guard let self, self.fromWatch(action) else { return }
             self.report(.action(actionId: action.id, state: state))
             if state.isFinal { self.scheduleSnapshot() }
+            if case .chat = action.kind, Self.reachedTheSupervisor(state) { self.awaitReply(to: action.id) }
+        }
+    }
+
+    static func reachedTheSupervisor(_ state: SupervisorActionState) -> Bool {
+        switch state {
+        case .accepted, .delivered: return true
+        default: return false
+        }
+    }
+
+    /// Talk with Supervisor from the Watch: once its message reached the
+    /// Supervisor, bring back the answer (matched by turn id) for the Watch
+    /// to show and speak. Polls briefly; the Supervisor chat keeps it anyway.
+    private func awaitReply(to actionID: String) {
+        guard replyWatches[actionID] == nil else { return }
+        replyWatches[actionID] = Task { @MainActor [weak self] in
+            defer { self?.replyWatches[actionID] = nil }
+            for _ in 0..<36 {
+                try? await Task.sleep(for: .seconds(5))
+                guard !Task.isCancelled, let client = SupervisorActionCenter.shared.clientFactory() else { return }
+                guard let page = try? await client.conversationMessages(thread: .supervisor, limit: 30) else { continue }
+                if let text = WatchReplyFinder.reply(toActionID: actionID, in: page.messages) {
+                    self?.report(.reply(actionId: actionID, text: text))
+                    return
+                }
+            }
         }
     }
 

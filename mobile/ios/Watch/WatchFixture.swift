@@ -74,6 +74,9 @@ enum WatchFixture {
             snapshot: SupervisorWatchSnapshot(generatedAt: Date().addingTimeInterval(-120), hubReachable: true, cards: [merge, items], catchUp: catchUp),
             outbox: outbox,
             transcripts: ["rec-fixture": .ready("What does that unblock?")])
+        // The Supervisor's answer to the queued Watch message (Talk screen).
+        store.speakReplies = false
+        store.apply(.reply(actionId: queued.id, text: "It unblocks the release: merge PR #12 and the docs session can ship tomorrow."))
     }
 
     private static func loadStore(into store: WatchStore) {
