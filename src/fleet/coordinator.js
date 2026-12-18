@@ -857,9 +857,10 @@ export async function readChatTranscript(supervisor, { key, limit = 20, requireL
       const parsed = parsePaseoThreadKey(cleanKey);
       if (!parsed) throw new Error(`Invalid Paseo thread key "${clampText(cleanKey, 120)}".`);
       try {
+        const paseoTimeoutCap = requireLive ? 15_000 : 8_000;
         const readCfg = {
           ...supervisor.config,
-          paseo: { ...supervisor.config.paseo, timeoutMs: Math.min(supervisor.config.paseo.timeoutMs ?? 20_000, 20_000) }
+          paseo: { ...supervisor.config.paseo, timeoutMs: Math.min(supervisor.config.paseo.timeoutMs ?? paseoTimeoutCap, paseoTimeoutCap) }
         };
         return await withPaseo(readCfg, async (client, signal) => {
           const directory = await client.hosts.list();

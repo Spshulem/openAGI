@@ -634,7 +634,7 @@ test('main reads a thread\'s detail and pushes, mutes and unmutes it on the Mac 
   assert.equal((await remote.unmuteThread('conductor:s1')).until, null);
   assert.deepEqual(seen, [['detail', 'conductor:s1'], ['detail', 'codex:gone'], ['push', 'conductor:s1'], ['mute', 'conductor:s1', 3], ['unmute', 'conductor:s1']]);
   assert.deepEqual(calls.slice(-5).map((call) => [call[3].path, call[4].timeoutMs]), [
-    ['/fleet/api/threads/conductor%3As1', 120000], ['/fleet/api/threads/codex%3Agone', 120000],
+    ['/fleet/api/threads/conductor%3As1', 10000], ['/fleet/api/threads/codex%3Agone', 10000],
     ['/fleet/api/threads/conductor%3As1/push', 300000], ['/fleet/api/threads/conductor%3As1/mute', 120000], ['/fleet/api/threads/conductor%3As1/unmute', 120000]
   ], 'a push waits like a send');
   await assert.rejects(() => capability.invoke('request', { method: 'POST', path: '/fleet/api/threads/codex:t1/delete' }), /Unsupported fleet request/);

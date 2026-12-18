@@ -29,6 +29,38 @@ import { applySessionReasoningEffort, describeSessionReasoningEffort, normalizeR
 // Stable, locale-independent order. Copies rather than sorting in place so a
 // caller's array (and the registry's own values) are never reordered underneath
 // them. See _modelToolList for why byte-stable ordering is load-bearing.
+// Curated core tool set advertised directly when OPENAGI_PROGRESSIVE_TOOLS=1.
+// Every other registered tool (core or MCP) remains discoverable via
+// `search_tools` and invokable via `run_tool` with every security gate intact.
+export const PROGRESSIVE_CORE_TOOL_NAMES = new Set([
+  "fleet_search",
+  "fleet_read_chat",
+  "fleet_status",
+  "fleet_portfolio",
+  "fleet_workspaces",
+  "fleet_pr_audit",
+  "fleet_requests",
+  "fleet_route_issue",
+  "fleet_send_message",
+  "fleet_start_session",
+  "fleet_dispatch_goal",
+  "fleet_act_card",
+  "fleet_thread",
+  "fleet_answer",
+  "fleet_goals",
+  "remember",
+  "recall",
+  "search_sessions",
+  "list_tasks",
+  "create_task",
+  "move_task",
+  "list_nodes",
+  "list_mcp_tools",
+  "run_mcp_tool",
+  "search_tools",
+  "run_tool"
+]);
+
 const sortByName = (tools) => [...tools].sort((a, b) => String(a.name).localeCompare(String(b.name), "en"));
 
 export class ToolRegistry {
@@ -193,6 +225,11 @@ export class ToolRegistry {
   // ahead of MCP, matching the comment above.
   _modelToolList(options = {}) {
     const all = this.list(options);
+    const progressive = options.progressive === true || process.env.OPENAGI_PROGRESSIVE_TOOLS === "1";
+    if (progressive && all.length > 36) {
+      const extraNames = new Set(Array.isArray(options.extraTools) ? options.extraTools : []);
+      return sortByName(all.filter((t) => PROGRESSIVE_CORE_TOOL_NAMES.has(t.name) || extraNames.has(t.name)));
+    }
     const max = Number(process.env.OPENAGI_MAX_MODEL_TOOLS) || 128;
     if (all.length <= max) return sortByName(all);
     const core = all.filter((t) => t.source !== "mcp");
@@ -817,6 +854,76 @@ function resolveAutoApproveCategories(context, turn = null) {
 }
 
 export function registerCoreTools(registry, runtime) {
+  if (process.env.OPENAGI_PROGRESSIVE_TOOLS === "1") {
+    registry.register({
+      name: "search_tools",
+      sideEffects: false,
+      trustedOutput: true,
+      description: "Discover registered OpenAGI and MCP tools that are not directly advertised in progressive tool mode. Returns matching tool names, descriptions, and parameter schemas; invoke any match with run_tool.",
+      parameters: {
+        type: "object",
+        properties: {
+          query: { type: "string", description: "Keywords describing the tool or capability (empty lists categories)." },
+          limit: { type: "integer", description: "Max matching tools to return (default 10, max 25)." }
+        },
+        additionalProperties: false
+      },
+      handler: async (args = {}, context = {}) => {
+        const rawQuery = String(args?.query ?? "").trim().toLowerCase();
+        const tokens = rawQuery.split(/\s+/).filter(Boolean);
+        const limit = Math.min(25, Math.max(1, Number(args?.limit) || 10));
+        const readOnly = context?.__scrutinyPolicy === "read-only";
+        const allowlist = Array.isArray(context?.__allowedTools) ? new Set(context.__allowedTools) : null;
+        const available = registry.list({ readOnly }).filter((tool) => !allowlist || allowlist.has(tool.name));
+        const scored = available.map((tool) => {
+          const hay = `${tool.name} ${tool.source ?? ""} ${tool.metadata?.server ?? ""} ${tool.description ?? ""}`.toLowerCase();
+          if (tokens.length === 0) return { tool, score: PROGRESSIVE_CORE_TOOL_NAMES.has(tool.name) ? 0 : 1 };
+          let score = 0;
+          for (const tok of tokens) {
+            if (tool.name.toLowerCase().includes(tok)) score += 3;
+            else if (hay.includes(tok)) score += 1;
+          }
+          return { tool, score };
+        }).filter((row) => tokens.length === 0 || row.score > 0);
+        scored.sort((a, b) => b.score - a.score || a.tool.name.localeCompare(b.tool.name));
+        return {
+          total: scored.length,
+          matches: scored.slice(0, limit).map(({ tool }) => ({
+            name: tool.name,
+            source: tool.source ?? "core",
+            sideEffects: Boolean(tool.sideEffects),
+            description: tool.description,
+            parameters: tool.parameters
+          }))
+        };
+      }
+    });
+
+    registry.register({
+      name: "run_tool",
+      sideEffects: false,
+      description: "Invoke any registered OpenAGI or MCP tool by exact name (from search_tools) with arguments. Enforces every allowlist, read-only scrutiny, and confirmation gate identically to direct invocation.",
+      parameters: {
+        type: "object",
+        properties: {
+          name: { type: "string", description: "Exact tool name returned by search_tools." },
+          args: { type: "object", description: "Arguments matching the target tool's parameter schema." }
+        },
+        required: ["name"],
+        additionalProperties: false
+      },
+      handler: async (args = {}, context = {}) => {
+        const targetName = String(args?.name ?? "").trim();
+        if (!targetName) throw new Error("Pass { name } of the tool to invoke.");
+        if (targetName === "run_tool") throw new Error("run_tool cannot invoke itself recursively.");
+        const targetArgs = args?.args && typeof args.args === "object" && !Array.isArray(args.args) ? args.args : {};
+        const invocation = await registry.invoke(targetName, targetArgs, context);
+        if (!invocation?.ok) return { ok: false, error: invocation?.error ?? `Tool ${targetName} failed.` };
+        return invocation.result;
+      }
+    });
+  }
+
   registry.register({
     name: "get_budget",
     sideEffects: false,

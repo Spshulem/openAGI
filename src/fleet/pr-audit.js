@@ -24,8 +24,9 @@ export const PR_AUDIT_STATUSES = Object.freeze([
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 const CACHE_TTL_MS = 5 * 60_000;
+const STALE_SERVE_MAX_MS = 30 * 60_000;
 const MAX_CACHE_ENTRIES = 8;
-const GH_TIMEOUT_MS = 25_000;
+const GH_TIMEOUT_MS = 12_000;
 const DEFAULT_STALE_DAYS = 30;
 const GENERIC_BRANCHES = new Set(["main", "master", "develop", "dev", "head", "staging", "stage", "prod", "production"]);
 const SAFE_REPO_RE = /^[A-Za-z0-9_.-]{1,100}\/[A-Za-z0-9_.-]{1,100}$/;
@@ -696,7 +697,7 @@ export async function auditOpenPrs(
     refresh = false,
     offset = 0,
     limit = 50,
-    maxPages = 20,
+    maxPages = 8,
     staleDays = DEFAULT_STALE_DAYS,
     run = null,
     now = typeof supervisor?.now === "function" ? supervisor.now() : Date.now()
@@ -734,13 +735,32 @@ export async function auditOpenPrs(
   }
 
   let cachedEntry = !refresh ? cacheMap.get(cacheKey) : null;
-  let fromCache = Boolean(cachedEntry && (now - cachedEntry.fetchedAt) <= CACHE_TTL_MS);
+  const cacheAgeMs = cachedEntry ? (now - cachedEntry.fetchedAt) : Infinity;
+  let fromCache = Boolean(cachedEntry && cacheAgeMs <= CACHE_TTL_MS);
+  let servingStale = false;
+  let usedFleetFallback = false;
+
+  if (!fromCache && cachedEntry && cacheAgeMs <= STALE_SERVE_MAX_MS && !refresh) {
+    fromCache = true;
+    servingStale = true;
+    const inflightMap = (supervisor?._prAuditRefreshing instanceof Map)
+      ? supervisor._prAuditRefreshing
+      : (supervisor && typeof supervisor === "object" ? (supervisor._prAuditRefreshing = new Map()) : null);
+    if (!inflightMap?.has(cacheKey)) {
+      const bg = auditOpenPrs(supervisor, {
+        scope: effectiveScope, repo: cleanRepo, org: cleanOrg, author: cleanAuthor,
+        refresh: true, maxPages, staleDays, run, now: Date.now()
+      }).catch(() => {}).finally(() => { inflightMap?.delete(cacheKey); });
+      inflightMap?.set(cacheKey, bg);
+    }
+  }
 
   if (!fromCache) {
     const held = throttle.blocking({ background: false });
     if (held) {
       if (cachedEntry) {
         fromCache = true;
+        servingStale = true;
       } else {
         throw new Error(`GitHub not queried: ${held.message} This is GitHub's limit, not the fleet computer being offline.`);
       }
@@ -763,12 +783,16 @@ export async function auditOpenPrs(
 
     const byRef = new Map();
     let incomplete = false;
+    let coldFetchErr = null;
     for (const q of queries) {
       let res;
       try {
         res = await fetchPaginatedPrSearch(q, { runImpl, ghBin, maxPages, now, config: supervisor?.config ?? null });
       } catch (err) {
-        if (byRef.size === 0) throw err;
+        if (byRef.size === 0) {
+          coldFetchErr = err;
+          break;
+        }
         incomplete = true;
         break;
       }
@@ -778,6 +802,56 @@ export async function auditOpenPrs(
       }
     }
 
+    if (coldFetchErr) {
+      const isTimeoutOrUnavailable = /timed? out|timeout|abort|ECONNRESET|ETIMEDOUT/i.test(String(coldFetchErr?.message ?? coldFetchErr));
+      if (isTimeoutOrUnavailable && !refresh) {
+        const fallbackPrs = [];
+        const seenFallback = new Set();
+        const addFallback = (pr) => {
+          const ref = String(pr?.ref ?? "").trim();
+          if (!ref || seenFallback.has(ref.toLowerCase())) return;
+          if (pr.state && String(pr.state).toUpperCase() !== "OPEN") return;
+          const [repoPart = "", numStr = ""] = ref.split("#");
+          const number = Number(pr.number ?? numStr);
+          if (!repoPart || !Number.isFinite(number)) return;
+          seenFallback.add(ref.toLowerCase());
+          fallbackPrs.push({
+            ref,
+            repo: pr.repo ?? repoPart,
+            number,
+            title: pr.title ?? ref,
+            url: pr.url ?? `https://github.com/${repoPart}/pull/${number}`,
+            author: pr.author ?? null,
+            isDraft: Boolean(pr.isDraft),
+            headRef: pr.headRef ?? pr.headRefName ?? null,
+            baseRef: pr.baseRef ?? pr.baseRefName ?? null,
+            headOid: pr.headOid ?? null,
+            mergeable: pr.mergeable ?? null,
+            mergeState: pr.mergeState ?? null,
+            reviewDecision: pr.reviewDecision ?? null,
+            ciState: pr.ciState ?? null,
+            unresolvedThreads: Number(pr.unresolvedThreads ?? 0),
+            changedFiles: Number(pr.changedFiles ?? 0),
+            updatedAt: pr.updatedAt ?? new Date(now).toISOString(),
+            ageDays: Number.isFinite(pr.ageDays) ? pr.ageDays : 0
+          });
+        };
+        if (supervisor?.lastPrAuditByRef instanceof Map) {
+          for (const pr of supervisor.lastPrAuditByRef.values()) addFallback(pr);
+        }
+        if (supervisor?.lastPrs instanceof Map) {
+          for (const pr of supervisor.lastPrs.values()) addFallback(pr);
+        }
+        if (fallbackPrs.length > 0) {
+          cachedEntry = { fetchedAt: now, prs: fallbackPrs, incomplete: true };
+          usedFleetFallback = true;
+          fromCache = true;
+        }
+      }
+      if (!usedFleetFallback) throw coldFetchErr;
+    }
+
+    if (!usedFleetFallback) {
     const rawPrs = [...byRef.values()];
     cachedEntry = { fetchedAt: now, prs: rawPrs, incomplete };
     cacheMap.set(cacheKey, cachedEntry);
@@ -888,6 +962,7 @@ export async function auditOpenPrs(
           fetchedAt: now
         });
       }
+    }
     }
   }
 
@@ -1042,6 +1117,8 @@ export async function auditOpenPrs(
   return {
     at: new Date(cachedEntry.fetchedAt).toISOString(),
     cached: fromCache,
+    ...(servingStale ? { stale: true } : {}),
+    ...(usedFleetFallback ? { partial: true, source: "fleet-cache" } : {}),
     incomplete: Boolean(cachedEntry.incomplete),
     scope: effectiveScope,
     filter: {
