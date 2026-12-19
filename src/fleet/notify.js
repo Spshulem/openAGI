@@ -113,7 +113,10 @@ export function createNotifier({
   // Supplies the decision-ready context for a question (goal, assignment,
   // progress, decision). Without it the raw question text is shown.
   contextFor = null,
-  projectQuestion = null
+  projectQuestion = null,
+  // Run just before a push leaves the process (the Supervisor writes what a
+  // scan holds back first). Its failure never stops the push.
+  beforeSend = null
 } = {}) {
   const limits = { ...DEFAULTS, ...(config?.limits ?? {}) };
   const current = () => {
@@ -222,6 +225,9 @@ export function createNotifier({
       important: true,
       ...(url ? { url } : {})
     };
+    if (typeof beforeSend === "function") {
+      try { beforeSend(); } catch { /* the push goes out regardless */ }
+    }
     try {
       const response = await fetchImpl(endpoint, {
         method: "POST",

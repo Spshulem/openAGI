@@ -8,8 +8,9 @@
 // honoring explicit owner overrides (`done` / `dismissed` / `reopen`),
 // and persists overrides in `${dataDir}/fleet/requests-ledger.json`.
 
+import fs from "node:fs";
 import path from "node:path";
-import { ensureDir, readJsonFile, writeJsonAtomic } from "../file-utils.js";
+import { ensureDir, readJsonFile, writeTextAtomic } from "../file-utils.js";
 import { BoundedMemo, memoized } from "./bounded-memo.js";
 import { clampText, parsePrRef, prUrlForRef, redactSecrets, requiresRecordingProof, shortHash } from "./contracts.js";
 import { DEFAULT_PROJECT_ALIASES, normalizeProjectAlias } from "./project-normalize.js";
@@ -2703,7 +2704,14 @@ export class RequestsLedgerStore {
     this._memory = doc;
     if (!this.filePath) return;
     ensureDir(path.dirname(this.filePath));
-    writeJsonAtomic(this.filePath, doc);
+    // The bytes writeJsonAtomic writes. A ledger the file already holds is
+    // not written again: every intake rewrote the whole multi-MB file, also
+    // when nothing in it changed (rows retired again as they were added).
+    const text = `${JSON.stringify(doc, null, 2)}\n`;
+    let current = null;
+    try { current = fs.readFileSync(this.filePath, "utf8"); } catch { /* missing or unreadable: written */ }
+    if (current === text) return;
+    writeTextAtomic(this.filePath, text);
   }
 
   // Fill only missing receipts. No dispatch, approvals or outcome inference

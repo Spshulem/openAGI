@@ -4947,8 +4947,8 @@ export class GoalContractStore {
   }
 
   _save() {
-    const entries = Object.entries(this.state.contracts);
-    if (entries.length > MAX_CONTRACTS) {
+    if (!this._pruneWouldKeepAsIs()) {
+      const entries = Object.entries(this.state.contracts);
       const activeEntries = entries.filter(([, c]) => c?.status !== "verified_done");
       const doneEntries = entries
         .filter(([, c]) => c?.status === "verified_done")
@@ -4961,6 +4961,33 @@ export class GoalContractStore {
       return;
     }
     writeJsonAtomic(this.filePath, this.state, 0o600);
+  }
+
+  // Past MAX_CONTRACTS, _save keeps every open contract and the newest
+  // verified ones that fit, open ones first, verified newest first. True when
+  // that would leave the contracts exactly as they are (none to drop, already
+  // in that order), so _save skips rebuilding them: a scan saves once per
+  // thread, about a thousand times, and rebuilt an identical object each time.
+  _pruneWouldKeepAsIs() {
+    const contracts = this.state.contracts;
+    const keys = Object.keys(contracts);
+    if (keys.length <= MAX_CONTRACTS) return true;
+    let active = 0;
+    let done = 0;
+    let lastDoneAt = null;
+    for (const key of keys) {
+      const contract = contracts[key];
+      if (contract?.status !== "verified_done") {
+        if (done > 0) return false;
+        active += 1;
+        continue;
+      }
+      const at = String(contract?.updatedAt ?? "");
+      if (lastDoneAt !== null && at.localeCompare(lastDoneAt) > 0) return false;
+      lastDoneAt = at;
+      done += 1;
+    }
+    return done <= Math.max(0, MAX_CONTRACTS - active);
   }
 
   // Run fn with file writes deferred: every change inside it updates and

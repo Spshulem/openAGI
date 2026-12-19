@@ -2057,6 +2057,8 @@ export class FleetSupervisor {
         value: async (args) => {
           const hold = this.directiveDeliveryHold(args);
           if (hold) return { status: "blocked", route: args?.route ?? null, detail: hold };
+          // What a scan holds back reaches the disk before the send goes out.
+          this.flushScanWrites();
           const result = await executor.deliver(args);
           if (isPresenceBlock(result) && args?.playbook !== "owner-message") this.idleWorkAt = this.now();
           return result;
@@ -2478,7 +2480,7 @@ export class FleetSupervisor {
     if (this.deps.notifier) return this.deps.notifier;
     // The notifier shares the supervisor's clock, so quiet hours and push
     // caps are judged at the same time the scan runs (and are testable).
-    this._notifier ??= createNotifier({ config: this.config, store: this.store, runtime: this.runtime, fetchImpl: this.deps.fetchImpl, now: () => new Date(this.now()), contextFor: (question) => this.decisionContextFor(question), projectQuestion: (question) => this.questionForOwner(question) });
+    this._notifier ??= createNotifier({ config: this.config, store: this.store, runtime: this.runtime, fetchImpl: this.deps.fetchImpl, now: () => new Date(this.now()), contextFor: (question) => this.decisionContextFor(question), projectQuestion: (question) => this.questionForOwner(question), beforeSend: () => this.flushScanWrites() });
     return this._notifier;
   }
 
@@ -4168,6 +4170,10 @@ export class FleetSupervisor {
     }
     if (this.running) return this.running;
     this.runningReason = reason;
+    // state.json and the outreach file are written once per stretch of the
+    // scan that runs without waiting, and before each send, not once per
+    // change (holdScanWrites).
+    const releaseWrites = this.holdScanWrites();
     this.running = this._tick(reason, { deferUi })
       // A scan refreshes which chats and hosts are reachable: held handoffs
       // whose host is back go out now (only when the Paseo scan itself succeeded).
@@ -4182,8 +4188,60 @@ export class FleetSupervisor {
         this.lastError = clampText(error?.message ?? String(error), 300);
         throw error;
       })
-      .finally(() => { this.running = null; });
+      .finally(() => {
+        releaseWrites();
+        this.running = null;
+      });
     return this.running;
+  }
+
+  // Holds the writes of state.json and of the outreach file while a scan
+  // runs (FleetStore.holdWrites, OutreachStore.holdWrites). A scan asks,
+  // notifies and closes dozens of questions in one run of code, and every
+  // change rewrote a whole multi-MB file (about 50 outreach writes a scan).
+  // Held, each file is written once when that run of code and the promise
+  // continuations queued behind it are done, before each send
+  // (flushScanWrites), on release, and at process exit. The hold covers the
+  // whole store, so a change another caller makes during a scan waits the
+  // same way. The outreach file is always written before state.json, the
+  // order the per-change writes left them in: state.json never names an
+  // outreach item the disk does not have. What reaches the disk is the
+  // same; only the number of rewrites drops.
+  // What leaves the process: a send to a chat and a phone push go out after
+  // the held writes before them (flushScanWrites), and an outreach event
+  // (the Mac's SSE) after the write of its item (OutreachStore._emit).
+  // Anything else sent in the same run of code as a held change goes out
+  // before that run's write: an HTTP reply from a route that changed either
+  // store, a "fleet" SSE nudge (counts only). Returns release(); calling it
+  // again does nothing.
+  holdScanWrites() {
+    const outreach = this.runtime?.outreach;
+    const releases = [];
+    const hold = (target, options) => {
+      try {
+        if (typeof target?.holdWrites === "function") releases.push(target.holdWrites(options));
+      } catch { /* an unheld store writes as before */ }
+    };
+    hold(outreach);
+    hold(this.store, typeof outreach?.flushHeldWrites === "function" ? { writeFirst: () => outreach.flushHeldWrites() } : undefined);
+    let released = false;
+    return () => {
+      if (released) return;
+      released = true;
+      for (const release of releases) {
+        try { release(); } catch { /* a failed write is the store's to report */ }
+      }
+    };
+  }
+
+  // Writes what holdScanWrites kept back, now: the outreach file, then
+  // state.json. Called before a send to a chat and before a phone push, so
+  // neither goes out ahead of the record of the change before it. Nothing to
+  // do when nothing is held.
+  flushScanWrites() {
+    for (const target of [this.runtime?.outreach, this._store]) {
+      try { target?.flushHeldWrites?.(); } catch { /* a failed write is the store's to report */ }
+    }
   }
 
   // Event-driven hook fired by CodingWriteRouter (locally or forwarded from
@@ -5278,7 +5336,7 @@ Command preview: ${card.command ?? "(not supplied)"}`,
 
   diagnose(options = {}) {
     return runDiagnosis({ store: this.store, dataDir: this.dataDir, now: this.now(), storageConfig: this.config.storage, runtime: this.config.selfFix?.runtimeImprovements ? this.runtime : null,
-      state: { ...this.store.state, lastError: this.lastError, lastReview: this.lastReview }, options, models: this.suggestionManager });
+      state: { ...this.store.state, lastError: this.lastError, lastReview: this.lastReview, outreachWriteError: this.runtime?.outreach?.lastWriteError ?? null }, options, models: this.suggestionManager });
   }
 
   async diagnoseTick() {

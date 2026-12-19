@@ -12,6 +12,7 @@ import {
 import { asksOwner } from "../classify.js";
 import { classifyCodexErrorCode } from "../errors.js";
 import { identityToken } from "../ui-delivery.js";
+import { createTailCache } from "./tail-cache.js";
 
 const HOUR = 3_600_000;
 const TAIL_BYTES = 1024 * 1024;
@@ -27,6 +28,8 @@ const CHAT_CHECKER_PATTERN = /\bchecking the user['’]s existing agent chats\b/
 // batches so the OpenAGI HTTP/SSE loop remains responsive while the read-only
 // scan continues.
 const yieldToEventLoop = () => new Promise((resolve) => setImmediate(resolve));
+// Parsed rollout tails of unchanged files, across scans (tail-cache.js).
+const rolloutTails = createTailCache();
 // request_user_input titles are sometimes an encrypted blob ("gAAAAAB...").
 const FERNET_PATTERN = /^gAAAAA[A-Za-z0-9_=-]{20,}$/;
 const BASE64_PATTERN = /^[A-Za-z0-9+/_-]{80,}={0,2}$/;
@@ -533,12 +536,15 @@ function applyRollout(thread, row, context) {
   const limits = config.limits;
   let mtimeMs = null;
   let size = null;
+  let stat;
   try {
-    ({ mtimeMs, size } = fs.statSync(row.rollout_path));
+    stat = fs.statSync(row.rollout_path);
+    ({ mtimeMs, size } = stat);
   } catch {
     return [];
   }
-  const summary = parseRolloutTail(readTail(row.rollout_path, tailBytes));
+  // parseRolloutTail depends on the text alone; its summary is only read here.
+  const summary = rolloutTails.read(row.rollout_path, tailBytes, parseRolloutTail, { stat });
   thread.meta.pendingCard = readCard(row, context, size, summary);
   const updatedMs = Date.parse(thread.lastActivityAt ?? "");
   // Settings writes bump the file and catalog times without a turn, so

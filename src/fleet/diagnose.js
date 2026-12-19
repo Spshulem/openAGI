@@ -50,7 +50,10 @@ export function diagnose({ actions = [], questions = [], state = {}, feedback = 
     sendsByRoute: {}, repeats: [], questions: {}, judge: {}, review: {}, escalation: {},
     sharedTitles: 0, ownerHoldViolations: 0, spend: {}, feedback: [], storage: { ...storage },
     health: { lastError: state.lastError ?? null, lastReview: state.lastReview ?? null,
-      sourceErrors: state.snapshot?.sourceErrors ?? {}, infraBlocked: state.infraBlocked ?? {}, uiBlocked: state.uiBlockedSince ?? {} }
+      sourceErrors: state.snapshot?.sourceErrors ?? {}, infraBlocked: state.infraBlocked ?? {}, uiBlocked: state.uiBlockedSince ?? {},
+      // A failed write of the outreach file a scan held back (OutreachStore):
+      // only there while the file is behind memory.
+      ...(state.outreachWriteError ? { outreachWriteError: String(state.outreachWriteError).slice(0, 300) } : {}) }
   };
 
   const holds = questions.filter((q) => String(q.dedupeKey ?? "").startsWith("held:") || q.kind === "owner-hold");
