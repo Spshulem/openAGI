@@ -158,8 +158,8 @@ test("paseoFailoverOwner=auto-resume: automatic Paseo switches are skipped, manu
   assert.equal(auto.ok, false);
   assert.equal(auto.status, "skipped");
   assert.equal(auto.skippedByOwner, true);
-  // Manual or owner=openagi proceeds past the gate (and then stops on the fake supervisor, not on ownership).
-  for (const [owner, opts] of [["auto-resume", { manual: true }], ["openagi", {}]]) {
+  // Manual, respawnSleeping, or owner=openagi proceeds past the gate (and then stops on the fake supervisor, not on ownership).
+  for (const [owner, opts] of [["auto-resume", { manual: true }], ["auto-resume", { respawnSleeping: true }], ["openagi", {}]]) {
     let past = false;
     const self = mk(owner);
     Object.defineProperty(self.store, "openQuestions", { get() { past = true; return () => { throw new Error("past-gate"); }; } });
