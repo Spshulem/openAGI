@@ -19,6 +19,7 @@ const MIN = 60_000;
 const HOUR = 60 * MIN;
 const FAR_RESET_MS = 8 * HOUR;
 const UNREACHABLE_ASK_MS = 90 * MIN;
+const UNREACHABLE_STALE_MAX_MS = 24 * HOUR;
 const LONG_DOWN_MS = HOUR;
 // LB log rows older than this say nothing about the LB now.
 const LB_ERROR_FRESH_MS = 15 * MIN;
@@ -1362,6 +1363,11 @@ function unreachableDecision(ctx, decision) {
   const idle = msSince(latest(ctx.thread.lastAgentAt, ctx.thread.lastActivityAt), ctx.now);
   const threshold = ctx.limits.unreachableAskMs ?? UNREACHABLE_ASK_MS;
   if (idle === null || idle < threshold) return { ...decision, reason: `${decision.reason}; no delivery route` };
+  const maxAskAge = ctx.limits.unreachableMaxAgeMs ?? UNREACHABLE_STALE_MAX_MS;
+  const hasOpenPr = Boolean(ctx.pr && !DONE_PR_STATES.has(String(ctx.pr.state ?? "").toUpperCase()));
+  if (idle > maxAskAge && !hasOpenPr) {
+    return { ...decision, action: "none", reason: `${decision.reason}; stale unreachable (${minutes(idle)}m)` };
+  }
   return {
     ...decision, action: "ask-user", reason: "stuck and unreachable",
     question: question(ctx, `${ctx.facts.label} stuck. Can't reach it. Open it?`,

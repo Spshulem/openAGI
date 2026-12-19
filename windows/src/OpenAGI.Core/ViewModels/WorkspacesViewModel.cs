@@ -31,10 +31,11 @@ public sealed class WorkspacesViewModel : ObservableObject
 
     public void Apply(FleetState state, IReadOnlyList<HierarchyProject> hierarchy)
     {
+        var now = DateTimeOffset.UtcNow;
         var briefs = WorkspaceGrouping.SessionBriefs(state.Threads, hierarchy);
-        var (open, ready, failed) = WorkspaceGrouping.KeySets(state);
+        var (open, ready, failed) = WorkspaceGrouping.KeySets(state, now: now);
         var pinned = hierarchy.Where(p => p.Pinned).Select(p => p.Name).ToHashSet();
-        _groups = WorkspaceGrouping.StatusBucketGroups(briefs, open, ready, failed, pinnedProjects: pinned);
+        _groups = WorkspaceGrouping.StatusBucketGroups(briefs, open, ready, failed, pinnedProjects: pinned, authoritativeNeedsYou: true, now: now);
         OnPropertyChanged(nameof(Groups));
         Rebuild();
     }

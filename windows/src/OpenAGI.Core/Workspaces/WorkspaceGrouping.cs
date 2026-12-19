@@ -145,15 +145,31 @@ public static class WorkspaceGrouping
         };
     }
 
+    private static readonly HashSet<string> NonFailedHealthStates = ["needs-human", "waiting", "waiting-human", "done", "idle-no-pr", "ready-needs-human"];
+    private static readonly TimeSpan DefaultMaxFailedAge = TimeSpan.FromHours(48);
+
+    private static bool IsWithinFailedWindow(string? iso, DateTimeOffset? now, TimeSpan maxAge)
+    {
+        if (now is null) return true;
+        if (string.IsNullOrWhiteSpace(iso) || !DateTimeOffset.TryParse(iso, out var parsed)) return false;
+        return now.Value - parsed <= maxAge;
+    }
+
     public static WorkspaceStatusBucket StatusBucket(
         SessionBrief session,
         IReadOnlySet<string>? openQuestionThreadKeys = null,
         IReadOnlySet<string>? readyReviewThreadKeys = null,
-        IReadOnlySet<string>? failedThreadKeys = null)
+        IReadOnlySet<string>? failedThreadKeys = null,
+        bool authoritativeNeedsYou = false,
+        DateTimeOffset? now = null,
+        TimeSpan? maxFailedAge = null)
     {
         var lower = session.State.Trim().ToLowerInvariant();
-        if (openQuestionThreadKeys?.Contains(session.Id) == true || NeedsInputStates.Contains(lower)) return WorkspaceStatusBucket.NeedsInput;
-        if (failedThreadKeys?.Contains(session.Id) == true || FailedStates.Contains(lower)) return WorkspaceStatusBucket.Failed;
+        var window = maxFailedAge ?? DefaultMaxFailedAge;
+        if (openQuestionThreadKeys?.Contains(session.Id) == true
+            || (!authoritativeNeedsYou && NeedsInputStates.Contains(lower))) return WorkspaceStatusBucket.NeedsInput;
+        if (failedThreadKeys?.Contains(session.Id) == true
+            || (FailedStates.Contains(lower) && IsWithinFailedWindow(session.LastActivityIso, now, window))) return WorkspaceStatusBucket.Failed;
         if (readyReviewThreadKeys?.Contains(session.Id) == true || ReadyStates.Contains(lower)) return WorkspaceStatusBucket.ReadyToReview;
         if (WorkingStates.Contains(lower)) return WorkspaceStatusBucket.Working;
         return WorkspaceStatusBucket.Done;
@@ -187,11 +203,14 @@ public static class WorkspaceGrouping
         IReadOnlySet<string>? readyReviewThreadKeys = null,
         IReadOnlySet<string>? failedThreadKeys = null,
         IReadOnlyDictionary<string, string>? displayMap = null,
-        IReadOnlySet<string>? pinnedProjects = null)
+        IReadOnlySet<string>? pinnedProjects = null,
+        bool authoritativeNeedsYou = false,
+        DateTimeOffset? now = null,
+        TimeSpan? maxFailedAge = null)
     {
         var pinned = (pinnedProjects ?? new HashSet<string>())
             .Select(p => NormalizeProject(p).ToLowerInvariant()).Where(p => p.Length > 0 && p != "general").ToHashSet();
-        var byBucket = sessions.GroupBy(s => StatusBucket(s, openQuestionThreadKeys, readyReviewThreadKeys, failedThreadKeys))
+        var byBucket = sessions.GroupBy(s => StatusBucket(s, openQuestionThreadKeys, readyReviewThreadKeys, failedThreadKeys, authoritativeNeedsYou, now, maxFailedAge))
             .ToDictionary(g => g.Key, g => g.ToList());
 
         return Enum.GetValues<WorkspaceStatusBucket>().Select(bucket =>
@@ -286,22 +305,29 @@ public static class WorkspaceGrouping
     private static bool IsStandalone(string name) => name.Equals("General & Standalone", StringComparison.OrdinalIgnoreCase);
 
     /// The key sets the Mac feeds into StatusBucket (SupervisorWorkspaceWindow.swift).
-    public static (HashSet<string> OpenQuestions, HashSet<string> ReadyReview, HashSet<string> Failed) KeySets(FleetState state)
+    public static (HashSet<string> OpenQuestions, HashSet<string> ReadyReview, HashSet<string> Failed) KeySets(FleetState state, DateTimeOffset? now = null, TimeSpan? maxFailedAge = null)
     {
         var open = new HashSet<string>();
         var ready = new HashSet<string>();
         var failed = new HashSet<string>();
+        var window = maxFailedAge ?? DefaultMaxFailedAge;
         foreach (var q in state.Questions)
         {
-            if (q.NeedsYou) open.UnionWith(q.AllThreadKeys);
-            if (q.Kind == "session-error") failed.UnionWith(q.AllThreadKeys);
+            if (q.NeedsYou && !string.Equals(q.Kind, "open", StringComparison.OrdinalIgnoreCase)) open.UnionWith(q.AllThreadKeys);
+            if (string.Equals(q.Kind, "session-error", StringComparison.OrdinalIgnoreCase)) failed.UnionWith(q.AllThreadKeys);
             if (q.Kind is "completed" or "ready") ready.UnionWith(q.AllThreadKeys);
         }
         foreach (var c in state.NeedsYouCards)
             if (c.ThreadKey is { } k) open.Add(k);
         foreach (var t in state.Threads)
         {
-            if (string.Equals(t.Health, "red", StringComparison.OrdinalIgnoreCase)) failed.Add(t.Key);
+            var stateLower = (t.State ?? "").Trim().ToLowerInvariant();
+            if (string.Equals(t.Health, "red", StringComparison.OrdinalIgnoreCase)
+                && !NonFailedHealthStates.Contains(stateLower)
+                && IsWithinFailedWindow(t.LastActivityAt, now, window))
+            {
+                failed.Add(t.Key);
+            }
             if (t.PrState is { } prs && prs.Equals("OPEN", StringComparison.OrdinalIgnoreCase)) ready.Add(t.Key);
         }
         return (open, ready, failed);

@@ -601,7 +601,8 @@ struct SupervisorWorkspaceView: View {
 
   private var openQuestionThreadKeys: Set<String> {
     var keys = Set<String>()
-    for q in fleet.questions where SupervisorAttentionCounting.isActionable(needsYou: q.needsYou) {
+    for q in fleet.questions where SupervisorAttentionCounting.isActionable(needsYou: q.needsYou)
+      && (q.kind ?? "").lowercased() != "open" {
       if let k = q.threadKey, !k.isEmpty { keys.insert(k) }
       for k in q.threadKeys where !k.isEmpty { keys.insert(k) }
     }
@@ -609,11 +610,20 @@ struct SupervisorWorkspaceView: View {
   }
 
   private var failedThreadKeys: Set<String> {
+    let now = Date()
+    let maxAge: TimeInterval = 48 * 3600
+    let nonFailedStates: Set<String> = ["needs-human", "waiting", "waiting-human", "done", "idle-no-pr", "ready-needs-human"]
     var keys = Set<String>()
     for t in fleet.threads {
-      if t.health?.lowercased() == "red" {
-        keys.insert(t.key)
+      guard t.health?.lowercased() == "red",
+            t.muted == nil,
+            !nonFailedStates.contains((t.state ?? "").lowercased()),
+            let iso = t.lastActivityAt,
+            let date = SupervisorChannelGrouping.parseFlexibleISO8601(iso),
+            now.timeIntervalSince(date) <= maxAge else {
+        continue
       }
+      keys.insert(t.key)
     }
     for q in fleet.questions where (q.kind ?? "").lowercased() == "session-error" {
       if let k = q.threadKey, !k.isEmpty { keys.insert(k) }
@@ -1845,7 +1855,9 @@ struct SupervisorWorkspaceView: View {
               readyReviewThreadKeys: readyReviewThreadKeys,
               failedThreadKeys: failedThreadKeys,
               displayMap: projectDisplayNameMap,
-              pinnedProjects: pinnedProjectKeys
+              pinnedProjects: pinnedProjectKeys,
+              authoritativeNeedsYou: true,
+              now: Date()
             )
             LazyVStack(alignment: .leading, spacing: 4) {
               ForEach(statusBuckets) { group in

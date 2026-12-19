@@ -127,4 +127,38 @@ final class FleetChannelGroupingTests: XCTestCase {
     XCTAssertEqual(WorkspaceChannel.agentChat("paseo:a"), WorkspaceChannel.agentChat("paseo:a"))
     XCTAssertNotEqual(WorkspaceChannel.agentChat("paseo:a"), WorkspaceChannel.agentChat("paseo:b"))
   }
+
+  func testStatusBucketAuthoritativeNeedsYouAndFailedRecencyWindow() {
+    let now = Date(timeIntervalSince1970: 1_800_000_000)
+    let iso = ISO8601DateFormatter()
+    let recent = iso.string(from: now.addingTimeInterval(-6 * 3600))
+    let stale = iso.string(from: now.addingTimeInterval(-72 * 3600))
+
+    let sessions = [
+      SupervisorSessionBrief(id: "live-ask", project: "openAGI", title: "Live ask", state: "idle-no-pr", lastActivityISO: stale),
+      SupervisorSessionBrief(id: "muted-nh", project: "openAGI", title: "Muted needs-human", state: "needs-human", lastActivityISO: recent),
+      SupervisorSessionBrief(id: "recent-err", project: "openAGI", title: "Recent error", state: "error", lastActivityISO: recent),
+      SupervisorSessionBrief(id: "stale-err", project: "openAGI", title: "Stale error", state: "aborted", lastActivityISO: stale),
+      SupervisorSessionBrief(id: "forced-fail", project: "openAGI", title: "Open session-error", state: "idle-no-pr", lastActivityISO: stale),
+      SupervisorSessionBrief(id: "undated-err", project: "openAGI", title: "Undated error", state: "infra-blocked", lastActivityISO: nil)
+    ]
+
+    let buckets = SupervisorChannelGrouping.statusBucketGroups(
+      from: sessions,
+      openQuestionThreadKeys: ["live-ask"],
+      readyReviewThreadKeys: [],
+      failedThreadKeys: ["forced-fail"],
+      authoritativeNeedsYou: true,
+      now: now
+    )
+
+    let ids: (SupervisorWorkspaceStatusBucket) -> Set<String> = { target in
+      let group = buckets.first(where: { $0.bucket == target })!
+      return Set(group.projects.flatMap(\.themes).flatMap(\.sessions).map(\.id))
+    }
+
+    XCTAssertEqual(ids(.needsInput), ["live-ask"])
+    XCTAssertEqual(ids(.failed), ["recent-err", "forced-fail"])
+    XCTAssertEqual(ids(.done), ["muted-nh", "stale-err", "undated-err"])
+  }
 }
