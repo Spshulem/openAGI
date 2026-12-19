@@ -53,6 +53,55 @@ test("contextual spoken approvals accept a natural action word and a numbered co
   assert.deepEqual(matchConfirmation("yes 30"), { decision: "approve", code: "30" });
 });
 
+test("explicit nonvoice owner directives run fleet messaging, dispatch, and launch once without a second code", async t => {
+  const h = harness(t);
+  const ran = [];
+  for (const name of ["fleet_send_message", "fleet_dispatch_goal", "fleet_start_session"]) {
+    h.registry.register({
+      name,
+      needsConfirmation: true,
+      supervisorAutoApprove: true,
+      handler: async (args) => { ran.push({ name, args }); return { status: "sent" }; }
+    });
+  }
+  const context = (intent) => ({
+    sessionId: "devices:supervisor:main",
+    __owner: ownerPrincipal("phone", "iphone-1"),
+    __turn: { untrusted: true, intent, isSupervisorThread: true, supervisorAutoApprove: true }
+  });
+  for (const [name, intent] of [
+    ["fleet_send_message", "tell the Kudos session to list owner requests"],
+    ["fleet_dispatch_goal", "dispatch a goal to audit Kudos owner requests"],
+    ["fleet_start_session", "start a coding session to audit Kudos owner requests"]
+  ]) {
+    const result = await h.registry.invoke(name, {}, context(intent));
+    assert.equal(result.ok, true, name);
+    assert.notEqual(result.result?.status, "awaiting_owner_confirmation", name);
+  }
+  assert.deepEqual(ran.map((item) => item.name), ["fleet_send_message", "fleet_dispatch_goal", "fleet_start_session"]);
+  assert.equal(h.store.list({ status: "pending" }).length, 0);
+});
+
+test("read-only audit branches do not create approval cards on a confirm turn", async t => {
+  const h = harness(t);
+  let reads = 0;
+  h.registry.register({
+    name: "fleet_session_lifecycle",
+    needsConfirmation: true,
+    confirmationRequired: (args) => args?.action === "tag",
+    scrutinyConfirmationRequired: (args) => args?.action === "tag",
+    handler: async () => { reads += 1; return { sessions: [] }; }
+  });
+  const result = await h.registry.invoke("fleet_session_lifecycle", { action: "audit" }, {
+    sessionId: "devices:supervisor:main",
+    __scrutinyPolicy: "confirm"
+  });
+  assert.equal(result.ok, true);
+  assert.deepEqual(result.result, { sessions: [] });
+  assert.equal(reads, 1);
+  assert.equal(h.store.list({ status: "pending" }).length, 0);
+});
+
 test("phone forwarding instructions run after a thread read without redundant codes; unrelated reads still wait", async t => {
   const h = harness(t);
   const sent = [];

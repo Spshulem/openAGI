@@ -2008,6 +2008,7 @@ export function registerFleetTools(registry, supervisor, options = {}) {
       source: SOURCE,
       needsConfirmation: true,
       confirmationRequired: (args) => args?.action === "tag",
+      scrutinyConfirmationRequired: (args) => args?.action === "tag",
       supervisorAutoApprove: true,
       description:
         "Audit or tag every discovered Paseo/coding session across the entire fleet (including dormant sessions older than 7 days) with an explicit lifecycle status (`active`, `needs_you`, `ready_to_merge`, `standing_project`, `stalled_needs_nudge`, `audit_pending`, `ready_to_archive`, `archived`) so zero sessions sit untagged in purgatory. `audit_pending` means the session was discovered but its timeline has not hydrated yet; it is fail-closed and receives no automatic nudge. Use `action: 'audit'` (default) to inspect counts and sessions by status, or `action: 'tag'` to mark a session as `standing_project` (keep open indefinitely), `finite`, or `clear`.",
@@ -2349,6 +2350,7 @@ export function registerFleetTools(registry, supervisor, options = {}) {
       // for compatibility, but gate only the update branch below.
       sideEffects: false,
       confirmationRequired: (args) => args?.action === "update",
+      scrutinyConfirmationRequired: (args) => args?.action === "update",
       supervisorAutoApprove: true,
       untrustedOutput: true,
       description:

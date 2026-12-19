@@ -18,7 +18,7 @@ import { buildActiveSummary, buildCatchUpSummary, buildSupervisorCard, buildSupe
 import { METADATA_CARD_OPS, batchActCards, normalizeBatchCardsInput, selectBatchTargetCards } from './coordinator.js';
 import { isSuppressedByQuietCadence, normalizePreferences } from './preferences.js';
 import { rankCombinedSearchResults, searchFleet } from './search.js';
-import { INLINE_TEXT_MAX, filesFingerprint, longTextFileName, longTextPointer, uploadInChunks } from './handoff-blobs.js';
+import { INLINE_TEXT_MAX, MAX_HANDOFF_FILES, filesFingerprint, longTextFileName, longTextPointer, uploadInChunks } from './handoff-blobs.js';
 import { ageFreshness, markCardEvidence, prEvidence } from './freshness.js';
 import { foldTerminalOutcome, mergeCardBlocked, terminalEntry } from './terminal-prs.js';
 
@@ -235,6 +235,10 @@ const ATTEMPTS_MAX = 100;
 // The node-control broker's per-command ceiling (MAX_COMMAND_BYTES in
 // src/node-control.js), named here so a refused screenshot says why.
 const MAX_TRANSPORT_BYTES = 256 * 1024;
+// Leave room for the request envelope, actor metadata and file references.
+// Large screenshots are uploaded through the chunked handoff-file route
+// instead of being rejected by the command link's JSON limit.
+const INLINE_IMAGE_TRANSPORT_BUDGET = MAX_TRANSPORT_BYTES - 16 * 1024;
 // An owner message that never reached the computer: tried this many times in
 // all, waiting these between tries. Bounded so a tool call stays short.
 const SEND_ATTEMPTS = 3;
@@ -246,7 +250,40 @@ const RECEIPT_SKEW_MS = 5000;
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 function imageBytes(images) {
-  return images.reduce((sum, image) => sum + (typeof image?.data === 'string' ? image.data.length : 0), 0);
+  return images.reduce((sum, image) => sum + (typeof image?.data === 'string' ? Buffer.byteLength(image.data, 'utf8') : 0), 0);
+}
+
+function imageDataAndMime(image) {
+  let data = typeof image?.data === 'string' ? image.data.trim() : '';
+  let mimeType = typeof image?.mimeType === 'string' ? image.mimeType.trim().toLowerCase() : '';
+  const dataUri = /^data:(image\/[a-z0-9.+-]+);base64,([\s\S]+)$/i.exec(data);
+  if (dataUri) {
+    if (!mimeType) mimeType = dataUri[1].toLowerCase();
+    data = dataUri[2].trim();
+  }
+  const clean = data.replace(/\s+/g, '');
+  if (!clean || !/^[A-Za-z0-9+/=_-]+$/.test(clean)) return null;
+  const bytes = Buffer.from(clean, 'base64');
+  if (!bytes.length) return null;
+  return { bytes, mimeType: mimeType || 'application/octet-stream' };
+}
+
+function imageFileName(image, index, mimeType) {
+  const raw = typeof image?.name === 'string' ? image.name.trim() : '';
+  if (/^[^/\\\x00-\x1f\x7f.][^/\\\x00-\x1f\x7f]{0,158}$/.test(raw)) return raw;
+  const ext = mimeType === 'image/jpeg' || mimeType === 'image/jpg' ? 'jpg'
+    : mimeType === 'image/webp' ? 'webp'
+      : mimeType === 'image/gif' ? 'gif' : 'png';
+  return `supervisor-screenshot-${index + 1}.${ext}`;
+}
+
+function inlineImageBodyBytes({ threadKey, message, queue, images, files, relay }) {
+  return Buffer.byteLength(JSON.stringify({
+    threadKey, message, ...(typeof queue === 'boolean' ? { queue } : {}),
+    ...(Array.isArray(images) && images.length ? { images } : {}),
+    ...(Array.isArray(files) && files.length ? { files } : {}),
+    ...relay
+  }), 'utf8');
 }
 
 // The result a fleet computer's own receipt stands for. One that says the
@@ -1042,14 +1079,37 @@ export class RemoteFleetSupervisor {
       fileRefs = [ref, ...(fileRefs ?? []).filter((f) => f.id !== ref.id)];
       message = longTextPointer(raw, ref.id);
     }
-    const hasImages = Array.isArray(images) && images.length > 0;
+    const originalImages = Array.isArray(images) ? images : [];
+    let wireImages = originalImages;
+    const hasImages = originalImages.length > 0;
     // The approval's key travels with every attempt: the fleet computer
     // never carries out the same approval twice, and holds it while the
     // chat's host is offline.
     // exactThread: the fleet computer sends to this chat or refuses; it never
     // follows a provider failover to a replacement (a local-file handoff).
     const relay = relayAnswerActor(actor);
-    const body = { threadKey, message, ...(typeof queue === 'boolean' ? { queue } : {}), ...(hasImages ? { images } : {}), ...(fileRefs ? { files: fileRefs } : {}), ...(idempotencyKey ? { idempotencyKey } : {}), ...(exactThread === true ? { exactThread: true } : {}), ...relay.body };
+    if (hasImages && inlineImageBodyBytes({ threadKey, message, queue, images: wireImages, files: fileRefs, relay: relay.body }) > INLINE_IMAGE_TRANSPORT_BUDGET) {
+      // Keep the image bytes intact and move them through the existing
+      // content-addressed handoff store. Chunk uploads stay below the node
+      // command limit, and the final send carries only sha256 file refs.
+      if (originalImages.length + (fileRefs?.length ?? 0) > MAX_HANDOFF_FILES) {
+        throw Object.assign(new Error(`Not sent: ${originalImages.length} screenshots exceed the ${MAX_HANDOFF_FILES}-file handoff limit. Send fewer images or a smaller combined set.`), { retryable: false, uncertain: false, kind: 'too-large' });
+      }
+      const uploaded = [];
+      for (let index = 0; index < originalImages.length; index += 1) {
+        const decoded = imageDataAndMime(originalImages[index]);
+        if (!decoded) throw Object.assign(new Error(`Not sent: screenshot ${index + 1} is not a valid base64 image.`), { retryable: false, uncertain: false, kind: 'too-large' });
+        const ref = await uploadInChunks(
+          (input) => this.putHandoffFileChunk(input),
+          decoded.bytes,
+          { name: imageFileName(originalImages[index], index, decoded.mimeType), mimeType: decoded.mimeType }
+        );
+        uploaded.push(ref);
+      }
+      fileRefs = [...(fileRefs ?? []), ...uploaded];
+      wireImages = null;
+    }
+    const body = { threadKey, message, ...(typeof queue === 'boolean' ? { queue } : {}), ...(wireImages?.length ? { images: wireImages } : {}), ...(fileRefs ? { files: fileRefs } : {}), ...(idempotencyKey ? { idempotencyKey } : {}), ...(exactThread === true ? { exactThread: true } : {}), ...relay.body };
     const startedAt = Date.now();
     const known = new Set((Array.isArray(this.state.actions) ? this.state.actions : []).map((action) => action?.id).filter(Boolean));
     const attempts = [];
@@ -1062,14 +1122,14 @@ export class RemoteFleetSupervisor {
       } catch (error) {
         attempts.push(attemptSummary(attempt, error));
         if (error.uncertain) {
-          const receipt = await this.findSendReceipt(threadKey, message, startedAt, known, images, idempotencyKey, fileRefs);
+          const receipt = await this.findSendReceipt(threadKey, message, startedAt, known, wireImages, idempotencyKey, fileRefs);
           if (receipt) return fromReceipt(receipt, attempts, `${clampText(receipt.detail ?? '', 220)} (the fleet computer's receipt; its reply to this request was lost)`);
           return { delivery: { status: 'unknown', unconfirmed: true, route: null,
             detail: 'the fleet computer took the message but did not answer in time and has no receipt for it yet; not sent again so it cannot arrive twice. Check fleet_thread receipts before resending.',
             attempts } };
         }
         if (error.kind === 'too-large' && hasImages) {
-          throw Object.assign(new Error(`Not sent: with its ${images.length} image(s) (about ${Math.round(imageBytes(images) / 1024)} KB) this message is over the ${Math.round(MAX_TRANSPORT_BYTES / 1024)} KB limit of the link to the fleet computer. Retrying cannot help: send it without the images (forwardImages: false) or attach a smaller screenshot.`),
+          throw Object.assign(new Error(`Not sent: with its ${originalImages.length} image(s) (about ${Math.round(imageBytes(originalImages) / 1024)} KB) this message is over the ${Math.round(MAX_TRANSPORT_BYTES / 1024)} KB limit of the link to the fleet computer, and the screenshots could not be uploaded as handoff files. Retrying cannot help until the images are smaller or the fleet computer is reachable.`),
             { reached: false, status: null, kind: 'too-large', retryable: false, uncertain: false, attempts });
         }
         if (!error.retryable || attempt >= SEND_ATTEMPTS) {
@@ -1080,7 +1140,7 @@ export class RemoteFleetSupervisor {
         // It never reached the computer, so nothing went out; but if an
         // earlier reply was lost, its receipt says so before sending again.
         await sleep(this.sendRetryDelaysMs[attempt - 1] ?? this.sendRetryDelaysMs.at(-1) ?? 0);
-        const receipt = await this.findSendReceipt(threadKey, message, startedAt, known, images, idempotencyKey, fileRefs);
+        const receipt = await this.findSendReceipt(threadKey, message, startedAt, known, wireImages, idempotencyKey, fileRefs);
         // A send that may have landed (or was persisted as a held handoff) is not sent again either.
         if (receipt && (receipt.status === 'sent' || receipt.status === 'queued' || receipt.unconfirmed === true)) {
           return fromReceipt(receipt, attempts, clampText(receipt.detail ?? '', 220));
