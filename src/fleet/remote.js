@@ -48,7 +48,10 @@ export function isFleetCapabilityRequest(method, path) {
 }
 
 export function createFleetCapability(supervisor) {
-  const route = createFleetRoute({ supervisor });
+  // Its own route, whose bodies leave out the copy of the state (bodyState
+  // in routes.js): every answer here goes to a main, which applies the
+  // envelope's state below and never reads one in the body.
+  const route = createFleetRoute({ supervisor, bodyState: false });
   return {
     async health() {
       return { capability: { id: 'fleet-supervisor', ready: true, operations: ['request'], detail: 'Fleet on this computer' } };
@@ -166,16 +169,20 @@ export function createFleetCapability(supervisor) {
       // either). Otherwise an older main's request() hands the body back to
       // refresh(), whose callers drop it. So an older main applies this reply
       // exactly as before.
+      // POST scan and POST mode, whose body was the state too, answer the
+      // same way (stateInEnvelope): their main's tick() and setMode() drop
+      // the body and read the state the envelope brought.
       // A lightweight read has no envelope state: its body is the answer.
       const kept = {};
-      const stateInEnvelope = payload.method === 'GET' && payload.path === '/fleet/api/state' && payload.lightweight !== true;
+      const stateInEnvelope = payload.lightweight !== true;
       const response = await route(payload.method, payload.path, url, async () => payload.body ?? {},
         {
           deadlineAt: Number.isFinite(deadlineAt) ? deadlineAt : null,
           remote: true,
           actor: typeof payload.actor === 'string' && payload.actor.trim() ? payload.actor.trim() : null,
           actorVia: typeof payload.actorVia === 'string' && payload.actorVia.trim() ? payload.actorVia.trim() : null,
-          keepState: stateInEnvelope ? kept : null
+          keepState: stateInEnvelope && payload.method === 'GET' && payload.path === '/fleet/api/state' ? kept : null,
+          stateInEnvelope
         });
       if (payload.lightweight === true) {
         return { response, lightweight: true };

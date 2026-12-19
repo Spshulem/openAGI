@@ -319,12 +319,13 @@ function slimQuestionsForHttp(list) {
   return [...open, ...keptHistorical];
 }
 
-// The body of GET /fleet/api/state in the fleet capability's full reply to
-// the main. That reply's envelope carries the whole state, which is what
-// the main applies (RemoteFleetSupervisor.request); the body was a second
-// copy of it that the main never read (its own state route answers from the
-// envelope's state), and it doubled the reply to ~10 MB, near the 12 MiB
-// node result limit, every 30 s.
+// The body of GET /fleet/api/state (and of POST scan and POST mode) in the
+// fleet capability's full reply to the main. That reply's envelope carries
+// the whole state, which is what the main applies
+// (RemoteFleetSupervisor.request); the body was a second copy of it that
+// the main never read (its own state route answers from the envelope's
+// state; tick() and setMode() drop the body), and it doubled the reply to
+// ~10 MB, near the 12 MiB node result limit.
 export const STATE_IN_ENVELOPE = Object.freeze({ stateInEnvelope: true });
 
 export function slimHttpState(raw) {
@@ -341,7 +342,16 @@ export function slimHttpState(raw) {
   return out;
 }
 
-export function createFleetRoute({ supervisor, pendingActions, dataDir, actAnswerMs = CARD_ACT_ANSWER_MS, getSupervisorChatMessages = null, cron = null, runtime = null } = {}) {
+// bodyState: false is the fleet capability's own route (createFleetCapability
+// in remote.js), whose every answer goes to a main over the node link. Its
+// bodies then leave out the copy of the state (state() below gives
+// undefined, which JSON drops). That copy was 3.5-4.5 MB on each owner
+// action, on top of the state the reply's envelope already carries, and no
+// main from v0.0.27 on reads it: request() applies the envelope's state, and
+// it and its callers read only named fields of the body (error, activeWork,
+// result, delivery, question, ...). A main's own route (its apps and web
+// page) keeps them.
+export function createFleetRoute({ supervisor, pendingActions, dataDir, actAnswerMs = CARD_ACT_ANSWER_MS, getSupervisorChatMessages = null, cron = null, runtime = null, bodyState = true } = {}) {
   const resolveCron = () => cron ?? runtime?.cron ?? supervisor?.runtime?.cron ?? null;
   const resolveRuntime = () => runtime ?? supervisor?.runtime ?? null;
   const walkthrough = supervisor ? new SupervisorWalkthrough({ dataDir: dataDir ?? supervisor.dataDir }) : null;
@@ -350,7 +360,9 @@ export function createFleetRoute({ supervisor, pendingActions, dataDir, actAnswe
   const requestsLedger = supervisor?.requestsLedger ?? new RequestsLedgerStore({ dataDir: dataDir ?? supervisor?.dataDir ?? null });
   // Every card carries its `revision`, so a device can say which decision it
   // showed and the hub can tell at send time whether it is still that one.
-  const state = () => slimHttpState(withCardRevisions(supervisor.getState()));
+  const viewState = () => slimHttpState(withCardRevisions(supervisor.getState()));
+  // The state a body carries; viewState() where a route reads it.
+  const state = bodyState === false ? () => undefined : viewState;
 
   function logCardActRejection({ route, cardId, op = null, status, code = null, reason = null, detail = null, actor = null, actorVia = null }) {
     try {
@@ -434,7 +446,7 @@ export function createFleetRoute({ supervisor, pendingActions, dataDir, actAnswe
     }
     // A snoozed question (the owner's Later) is off the list but still open:
     // it can be answered or dismissed by id.
-    const current = state();
+    const current = viewState();
     const open = [...(current.questions ?? []), ...(current.snoozedQuestions ?? [])].find((q) => q?.id === id);
     if (body.dismiss === true) {
       if (!open) return fail(404, "No open question with that id.");
@@ -572,7 +584,7 @@ export function createFleetRoute({ supervisor, pendingActions, dataDir, actAnswe
     }
     if (open.kind === "self-fix" && answer === "Request changes" && typeof body.instructions === "string") {
       const fix = await supervisor.reviseFix(open.meta?.fixId, body.instructions);
-      return fix ? ok({ question: (state().questions ?? []).find((q) => q.id === id) ?? null, fix, delivery: { status: "sent", detail: "Changes sent to fixer." }, state: state() }) : fail(404, "No fix with that id.");
+      return fix ? ok({ question: (viewState().questions ?? []).find((q) => q.id === id) ?? null, fix, delivery: { status: "sent", detail: "Changes sent to fixer." }, state: state() }) : fail(404, "No fix with that id.");
     }
     const result = await supervisor.answerQuestion(id, answer, { ...sendOptions, ...(answer === "Answer question" ? { clarification: body.clarification } : {}) });
     if (!result) return fail(409, "Question already closed.");
@@ -583,7 +595,7 @@ export function createFleetRoute({ supervisor, pendingActions, dataDir, actAnswe
   async function handleSend(id, sendOptions) {
     const result = await supervisor.sendProposed(id, sendOptions);
     if (result) return ok({ action: result.action ?? null, delivery: result.delivery ?? null, state: state() });
-    const known = (state().actions ?? []).some((a) => a?.id === id);
+    const known = (viewState().actions ?? []).some((a) => a?.id === id);
     return known ? fail(409, "Only a proposed action can be sent.") : fail(404, "No action with that id.");
   }
 
@@ -594,7 +606,9 @@ export function createFleetRoute({ supervisor, pendingActions, dataDir, actAnswe
   // the whole state in its envelope and never reads this route's body):
   // GET /fleet/api/state puts its state read there, as getState() returned
   // it, and answers with STATE_IN_ENVELOPE instead of a second copy of it.
-  return async function fleetRoute(method, pathname, url, readBody, { deadlineAt = null, remote = false, actor = null, actorVia = null, keepState = null } = {}) {
+  // stateInEnvelope (any such full reply): POST scan and POST mode, whose
+  // whole body is the state, answer with STATE_IN_ENVELOPE too.
+  return async function fleetRoute(method, pathname, url, readBody, { deadlineAt = null, remote = false, actor = null, actorVia = null, keepState = null, stateInEnvelope = false } = {}) {
     const resolvedActor = typeof actor === "object" && actor !== null
       ? (actor.by || (remote ? "remote-node" : "api-client"))
       : (actor || (remote ? "remote-node" : "api-client"));
@@ -667,12 +681,12 @@ export function createFleetRoute({ supervisor, pendingActions, dataDir, actAnswe
       }
       if (parts.length === 1 && parts[0] === "walkthrough") {
         if (!walkthrough) return fail(503, "Supervisor walkthrough is not available.");
-        if (method === "GET") return ok(walkthrough.read(state()));
+        if (method === "GET") return ok(walkthrough.read(viewState()));
         if (method !== "POST") return fail(405, "Use GET or POST.");
         const body = (await readObject(readBody)) ?? {};
         const operation = typeof body.operation === "string" ? body.operation : body.op;
         const expectedId = body.expectedId;
-        try { return ok(walkthrough.mutate(operation, expectedId, state())); }
+        try { return ok(walkthrough.mutate(operation, expectedId, viewState())); }
         catch (error) {
           if (error instanceof WalkthroughError) return fail(error.status, error.message);
           throw error;
@@ -1780,7 +1794,7 @@ export function createFleetRoute({ supervisor, pendingActions, dataDir, actAnswe
           return fail(400, "idempotencyKey must be 8-160 letters, digits, _ . : or -.");
         }
         const runAct = async () => {
-          const currentState = state();
+          const currentState = viewState();
           if (expected) {
             const stale = staleReason(currentState, cardId, expected, { op, value });
             if (stale) {
@@ -1937,7 +1951,7 @@ export function createFleetRoute({ supervisor, pendingActions, dataDir, actAnswe
           keepState.state = supervisor.getState();
           return ok(STATE_IN_ENVELOPE);
         }
-        return ok(state());
+        return ok(viewState());
       }
       if (parts.length === 1 && parts[0] === "reconcile") {
         if (method !== "POST") return fail(405, "Use POST.");
@@ -1967,7 +1981,7 @@ export function createFleetRoute({ supervisor, pendingActions, dataDir, actAnswe
         } catch {
           return fail(500, "Scan failed.", { state: state() });
         }
-        return ok(state());
+        return ok(stateInEnvelope ? STATE_IN_ENVELOPE : viewState());
       }
       if (parts.length === 1 && parts[0] === "mode") {
         if (method !== "POST") return fail(405, "Use POST.");
@@ -1977,11 +1991,11 @@ export function createFleetRoute({ supervisor, pendingActions, dataDir, actAnswe
         const syncAutoApprove = body?.syncAutoApprove !== false;
         try {
           const applied = await supervisor.setMode(mode, { syncAutoApprove });
-          if (applied !== mode || state().mode !== mode) return fail(503, "The fleet computer did not confirm the requested mode. Refresh and retry.", { state: state() });
+          if (applied !== mode || viewState().mode !== mode) return fail(503, "The fleet computer did not confirm the requested mode. Refresh and retry.", { state: state() });
         } catch {
           return fail(503, "Supervisor mode could not be confirmed and saved on the fleet computer. Check its connection and available disk space, then retry.", { state: state() });
         }
-        return ok(state());
+        return ok(stateInEnvelope ? STATE_IN_ENVELOPE : viewState());
       }
       if ((parts.length === 2 || (parts.length === 3 && parts[2] === "answer")) && parts[0] === "questions") {
         if (method !== "POST") return fail(405, "Use POST.");
