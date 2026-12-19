@@ -2603,8 +2603,9 @@ struct SupervisorView: View {
 
     // MARK: - Loading and Mutations
 
-    private func accept(_ sequence: Int, _ fresh: FleetState) {
-        guard sequence >= applied else { return }
+    @discardableResult
+    private func accept(_ sequence: Int, _ fresh: FleetState) -> Bool {
+        guard sequence >= applied else { return false }
         applied = sequence
         let previousDeck = displayedCards.map(\.id)
         let filtered = model.acceptFleetState(fresh)
@@ -2616,6 +2617,7 @@ struct SupervisorView: View {
         reconcileFocus(previousIDs: previousDeck)
         applyRequestedFocus(model.requestedFocusCardID)
         applyRequestedContextOpen(cardID: model.requestedOpenContextCardID, threadKey: model.requestedOpenThreadKey)
+        return true
     }
 
     private func applyRequestedFocus(_ cardID: String?) {
@@ -2706,13 +2708,13 @@ struct SupervisorView: View {
         async let freshEffort: Void = model.refreshSupervisorReasoningEffort()
         do {
             let fresh = try await model.client.fleetState()
-            accept(sequence, fresh)
-            // A successful state read is proof that the previous transient
-            // error/banner is no longer current. Otherwise an old refusal or
-            // offline note remains in activeBanners and appears as "N more"
-            // beside the now-fresh state.
-            statusNote = nil
-            showsAllBanners = false
+            if accept(sequence, fresh) {
+                // A successful, current state read is proof that the previous
+                // transient error/banner is no longer current. An older
+                // response discarded by accept must not erase a newer refusal.
+                statusNote = nil
+                showsAllBanners = false
+            }
         } catch let error as DaemonError {
             reject(sequence, error)
         } catch {

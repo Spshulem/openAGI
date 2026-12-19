@@ -88,6 +88,8 @@ test("read-only audit branches do not create approval cards on a confirm turn", 
   h.registry.register({
     name: "fleet_session_lifecycle",
     needsConfirmation: true,
+    sideEffects: false,
+    sideEffectsFor: (args) => args?.action === "tag",
     confirmationRequired: (args) => args?.action === "tag",
     scrutinyConfirmationRequired: (args) => args?.action === "tag",
     handler: async () => { reads += 1; return { sessions: [] }; }
@@ -100,6 +102,12 @@ test("read-only audit branches do not create approval cards on a confirm turn", 
   assert.deepEqual(result.result, { sessions: [] });
   assert.equal(reads, 1);
   assert.equal(h.store.list({ status: "pending" }).length, 0);
+  const blockedMutation = await h.registry.invoke("fleet_session_lifecycle", { action: "tag" }, {
+    sessionId: "devices:supervisor:main",
+    __scrutinyPolicy: "read-only"
+  });
+  assert.equal(blockedMutation.ok, false);
+  assert.match(blockedMutation.error, /read-only tools only/i);
 });
 
 test("phone forwarding instructions run after a thread read without redundant codes; unrelated reads still wait", async t => {
