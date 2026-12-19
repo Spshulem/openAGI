@@ -58,8 +58,8 @@ jobs:
             -archivePath "$RUNNER_TEMP/OpenAGI.xcarchive" \
             CURRENT_PROJECT_VERSION="$BUILD_NUM" \
             DEVELOPMENT_TEAM=38HE3W7T5K \
-            OPENAGI_BUNDLE_ID=com.spencershulem.openagi \
-            OPENAGI_APP_GROUP=group.com.spencershulem.openagi \
+            OPENAGI_BUNDLE_ID=llc.contextlimit.openagi \
+            OPENAGI_APP_GROUP=group.llc.contextlimit.openagi \
             CODE_SIGNING_ALLOWED=NO
           APP="$RUNNER_TEMP/OpenAGI.xcarchive/Products/Applications/OpenAGI.app"
           test -f "$APP/Frameworks/NodeMobile.framework/NodeMobile"

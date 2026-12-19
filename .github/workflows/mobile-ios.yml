@@ -200,7 +200,7 @@ jobs:
             CODE_SIGN_IDENTITY=- \
             CODE_SIGNING_ALLOWED=YES
           if [ "$UI_SUITES" = "true" ]; then
-            xcrun simctl terminate "$simulator_id" com.spencershulem.openagi >/dev/null 2>&1 || true
+            xcrun simctl terminate "$simulator_id" llc.contextlimit.openagi >/dev/null 2>&1 || true
             sleep 2
             xcodebuild test \
               -project OpenAGI.xcodeproj \
