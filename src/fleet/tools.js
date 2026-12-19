@@ -2345,6 +2345,10 @@ export function registerFleetTools(registry, supervisor, options = {}) {
       name: "fleet_requests",
       source: SOURCE,
       needsConfirmation: true,
+      // Listing the ledger is an unmutating read. Keep the same public tool
+      // for compatibility, but gate only the update branch below.
+      sideEffects: false,
+      confirmationRequired: (args) => args?.action === "update",
       supervisorAutoApprove: true,
       untrustedOutput: true,
       description:

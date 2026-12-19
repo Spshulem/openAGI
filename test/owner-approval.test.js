@@ -9,7 +9,7 @@ import os from "node:os";
 import path from "node:path";
 import { ToolRegistry } from "../src/tool-registry.js";
 import { PendingActionStore } from "../src/pending-actions.js";
-import { isOwnerPrincipal, ownerPrincipal } from "../src/owner-authority.js";
+import { isOwnerPrincipal, matchConfirmation, ownerPrincipal } from "../src/owner-authority.js";
 
 function harness(t) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "openagi-owner-approval-"));
@@ -47,6 +47,11 @@ function harness(t) {
 }
 
 const announced = (emitted) => emitted.filter((event) => event.name === "pending-action");
+
+test("contextual spoken approvals accept a natural action word and a numbered code", () => {
+  assert.deepEqual(matchConfirmation("yes ask"), { decision: "approve", code: null });
+  assert.deepEqual(matchConfirmation("yes 30"), { decision: "approve", code: "30" });
+});
 
 test("phone forwarding instructions run after a thread read without redundant codes; unrelated reads still wait", async t => {
   const h = harness(t);

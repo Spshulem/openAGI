@@ -61,6 +61,10 @@ final class SupervisorFormatTests: XCTestCase {
         XCTAssertTrue(warning.hasPrefix("2 sources are not live."))
         XCTAssertTrue(warning.contains("GitHub API quota"))
         XCTAssertTrue(warning.contains("model budget"))
+        let duplicateHost = try JSONDecoder().decode(FleetState.self, from: Data(#"{"freshness":{"banner":{"headline":"2 sources are not live.","lines":["Paseo host srv_1 offline: last good check 12:00 UTC.","Paseo host srv_1 offline: last good check 12:01 UTC."],"reasons":["host-offline"]}}}"#.utf8))
+        let duplicateWarning = try XCTUnwrap(SupervisorFormat.warning(duplicateHost))
+        XCTAssertEqual(duplicateWarning.components(separatedBy: "Paseo host srv_1").count - 1, 1,
+                       "one stale source identity should render one line")
         var failed = state
         failed.lastError = .string("boom")
         XCTAssertEqual(SupervisorFormat.warning(failed), "Last scan failed: boom")

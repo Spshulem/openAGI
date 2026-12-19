@@ -1692,6 +1692,14 @@ export async function resolvePaseoAgentConfig(api, cwd, {
     }
   }
 
+  // A requested model also names its provider family. Keep that family first
+  // while resolving against the live catalog, so an unavailable Claude alias
+  // cannot silently fall through to the preferred Codex entry.
+  const modelFamily = modelQuery && /claude|opus|sonnet|haiku/i.test(modelQuery) ? "claude"
+    : modelQuery && /gpt|sol|astra|codex/i.test(modelQuery) ? "codex"
+      : modelQuery && /gemini/i.test(modelQuery) ? "antigravity" : null;
+  const selectionFamily = explicitFamily ?? modelFamily;
+
   let snap = null;
   if (typeof api?.providers?.waitForReady === "function") {
     try { snap = await api.providers.waitForReady({ cwd, timeoutMs: 8000 }); } catch { snap = null; }
@@ -1705,10 +1713,10 @@ export async function resolvePaseoAgentConfig(api, cwd, {
     const providerRank = rankProvidersForSelection(preferences, { unavailable: exhaustedProviders });
     const primaryDefault = providerRank[0] ?? "claude";
     const secondaryDefault = providerRank[1] ?? (primaryDefault === "claude" ? "codex" : "claude");
-    const orderedEntries = explicitFamily
+    const orderedEntries = selectionFamily
       ? [
-          ...entries.filter((e) => String(e.provider ?? "").toLowerCase() === explicitFamily),
-          ...entries.filter((e) => String(e.provider ?? "").toLowerCase() !== explicitFamily)
+          ...entries.filter((e) => String(e.provider ?? "").toLowerCase() === selectionFamily),
+          ...entries.filter((e) => String(e.provider ?? "").toLowerCase() !== selectionFamily)
         ]
       : [
           ...entries.filter((e) => String(e.provider ?? "").toLowerCase() === primaryDefault),
@@ -1716,6 +1724,7 @@ export async function resolvePaseoAgentConfig(api, cwd, {
           ...entries.filter((e) => ![primaryDefault, secondaryDefault].includes(String(e.provider ?? "").toLowerCase()))
         ];
 
+    let matchedModel = null;
     if (modelQuery) {
       const qLower = modelQuery.toLowerCase();
       const qTokens = tokenizeMatchQuery(modelQuery);
@@ -1749,6 +1758,7 @@ export async function resolvePaseoAgentConfig(api, cwd, {
         if (bestScore >= 100) break;
       }
 
+      matchedModel = bestMatch;
       if (bestMatch) {
         const thinkingOptionId = matchThinkingOptionId(bestMatch.model, effectiveEffort);
         const resolvedModeId = resolveDefaultPaseoModeId(bestMatch.entry, {
@@ -1764,8 +1774,8 @@ export async function resolvePaseoAgentConfig(api, cwd, {
       }
     }
 
-    const picked = (explicitFamily
-      ? entries.find((e) => String(e.provider ?? "").toLowerCase() === explicitFamily)
+    const picked = (selectionFamily
+      ? entries.find((e) => String(e.provider ?? "").toLowerCase() === selectionFamily)
       : null)
       ?? orderedEntries[0];
     const pickedProviderLower = String(picked?.provider ?? "").toLowerCase();
@@ -1796,8 +1806,13 @@ export async function resolvePaseoAgentConfig(api, cwd, {
       usageCounts,
       preferredModelId: smartPreferred ?? prefDefaultModels?.[pickedProviderLower] ?? null
     });
-    if (picked?.provider && (modelQuery || pickedModel?.id)) {
-      const chosenModelId = modelQuery || pickedModel.id;
+    const catalogHasModels = entries.some((entry) => Array.isArray(entry?.models) && entry.models.length > 0);
+    if (picked?.provider && (pickedModel?.id || (modelQuery && !catalogHasModels))) {
+      // If the live provider catalog answered, an explicit but unsupported
+      // alias is replaced by the best supported model on that provider.
+      const chosenModelId = matchedModel?.entry === picked && modelQuery
+        ? modelQuery
+        : (pickedModel?.id ?? modelQuery);
       const thinkingOptionId = matchThinkingOptionId(pickedModel, effectiveEffort);
       const resolvedModeId = resolveDefaultPaseoModeId(picked, {
         permissionMode: prefPermissionMode,
@@ -1816,13 +1831,13 @@ export async function resolvePaseoAgentConfig(api, cwd, {
   // requested model names, then the configured default provider, so a
   // Claude model is never paired with Codex (or an Antigravity default lost).
   const BUILTIN_DEFAULT_MODELS = priorityModelMap(null);
-  const modelFamily = !modelQuery ? null
+  const fallbackModelFamily = !modelQuery ? null
     : /claude|opus|sonnet|haiku/i.test(modelQuery) ? "claude"
       : /gpt|sol|astra|codex/i.test(modelQuery) ? "codex"
         : /gemini/i.test(modelQuery) ? (["gemini", "antigravity"].includes(prefDefaultProvider) ? prefDefaultProvider : "antigravity")
           : null;
   const fallbackFamily = explicitFamily
-    || modelFamily
+    || fallbackModelFamily
     || (KNOWN_PROVIDERS.has(prefDefaultProvider) ? prefDefaultProvider : "claude");
   const smartFallbackRoutine = !modelQuery
     && preferences?.smartModelRouting === true

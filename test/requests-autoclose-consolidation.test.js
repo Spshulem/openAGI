@@ -9,6 +9,7 @@ import { FleetSupervisor } from "../src/fleet/supervisor.js";
 import { createFleetRoute } from "../src/fleet/routes.js";
 import { registerFleetTools } from "../src/fleet/tools.js";
 import { ToolRegistry } from "../src/tool-registry.js";
+import { PendingActionStore } from "../src/pending-actions.js";
 
 test("Project inference uses organization.projectAliases + matchers + aliases without multi-project digest hijacking, and infers clean themes", () => {
   const now = Date.parse("2026-12-10T12:00:00.000Z");
@@ -425,16 +426,21 @@ test("Routes share supervisor.requestsLedger, find owners of completed work, emi
 
   // Register unified Supervisor tool: fleet_requests (list + update within 128-tool cap)
   const registry = new ToolRegistry();
+  registry.bindPendingActions(new PendingActionStore({ dir: path.join(dir, "pending") }));
   registerFleetTools(registry, sup);
 
   const reqTool = registry.get("fleet_requests");
   assert.ok(reqTool);
   assert.equal(reqTool.needsConfirmation, true);
+  assert.equal(reqTool.sideEffects, false);
+  assert.equal(reqTool.confirmationRequired({ action: "list" }), false);
+  assert.equal(reqTool.confirmationRequired({ action: "update" }), true);
   assert.equal(reqTool.supervisorAutoApprove, true);
 
   // fleet_requests filters by status=open (should only show openAGI since Brex was marked done)
   const listOpen = await registry.invoke("fleet_requests", { action: "list", status: "open" });
   assert.equal(listOpen.ok, true);
+  assert.equal(registry.pendingActions.list({ status: "pending" }).length, 0, "read-only listing creates no approval card");
   assert.equal(listOpen.result.items.length, 1);
   assert.equal(listOpen.result.items[0].project, "openAGI");
 

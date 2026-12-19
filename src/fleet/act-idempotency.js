@@ -83,13 +83,16 @@ export function cardRevision(card, question = null) {
     ...(permId
       ? ["prompt", String(permId)]
       : [question?.askedHead ?? null, card.prRef ?? null, card.headSha ?? null]),
-    Array.isArray(card.options) ? card.options.map(String) : [],
+    // Option order is presentation state. Recommendation highlighting and
+    // client refreshes may move the same choices without changing the
+    // decision the owner is approving.
+    Array.isArray(card.options) ? card.options.map(String).sort() : [],
     action(card.primaryAction),
     action(card.secondaryAction),
     // Each question's id, wording and choices; never its answer state.
     Array.isArray(card.questionItems)
       ? card.questionItems.map((it) => [String(it?.itemId ?? it?.id ?? ""), String(it?.question ?? ""),
-        Array.isArray(it?.choices) ? it.choices.map(String) : []])
+        Array.isArray(it?.choices) ? it.choices.map(String).sort() : []])
       : []
   ]).slice(0, 16);
 }

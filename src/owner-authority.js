@@ -571,7 +571,11 @@ const YES_PHRASES = [
 const NO_PHRASES = [
   "do not allow", "don't allow", "dont allow", "do not", "don't", "dont", "no", "nope", "cancel", "deny", "denied", "reject", "stop"
 ].map((phrase) => phrase.split(" "));
-const FILLER = new Set(["please", "it", "that", "this", "for", "me", "now", "then", "and", "just", "the", "one", "code", "number"]);
+// A short contextual reply can contain the action word it is agreeing to:
+// "yes ask" answers a card that proposes asking another session.  It is still
+// only accepted by confirmSpoken when exactly one pending card belongs to this
+// chat, so the word never authorizes an unrelated action by itself.
+const FILLER = new Set(["please", "it", "that", "this", "for", "me", "now", "then", "and", "just", "the", "one", "code", "number", "ask"]);
 
 function consume(words, index, phrases) {
   for (const phrase of phrases) {
