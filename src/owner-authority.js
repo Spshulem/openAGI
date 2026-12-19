@@ -295,7 +295,7 @@ export function intentCovers(intent, toolName) {
 const SUPERVISOR_DIRECTIVE_RE = new RegExp(
   `${LEAD}(?:` + [
     String.raw`(?:ask|tell|have|get|make|let)\s+(?!(?:me|us|you|yourself|if|whether|what|how|why|when|where|which|who)\b)\S`,
-    String.raw`(?:send|attach|forward|pass(?:\s+along)?|route|ping|nudge|message|reply|respond|answer)\b(?!\s+(?:me|us)\b)`,
+    String.raw`(?:send|attach|forward|pass(?:\s+along)?|route|dispatch|ping|nudge|message|reply|respond|answer)\b(?!\s+(?:me|us)\b)`,
     String.raw`(?:run|execute|diagnose|co+rdinate|cordinate|sync|orchestrate|work\s+(?:on|through)|fix|repair|patch|build|implement|debug|refactor|rebase|ship|merge|admin[- ]?merge|deploy|start|create|spin\s+up|launch|kick\s+off|approve|keep\s+approving|allow|confirm|defer|dismiss|clear|clean\s+up|triage|archive|resolve|recheck|check\s+on|audit|skip|veto|retry|try\s+again|stop|mute|unmute|pause|unpause|snooze|remove|drop|close\s+(?:out|stale|finished|completed|those|these|them|it)|take\s+[\w\s-]{1,40}?\s+off|mark\s+[\w\s-]{1,40}?\s+(?:done|complete|finished)|change|update|set|switch|make\s+sure|follow\s+up|push\s+[\w\s-]{1,40}?\s+(?:through|forward)|finish|submit|resubmit|re-submit|save|remember|resume|verify|publish|release|unblock|handle|take\s+care\s+of)\b`,
     String.raw`(?:do\s+(?:what|whatever|everything|all|as\s+much\s+as)\s+you\s+can)\b`,
     String.raw`(?:across\s+the\s+finish\s+line)\b`,
@@ -571,7 +571,11 @@ const YES_PHRASES = [
 const NO_PHRASES = [
   "do not allow", "don't allow", "dont allow", "do not", "don't", "dont", "no", "nope", "cancel", "deny", "denied", "reject", "stop"
 ].map((phrase) => phrase.split(" "));
-const FILLER = new Set(["please", "it", "that", "this", "for", "me", "now", "then", "and", "just", "the", "one", "code", "number"]);
+// A short contextual reply can contain the action word it is agreeing to:
+// "yes ask" answers a card that proposes asking another session.  It is still
+// only accepted by confirmSpoken when exactly one pending card belongs to this
+// chat, so the word never authorizes an unrelated action by itself.
+const FILLER = new Set(["please", "it", "that", "this", "for", "me", "now", "then", "and", "just", "the", "one", "code", "number", "ask"]);
 
 function consume(words, index, phrases) {
   for (const phrase of phrases) {

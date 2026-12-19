@@ -165,7 +165,17 @@ enum SupervisorFormat {
     static func warning(_ state: FleetState) -> String? {
         if let error = state.lastErrorText { return "Last scan failed: \(error)" }
         if let banner = state.freshness?.banner {
-            let nonWorkbenchLines = banner.lines.filter { !$0.lowercased().contains("workbench") }
+            var seenSources = Set<String>()
+            let nonWorkbenchLines = banner.lines
+                .filter { !$0.lowercased().contains("workbench") }
+                .filter { line in
+                    // Older hubs could repeat one host/source with different
+                    // detail text. The source name before the first colon is
+                    // the stable identity; show one current line per source.
+                    let key = line.split(separator: ":", maxSplits: 1, omittingEmptySubsequences: false)
+                        .first.map(String.init) ?? line
+                    return seenSources.insert(key).inserted
+                }
             if !banner.lines.isEmpty && nonWorkbenchLines.isEmpty {
                 // Banner was solely about optional workbench — stay silent.
             } else if banner.lines.isEmpty && banner.headline.lowercased().contains("workbench") {

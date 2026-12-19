@@ -86,6 +86,9 @@ test("every card in state carries a revision, and it ignores wording-only refres
   assert.match(merge.revision, /^[0-9a-f]{16}$/);
   const reworded = { ...h.state.cards[0], headline: "Merge PR #12 now?", decisionHeadline: "Merge it?" };
   assert.equal(cardRevision(reworded, h.state.questions[0]), merge.revision);
+  const reorderedOptions = { ...h.state.cards[0], options: ["Hold", "Merge"] };
+  assert.equal(cardRevision(reorderedOptions, h.state.questions[0]), merge.revision,
+    "reordering the same choices for recommendation highlighting is presentation-only");
   assert.notEqual(cardRevision({ ...h.state.cards[0], headSha: "fff0000aaa" }, h.state.questions[0]), merge.revision, "a new PR head is a new decision");
   assert.equal(cardRevision(h.state.cards[0], { ...h.state.questions[0], lastAskedAt: iso(1), scanAskedAt: iso(1) }), merge.revision,
     "a routine rescan of the same ask is the same decision");

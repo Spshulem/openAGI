@@ -100,6 +100,23 @@ test("one order everywhere: proxy-health, paseo failover and new-chat resolution
   assert.equal(cfg2.provider, "codex/gpt-6.3-astra");
   assert.equal(pickPriorityEntry(dflt, { unavailable: ["codex", "claude", "antigravity"] }).provider, "codex");
 
+  // A live Claude catalog may no longer advertise the configured Opus alias.
+  // An explicit request for that alias must resolve to the provider's
+  // supported model instead of sending a known-bad route.
+  const claudeCatalogApi = {
+    providers: {
+      waitForReady: async () => ({ entries: [{ provider: "claude", status: "ready", models: [{ id: "claude-sonnet-5-5" }] }] })
+    },
+    agents: { list: async () => ({ entries: [] }) }
+  };
+  const supported = await resolvePaseoAgentConfig(claudeCatalogApi, "/tmp", {
+    provider: "claude",
+    model: "claude-opus-5-5",
+    preferences: dflt,
+    prompt: "x"
+  });
+  assert.equal(supported.provider, "claude/claude-sonnet-5-5");
+
   // Paseo failover from codex: alternates ordered by priority (claude before antigravity).
   const agent = { id: "ag1", status: "error", cwd: "/tmp/w", title: "t", provider: "codex", model: "gpt-6.3-astra", labels: {} };
   const created = [];

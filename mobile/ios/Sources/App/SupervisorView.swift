@@ -2707,6 +2707,12 @@ struct SupervisorView: View {
         do {
             let fresh = try await model.client.fleetState()
             accept(sequence, fresh)
+            // A successful state read is proof that the previous transient
+            // error/banner is no longer current. Otherwise an old refusal or
+            // offline note remains in activeBanners and appears as "N more"
+            // beside the now-fresh state.
+            statusNote = nil
+            showsAllBanners = false
         } catch let error as DaemonError {
             reject(sequence, error)
         } catch {

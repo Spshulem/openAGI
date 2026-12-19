@@ -838,19 +838,24 @@ test('a fleet computer that answered with its own error is not reported as offli
   assert.equal(attempt.path, '/fleet/api/repo-status');
 });
 
-test('an image send over the link limit fails once with what to do, never retried as an outage', async t => {
-  const { remote, runtime, calls } = sendFixture(t);
-  runtime.nodeCapabilities.dispatch = async () => { calls.push('POST /fleet/api/send'); throw new Error('node control command exceeded the transport limit'); };
-  const images = [{ mediaType: 'image/png', data: 'A'.repeat(400 * 1024) }];
-  await assert.rejects(remote.sendOwnerMessage('paseo:s.ios', 'Layout report tw_6940c997df8ef084', { images }), (error) => {
-    assert.match(error.message, /over the 256 KB limit/);
-    assert.match(error.message, /about 400 KB/);
-    assert.match(error.message, /forwardImages: false/);
-    assert.doesNotMatch(error.message, /Retry when it is online/);
-    assert.equal(error.retryable, false);
-    return true;
+test('an image send over the link limit becomes a bounded handoff-file send', async t => {
+  const { remote, route, calls } = sendFixture(t);
+  const images = [{ name: 'layout.png', mimeType: 'image/png', data: 'A'.repeat(400 * 1024) }];
+  route({
+    'POST /fleet/api/handoff-files': (payload) => ({ status: 200, body: {
+      file: { status: 'complete', id: payload.body.sha256, name: payload.body.name, size: payload.body.size }
+    } }),
+    'POST /fleet/api/send': (payload) => ({ status: 200, body: {
+      delivery: { status: 'sent', route: 'paseo-send', detail: 'Paseo message with one handoff file' },
+      receivedFiles: payload.body.files?.length ?? 0,
+      receivedImages: payload.body.images?.length ?? 0
+    } })
   });
-  assert.equal(calls.length, 1, 'a request that cannot fit is never sent again');
+  const result = await remote.sendOwnerMessage('paseo:s.ios', 'Layout report tw_6940c997df8ef084', { images });
+  assert.equal(result.delivery.status, 'sent');
+  assert.equal(result.receivedFiles, 1);
+  assert.equal(result.receivedImages, 0);
+  assert.deepEqual(calls, ['POST /fleet/api/handoff-files', 'POST /fleet/api/send']);
   assert.doesNotMatch(String(remote.getState().lastError), /unavailable/);
 });
 
@@ -927,7 +932,14 @@ test('failed attempts are kept across a restart without the message text', async
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'fleet-remote-attempts-'));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   const { remote, runtime } = sendFixture(t, { dataDir: dir });
-  runtime.nodeCapabilities.dispatch = async () => { throw new Error('node control command exceeded the transport limit'); };
+  runtime.nodeCapabilities.dispatch = async (_node, _cap, _op, payload) => {
+    if (payload.path === '/fleet/api/handoff-files') {
+      return { state: { mode: 'auto', enabled: true, lastError: null, snapshot: { threads: [] }, questions: [], actions: [] }, response: { status: 200, body: {
+        file: { status: 'complete', id: payload.body.sha256, name: payload.body.name, size: payload.body.size }
+      } } };
+    }
+    throw new Error('node control command exceeded the transport limit');
+  };
   await assert.rejects(remote.sendOwnerMessage('paseo:s.ios', 'secret layout notes', { images: [{ data: 'A'.repeat(300 * 1024) }] }));
   const restarted = new RemoteFleetSupervisor({ runtime, nodeId: 'fleet-box', dataDir: dir });
   const [attempt] = restarted.recentAttempts();
