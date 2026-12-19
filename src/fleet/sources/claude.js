@@ -24,6 +24,7 @@ const STOP_TOOLS = new Set(["TaskStop", "KillShell", "KillBash"]);
 // log or checking state does not.
 const AGENT_LAUNCH_TOOLS = new Set(["Workflow", "Agent", "Task"]);
 const PR_URL = /github\.com\/([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)\/pull\/(\d+)/;
+const PASEO_OWNED_PROMPT_RE = /^\[OpenAGI supervisor\]\s+(?:Continuing sleeping session|Automatic provider failover)\b/i;
 // A transcript's opening prompt is read from its first bytes once the tail
 // no longer holds it, and kept per session: it never changes.
 const FIRST_PROMPT_BYTES = 256 * 1024;
@@ -181,7 +182,7 @@ function prRefFromRow(row) {
 
 function emptySummary() {
   return {
-    cwd: null, branch: null, entrypoint: null, sidechain: false,
+    cwd: null, branch: null, entrypoint: null, sidechain: false, paseoOwned: false,
     customTitle: null, aiTitle: null, agentName: null,
     prRefs: [], textTurns: 0, phase: null, model: null,
     lastAgentText: "", lastAgentAt: null, lastUserText: "", lastUserAt: null, turnStartedAt: null, lastSupervisorAt: null,
@@ -310,10 +311,28 @@ function isTurnRow(row) {
   return row.type === "user" || row.type === "assistant" || (row.type === "system" && row.subtype === "api_error");
 }
 
+function rowIndicatesPaseoOwnership(row) {
+  if (!row || typeof row !== "object") return false;
+  const content = row.message?.content;
+  if (typeof content === "string") {
+    if (content.includes("mcp__paseo") || PASEO_OWNED_PROMPT_RE.test(content.trim())) return true;
+  } else if (Array.isArray(content)) {
+    for (const block of content) {
+      if (!block || typeof block !== "object") continue;
+      if (typeof block.name === "string" && block.name.startsWith("mcp__paseo")) return true;
+      if (typeof block.text === "string" && (block.text.includes("mcp__paseo") || PASEO_OWNED_PROMPT_RE.test(block.text.trim()))) return true;
+    }
+  }
+  const attPrompt = row.attachment?.prompt;
+  if (typeof attPrompt === "string" && (attPrompt.includes("mcp__paseo") || PASEO_OWNED_PROMPT_RE.test(attPrompt.trim()))) return true;
+  return false;
+}
+
 function summarizeTranscript(rows) {
   const summary = emptySummary();
   for (const row of rows) {
     if (!row || typeof row !== "object") continue;
+    if (!summary.paseoOwned && rowIndicatesPaseoOwnership(row)) summary.paseoOwned = true;
     if (isTurnRow(row)) summary.lastTurnAt = laterIso(summary.lastTurnAt, toIso(row.timestamp));
     if (typeof row.cwd === "string" && row.cwd) summary.cwd = row.cwd;
     if (typeof row.gitBranch === "string") summary.branch = row.gitBranch || null;
@@ -456,7 +475,8 @@ function buildThread({ id, file, mtimeMs }, summary, { config, now, peers }) {
         || summary.entrypoint === "sdk-ts",
       peerStatus: peer?.status ?? null,
       waitingFor: peer?.waitingFor ?? null,
-      blockedOnOwner
+      blockedOnOwner,
+      ...(summary.paseoOwned ? { paseoOwned: true } : {})
     }
   };
 }

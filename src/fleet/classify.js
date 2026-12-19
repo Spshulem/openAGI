@@ -444,7 +444,12 @@ export function mergeThreads({ codex = [], claude = [], conductor = [], antigrav
     }
   }
   const legacy = [...codex.filter(Boolean).map(t => ({ ...t })), ...merged, ...loose, ...antigravity.filter(Boolean).map(t => ({ ...t }))];
-  for (const t of legacy) if (migrated.has(t.key) || migrated.has(`claude:${t.claudeSessionId}`)) t.excluded = "paseo-migrated";
+  const hasPaseo = paseo.length > 0;
+  for (const t of legacy) {
+    if (migrated.has(t.key) || migrated.has(`claude:${t.claudeSessionId}`) || (hasPaseo && t.kind === "claude" && t.meta?.paseoOwned === true)) {
+      t.excluded = "paseo-migrated";
+    }
+  }
   return [...legacy, ...paseo, ...workbench.filter(Boolean), ...codingThreads];
 }
 

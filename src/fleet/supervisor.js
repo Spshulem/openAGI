@@ -18033,6 +18033,17 @@ Command preview: ${card.command ?? "(not supplied)"}`,
     if (this.mode === "auto" && asks.length > 0) {
       this._deliveryAutoRecoverCooldown ??= new Map();
       const recoveredDeliverIndexes = new Set();
+      const OWNER_DECISION_KINDS = new Set(["agent-ask", "agent-card", "work-blocker", "ready"]);
+      const openOwnerAskThreadKeys = new Set();
+      for (const q of store.openQuestions()) {
+        if (OWNER_DECISION_KINDS.has(q?.kind) && q.needsYou !== false) {
+          if (q.threadKey) openOwnerAskThreadKeys.add(q.threadKey);
+          for (const tk of (q.threadKeys ?? [])) if (tk) openOwnerAskThreadKeys.add(tk);
+        }
+      }
+      for (const a of asks) {
+        if (OWNER_DECISION_KINDS.has(a?.question?.kind) && a.threadKey) openOwnerAskThreadKeys.add(a.threadKey);
+      }
       for (let i = 0; i < asks.length; i += 1) {
         if (sends >= config.limits.maxSendsPerTick) break;
         const ask = asks[i];
@@ -18040,6 +18051,12 @@ Command preview: ${card.command ?? "(not supplied)"}`,
         const targetThread = byKey.get(ask.threadKey) ?? null;
         if (!targetThread || targetThread.excluded || targetThread.archived || targetThread.watchOnly) continue;
         if (store.mutedUntil(targetThread.key)) continue;
+        // Never stack a duplicate "delivery blocked" card on top of a live owner decision card.
+        if (openOwnerAskThreadKeys.has(targetThread.key)) {
+          store.ackUndelivered(targetThread.key);
+          recoveredDeliverIndexes.add(i);
+          continue;
+        }
         if (!allowsAutonomousPaseoAction(targetThread, config, this.runtime)) continue;
         const failureKind = ask.question.meta?.deliveryFailureKind
           || classifyDeliveryFailure(ask.reason ?? ask.question.body ?? "", targetThread);
@@ -18079,13 +18096,22 @@ Command preview: ${card.command ?? "(not supplied)"}`,
           }
         } else if (failureKind === "dead_or_disconnected_session" && targetThread.kind === "paseo") {
           const itemPr = targetThread.prRefs?.[0] ? (prs.get(targetThread.prRefs[0]) ?? null) : null;
-          if (itemPr && SETTLED_PR_STATES.has(itemPr.state)) continue;
+          if (itemPr && SETTLED_PR_STATES.has(itemPr.state)) {
+            const postMergeGoal = this.activeWork?.findActiveGoalForThread?.(targetThread.key, itemPr.ref) ?? null;
+            const hasUnfinishedGoal = Boolean(postMergeGoal && postMergeGoal.state !== "done" && !postMergeGoal.outcomeVerified && postMergeGoal.state !== "paused");
+            if (!hasUnfinishedGoal) {
+              store.ackUndelivered(targetThread.key);
+              recoveredDeliverIndexes.add(i);
+              continue;
+            }
+          }
           const chainInfo = store.failoverChainInfo?.(targetThread.key) ?? { recentHops: 0 };
           const cdKey = `deliver-dead:${targetThread.key}`;
           if (chainInfo.recentHops < 2 && (this._deliveryAutoRecoverCooldown.get(cdKey) ?? 0) <= started) {
             this._deliveryAutoRecoverCooldown.set(cdKey, started + 30 * MIN);
             const switched = await this.switchPaseoProvider(targetThread.key, {
-              reason: `Disconnected Paseo session (${ask.reason ?? "dead session"})`
+              reason: `Disconnected Paseo session (${ask.reason ?? "dead session"})`,
+              respawnSleeping: true
             }).catch(() => null);
             if (switched?.ok) {
               store.ackUndelivered(targetThread.key);

@@ -1197,10 +1197,20 @@ function buildRecommendation(question, row, prRef, prefs, prMeta = null, thread 
       return `Recommend: "${primaryLabel}" once you've verified ${targetRef} for ${targetEnv}${altLabel ? `, or "${altLabel}" to inspect first` : ""}.`;
     }
     if (question?.kind === "stuck" || question?.kind === "deliver") {
-      const why = concreteBlockerSnippet
-        ? `to clear "${concreteBlockerSnippet}"`
+      const cleanedBlocker = concreteBlockerSnippet && !/^PR\s+(?:merged|closed)$/i.test(concreteBlockerSnippet.trim())
+        ? concreteBlockerSnippet
+        : null;
+      const why = cleanedBlocker
+        ? `to clear "${cleanedBlocker}"`
         : "to resume work after unblocking the session";
-      return `Recommend: "${primaryLabel}" ${why}${altLabel ? `, or "${altLabel}" to halt this session` : ""}.`;
+      const altClause = !altLabel
+        ? ""
+        : /\b(?:skip|stop|halt|dismiss|later|cancel)\b/i.test(altLabel)
+          ? `, or "${altLabel}" to halt this session`
+          : /\bretry\b/i.test(altLabel)
+            ? `, or "${altLabel}" to retry on the current session`
+            : `, or "${altLabel}" as an alternative`;
+      return `Recommend: "${primaryLabel}" ${why}${altClause}.`;
     }
     if (concreteBlockerSnippet) {
       return `Recommend: "${primaryLabel}" to resolve ${concreteBlockerSnippet}${altLabel ? `, or choose "${altLabel}" to hold` : ""}.`;

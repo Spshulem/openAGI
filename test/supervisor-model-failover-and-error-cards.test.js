@@ -410,3 +410,25 @@ test("buildSupervisorCard never recommends 'Got it' with generic caveats boilerp
   assert.doesNotMatch(card.recommendation ?? "", /Got it.*caveats above look right/i);
   assert.match(card.recommendation ?? "", /unrecovered error|switch provider|recovery/i);
 });
+
+test("buildSupervisorCard deliver recommendation does not label Retry as halting or cite PR merged", () => {
+  const card = buildSupervisorCard(
+    {
+      id: "fq_deliv_1",
+      kind: "deliver",
+      status: "open",
+      threadKey: "paseo:srv_local.ag_1",
+      title: "1 thread blocked (1 disconnected session)",
+      body: "Root causes: buildbetter #12342 [disconnected session: blocked.].",
+      options: ["Switch model & retry", "Retry", "Skip"],
+      createdAt: "2026-12-19T02:16:14.530Z"
+    },
+    {
+      prefs: defaultPreferences(),
+      rowsByKey: new Map([["paseo:srv_local.ag_1", { key: "paseo:srv_local.ag_1", reason: "PR merged" }]])
+    }
+  );
+  assert.doesNotMatch(card.recommendation ?? "", /"Retry" to halt this session/i);
+  assert.doesNotMatch(card.recommendation ?? "", /to clear "PR merged"/i);
+  assert.match(card.recommendation ?? "", /"Retry" to retry on the current session/i);
+});
