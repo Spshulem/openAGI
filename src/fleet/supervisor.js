@@ -4764,7 +4764,8 @@ Command preview: ${card.command ?? "(not supplied)"}`,
       .sort(([, a], [, b]) => String(b.verifiedAt).localeCompare(String(a.verifiedAt)))
       .slice(0, 100)), {});
     const createdSessions = part("created-sessions", () => store.createdSessions?.() ?? {}, {});
-    const full = { ...baseState, ...deck, freshness, usage, terminalPrs, createdSessions, lastOwnerAckAt: store.lastOwnerAckAt(), watchdog, precedentsSummary, goalContractsSummary, handoffs,
+    const pendingChatNotices = part("pending-chat-notices", () => store.pendingChatNotices?.() ?? [], []);
+    const full = { ...baseState, ...deck, freshness, usage, terminalPrs, createdSessions, pendingChatNotices, lastOwnerAckAt: store.lastOwnerAckAt(), watchdog, precedentsSummary, goalContractsSummary, handoffs,
       ...(degraded.length ? { degraded: degraded.slice(0, 20) } : {}) };
     return part("merge-attempts", () => this.withMergeAttempts(full), full);
   }
@@ -9082,6 +9083,7 @@ Command preview: ${card.command ?? "(not supplied)"}`,
     }
     const nodeConfig = this.dataDir ? readNodeConfig(this.dataDir) : null;
     const remoteRequired = Boolean(nodeConfig?.remote && nodeConfig?.ownerProxyToken);
+    const workerOnlyPaired = Boolean(nodeConfig?.remote && !nodeConfig?.ownerProxyToken && (nodeConfig?.workerOnly === true || nodeConfig?.nodeToken));
     const sessionStore = this.runtime?.agentHost?.store;
 
     const nowIso = new Date(nowMs).toISOString();
@@ -9141,6 +9143,27 @@ Command preview: ${card.command ?? "(not supplied)"}`,
         ...(proactive ? { proactive: true, proactiveMeta } : {})
       };
     };
+    if (workerOnlyPaired) {
+      const noticeId = stableMsgId || `msg_ftw_${shortHash(`${dedupeKey || cleanContent}:${nowMs}`)}`;
+      this.store.enqueuePendingChatNotice({
+        id: noticeId,
+        text: cleanContent,
+        at: nowIso,
+        kind: metadata?.kind ?? "proactive_supervisor",
+        dedupeKey: dedupeKey ?? null,
+        threadKey: metadata?.threadKey ?? null,
+        outcome: metadata?.outcome ?? null,
+        goalId: metadata?.goalId ?? null,
+        replyToMessageId: resolvedReplyToMessageId,
+        threadRootId: resolvedThreadRootId,
+        replyToText: resolvedReplyToText,
+        proactive: proactive !== false,
+        metadata
+      });
+      if (dedupeKey) this.store.recordSupervisorChatNotice(dedupeKey, cleanContent);
+      if (proactive) this.store.recordProactiveChatAt(nowMs);
+      return { posted: true, queuedForHub: true, deliveredRemote: false, deliveredLocal: false, remoteRequired: false, messageId: noticeId };
+    }
     const persistLocalPayload = (payload) => {
       if (!sessionStore || typeof sessionStore.getSession !== "function" || typeof sessionStore.appendMessage !== "function") {
         return false;
@@ -9183,6 +9206,7 @@ Command preview: ${card.command ?? "(not supplied)"}`,
       this.usage.model("proactive", { skipped: "budget" });
       if (!sendUnreviewed) return { posted: false, deferred: true, reason: "model_budget" };
     }
+    const skipProactiveJudge = metadata?.kind === "follow_through_verification" && typeof this.deps.judgeProactiveUpdate !== "function";
     if (!sendUnreviewed && proactive && !remoteRequired && typeof this.runtime?.hubProactiveGuard?.evaluate === "function") {
       const verdict = await this.runtime.hubProactiveGuard.evaluate({
         text: cleanContent,
@@ -9190,7 +9214,7 @@ Command preview: ${card.command ?? "(not supplied)"}`,
         decisionKeys: Array.isArray(metadata?.decisionKeys) ? metadata.decisionKeys : [],
         decisionTokens: Array.isArray(metadata?.decisionTokens) ? metadata.decisionTokens : [],
         decisionKinds: Array.isArray(metadata?.decisionKinds) ? metadata.decisionKinds : [],
-        alreadyAgentReviewed: false,
+        alreadyAgentReviewed: skipProactiveJudge,
         judgeFn: this.deps.judgeProactiveUpdate ?? null,
         persist: async (finalText, { agentReviewed: reviewedFlag }) => {
           const clamped = clampTailLines(redactSecrets(String(finalText ?? cleanContent).trim()), clampedMaxChars);
@@ -9219,7 +9243,7 @@ Command preview: ${card.command ?? "(not supplied)"}`,
       if (dedupeKey) this.store.recordSupervisorChatNotice(dedupeKey, cleanContent);
       this.store.recordProactiveChatAt(nowMs);
       return { posted: true, deliveredRemote: false, deliveredLocal, remoteRequired: false, messageId: stableMsgId };
-    } else if (!sendUnreviewed && proactive && (!remoteRequired || typeof this.deps.judgeProactiveUpdate === "function")) {
+    } else if (!sendUnreviewed && !skipProactiveJudge && proactive && (!remoteRequired || typeof this.deps.judgeProactiveUpdate === "function")) {
       const recentMessages = sessionStore?.getSession?.("devices:supervisor:main")?.messages ?? [];
       const verdict = await reviewProactiveUpdateWithAgent({
         candidateText: cleanContent,
@@ -9380,7 +9404,7 @@ Command preview: ${card.command ?? "(not supplied)"}`,
       const blockedAsk = item?.classified?.state === "needs-human"
         ? (item.classified.ask?.text || item.classified.reason)
         : null;
-      const replyExcerpt = clampText(stripAgentInternalMarkup(thread.lastAgentFull || thread.lastAgentText || ""), 320);
+      const replyExcerpt = clampText(stripAgentInternalMarkup(thread.lastAgentFull || thread.lastAgentText || ""), 800);
       const explicitUnfinished = /\b(?:submission:\s*not\s+started|not\s+submitted|blocked\s+on\s+(?:the\s+)?(?:owner|spencer|approval|decision)|single\s+owner\s+action|requires?\s+sudo|action\s+required\s+from\s+(?:spencer|owner))\b/i.test(replyExcerpt);
       const goalUnverified = Boolean(activeGoal && !activeGoal.outcomeVerified);
 
@@ -9393,23 +9417,35 @@ Command preview: ${card.command ?? "(not supplied)"}`,
             : "completed";
 
       const detail = errText || blockedAsk || openQ?.title || replyExcerpt || "Turn finished";
+      const hasCompletedCard = this.store.openQuestions().some(
+        (q) => q.threadKey === thread.key && q.status === "open" && q.kind === "completed"
+      );
+      const ownerDirected = ["owner-message", "owner-queued", "owner-send", "owner-reply", "owner-answer"].includes(String(watch.source ?? ""));
       const shouldNotify = notifyPrefs.cadence !== "off"
         && !(notifyPrefs.cadence === "quiet_until_ready" && outcomeKind !== "error")
-        && ["error", "blocked", "unverified"].includes(outcomeKind);
+        && (
+          ["error", "blocked", "unverified"].includes(outcomeKind)
+          || (outcomeKind === "completed" && ownerDirected && !hasCompletedCard && Boolean(replyExcerpt))
+        );
 
       // Whenever an owner-directed session finishes its turn in an error, owner-blocker,
-      // or unverified goal state, report the verified truth back to Supervisor chat.
-      // If the hub defers the notice (e.g. while an owner command is awaiting an answer),
-      // keep the watch open so a later scan retries delivery instead of dropping it.
+      // unverified goal, or completed state (without a redundant completed card), report
+      // the verified truth back to Supervisor chat. If the hub defers the notice, keep the
+      // watch open so a later scan retries delivery instead of dropping it.
       if (shouldNotify) {
         const label = clampText(redactSecrets(thread.title || thread.workspace || thread.key), 80);
         const statusHeadline = outcomeKind === "error"
           ? "hit a session error"
-          : (outcomeKind === "blocked" ? "stopped on an owner blocker" : "finished its turn without completing the tracked goal");
+          : outcomeKind === "blocked"
+            ? "stopped on an owner blocker"
+            : outcomeKind === "unverified"
+              ? "finished its turn without completing the tracked goal"
+              : "finished";
+        const prRef = thread.prRefs?.[0] ?? null;
         const lines = [
           `**Post-send verification — ${label} ${statusHeadline}**`,
-          `- **Session:** \`${thread.key}\`${activeGoal ? ` · **Goal:** ${clampText(activeGoal.goal, 120)} (\`outcomeVerified: false\`)` : ""}`,
-          `- **What happened:** ${clampText(detail, 280)}`
+          `- **Session:** \`${thread.key}\`${activeGoal ? ` · **Goal:** ${clampText(activeGoal.goal, 140)}` : ""}${prRef ? ` · **PR:** ${prRef}` : ""}`,
+          `- **What happened:** ${clampText(detail, 800)}`
         ];
         if (openQ?.id) {
           const opts = (openQ.options ?? []).filter((o) => o !== "dismiss").join(" / ");
