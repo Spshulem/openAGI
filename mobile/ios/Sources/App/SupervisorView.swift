@@ -3479,7 +3479,12 @@ private struct SupervisorCardDeckView: View {
         .highPriorityGesture(
             DragGesture(minimumDistance: 24, coordinateSpace: .local)
                 .onEnded { value in
-                    guard cards.count > 1, abs(value.translation.width) > abs(value.translation.height) * 1.2 else { return }
+                    // Decision choices have their own horizontal scroll surface.
+                    // Keep card paging off for those cards so a swipe toward an
+                    // offscreen answer cannot advance to a different decision.
+                    guard cards.count > 1,
+                          DecisionContract.choices(for: card).isEmpty,
+                          abs(value.translation.width) > abs(value.translation.height) * 1.2 else { return }
                     if value.translation.width < -28, index < cards.count - 1 {
                         onSelectIndex(index + 1)
                     } else if value.translation.width > 28, index > 0 {
@@ -3505,7 +3510,7 @@ private struct SupervisorCardDeckView: View {
                 Text(card.decisionHeadline ?? card.headline)
                     .font(.subheadline.weight(.semibold))
                     .foregroundStyle(Theme.ink)
-                    .lineLimit(2)
+                    .lineLimit(3)
                     .multilineTextAlignment(.leading)
                 Spacer(minLength: 4)
                 if showsChevron {
@@ -3738,18 +3743,29 @@ private struct SupervisorCardDeckView: View {
         let choices = DecisionContract.choices(for: card)
         return VStack(alignment: .leading, spacing: 8) {
             if !choices.isEmpty {
-                FlowLayout(spacing: 8) {
-                    ForEach(Array(choices.enumerated()), id: \.element.id) { index, choice in
-                        DecisionChoiceButton(choice: choice, enabled: !isBusy) {
-                            if choice.action.needsCustomInput {
-                                onRequestAnswer(NeedsYouAnswerComposerRequest(card: card, action: choice.action))
-                            } else {
-                                onAct(card, choice.action)
+                // Long decision labels must remain readable without making the
+                // card taller than the iPhone chat viewport. Keep each choice
+                // at its intrinsic width and let the owner pan horizontally.
+                ScrollView(.horizontal, showsIndicators: true) {
+                    HStack(spacing: 8) {
+                        ForEach(Array(choices.enumerated()), id: \.element.id) { index, choice in
+                            DecisionChoiceButton(
+                                choice: choice,
+                                enabled: !isBusy,
+                                horizontallyScrollable: true
+                            ) {
+                                if choice.action.needsCustomInput {
+                                    onRequestAnswer(NeedsYouAnswerComposerRequest(card: card, action: choice.action))
+                                } else {
+                                    onAct(card, choice.action)
+                                }
                             }
+                            .accessibilityIdentifier("supervisor-card-choice-\(index)")
                         }
-                        .accessibilityIdentifier("supervisor-card-choice-\(index)")
                     }
+                    .padding(.vertical, 2)
                 }
+                .accessibilityIdentifier("supervisor-card-choice-strip")
             }
             HStack(spacing: 8) {
                 if card.canReply || hasThreadContext {

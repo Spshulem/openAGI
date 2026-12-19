@@ -378,6 +378,10 @@ struct DecisionChoiceButton: View {
     let choice: DecisionChoice
     var enabled = true
     var fullWidth = false
+    /// Use intrinsic single-line width when the button is inside a horizontal
+    /// option strip. The deck can then keep long choices readable without
+    /// adding one wrapped row per option.
+    var horizontallyScrollable = false
     let action: () -> Void
 
     var body: some View {
@@ -388,7 +392,8 @@ struct DecisionChoiceButton: View {
                         .font(.subheadline.weight(choice.recommended ? .semibold : .medium))
                         .foregroundStyle(choice.recommended ? Color.white : (enabled ? Theme.ink : Theme.muted))
                         .multilineTextAlignment(.leading)
-                        .fixedSize(horizontal: false, vertical: true)
+                        .lineLimit(horizontallyScrollable ? 1 : nil)
+                        .fixedSize(horizontal: horizontallyScrollable, vertical: !horizontallyScrollable)
                     if choice.action.needsCustomInput {
                         Image(systemName: "pencil.line")
                             .font(.caption.weight(.semibold))
