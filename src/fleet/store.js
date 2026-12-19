@@ -202,6 +202,7 @@ function emptyState() {
     preferences: defaultPreferences(),
     organization: { projects: [], threadAssignments: {}, projectAliases: {}, reviewedCompletions: {} },
     followThroughWatches: [],
+    pendingChatNotices: [],
     queuedOwnerMessages: [],
     undeliveredOwnerReplies: [],
     supervisorChatNotices: {},
@@ -2732,6 +2733,9 @@ export class FleetStore {
       preferences: normalizePreferences(raw.preferences),
       organization: normalizeOrganization(raw.organization),
       followThroughWatches: Array.isArray(raw.followThroughWatches) ? raw.followThroughWatches.filter((w) => isObject(w) && typeof w.id === "string" && typeof w.threadKey === "string") : [],
+      pendingChatNotices: Array.isArray(raw.pendingChatNotices)
+        ? raw.pendingChatNotices.filter((n) => isObject(n) && typeof n.id === "string" && typeof n.text === "string").slice(-30)
+        : [],
       queuedOwnerMessages: Array.isArray(raw.queuedOwnerMessages)
         ? raw.queuedOwnerMessages.filter((q) => isObject(q) && typeof q.id === "string" && typeof q.threadKey === "string" && typeof q.message === "string").slice(-100)
         : [],
@@ -3129,6 +3133,36 @@ export class FleetStore {
     match.resolvedAt = iso(this.now());
     this._save();
     return { ...match };
+  }
+
+  pendingChatNotices() {
+    return Array.isArray(this.state.pendingChatNotices) ? this.state.pendingChatNotices : [];
+  }
+
+  enqueuePendingChatNotice(notice) {
+    if (!notice || typeof notice.id !== "string" || !notice.id || typeof notice.text !== "string" || !notice.text) {
+      return null;
+    }
+    const list = this.pendingChatNotices();
+    if (list.some((n) => n?.id === notice.id)) return list.find((n) => n?.id === notice.id) ?? null;
+    const entry = {
+      id: notice.id,
+      text: notice.text,
+      at: typeof notice.at === "string" ? notice.at : iso(this.now()),
+      kind: typeof notice.kind === "string" ? notice.kind : "proactive_supervisor",
+      dedupeKey: typeof notice.dedupeKey === "string" ? notice.dedupeKey : null,
+      threadKey: typeof notice.threadKey === "string" ? notice.threadKey : null,
+      outcome: typeof notice.outcome === "string" ? notice.outcome : null,
+      goalId: typeof notice.goalId === "string" ? notice.goalId : null,
+      replyToMessageId: typeof notice.replyToMessageId === "string" ? notice.replyToMessageId : null,
+      threadRootId: typeof notice.threadRootId === "string" ? notice.threadRootId : null,
+      replyToText: typeof notice.replyToText === "string" ? notice.replyToText : null,
+      proactive: notice.proactive !== false,
+      metadata: isObject(notice.metadata) ? notice.metadata : {}
+    };
+    this.state.pendingChatNotices = [...list, entry].slice(-30);
+    this._save();
+    return { ...entry };
   }
 
   lastSupervisorChatNotice(dedupeKey) {

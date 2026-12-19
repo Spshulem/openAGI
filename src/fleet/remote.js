@@ -21,6 +21,7 @@ import { rankCombinedSearchResults, searchFleet } from './search.js';
 import { INLINE_TEXT_MAX, MAX_HANDOFF_FILES, filesFingerprint, longTextFileName, longTextPointer, uploadInChunks } from './handoff-blobs.js';
 import { ageFreshness, markCardEvidence, prEvidence } from './freshness.js';
 import { foldTerminalOutcome, mergeCardBlocked, terminalEntry } from './terminal-prs.js';
+import { appendSharedThreadMessages } from '../shared-conversations.js';
 
 // How an answer's actor crosses the link to the fleet computer. The owner's
 // goes as the initiator its route already takes from a main. A chat turn's
@@ -408,6 +409,9 @@ export class RemoteFleetSupervisor {
     this.terminalPrs = (this.terminalPrsFile ? readJsonFile(this.terminalPrsFile, null) : null) ?? {};
     this.attemptsFile = dataDir ? path.join(dataDir, "fleet-remote-attempts.json") : null;
     this.attempts = this.loadAttempts();
+    this.deliveredChatNoticesFile = dataDir ? path.join(dataDir, "fleet-remote-chat-notices.json") : null;
+    this.deliveredChatNoticeIds = this.loadDeliveredChatNoticeIds();
+    this.deliveringChatNoticeIds = new Set();
     this.sendRetryDelaysMs = sendRetryDelaysMs;
     // What became of an owner answer the fleet computer did not take, by
     // question id, shown on its card (deliveryNote) while it stays open.
@@ -766,6 +770,7 @@ export class RemoteFleetSupervisor {
           if (this.lastOwnerAckAtMs > curAck) this.state.lastOwnerAckAt = new Date(this.lastOwnerAckAtMs).toISOString();
         }
         this.mirrorQuestions();
+        this.mirrorPendingChatNotices(result.state.pendingChatNotices);
         this.mirrorActiveWork(result.activeWork ?? result.response?.body?.activeWork ?? null);
         this.emitIfChanged();
       }
@@ -2536,6 +2541,89 @@ export class RemoteFleetSupervisor {
           ...shown, needsDecision: classifyAsk(q) === 'decision', dedupeOpen: true });
       // A reworded question ("4 stuck" -> "5 stuck") updates that copy in place.
       if (item?.id) outreach.update?.(item.id, shown);
+    }
+  }
+
+  loadDeliveredChatNoticeIds() {
+    if (!this.deliveredChatNoticesFile) return [];
+    const saved = readJsonFile(this.deliveredChatNoticesFile, null);
+    return saved?.nodeId === this.nodeId && Array.isArray(saved.ids)
+      ? saved.ids.filter((id) => typeof id === 'string').slice(-200)
+      : [];
+  }
+  markChatNoticeDelivered(id) {
+    if (typeof id !== 'string' || !id) return;
+    if (!this.deliveredChatNoticeIds.includes(id)) {
+      this.deliveredChatNoticeIds.push(id);
+      if (this.deliveredChatNoticeIds.length > 200) {
+        this.deliveredChatNoticeIds.splice(0, this.deliveredChatNoticeIds.length - 200);
+      }
+      if (this.deliveredChatNoticesFile) {
+        try { writeJsonAtomic(this.deliveredChatNoticesFile, { nodeId: this.nodeId, ids: this.deliveredChatNoticeIds }); } catch { /* in-memory set still dedupes */ }
+      }
+    }
+  }
+  mirrorPendingChatNotices(notices) {
+    if (!Array.isArray(notices) || !notices.length) return;
+    const sessionStore = this.runtime?.agentHost?.store;
+    if (!sessionStore || typeof sessionStore.appendMessage !== 'function') return;
+    const cutoffMs = Date.now() - 24 * 60 * 60 * 1000;
+    for (const notice of notices) {
+      if (!notice || typeof notice.id !== 'string' || !notice.id || typeof notice.text !== 'string' || !notice.text) continue;
+      if (this.deliveredChatNoticeIds.includes(notice.id) || this.deliveringChatNoticeIds.has(notice.id)) continue;
+      const noticeAtMs = Date.parse(String(notice.at ?? ''));
+      if (Number.isFinite(noticeAtMs) && noticeAtMs < cutoffMs) continue;
+      this.deliveringChatNoticeIds.add(notice.id);
+      const task = (async () => {
+        const atIso = typeof notice.at === 'string' ? notice.at : new Date().toISOString();
+        const kind = typeof notice.kind === 'string' ? notice.kind : 'proactive_supervisor';
+        const basePayload = {
+          id: notice.id,
+          role: 'assistant',
+          text: notice.text,
+          at: atIso,
+          ...(notice.replyToMessageId ? { replyToMessageId: notice.replyToMessageId } : {}),
+          ...(notice.threadRootId ? { threadRootId: notice.threadRootId } : {}),
+          ...(notice.replyToText ? { replyToText: notice.replyToText } : {}),
+          proactive: notice.proactive !== false,
+          proactiveMeta: { kind, mirroredFromNode: this.nodeId }
+        };
+        const persistFn = (finalText, reviewedFlag) => {
+          const appendedRes = appendSharedThreadMessages(sessionStore, 'supervisor', {
+            conversationId: 'main',
+            messages: [{
+              ...basePayload,
+              text: finalText,
+              proactiveMeta: { ...basePayload.proactiveMeta, ...(reviewedFlag ? { agentReviewed: true } : {}) }
+            }]
+          });
+          if ((appendedRes?.appended?.length ?? 0) > 0) {
+            this.runtime?.events?.emit?.('conversation.updated', {
+              sessionId: 'devices:supervisor:main',
+              proactive: true,
+              at: atIso,
+              metadata: notice.metadata ?? {}
+            });
+          }
+          return { ok: true };
+        };
+        if (typeof this.runtime?.hubProactiveGuard?.evaluate === 'function') {
+          const verdict = await this.runtime.hubProactiveGuard.evaluate({
+            text: notice.text,
+            kind,
+            alreadyAgentReviewed: kind === 'follow_through_verification',
+            persist: async (finalText, { agentReviewed } = {}) => persistFn(finalText, agentReviewed === true)
+          });
+          const deferred = Boolean(verdict?.deferred === true || verdict?.reason === 'hub_cooldown' || verdict?.reason === 'persist_failed');
+          if (!deferred) this.markChatNoticeDelivered(notice.id);
+        } else {
+          persistFn(notice.text, false);
+          this.markChatNoticeDelivered(notice.id);
+        }
+      })();
+      task.catch(() => {}).finally(() => {
+        this.deliveringChatNoticeIds.delete(notice.id);
+      });
     }
   }
 

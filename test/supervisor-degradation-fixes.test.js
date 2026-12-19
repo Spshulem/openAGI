@@ -10,6 +10,7 @@ import { CHECKIN_PREAMBLE } from "../src/fleet/checkin-compose.js";
 import { RemoteFleetSupervisor } from "../src/fleet/remote.js";
 import { searchFleet } from "../src/fleet/search.js";
 import { FleetSupervisor } from "../src/fleet/supervisor.js";
+import { createHubProactiveGuard } from "../src/fleet/proactive-gate.js";
 import { registerFleetTools } from "../src/fleet/tools.js";
 import { ownerPrincipal } from "../src/owner-authority.js";
 import { PendingActionStore } from "../src/pending-actions.js";
@@ -295,4 +296,158 @@ test("Codex P2: searchThreads bypasses implicit failover on primary so disconnec
   assert.equal(res.partial, true);
   assert.match(res.warning, /node-bb3/);
   assert.equal(res.results[0].key, "paseo:mac.sales");
+});
+
+test("worker-only follow-through notices enqueue into pendingChatNotices and mirror once into hub devices:supervisor:main", async (t) => {
+  const workerDir = tempDir(t, "openagi-ftw-worker-");
+  const hubDir = tempDir(t, "openagi-ftw-hub-");
+  const nowMs = Date.parse("2026-12-19T02:00:00Z");
+
+  // Simulate worker-only BuildBot3 pairing: remote + nodeToken + workerOnly: true, NO ownerProxyToken
+  fs.writeFileSync(path.join(workerDir, "node.json"), JSON.stringify({
+    remote: "https://distiller.example.test",
+    nodeToken: "scoped-worker-token",
+    nodeEnrollmentConfirmed: true,
+    workerOnly: true
+  }));
+
+  const localMsgs = [];
+  const workerSup = new FleetSupervisor({
+    dataDir: workerDir,
+    runtime: {
+      events: { emit() {} },
+      agentHost: {
+        store: {
+          getSession: () => ({ id: "devices:supervisor:main", messages: localMsgs }),
+          appendMessage: (_id, m) => { localMsgs.push(m); return { id: "devices:supervisor:main", messages: localMsgs }; }
+        }
+      }
+    },
+    now: () => nowMs,
+    enableWatcher: false
+  });
+  t.after(() => workerSup.stop?.());
+
+  const thread = {
+    key: "paseo:bb3.sales",
+    title: "Recover private sales video link",
+    agentStatus: "idle",
+    lastAgentAt: "2026-12-19T01:58:00Z",
+    lastAgentText: "Search negative: sales-v2.1.mp4 is not present on BuildBot3.",
+    prRefs: ["Spshulem/openAGI#702"],
+    meta: { serverId: "bb3" }
+  };
+  workerSup.registerFollowThroughWatch(
+    { ...thread, lastAgentAt: "2026-12-19T01:50:00Z" },
+    "Check every reachable host for sales-v2.1.mp4",
+    { source: "owner-message" }
+  );
+
+  // Completed owner-directed watch (with no completed FYI card) must enqueue for hub instead of dropping locally
+  const outcomes = await workerSup.reconcileFollowThroughWatches({
+    byKey: new Map([[thread.key, thread]]),
+    items: [{ thread, classified: { state: "idle-no-pr" } }],
+    started: nowMs
+  });
+  assert.equal(outcomes.length, 1);
+  assert.equal(outcomes[0].outcome, "completed");
+  assert.equal(localMsgs.length, 0, "worker-only node must not write unread local copy");
+  const state = workerSup.getState();
+  assert.equal(state.pendingChatNotices.length, 1);
+  assert.match(state.pendingChatNotices[0].text, /Post-send verification/);
+  assert.match(state.pendingChatNotices[0].text, /finished/);
+  assert.match(state.pendingChatNotices[0].text, /sales-v2\.1\.mp4/);
+  assert.match(state.pendingChatNotices[0].text, /Spshulem\/openAGI#702/);
+
+  // Now simulate Distiller hub receiving that state while an owner command is pending, then after it answers
+  let hubMsgs = [{ role: "user", content: "status check please", createdAt: "2026-12-19T01:59:30Z" }];
+  const emitted = [];
+  const hubStore = {
+    getSession: () => ({ id: "devices:supervisor:main", messages: hubMsgs }),
+    appendMessage: (_id, m) => {
+      hubMsgs = [...hubMsgs, { ...m, createdAt: "2026-12-19T02:01:00Z" }];
+      return { id: "devices:supervisor:main", messages: hubMsgs };
+    }
+  };
+  const guard = createHubProactiveGuard({ getRecentMessages: () => hubMsgs, now: () => nowMs });
+  const remote = new RemoteFleetSupervisor({
+    nodeId: "node-bb3",
+    dataDir: hubDir,
+    runtime: {
+      events: { emit: (ev, data) => emitted.push({ ev, data }) },
+      agentHost: { store: hubStore },
+      hubProactiveGuard: guard,
+      nodeCapabilities: {
+        list: () => [{ nodeId: "node-bb3" }],
+        dispatch: async () => ({
+          response: { status: 200, body: { stateInEnvelope: true } },
+          state
+        })
+      }
+    }
+  });
+
+  // First refresh defers because owner command is pending — must NOT mark delivered
+  await remote.request("GET", "/fleet/api/state");
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(hubMsgs.length, 1, "deferred while owner command is pending");
+  assert.equal(remote.deliveredChatNoticeIds.length, 0);
+
+  // Owner command gets answered; next refresh delivers exactly once
+  hubMsgs = [...hubMsgs, { role: "assistant", content: "On it.", createdAt: "2026-12-19T02:00:05Z" }];
+  await remote.request("GET", "/fleet/api/state");
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(hubMsgs.length, 3);
+  assert.match(hubMsgs[2].content ?? hubMsgs[2].text, /Post-send verification/);
+  assert.equal(remote.deliveredChatNoticeIds.length, 1);
+  assert.ok(emitted.some((e) => e.ev === "conversation.updated"));
+
+  // Repeat poll must not duplicate message
+  await remote.request("GET", "/fleet/api/state");
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(hubMsgs.length, 3);
+
+  // Restarted RemoteFleetSupervisor loads persisted delivered IDs and does not replay
+  const remoteRestarted = new RemoteFleetSupervisor({
+    nodeId: "node-bb3",
+    dataDir: hubDir,
+    runtime: { events: { emit() {} }, agentHost: { store: hubStore }, hubProactiveGuard: guard }
+  });
+  remoteRestarted.mirrorPendingChatNotices(state.pendingChatNotices);
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(hubMsgs.length, 3);
+});
+
+test("follow_through_verification passes alreadyAgentReviewed=true on hub when no judgeFn is injected", async (t) => {
+  const dir = tempDir(t, "openagi-ftw-no-suppress-");
+  let capturedArgs = null;
+  let msgs = [];
+  const sup = new FleetSupervisor({
+    dataDir: dir,
+    runtime: {
+      events: { emit() {} },
+      agentHost: {
+        store: {
+          getSession: () => ({ id: "devices:supervisor:main", messages: msgs }),
+          appendMessage: (_id, m) => { msgs.push(m); return { id: "devices:supervisor:main", messages: msgs }; }
+        }
+      },
+      hubProactiveGuard: {
+        async evaluate(args) {
+          capturedArgs = args;
+          const ok = await args.persist(args.text, { agentReviewed: args.alreadyAgentReviewed });
+          return { send: true, agentReviewed: args.alreadyAgentReviewed, ...ok };
+        }
+      }
+    },
+    enableWatcher: false
+  });
+  t.after(() => sup.stop?.());
+
+  const res = await sup.postSupervisorChatUpdate("**Post-send verification — test finished**", {
+    metadata: { kind: "follow_through_verification", threadKey: "paseo:srv.t1", outcome: "completed" }
+  });
+  assert.equal(res.posted, true);
+  assert.equal(capturedArgs.alreadyAgentReviewed, true, "explicit follow-through reports must not be suppressed by an LLM judge");
+  assert.equal(msgs.length, 1);
 });
