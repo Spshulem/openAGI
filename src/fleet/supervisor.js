@@ -4481,9 +4481,35 @@ Command preview: ${card.command ?? "(not supplied)"}`,
     return { goal: contract.goal, doneCriteria: contract.doneCriteria };
   }
 
+  _stateCacheSignature(store) {
+    return [
+      store?.mutationVersion ?? 0,
+      this.running ? 1 : 0,
+      this.lastTickAt ?? "",
+      this.lastError ?? "",
+      this.awaitingReview?.size ?? 0,
+      this.lastThreads?.size ?? 0,
+      this.prReadAt?.size ?? 0,
+      this.unreadPrRefs?.size ?? 0,
+      store?.snapshot?.at ?? "",
+      this.activeWork?.state?.items?.length ?? 0,
+      this.handoffs?.state?.items?.length ?? 0,
+      this.goalContracts?.state?.items?.length ?? 0,
+      this.precedentMemory?.state?.items?.length ?? 0,
+      this.config?.enabled ? 1 : 0,
+      this.runtime?.outreach?.list?.().length ?? 0,
+      this.runtime?.tasks?.list?.().length ?? 0
+    ].join("|");
+  }
+
   getState() {
     const store = this.store;
     const now = this.now();
+    const useStateCache = typeof this.deps?.now !== "function" || this._enableStateCache === true;
+    const initialSig = useStateCache ? this._stateCacheSignature(store) : null;
+    if (useStateCache && this._stateCache && this._stateCache.sig === initialSig && now >= this._stateCache.at && now - this._stateCache.at < 2_500) {
+      return this._stateCache.value;
+    }
     // Deduplicate overlapping open session-error cards (keep newest per thread)
     // and duplicate open stuck cards for the exact same PR + head SHA.
     // Before the open questions below are read, so this read already leaves
@@ -4767,7 +4793,11 @@ Command preview: ${card.command ?? "(not supplied)"}`,
     const pendingChatNotices = part("pending-chat-notices", () => store.pendingChatNotices?.() ?? [], []);
     const full = { ...baseState, ...deck, freshness, usage, terminalPrs, createdSessions, pendingChatNotices, lastOwnerAckAt: store.lastOwnerAckAt(), watchdog, precedentsSummary, goalContractsSummary, handoffs,
       ...(degraded.length ? { degraded: degraded.slice(0, 20) } : {}) };
-    return part("merge-attempts", () => this.withMergeAttempts(full), full);
+    const result = part("merge-attempts", () => this.withMergeAttempts(full), full);
+    if (useStateCache) {
+      this._stateCache = { at: now, sig: this._stateCacheSignature(store), value: result };
+    }
+    return result;
   }
 
   // A source (Paseo, git, GitHub) that failed a read: the last read stands
@@ -14664,14 +14694,29 @@ Command preview: ${card.command ?? "(not supplied)"}`,
   }
 
   threadDetail(threadKey) {
-    const state = this.getState();
+    const store = this.store;
+    const now = this.now();
     const thread = this.lastThreads.get(threadKey)
       ?? this.knownThreads.get(threadKey)
       ?? this._threadFromIndexRecord(this.sessionIndex?.getSessionSync?.(threadKey))
       ?? null;
-    const matchingQuestions = state.questions.filter((question) => question.threadKey === threadKey || (question.threadKeys ?? []).includes(threadKey));
+    const rawMatching = [...store.openQuestions(), ...this.nativeApprovalHandoffs()]
+      .filter((q) => q && (q.threadKey === threadKey || (q.threadKeys ?? []).includes(threadKey)));
+    const matchingQuestions = rawMatching
+      .map((q) => this.questionForOwner(q))
+      .filter((question) => {
+        if (!question) return false;
+        if (this.awaitingReview.has(question.id) || isQuestionSnoozed(question, now)) return false;
+        if (isDeployApprovalGoalGate(question) && this.isStaleGoalGateQuestion(question)) return false;
+        const keys = question.threadKeys ?? (question.threadKey ? [question.threadKey] : []);
+        return !keys.length || keys.some((key) => !store.mutedUntil(key));
+      });
     const snap = matchingQuestions[0]?.contextSnapshot ?? null;
-    const row = (state.snapshot?.threads ?? []).find((entry) => entry?.key === threadKey)
+    const rawSnapRow = (store.snapshot?.threads ?? []).find((entry) => entry?.key === threadKey) ?? null;
+    const liveSnapRow = rawSnapRow
+      ? (this.liveSnapshot({ ...store.snapshot, threads: [rawSnapRow] }, matchingQuestions)?.threads?.[0] ?? rawSnapRow)
+      : null;
+    const row = liveSnapRow
       ?? this.knownRows.get(threadKey)
       ?? (thread ? {
         ...thread,
@@ -14748,7 +14793,7 @@ Command preview: ${card.command ?? "(not supplied)"}`,
       ...(row[STALL_READING_FIELD] ? { [STALL_READING_FIELD]: row[STALL_READING_FIELD] } : {}),
       questions: matchingQuestions,
       openChat: row.openChat ?? matchingQuestions[0]?.openChat ?? null,
-      scannedAt: state.snapshot?.at ?? null
+      scannedAt: store.snapshot?.at ?? null
     };
   }
 

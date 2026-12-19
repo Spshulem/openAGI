@@ -1069,6 +1069,7 @@ export class FleetStore {
     this.limits = { ...DEFAULTS, ...limits };
     this.now = now;
     this.lastWriteError = null;
+    this.mutationVersion = 0;
     this.state = this._load();
     // When the service last marked itself running (markRunning). Until it
     // does, a long time between two calls is time passing, not a host asleep.
@@ -4160,6 +4161,7 @@ export class FleetStore {
   }
 
   _save() {
+    this.mutationVersion += 1;
     // Inside batch(): every change stays in memory as usual and the file is
     // written once, when the batch ends.
     if (this._batchDepth > 0) {
@@ -4187,6 +4189,7 @@ export class FleetStore {
   // once too, with what the hold kept back; a failed write is tried again
   // when the held write runs.
   _saveNow() {
+    this.mutationVersion += 1;
     if (!(this._batchDepth > 0) && !(this._holdDepth > 0)) {
       this._save();
       return;
