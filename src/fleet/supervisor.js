@@ -36,7 +36,7 @@ import { StorageManager } from "./storage.js";
 import { FleetStore, answerActorForInitiator, clearedShown, formatSnoozeEnd, isQuestionSnoozed, questionLinksOf, snoozeUntilFor } from "./store.js";
 import { SuggestionManager, createDiagnoseModels, diagnoseDue, runDiagnosis } from "./suggestions.js";
 import { localDay } from "./diagnose.js";
-import { buildCatchUpSummary, summaryCards, buildOwnerDecision, buildSupervisorDeck, computeBlockingImpact, deriveActorLabel, deriveBoardLabels, deriveCardProject, deriveSubchannel, extractExplicitQuestionPrRef, hasConflictingNamedRepoPr, isReviewerWork, needsOwnerDecision, noticeHoldScope, ownerInterruptionTier, prOnlyInRecoveryContext, resolveCanonicalCardProject } from "./cards.js";
+import { buildCatchUpSummary, summaryCards, buildOwnerDecision, buildSupervisorDeck, computeBlockingImpact, deriveActorLabel, deriveBoardLabels, deriveCardProject, deriveSubchannel, extractExplicitQuestionPrRef, extractExplicitQuestionPrRefs, hasConflictingNamedRepoPr, isReviewerWork, needsOwnerDecision, noticeHoldScope, ownerInterruptionTier, prOnlyInRecoveryContext, resolveCanonicalCardProject } from "./cards.js";
 import { ADMIN_MERGE_WAIVER, executeAdminMerge, executeSafePrMerge, preflightAdminMerge } from "./intent-resolver.js";
 import { MergeAttempts, mergeAttemptKey } from "./merge-attempts.js";
 import { HANDOFF_RETRY_MS, HandoffQueue, handoffStaleReason } from "./handoff-queue.js";
@@ -116,7 +116,9 @@ import { ActiveWorkManager, classifyOperationalBlockerDomain } from "./active-wo
 import {
   APPROVAL_DEPENDENT_PREFIX_RE,
   APPROVAL_DEPENDENT_SUFFIX_RE,
+  ASKS_OR_AWAITS_DEPLOY_RE,
   GoalContractStore,
+  STALE_MERGED_DEPLOY_GATE_MAX_AGE_MS,
   isGenericDirectiveGoal,
   isServiceTurn,
   isTrivialFollowup,
@@ -707,6 +709,14 @@ function askSettlement(question, { thread = null, pr = null, prMissing = false, 
           if (replyText && isExternallyMergedCompleteWithoutDeployAsk(replyText)) {
             return prClosed(`${prNum ? `#${prNum}` : "PR"} complete and merged externally`);
           }
+          if (
+            Number.isFinite(now)
+            && Number.isFinite(settledAt)
+            && (now - settledAt) > STALE_MERGED_DEPLOY_GATE_MAX_AGE_MS
+            && !ASKS_OR_AWAITS_DEPLOY_RE.test(replyText)
+          ) {
+            return prClosed(`${prNum ? `#${prNum}` : "PR"} merged >7d ago without deploy ask`);
+          }
         }
       }
     }
@@ -727,9 +737,12 @@ function askSettlement(question, { thread = null, pr = null, prMissing = false, 
   if (question.kind === "session-error") {
     if (muted) return settled("muted by owner");
     if (threadGone) return settled(`thread ${thread?.excluded ?? "left the scan"}`);
+    const errorAt = Date.parse(question.agentAskedAt ?? question.contextSnapshot?.lastAgentAt ?? question.createdAt ?? "");
+    if (Number.isFinite(now) && Number.isFinite(errorAt) && (now - errorAt) > SETTLED_PR_ASK_MAX_AGE_MS) {
+      return settled("stale session error (>48h)");
+    }
     if (thread) {
       const healthy = thread.agentStatus !== "error" && !thread.error && thread.meta?.attentionReason !== "error";
-      const errorAt = Date.parse(question.agentAskedAt ?? question.contextSnapshot?.lastAgentAt ?? question.createdAt ?? "");
       const spokeAt = Date.parse(agentReply(thread).at ?? thread.lastAgentAt ?? "");
       if (healthy && Number.isFinite(spokeAt) && Number.isFinite(errorAt) && spokeAt > errorAt) {
         return settled("session recovered: newer healthy reply");
@@ -856,34 +869,59 @@ export function withDeliveryCertainty(question, store) {
   return { ...question, meta: { ...(question.meta ?? {}), deliveryUncertain: uncertain ? "true" : "false" } };
 }
 
-export function groupQuestions(asks, byKey, { knownRepos = null } = {}) {
+export function groupQuestions(asks, byKey, { knownRepos = null, knownPrRefs = null, prs = null, terminalPrs = null } = {}) {
   const out = [];
   const titles = new Set();
   const groups = { limit: [], open: [], deliver: [] };
   const allKnownRepos = new Set(knownRepos ?? []);
+  const allKnownPrRefs = new Set(knownPrRefs ?? []);
   for (const t of byKey?.values?.() ?? []) {
     if (t?.repo) allKnownRepos.add(t.repo);
     for (const ref of t?.prRefs ?? []) {
       const r = parsePrRef(ref)?.repo;
       if (r) allKnownRepos.add(r);
+      if (ref) allKnownPrRefs.add(ref);
     }
   }
   for (const d of asks ?? []) {
     const r = parsePrRef(d?.question?.prRef)?.repo ?? d?.question?.contextSnapshot?.repo ?? null;
     if (r) allKnownRepos.add(r);
+    if (d?.question?.prRef) allKnownPrRefs.add(d.question.prRef);
   }
+  const lookupPr = (ref) => {
+    if (!ref) return null;
+    const term = terminalPrs ? terminalEntry(terminalPrs, ref) : null;
+    const live = prs?.get?.(ref) ?? null;
+    if (term?.state) return { state: term.state, mergedAt: term.mergedAt ?? live?.mergedAt ?? null, closedAt: term.closedAt ?? live?.closedAt ?? null };
+    return live;
+  };
   const single = (decision) => {
     const thread = decision.threadKey ? byKey.get(decision.threadKey) : null;
     const explicitPrRef = extractExplicitQuestionPrRef(
       decision.question,
       thread?.repo ?? parsePrRef(decision.question?.prRef ?? thread?.prRefs?.[0])?.repo ?? null,
-      { knownRepos: allKnownRepos }
+      { knownRepos: allKnownRepos, knownPrRefs: allKnownPrRefs }
     );
     const inherited = decision.question.prRef ?? thread?.prRefs?.[0] ?? null;
+    const inheritedFromThread = !decision.question.prRef && Boolean(inherited) && inherited === thread?.prRefs?.[0];
+    let safeInherited = inherited;
+    if (
+      !explicitPrRef
+      && inheritedFromThread
+      && decision.question.kind === "agent-ask"
+      && !decision.question.mergeAsk
+    ) {
+      const prInfo = lookupPr(inherited) ?? (thread?.pr?.ref === inherited ? thread.pr : null) ?? decision.question?.contextSnapshot?.pr ?? null;
+      const settledAt = Date.parse(prInfo?.mergedAt ?? prInfo?.closedAt ?? "");
+      const askedAt = Date.parse(decision.question.agentAskedAt ?? decision.question.createdAt ?? "");
+      if (prInfo && SETTLED_PR_STATES.has(prInfo.state) && Number.isFinite(settledAt) && Number.isFinite(askedAt) && settledAt < askedAt) {
+        safeInherited = null;
+      }
+    }
     return {
       ...decision.question,
       threadKey: String(decision.threadKey ?? "").startsWith("infra:") ? null : (decision.threadKey ?? null),
-      prRef: explicitPrRef ?? (prOnlyInRecoveryContext(decision.question, inherited) ? null : inherited),
+      prRef: explicitPrRef ?? (prOnlyInRecoveryContext(decision.question, safeInherited) ? null : safeInherited),
       playbook: decision.playbook
     };
   };
@@ -2269,6 +2307,15 @@ export class FleetSupervisor {
     return candidateRepos;
   }
 
+  knownPrRefs() {
+    const refs = new Set();
+    for (const ref of this.lastPrs?.keys?.() ?? []) if (parsePrRef(ref)) refs.add(ref);
+    for (const ref of this.lastPrReads?.keys?.() ?? []) if (parsePrRef(ref)) refs.add(ref);
+    for (const ref of this.repoOpenPrs?.keys?.() ?? []) if (parsePrRef(ref)) refs.add(ref);
+    for (const ref of Object.keys(this.store?.terminalPrs?.() ?? {})) if (parsePrRef(ref)) refs.add(ref);
+    return refs;
+  }
+
   resolveKnownPrForQuestion(question, known = null, inferredRef = null) {
     const prRef = inferredRef ?? question?.prRef ?? null;
     const prRefLower = prRef ? String(prRef).trim().toLowerCase() : null;
@@ -2299,13 +2346,46 @@ export class FleetSupervisor {
     return {
       ref: prRef ?? liveRead?.ref ?? rowPr?.ref ?? snapPr?.ref ?? knownPr?.ref ?? null,
       state: term?.state ?? liveRead?.state ?? rowPr?.state ?? snapPr?.state ?? knownPr?.state ?? null,
-      title: liveRead?.title ?? rowPr?.title ?? snapPr?.title ?? knownPr?.title ?? null
+      title: liveRead?.title ?? rowPr?.title ?? snapPr?.title ?? knownPr?.title ?? null,
+      mergedAt: term?.mergedAt ?? liveRead?.mergedAt ?? rowPr?.mergedAt ?? snapPr?.mergedAt ?? knownPr?.mergedAt ?? null,
+      closedAt: term?.closedAt ?? liveRead?.closedAt ?? rowPr?.closedAt ?? snapPr?.closedAt ?? knownPr?.closedAt ?? null
     };
+  }
+
+  inferQuestionPrRefs(question, knownThread = null) {
+    if (!question) return [];
+    const knownRepos = this.knownRepoSlugs();
+    const knownPrRefs = this.knownPrRefs();
+    const fallbackRepo = knownThread?.repo
+      ?? question.contextSnapshot?.repo
+      ?? parsePrRef(knownThread?.prRefs?.[0])?.repo
+      ?? null;
+    const explicitRefs = extractExplicitQuestionPrRefs(question, fallbackRepo, { knownRepos, knownPrRefs });
+    const out = [];
+    const seen = new Set();
+    const push = (ref) => {
+      if (!ref || !parsePrRef(ref)) return;
+      const key = ref.toLowerCase();
+      if (seen.has(key)) return;
+      seen.add(key);
+      out.push(ref);
+    };
+    for (const ref of explicitRefs) push(ref);
+    if (prOnlyInRecoveryContext(question, question.prRef ?? knownThread?.prRefs?.[0])) return out;
+    if (question.prRef && parsePrRef(question.prRef) && !hasConflictingNamedRepoPr(question, question.prRef)) {
+      push(question.prRef);
+    }
+    if (!out.length) {
+      const threadPr = knownThread?.prRefs?.[0] ?? null;
+      if (threadPr && !hasConflictingNamedRepoPr(question, threadPr)) push(threadPr);
+    }
+    return out;
   }
 
   inferQuestionPrRef(question, knownThread = null) {
     if (!question) return null;
     const knownRepos = this.knownRepoSlugs();
+    const knownPrRefs = this.knownPrRefs();
     let fallbackRepo = knownThread?.repo
       ?? question.contextSnapshot?.repo
       ?? parsePrRef(knownThread?.prRefs?.[0])?.repo
@@ -2313,7 +2393,7 @@ export class FleetSupervisor {
     // Check explicit question text first so a misattributed `question.prRef`
     // (e.g. `spshulem/ai-seo#376` when title explicitly says `bb-website #376`)
     // never overrides the explicitly named repository.
-    const explicitDirect = extractExplicitQuestionPrRef(question, fallbackRepo, { knownRepos });
+    const explicitDirect = extractExplicitQuestionPrRef(question, fallbackRepo, { knownRepos, knownPrRefs });
     // Existing cards can have persisted a PR inferred from an appended note.
     if (prOnlyInRecoveryContext(question, question.prRef ?? knownThread?.prRefs?.[0])) return explicitDirect;
     if (question.prRef && parsePrRef(question.prRef)) {
@@ -2332,9 +2412,11 @@ export class FleetSupervisor {
 
   settleMergedMergeCards() {
     const ledger = this.store.terminalPrs();
+    const now = this.now();
     for (const question of this.store.openQuestions()) {
       const known = question.threadKey ? (this.lastThreads?.get?.(question.threadKey) ?? this.knownThreads?.get?.(question.threadKey) ?? null) : null;
       if (hasFollowupChoice(question)) continue;
+      const inferredRefs = this.inferQuestionPrRefs(question, known);
       const inferredRef = this.inferQuestionPrRef(question, known);
       if (isGoalGateQuestion(question)) {
         const prInfo = this.resolveKnownPrForQuestion(question, known, inferredRef);
@@ -2361,6 +2443,14 @@ export class FleetSupervisor {
             this.resolveOutreach(question, "resolved", "dismissed");
             continue;
           }
+          if (prInfo.state === "MERGED" && prInfo.mergedAt) {
+            const mergedMs = Date.parse(prInfo.mergedAt);
+            if (Number.isFinite(now) && Number.isFinite(mergedMs) && (now - mergedMs) > STALE_MERGED_DEPLOY_GATE_MAX_AGE_MS && !ASKS_OR_AWAITS_DEPLOY_RE.test(replyText)) {
+              this.store.resolveQuestion(question.id, `${number ? `#${number}` : "PR"} merged >7d ago without deploy ask`, PR_CLOSED);
+              this.resolveOutreach(question, "resolved", "dismissed");
+              continue;
+            }
+          }
           if (prInfo.state !== "OPEN" && replyText && isExternallyMergedCompleteWithoutDeployAsk(replyText)) {
             // Final only on a read of the PR: with none, the merge is the
             // agent's word, and a later read may still show the PR open.
@@ -2368,6 +2458,15 @@ export class FleetSupervisor {
             this.resolveOutreach(question, "resolved", "dismissed");
             continue;
           }
+        }
+      }
+      if ((question.mergeAsk === true || question.kind === "ready") && inferredRefs.length > 1) {
+        const states = inferredRefs.map((ref) => ({ ref, pr: this.resolveKnownPrForQuestion(question, known, ref) }));
+        if (states.every((s) => s.pr?.state && SETTLED_PR_STATES.has(s.pr.state))) {
+          const labels = states.map((s) => `#${parsePrRef(s.ref)?.number ?? s.ref}`).join(", ");
+          this.store.resolveQuestion(question.id, `${labels} merged`, PR_CLOSED);
+          this.resolveOutreach(question, "resolved", "dismissed");
+          continue;
         }
       }
       const entry = mergeCardBlocked(ledger, { ...question, prRef: inferredRef ?? question.prRef, mergeAsk: question.mergeAsk === true });
@@ -13531,9 +13630,9 @@ Command preview: ${card.command ?? "(not supplied)"}`,
     const unreadPrs = new Set();
     const prRefsToProbe = [...new Set(
       open
-        .map((q) => {
+        .flatMap((q) => {
           const t = freshByKey.get(q.threadKey)?.thread ?? this.lastThreads.get(q.threadKey) ?? this.knownThreads.get(q.threadKey) ?? null;
-          return q.prRef ?? t?.prRefs?.[0] ?? null;
+          return this.inferQuestionPrRefs(q, t);
         })
         .filter((ref) => parsePrRef(ref) && !livePrs.has(ref))
     )].slice(0, 12);
@@ -13574,8 +13673,24 @@ Command preview: ${card.command ?? "(not supplied)"}`,
     for (const q of open) {
       const liveEntry = freshByKey.get(q.threadKey);
       const thread = liveEntry?.thread ?? this.lastThreads.get(q.threadKey) ?? this.knownThreads.get(q.threadKey) ?? null;
-      const prRef = q.prRef ?? thread?.prRefs?.[0] ?? null;
+      const prRefs = this.inferQuestionPrRefs(q, thread);
+      const prRef = prRefs[0] ?? q.prRef ?? thread?.prRefs?.[0] ?? null;
       const pr = prRef ? (livePrs.get(prRef) ?? this.lastPrs.get(prRef) ?? null) : null;
+      if ((q.mergeAsk === true || q.kind === "ready") && prRefs.length > 1 && !hasFollowupChoice(q)) {
+        const readStates = prRefs.map((ref) => {
+          const live = !unreadPrs.has(ref) ? (livePrs.get(ref) ?? this.lastPrs.get(ref) ?? null) : null;
+          const knownPr = live ?? this.resolveKnownPrForQuestion(q, thread, ref);
+          return { ref, state: knownPr?.state ?? null };
+        });
+        if (readStates.every((s) => s.state && SETTLED_PR_STATES.has(s.state))) {
+          const labels = readStates.map((s) => `#${parsePrRef(s.ref)?.number ?? s.ref}`).join(", ");
+          const reason = `${labels} merged`;
+          this.store.resolveQuestion(q.id, reason, PR_CLOSED);
+          this.resolveOutreach(q, "resolved", "dismissed");
+          closed.push({ id: q.id, reason });
+          continue;
+        }
+      }
       if ((pr && !unreadPrs.has(prRef)) || q.kind === "session-error") {
         const notReady = (pr && !unreadPrs.has(prRef)) ? notReadyBlocker(pr) : null;
         const prSettled = askSettlement(q, { thread, pr: (pr && !unreadPrs.has(prRef)) ? pr : null, notReady, now });
@@ -15414,8 +15529,7 @@ Command preview: ${card.command ?? "(not supplied)"}`,
     const threadsByKeyNow = new Map(inScope.map((t) => [t.key, t]));
     const questionPrs = this.store.openQuestions().flatMap((question) => {
       const t = question.threadKey ? (threadsByKeyNow.get(question.threadKey) ?? this.knownThreads.get(question.threadKey) ?? null) : null;
-      const inferred = this.inferQuestionPrRef(question, t);
-      return [inferred, question.prRef].filter(Boolean);
+      return [...this.inferQuestionPrRefs(question, t), question.prRef].filter(Boolean);
     });
     const contractPrs = inScope
       .map((t) => this.goalContracts?.get?.(t.key))
@@ -18131,7 +18245,12 @@ Command preview: ${card.command ?? "(not supplied)"}`,
     }
 
     const scanOrganization = store.organization();
-    for (const grouped of groupQuestions([...asks, ...carried.values()], byKey)) {
+    for (const grouped of groupQuestions([...asks, ...carried.values()], byKey, {
+      knownRepos: this.knownRepoSlugs(),
+      knownPrRefs: this.knownPrRefs(),
+      prs,
+      terminalPrs: store.terminalPrs()
+    })) {
       // A send failure says whether any member's send may have landed, from
       // each chat's own ledger: the question's prose is shortened when it is
       // stored, and a member's reason can fall outside it.

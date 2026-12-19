@@ -109,8 +109,9 @@ export function isNonDeployPrTitle(title) {
   return !PROD_DEPLOY_HINT_RE.test(s);
 }
 
-const EXTERNALLY_MERGED_COMPLETE_RE = /\b(?:(?:is|was)\s+(?:already\s+)?(?:complete(?:d)?|done|finished)\b[^.!?\n]{0,60}\bmerged\s+(?:externally|outside|already|by\s+(?:you|the\s+owner|someone\s+else))|merged\s+(?:externally|outside|by\s+(?:you|the\s+owner))[^.!?\n]{0,80}\b(?:i\s+did\s+not\s+merge|already\s+(?:complete(?:d)?|done)|is\s+(?:complete(?:d)?|done)|nothing\s+(?:else|more|left)\s+(?:to\s+do|needed|required)|no\s+further\s+action)|(?:pr\s*)?#\d+\s+(?:is\s+complete\s+and\s+)?was\s+merged\s+externally)\b/i;
-const ASKS_OR_AWAITS_DEPLOY_RE = /\b(?:ready\s+to\s+deploy|should\s+i\s+deploy|want\s+me\s+to\s+deploy|waiting\s+(?:on|for)\b[^.!?\n]{0,40}\bdeploy|pending\s+deploy|still\s+need(?:s)?\s+(?:to\s+)?deploy|needs?\s+(?:your\s+)?(?:approval|go[- ]?ahead|ok)\s+to\s+deploy|approve\s+(?:the\s+)?deploy(?:ment)?)\b|\bdeploy\b[^.!?\n]{0,60}\?/i;
+export const STALE_MERGED_DEPLOY_GATE_MAX_AGE_MS = 7 * 24 * 60 * 60_000;
+const EXTERNALLY_MERGED_COMPLETE_RE = /\b(?:(?:is|was)\s+(?:already\s+)?(?:complete(?:d)?|done|finished)\b[^.!?\n]{0,60}\bmerged\s+(?:externally|outside|already|by\s+(?:you|the\s+owner|someone\s+else))|merged\s+(?:externally|outside|by\s+(?:you|the\s+owner))[^.!?\n]{0,80}\b(?:i\s+did\s+not\s+merge|already\s+(?:complete(?:d)?|done)|is\s+(?:complete(?:d)?|done)|nothing\s+(?:else|more|left)\s+(?:to\s+do|needed|required)|no\s+further\s+action)|(?:pr\s*)?#\d+\s+(?:is\s+complete\s+and\s+)?was\s+merged\s+externally|(?:pr\s*)?#\d+\s+is\s+(?:now\s+)?merged[.!]?\s+(?:no\s+(?:additional|further)\s+action\s+(?:was\s+taken|is\s+needed|required)|nothing\s+(?:else|more|left)\s+(?:to\s+do|needed|required)))\b/i;
+export const ASKS_OR_AWAITS_DEPLOY_RE = /\b(?:ready\s+to\s+deploy|should\s+i\s+deploy|want\s+me\s+to\s+deploy|waiting\s+(?:on|for)\b[^.!?\n]{0,40}\bdeploy|pending\s+deploy|still\s+need(?:s)?\s+(?:to\s+)?deploy|needs?\s+(?:your\s+)?(?:approval|go[- ]?ahead|ok)\s+to\s+deploy|approve\s+(?:the\s+)?deploy(?:ment)?)\b|\bdeploy\b[^.!?\n]{0,60}\?/i;
 
 export function isExternallyMergedCompleteWithoutDeployAsk(text) {
   const s = String(text ?? "").trim();
@@ -4366,6 +4367,18 @@ function evaluateWorkflowCompletion(
             ? "PR merged; authorized deployment and QA steps remain"
             : "authorized deployment and QA steps remain"
         });
+      }
+      if (prMerged && pr?.mergedAt) {
+        const mergedMs = Date.parse(pr.mergedAt);
+        const ageMs = Number.isFinite(mergedMs) ? (now - mergedMs) : NaN;
+        if (Number.isFinite(ageMs) && ageMs > STALE_MERGED_DEPLOY_GATE_MAX_AGE_MS && !ASKS_OR_AWAITS_DEPLOY_RE.test(effectiveText)) {
+          return {
+            verdict: "waiting",
+            currentStage: "qa",
+            openMilestones,
+            reason: "PR merged >7 days ago without an active deploy ask; deploy approval not required"
+          };
+        }
       }
       const deployLead = prMerged
         ? `PR merged for "${cleanLine(contract.title, 60)}".`

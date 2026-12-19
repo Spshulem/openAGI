@@ -826,14 +826,22 @@ function isActivelyAutoRecoveringItem(item, nowMs = Date.now()) {
   return true;
 }
 
+function isTransientCapacityBlocker(item) {
+  if (!item) return false;
+  const hay = `${item.failureKind ?? ""} ${item.reason ?? ""} ${item.blockerDetail ?? ""}`;
+  return /\b(?:selected\s+model\s+is\s+at\s+capacity|model\s+is\s+(?:currently\s+)?at\s+capacity|model_capacity_exhausted|server_is_overloaded|service_unavailable_error|cooling\s+down|rate_limit_error|overloaded)\b/i.test(hay);
+}
+
 function deriveProjectStage(bucket, nowMs = Date.now()) {
   const c = bucket.counts;
   const needsCount = (c.needsYou ?? 0) + (c.orphanedNeedsHuman ?? 0);
   const blockedItems = Array.isArray(bucket.blockedItems) ? bucket.blockedItems : [];
   const ownerBlockedItems = blockedItems.filter((item) => item?.remediationStatus === "needs_owner");
+  const actionableOwnerBlockedItems = ownerBlockedItems.filter((item) => !isTransientCapacityBlocker(item));
   const ownerBlockedCount = blockedItems.length > 0
-    ? ownerBlockedItems.length
+    ? actionableOwnerBlockedItems.length
     : (c.blocked ?? 0);
+  const transientOnlyBlocked = blockedItems.length > 0 && ownerBlockedItems.length > 0 && actionableOwnerBlockedItems.length === 0;
   const activeAutoRecoveringItems = blockedItems.filter((item) => isActivelyAutoRecoveringItem(item, nowMs));
   const staleAutoRecoveringItems = blockedItems.filter(
     (item) => item?.remediationStatus && item.remediationStatus !== "needs_owner" && !isActivelyAutoRecoveringItem(item, nowMs)
@@ -871,10 +879,26 @@ function deriveProjectStage(bucket, nowMs = Date.now()) {
     };
   }
   if (ownerBlockedCount > 0) {
-    const topOwnerBlocker = ownerBlockedItems[0] ?? blockedItems[0] ?? null;
+    const topOwnerBlocker = actionableOwnerBlockedItems[0] ?? ownerBlockedItems[0] ?? blockedItems[0] ?? null;
     return {
       stage: "waiting_on_you",
       stageReason: concreteBlockerStageReason(topOwnerBlocker, ownerBlockedCount)
+    };
+  }
+  if (transientOnlyBlocked && runningCount === 0 && waitingCiCount === 0 && activeAutoRecoveringCount === 0) {
+    const topCap = ownerBlockedItems[0];
+    const capMs = toMs(topCap?.lastActivityAt ?? bucket.latestActivityAt);
+    const capFresh = capMs !== null && (nowMs - capMs) <= STALE_ACTIVITY_MS;
+    if (!capFresh) {
+      const age = formatElapsedAge(topCap?.lastActivityAt ?? bucket.latestActivityAt, nowMs);
+      return {
+        stage: "idle",
+        stageReason: clampText(redactSecrets(`Capacity wait${age ? ` (${age})` : ""}: ${concreteBlockerStageReason(topCap, ownerBlockedItems.length)}`), 140)
+      };
+    }
+    return {
+      stage: "moving_forward",
+      stageReason: clampText(redactSecrets(`Retrying after provider capacity: ${topCap?.title ?? "blocked session"}`), 140)
     };
   }
   if (approvalWaitingCount > 0) {

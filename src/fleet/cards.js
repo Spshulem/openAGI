@@ -31,6 +31,14 @@ const SETTLED_PR = new Set(["MERGED", "CLOSED"]);
 const DAY_MS = 24 * 60 * 60 * 1000;
 
 const ISSUE_PREFIX_RE = /\b(?:issue|issues|bug|ticket|epic|task|story|closes|fixes|resolves|ref)\s*$/i;
+const NOUN_FIXES_PREFIX_RE = /\b(?:merge|review|ship|deploy|land|approve|speed|perf|performance|ui|ux|ci|build|test|deploy|security|bug|auth|sync|memory|latency|crash|hot|quick|small|minor|two|both|all|these|those|the)\s+fixes\s*$/i;
+
+function isIssuePrefixBefore(before, num = null, knownPrByNumber = null) {
+  if (!ISSUE_PREFIX_RE.test(before)) return false;
+  if (NOUN_FIXES_PREFIX_RE.test(before)) return false;
+  if (/\bfixes\s*$/i.test(before) && num && knownPrByNumber?.has(num)) return false;
+  return true;
+}
 
 const NON_REPO_PR_PREFIX_WORDS = new Set([
   "pr", "pull", "request", "issue", "issues", "bug", "ticket", "epic", "task", "story",
@@ -189,14 +197,14 @@ export function hasConflictingNamedRepoPr(question, prRef) {
     for (const full of text.matchAll(/\b([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)#(\d{1,7})\b/g)) {
       if (full[2] !== targetNum) continue;
       const before = text.slice(Math.max(0, full.index - 24), full.index);
-      if (ISSUE_PREFIX_RE.test(before)) continue;
+      if (isIssuePrefixBefore(before, full[2], null)) continue;
       if (full[1].toLowerCase() !== targetRepoLower) return true;
     }
     for (const named of text.matchAll(/\b([A-Za-z][A-Za-z0-9_.-]{1,48})\s+#(\d{1,7})\b/g)) {
       if (named[2] !== targetNum) continue;
       const prefix = named[1];
       const before = text.slice(Math.max(0, named.index - 24), named.index);
-      if (ISSUE_PREFIX_RE.test(`${before}${prefix} `)) continue;
+      if (isIssuePrefixBefore(`${before}${prefix} `, named[2], null)) continue;
       if (isLikelyRepoLeafPrefix(prefix, { text, matchIndex: named.index, fallbackLeaf: targetLeafLower })) {
         if (prefix.toLowerCase() !== targetLeafLower) return true;
       }
@@ -205,22 +213,43 @@ export function hasConflictingNamedRepoPr(question, prRef) {
   return false;
 }
 
-// Extracts an explicit PR ref named in a question's title/body (e.g.
-// "owner/repo#10523", "repo #10523", or "PR #10523") so a stale merged branch
-// PR inherited from a shared checkout cannot hijack a card about a newer PR.
+function inferWorkspaceRepoFromTitle(title, knownRepoByLeaf) {
+  if (!title || !knownRepoByLeaf?.size) return null;
+  const m = /^\s*([A-Za-z][A-Za-z0-9_.-]{1,48})(?:\s+workspace)?\s*:/i.exec(title);
+  if (!m) return null;
+  const leaf = m[1].toLowerCase();
+  if (NON_REPO_PR_PREFIX_WORDS.has(leaf)) return null;
+  const matches = knownRepoByLeaf.get(leaf);
+  return matches && matches.size === 1 ? [...matches.values()][0] : null;
+}
+
+// Extracts all explicit PR refs named in a question's title/body (e.g.
+// "owner/repo#10523", "repo #10523", "PR #10523", or "#701/#702") so a stale
+// merged branch PR inherited from a shared checkout cannot hijack a card about
+// a newer PR, and multi-PR merge asks poll and settle every referenced PR.
 // Ignores issue-qualified numbers (e.g. "Resolve issue #123"), never slaps an
 // unrelated workspace fallback repo onto an explicitly named `<otherRepo> #N`,
 // and resolves `<repoLeaf> #N` against known org/repo slugs when available.
-export function extractExplicitQuestionPrRef(question, fallbackRepo = null, { knownRepos = null, knownPrRefs = null } = {}) {
+export function extractExplicitQuestionPrRefs(question, fallbackRepo = null, { knownRepos = null, knownPrRefs = null } = {}) {
   const title = String(question?.title ?? "");
   const body = prEvidenceBody(question);
-  const repoSlug = typeof fallbackRepo === "string" && /^[^/\s]+\/[^/\s]+$/.test(fallbackRepo.trim())
-    ? fallbackRepo.trim()
-    : null;
-  const repoLeaf = repoSlug ? repoSlug.split("/").pop().toLowerCase() : null;
   const knownRepoByLeaf = buildKnownRepoByLeaf(knownRepos);
   const knownPrByNumber = buildKnownPrByNumber(knownPrRefs);
+  const fallbackSlug = typeof fallbackRepo === "string" && /^[^/\s]+\/[^/\s]+$/.test(fallbackRepo.trim())
+    ? fallbackRepo.trim()
+    : null;
+  const repoSlug = fallbackSlug ?? inferWorkspaceRepoFromTitle(title, knownRepoByLeaf);
+  const repoLeaf = repoSlug ? repoSlug.split("/").pop().toLowerCase() : null;
   const conflictingNumbers = new Set();
+  const out = [];
+  const seen = new Set();
+  const pushRef = (candidate) => {
+    if (!candidate || !parsePrRef(candidate)) return;
+    const key = candidate.toLowerCase();
+    if (seen.has(key)) return;
+    seen.add(key);
+    out.push(candidate);
+  };
   const resolveBarePrNumber = (num) => {
     const fleetMatches = knownPrByNumber.get(num);
     if (fleetMatches && fleetMatches.size === 1) {
@@ -239,9 +268,8 @@ export function extractExplicitQuestionPrRef(question, fallbackRepo = null, { kn
     if (!text) continue;
     for (const full of text.matchAll(/\b([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)#(\d{1,7})\b/g)) {
       const before = text.slice(Math.max(0, full.index - 24), full.index);
-      if (ISSUE_PREFIX_RE.test(before)) continue;
-      const candidate = `${full[1]}#${full[2]}`;
-      if (parsePrRef(candidate)) return candidate;
+      if (isIssuePrefixBefore(before, full[2], knownPrByNumber)) continue;
+      pushRef(`${full[1]}#${full[2]}`);
     }
   }
 
@@ -253,18 +281,18 @@ export function extractExplicitQuestionPrRef(question, fallbackRepo = null, { kn
       const prefixLower = prefix.toLowerCase();
       const num = named[2];
       const before = text.slice(Math.max(0, named.index - 24), named.index);
-      if (ISSUE_PREFIX_RE.test(`${before}${prefix} `)) continue;
+      if (isIssuePrefixBefore(`${before}${prefix} `, num, knownPrByNumber)) continue;
       if (!isLikelyRepoLeafPrefix(prefix, { text, matchIndex: named.index, fallbackLeaf: repoLeaf, knownRepoByLeaf })) {
         continue;
       }
       if (repoSlug && prefixLower === repoLeaf) {
-        const candidate = `${repoSlug}#${num}`;
-        if (parsePrRef(candidate)) return candidate;
+        pushRef(`${repoSlug}#${num}`);
+        continue;
       }
       const matchedKnown = knownRepoByLeaf.get(prefixLower);
       if (matchedKnown && matchedKnown.size === 1) {
-        const candidate = `${[...matchedKnown.values()][0]}#${num}`;
-        if (parsePrRef(candidate)) return candidate;
+        pushRef(`${[...matchedKnown.values()][0]}#${num}`);
+        continue;
       }
       // Explicitly named another repository leaf that does not match `fallbackRepo`:
       // never let Pass 1c or Pass 2 attach `fallbackRepo` to this PR number.
@@ -278,25 +306,28 @@ export function extractExplicitQuestionPrRef(question, fallbackRepo = null, { kn
     for (const named of text.matchAll(/\b(?:pr|pull\s+request|pull)\s+#(\d{1,7})\b/gi)) {
       const num = named[1];
       if (conflictingNumbers.has(num)) continue;
-      const candidate = resolveBarePrNumber(num);
-      if (candidate && parsePrRef(candidate)) return candidate;
+      pushRef(resolveBarePrNumber(num));
     }
   }
 
-  // Pass 2: Bare `#NNNN` fallback in title only when NOT preceded by issue
-  // keywords and NOT explicitly attributed to a different repository leaf.
+  // Pass 2: Bare `#NNNN` (including `#701/#702`, `#701, #702`, `#701 and #702`)
+  // fallback in title only when NOT preceded by issue keywords and NOT
+  // explicitly attributed to a different repository leaf.
   if (title) {
-    for (const bare of title.matchAll(/(?:^|[\s(:])#(\d{1,7})\b/g)) {
+    for (const bare of title.matchAll(/(?:^|[\s(:\/,&])#(\d{1,7})\b/g)) {
       const num = bare[1];
       if (conflictingNumbers.has(num)) continue;
       const hashPos = bare.index + bare[0].indexOf("#");
       const before = title.slice(Math.max(0, hashPos - 24), hashPos);
-      if (ISSUE_PREFIX_RE.test(before)) continue;
-      const candidate = resolveBarePrNumber(num);
-      if (candidate && parsePrRef(candidate)) return candidate;
+      if (isIssuePrefixBefore(before, num, knownPrByNumber)) continue;
+      pushRef(resolveBarePrNumber(num));
     }
   }
-  return null;
+  return out;
+}
+
+export function extractExplicitQuestionPrRef(question, fallbackRepo = null, { knownRepos = null, knownPrRefs = null } = {}) {
+  return extractExplicitQuestionPrRefs(question, fallbackRepo, { knownRepos, knownPrRefs })[0] ?? null;
 }
 
 const OWNER_BLOCKER_RE = /\b(?:you|your|owner)\b[^.?!\n]{0,80}\b(?:decision|call|approv\w*|authori[sz]\w*|sign[ -]?off|credentials?|sign[ -]?in|log[ -]?in|choice|pick|go[ -]?ahead)\b|\b(?:explicit|owner|your)\s+(?:release\s+)?(?:authorization|approval|sign[ -]?off)\b/i;
@@ -1966,6 +1997,7 @@ export function buildSupervisorCard(
     thread,
     question,
     prRef,
+    prState: prMeta?.state ?? null,
     ciState,
     subchannel,
     blockingCount: blockingImpact.blockingCount
@@ -2733,6 +2765,7 @@ export function deriveBoardLabels({
   thread = null,
   question = null,
   prRef = null,
+  prState = null,
   ciState = null,
   subchannel = null,
   blockingCount = 0
@@ -2770,7 +2803,9 @@ export function deriveBoardLabels({
   const parsedPr = parsePrRef(prRef ?? row?.pr?.ref ?? thread?.prRefs?.[0]);
   if (parsedPr?.number) push("pr", `#${parsedPr.number}`);
 
-  const ci = String(ciState ?? row?.pr?.ci?.state ?? "").toUpperCase();
+  const resolvedPrState = String(prState ?? row?.pr?.state ?? question?.contextSnapshot?.pr?.state ?? "").toUpperCase();
+  const prIsSettled = SETTLED_PR.has(resolvedPrState);
+  const ci = prIsSettled ? "" : String(ciState ?? row?.pr?.ci?.state ?? "").toUpperCase();
   if (ci === "SUCCESS") push("ci", "passing");
   else if (ci === "FAILURE" || ci === "ERROR") push("ci", "failing");
   else if (ci === "PENDING" || ci === "IN_PROGRESS") push("ci", "pending");
