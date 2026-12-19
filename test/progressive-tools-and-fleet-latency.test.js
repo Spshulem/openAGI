@@ -6,6 +6,7 @@ import path from "node:path";
 
 import { PROGRESSIVE_CORE_TOOL_NAMES, ToolRegistry, registerCoreTools } from "../src/tool-registry.js";
 import { createFleetCapability, RemoteFleetSupervisor } from "../src/fleet/remote.js";
+import { FleetSupervisor } from "../src/fleet/supervisor.js";
 import { createFleetRoute } from "../src/fleet/routes.js";
 import { auditOpenPrs } from "../src/fleet/pr-audit.js";
 
@@ -383,4 +384,96 @@ test("RemoteFleetSupervisor.threadDetail short-circuits via Promise.any and uses
   const fromSearch = await remote.threadDetail("paseo:srv_mac1.chat-a");
   assert.equal(fromSearch.key, "paseo:srv_mac1.chat-a");
   assert.deepEqual(dispatchOrder, ["node-fast:/fleet/api/threads/paseo%3Asrv_mac1.chat-a"]);
+});
+
+test("FleetSupervisor.threadDetail resolves single row and matching questions without calling getState()", (t) => {
+  const dir = tempDir(t, "openagi-fast-detail-");
+  const nowMs = Date.parse("2026-12-19T04:00:00Z");
+  const sup = new FleetSupervisor({
+    dataDir: dir,
+    runtime: { events: { emit() {} } },
+    now: () => nowMs,
+    enableWatcher: false
+  });
+  t.after(() => sup.stop?.());
+
+  const targetKey = "paseo:srv_1.target";
+  sup.store.recordSnapshot({
+    at: "2026-12-19T03:59:00Z",
+    counts: { total: 2 },
+    threads: [
+      { key: targetKey, kind: "paseo", title: "Target chat", workspace: "openAGI", state: "idle", lastAgentText: "Done checking." },
+      { key: "paseo:srv_1.other", kind: "paseo", title: "Other chat", workspace: "openAGI", state: "idle" }
+    ]
+  });
+  sup.store.upsertQuestion({
+    dedupeKey: `ask:${targetKey}`,
+    kind: "agent-ask",
+    threadKey: targetKey,
+    title: "Approve push?",
+    options: ["Yes", "No"]
+  });
+  sup.store.upsertQuestion({
+    dedupeKey: "ask:paseo:srv_1.other",
+    kind: "agent-ask",
+    threadKey: "paseo:srv_1.other",
+    title: "Unrelated question",
+    options: ["Yes", "No"]
+  });
+
+  // Spy/throw on getState() to prove threadDetail never triggers a full rebuild
+  sup.getState = () => {
+    throw new Error("threadDetail must not call getState()");
+  };
+
+  const detail = sup.threadDetail(targetKey);
+  assert.ok(detail);
+  assert.equal(detail.key, targetKey);
+  assert.equal(detail.title, "Target chat");
+  assert.equal(detail.questions.length, 1);
+  assert.equal(detail.questions[0].title, "Approve push?");
+  assert.equal(detail.scannedAt, "2026-12-19T03:59:00Z");
+});
+
+test("FleetSupervisor.getState memoizes within 2.5s and invalidates on store mutation or TTL expiry", (t) => {
+  const dir = tempDir(t, "openagi-state-cache-");
+  let nowMs = Date.parse("2026-12-19T04:00:00Z");
+  const sup = new FleetSupervisor({
+    dataDir: dir,
+    runtime: { events: { emit() {} } },
+    deps: { now: () => nowMs },
+    enableWatcher: false
+  });
+  t.after(() => sup.stop?.());
+  sup._enableStateCache = true;
+
+  let buildCount = 0;
+  const origLiveSnapshot = sup.liveSnapshot.bind(sup);
+  sup.liveSnapshot = (...args) => {
+    buildCount += 1;
+    return origLiveSnapshot(...args);
+  };
+
+  const s1 = sup.getState();
+  const s2 = sup.getState();
+  assert.equal(s1, s2, "second read within 2.5s returns memoized state object");
+  assert.equal(buildCount, 1);
+
+  // Store mutation bumps mutationVersion and invalidates immediately
+  sup.store.upsertQuestion({
+    dedupeKey: "ask:cache-bust",
+    kind: "agent-ask",
+    threadKey: "paseo:srv_1.bust",
+    title: "Cache bust?",
+    options: ["Yes", "No"]
+  });
+  const s3 = sup.getState();
+  assert.notEqual(s3, s1);
+  assert.equal(buildCount, 2);
+
+  // TTL expiration (> 2.5s) invalidates cache
+  nowMs += 2_600;
+  const s4 = sup.getState();
+  assert.notEqual(s4, s3);
+  assert.equal(buildCount, 3);
 });
