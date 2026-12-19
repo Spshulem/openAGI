@@ -4482,6 +4482,23 @@ Command preview: ${card.command ?? "(not supplied)"}`,
   }
 
   _stateCacheSignature(store) {
+    const mergeSig = this.mergeAttempts?.byPr?.size
+      ? [...this.mergeAttempts.byPr.entries()].map(([k, v]) => `${k}:${v?.status ?? ""}:${v?.clicks ?? 0}:${v?.finishedAt ?? ""}`).join(",")
+      : "";
+    const nativeHandoffs = this.nativeApprovalHandoffs?.() ?? [];
+    const nativeSig = nativeHandoffs.length
+      ? nativeHandoffs.map((h) => `${h?.id ?? ""}:${h?.updatedAt ?? ""}`).join(",")
+      : "";
+    const fn = this.activeWork?.findActiveGoalForThread ?? null;
+    if (fn && !this._stateCacheFnIds) {
+      this._stateCacheFnIds = new WeakMap();
+      this._stateCacheFnSeq = 0;
+    }
+    let fnId = 0;
+    if (fn && typeof fn === "function") {
+      if (!this._stateCacheFnIds.has(fn)) this._stateCacheFnIds.set(fn, ++this._stateCacheFnSeq);
+      fnId = this._stateCacheFnIds.get(fn);
+    }
     return [
       store?.mutationVersion ?? 0,
       this.running ? 1 : 0,
@@ -4498,7 +4515,10 @@ Command preview: ${card.command ?? "(not supplied)"}`,
       this.precedentMemory?.state?.items?.length ?? 0,
       this.config?.enabled ? 1 : 0,
       this.runtime?.outreach?.list?.().length ?? 0,
-      this.runtime?.tasks?.list?.().length ?? 0
+      this.runtime?.tasks?.list?.().length ?? 0,
+      mergeSig,
+      nativeSig,
+      fnId
     ].join("|");
   }
 
