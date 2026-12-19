@@ -609,3 +609,24 @@ test("Paseo timeline fetch backs off unresumable Codex threads and transient fai
   await source2(cfg);
   assert.deepEqual(reads2, ["resolved-broken"], "resolved SDK error must trigger 6h backoff instead of falling through");
 });
+
+test("paseoThread splits combined provider strings for aliases and mergeThreads excludes Paseo-owned claude duplicates", () => {
+  const pt = paseoThread(
+    agent("p-claude", {
+      provider: "claude/claude-opus-5-5",
+      providerSessionId: "sess-123"
+    }),
+    "srv_bb3",
+    [],
+    true
+  );
+  assert.ok(pt.meta.aliases.includes("claude:sess-123"), `expected claude:sess-123 alias, got ${JSON.stringify(pt.meta.aliases)}`);
+
+  const dupByAlias = { key: "claude:sess-123", kind: "claude", id: "sess-123", claudeSessionId: "sess-123", meta: {} };
+  const dupByOwned = { key: "claude:owned-456", kind: "claude", id: "owned-456", claudeSessionId: "owned-456", meta: { paseoOwned: true } };
+  const standalone = { key: "claude:standalone-789", kind: "claude", id: "standalone-789", claudeSessionId: "standalone-789", meta: {} };
+  const merged = mergeThreads({ claude: [dupByAlias, dupByOwned, standalone], paseo: [pt] });
+  assert.equal(merged.find((t) => t.key === "claude:sess-123").excluded, "paseo-migrated");
+  assert.equal(merged.find((t) => t.key === "claude:owned-456").excluded, "paseo-migrated");
+  assert.equal(merged.find((t) => t.key === "claude:standalone-789").excluded, undefined);
+});

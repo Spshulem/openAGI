@@ -732,3 +732,29 @@ test("peer and system resumes and real work clear stale workflow limits", async 
   assert.equal(threads.peer.meta.lastSupervisorAt, iso(20 * MIN));
   assert.equal(threads.system.meta.lastSupervisorAt, iso(20 * MIN));
 });
+
+test("marks Paseo-owned Claude transcripts (respawn prompt or mcp__paseo) so mergeThreads excludes them", async (t) => {
+  const home = makeHome(t);
+  const cwd = "/work/app";
+  const rRespawn = rowsFor("paseo-respawn", cwd);
+  writeTranscript(home, cwd, "paseo-respawn", [
+    rRespawn.prompt('[OpenAGI supervisor] Continuing sleeping session "PR #472" on claude/claude-opus-5-5: fix CI.', iso(20 * MIN)),
+    rRespawn.text("Working on it.", iso(19 * MIN))
+  ], NOW - 18 * MIN);
+  const rMcp = rowsFor("paseo-mcp", cwd);
+  writeTranscript(home, cwd, "paseo-mcp", [
+    rMcp.prompt("Check the status", iso(20 * MIN)),
+    rMcp.tool("mcp__paseo__list_agents", "t1", {}, iso(19 * MIN)),
+    rMcp.result("t1", "[]", iso(18 * MIN))
+  ], NOW - 17 * MIN);
+  const rPlain = rowsFor("plain-cli", cwd);
+  writeTranscript(home, cwd, "plain-cli", [
+    rPlain.prompt("Normal standalone Claude CLI turn", iso(20 * MIN)),
+    rPlain.text("Done.", iso(19 * MIN))
+  ], NOW - 16 * MIN);
+
+  const threads = byId(await listClaudeThreads(makeConfig(home), { now: NOW, peers: new Map() }));
+  assert.equal(threads["paseo-respawn"].meta.paseoOwned, true);
+  assert.equal(threads["paseo-mcp"].meta.paseoOwned, true);
+  assert.equal(threads["plain-cli"].meta.paseoOwned, undefined);
+});

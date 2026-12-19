@@ -712,8 +712,8 @@ export function paseoThread(agent, serverId, entries = [], historyKnown = true, 
   const rawSource = String(agent.labels?.["migration.source"] ?? "").trim().toLowerCase();
   const sourceId = agent.labels?.["migration.sourceId"];
   if (["codex", "claude", "conductor", "antigravity"].includes(rawSource) && sourceId) aliases.push(`${rawSource}:${sourceId}`);
-  const nativeId = agent.persistence?.sessionId ?? agent.runtimeInfo?.sessionId;
-  const rawProvider = String(agent.provider ?? "").trim().toLowerCase();
+  const nativeId = agent.persistence?.sessionId ?? agent.runtimeInfo?.sessionId ?? agent.providerSessionId ?? agent.sessionId;
+  const rawProvider = String(agent.provider ?? "").trim().toLowerCase().split("/")[0];
   if (["codex", "claude", "antigravity"].includes(rawProvider) && nativeId) aliases.push(`${rawProvider}:${nativeId}`);
   const text = stripAgentInternalMarkup(redactSecrets(assistant?.item.text ?? "")).slice(-8000);
   const prRefs = extractPaseoPrRefs(messages.filter(e => e.item.type !== "user_message" || !scheduledRunLabel(e.item.text)), agent.title ?? "");

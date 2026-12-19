@@ -51,5 +51,27 @@ export function collectRuntimeProblems(runtime, now) {
   if (status?.enabled && (status.lastError || status.permissionError || status.requiresFullDiskAccess)) add("imessage-read", "setup", "The enabled message reader reports an error; send readiness is unverified.",
     "Inspect local read and relay readiness and required permissions. Do not grant permissions or send a test message automatically.",
     "An authorized read succeeds and relay freshness advances; sending remains separately authorized.", { hasError: true });
+  const openQuestions = read("fleetRecovery", () => runtime?.fleetSupervisor?.store?.openQuestions?.() ?? null);
+  if (Array.isArray(openQuestions)) {
+    const authCards = openQuestions.filter((q) =>
+      q?.status !== "resolved"
+      && q?.kind === "infra"
+      && /\b(?:logged\s*out|login|auth_unavailable|not\s+logged\s+in)\b/i.test(`${q.title ?? ""} ${q.body ?? ""}`)
+    );
+    const deliverCards = openQuestions.filter((q) => q?.status !== "resolved" && q?.kind === "deliver");
+    const blockedDeliveryThreads = new Set(
+      deliverCards.flatMap((q) => [...(q.threadKey ? [q.threadKey] : []), ...(Array.isArray(q.threadKeys) ? q.threadKeys : [])])
+    ).size;
+    if (authCards.length >= 2 || deliverCards.length >= 2 || blockedDeliveryThreads >= 2) {
+      add(
+        "fleet-auth-or-delivery-loop",
+        "code",
+        `Recurring fleet recovery failures: ${authCards.length} open login/auth cards and ${deliverCards.length} open delivery-blocked cards (${blockedDeliveryThreads} threads).`,
+        "Audit Paseo-vs-CLI session aliasing (ensure combined provider strings and Paseo-owned transcripts are excluded from standalone CLI resumes) and verify dead/disconnected session auto-respawn handles active goals without duplicating owner decision cards.",
+        "Zero duplicate Paseo-owned logged-out CLI cards and disconnected deliveries either respawn or settle cleanly when an owner decision card is already open.",
+        { authCards: authCards.length, deliverCards: deliverCards.length, blockedDeliveryThreads }
+      );
+    }
+  }
   return { checks, problems };
 }

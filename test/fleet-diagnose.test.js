@@ -8,6 +8,7 @@ import { FleetStore } from "../src/fleet/store.js";
 import { FleetSupervisor } from "../src/fleet/supervisor.js";
 import { resolveFleetConfig } from "../src/fleet/contracts.js";
 import { createDiagnoseModels, diagnoseDue, readDiagnoseInputs } from "../src/fleet/suggestions.js";
+import { collectRuntimeProblems } from "../src/fleet/runtime-diagnostics.js";
 import { october13 } from "./fixtures/fleet-diagnose.js";
 
 const NOW = new Date(2026, 9, 13, 20).getTime();
@@ -333,4 +334,24 @@ test("event rates use each metric's actual lookback", () => {
     }
     assert.equal(report.anomalies.find((a) => a.metric === "review-failures").eventsPerDay, 5);
   }
+});
+
+test("collectRuntimeProblems flags recurring fleet auth or delivery loops", () => {
+  const { checks, problems } = collectRuntimeProblems({
+    fleetSupervisor: {
+      store: {
+        openQuestions: () => [
+          { status: "open", kind: "infra", title: "Claude logged out. Run /login?", body: "a stopped" },
+          { status: "open", kind: "infra", title: "Claude logged out. Run /login?", body: "b stopped" },
+          { status: "open", kind: "deliver", title: "1 thread blocked", threadKeys: ["paseo:s.1"] }
+        ]
+      }
+    }
+  }, NOW);
+  assert.equal(checks.fleetRecovery, "measured");
+  const loop = problems.find((p) => p.metric === "runtime:fleet-auth-or-delivery-loop");
+  assert.ok(loop, "expected runtime:fleet-auth-or-delivery-loop problem");
+  assert.equal(loop.remedy, "code");
+  assert.equal(loop.evidence.measured.authCards, 2);
+  assert.equal(loop.evidence.measured.deliverCards, 1);
 });
