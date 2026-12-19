@@ -510,7 +510,8 @@ export async function failoverPaseoSessionProvider({
   excludeModelIds = [],
   unavailableModelsByProvider = null,
   exhaustedProviders = [],
-  allowSameProvider = true
+  allowSameProvider = true,
+  respawnSleeping = false
 } = {}) {
   if (!config?.paseo?.enabled || thread?.kind !== "paseo") {
     return { ok: false, detail: "Paseo is not enabled for this thread." };
@@ -581,29 +582,47 @@ export async function failoverPaseoSessionProvider({
     const extraExcludedSame = (Array.isArray(excludeModelIds) ? excludeModelIds : [])
       .map((m) => String(m ?? "").trim().toLowerCase())
       .filter(Boolean);
+    const healthySleepingRespawn = Boolean(respawnSleeping && !thread?.error?.kind);
     const excludedModelsFor = (providerId) => {
       const p = String(providerId ?? "").trim().toLowerCase();
       const hostBlocked = Array.isArray(unavailableMap[p])
         ? unavailableMap[p].map((m) => String(m ?? "").trim().toLowerCase()).filter(Boolean)
         : [];
-      const base = p === exhaustedProvider ? [exhaustedModel, ...extraExcludedSame, ...hostBlocked] : hostBlocked;
+      const base = p === exhaustedProvider
+        ? [...(healthySleepingRespawn ? [] : [exhaustedModel]), ...extraExcludedSame, ...hostBlocked]
+        : hostBlocked;
       return [...new Set(base.filter(Boolean))];
     };
     const combinedReason = `${String(reason ?? "")} ${String(thread?.error?.text ?? "")}`;
     const routeScopedFailure = /model|capacity|overload|route|unknown provider|unavailable/i.test(combinedReason)
       && !/usage|weekly|daily|session\s+limit|quota|rate\s+limit|logged\s*out|auth|no\s+auth\s+available|no\s+available\s+accounts|out\s+of\s+credits|all\s+accounts\s+(?:are\s+)?(?:disabled|exhausted|unavailable)|provider\s+(?:is\s+)?(?:disabled|unavailable)/i.test(combinedReason);
     // Prefer a different ready model on the same provider first (at most once
-    // per chain via `allowSameProvider`). Excluding both the current model,
-    // all ancestor-tried models, and host-known broken models prevents
-    // ping-pong loops between two unavailable models on the same provider.
+    // per chain via `allowSameProvider`). For a healthy sleeping respawn (no
+    // provider error), keep the session's own ready provider/model when possible.
     let chosen = null;
     let chosenModel = null;
-    for (const entry of (routeScopedFailure && allowSameProvider) ? readySameProvider : []) {
-      const model = selectPreferredModel(entry, usageCounts, null, { excludeModelIds: excludedModelsFor(entry.provider) });
-      if (model?.id) {
-        chosen = entry;
-        chosenModel = model;
-        break;
+    if (healthySleepingRespawn) {
+      for (const entry of readySameProvider) {
+        const entryProviderLower = String(entry?.provider ?? "").toLowerCase();
+        const preferredSameModel = exhaustedModel || priorityModelFor(preferences, entryProviderLower);
+        const model = selectPreferredModel(entry, usageCounts, preferredSameModel, {
+          excludeModelIds: excludedModelsFor(entry.provider)
+        });
+        if (model?.id) {
+          chosen = entry;
+          chosenModel = model;
+          break;
+        }
+      }
+    }
+    if (!chosen) {
+      for (const entry of (routeScopedFailure && allowSameProvider) ? readySameProvider : []) {
+        const model = selectPreferredModel(entry, usageCounts, null, { excludeModelIds: excludedModelsFor(entry.provider) });
+        if (model?.id) {
+          chosen = entry;
+          chosenModel = model;
+          break;
+        }
       }
     }
     if (!chosen && !readyAlternates.length) {
@@ -681,7 +700,8 @@ export async function failoverPaseoSessionProvider({
         && allowSameProvider
         && candModel
         && candModel !== exhaustedModel;
-      if (candProv === exhaustedProvider && !sameProviderAlternate) return false;
+      const sameProviderHealthyRespawn = healthySleepingRespawn && candProv === exhaustedProvider;
+      if (candProv === exhaustedProvider && !sameProviderAlternate && !sameProviderHealthyRespawn) return false;
       if (!titlesMatchForFailover(baseTitle, cand.title)) return false;
       const candCreatedMs = Date.parse(cand.createdAt ?? cand.updatedAt ?? "") || 0;
       if (minCreatedMs > 0 && candCreatedMs > 0 && candCreatedMs < minCreatedMs) return false;
@@ -720,9 +740,11 @@ export async function failoverPaseoSessionProvider({
       ? `Tracked Goal: ${formatFailoverExcerpt(goalContext.goal, 1500)}\nDefinition of Done: ${formatFailoverExcerpt(goalContext.doneCriteria || "Verify all in-scope work is complete.", 2000)}\n`
       : "";
     const prompt = [
-      `[OpenAGI supervisor] Automatic provider failover: continuing "${promptTitle}" on ${chosen.provider}/${chosenModel.id} because the previous ${exhaustedProvider} runtime hit ${formatFailoverExcerpt(reason, 300)}.`,
+      healthySleepingRespawn
+        ? `[OpenAGI supervisor] Continuing sleeping session "${promptTitle}" on ${chosen.provider}/${chosenModel.id}: ${formatFailoverExcerpt(reason, 300)}.`
+        : `[OpenAGI supervisor] Automatic provider failover: continuing "${promptTitle}" on ${chosen.provider}/${chosenModel.id} because the previous ${exhaustedProvider} runtime hit ${formatFailoverExcerpt(reason, 300)}.`,
       prLine + goalLine,
-      priorTail ? `Recent conversation before quota block:\n${priorTail}` : "",
+      priorTail ? `${healthySleepingRespawn ? "Recent conversation before session slept:" : "Recent conversation before quota block:"}\n${priorTail}` : "",
       "Instructions: First run `git status -sb` and `git log -n 3 --oneline` in this workspace to inspect what already landed or is uncommitted. Continue the unfinished in-scope work seamlessly without redoing completed steps. Respect hard red lines: do not merge PRs, deploy to production, send external customer messages, or spend money without explicit owner confirmation."
     ].filter(Boolean).join("\n\n");
 
@@ -733,7 +755,7 @@ export async function failoverPaseoSessionProvider({
     // Reuse the existing Paseo agent IN-PLACE when switching models on the
     // SAME provider instead of creating a duplicate chat in Recents.
     const sameProviderChoice = String(chosen.provider).toLowerCase() === exhaustedProvider;
-    if (sameProviderChoice && typeof ref?.send === "function") {
+    if (!healthySleepingRespawn && sameProviderChoice && typeof ref?.send === "function") {
       const atomicApply = ref?.applyConfig ?? api?.agents?.applyConfig ?? api?.applyAgentConfig ?? null;
       const setModelFn = ref?.setModel ?? api?.agents?.setModel ?? api?.setAgentModel ?? null;
       const setThinkingFn = ref?.setThinkingOption ?? api?.agents?.setThinkingOption ?? api?.setAgentThinkingOption ?? null;

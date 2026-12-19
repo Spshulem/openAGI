@@ -13070,7 +13070,7 @@ Command preview: ${card.command ?? "(not supplied)"}`,
   }
 
   // `manual: true` marks an owner-initiated switch (route/tool); automatic callers leave it unset.
-  async switchPaseoProvider(threadKey, { preferredProviders = null, reason = null, linked = null, manual = false } = {}) {
+  async switchPaseoProvider(threadKey, { preferredProviders = null, reason = null, linked = null, manual = false, respawnSleeping = false } = {}) {
     const cleanKey = typeof threadKey === "string" ? threadKey.trim() : "";
     const held = this.ownerDirective({ threadKey: cleanKey }, "act");
     if (held) return { ok: false, status: "blocked", detail: directiveReason(held.kind) };
@@ -13112,7 +13112,7 @@ Command preview: ${card.command ?? "(not supplied)"}`,
     }
     // The Paseo auto-resume plugin switches providers inside the same chat; two
     // systems must never switch one chat. Owner-initiated switches still run.
-    if (manual !== true && autoResumeOwnsPaseoFailover(this.store.preferences())) {
+    if (manual !== true && respawnSleeping !== true && autoResumeOwnsPaseoFailover(this.store.preferences())) {
       return { ok: false, status: "skipped", skippedByOwner: true, detail: "Paseo auto-resume owns provider failover for Paseo sessions (paseoFailoverOwner=auto-resume)." };
     }
     const matchingOpen = this.store.openQuestions().find((q) => q.threadKey === cleanKey || (q.threadKeys ?? []).includes(cleanKey)) ?? null;
@@ -13198,14 +13198,17 @@ Command preview: ${card.command ?? "(not supplied)"}`,
     const unavailableModelsByProvider = parsed?.serverId
       ? (this.store.unavailableModelsByProvider?.(parsed.serverId) ?? {})
       : {};
+    const healthySleepingRespawn = Boolean(respawnSleeping && !thread?.error?.kind);
     const ancestorExcludeModels = [
       ...(srcProvider && Array.isArray(chain.triedModelsByProvider?.[srcProvider]) ? chain.triedModelsByProvider[srcProvider] : []),
-      ...(srcModel ? [srcModel] : [])
+      ...(!healthySleepingRespawn && srcModel ? [srcModel] : [])
     ];
     // Allow at most 1 same-provider model retry per chain; if that retry also
     // failed (or this provider was already tried in an earlier hop), cross over
     // to an alternate provider instead of ping-ponging between two broken models.
-    const allowSameProvider = chain.sameProviderHops < 1 && !(srcProvider && chain.triedProviders?.has?.(srcProvider));
+    const allowSameProvider = healthySleepingRespawn
+      ? true
+      : (chain.sameProviderHops < 1 && !(srcProvider && chain.triedProviders?.has?.(srcProvider)));
     let exhaustedProviders = [];
     const readExhausted = this.deps.readExhaustedProviders
       ?? (process.env.NODE_TEST_CONTEXT ? null : () => readExhaustedLoadBalancerProviders());
@@ -13236,6 +13239,7 @@ Command preview: ${card.command ?? "(not supplied)"}`,
         unavailableModelsByProvider,
         exhaustedProviders,
         allowSameProvider,
+        respawnSleeping,
         ownerApproved: owned.approved === true,
         beforeCreate: () => {
           const claim = this.store.claimFailoverIntent(cleanKey, {
@@ -16908,6 +16912,8 @@ Command preview: ${card.command ?? "(not supplied)"}`,
     const openActions = store.actions(config.limits.maxActionsKept).filter((action) => OPEN_ACTION.has(action.status));
     const seenActions = new Set();
     let sends = 0;
+    let sleepingRespawnsThisTick = 0;
+    const MAX_SLEEPING_RESPAWNS_PER_TICK = 2;
     // Threads a send was tried for this tick, whatever the outcome.
     const attempted = new Set();
     // One app thread can back two fleet threads (a Conductor session and the
@@ -19003,11 +19009,13 @@ Command preview: ${card.command ?? "(not supplied)"}`,
       // PR read just above) goes first: checked again right before each send.
       if (decision.action === "nudge" && target?.meta?.paseoClosed) {
         const playbookStr = String(decision.playbook ?? "");
-        const isActionableRespawnPlaybook = ["resume", "merge-ready", "goal-continuation"].includes(playbookStr)
+        const isActionableRespawnPlaybook = ["resume", "merge-ready", "goal-continuation", "infra-recovered"].includes(playbookStr)
           || playbookStr.startsWith("unblock-");
         const hasUnsettledPr = Boolean(item?.pr && !SETTLED_PR_STATES.has(String(item.pr.state ?? "").toUpperCase()));
         const respawnGoal = this.activeWork?.findActiveGoalForThread?.(decision.threadKey, item?.pr?.ref ?? target?.prRefs?.[0] ?? null) ?? null;
         const hasActiveGoal = Boolean(respawnGoal && respawnGoal.state !== "done" && !respawnGoal.outcomeVerified && respawnGoal.state !== "paused");
+        const lastActivityMs = Math.max(Date.parse(target.lastAgentAt ?? "") || 0, Date.parse(target.lastActivityAt ?? "") || 0);
+        const recentEnoughForRespawn = lastActivityMs > 0 && started - lastActivityMs <= 7 * 24 * 3600_000;
         const respawnChain = store.failoverChainInfo?.(target.key) ?? { recentHops: 0 };
         this._paseoClosedRespawnCooldown ??= new Map();
         const respawnCooldownClear = (this._paseoClosedRespawnCooldown.get(target.key) ?? 0) <= started;
@@ -19015,6 +19023,8 @@ Command preview: ${card.command ?? "(not supplied)"}`,
           && String(target.key ?? "").startsWith("paseo:")
           && isActionableRespawnPlaybook
           && (hasUnsettledPr || hasActiveGoal)
+          && (recentEnoughForRespawn || hasActiveGoal)
+          && sleepingRespawnsThisTick < MAX_SLEEPING_RESPAWNS_PER_TICK
           && !target.watchOnly
           && !target.meta?.isSubagent
           && !target.meta?.paseoBackground
@@ -19026,9 +19036,12 @@ Command preview: ${card.command ?? "(not supplied)"}`,
         if (canRespawnPaseoClosed) {
           this._paseoClosedRespawnCooldown.set(target.key, started + AUTO_MODEL_FAILOVER_COOLDOWN_MS);
           const respawnReason = clampText(`Respawning sleeping Paseo session (${playbookStr}): ${decision.reason || decision.message || "continue actionable work"}`, 220);
-          const switched = await this.switchPaseoProvider(target.key, { reason: respawnReason });
+          const switched = await this.switchPaseoProvider(target.key, { reason: respawnReason, respawnSleeping: true });
           if (switched?.ok) {
-            if (!switched.reused) sends += 1;
+            if (!switched.reused) {
+              sends += 1;
+              sleepingRespawnsThisTick += 1;
+            }
             attempted.add(decision.threadKey);
             failedOverKeys.add(decision.threadKey);
             this._lastTickRemediation.set(decision.threadKey, {
@@ -19152,6 +19165,7 @@ Command preview: ${card.command ?? "(not supplied)"}`,
           this._paseoClosedRespawnCooldown ??= new Map();
           const respawnCooldownClear = (this._paseoClosedRespawnCooldown.get(targetThread.key) ?? 0) <= started;
           const canRespawnClosedPr = String(targetThread.key ?? "").startsWith("paseo:")
+            && sleepingRespawnsThisTick < MAX_SLEEPING_RESPAWNS_PER_TICK
             && !targetThread.meta?.isSubagent
             && !targetThread.meta?.paseoBackground
             && !targetThread.meta?.parentAgentId
@@ -19161,9 +19175,12 @@ Command preview: ${card.command ?? "(not supplied)"}`,
           if (!canRespawnClosedPr) continue;
           this._paseoClosedRespawnCooldown.set(targetThread.key, started + AUTO_MODEL_FAILOVER_COOLDOWN_MS);
           const respawnReason = clampText(`${openPrRef} is not ready to merge (${fixable.join("; ")}). Respawning sleeping Paseo session to fix checks/conflicts.`, 220);
-          const switched = await this.switchPaseoProvider(targetThread.key, { reason: respawnReason });
+          const switched = await this.switchPaseoProvider(targetThread.key, { reason: respawnReason, respawnSleeping: true });
           if (switched?.ok) {
-            if (!switched.reused) sends += 1;
+            if (!switched.reused) {
+              sends += 1;
+              sleepingRespawnsThisTick += 1;
+            }
             attempted.add(targetThread.key);
             failedOverKeys.add(targetThread.key);
             this._lastTickRemediation.set(targetThread.key, {

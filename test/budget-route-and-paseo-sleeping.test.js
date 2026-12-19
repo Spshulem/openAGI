@@ -10,6 +10,7 @@ import { isMainDataRoute } from "../src/main-data-router.js";
 import { createDurableRuntime, createHostedInterface } from "../src/index.js";
 import { NodeRegistry } from "../src/node-registry.js";
 import { createPaseoSource } from "../src/fleet/sources/paseo.js";
+import { failoverPaseoSessionProvider } from "../src/fleet/paseo-delivery.js";
 import { deriveProjectInfo } from "../src/fleet/coordinator.js";
 import { FleetSupervisor } from "../src/fleet/supervisor.js";
 import { resolveFleetConfig } from "../src/fleet/contracts.js";
@@ -396,4 +397,121 @@ test("deriveProjectInfo rejects opaque hex imported-history and codex-worktrees 
     workspace: "cafe"
   });
   assert.equal(realWord.name, "cafe");
+});
+
+test("failoverPaseoSessionProvider with respawnSleeping keeps healthy same provider/model and reuses continuation", async () => {
+  const created = [];
+  const existingAgents = [
+    {
+      id: "sleeping-1",
+      title: "Fix bb-recorder#472 CI",
+      cwd: "/home/dev/Dev/bb-recorder",
+      provider: "claude",
+      model: "claude-opus-5-5",
+      status: "closed",
+      updatedAt: "2026-12-19T04:00:00.000Z"
+    }
+  ];
+  const api = {
+    serverId: "srv_local",
+    providers: {
+      waitForReady: async () => ({
+        entries: [
+          {
+            provider: "claude",
+            status: "ready",
+            models: [{ id: "claude-opus-5-5", label: "Opus 5.5" }, { id: "claude-sonnet-5-5", label: "Sonnet 5.5" }],
+            modes: [{ id: "bypassPermissions", label: "Bypass" }]
+          },
+          {
+            provider: "codex",
+            status: "ready",
+            models: [{ id: "gpt-6.3-astra", label: "Astra" }],
+            modes: [{ id: "full-access", label: "Full access" }]
+          }
+        ]
+      })
+    },
+    agents: {
+      ref: (id) => ({
+        current: () => existingAgents.find((a) => a.id === id) ?? null,
+        refresh: async () => {},
+        send: async () => { throw new Error("should not call ref.send on closed healthy respawn"); },
+        applyConfig: async () => { throw new Error("should not mutate closed agent config"); },
+        timeline: {
+          refetch: async () => ({
+            entries: [
+              { item: { type: "user_message", text: "Fix the failing macOS check on PR #472." } },
+              { item: { type: "assistant_message", text: "Running verification now." } }
+            ]
+          })
+        }
+      }),
+      list: async () => ({ entries: existingAgents.map((agent) => ({ agent })), pageInfo: { hasMore: false } }),
+      create: async (opts) => {
+        created.push(opts);
+        const rec = {
+          id: `cont-${created.length}`,
+          title: opts.title,
+          cwd: opts.cwd,
+          provider: String(opts.config.provider).split("/")[0],
+          model: String(opts.config.provider).split("/")[1],
+          status: "idle",
+          createdAt: "2026-12-19T05:00:00.000Z",
+          updatedAt: "2026-12-19T05:00:00.000Z"
+        };
+        existingAgents.push(rec);
+        return { id: rec.id, ...rec };
+      }
+    }
+  };
+  const client = {
+    ...api,
+    info: { serverId: "srv_local" },
+    connect: async () => {},
+    close: async () => {},
+    hosts: {
+      list: async () => ({ self: { serverId: "srv_local" }, hosts: [{ serverId: "srv_local", enabled: true, status: "online" }] }),
+      client: async () => api
+    }
+  };
+  const thread = {
+    key: "paseo:srv_local.sleeping-1",
+    id: "sleeping-1",
+    kind: "paseo",
+    title: "Fix bb-recorder#472 CI",
+    prRefs: ["buildbetter-app/bb-recorder#472"],
+    lastAgentAt: "2026-12-19T04:00:00.000Z",
+    error: null,
+    meta: { serverId: "srv_local", paseoCwd: "/home/dev/Dev/bb-recorder", provider: "claude", model: "claude-opus-5-5", paseoClosed: true }
+  };
+  const cfg = { paseo: { enabled: true, url: "ws://127.0.0.1:6767/ws" } };
+
+  const first = await failoverPaseoSessionProvider({
+    config: cfg,
+    thread,
+    reason: "CI red on bb-recorder#472",
+    factory: () => client,
+    respawnSleeping: true
+  });
+  assert.equal(first.ok, true, JSON.stringify(first));
+  assert.equal(first.reused, undefined);
+  assert.equal(first.toProvider, "claude");
+  assert.equal(first.toModel, "claude-opus-5-5");
+  assert.equal(created.length, 1);
+  assert.match(created[0].prompt, /Continuing sleeping session/);
+  assert.match(created[0].prompt, /before session slept:/);
+  assert.doesNotMatch(created[0].prompt, /quota block/i);
+
+  const second = await failoverPaseoSessionProvider({
+    config: cfg,
+    thread,
+    reason: "CI red on bb-recorder#472",
+    factory: () => client,
+    respawnSleeping: true
+  });
+  assert.equal(second.ok, true, JSON.stringify(second));
+  assert.equal(second.reused, true);
+  assert.equal(second.newKey, first.newKey);
+  assert.equal(created.length, 1, "reuses existing same-provider continuation instead of duplicating");
 });
