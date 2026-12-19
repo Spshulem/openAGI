@@ -9143,7 +9143,7 @@ Command preview: ${card.command ?? "(not supplied)"}`,
         ...(proactive ? { proactive: true, proactiveMeta } : {})
       };
     };
-    if (workerOnlyPaired) {
+    if (workerOnlyPaired && metadata?.kind === "follow_through_verification") {
       const noticeId = stableMsgId || `msg_ftw_${shortHash(`${dedupeKey || cleanContent}:${nowMs}`)}`;
       this.store.enqueuePendingChatNotice({
         id: noticeId,
