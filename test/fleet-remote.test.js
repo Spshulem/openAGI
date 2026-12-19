@@ -859,6 +859,25 @@ test('an image send over the link limit becomes a bounded handoff-file send', as
   assert.doesNotMatch(String(remote.getState().lastError), /unavailable/);
 });
 
+test('the long-message artifact does not consume one of the eight screenshot slots', async t => {
+  const { remote, route } = sendFixture(t);
+  route({
+    'POST /fleet/api/handoff-files': (payload) => ({ status: 200, body: {
+      file: { status: 'complete', id: payload.body.sha256, name: payload.body.name, size: payload.body.size }
+    } }),
+    'POST /fleet/api/send': (payload) => ({ status: 200, body: {
+      delivery: { status: 'sent', route: 'paseo-send', detail: 'Paseo message with handoff files' },
+      receivedFiles: payload.body.files?.length ?? 0
+    } })
+  });
+  const images = Array.from({ length: 8 }, (_, index) => ({
+    name: `shot-${index + 1}.png`, mimeType: 'image/png', data: 'A'.repeat(40 * 1024)
+  }));
+  const result = await remote.sendOwnerMessage('paseo:s.ios', 'x'.repeat(16_001), { images });
+  assert.equal(result.delivery.status, 'sent');
+  assert.equal(result.receivedFiles, 9, '8 screenshots plus the long-message artifact');
+});
+
 test('a send that never reached the computer is retried, bounded, and each attempt is on the receipt', async t => {
   const { remote, route, sends } = sendFixture(t);
   let failures = 1;

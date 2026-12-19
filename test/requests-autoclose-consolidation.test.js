@@ -433,6 +433,8 @@ test("Routes share supervisor.requestsLedger, find owners of completed work, emi
   assert.ok(reqTool);
   assert.equal(reqTool.needsConfirmation, true);
   assert.equal(reqTool.sideEffects, false);
+  assert.equal(reqTool.sideEffectsFor({ action: "list" }), false);
+  assert.equal(reqTool.sideEffectsFor({ action: "update" }), true);
   assert.equal(reqTool.confirmationRequired({ action: "list" }), false);
   assert.equal(reqTool.confirmationRequired({ action: "update" }), true);
   assert.equal(reqTool.supervisorAutoApprove, true);

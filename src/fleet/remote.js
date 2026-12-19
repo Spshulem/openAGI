@@ -18,7 +18,7 @@ import { buildActiveSummary, buildCatchUpSummary, buildSupervisorCard, buildSupe
 import { METADATA_CARD_OPS, batchActCards, normalizeBatchCardsInput, selectBatchTargetCards } from './coordinator.js';
 import { isSuppressedByQuietCadence, normalizePreferences } from './preferences.js';
 import { rankCombinedSearchResults, searchFleet } from './search.js';
-import { INLINE_TEXT_MAX, MAX_HANDOFF_FILES, filesFingerprint, longTextFileName, longTextPointer, uploadInChunks } from './handoff-blobs.js';
+import { INLINE_TEXT_MAX, MAX_HANDOFF_FILES, filesFingerprint, isLongTextRef, longTextFileName, longTextPointer, uploadInChunks } from './handoff-blobs.js';
 import { ageFreshness, markCardEvidence, prEvidence } from './freshness.js';
 import { foldTerminalOutcome, mergeCardBlocked, terminalEntry } from './terminal-prs.js';
 import { appendSharedThreadMessages } from '../shared-conversations.js';
@@ -1104,7 +1104,8 @@ export class RemoteFleetSupervisor {
       // Keep the image bytes intact and move them through the existing
       // content-addressed handoff store. Chunk uploads stay below the node
       // command limit, and the final send carries only sha256 file refs.
-      if (originalImages.length + (fileRefs?.length ?? 0) > MAX_HANDOFF_FILES) {
+      const pickedFileCount = (fileRefs ?? []).filter((file) => !isLongTextRef(file)).length;
+      if (originalImages.length + pickedFileCount > MAX_HANDOFF_FILES) {
         throw Object.assign(new Error(`Not sent: ${originalImages.length} screenshots exceed the ${MAX_HANDOFF_FILES}-file handoff limit. Send fewer images or a smaller combined set.`), { retryable: false, uncertain: false, kind: 'too-large' });
       }
       const uploaded = [];

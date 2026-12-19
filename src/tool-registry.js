@@ -96,6 +96,11 @@ export class ToolRegistry {
       scrutinyConfirmationRequired: typeof tool.scrutinyConfirmationRequired === "function"
         ? tool.scrutinyConfirmationRequired
         : null,
+      // A combined tool may expose a read-only branch while retaining a
+      // mutating branch (for example fleet_requests list vs update). This
+      // keeps read-only tools visible to watch turns without weakening the
+      // side-effect firewall for the mutating branch.
+      sideEffectsFor: typeof tool.sideEffectsFor === "function" ? tool.sideEffectsFor : null,
       // Resolve approval-critical facts (for example the immutable target
       // node) before the card is created. The prepared args are what the user
       // sees, approves, and the confirmed handler later receives.
@@ -311,7 +316,10 @@ export class ToolRegistry {
     // Scrutiny 'watch' policy: read-only turns hard-block side-effecting
     // tools (defense in depth — the filtered tool list is advisory to the
     // model, this gate is not).
-    if (context?.__scrutinyPolicy === "read-only" && tool.sideEffects) {
+    const sideEffects = tool.sideEffectsFor
+      ? safeSideEffects(tool.sideEffectsFor, args ?? {}, context)
+      : tool.sideEffects;
+    if (context?.__scrutinyPolicy === "read-only" && sideEffects) {
       return {
         ok: false,
         error: `Tool ${name} is blocked this turn: scrutiny verdict 'watch' permits read-only tools only.`
@@ -320,7 +328,7 @@ export class ToolRegistry {
     // Scope watches compare evidence only. Enforce this before preparing an
     // approval; even a held send would put an unrelated decision in the inbox.
     const watchId = this.monitoringTurns.get(context);
-    if (watchId && tool.sideEffects) {
+    if (watchId && sideEffects) {
       const ownBlock = name === "move_task" && args?.id === watchId && args.status === "blocked"
         && Object.keys(args).every(k => ["id", "status", "description", "waitForFleet"].includes(k));
       if (!ownBlock) {
@@ -345,7 +353,7 @@ export class ToolRegistry {
     const toolConfirm = tool.needsConfirmation && safeConfirmationRequired(tool.confirmationRequired, invocationArgs, context);
     if (context?.signal?.aborted) return { ok: false, error: "Request cancelled; tool was not run." };
     const scrutinyConfirm = context?.__scrutinyPolicy === "confirm"
-      && tool.sideEffects
+      && sideEffects
       && safeConfirmationRequired(tool.scrutinyConfirmationRequired, invocationArgs, context);
     if ((toolConfirm || scrutinyConfirm) && !context?.__confirmed && this.pendingActions) {
       const summary = tool.summarize ? safeSummarize(tool.summarize, invocationArgs) : `Run ${name}`;
@@ -813,6 +821,10 @@ function safeSummarize(fn, args) {
 
 function safeConfirmationRequired(fn, args, context) {
   if (typeof fn !== "function") return true;
+  try { return fn(args ?? {}, context ?? {}) !== false; } catch { return true; }
+}
+
+function safeSideEffects(fn, args, context) {
   try { return fn(args ?? {}, context ?? {}) !== false; } catch { return true; }
 }
 
