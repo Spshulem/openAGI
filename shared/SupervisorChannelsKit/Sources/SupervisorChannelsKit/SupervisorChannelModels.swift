@@ -808,20 +808,30 @@ public enum SupervisorChannelGrouping {
         return now.timeIntervalSince(date) < maxQueueAgeSeconds
     }
 
+    private static func isWithinFailedWindow(_ iso: String?, now: Date?, maxAge: TimeInterval) -> Bool {
+        guard let now else { return true }
+        guard let iso, let date = parseFlexibleISO8601(iso) else { return false }
+        return now.timeIntervalSince(date) <= maxAge
+    }
+
     public static func statusBucket(
         for session: SupervisorSessionBrief,
         openQuestionThreadKeys: Set<String> = [],
         readyReviewThreadKeys: Set<String> = [],
-        failedThreadKeys: Set<String> = []
+        failedThreadKeys: Set<String> = [],
+        authoritativeNeedsYou: Bool = false,
+        now: Date? = nil,
+        maxFailedAgeSeconds: TimeInterval = 48 * 3600
     ) -> SupervisorWorkspaceStatusBucket {
         let lower = session.state.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
 
         if openQuestionThreadKeys.contains(session.id)
-            || ["needs-human", "needs-input", "waiting", "waiting-human", "blocked-on-owner", "permission", "input"].contains(lower) {
+            || (!authoritativeNeedsYou && ["needs-human", "needs-input", "waiting", "waiting-human", "blocked-on-owner", "permission", "input"].contains(lower)) {
             return .needsInput
         }
         if failedThreadKeys.contains(session.id)
-            || ["error", "failed", "infra-blocked", "stalled", "aborted", "crashed", "ci-failed", "blocked"].contains(lower) {
+            || (["error", "failed", "infra-blocked", "stalled", "aborted", "crashed", "ci-failed", "blocked"].contains(lower)
+                && isWithinFailedWindow(session.lastActivityISO, now: now, maxAge: maxFailedAgeSeconds)) {
             return .failed
         }
         if readyReviewThreadKeys.contains(session.id)
@@ -844,7 +854,10 @@ public enum SupervisorChannelGrouping {
         readyReviewThreadKeys: Set<String> = [],
         failedThreadKeys: Set<String> = [],
         displayMap: [String: String] = [:],
-        pinnedProjects: Set<String> = []
+        pinnedProjects: Set<String> = [],
+        authoritativeNeedsYou: Bool = false,
+        now: Date? = nil,
+        maxFailedAgeSeconds: TimeInterval = 48 * 3600
     ) -> [SupervisorStatusBucketGroup] {
         let pinnedNorm = Set(
             pinnedProjects
@@ -858,7 +871,10 @@ public enum SupervisorChannelGrouping {
                 for: session,
                 openQuestionThreadKeys: openQuestionThreadKeys,
                 readyReviewThreadKeys: readyReviewThreadKeys,
-                failedThreadKeys: failedThreadKeys
+                failedThreadKeys: failedThreadKeys,
+                authoritativeNeedsYou: authoritativeNeedsYou,
+                now: now,
+                maxFailedAgeSeconds: maxFailedAgeSeconds
             )
             byBucket[bucket, default: []].append(session)
         }
@@ -977,7 +993,7 @@ public enum SupervisorChannelGrouping {
         }
     }
 
-    private static func parseFlexibleISO8601(_ string: String) -> Date? {
+    public static func parseFlexibleISO8601(_ string: String) -> Date? {
         CachedISO8601Parser.parse(string)
     }
 }

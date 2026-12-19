@@ -2472,3 +2472,34 @@ test("backoffIntent escalates immediately once retry budget is exhausted even in
   assert.equal(decision.action, "ask-user", "exhausted overload retries should escalate immediately without waiting for cooldown or another backoff");
   assert.equal(decision.question.kind, "stuck");
 });
+
+test("unreachableDecision suppresses stale >24h unreachable CLI sessions without an open PR", () => {
+  const staleThread = makeThread({
+    key: "codex:stale-unreachable-1",
+    kind: "codex",
+    app: "codex",
+    agentStatus: "aborted",
+    prRefs: [],
+    live: null,
+    meta: { originator: "codex_sdk_ts" },
+    lastAgentAt: ago(36 * 60 * MIN),
+    lastActivityAt: ago(36 * 60 * MIN),
+    error: null
+  });
+  const staleDecision = run(staleThread, { pr: null, delivery: { mode: "cli" } }).decision;
+  assert.equal(staleDecision.action, "none");
+  assert.match(staleDecision.reason, /stale unreachable/i);
+
+  const recentThread = { ...staleThread, key: "codex:recent-unreachable-1", lastAgentAt: ago(2 * 60 * MIN), lastActivityAt: ago(2 * 60 * MIN) };
+  const recentDecision = run(recentThread, { pr: null, delivery: { mode: "cli" } }).decision;
+  assert.equal(recentDecision.action, "ask-user");
+  assert.equal(recentDecision.question.kind, "open");
+
+  const staleWithOpenPr = { ...staleThread, key: "codex:stale-open-pr-1", prRefs: ["Spshulem/openAGI#123"] };
+  const openPrDecision = run(staleWithOpenPr, {
+    pr: { ref: "Spshulem/openAGI#123", state: "OPEN", head: HEAD, checks: [], unresolvedThreads: 0 },
+    delivery: { mode: "cli" }
+  }).decision;
+  assert.equal(openPrDecision.action, "ask-user");
+  assert.equal(openPrDecision.question.kind, "open");
+});

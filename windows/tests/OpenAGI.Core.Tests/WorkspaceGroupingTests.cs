@@ -115,6 +115,45 @@ public class WorkspaceGroupingTests
     }
 
     [Fact]
+    public void AuthoritativeNeedsYouAndFailedRecencyWindowMatchMac()
+    {
+        var now = new DateTimeOffset(2026, 12, 19, 6, 0, 0, TimeSpan.Zero);
+        var recent = now.AddHours(-6).ToString("O");
+        var stale = now.AddHours(-72).ToString("O");
+
+        var state = new FleetState(null, true, true,
+            [
+                new FleetThread("paseo:red-recent", "r", null, null, null, null, null, null, "infra-blocked", recent, null, null, null, null, "red", null),
+                new FleetThread("paseo:red-stale", "s", null, null, null, null, null, null, "infra-blocked", stale, null, null, null, null, "red", null),
+                new FleetThread("paseo:red-nh", "nh", null, null, null, null, null, null, "needs-human", recent, null, null, null, null, "red", null),
+            ],
+            [],
+            [
+                new FleetQuestion("q-live", "?", null, [], "paseo:live", [], "agent-ask", true, false, null, null),
+                new FleetQuestion("q-open", "?", null, [], null, ["paseo:unreachable-1", "paseo:unreachable-2"], "open", true, false, null, null),
+                new FleetQuestion("q-err", "?", null, [], "paseo:err", [], "session-error", false, false, null, null),
+            ], null);
+        var (open, ready, failed) = WorkspaceGrouping.KeySets(state, now: now);
+        Assert.Equal(["paseo:live"], open);
+        Assert.Contains("paseo:red-recent", failed);
+        Assert.Contains("paseo:err", failed);
+        Assert.DoesNotContain("paseo:red-stale", failed);
+        Assert.DoesNotContain("paseo:red-nh", failed);
+
+        var sessions = new[]
+        {
+            S("paseo:live", "idle-no-pr", at: stale),
+            S("paseo:muted-nh", "needs-human", at: recent),
+            S("paseo:recent-err", "error", at: recent),
+            S("paseo:stale-err", "aborted", at: stale),
+        };
+        Assert.Equal(WorkspaceStatusBucket.NeedsInput, WorkspaceGrouping.StatusBucket(sessions[0], open, ready, failed, authoritativeNeedsYou: true, now: now));
+        Assert.Equal(WorkspaceStatusBucket.Done, WorkspaceGrouping.StatusBucket(sessions[1], open, ready, failed, authoritativeNeedsYou: true, now: now));
+        Assert.Equal(WorkspaceStatusBucket.Failed, WorkspaceGrouping.StatusBucket(sessions[2], open, ready, failed, authoritativeNeedsYou: true, now: now));
+        Assert.Equal(WorkspaceStatusBucket.Done, WorkspaceGrouping.StatusBucket(sessions[3], open, ready, failed, authoritativeNeedsYou: true, now: now));
+    }
+
+    [Fact]
     public void SidebarFlattensCollapsesAndFilters()
     {
         var groups = WorkspaceGrouping.StatusBucketGroups([S("paseo:1", "running", "openAGI"), S("paseo:2", "idle", "openAGI")]);
