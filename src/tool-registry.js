@@ -1220,58 +1220,15 @@ export function registerCoreTools(registry, runtime) {
     }
   });
 
-  registry.register({
-    name: "search_pebble_notes",
-    sideEffects: false,
-    description: "Search or list private notes captured from the owner's Pebble Index 01 ring. Omit query to return the most recent notes.",
-    parameters: {
-      type: "object",
-      properties: {
-        query: { type: "string", description: "Optional search keywords to match note titles, body text, or tags." },
-        limit: { type: "integer", minimum: 1, maximum: 50, description: "Maximum notes to return (default 10)." }
-      },
-      additionalProperties: false
-    },
-    handler: async (args) => {
-      const query = typeof args?.query === "string" ? args.query.trim() : "";
-      const limit = Number.isFinite(Number(args?.limit)) ? Math.max(1, Math.min(50, Math.floor(Number(args.limit)))) : 10;
-      let notes = [];
-      if (typeof runtime.pebblePeri?.searchNotes === "function") {
-        notes = runtime.pebblePeri.searchNotes({ query, limit });
-      } else {
-        const notesPath = path.join(runtime.dataDir ?? resolveDataDir(), "pebble", "peri-notes.json");
-        const all = readJsonFile(notesPath, { notes: [] })?.notes ?? [];
-        if (!query) {
-          notes = [...all].reverse().slice(0, limit);
-        } else {
-          const lower = query.toLowerCase();
-          const tokens = lower.split(/\s+/).filter(Boolean);
-          notes = all
-            .map((n) => {
-              const hay = `${n.title ?? ""} ${n.text ?? ""} ${(n.tags ?? []).join(" ")}`.toLowerCase();
-              let score = hay.includes(lower) ? 3 : 0;
-              for (const tok of tokens) if (hay.includes(tok)) score += 1;
-              return { n, score };
-            })
-            .filter((x) => x.score > 0)
-            .sort((a, b) => (b.score - a.score) || String(b.n.createdAt ?? "").localeCompare(String(a.n.createdAt ?? "")))
-            .slice(0, limit)
-            .map((x) => x.n);
-        }
-      }
-      return {
-        count: notes.length,
-        notes: notes.map((n) => ({
-          id: n.id,
-          title: n.title ?? null,
-          text: n.text,
-          tags: Array.isArray(n.tags) ? n.tags : [],
-          recordedAt: n.recordedAt ?? null,
-          createdAt: n.createdAt ?? null
-        }))
-      };
-    }
-  });
+  const pebbleDir = path.join(runtime.dataDir ?? resolveDataDir(), "pebble");
+  if (
+    runtime.pebblePeri
+    || Boolean(process.env.PEBBLE_WEBHOOK_SECRET)
+    || fs.existsSync(path.join(pebbleDir, "peri-notes.json"))
+    || fs.existsSync(path.join(pebbleDir, "peri-devices.json"))
+  ) {
+    registerPebbleNotesTool(registry, runtime);
+  }
 
   registry.register({
     name: "correct_memory",
@@ -3273,4 +3230,60 @@ function scheduleSummary(job, extra = {}) {
     ...(next ? { nextRunLocal: next.toLocaleString("en-US", { weekday: "long", month: "short", day: "numeric", hour: "numeric", minute: "2-digit", timeZoneName: "short" }) } : {}),
     ...extra
   };
+}
+
+export function registerPebbleNotesTool(registry, runtime) {
+  if (!registry || registry.has?.("search_pebble_notes")) return;
+  registry.register({
+    name: "search_pebble_notes",
+    sideEffects: false,
+    description: "Search or list private notes captured from the owner's Pebble Index 01 ring. Omit query to return the most recent notes.",
+    parameters: {
+      type: "object",
+      properties: {
+        query: { type: "string", description: "Optional search keywords to match note titles, body text, or tags." },
+        limit: { type: "integer", minimum: 1, maximum: 50, description: "Maximum notes to return (default 10)." }
+      },
+      additionalProperties: false
+    },
+    handler: async (args) => {
+      const query = typeof args?.query === "string" ? args.query.trim() : "";
+      const limit = Number.isFinite(Number(args?.limit)) ? Math.max(1, Math.min(50, Math.floor(Number(args.limit)))) : 10;
+      let notes = [];
+      if (typeof runtime.pebblePeri?.searchNotes === "function") {
+        notes = runtime.pebblePeri.searchNotes({ query, limit });
+      } else {
+        const notesPath = path.join(runtime.dataDir ?? resolveDataDir(), "pebble", "peri-notes.json");
+        const all = readJsonFile(notesPath, { notes: [] })?.notes ?? [];
+        if (!query) {
+          notes = [...all].reverse().slice(0, limit);
+        } else {
+          const lower = query.toLowerCase();
+          const tokens = lower.split(/\s+/).filter(Boolean);
+          notes = all
+            .map((n) => {
+              const hay = `${n.title ?? ""} ${n.text ?? ""} ${(n.tags ?? []).join(" ")}`.toLowerCase();
+              let score = hay.includes(lower) ? 3 : 0;
+              for (const tok of tokens) if (hay.includes(tok)) score += 1;
+              return { n, score };
+            })
+            .filter((x) => x.score > 0)
+            .sort((a, b) => (b.score - a.score) || String(b.n.createdAt ?? "").localeCompare(String(a.n.createdAt ?? "")))
+            .slice(0, limit)
+            .map((x) => x.n);
+        }
+      }
+      return {
+        count: notes.length,
+        notes: notes.map((n) => ({
+          id: n.id,
+          title: n.title ?? null,
+          text: n.text,
+          tags: Array.isArray(n.tags) ? n.tags : [],
+          recordedAt: n.recordedAt ?? null,
+          createdAt: n.createdAt ?? null
+        }))
+      };
+    }
+  });
 }

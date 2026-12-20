@@ -3,6 +3,7 @@ import { PebbleWebhook } from "./integrations/pebble.js";
 import { PebblePeriReceiver, PEBBLE_PERI_MAX_BODY_BYTES, WEBHOOK_PATH as PEBBLE_PERI_PATH } from "./integrations/pebble-peri.js";
 import { saveEnv } from "./setup-wizard.js";
 import { MESSAGING_CONFIG_KEYS, MESSAGING_PROVIDERS } from "./integrations/messaging-config.js";
+import { registerPebbleNotesTool } from "./tool-registry.js";
 
 const CONFIG_KEYS = ["SENDBLUE_API_KEY", "SENDBLUE_API_SECRET", "SENDBLUE_FROM_NUMBER", "SENDBLUE_WEBHOOK_SECRET", ...MESSAGING_CONFIG_KEYS, "GOOGLE_CLIENT_ID", "GOOGLE_CLIENT_SECRET", "PEBBLE_WEBHOOK_SECRET"];
 const WEBHOOKS = new Map(MESSAGING_PROVIDERS.map(({ id }) => [`/channels/${id}/webhook`, id]));
@@ -40,6 +41,9 @@ export function createCompanionRoutes({ runtime, dataDir, getChannels, getOrigin
   const peri = pebblePeri ?? new PebblePeriReceiver({ runtime, dir: path.join(dataDir, "pebble"),
     getAgentHost: () => runtime.agentHost ?? getChannels()?.agentHost ?? null });
   if (runtime && !runtime.pebblePeri) runtime.pebblePeri = peri;
+  if (runtime?.tools && (peri.status("").configured || Boolean(env.PEBBLE_WEBHOOK_SECRET))) {
+    registerPebbleNotesTool(runtime.tools, runtime);
+  }
   if (runtime.google) runtime.google.saveCredentials = values => saveEnv({ dataDir, values });
   return async (req, res, url) => {
     const { pathname } = url, method = req.method;
@@ -55,6 +59,7 @@ export function createCompanionRoutes({ runtime, dataDir, getChannels, getOrigin
         const declared = Number(req.headers["content-length"]);
         if (Number.isFinite(declared) && declared > PEBBLE_PERI_MAX_BODY_BYTES) { json(res, 413, { error: "payload_too_large" }); return true; }
         const result = await peri.handle(periWebhook[1], req.headers, await rawBody(req, PEBBLE_PERI_MAX_BODY_BYTES));
+        if (runtime?.tools && result.status >= 200 && result.status < 300) registerPebbleNotesTool(runtime.tools, runtime);
         json(res, result.status, result.body); return true;
       }
       if (periOwnerRoutes.includes(pathname)) {
@@ -75,7 +80,9 @@ export function createCompanionRoutes({ runtime, dataDir, getChannels, getOrigin
         const body = await bodyJson(req);
         if (pathname === "/pebble/peri/devices") {
           if (!String(getOrigin()).startsWith("https://")) { json(res, 409, { error: "https_public_url_required", message: "Set OPENAGI_PUBLIC_URL to an https:// origin first. Index 01 transcripts are only accepted over HTTPS." }); return true; }
-          json(res, 201, peri.provision({ label: body.label, mode: body.mode, gestures: body.gestures, autoWakeAgent: body.autoWakeAgent }, getOrigin())); return true;
+          const provisioned = peri.provision({ label: body.label, mode: body.mode, gestures: body.gestures, autoWakeAgent: body.autoWakeAgent }, getOrigin());
+          if (runtime?.tools) registerPebbleNotesTool(runtime.tools, runtime);
+          json(res, 201, provisioned); return true;
         }
         if (typeof body.id !== "string") throw Object.assign(new Error("Choose a Pebble device."), { status: 400 });
         if (pathname.endsWith("/settings")) {

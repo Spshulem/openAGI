@@ -880,13 +880,16 @@ export function createFleetRoute({ supervisor, pendingActions, dataDir, actAnswe
           // persisted ledger instead of synchronously walking every coding
           // transcript on each refresh. Lightweight route tests and worker
           // routes retain the canonical full-intake path below.
+          const rawWindowDays = url.searchParams.get("windowDays");
+          const hasExplicitWindow = rawWindowDays !== null && rawWindowDays !== "";
           const fastParam = url.searchParams.get("fast") === "1" || url.searchParams.get("fast") === "true";
           if ((runtime || fastParam) && typeof supervisor.getRequestsFast === "function") {
             return ok(await supervisor.getRequestsFast({
               limit,
               status: status || null,
               project: project || null,
-              windowDays
+              windowDays,
+              ...(hasExplicitWindow ? { filterByWindow: true } : {})
             }));
           }
           if (typeof getSupervisorChatMessages === "function" || typeof supervisor.getRequests !== "function") {
@@ -944,11 +947,12 @@ export function createFleetRoute({ supervisor, pendingActions, dataDir, actAnswe
               statusFilter: status || null,
               projectFilter: project || null,
               windowDays,
+              filterByWindow: hasExplicitWindow,
               now: clock()
             });
             return ok(ledger);
           }
-          return ok(await supervisor.getRequests({ limit, status: status || null, ...(project ? { project } : {}), windowDays }));
+          return ok(await supervisor.getRequests({ limit, status: status || null, ...(project ? { project } : {}), windowDays, ...(hasExplicitWindow ? { filterByWindow: true } : {}) }));
         }
         if (parts.length === 3 && parts[2] === "status") {
           if (method !== "POST") return fail(405, "Use POST.");

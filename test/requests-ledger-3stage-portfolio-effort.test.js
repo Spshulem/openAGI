@@ -463,7 +463,7 @@ test("hosted Requests reads the persisted ledger without walking coding transcri
     async () => ({})
   );
   assert.equal(result.status, 200);
-  assert.deepEqual(fastArgs, { limit: 10, status: "blocked", project: "OpenAGI", windowDays: 90 });
+  assert.deepEqual(fastArgs, { limit: 10, status: "blocked", project: "OpenAGI", windowDays: 90, filterByWindow: true });
 });
 
 test("ClaudeCliProvider & CodexCliProvider expose reasoningEffortSupport and honor per-turn effort", async () => {

@@ -6,6 +6,7 @@ import path from "node:path";
 import { CodingWriteRouter } from "../src/coding/write-router.js";
 import { CodingChatQueue } from "../src/coding/queue.js";
 import { FleetSupervisor } from "../src/fleet/supervisor.js";
+import { DEFAULT_MAX_GOAL_CONTINUATIONS } from "../src/fleet/goal-contract.js";
 
 test("a mirrored idle chat cannot ask to resume while its original turn is running", t => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "openagi-live-goal-"));
@@ -34,14 +35,14 @@ test("a mirrored idle chat cannot ask to resume while its original turn is runni
   sup.knownThreads.set(thread.key, thread);
   sup.trackWork({ project: "train", goal: thread.lastUserText, threadKey: thread.key, permittedNudges: "resume_owner" });
   sup.goalContracts.syncThread(thread, { activeGoal: sup.activeWork.state.items[0] });
-  for (let i = 0; i < 2; i++) sup.goalContracts.recordContinuation(thread.key, { nextStage: "train_and_eval", at: start });
+  for (let i = 0; i < DEFAULT_MAX_GOAL_CONTINUATIONS; i++) sup.goalContracts.recordContinuation(thread.key, { nextStage: "train_and_eval", at: start });
   const check = started => {
     const asks = [];
     sup.processGoalCompletionContracts({ items: [{ thread, classified: { state: "idle" } }], asks, started });
     return asks.length;
   };
   assert.equal(check(start), 0);
-  assert.equal(sup.goalContracts.get(thread.key).continuationCount, 2);
+  assert.equal(sup.goalContracts.get(thread.key).continuationCount, DEFAULT_MAX_GOAL_CONTINUATIONS);
   assert.equal(check(start + 31 * 60000), 1, "stale activity cannot suppress a later review");
 });
 

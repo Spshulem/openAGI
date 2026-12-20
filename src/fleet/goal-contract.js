@@ -17,7 +17,7 @@ import { detectPassiveMetricReport } from "./handoff-watch.js";
 
 const CONTRACTS_FILE = "goal-contracts.json";
 const MAX_CONTRACTS = 300;
-export const DEFAULT_MAX_GOAL_CONTINUATIONS = 2;
+export const DEFAULT_MAX_GOAL_CONTINUATIONS = 6;
 
 export const NO_SEPARATE_DEPLOY_RE = /\b(?:no\s+separate\s+deploy(?:ment)?|without\s+(?:a\s+)?separate\s+deploy(?:ment)?|do\s+not\s+deploy\s+separately|skip\s+(?:separate\s+)?deploy(?:ment)?|merge\s+(?:(?:this|the)\s+pr\s+|(?:[\w.-]+\/[\w.-]+)?#\d+\s+|it\s+)?only\b(?!\s+(?:after|if|when|once))|auto[- ]?deploys?\s+(?:on\s+merge|via\s+vercel))\b/i;
 

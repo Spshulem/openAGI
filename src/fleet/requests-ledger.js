@@ -45,6 +45,7 @@ const MULTI_CONFIRM_REPLY_RE = new RegExp(
   "i"
 );
 const SCHEDULED_OR_SYSTEM_PREFIX_RE = /^(?:\[(?:scheduled|cron|proactive|system)\b|morning portfolio brief\b|midday portfolio brief\b|evening portfolio brief\b|daily 11-category\b|daily portfolio\b|weekly portfolio\b|give me a concise live portfolio status brief\b)/i;
+const NON_OWNER_RELAY_RE = /^(?:UPDATE\s+FROM\s+SPENCER:|STATUS\s+NOTE:|You\s+are\s+working\s+in\s+isolated\s+worktree\b|You\s+are\s+building\b|Merge\s+command:|Open\s+PR\s+using\b|\[OpenAGI\b|Previous\s+conversation\s*\(reference\s+only|DECISION\s+CONTEXT\b|Answers\s+to\s+your\s+questions:\s*Loopit)/i;
 const FAILED_HANDOFF_RE = /\b(?:couldn'?t\s+complete|could\s+not\s+complete|not\s+delivered|didn'?t\s+confirm\s+a?\s*handoff|did\s+not\s+confirm\s+a?\s*handoff|awaiting\s+confirmation|couldn'?t\s+find|could\s+not\s+find|model\s+provider\s+(?:is\s+unavailable|failed)|provider\s+is\s+unavailable|unavailable\s+right\s+now|failed\s+to\s+deliver|unable\s+to\s+reach|handoff\s+blocked|follow[- ]?through\s+is\s+blocked|not\s+sent|queued\s+for\s+later|spawn\s+e2big|timed\s+out)\b/i;
 
 // Genuine blocking owner asks — excludes polite optional offers ("let me know if you'd like", "feel free to", "if you want me to")
@@ -173,6 +174,7 @@ export function isSubstantiveOwnerRequest(msg, cleanedText = null) {
   // Credential delivery has a separate provenance and scrub lifecycle.
   if (/\b(?:password|passcode|verification code|one.time code|private key|api key|this key|access token)\s*(?:is\s+|[:=]\s*|\s+)(?=\S{6,})(?=\S*[\d_+/=-])\S+/i.test(trimmed)) return false;
   if (SCHEDULED_OR_SYSTEM_PREFIX_RE.test(trimmed)) return false;
+  if (NON_OWNER_RELAY_RE.test(trimmed)) return false;
   if (NOISE_ONLY_RE.test(trimmed)) return false;
   if (MULTI_CONFIRM_REPLY_RE.test(trimmed)) return false;
   const hasPrOrQuestion = /#\d+/.test(trimmed) || trimmed.includes("?");
@@ -1596,6 +1598,9 @@ function evaluateLifecycle({
   let closedBy = null;
 
   // 1. Explicit owner overrides ALWAYS win (including manual reopen!)
+  const explicitPostMergeProdOrArtifact = requiresArtifactReceipt(affirmativeScope)
+    || /\b(?:prod(?:uction)?|app\s+store|play\s+store|testflight|marketplace)\b/i.test(affirmativeScope);
+  const autoCloseOnMerge = merged && (mergeOnly || !explicitPostMergeProdOrArtifact);
   if (overrideStatus === "done") {
     stage = "done";
     status = "done";
@@ -1635,11 +1640,11 @@ function evaluateLifecycle({
     statusReason = matchedActiveWork.verifiedOutcome
       ? clampText(`Goal verified: ${redactSecrets(matchedActiveWork.verifiedOutcome)}`, 160)
       : "Linked Active Work goal verified";
-  } else if (mergeOnly && merged) {
+  } else if (autoCloseOnMerge) {
     stage = "done";
     status = "done";
     closedBy = "auto_pr_merged";
-    statusReason = "Requested PR merge verified";
+    statusReason = mergeOnly ? "Requested PR merge verified" : "Linked PR merged";
   } else if (handoffConfirmed && !threadIsLive && verifiedDirectly && !isStatusCheckOnly) {
     stage = "done";
     status = "done";
@@ -1854,6 +1859,7 @@ export function buildOwnerRequestsLedger({
   statusFilter = null,
   projectFilter = null,
   windowDays = 14,
+  filterByWindow = false,
   now = Date.now(),
   ownerDirective = null,
   isDirectiveTurn = null
@@ -2564,28 +2570,42 @@ export function buildOwnerRequestsLedger({
   // Sort newest-first
   derived.sort((a, b) => (toMs(b.updatedAt) ?? toMs(b.createdAt) ?? 0) - (toMs(a.updatedAt) ?? toMs(a.createdAt) ?? 0));
 
-  const waitingOnYouCount = derived.filter((r) => r.stage === "waiting_on_you").length;
-  const movingForwardCount = derived.filter((r) => r.stage === "moving_forward").length;
-  const autoClosedCount = derived.filter((r) => r.stage === "done" && typeof r.closedBy === "string" && r.closedBy.startsWith("auto_")).length;
+  // When caller explicitly requests a time-window view (e.g. Today / 7 Days),
+  // filter `counts`, `byProject`, and `items` to that window while keeping
+  // unresolved items in `derived` / `captured` so rotation never loses work.
+  const windowScopedDerived = filterByWindow
+    ? derived.filter((r) => {
+        const ts = toMs(r.updatedAt) ?? toMs(r.createdAt) ?? null;
+        if (ts === null) return true;
+        if (ts >= cutoffMs) return true;
+        if (r.ownerOverride && ["reopen", "open", "waiting_on_you"].includes(String(r.ownerOverride.status ?? "").toLowerCase())) return true;
+        if (r.stage === "waiting_on_you" && r.questionId) return true;
+        return false;
+      })
+    : derived;
+
+  const waitingOnYouCount = windowScopedDerived.filter((r) => r.stage === "waiting_on_you").length;
+  const movingForwardCount = windowScopedDerived.filter((r) => r.stage === "moving_forward").length;
+  const autoClosedCount = windowScopedDerived.filter((r) => r.stage === "done" && typeof r.closedBy === "string" && r.closedBy.startsWith("auto_")).length;
   const turnsConsolidated = Math.max(0, ordered.length - living.length);
   const counts = {
-    total: derived.length,
+    total: windowScopedDerived.length,
     open: waitingOnYouCount + movingForwardCount,
     waitingOnYou: waitingOnYouCount,
     movingForward: movingForwardCount,
-    done: derived.filter((r) => r.stage === "done" && r.status !== "dismissed").length,
-    dismissed: derived.filter((r) => r.status === "dismissed").length,
-    blocked: derived.filter((r) => r.status === "blocked" || r.status === "retrying" || r.status === "unblocking").length,
-    retrying: derived.filter((r) => r.status === "retrying").length,
-    unblocking: derived.filter((r) => r.status === "unblocking").length,
-    readyToVerify: derived.filter((r) => r.readyToVerify).length,
+    done: windowScopedDerived.filter((r) => r.stage === "done" && r.status !== "dismissed").length,
+    dismissed: windowScopedDerived.filter((r) => r.status === "dismissed").length,
+    blocked: windowScopedDerived.filter((r) => r.status === "blocked" || r.status === "retrying" || r.status === "unblocking").length,
+    retrying: windowScopedDerived.filter((r) => r.status === "retrying").length,
+    unblocking: windowScopedDerived.filter((r) => r.status === "unblocking").length,
+    readyToVerify: windowScopedDerived.filter((r) => r.readyToVerify).length,
     autoClosed: autoClosedCount,
     turnsConsolidated
   };
 
   // Backwards-compatible byProject summary array
   const byProjectMap = new Map();
-  for (const r of derived) {
+  for (const r of windowScopedDerived) {
     const pName = r.project || "General";
     const pId = slugify(pName) || "general";
     let bucket = byProjectMap.get(pId);
@@ -2646,7 +2666,7 @@ export function buildOwnerRequestsLedger({
 
   if (typeof recordCaptured === "function") recordCaptured(derived);
 
-  let filtered = derived;
+  let filtered = windowScopedDerived;
   if (normStatus && normStatus !== "all") {
     filtered = filtered.filter((r) => {
       if (normStatus === "open" || normStatus === "active") return r.stage !== "done";
