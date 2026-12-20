@@ -8,6 +8,10 @@ import { buildDecisionView } from "../src/fleet/decision-view.js";
 import { appendSharedThreadMessages, normalizeDecisionCards, sharedThreadHistory } from "../src/shared-conversations.js";
 import { PROGRESSIVE_CORE_TOOL_NAMES, ToolRegistry } from "../src/tool-registry.js";
 import { registerFleetTools } from "../src/fleet/tools.js";
+import { createFleetRoute } from "../src/fleet/routes.js";
+import { RemoteFleetSupervisor, isFleetCapabilityRequest } from "../src/fleet/remote.js";
+import { auditOpenPrs } from "../src/fleet/pr-audit.js";
+import { MediaStore } from "../src/media-store.js";
 import { extractTurnDecisionCards } from "../src/agent-host.js";
 import { FileBackedAgentStore } from "../src/agent-store.js";
 
@@ -111,9 +115,138 @@ test("fleet_screen decision_cards mode is progressive-core advertised and projec
   assert.equal(inv.ok, true);
   assert.equal(inv.result.mode, "decision_cards");
   assert.equal(inv.result.count, 1);
+  assert.match(inv.result.presentationRule, /2-3 crisp sentences/i);
+  assert.match(inv.result.presentationRule, /350 characters/i);
 
   const extracted = extractTurnDecisionCards([{ name: "fleet_screen", result: inv }]);
   assert.equal(extracted.length, 1);
   assert.equal(extracted[0].id, "card-1");
   assert.equal(extracted[0].options[0].reply, "yes 97");
+});
+
+test("fleet_screen website mode falls back to supervisor.captureWebsiteScreenshot when local Chromium is missing", async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "openagi-media-fb-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const mediaStore = new MediaStore({ dataDir: dir });
+  const fakePng = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d]);
+  const calls = [];
+  const registry = new ToolRegistry();
+  registerFleetTools(registry, {
+    config: { mode: "auto", paseo: { enabled: true } },
+    store: { openQuestions: () => [], preferences: () => ({}) },
+    getState: () => ({ questions: [], snapshot: { threads: [] }, preferences: {} }),
+    screenThread: async () => ({}),
+    captureWebsiteScreenshot: async (url, dims) => {
+      calls.push({ url, dims });
+      return fakePng;
+    }
+  }, { mediaStore, hasLocalChromium: () => false });
+
+  const inv = await registry.invoke("fleet_screen", {
+    mode: "website",
+    url: "https://buildbetter.ai/pricing",
+    label: "Live pricing",
+    kind: "before",
+    pairGroupId: "before-after-1"
+  }, {});
+
+  assert.equal(inv.ok, true);
+  assert.equal(inv.result.mode, "website");
+  assert.match(inv.result.url, /^\/api\/media\/med_/);
+  assert.equal(inv.result.kind, "before");
+  assert.equal(inv.result.pairGroupId, "before-after-1");
+  assert.deepEqual(calls, [{ url: "https://buildbetter.ai/pricing", dims: { width: 1440, height: 900 } }]);
+});
+
+test("POST /fleet/api/screen/website enforces SSRF checks, clamps dimensions, and RemoteFleetSupervisor decodes PNG buffer", async () => {
+  assert.equal(isFleetCapabilityRequest("POST", "/fleet/api/screen/website"), true);
+  assert.equal(isFleetCapabilityRequest("GET", "/fleet/api/screen/website"), true);
+
+  const fakePng = Buffer.from("fake-png-bytes");
+  const seen = [];
+  const route = createFleetRoute({
+    supervisor: { getState: () => ({}) },
+    captureWebsiteScreenshot: async (url, opts) => {
+      seen.push({ url, opts });
+      return fakePng;
+    }
+  });
+
+  const badPrivate = await route("POST", "/fleet/api/screen/website", new URL("http://localhost/fleet/api/screen/website"), async () => ({ url: "http://169.254.169.254/latest/meta-data" }));
+  assert.equal(badPrivate.status, 400);
+
+  const badLan = await route("POST", "/fleet/api/screen/website", new URL("http://localhost/fleet/api/screen/website"), async () => ({ url: "http://10.0.0.5/internal" }));
+  assert.equal(badLan.status, 400);
+
+  const badScheme = await route("POST", "/fleet/api/screen/website", new URL("http://localhost/fleet/api/screen/website"), async () => ({ url: "file:///etc/passwd" }));
+  assert.equal(badScheme.status, 400);
+
+  const good = await route("POST", "/fleet/api/screen/website", new URL("http://localhost/fleet/api/screen/website"), async () => ({ url: "https://buildbetter.ai", width: 9999, height: 100 }));
+  assert.equal(good.status, 200);
+  assert.equal(good.body.ok, true);
+  assert.equal(good.body.mimeType, "image/png");
+  assert.equal(good.body.width, 2560);
+  assert.equal(good.body.height, 320);
+  assert.equal(good.body.base64, fakePng.toString("base64"));
+  assert.equal(seen[0].url, "https://buildbetter.ai/");
+
+  const remote = new RemoteFleetSupervisor({ runtime: null, nodeId: "node_test" });
+  let dispatched = null;
+  remote.request = async (method, reqPath, body) => {
+    dispatched = { method, reqPath, body };
+    return { ok: true, mimeType: "image/png", width: 1440, height: 900, base64: fakePng.toString("base64") };
+  };
+  const buf = await remote.captureWebsiteScreenshot("https://buildbetter.ai", { width: 1440, height: 900 });
+  assert.equal(Buffer.isBuffer(buf), true);
+  assert.deepEqual(buf, fakePng);
+  assert.deepEqual(dispatched, {
+    method: "POST",
+    reqPath: "/fleet/api/screen/website",
+    body: { url: "https://buildbetter.ai", width: 1440, height: 900 }
+  });
+});
+
+test("auditOpenPrs resolves unambiguous bare repo slugs against known fleet repos and rejects ambiguous ones", async () => {
+  const seenArgs = [];
+  const supervisor = {
+    getState: () => ({
+      snapshot: {
+        threads: [
+          { key: "paseo:srv_1.web", repo: "buildbetter-app/bb-website", prRefs: [] },
+          { key: "paseo:srv_1.a", repo: "org-a/shared", prRefs: [] },
+          { key: "paseo:srv_1.b", repo: "org-b/shared", prRefs: [] }
+        ]
+      }
+    })
+  };
+  const run = async (_bin, args) => {
+    seenArgs.push(args);
+    return {
+      code: 0,
+      stdout: JSON.stringify({
+        data: {
+          search: {
+            issueCount: 0,
+            pageInfo: { hasNextPage: false, endCursor: null },
+            nodes: []
+          }
+        }
+      }),
+      stderr: ""
+    };
+  };
+
+  const res = await auditOpenPrs(supervisor, { repo: "bb-website", run, refresh: true });
+  assert.equal(res.scope, "repo");
+  const joined = JSON.stringify(seenArgs);
+  assert.match(joined, /repo:buildbetter-app\/bb-website/);
+
+  await assert.rejects(
+    () => auditOpenPrs(supervisor, { repo: "shared", run, refresh: true }),
+    /Pass repo as 'owner\/name'/
+  );
+  await assert.rejects(
+    () => auditOpenPrs(supervisor, { repo: "unknown-repo", run, refresh: true }),
+    /Pass repo as 'owner\/name'/
+  );
 });
