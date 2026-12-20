@@ -2953,6 +2953,94 @@ async function resolveNativeTarget(supervisor, codingStore, {
   };
 }
 
+async function buildForkContextHandoff(supervisor, fromThreadKey, { maxTurns = 8, factory = null, codingStore = null } = {}) {
+  const cleanFromKey = typeof fromThreadKey === "string" && fromThreadKey.trim() ? fromThreadKey.trim() : null;
+  if (!cleanFromKey) return null;
+  const cached = supervisor?.lastThreads?.get?.(cleanFromKey)
+    ?? supervisor?.knownThreads?.get?.(cleanFromKey)
+    ?? null;
+  const chatId = cleanFromKey.startsWith("coding:") ? cleanFromKey.slice("coding:".length).trim() : null;
+  const parentChat = chatId && typeof codingStore?.getChat === "function"
+    ? codingStore.getChat(chatId)
+    : null;
+  const parentTitle = clampText(
+    redactSecrets(String(cached?.title || parentChat?.title || cleanFromKey)),
+    120
+  );
+  const parentRepo = threadRepoSlug(cached) ?? parentChat?.repo ?? null;
+  const parentBranch = cached?.branch ?? parentChat?.branch ?? null;
+  const parentPrRefs = Array.isArray(cached?.prRefs) && cached.prRefs.length
+    ? cached.prRefs.slice(0, 6)
+    : (cached?.pr?.ref ? [cached.pr.ref] : []);
+  const inheritedProvider = cached?.meta?.provider ?? parentChat?.executionBinding?.provider ?? parentChat?.provider ?? null;
+  const inheritedModel = cached?.meta?.model ?? parentChat?.executionBinding?.model ?? parentChat?.model ?? null;
+  const inheritedEffort = cached?.meta?.effort ?? cached?.meta?.thinkingOptionId ?? parentChat?.executionBinding?.effort ?? parentChat?.metadata?.thinkingOptionId ?? null;
+
+  const limit = Math.max(1, Math.min(20, Number(maxTurns) || 8));
+  let messages = [];
+  try {
+    const tr = await readChatTranscript(supervisor, { key: cleanFromKey, limit, factory });
+    if (Array.isArray(tr?.messages)) messages = tr.messages;
+  } catch { /* fallback to cached thread summary below */ }
+
+  const excerpts = [];
+  for (const m of messages.slice(-limit)) {
+    const text = clampText(redactSecrets(String(m?.text ?? "").trim()), 600);
+    if (!text) continue;
+    const roleLabel = String(m?.role ?? "agent").toLowerCase() === "user"
+      ? "USER"
+      : (String(m?.role ?? "").toLowerCase() === "supervisor" ? "SUPERVISOR" : "AGENT");
+    excerpts.push(`${roleLabel}: ${text}`);
+  }
+  if (excerpts.length === 0) {
+    if (cached?.lastUserText) {
+      excerpts.push(`USER: ${clampText(redactSecrets(String(cached.lastUserText).trim()), 600)}`);
+    }
+    const lastAgent = cached?.lastAgentFull || cached?.lastAgentText || "";
+    if (lastAgent) {
+      excerpts.push(`AGENT: ${clampText(redactSecrets(String(lastAgent).trim()), 1200)}`);
+    }
+  }
+
+  const metaParts = [];
+  if (parentRepo) metaParts.push(`repo=${parentRepo}`);
+  if (parentBranch) metaParts.push(`branch=${parentBranch}`);
+  if (parentPrRefs.length) metaParts.push(`PRs=${parentPrRefs.join(", ")}`);
+  const intro = [
+    `[Forked from session "${parentTitle}" (${cleanFromKey})]`,
+    ...(metaParts.length ? [`Context: ${metaParts.join(", ")}`] : []),
+    "Carry forward the relevant decisions and technical context below while working in parallel on the new task without disturbing the parent session's active turn or branch:"
+  ].join("\n");
+
+  const suffix = "\n\n---\nNew parallel task:";
+  const maxBody = Math.max(0, 5500 - intro.length - suffix.length - 4);
+  let body = excerpts.join("\n\n");
+  if (body.length > maxBody) {
+    body = `...(earlier turns omitted)\n\n${body.slice(-Math.max(0, maxBody - 28))}`;
+  }
+  const header = body ? `${intro}\n\n${body}${suffix}` : `${intro}${suffix}`;
+  return {
+    header,
+    carriedTurns: excerpts.length,
+    parentTitle,
+    parentRepo,
+    parentBranch,
+    parentPrRefs,
+    inheritedProvider,
+    inheritedModel,
+    inheritedEffort
+  };
+}
+
+export async function forkSession(supervisor, fromThreadKey, options = {}) {
+  return startSession(supervisor, {
+    ...options,
+    fromThreadKey,
+    fork: true,
+    forceNew: true
+  });
+}
+
 export async function startNativeCodingSession(supervisor, {
   workspace = null,
   fromThreadKey = null,
@@ -2967,7 +3055,9 @@ export async function startNativeCodingSession(supervisor, {
   images = null,
   hostNodeId = null,
   serverId = null,
-  isolatedWorktree = false,
+  isolatedWorktree = undefined,
+  fork = false,
+  forkContextTurns = 8,
   allowDuplicate = false,
   forceNew = false,
   factory = null
@@ -2975,6 +3065,10 @@ export async function startNativeCodingSession(supervisor, {
   const cleanPrompt = typeof prompt === "string" ? prompt.trim() : "";
   if (!cleanPrompt || cleanPrompt.length > 4000) {
     throw new Error("Prompt must be 1-4000 characters.");
+  }
+  const cleanFromKey = typeof fromThreadKey === "string" && fromThreadKey.trim() ? fromThreadKey.trim() : null;
+  if (fork === true && !cleanFromKey) {
+    throw new Error("fromThreadKey is required when fork is true.");
   }
   const {
     codingStore,
@@ -2990,7 +3084,13 @@ export async function startNativeCodingSession(supervisor, {
 
   const normalizedImages = normalizePaseoImages(images);
   const cleanTitle = typeof title === "string" && title.trim() ? clampText(title.trim(), 100) : null;
-  const cleanFromKey = typeof fromThreadKey === "string" && fromThreadKey.trim() ? fromThreadKey.trim() : null;
+  const forkCtx = fork === true
+    ? await buildForkContextHandoff(supervisor, cleanFromKey, { maxTurns: forkContextTurns, factory, codingStore })
+    : null;
+  const effectiveProvider = provider ?? forkCtx?.inheritedProvider ?? null;
+  const effectiveModel = model ?? forkCtx?.inheritedModel ?? null;
+  const effectiveEffort = effort ?? forkCtx?.inheritedEffort ?? null;
+  const initialPrompt = forkCtx?.header ? `${forkCtx.header}\n${cleanPrompt}` : cleanPrompt;
   const callerExplicitCwd = typeof cwd === "string" && cwd.trim() ? (cwd.trim().replace(/\/+$/, "") || "/") : null;
   const ownerPreferences = supervisor?.store?.preferences?.() ?? supervisor?.getState?.()?.preferences ?? null;
   const explicitHostNodeId = typeof hostNodeId === "string" && hostNodeId.trim()
@@ -3023,7 +3123,7 @@ export async function startNativeCodingSession(supervisor, {
   const workspaceLabel = target.workspaceLabel;
 
   // Duplicate-session reuse check across both native coding:* threads and active threads.
-  const skipReuse = allowDuplicate === true || forceNew === true;
+  const skipReuse = allowDuplicate === true || forceNew === true || fork === true;
   const launchDesc = buildLaunchDescriptor({
     cwd: resolvedCwd,
     repo: resolvedRepo,
@@ -3185,9 +3285,9 @@ export async function startNativeCodingSession(supervisor, {
     const wordOfModelSnapshot = supervisor?.deps?.wordOfModelSnapshot ?? null;
     let agentSettings = resolveNativeAgentSettings({
       exhaustedProviders: await readUnavailableProviders(supervisor),
-      provider,
-      model,
-      effort,
+      provider: effectiveProvider,
+      model: effectiveModel,
+      effort: effectiveEffort,
       modeId,
       prompt: cleanPrompt,
       title: cleanTitle ?? "",
@@ -3276,45 +3376,72 @@ export async function startNativeCodingSession(supervisor, {
       } catch { /* non-fatal if allowlist is managed externally */ }
     }
 
-    const chatTitle = cleanTitle ?? `${workspaceLabel || path.basename(resolvedCwd) || "OpenAGI"} (${agentSettings.provider})`;
+    const chatTitle = cleanTitle ?? (forkCtx ? `Fork: ${forkCtx.parentTitle}` : `${workspaceLabel || path.basename(resolvedCwd) || "OpenAGI"} (${agentSettings.provider})`);
     let chat = null;
     let effectiveCwd = resolvedCwd;
+    let usedIsolatedWorktree = false;
+    let worktreeFallbackReason = null;
+    const nowIso = new Date().toISOString();
+    const forkedFrom = forkCtx ? {
+      threadKey: cleanFromKey,
+      title: forkCtx.parentTitle,
+      repo: resolvedRepo ?? forkCtx.parentRepo ?? null,
+      branch: forkCtx.parentBranch ?? null,
+      prRefs: forkCtx.parentPrRefs ?? [],
+      carriedTurns: forkCtx.carriedTurns ?? 0,
+      at: nowIso
+    } : null;
+    const shouldIsolate = isolatedWorktree === true || (fork === true && isolatedWorktree !== false);
 
-    if (isolatedWorktree === true && codingDirectRunner && typeof codingDirectRunner.startChat === "function") {
-      const started = await codingDirectRunner.startChat({
-        hostNodeId: resolvedHostNodeId,
-        repoDir: resolvedCwd,
-        projectName,
-        repoSlug: resolvedRepo,
-        provider: agentSettings.provider,
-        model: agentSettings.model,
-        title: chatTitle
-      });
-      chat = started.chat;
-      effectiveCwd = started.workspace?.cwd ?? chat?.executionBinding?.cwd ?? resolvedCwd;
-      if (chat && typeof codingStore.updateChat === "function") {
-        chat = codingStore.updateChat(chat.chatId, {
-          executionBinding: {
-            ...(chat.executionBinding ?? {}),
-            kind: "direct_runner",
-            runner: "direct",
-            provider: agentSettings.provider,
-            model: agentSettings.model,
-            effort: agentSettings.effort,
-            mode: agentSettings.modeId,
-            modeId: agentSettings.modeId,
-            cwd: effectiveCwd,
-            hostNodeId: resolvedHostNodeId
-          },
-          metadata: {
-            ...(chat.metadata ?? {}),
-            createdBy: "supervisor",
-            modeId: agentSettings.modeId,
-            thinkingOptionId: agentSettings.effort
-          }
-        }) ?? chat;
+    if (shouldIsolate && codingDirectRunner && typeof codingDirectRunner.startChat === "function") {
+      try {
+        const started = await codingDirectRunner.startChat({
+          hostNodeId: resolvedHostNodeId,
+          repoDir: resolvedCwd,
+          projectName,
+          repoSlug: resolvedRepo,
+          provider: agentSettings.provider,
+          model: agentSettings.model,
+          title: chatTitle
+        });
+        chat = started.chat;
+        effectiveCwd = started.workspace?.cwd ?? chat?.executionBinding?.cwd ?? resolvedCwd;
+        usedIsolatedWorktree = true;
+        if (chat && typeof codingStore.updateChat === "function") {
+          chat = codingStore.updateChat(chat.chatId, {
+            executionBinding: {
+              ...(chat.executionBinding ?? {}),
+              kind: "direct_runner",
+              runner: "direct",
+              provider: agentSettings.provider,
+              model: agentSettings.model,
+              effort: agentSettings.effort,
+              mode: agentSettings.modeId,
+              modeId: agentSettings.modeId,
+              cwd: effectiveCwd,
+              hostNodeId: resolvedHostNodeId
+            },
+            ...(forkedFrom ? {
+              provenance: [
+                ...(Array.isArray(chat.provenance) ? chat.provenance : []),
+                { sourceKind: "fork", externalId: cleanFromKey, role: "fork_parent" }
+              ]
+            } : {}),
+            metadata: {
+              ...(chat.metadata ?? {}),
+              createdBy: "supervisor",
+              modeId: agentSettings.modeId,
+              thinkingOptionId: agentSettings.effort,
+              ...(forkedFrom ? { forkedFrom } : {})
+            }
+          }) ?? chat;
+        }
+      } catch (err) {
+        if (fork !== true) throw err;
+        worktreeFallbackReason = clampText(redactSecrets(String(err?.message ?? err ?? "worktree unavailable")), 180);
       }
-    } else {
+    }
+    if (!chat) {
       // Reuse existing project + workspace for (cwd, hostNodeId) when present.
       let existingWs = typeof codingStore.findWorkspace === "function"
         ? codingStore.findWorkspace({ hostNodeId: resolvedHostNodeId, cwd: resolvedCwd })
@@ -3386,7 +3513,8 @@ export async function startNativeCodingSession(supervisor, {
             hostNodeId: resolvedHostNodeId,
             externalId: chatId,
             role: "primary_writer"
-          }
+          },
+          ...(forkedFrom ? [{ sourceKind: "fork", externalId: cleanFromKey, role: "fork_parent" }] : [])
         ],
         provider: agentSettings.provider,
         model: agentSettings.model,
@@ -3395,7 +3523,8 @@ export async function startNativeCodingSession(supervisor, {
           createdBy: "supervisor",
           cwd: resolvedCwd,
           modeId: agentSettings.modeId,
-          thinkingOptionId: agentSettings.effort
+          thinkingOptionId: agentSettings.effort,
+          ...(forkedFrom ? { forkedFrom } : {})
         }
       });
     }
@@ -3405,7 +3534,7 @@ export async function startNativeCodingSession(supervisor, {
     if (codingChatQueue && typeof codingChatQueue.enqueue === "function") {
       const enq = codingChatQueue.enqueue(chat.chatId, {
         requestId,
-        text: cleanPrompt,
+        text: initialPrompt,
         senderDevice: "supervisor",
         sendNow: true,
         ...(normalizedImages.length ? { images: normalizedImages } : {})
@@ -3418,12 +3547,11 @@ export async function startNativeCodingSession(supervisor, {
       void Promise.resolve(codingWriteRouter.sendTurn({
         chatId: chat.chatId,
         requestId,
-        text: cleanPrompt,
+        text: initialPrompt,
         senderDevice: "supervisor"
       })).catch(() => {});
     }
 
-    const nowIso = new Date().toISOString();
     const threadKey = `coding:${chat.chatId}`;
     const thread = {
       key: threadKey,
@@ -3508,6 +3636,7 @@ export async function startNativeCodingSession(supervisor, {
       effort: agentSettings.effort,
       modeId: agentSettings.modeId,
       sent: true,
+      ...(forkedFrom ? { forked: true, forkedFrom, isolatedWorktree: usedIsolatedWorktree, ...(worktreeFallbackReason ? { worktreeFallbackReason } : {}) } : {}),
       requestId: enqueuedReceipt?.requestId ?? requestId,
       openChat: openChatFor(thread)
     };
@@ -3545,6 +3674,8 @@ async function startPaseoSessionDirect(supervisor, {
   effort = null,
   modeId = null,
   images = null,
+  fork = false,
+  forkContextTurns = 8,
   allowDuplicate = false,
   forceNew = false,
   factory
@@ -3560,6 +3691,16 @@ async function startPaseoSessionDirect(supervisor, {
   const cleanTitle = typeof title === "string" && title.trim() ? clampText(title.trim(), 100) : null;
 
   const cleanFromKey = typeof fromThreadKey === "string" && fromThreadKey.trim() ? fromThreadKey.trim() : null;
+  if (fork === true && !cleanFromKey) {
+    throw new Error("fromThreadKey is required when fork is true.");
+  }
+  const forkCtx = fork === true
+    ? await buildForkContextHandoff(supervisor, cleanFromKey, { maxTurns: forkContextTurns, factory })
+    : null;
+  const effectiveProvider = provider ?? forkCtx?.inheritedProvider ?? null;
+  const effectiveModel = model ?? forkCtx?.inheritedModel ?? null;
+  const effectiveEffort = effort ?? forkCtx?.inheritedEffort ?? null;
+  const initialPrompt = forkCtx?.header ? `${forkCtx.header}\n${cleanPrompt}` : cleanPrompt;
   const callerExplicitServerId = typeof serverId === "string" && serverId.trim() ? serverId.trim() : null;
   const callerExplicitCwd = typeof cwd === "string" && cwd.trim() ? cwd.trim().replace(/\/+$/, "") : null;
   let explicitServerId = callerExplicitServerId;
@@ -3720,7 +3861,7 @@ async function startPaseoSessionDirect(supervisor, {
   // or strong contextual topic instead of spawning another chat.
   // Pass forceNew/allowDuplicate=true to bypass.
   const { codingStore, codingChatQueue, localNodeId } = resolveCodingDeps(supervisor, { create: false });
-  const skipReuse = allowDuplicate === true || forceNew === true;
+  const skipReuse = allowDuplicate === true || forceNew === true || fork === true;
   const launchDesc = buildLaunchDescriptor({
     cwd: resolvedCwd,
     repo: resolvedRepo,
@@ -3907,9 +4048,9 @@ async function startPaseoSessionDirect(supervisor, {
         const ownerRules = ownerStandingRules(supervisor?.runtime?.memory ?? null);
         const prefPermissionMode = String(ownerPreferences?.defaultPermissionMode ?? "bypass").toLowerCase();
         const agentConfig = await resolvePaseoAgentConfig(api, resolvedCwd, {
-          provider,
-          model,
-          effort,
+          provider: effectiveProvider,
+          model: effectiveModel,
+          effort: effectiveEffort,
           prompt: cleanPrompt,
           title: cleanTitle ?? "",
           modeId,
@@ -3922,12 +4063,17 @@ async function startPaseoSessionDirect(supervisor, {
         });
         signal.throwIfAborted();
         createAttempted = true;
+        const effectiveTitle = cleanTitle ?? (forkCtx ? `Fork: ${forkCtx.parentTitle}` : null);
+        const labels = {
+          "openagi.created_by": "supervisor",
+          ...(fork === true ? { "openagi.forked_from": cleanFromKey } : {})
+        };
         const handle = await api.agents.create({
           config: agentConfig,
           cwd: resolvedCwd,
-          ...(cleanTitle ? { title: cleanTitle } : {}),
-          labels: { "openagi.created_by": "supervisor" },
-          prompt: cleanPrompt
+          ...(effectiveTitle ? { title: effectiveTitle } : {}),
+          labels,
+          prompt: initialPrompt
         });
         const snap = typeof handle?.current === "function" ? handle.current() : null;
         const agentId = handle?.id ?? snap?.id;
@@ -4040,6 +4186,18 @@ async function startPaseoSessionDirect(supervisor, {
       effort: created.effortSpec,
       ...(created.modeIdSpec ? { modeId: created.modeIdSpec } : {}),
       ...(created.settingsVerification ? { settingsVerification: created.settingsVerification } : {}),
+      ...(forkCtx ? {
+        forked: true,
+        forkedFrom: {
+          threadKey: cleanFromKey,
+          title: forkCtx.parentTitle,
+          repo: resolvedRepo ?? forkCtx.parentRepo ?? null,
+          branch: forkCtx.parentBranch ?? null,
+          prRefs: forkCtx.parentPrRefs ?? [],
+          carriedTurns: forkCtx.carriedTurns ?? 0,
+          at: new Date().toISOString()
+        }
+      } : {}),
       openChat: openChatFor(created.thread)
     };
   });
