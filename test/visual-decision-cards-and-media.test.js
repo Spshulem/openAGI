@@ -7,7 +7,7 @@ import path from "node:path";
 import { buildDecisionView } from "../src/fleet/decision-view.js";
 import { appendSharedThreadMessages, normalizeDecisionCards, sharedThreadHistory } from "../src/shared-conversations.js";
 import { PROGRESSIVE_CORE_TOOL_NAMES, ToolRegistry, resolveApprovalTtlMs } from "../src/tool-registry.js";
-import { captureWebsiteScreenshotBuffer, registerFleetTools } from "../src/fleet/tools.js";
+import { captureWebsiteScreenshotBuffer, probeWebsiteAuthWall, registerFleetTools } from "../src/fleet/tools.js";
 import { createFleetRoute } from "../src/fleet/routes.js";
 import { RemoteFleetSupervisor, isFleetCapabilityRequest } from "../src/fleet/remote.js";
 import { auditOpenPrs } from "../src/fleet/pr-audit.js";
@@ -392,4 +392,70 @@ test("extractTurnDecisionCards synthesizes a fresh re-confirm card when a spoken
   assert.equal(cards[0].kind, "approval");
   assert.deepEqual(cards[0].options.map((o) => o.reply), ["yes 88", "no 88"]);
   assert.match(cards[0].summary, /new agent reply/i);
+});
+
+test("probeWebsiteAuthWall flags Vercel SSO redirects and auth challenges while allowing public redirects", async () => {
+  const mkHeaders = (obj) => ({ get: (k) => obj[String(k).toLowerCase()] ?? null });
+  const ssoProbe = await probeWebsiteAuthWall("https://bb-website-git-hero.vercel.app/", {
+    fetchImpl: async () => ({
+      status: 302,
+      headers: mkHeaders({ location: "https://vercel.com/sso-api?url=https%3A%2F%2Fbb-website-git-hero.vercel.app%2F" })
+    })
+  });
+  assert.equal(ssoProbe.blocked, true);
+  assert.equal(ssoProbe.status, 302);
+  assert.match(ssoProbe.reason, /vercel\.com/i);
+
+  const auth401 = await probeWebsiteAuthWall("https://protected.example.com/", {
+    fetchImpl: async () => ({ status: 401, headers: mkHeaders({ server: "Vercel" }) })
+  });
+  assert.equal(auth401.blocked, true);
+  assert.equal(auth401.status, 401);
+
+  const publicRedirect = await probeWebsiteAuthWall("https://buildbetter.ai/", {
+    fetchImpl: async () => ({ status: 307, headers: mkHeaders({ location: "https://www.buildbetter.ai/" }) })
+  });
+  assert.equal(publicRedirect.blocked, false);
+
+  const publicOk = await probeWebsiteAuthWall("https://www.buildbetter.ai/", {
+    fetchImpl: async () => ({ status: 200, headers: mkHeaders({}) })
+  });
+  assert.equal(publicOk.blocked, false);
+});
+
+test("fleet_screen website mode fast-fails on authWall without capturing or storing media", async () => {
+  let captureCalls = 0;
+  let saveCalls = 0;
+  const registry = new ToolRegistry();
+  registerFleetTools(
+    registry,
+    {
+      config: { mode: "auto", paseo: { enabled: true } },
+      store: { openQuestions: () => [], preferences: () => ({}) },
+      getState: () => ({ questions: [], snapshot: { threads: [] }, preferences: {} }),
+      screenThread: async () => ({})
+    },
+    {
+      mediaStore: {
+        saveBuffer: () => { saveCalls += 1; return { id: "med_nope", url: "/api/media/med_nope" }; }
+      },
+      probeWebsiteAuthWall: async () => ({
+        blocked: true,
+        status: 302,
+        redirectUrl: "https://vercel.com/sso-api?url=x",
+        host: "vercel.com",
+        reason: "HTTP 302 → vercel.com"
+      }),
+      captureWebsiteScreenshot: async () => { captureCalls += 1; return Buffer.from("nope"); }
+    }
+  );
+  const res = await registry.invoke("fleet_screen", {
+    mode: "website",
+    url: "https://bb-website-git-hero.vercel.app/"
+  });
+  assert.equal(res.ok, true);
+  assert.equal(res.result.ok, false);
+  assert.equal(res.result.authWall, true);
+  assert.equal(captureCalls, 0);
+  assert.equal(saveCalls, 0);
 });

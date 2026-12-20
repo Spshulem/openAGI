@@ -3,7 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
-import { auditOpenPrs, buildSessionJoinMaps, classifyOpenPr, matchSessionsForPr, normalizeAuditPrNode } from "../src/fleet/pr-audit.js";
+import { auditOpenPrs, buildSessionJoinMaps, classifyOpenPr, extractPreviewUrls, matchSessionsForPr, normalizeAuditPrNode } from "../src/fleet/pr-audit.js";
 import { GithubThrottle } from "../src/fleet/github-throttle.js";
 import { buildSessionLifecycleAudit } from "../src/fleet/session-lifecycle.js";
 import { FleetSessionIndex } from "../src/fleet/session-index.js";
@@ -1185,4 +1185,62 @@ test("PR #461 Round 6 regressions: canonicalize stale thread-key PR aliases befo
   assert.notEqual(byKey.get("paseo:srv_bb3.alice_closed")?.lifecycleStatus, "ready_to_merge", "complete refreshed sweep must invalidate stale OPEN full read for closed PR #502");
   assert.equal(byKey.get("paseo:srv_bb3.bob_s")?.lifecycleStatus, "stalled_needs_nudge", "Bob's open PR must stay open after Alice's default mine sweep");
   assert.notEqual(byKey.get("paseo:srv_bb3.hash_mention")?.lifecycleStatus, "ready_to_archive", "standalone '#503' mention must protect session from archival in lifecycle audit");
+});
+
+test("pr-audit extracts previewUrl/previewUrls newest-first, supports sort=updated, and runs mine queries concurrently with sort:updated-desc", async () => {
+  const comments = [
+    { body: "Older deploy: https://old-preview.vercel.app/home" },
+    { body: "Dashboard: https://vercel.com/buildbetter/bb-website/HRQPfigQVPBUa2jCPXCuE4vri42a\nPreview: [link](https://bb-website-git-hero.vercel.app/)" }
+  ];
+  const urls = extractPreviewUrls(comments);
+  assert.deepEqual(urls, [
+    "https://bb-website-git-hero.vercel.app/",
+    "https://old-preview.vercel.app/home"
+  ]);
+
+  const seenQueries = [];
+  let inFlight = 0;
+  let maxInFlight = 0;
+  const sup = {
+    _ghViewerLogin: "Spshulem",
+    allDiscoveredThreads: new Map(),
+    store: { state: { snapshot: { threads: [] }, cards: [] } }
+  };
+
+  const res = await auditOpenPrs(sup, {
+    scope: "mine",
+    sort: "updated",
+    refresh: true,
+    now: NOW,
+    run: async (_bin, args) => {
+      const qArg = args.find((a) => a.startsWith("q=")) || "";
+      seenQueries.push(qArg);
+      inFlight += 1;
+      maxInFlight = Math.max(maxInFlight, inFlight);
+      await new Promise((r) => setTimeout(r, 20));
+      inFlight -= 1;
+      const nodes = qArg.includes("author:")
+        ? [{
+            ...makePrNode({ number: 366, title: "Older ready PR", updatedAt: "2026-12-01T00:00:00.000Z", ciState: "SUCCESS", mergeStateStatus: "CLEAN" }),
+            comments: { pageInfo: { hasPreviousPage: false }, nodes: comments }
+          }]
+        : [{
+            ...makePrNode({ number: 387, title: "Newest draft PR", isDraft: true, updatedAt: "2026-12-05T02:00:00.000Z" }),
+            comments: { pageInfo: { hasPreviousPage: false }, nodes: [{ body: "Live: https://plug-site.netlify.app/" }] }
+          }];
+      return {
+        code: 0,
+        stdout: JSON.stringify({ data: { search: { issueCount: nodes.length, pageInfo: { hasNextPage: false, endCursor: null }, nodes } } }),
+        stderr: ""
+      };
+    }
+  });
+
+  assert.equal(seenQueries.length, 2);
+  assert.ok(seenQueries.every((q) => q.includes("sort:updated-desc")), `expected sort:updated-desc in ${JSON.stringify(seenQueries)}`);
+  assert.equal(maxInFlight, 2, "mine queries should execute concurrently");
+  assert.deepEqual(res.prs.map((p) => p.number), [387, 366], "sort=updated must place newest draft PR ahead of older ready PR");
+  assert.equal(res.prs[0].previewUrl, "https://plug-site.netlify.app/");
+  assert.equal(res.prs[1].previewUrl, "https://bb-website-git-hero.vercel.app/");
+  assert.equal(res.prs[1].previewUrls.length, 2);
 });

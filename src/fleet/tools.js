@@ -559,6 +559,25 @@ export function registerFleetTools(registry, supervisor, options = {}) {
         const mediaStore = resolveMediaStore(context);
         if (!mediaStore) throw new Error("Media store is not configured on this Hub.");
         const parsedUrl = validateWebsiteScreenshotUrl(args?.url);
+        const shouldProbeAuthWall = typeof options?.probeWebsiteAuthWall === "function"
+          || typeof options?.captureWebsiteScreenshot !== "function";
+        if (shouldProbeAuthWall) {
+          const probeFn = typeof options?.probeWebsiteAuthWall === "function"
+            ? options.probeWebsiteAuthWall
+            : probeWebsiteAuthWall;
+          const probe = await probeFn(parsedUrl.href);
+          if (probe?.blocked) {
+            return {
+              ok: false,
+              mode: "website",
+              authWall: true,
+              sourceUrl: parsedUrl.href,
+              redirectUrl: probe.redirectUrl ?? null,
+              status: probe.status ?? null,
+              error: `Screenshot skipped: ${parsedUrl.hostname} redirected to an authentication wall (${probe.reason}). Do NOT retry other protected preview URLs on the same project; use the before screenshot (if any) and emit a concise decision_cards item offering to ask the owning agent for a local screenshot or inspect the PR.`
+            };
+          }
+        }
         const hasLocal = typeof options?.hasLocalChromium === "function"
           ? Boolean(options.hasLocalChromium())
           : Boolean(findLocalChromiumBinary());
@@ -2190,7 +2209,7 @@ export function registerFleetTools(registry, supervisor, options = {}) {
       sideEffects: false,
       untrustedOutput: true,
       description:
-        "Audit ALL open GitHub PRs across the owner's repositories (paginated past GitHub's per-repo limits, cached for 5 minutes) and join every open PR against ALL discovered/indexed Paseo sessions (by exact PR ref, non-default head branch, Active Work link, or transcript mention). Classifies every open PR into one actionable bucket (`ready_to_merge`, `needs_agent_fix`, `orphaned_no_agent`, `close_candidate`, `waiting_ci`, `draft_wip`, `needs_review_or_decision`) with exact counts, per-repo breakdowns, agent coverage, and stable `offset`/`limit` pagination. Call this before `fleet_session_lifecycle` when auditing both PRs and sessions so older sessions with open PRs are automatically enriched.",
+        "Audit ALL open GitHub PRs across the owner's repositories (paginated past GitHub's per-repo limits, cached for 5 minutes) and join every open PR against ALL discovered/indexed Paseo sessions (by exact PR ref, non-default head branch, Active Work link, or transcript mention). Classifies every open PR into one actionable bucket (`ready_to_merge`, `needs_agent_fix`, `orphaned_no_agent`, `close_candidate`, `waiting_ci`, `draft_wip`, `needs_review_or_decision`) with exact counts, per-repo breakdowns, agent coverage, extracted `previewUrl`/`previewUrls` from PR comments when available, and stable `offset`/`limit` pagination. Call this before `fleet_session_lifecycle` when auditing both PRs and sessions so older sessions with open PRs are automatically enriched.",
       parameters: {
         type: "object",
         properties: {
@@ -2202,6 +2221,7 @@ export function registerFleetTools(registry, supervisor, options = {}) {
           onlyOrphaned: { type: "boolean", description: "Return only open PRs with no associated live coding session." },
           hasAgent: { type: "boolean", description: "Filter by whether an open PR has an associated live session (true/false)." },
           query: { type: "string", maxLength: 200, description: "Optional substring search across PR ref, title, branch, reason, and associated session titles." },
+          sort: { type: "string", enum: ["priority", "updated"], description: "'priority' (default: grouped by audit status bucket) or 'updated' (most recently updated PRs first — use when looking for the latest PR in a repo)." },
           refresh: { type: "boolean", description: "Bypass the 5-minute PR audit cache and re-query GitHub live." },
           offset: { type: "integer", minimum: 0, description: "Pagination offset into matching PRs (default 0). Use `nextOffset` to page cleanly without re-querying GitHub." },
           limit: { type: "integer", minimum: 1, maximum: 200, description: "Max PR rows returned per page (default 50, up to 200)." }
@@ -2217,6 +2237,7 @@ export function registerFleetTools(registry, supervisor, options = {}) {
         onlyOrphaned: args.onlyOrphaned === true,
         hasAgent: typeof args.hasAgent === "boolean" ? args.hasAgent : null,
         query: typeof args.query === "string" && args.query.trim() ? args.query.trim() : null,
+        sort: args.sort ?? "priority",
         refresh: args.refresh === true,
         offset: Number.isInteger(args.offset) && args.offset >= 0 ? args.offset : 0,
         limit: Number.isInteger(args.limit) ? args.limit : 50
@@ -3753,6 +3774,69 @@ export function validateWebsiteScreenshotUrl(rawUrl) {
 }
 
 const TRANSIENT_SCREENSHOT_NET_ERR_RE = /ERR_NETWORK_CHANGED|ERR_CONNECTION_RESET|ERR_SOCKET_NOT_CONNECTED/i;
+const AUTH_WALL_REDIRECT_RE = /^(?:https?:\/\/)?(?:vercel\.com\/(?:sso-api|login)|accounts\.google\.com|login\.microsoftonline\.com|(?:[^/]+\.)?auth0\.com|(?:[^/]+\.)?okta\.com|github\.com\/login|(?:[^/]+\.)?clerk\.accounts\.dev)(?:[/?#]|$)/i;
+
+/**
+ * Fast non-following HTTP probe to detect SSO/login auth walls (e.g. Vercel Deployment
+ * Protection) before spawning headless Chromium. Fails open on network errors so valid
+ * public pages are never blocked by a picky HEAD endpoint.
+ */
+export async function probeWebsiteAuthWall(targetUrl, { timeoutMs = 4_000, fetchImpl = fetch } = {}) {
+  if (typeof fetchImpl !== "function") return { blocked: false };
+  const attempt = async (method) => {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    timer.unref?.();
+    try {
+      return await fetchImpl(targetUrl, { method, redirect: "manual", signal: controller.signal });
+    } finally {
+      clearTimeout(timer);
+    }
+  };
+
+  let res;
+  try {
+    res = await attempt("HEAD");
+    if (res?.status === 405) res = await attempt("GET");
+  } catch {
+    return { blocked: false };
+  }
+
+  const status = Number(res?.status ?? 0);
+  const location = res?.headers?.get?.("location") ?? "";
+  if (status >= 300 && status < 400 && location) {
+    let resolved = location;
+    try { resolved = new URL(location, targetUrl).href; } catch { /* keep raw */ }
+    if (AUTH_WALL_REDIRECT_RE.test(resolved)) {
+      let host = "";
+      try { host = new URL(resolved).hostname; } catch { /* ignore */ }
+      return {
+        blocked: true,
+        status,
+        redirectUrl: resolved,
+        host: host || null,
+        reason: `HTTP ${status} → ${host || resolved}`
+      };
+    }
+  }
+
+  if (status === 401 || status === 403) {
+    const wwwAuth = res?.headers?.get?.("www-authenticate") ?? "";
+    const vercelMitigated = res?.headers?.get?.("x-vercel-mitigated") ?? "";
+    const serverHdr = res?.headers?.get?.("server") ?? "";
+    if (wwwAuth || vercelMitigated || /vercel/i.test(serverHdr)) {
+      return {
+        blocked: true,
+        status,
+        redirectUrl: null,
+        host: null,
+        reason: `HTTP ${status}${wwwAuth ? " auth challenge" : vercelMitigated ? " Vercel protection" : " protected endpoint"}`
+      };
+    }
+  }
+
+  return { blocked: false };
+}
 
 export async function captureWebsiteScreenshotBuffer(targetUrl, { width = 1440, height = 900, timeoutMs = 20_000, retryDelayMs = 400, attemptCapture = null } = {}) {
   const runOnce = typeof attemptCapture === "function"
