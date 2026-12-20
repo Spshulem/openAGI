@@ -7208,11 +7208,14 @@ struct SupervisorWorkspaceView: View {
       }
 
       let approvalItems = ApprovalCodeParser.extractAll(from: msg.text)
+      let coveredCardCodes = WorkspaceMarkdownSectionGrouper.coveredApprovalCodes(from: msg.decisionCards ?? [])
+      let uncoveredApprovalItems = approvalItems.filter { !coveredCardCodes.contains($0.code) }
       let pendingCodes = Set(cachedChatPulse.pendingApprovals.map(\.code))
       let hasActiveApprovalInMsg = showsActions || approvalItems.contains(where: { pendingCodes.contains($0.code) })
-      if hasActiveApprovalInMsg && !approvalItems.isEmpty {
+      let shouldShowBulkRow = approvalItems.count > 1
+      if hasActiveApprovalInMsg && !approvalItems.isEmpty && (shouldShowBulkRow || !uncoveredApprovalItems.isEmpty) {
         VStack(alignment: .leading, spacing: 6) {
-          if approvalItems.count > 1 {
+          if shouldShowBulkRow {
             HStack(spacing: 8) {
               WorkspaceActionButton(prominent: true, small: true) {
                 Task { _ = await supervisor.sendMessage(ApprovalCodeParser.approveAllCommand(for: approvalItems)) }
@@ -7226,7 +7229,7 @@ struct SupervisorWorkspaceView: View {
               }
             }
           }
-          ForEach(approvalItems) { item in
+          ForEach(uncoveredApprovalItems) { item in
             HStack(spacing: 8) {
               WorkspaceActionButton(prominent: approvalItems.count == 1, small: true) {
                 Task { _ = await supervisor.sendMessage("yes \(item.code)") }

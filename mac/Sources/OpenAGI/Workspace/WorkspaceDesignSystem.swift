@@ -705,6 +705,163 @@ enum WorkspaceMarkdownBlock: Equatable, Hashable {
   case mediaGallery([InlineVisualItem])
 }
 
+struct WorkspaceStatusCardRow: Equatable, Hashable {
+  let label: String?
+  let body: String
+  let depth: Int
+}
+
+struct WorkspaceStatusCardSection: Equatable, Hashable {
+  enum Tone: String, Equatable, Hashable {
+    case blocked
+    case needsReview
+    case done
+    case active
+  }
+
+  let title: String
+  let badgeLabel: String
+  let tone: Tone
+  let rows: [WorkspaceStatusCardRow]
+}
+
+enum WorkspaceMarkdownDisplayItem: Equatable, Hashable {
+  case block(WorkspaceMarkdownBlock)
+  case statusCard(WorkspaceStatusCardSection)
+}
+
+enum WorkspaceMarkdownSectionGrouper {
+  /// Extracts approval codes already rendered inside decision cards so the
+  /// standalone button stack below does not repeat per-code Approve/Cancel rows.
+  static func coveredApprovalCodes(from cards: [SyncedDecisionCard]) -> Set<String> {
+    var codes = Set<String>()
+    let pattern = try? NSRegularExpression(pattern: #"\b(?:yes|no|approve|cancel|code)\s+(\d{1,6})\b"#, options: [.caseInsensitive])
+    func scan(_ text: String) {
+      guard let pattern, !text.isEmpty else { return }
+      let range = NSRange(text.startIndex..<text.endIndex, in: text)
+      for match in pattern.matches(in: text, range: range) {
+        if match.numberOfRanges >= 2, let r = Range(match.range(at: 1), in: text) {
+          codes.insert(String(text[r]))
+        }
+      }
+    }
+    for card in cards {
+      scan(card.title)
+      scan(card.id)
+      for opt in card.options {
+        scan(opt.reply)
+        scan(opt.label)
+      }
+    }
+    return codes
+  }
+
+  static func group(_ blocks: [WorkspaceMarkdownBlock]) -> [WorkspaceMarkdownDisplayItem] {
+    var result: [WorkspaceMarkdownDisplayItem] = []
+    var statusCardCount = 0
+    var i = 0
+    while i < blocks.count {
+      if i + 1 < blocks.count,
+         let title = sectionTitle(from: blocks[i]),
+         let rows = structuredRows(from: blocks[i + 1]) {
+        let (badgeLabel, tone) = classifyTone(rows: rows)
+        result.append(.statusCard(WorkspaceStatusCardSection(
+          title: title,
+          badgeLabel: badgeLabel,
+          tone: tone,
+          rows: rows
+        )))
+        statusCardCount += 1
+        i += 2
+        continue
+      }
+      result.append(.block(blocks[i]))
+      i += 1
+    }
+    // Only upgrade to cards when a reply has 2+ structured sections so
+    // single-topic messages stay lightweight plain Markdown.
+    guard statusCardCount >= 2 else {
+      return blocks.map { .block($0) }
+    }
+    return result
+  }
+
+  private static func sectionTitle(from block: WorkspaceMarkdownBlock) -> String? {
+    switch block {
+    case let .heading(_, text):
+      let clean = text.trimmingCharacters(in: .whitespacesAndNewlines)
+      return clean.isEmpty ? nil : clean
+    case let .paragraph(raw):
+      let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+      guard trimmed.hasPrefix("**"), trimmed.hasSuffix("**"), trimmed.count > 4,
+            !trimmed.contains("\n") else { return nil }
+      let inner = String(trimmed.dropFirst(2).dropLast(2)).trimmingCharacters(in: .whitespacesAndNewlines)
+      guard !inner.isEmpty, !inner.contains("**") else { return nil }
+      return inner
+    default:
+      return nil
+    }
+  }
+
+  private static func structuredRows(from block: WorkspaceMarkdownBlock) -> [WorkspaceStatusCardRow]? {
+    let rawItems: [(depth: Int, text: String)]
+    switch block {
+    case let .bulletList(items):
+      rawItems = items.map { (0, $0) }
+    case let .nestedBulletList(items):
+      rawItems = items.map { ($0.depth, $0.text) }
+    default:
+      return nil
+    }
+    var labeledCount = 0
+    let rows: [WorkspaceStatusCardRow] = rawItems.map { entry in
+      if let parsed = splitBoldLabel(entry.text) {
+        labeledCount += 1
+        return WorkspaceStatusCardRow(label: parsed.label, body: parsed.body, depth: entry.depth)
+      }
+      return WorkspaceStatusCardRow(label: nil, body: entry.text, depth: entry.depth)
+    }
+    return labeledCount >= 2 ? rows : nil
+  }
+
+  private static func splitBoldLabel(_ raw: String) -> (label: String, body: String)? {
+    let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard trimmed.hasPrefix("**") else { return nil }
+    let afterStart = trimmed.index(trimmed.startIndex, offsetBy: 2)
+    guard let closeRange = trimmed.range(of: "**", range: afterStart..<trimmed.endIndex) else { return nil }
+    var label = String(trimmed[afterStart..<closeRange.lowerBound]).trimmingCharacters(in: .whitespacesAndNewlines)
+    var rest = String(trimmed[closeRange.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
+    if label.hasSuffix(":") {
+      label = String(label.dropLast()).trimmingCharacters(in: .whitespacesAndNewlines)
+    } else if rest.hasPrefix(":") {
+      rest = String(rest.dropFirst()).trimmingCharacters(in: .whitespacesAndNewlines)
+    } else {
+      return nil
+    }
+    guard !label.isEmpty, label.count <= 36, !rest.isEmpty else { return nil }
+    return (label, rest)
+  }
+
+  private static func classifyTone(rows: [WorkspaceStatusCardRow]) -> (String, WorkspaceStatusCardSection.Tone) {
+    let labels = rows.compactMap { $0.label?.lowercased() }
+    let allText = rows.map { "\($0.label ?? "") \($0.body)".lowercased() }.joined(separator: " ")
+    if labels.contains(where: { $0 == "blocker" || $0 == "blocked" || $0 == "error" }) {
+      return ("Blocked", .blocked)
+    }
+    if labels.contains(where: { $0 == "not done" || $0 == "decision" || $0 == "needs you" })
+        || allText.contains("waiting for")
+        || allText.contains("needs a reviewer")
+        || allText.contains("needs approval")
+        || allText.contains("nothing has been uploaded") {
+      return ("Needs review", .needsReview)
+    }
+    if labels.contains(where: { $0 == "done" || $0 == "verified" || $0 == "shipped" }) {
+      return ("Ready", .done)
+    }
+    return ("Active", .active)
+  }
+}
+
 private final class ParsedMarkdownBox: NSObject {
   let blocks: [WorkspaceMarkdownBlock]
   init(_ blocks: [WorkspaceMarkdownBlock]) { self.blocks = blocks }
@@ -1247,9 +1404,15 @@ struct WorkspaceMarkdownContent: View, Equatable {
   }
 
   var body: some View {
+    let items = WorkspaceMarkdownSectionGrouper.group(blocks)
     VStack(alignment: .leading, spacing: 11) {
-      ForEach(Array(blocks.enumerated()), id: \.offset) { _, block in
-        blockView(block)
+      ForEach(Array(items.enumerated()), id: \.offset) { _, item in
+        switch item {
+        case let .block(block):
+          blockView(block)
+        case let .statusCard(section):
+          WorkspaceMarkdownStatusCardView(section: section, bodyFont: bodyFont, textColor: textColor)
+        }
       }
     }
     .lineSpacing(4.5)
@@ -1339,6 +1502,79 @@ struct WorkspaceMarkdownContent: View, Equatable {
         .frame(maxWidth: .infinity, alignment: .leading)
     }
     .fixedSize(horizontal: false, vertical: true)
+  }
+}
+
+private struct WorkspaceMarkdownStatusCardView: View {
+  let section: WorkspaceStatusCardSection
+  let bodyFont: Font
+  let textColor: Color
+
+  private var toneColor: Color {
+    switch section.tone {
+    case .blocked: return WorkspaceTheme.alert
+    case .needsReview: return .orange
+    case .done: return .green
+    case .active: return WorkspaceTheme.live
+    }
+  }
+
+  var body: some View {
+    VStack(alignment: .leading, spacing: 8) {
+      HStack(alignment: .center, spacing: 8) {
+        Text(WorkspaceMarkdownParser.inline(section.title))
+          .font(Font.system(size: 14, weight: .semibold))
+          .foregroundStyle(textColor)
+          .frame(maxWidth: .infinity, alignment: .leading)
+        Text(section.badgeLabel)
+          .font(Font.system(size: 11, weight: .semibold))
+          .foregroundStyle(toneColor)
+          .padding(.horizontal, 8)
+          .padding(.vertical, 3)
+          .background(toneColor.opacity(0.14), in: Capsule())
+      }
+      VStack(alignment: .leading, spacing: 6) {
+        ForEach(Array(section.rows.enumerated()), id: \.offset) { _, row in
+          HStack(alignment: .top, spacing: 8) {
+            if let label = row.label {
+              Text(label)
+                .font(Font.system(size: 11.5, weight: .semibold))
+                .foregroundStyle(labelColor(for: label))
+                .padding(.horizontal, 6)
+                .padding(.vertical, 2)
+                .background(labelColor(for: label).opacity(0.11), in: RoundedRectangle(cornerRadius: 5, style: .continuous))
+                .fixedSize(horizontal: true, vertical: false)
+            } else {
+              Text("\u{2022}")
+                .font(bodyFont)
+                .foregroundStyle(WorkspaceTheme.muted)
+            }
+            Text(WorkspaceMarkdownParser.inline(row.body))
+              .font(bodyFont)
+              .foregroundStyle(textColor.opacity(0.95))
+              .textSelection(.enabled)
+              .fixedSize(horizontal: false, vertical: true)
+              .frame(maxWidth: .infinity, alignment: .leading)
+          }
+          .padding(.leading, CGFloat(row.depth * 14))
+        }
+      }
+    }
+    .padding(12)
+    .background(Color.primary.opacity(0.035), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+    .overlay(
+      RoundedRectangle(cornerRadius: 10, style: .continuous)
+        .strokeBorder(Color.primary.opacity(0.09), lineWidth: 1)
+    )
+  }
+
+  private func labelColor(for label: String) -> Color {
+    switch label.lowercased() {
+    case "blocker", "blocked", "error": return WorkspaceTheme.alert
+    case "not done", "decision", "needs you": return .orange
+    case "done", "verified", "shipped": return .green
+    default: return WorkspaceTheme.inkSecondary
+    }
   }
 }
 
