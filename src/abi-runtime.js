@@ -47,7 +47,7 @@ import { ComputerUseLog } from "./computer-use-log.js";
 import { ClarificationStore } from "./clarification-store.js";
 import { DraftStore } from "./draft-store.js";
 import { GroundedOutcomes } from "./learning/grounded-outcomes.js";
-import { ModelClient } from "./learning/model-client.js";
+import { createLearnedModelClient } from "./learning/organ-client.js";
 import { LEARNED_HEADS, learnedModeFor } from "./learning/learned-scores.js";
 import { ClusterStats } from "./learning/cluster-stats.js";
 import { specialistExperimentVerdicts } from "./learning/specialist-experiment.js";
@@ -185,9 +185,10 @@ export class AbiRuntime {
     });
     this.skills = options.skills ?? null;
     this.budget = options.budget ?? new BudgetGuard(options.budgetOptions ?? {});
-    // Optional local scoring service (src/learning/model-client.js). Inert, with
-    // no requests, files or timers, unless OPENAGI_MODEL_URL is set.
-    this.modelClient = options.modelClient ?? new ModelClient();
+    // Optional learned scoring service (Executive Organ v3.1 API via
+    // OPENAGI_ORGAN_API_URL, or legacy loopback ModelClient via OPENAGI_MODEL_URL).
+    // Completely inert unless configured.
+    this.modelClient = options.modelClient ?? createLearnedModelClient();
     // Learned keep-scores for memory decay and eviction (shadow by default,
     // nothing at all without the service). Set once the client exists.
     const memoryMode = learnedModeFor("memory", this.modelClient);
@@ -209,25 +210,30 @@ export class AbiRuntime {
       dir: options.dataDir ? path.join(options.dataDir, "agent-host") : undefined,
       ...(options.sessionIndexOptions ?? {})
     });
-    // When an outcome resolves, push the quality into the matching specialist's running mean.
+    // When an outcome resolves, push the quality into the matching specialist's running mean
+    // and feed online outcomes back to the optional Organ client.
     this.outcomes.onResolve = (outcome) => {
       const specialistId = outcome.metadata?.specialistId;
       if (specialistId && typeof outcome.qualityScore === "number") {
         this.propagation.recordOutcomeQuality?.(specialistId, outcome.qualityScore);
       }
+      this.modelClient?.onOutcomeGraded?.(outcome);
     };
-    // Grounded grades (what happened to the work) feed the specialist's quality.
+    // Grounded grades (what happened to the work) feed the specialist's quality
+    // and close the loop on any configured Organ API streams.
     this.outcomes.onGrounded = (outcome, previous) => {
       const specialistId = outcome.metadata?.specialistId;
       if (specialistId && typeof outcome.groundedScore === "number") {
         this.propagation.recordGroundedQuality?.(specialistId, outcome.groundedScore, previous);
       }
+      this.modelClient?.onOutcomeGraded?.(outcome);
     };
     this.outcomes.onFeedback = (outcome, previous) => {
       const specialistId = outcome.metadata?.specialistId;
       if (specialistId && typeof outcome.qualityScore === "number") {
         this.propagation.replaceOutcomeQuality?.(specialistId, previous?.previousQualityScore, outcome.qualityScore);
       }
+      this.modelClient?.onOutcomeGraded?.(outcome);
     };
     this.embedder = options.embedder ?? createEmbedder({ budgetGuard: this.budget, ...(options.embedderOptions ?? {}) });
     this.vectorStore = options.vectorStore ?? new VectorStore({ embedder: this.embedder, ...(options.vectorStoreOptions ?? {}) });
