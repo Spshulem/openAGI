@@ -36,8 +36,8 @@ function relayAnswerActor(actor) {
   return { options: {}, body: {} };
 }
 
-const THREAD_ROUTE = new RegExp(String.raw`^\/fleet\/api\/(state|scan|reconcile|walkthrough|mode|send|owner-directive|delivery-hold|handoff-files|screen(?:\/website)?|click|feedback|diagnose|load-balancer|hooks\/turn-settled|search|search\/(index|reindex)|workspaces|hierarchy|portfolio|requests|requests\/[A-Za-z0-9_-]{1,80}\/status|ask-supervisor|catch-up\/actions|active-work|active-work\/scan|active-work\/[A-Za-z0-9_-]{1,80}\/(act|verify)|cleanup\/(candidates|closeout|archive)|secrets\/deliver|projects|projects\/[A-Za-z0-9_.%-]{1,120}|themes\/sync|dispatch|repo-status|prs\/audit|preferences|checkin-job|stall-review-job|route|tasks\/claim|sessions\/(start|lifecycle|tag)|cards\/batch|cards\/[A-Za-z0-9:%_-]{1,160}\/(?:act|admin-merge)|suggestions|suggestions\/[A-Za-z0-9_-]{1,80}|fixes|fixes\/[A-Za-z0-9_-]{1,80}\/(stop|revise)|apps\/(conductor|codex)\/(open|quit|restart|running)|questions\/[A-Za-z0-9_-]{1,80}|actions\/[A-Za-z0-9_-]{1,80}\/send|threads\/(?:${THREAD_KIND_PATTERN})(:|%3A)[A-Za-z0-9_.-]{1,120}(\/(push|mute|unmute|transcript|organize|archive|unarchive|settings|failover))?)$`);
-const LIGHTWEIGHT_REMOTE_ROUTES = /^\/fleet\/api\/(checkin-job|stall-review-job|owner-directive|delivery-hold|load-balancer|hierarchy|search|workspaces|portfolio|requests(?:\/[A-Za-z0-9_-]{1,80}\/status)?|ask-supervisor|prs\/audit|repo-status|diagnose|cleanup\/candidates|screen\/website|projects(?:\/[A-Za-z0-9_.%-]{1,120})?|threads\/[^/]+\/(?:transcript|organize|settings)|hooks\/turn-settled)$/;
+const THREAD_ROUTE = new RegExp(String.raw`^\/fleet\/api\/(state|scan|reconcile|walkthrough|mode|send|owner-directive|delivery-hold|handoff-files|screen(?:\/website)?|click|feedback|diagnose|load-balancer|organ|hooks\/turn-settled|search|search\/(index|reindex)|workspaces|hierarchy|portfolio|requests|requests\/[A-Za-z0-9_-]{1,80}\/status|ask-supervisor|catch-up\/actions|active-work|active-work\/scan|active-work\/[A-Za-z0-9_-]{1,80}\/(act|verify)|cleanup\/(candidates|closeout|archive)|secrets\/deliver|projects|projects\/[A-Za-z0-9_.%-]{1,120}|themes\/sync|dispatch|repo-status|prs\/audit|preferences|checkin-job|stall-review-job|route|tasks\/claim|sessions\/(start|lifecycle|tag)|cards\/batch|cards\/[A-Za-z0-9:%_-]{1,160}\/(?:act|admin-merge)|suggestions|suggestions\/[A-Za-z0-9_-]{1,80}|fixes|fixes\/[A-Za-z0-9_-]{1,80}\/(stop|revise)|apps\/(conductor|codex)\/(open|quit|restart|running)|questions\/[A-Za-z0-9_-]{1,80}|actions\/[A-Za-z0-9_-]{1,80}\/send|threads\/(?:${THREAD_KIND_PATTERN})(:|%3A)[A-Za-z0-9_.-]{1,120}(\/(push|mute|unmute|transcript|organize|archive|unarchive|settings|failover))?)$`);
+const LIGHTWEIGHT_REMOTE_ROUTES = /^\/fleet\/api\/(checkin-job|stall-review-job|owner-directive|delivery-hold|load-balancer|hierarchy|search|workspaces|portfolio|requests(?:\/[A-Za-z0-9_-]{1,80}\/status)?|ask-supervisor|prs\/audit|repo-status|diagnose|organ|cleanup\/candidates|screen\/website|projects(?:\/[A-Za-z0-9_.%-]{1,120})?|threads\/[^/]+\/(?:transcript|organize|settings)|hooks\/turn-settled)$/;
 
 // Exactly the fleet requests main may send this computer's capability. A
 // worker-only fleet computer serves this same set locally
@@ -71,6 +71,9 @@ export function createFleetCapability(supervisor) {
       }
       if (payload.path === '/fleet/api/load-balancer' && payload.method === 'GET') {
         if (payload.body?.refresh !== undefined) url.searchParams.set('refresh', String(Boolean(payload.body.refresh)));
+      }
+      if (payload.path === '/fleet/api/organ' && payload.method === 'GET') {
+        if (payload.body?.remote !== undefined) url.searchParams.set('remote', String(payload.body.remote));
       }
       if (payload.path === '/fleet/api/search') {
         if (typeof payload.body?.query === 'string') url.searchParams.set('query', payload.body.query);
@@ -1426,7 +1429,7 @@ export class RemoteFleetSupervisor {
   }
   async getSearchIndexStats() { return this.request('GET', '/fleet/api/search/index'); }
   async organTelemetry({ includeRemote = true } = {}) {
-    return this.request('GET', `/fleet/api/organ?remote=${includeRemote ? '1' : '0'}`);
+    return this.request('GET', '/fleet/api/organ', { remote: includeRemote ? '1' : '0' });
   }
   async reindexSearchIndex(options = {}) { return this.request('POST', '/fleet/api/search/reindex', options); }
   async updatePreferences(input = {}, options = {}) {

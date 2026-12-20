@@ -13,6 +13,7 @@ import {
   resolveFleetOrganConfig
 } from "../src/fleet/organ-decisions-gate.js";
 import { createFleetRoute } from "../src/fleet/routes.js";
+import { createFleetCapability, isFleetCapabilityRequest } from "../src/fleet/remote.js";
 
 function sampleEntry(overrides = {}) {
   return {
@@ -429,4 +430,32 @@ test("FleetSupervisor wires Organ plugin into decisionsGate, state, telemetry, a
   assert.equal(tel.stats.nDecisions, 1);
   assert.equal(tel.stats.nOutcomes, 1);
   assert.equal(tel.remote.accuracy, 0.95);
+});
+
+
+test("RemoteFleetSupervisor capability allowlists and forwards lightweight GET /fleet/api/organ", async () => {
+  assert.equal(isFleetCapabilityRequest("GET", "/fleet/api/organ"), true);
+  assert.equal(isFleetCapabilityRequest("DELETE", "/fleet/api/organ"), false);
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "openagi-organ-cap-"));
+  try {
+    const cap = createFleetCapability({
+      dataDir: tmpDir,
+      getState: () => ({}),
+      async organTelemetry({ includeRemote }) {
+        return { ok: true, enabled: true, mode: "hybrid", includeRemote };
+      }
+    });
+    const out = await cap.invoke("request", {
+      method: "GET",
+      path: "/fleet/api/organ",
+      body: { remote: "0" },
+      lightweight: true
+    });
+    assert.equal(out.lightweight, true);
+    assert.equal(out.response.status, 200);
+    assert.equal(out.response.body.enabled, true);
+    assert.equal(out.response.body.includeRemote, false);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
 });
