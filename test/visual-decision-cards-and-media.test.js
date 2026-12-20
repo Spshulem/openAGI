@@ -7,7 +7,7 @@ import path from "node:path";
 import { buildDecisionView } from "../src/fleet/decision-view.js";
 import { appendSharedThreadMessages, normalizeDecisionCards, sharedThreadHistory } from "../src/shared-conversations.js";
 import { PROGRESSIVE_CORE_TOOL_NAMES, ToolRegistry } from "../src/tool-registry.js";
-import { registerFleetTools } from "../src/fleet/tools.js";
+import { captureWebsiteScreenshotBuffer, registerFleetTools } from "../src/fleet/tools.js";
 import { createFleetRoute } from "../src/fleet/routes.js";
 import { RemoteFleetSupervisor, isFleetCapabilityRequest } from "../src/fleet/remote.js";
 import { auditOpenPrs } from "../src/fleet/pr-audit.js";
@@ -249,4 +249,63 @@ test("auditOpenPrs resolves unambiguous bare repo slugs against known fleet repo
     () => auditOpenPrs(supervisor, { repo: "unknown-repo", run, refresh: true }),
     /Pass repo as 'owner\/name'/
   );
+});
+
+test("captureWebsiteScreenshotBuffer retries once on transient ERR_NETWORK_CHANGED and does not retry non-transient errors", async () => {
+  const png = Buffer.from("retry-ok-png");
+  let transientCalls = 0;
+  const recovered = await captureWebsiteScreenshotBuffer("https://buildbetter.ai", {
+    retryDelayMs: 0,
+    attemptCapture: async () => {
+      transientCalls++;
+      if (transientCalls === 1) throw new Error("Page load failed: net::ERR_NETWORK_CHANGED");
+      return png;
+    }
+  });
+  assert.equal(transientCalls, 2);
+  assert.deepEqual(recovered, png);
+
+  let nonTransientCalls = 0;
+  await assert.rejects(
+    () => captureWebsiteScreenshotBuffer("https://buildbetter.ai", {
+      retryDelayMs: 0,
+      attemptCapture: async () => {
+        nonTransientCalls++;
+        throw new Error("No local Chromium binary found for headless website screenshots.");
+      }
+    }),
+    /No local Chromium binary found/
+  );
+  assert.equal(nonTransientCalls, 1);
+});
+
+test("POST /fleet/api/screen/website delegates to supervisor.captureWebsiteScreenshot when local Chromium is missing", async () => {
+  const relayPng = Buffer.from("relayed-png-bytes");
+  const relayCalls = [];
+  const route = createFleetRoute({
+    supervisor: {
+      getState: () => ({}),
+      captureWebsiteScreenshot: async (url, dims) => {
+        relayCalls.push({ url, dims });
+        return relayPng;
+      }
+    },
+    captureWebsiteScreenshot: async () => {
+      throw new Error("No local Chromium binary found for headless website screenshots.");
+    }
+  });
+
+  const res = await route(
+    "POST",
+    "/fleet/api/screen/website",
+    new URL("http://localhost/fleet/api/screen/website"),
+    async () => ({ url: "https://buildbetter.ai", width: 1440, height: 900 })
+  );
+  assert.equal(res.status, 200);
+  assert.equal(res.body.ok, true);
+  assert.equal(res.body.mimeType, "image/png");
+  assert.equal(res.body.width, 1440);
+  assert.equal(res.body.height, 900);
+  assert.equal(res.body.base64, relayPng.toString("base64"));
+  assert.deepEqual(relayCalls, [{ url: "https://buildbetter.ai/", dims: { width: 1440, height: 900 } }]);
 });

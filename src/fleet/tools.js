@@ -3540,61 +3540,79 @@ export function validateWebsiteScreenshotUrl(rawUrl) {
   return parsed;
 }
 
-export async function captureWebsiteScreenshotBuffer(targetUrl, { width = 1440, height = 900, timeoutMs = 20_000 } = {}) {
-  const binary = findLocalChromiumBinary();
-  if (!binary) {
-    throw new Error("No local Chromium binary found for headless website screenshots.");
-  }
-  const tmpPath = path.join(os.tmpdir(), `openagi-shot-${crypto.randomUUID()}.png`);
-  const tmpProfileDir = path.join(os.tmpdir(), `openagi-shot-prof-${crypto.randomUUID()}`);
-  const isHeadlessShell = /headless[_-]shell/i.test(path.basename(binary));
-  const args = [
-    ...(isHeadlessShell ? [] : ["--headless=new"]),
-    `--user-data-dir=${tmpProfileDir}`,
-    "--incognito",
-    "--disable-background-networking",
-    "--password-store=basic",
-    "--use-mock-keychain",
-    `--screenshot=${tmpPath}`,
-    `--window-size=${width},${height}`,
-    "--hide-scrollbars",
-    "--disable-gpu",
-    "--no-sandbox",
-    "--disable-dev-shm-usage",
-    "--no-first-run",
-    "--no-default-browser-check",
-    targetUrl
-  ];
+const TRANSIENT_SCREENSHOT_NET_ERR_RE = /ERR_NETWORK_CHANGED|ERR_CONNECTION_RESET|ERR_SOCKET_NOT_CONNECTED/i;
+
+export async function captureWebsiteScreenshotBuffer(targetUrl, { width = 1440, height = 900, timeoutMs = 20_000, retryDelayMs = 400, attemptCapture = null } = {}) {
+  const runOnce = typeof attemptCapture === "function"
+    ? () => attemptCapture(targetUrl, { width, height, timeoutMs })
+    : async () => {
+      const binary = findLocalChromiumBinary();
+      if (!binary) {
+        throw new Error("No local Chromium binary found for headless website screenshots.");
+      }
+      const tmpPath = path.join(os.tmpdir(), `openagi-shot-${crypto.randomUUID()}.png`);
+      const tmpProfileDir = path.join(os.tmpdir(), `openagi-shot-prof-${crypto.randomUUID()}`);
+      const isHeadlessShell = /headless[_-]shell/i.test(path.basename(binary));
+      const args = [
+        ...(isHeadlessShell ? [] : ["--headless=new"]),
+        `--user-data-dir=${tmpProfileDir}`,
+        "--incognito",
+        "--disable-background-networking",
+        "--password-store=basic",
+        "--use-mock-keychain",
+        `--screenshot=${tmpPath}`,
+        `--window-size=${width},${height}`,
+        "--hide-scrollbars",
+        "--disable-gpu",
+        "--no-sandbox",
+        "--disable-dev-shm-usage",
+        "--no-first-run",
+        "--no-default-browser-check",
+        targetUrl
+      ];
+      try {
+        await new Promise((resolve, reject) => {
+          const child = spawn(binary, args, { stdio: ["ignore", "ignore", "pipe"] });
+          let stderr = "";
+          let settled = false;
+          const done = (err) => {
+            if (settled) return;
+            settled = true;
+            clearTimeout(timer);
+            if (err) reject(err);
+            else resolve();
+          };
+          const timer = setTimeout(() => {
+            try { child.kill("SIGKILL"); } catch { /* ignore */ }
+            done(new Error(`Headless Chromium screenshot timed out after ${Math.round(timeoutMs / 1000)}s.`));
+          }, timeoutMs);
+          timer.unref?.();
+          child.stderr?.on("data", (chunk) => {
+            if (stderr.length < 1000) stderr += chunk.toString("utf8");
+          });
+          child.once("error", (err) => done(new Error(`Failed to launch Chromium: ${err.message}`)));
+          child.once("exit", (code) => {
+            if (code === 0 && fs.existsSync(tmpPath)) done(null);
+            else done(new Error(`Chromium screenshot exited with code ${code}${stderr.trim() ? `: ${clip(stderr.trim(), 200)}` : ""}`));
+          });
+        });
+        return fs.readFileSync(tmpPath);
+      } finally {
+        try { if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath); } catch { /* ignore */ }
+        try { fs.rmSync(tmpProfileDir, { recursive: true, force: true }); } catch { /* ignore */ }
+      }
+    };
+
   try {
-    await new Promise((resolve, reject) => {
-      const child = spawn(binary, args, { stdio: ["ignore", "ignore", "pipe"] });
-      let stderr = "";
-      let settled = false;
-      const done = (err) => {
-        if (settled) return;
-        settled = true;
-        clearTimeout(timer);
-        if (err) reject(err);
-        else resolve();
-      };
-      const timer = setTimeout(() => {
-        try { child.kill("SIGKILL"); } catch { /* ignore */ }
-        done(new Error(`Headless Chromium screenshot timed out after ${Math.round(timeoutMs / 1000)}s.`));
-      }, timeoutMs);
-      timer.unref?.();
-      child.stderr?.on("data", (chunk) => {
-        if (stderr.length < 1000) stderr += chunk.toString("utf8");
-      });
-      child.once("error", (err) => done(new Error(`Failed to launch Chromium: ${err.message}`)));
-      child.once("exit", (code) => {
-        if (code === 0 && fs.existsSync(tmpPath)) done(null);
-        else done(new Error(`Chromium screenshot exited with code ${code}${stderr.trim() ? `: ${clip(stderr.trim(), 200)}` : ""}`));
-      });
-    });
-    return fs.readFileSync(tmpPath);
-  } finally {
-    try { if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath); } catch { /* ignore */ }
-    try { fs.rmSync(tmpProfileDir, { recursive: true, force: true }); } catch { /* ignore */ }
+    return await runOnce();
+  } catch (err) {
+    if (!TRANSIENT_SCREENSHOT_NET_ERR_RE.test(String(err?.message ?? ""))) {
+      throw err;
+    }
+    if (retryDelayMs > 0) {
+      await new Promise((resolve) => setTimeout(resolve, retryDelayMs));
+    }
+    return await runOnce();
   }
 }
 
