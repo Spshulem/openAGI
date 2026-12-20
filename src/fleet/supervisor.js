@@ -3287,6 +3287,7 @@ export class FleetSupervisor {
         }
         const route = !siblingThread.watchOnly
           && !siblingThread.meta?.watchOnly
+          && !siblingThread.meta?.paseoClosed
           && !this.store.mutedUntil(siblingThread.key)
           && allowsAutonomousPaseoAction(siblingThread, config, this.runtime)
           ? chooseRoute(siblingThread, "auto", this.lastDelivery)
@@ -3339,6 +3340,7 @@ export class FleetSupervisor {
             continue;
           }
         } catch { /* fall through to drop pending watch and alert owner */ }
+        this.blockerCoordinationHistory.set(`${blockedKey}|${siblingThread.key}|${watch.blockerFingerprint}`, started);
         this.blockerCoordinations.delete(blockedKey);
         continue;
       }
@@ -3415,6 +3417,7 @@ export class FleetSupervisor {
       }
       const canAutoResumeBlocked = !blockedThread.watchOnly
         && !blockedThread.meta?.watchOnly
+        && !blockedThread.meta?.paseoClosed
         && !this.store.mutedUntil(blockedKey)
         && allowsAutonomousPaseoAction(blockedThread, config, this.runtime);
       const resumeRoute = canAutoResumeBlocked ? chooseRoute(blockedThread, "auto", this.lastDelivery) : null;
@@ -3454,6 +3457,12 @@ export class FleetSupervisor {
         continue;
       }
       const uiKey = resumeRoute === "computer-use" ? uiTargetFor(blockedThread)?.targetKey ?? null : null;
+      if (watch.nextResumeAttemptAt && started < watch.nextResumeAttemptAt) {
+        dropPassiveCompletionAsk(blockedKey);
+        dropInfraBlockerAsk(blockedKey);
+        suppressDependencyNudge(blockedKey, "wait", `backing off resume retry after sibling ${watch.siblingLabel} replied`);
+        continue;
+      }
       if (sends >= config.limits.maxSendsPerTick || (deferUi && resumeRoute === "computer-use") || (uiKey && typedInto.has(uiKey))) {
         // Retain the watch until a send slot is available so the blocked session
         // gets resumed on the next tick instead of falling through to a stale alert.
@@ -3496,11 +3505,23 @@ export class FleetSupervisor {
           dropInfraBlockerAsk(blockedKey);
           suppressDependencyNudge(blockedKey, "wait", `resumed after sibling ${safeSibling} responded`);
         } else {
+          watch.resumeFailures = (watch.resumeFailures ?? 0) + 1;
+          watch.nextResumeAttemptAt = started + 15 * MIN;
+          if (watch.resumeFailures >= 2) {
+            this.blockerCoordinations.delete(blockedKey);
+            this.blockerCoordinationHistory.set(`${blockedKey}|${watch.siblingThreadKey}|${watch.blockerFingerprint}|resolved:${siblingThread.lastAgentAt ?? ""}`, started);
+          }
           dropPassiveCompletionAsk(blockedKey);
           dropInfraBlockerAsk(blockedKey);
           suppressDependencyNudge(blockedKey, "wait", `deferring resume after sibling ${safeSibling} replied`);
         }
       } catch {
+        watch.resumeFailures = (watch.resumeFailures ?? 0) + 1;
+        watch.nextResumeAttemptAt = started + 15 * MIN;
+        if (watch.resumeFailures >= 2) {
+          this.blockerCoordinations.delete(blockedKey);
+          this.blockerCoordinationHistory.set(`${blockedKey}|${watch.siblingThreadKey}|${watch.blockerFingerprint}|resolved:${siblingThread.lastAgentAt ?? ""}`, started);
+        }
         dropPassiveCompletionAsk(blockedKey);
         dropInfraBlockerAsk(blockedKey);
         suppressDependencyNudge(blockedKey, "wait", `retrying resume after sibling ${safeSibling} replied`);
@@ -3647,6 +3668,7 @@ export class FleetSupervisor {
           && !isSiblingBlockedOnOwner(sibThread)
           && !sibThread.watchOnly
           && !sibThread.meta?.watchOnly
+          && !sibThread.meta?.paseoClosed
           && !this.store.mutedUntil(sibThread.key)
           && allowsAutonomousPaseoAction(sibThread, config, this.runtime)
           && chooseRoute(sibThread, "auto", this.lastDelivery)
@@ -3716,6 +3738,7 @@ export class FleetSupervisor {
         } else {
         const canAutoResumeBlocked = !blockedThread.watchOnly
           && !blockedThread.meta?.watchOnly
+          && !blockedThread.meta?.paseoClosed
           && !this.store.mutedUntil(blockedKey)
           && allowsAutonomousPaseoAction(blockedThread, config, this.runtime);
         const resumeRoute = canAutoResumeBlocked ? chooseRoute(blockedThread, "auto", this.lastDelivery) : null;
@@ -3823,6 +3846,8 @@ export class FleetSupervisor {
                   ...probeWatch,
                   pendingSiblingSend: false,
                   passiveWatch: true,
+                  resumeFailures: 1,
+                  nextResumeAttemptAt: started + 15 * MIN,
                   startedAt: preReplyTs,
                   blockedBaselineAt: started,
                   expiresAt: started + WATCH_TTL_MS
@@ -3843,6 +3868,8 @@ export class FleetSupervisor {
                 ...probeWatch,
                 pendingSiblingSend: false,
                 passiveWatch: true,
+                resumeFailures: 1,
+                nextResumeAttemptAt: started + 15 * MIN,
                 startedAt: preReplyTs,
                 blockedBaselineAt: started,
                 expiresAt: started + WATCH_TTL_MS
@@ -3914,7 +3941,7 @@ export class FleetSupervisor {
       ) {
         const siblingThread = byKey.get(plan.sibling.threadKey) ?? this.knownThreads.get(plan.sibling.threadKey) ?? null;
         const siblingHold = siblingOwnerHoldReason(siblingThread);
-        const route = siblingThread && !siblingHold && !siblingThread.watchOnly && !siblingThread.meta?.watchOnly && !this.store.mutedUntil(siblingThread.key) && allowsAutonomousPaseoAction(siblingThread, config, this.runtime)
+        const route = siblingThread && !siblingHold && !siblingThread.watchOnly && !siblingThread.meta?.watchOnly && !siblingThread.meta?.paseoClosed && !this.store.mutedUntil(siblingThread.key) && allowsAutonomousPaseoAction(siblingThread, config, this.runtime)
           ? chooseRoute(siblingThread, "auto", this.lastDelivery)
           : null;
         const uiKey = route === "computer-use" && siblingThread ? uiTargetFor(siblingThread)?.targetKey ?? null : null;
@@ -4019,8 +4046,12 @@ export class FleetSupervisor {
                   message: null,
                   reason: plan.reason
                 });
+              } else {
+                this.blockerCoordinationHistory.set(`${blockedKey}|${siblingThread.key}|${signals.fingerprint}`, started);
               }
-            } catch { /* fall through to owner alert */ }
+            } catch {
+              this.blockerCoordinationHistory.set(`${blockedKey}|${siblingThread.key}|${signals.fingerprint}`, started);
+            }
           }
         }
       }
@@ -16198,6 +16229,10 @@ Command preview: ${card.command ?? "(not supplied)"}`,
                   reason: gv.reason
                 });
               }
+              if (this.hasOpenActionableCardForPrOrThread(item.thread.key, item.pr?.ref ?? item.thread.prRefs?.[0] ?? null)) {
+                item.decision = judgeWait(item.decision, "decisions: already covered by open PR/thread decision card", false, { judgeOutcome: "wait", judgeSource: "decisions" });
+                continue;
+              }
               const reply = agentReply(item.thread);
               item.decision = this.applyJudgeVerdict(item, {
                 action: "ask-owner",
@@ -16400,6 +16435,21 @@ Command preview: ${card.command ?? "(not supplied)"}`,
         agentAskedAt: reply.at ?? null
       }
     };
+  }
+
+  hasOpenActionableCardForPrOrThread(threadKey, prRef, pendingAsks = []) {
+    const targetPr = prRef ? String(prRef).trim().toLowerCase() : null;
+    const isGenericJudgeTitle = (q) => q?.askedBy === "judge" && /(?:^|:\s*)needs your decision[.!]?$/i.test(String(q?.title ?? "").trim());
+    const matches = (q) => {
+      if (!q || isGenericJudgeTitle(q)) return false;
+      const actionable = ["ready", "agent-ask", "agent-card", "prompt"].includes(q.kind) || isGoalGateQuestion(q);
+      if (!actionable) return false;
+      if (threadKey && q.threadKey === threadKey) return true;
+      const qPr = q.prRef ? String(q.prRef).trim().toLowerCase() : null;
+      return Boolean(targetPr && qPr && qPr === targetPr);
+    };
+    if ((this.store?.openQuestions?.() ?? []).some(matches)) return true;
+    return (pendingAsks ?? []).some((a) => matches(a?.question ?? a));
   }
 
   // threadKey -> the last few nudges sent to it, newest last.
@@ -17690,7 +17740,8 @@ Command preview: ${card.command ?? "(not supplied)"}`,
       // session-error card onto the owner.
       if (qKind === "session-error" && this.mode === "auto") {
         const rawErrKind = String(thread.error?.kind ?? "").trim().toLowerCase();
-        const isGenericKind = !rawErrKind || rawErrKind === "other";
+        const isCredentialCooldownMsg = /\ball\s+credentials\s+for\s+model\b[^.\n]{0,80}\bcooling\s+down|\brequest\s+rejected\s*\(429\)|\brate_limit_error\b/i.test(bodySource);
+        const isGenericKind = !rawErrKind || rawErrKind === "other" || (rawErrKind === "overloaded" && (thread.meta?.paseoClosed === true || isCredentialCooldownMsg));
         const isOwnerSignInOrDiskError = /\b(?:not\s+logged\s+in|please\s+run\s+\/login|enospc|no\s+space\s+left\s+on\s+device)\b/i.test(bodySource);
         const keyStr = String(thread.key ?? "");
         const isRoutableErrThread = (thread.kind === "paseo" || thread.kind === "coding" || keyStr.startsWith("paseo:") || keyStr.startsWith("coding:"))
@@ -17730,7 +17781,9 @@ Command preview: ${card.command ?? "(not supplied)"}`,
             }
             const providerOrModelErr = isModelUnavailableError(bodySource)
               || /\b(?:503|502|504|overloaded|capacity|rate[_ -]?limit|model|provider|anthropic|openai|codex|claude|upstream|api\s+error|service_unavailable|auth_unavailable|stream\s+(?:disconnected|error|closed)|econnreset|socket\s+hang\s+up)\b/i.test(bodySource);
-            if (errAttempts >= 1 && providerOrModelErr) {
+            const isCredentialCooldownErr = /\ball\s+credentials\s+for\s+model\b[^.\n]{0,80}\bcooling\s+down|\brequest\s+rejected\s*\(429\)|\brate_limit_error\b/i.test(bodySource);
+            const canImmediateFailover = Boolean(isCredentialCooldownErr || (isModelUnavailableError(bodySource) && thread.meta?.paseoClosed === true));
+            if ((errAttempts >= 1 || canImmediateFailover) && providerOrModelErr) {
               const rawProv = String(thread.meta?.provider ?? "").trim().toLowerCase();
               const curProv = rawProv.split("/")[0] || inferProviderFamilyFromModel(thread.meta?.model) || null;
               const curMod = String(thread.meta?.model ?? "").trim() || rawProv.split("/").slice(1).join("/").trim() || null;
@@ -17752,6 +17805,10 @@ Command preview: ${card.command ?? "(not supplied)"}`,
                     autoAnsweredThreads.add(thread.key);
                     askedThreadKeys.add(thread.key);
                     store.resetAttempts?.(thread.key);
+                    for (const openErr of store.openQuestions().filter((q) => q.kind === "session-error" && q.threadKey === thread.key)) {
+                      store.resolveQuestion(openErr.id, "auto-failed over to alternate provider");
+                      this.resolveOutreach(openErr, "resolved", "dismissed");
+                    }
                     this._lastTickRemediation.set(thread.key, {
                       status: "switching_model",
                       action: "session_error_failover",
@@ -17761,7 +17818,7 @@ Command preview: ${card.command ?? "(not supplied)"}`,
                       fromModel: switched.failedModel || curMod || null,
                       toProvider: switched.provider || null,
                       toModel: switched.model || null,
-                      summary: `Auto-failed over on 2nd session error: ${switched.failedProvider || curProv || "provider"}/${switched.failedModel || curMod || "model"} -> ${switched.provider}/${switched.model}`,
+                      summary: `Auto-failed over on session error: ${switched.failedProvider || curProv || "provider"}/${switched.failedModel || curMod || "model"} -> ${switched.provider}/${switched.model}`,
                       at
                     });
                     store.recordAction({
@@ -17770,7 +17827,7 @@ Command preview: ${card.command ?? "(not supplied)"}`,
                       threadKey: thread.key,
                       route: sent.route ?? "coding-send",
                       status: sent.status,
-                      reason: `Auto-failed over coding session after 2nd session error: ${switched.provider}/${switched.model}`,
+                      reason: `Auto-failed over coding session after session error: ${switched.provider}/${switched.model}`,
                       at
                     });
                     continue;
@@ -17778,14 +17835,23 @@ Command preview: ${card.command ?? "(not supplied)"}`,
                 }
               } else if (thread.kind === "paseo" || keyStr.startsWith("paseo:")) {
                 const chainInfo = store.failoverChainInfo?.(thread.key) ?? { recentHops: 0 };
-                if (chainInfo.recentHops < 2) {
-                  const switched = await this.switchPaseoProvider(thread.key, { reason: bodySource });
+                this._paseoClosedRespawnCooldown ??= new Map();
+                const isClosedPaseo = Boolean(thread.meta?.paseoClosed);
+                const cooldownOkForClosed = !isClosedPaseo || ((this._paseoClosedRespawnCooldown.get(thread.key) ?? 0) <= started && sleepingRespawnsThisTick < MAX_SLEEPING_RESPAWNS_PER_TICK);
+                if (chainInfo.recentHops < 2 && cooldownOkForClosed) {
+                  if (isClosedPaseo) this._paseoClosedRespawnCooldown.set(thread.key, started + AUTO_MODEL_FAILOVER_COOLDOWN_MS);
+                  const switched = await this.switchPaseoProvider(thread.key, { reason: bodySource, respawnSleeping: isClosedPaseo });
                   if (switched?.ok) {
+                    if (isClosedPaseo) sleepingRespawnsThisTick += 1;
                     if (!switched.reused) sends += 1;
                     attempted.add(thread.key);
                     failedOverKeys.add(thread.key);
                     autoAnsweredThreads.add(thread.key);
                     askedThreadKeys.add(thread.key);
+                    for (const openErr of store.openQuestions().filter((q) => q.kind === "session-error" && q.threadKey === thread.key)) {
+                      store.resolveQuestion(openErr.id, "auto-failed over to alternate provider");
+                      this.resolveOutreach(openErr, "resolved", "dismissed");
+                    }
                     this._lastTickRemediation.set(thread.key, {
                       status: "switching_model",
                       action: "session_error_failover",
@@ -17796,7 +17862,7 @@ Command preview: ${card.command ?? "(not supplied)"}`,
                       toProvider: switched.toProvider ?? String(switched.provider ?? "").split("/")[0] ?? null,
                       toModel: switched.toModel ?? (String(switched.provider ?? "").split("/").slice(1).join("/") || null),
                       newKey: switched.newKey ?? null,
-                      summary: clampText(switched.detail || `Auto-failed over on 2nd session error to ${switched.provider || switched.newKey}`, 180),
+                      summary: clampText(switched.detail || `Auto-failed over on session error to ${switched.provider || switched.newKey}`, 180),
                       at
                     });
                     continue;
@@ -18068,6 +18134,10 @@ Command preview: ${card.command ?? "(not supplied)"}`,
                   status: "done",
                   reason: gv.reason
                 });
+              }
+              if (this.hasOpenActionableCardForPrOrThread(target.item.thread.key, target.item.pr?.ref ?? target.item.thread.prRefs?.[0] ?? null, asks)) {
+                decisions[target.index] = judgeWait(target.item.decision, "decisions: already covered by open PR/thread decision card", false, { judgeOutcome: "wait", judgeSource: "decisions" });
+                continue;
               }
               const reply = agentReply(target.item.thread);
               const escalated = this.applyJudgeVerdict(target.item, {
@@ -19161,13 +19231,17 @@ Command preview: ${card.command ?? "(not supplied)"}`,
         const hasActiveGoal = Boolean(respawnGoal && respawnGoal.state !== "done" && !respawnGoal.outcomeVerified && respawnGoal.state !== "paused");
         const lastActivityMs = Math.max(Date.parse(target.lastAgentAt ?? "") || 0, Date.parse(target.lastActivityAt ?? "") || 0);
         const recentEnoughForRespawn = lastActivityMs > 0 && started - lastActivityMs <= 7 * 24 * 3600_000;
+        const hasRecentSessionErrorCard = playbookStr === "unblock-session-error"
+          && lastActivityMs > 0
+          && started - lastActivityMs <= 48 * 3600_000
+          && store.openQuestions().some((q) => q.kind === "session-error" && q.threadKey === target.key);
         const respawnChain = store.failoverChainInfo?.(target.key) ?? { recentHops: 0 };
         this._paseoClosedRespawnCooldown ??= new Map();
         const respawnCooldownClear = (this._paseoClosedRespawnCooldown.get(target.key) ?? 0) <= started;
         const canRespawnPaseoClosed = this.mode === "auto"
           && String(target.key ?? "").startsWith("paseo:")
           && isActionableRespawnPlaybook
-          && (hasUnsettledPr || hasActiveGoal)
+          && (hasUnsettledPr || hasActiveGoal || hasRecentSessionErrorCard)
           && (recentEnoughForRespawn || hasActiveGoal)
           && sleepingRespawnsThisTick < MAX_SLEEPING_RESPAWNS_PER_TICK
           && !target.watchOnly
@@ -19530,6 +19604,18 @@ Command preview: ${card.command ?? "(not supplied)"}`,
       for (const older of sortNewestFirst(group).slice(1)) {
         store.resolveQuestion(older.id, "superseded by newer stuck card for the same PR");
         this.resolveOutreach(older, "resolved", "dismissed");
+      }
+    }
+    const isGenericJudgeAsk = (q) => q?.kind === "agent-ask" && q?.askedBy === "judge" && /(?:^|:\s*)needs your decision[.!]?$/i.test(String(q?.title ?? "").trim());
+    const openCanonical = store.openQuestions().filter((q) => !isGenericJudgeAsk(q) && (["ready", "agent-ask", "agent-card", "prompt"].includes(q.kind) || isGoalGateQuestion(q)));
+    const canonicalPrRefs = new Set(openCanonical.map((q) => q.prRef ? String(q.prRef).trim().toLowerCase() : null).filter(Boolean));
+    const canonicalThreads = new Set(openCanonical.map((q) => q.threadKey).filter(Boolean));
+    for (const q of store.openQuestions()) {
+      if (!isGenericJudgeAsk(q)) continue;
+      const qPr = q.prRef ? String(q.prRef).trim().toLowerCase() : null;
+      if ((qPr && canonicalPrRefs.has(qPr)) || (q.threadKey && canonicalThreads.has(q.threadKey))) {
+        store.resolveQuestion(q.id, "superseded by existing open PR decision card");
+        this.resolveOutreach(q, "resolved", "dismissed");
       }
     }
     this.reapGhostQuestions({ prs, byKey, now: started });
