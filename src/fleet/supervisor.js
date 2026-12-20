@@ -9620,7 +9620,20 @@ Command preview: ${card.command ?? "(not supplied)"}`,
       const blockedAsk = item?.classified?.state === "needs-human"
         ? (item.classified.ask?.text || item.classified.reason)
         : null;
-      const replyExcerpt = clampText(stripAgentInternalMarkup(thread.lastAgentFull || thread.lastAgentText || ""), 800);
+      let replyExcerpt = clampText(stripAgentInternalMarkup(thread.lastAgentFull || thread.lastAgentText || ""), 800);
+      const ownerDirected = ["owner-message", "owner-queued", "owner-send", "owner-reply", "owner-answer"].includes(String(watch.source ?? ""));
+      if (!replyExcerpt && ownerDirected && typeof this.readChatTranscript === "function") {
+        try {
+          const tr = await this.readChatTranscript({ key: thread.key, limit: 4 });
+          const msgs = Array.isArray(tr?.messages) ? tr.messages : [];
+          for (let i = msgs.length - 1; i >= 0; i -= 1) {
+            if (msgs[i]?.role === "assistant" && msgs[i]?.text) {
+              const candidate = clampText(stripAgentInternalMarkup(String(msgs[i].text)), 800);
+              if (candidate) { replyExcerpt = candidate; break; }
+            }
+          }
+        } catch { /* best-effort transcript fallback */ }
+      }
       const explicitUnfinished = /\b(?:submission:\s*not\s+started|not\s+submitted|blocked\s+on\s+(?:the\s+)?(?:owner|spencer|approval|decision)|single\s+owner\s+action|requires?\s+sudo|action\s+required\s+from\s+(?:spencer|owner))\b/i.test(replyExcerpt);
       const goalUnverified = Boolean(activeGoal && !activeGoal.outcomeVerified);
 
@@ -9633,15 +9646,11 @@ Command preview: ${card.command ?? "(not supplied)"}`,
             : "completed";
 
       const detail = errText || blockedAsk || openQ?.title || replyExcerpt || "Turn finished";
-      const hasCompletedCard = this.store.openQuestions().some(
-        (q) => q.threadKey === thread.key && q.status === "open" && q.kind === "completed"
-      );
-      const ownerDirected = ["owner-message", "owner-queued", "owner-send", "owner-reply", "owner-answer"].includes(String(watch.source ?? ""));
       const shouldNotify = notifyPrefs.cadence !== "off"
         && !(notifyPrefs.cadence === "quiet_until_ready" && outcomeKind !== "error")
         && (
           ["error", "blocked", "unverified"].includes(outcomeKind)
-          || (outcomeKind === "completed" && ownerDirected && !hasCompletedCard && Boolean(replyExcerpt))
+          || (outcomeKind === "completed" && ownerDirected && Boolean(replyExcerpt))
         );
 
       // Whenever an owner-directed session finishes its turn in an error, owner-blocker,
@@ -9788,6 +9797,20 @@ Command preview: ${card.command ?? "(not supplied)"}`,
       const targetKey = thread?.key || watch.threadKey;
       if (waitingCommands.has(targetKey) || waitingCommands.has(watch.threadKey)) continue;
       if (waitingOfflineKeys.has(watch.threadKey) && waitingOfflineKeys.has(targetKey)) continue;
+      // Avoid duplicate reporting when a newer followThroughWatch already resolved with an outcome for this thread.
+      const watchSentMs = Date.parse(watch.sentAt ?? "") || 0;
+      const alreadyReportedByFtw = watchSentMs > 0 && (this.store.state?.followThroughWatches ?? []).some((ftw) => (
+        ftw
+        && ftw.status === "resolved"
+        && (ftw.threadKey === targetKey || ftw.threadKey === watch.threadKey)
+        && ftw.outcome === "completed"
+        && (Date.parse(ftw.resolvedAt ?? "") || 0) >= watchSentMs
+      ));
+      if (alreadyReportedByFtw && watch.status === "awaiting_reply") {
+        this.handoffWatches.markClosed(watch.id, "follow-through watch already posted reply", nowMs);
+        outcomes.push({ watchId: watch.id, threadKey: watch.threadKey, action: "close_deduped_by_ftw" });
+        continue;
+      }
       const project = this.resolveProjectForThread(targetKey, thread);
       const decision = evaluateHandoffWatch({ watch, thread, project, ownerName, now: nowMs });
       if (this.ownerDirective({ ...thread, threadKey: targetKey }, ["stall_nudge", "push_iteration"].includes(decision?.action) ? "act" : "remind")) continue;
