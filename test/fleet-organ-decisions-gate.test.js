@@ -397,7 +397,7 @@ test("FleetSupervisor wires Organ plugin into decisionsGate, state, telemetry, a
   assert.equal(supervisor.decisionsGate.model, "organ-v3.1");
 
   const st = supervisor.getState();
-  assert.deepEqual(st.config.decisions.organ, {
+  assert.deepEqual(st.settings.decisions.organ, {
     enabled: true,
     mode: "replace",
     streamId: "fleet_supervisor_gate"
