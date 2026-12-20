@@ -46,6 +46,12 @@ const MULTI_CONFIRM_REPLY_RE = new RegExp(
 );
 const SCHEDULED_OR_SYSTEM_PREFIX_RE = /^(?:\[(?:scheduled|cron|proactive|system)\b|morning portfolio brief\b|midday portfolio brief\b|evening portfolio brief\b|daily 11-category\b|daily portfolio\b|weekly portfolio\b|give me a concise live portfolio status brief\b)/i;
 const NON_OWNER_RELAY_RE = /^(?:UPDATE\s+FROM\s+SPENCER:|STATUS\s+NOTE:|You\s+are\s+working\s+in\s+isolated\s+worktree\b|You\s+are\s+building\b|Merge\s+command:|Open\s+PR\s+using\b|\[OpenAGI\b|Previous\s+conversation\s*\(reference\s+only|DECISION\s+CONTEXT\b|Answers\s+to\s+your\s+questions:\s*Loopit)/i;
+export const SYNTHETIC_AGENT_DISPATCH_NOISE_RE = /^(?:\[Request\s+interrupted\s+by\s+user\b|\[Image:\s*original\s+\d+x\d+\b|UPDATE\s+FROM\s+SPENCER:|STATUS\s+NOTE:|You\s+are\s+working\s+in\s+isolated\s+worktree\b|You\s+are\s+building\b|Merge\s+command:|Open\s+PR\s+using\b|\[OpenAGI\b|Previous\s+conversation\s*\(reference\s+only|DECISION\s+CONTEXT\b|Paseo\s+change\s+request\s+update\s+for\b)/i;
+
+export function isSyntheticAgentDispatchNoise(text) {
+  const s = String(text ?? "").trim();
+  return Boolean(s && SYNTHETIC_AGENT_DISPATCH_NOISE_RE.test(s));
+}
 const FAILED_HANDOFF_RE = /\b(?:couldn'?t\s+complete|could\s+not\s+complete|not\s+delivered|didn'?t\s+confirm\s+a?\s*handoff|did\s+not\s+confirm\s+a?\s*handoff|awaiting\s+confirmation|couldn'?t\s+find|could\s+not\s+find|model\s+provider\s+(?:is\s+unavailable|failed)|provider\s+is\s+unavailable|unavailable\s+right\s+now|failed\s+to\s+deliver|unable\s+to\s+reach|handoff\s+blocked|follow[- ]?through\s+is\s+blocked|not\s+sent|queued\s+for\s+later|spawn\s+e2big|timed\s+out)\b/i;
 
 // Genuine blocking owner asks — excludes polite optional offers ("let me know if you'd like", "feel free to", "if you want me to")
@@ -2258,6 +2264,7 @@ export function buildOwnerRequestsLedger({
     const ids = cap?.mergedIds ?? (cap?.id ? [cap.id] : []);
     if (!cap?.id || liveIds.has(cap.id)) continue;
     const override = resolveBestOverride(ids, overrideMap);
+    if (!override && isSyntheticAgentDispatchNoise(cap.text ?? cap.summary ?? "")) continue;
     const legacyUnproven = ["auto_thread_done", "auto_superseded", "auto_verified_stale"].includes(cap.closedBy)
       || (cap.closedBy === "auto_shipped" && requiresArtifactReceipt([cap.text, ...(cap.scopeTurns ?? []).map(t => t.text)].join("\n")))
       || (["auto_pr_merged", "auto_shipped", "auto_active_work"].includes(cap.closedBy) && !cap.scopeTurns);
@@ -2892,8 +2899,15 @@ export class RequestsLedgerStore {
     const doc = this._read();
     let changed = false;
     const rootByChild = new Map();
+    for (const [k, row] of Object.entries(doc.captured)) {
+      if (!doc.overrides[k] && isSyntheticAgentDispatchNoise(row?.text ?? row?.summary ?? "")) {
+        delete doc.captured[k];
+        changed = true;
+      }
+    }
     for (const item of items) {
       if (!item?.id) continue;
+      if (!doc.overrides[item.id] && isSyntheticAgentDispatchNoise(item.text ?? item.summary ?? "")) continue;
       const { suggestedActions: _actions, ownerOverride: _override, ...next } = item;
       for (const child of next.mergedIds ?? []) if (child !== next.id) rootByChild.set(child, next.id);
       const prev = doc.captured[item.id];
