@@ -56,6 +56,34 @@ enum OwnerRequestGroupMode: String, CaseIterable, Identifiable, Equatable, Senda
   var id: String { rawValue }
 }
 
+enum OwnerRequestWindow: Int, CaseIterable, Identifiable, Equatable, Sendable {
+  case today = 1
+  case week = 7
+  case all = 30
+
+  var id: Int { rawValue }
+
+  var title: String {
+    switch self {
+    case .today: return "24h"
+    case .week: return "7d"
+    case .all: return "All"
+    }
+  }
+
+  func matches(_ req: FleetOwnerRequest, now: Date = Date()) -> Bool {
+    if self == .all { return true }
+    if !req.isDone && req.normalizedStage == "waiting_on_you" && req.questionId != nil {
+      return true
+    }
+    guard let raw = req.updatedAt ?? req.createdAt, !raw.isEmpty,
+          let date = FleetWatching.parseDate(raw) else {
+      return true
+    }
+    return now.timeIntervalSince(date) <= TimeInterval(rawValue) * 86_400
+  }
+}
+
 struct OwnerRequestGroupSection: Identifiable, Equatable, Sendable {
   let id: String
   let title: String
@@ -239,16 +267,25 @@ struct SupervisorRightRailView: View {
   var onSendSecret: ((String?, String?) -> Void)? = nil
 
   @AppStorage("supervisor.requests.groupMode") private var groupMode: OwnerRequestGroupMode = .byProject
+  @AppStorage("supervisor.requests.windowDays") private var selectedWindowRaw: Int = OwnerRequestWindow.week.rawValue
   @State private var requestFilter: OwnerRequestFilter = .open
   @State private var requestSearch: String = ""
   @State private var collapsedSections: Set<String> = []
 
-  private var requests: [FleetOwnerRequest] {
+  private var selectedWindow: OwnerRequestWindow {
+    OwnerRequestWindow(rawValue: selectedWindowRaw) ?? .week
+  }
+
+  private var allFetchedRequests: [FleetOwnerRequest] {
     fleet.ownerRequests?.requests ?? []
   }
 
+  private var requests: [FleetOwnerRequest] {
+    allFetchedRequests.filter { selectedWindow.matches($0) }
+  }
+
   private var openRequestsCount: Int {
-    fleet.ownerRequests?.counts?.open ?? requests.filter { !$0.isDone }.count
+    requests.filter { !$0.isDone }.count
   }
 
   private var filteredRequests: [FleetOwnerRequest] {
@@ -353,7 +390,7 @@ struct SupervisorRightRailView: View {
       }
       .background(appearance.sidebarBg)
       .task {
-        async let r: Void = fleet.fetchOwnerRequests()
+        async let r: Void = fleet.fetchOwnerRequests(windowDays: selectedWindow.rawValue)
         async let p: Void = fleet.fetchPortfolio()
         _ = await (r, p)
       }
@@ -409,7 +446,7 @@ struct SupervisorRightRailView: View {
       Button {
         Task {
           if selectedTab == .requests {
-            await fleet.fetchOwnerRequests()
+            await fleet.fetchOwnerRequests(windowDays: selectedWindow.rawValue)
           } else {
             async let p: Void = fleet.fetchPortfolio()
             async let h: Void = fleet.loadHierarchy()
@@ -553,12 +590,43 @@ struct SupervisorRightRailView: View {
     .padding(.bottom, 1)
   }
 
+  private var windowTogglePill: some View {
+    HStack(spacing: 2) {
+      ForEach(OwnerRequestWindow.allCases) { window in
+        let active = selectedWindow == window
+        Button {
+          withAnimation(.easeOut(duration: 0.14)) {
+            selectedWindowRaw = window.rawValue
+          }
+          Task { await fleet.fetchOwnerRequests(windowDays: window.rawValue) }
+        } label: {
+          Text(window.title)
+            .font(.system(size: 10.5, weight: active ? .semibold : .medium).monospacedDigit())
+            .foregroundStyle(active ? appearance.ink : appearance.muted)
+            .padding(.horizontal, 7)
+            .padding(.vertical, 3.5)
+            .background(
+              active ? appearance.surfaceActive : Color.clear,
+              in: Capsule()
+            )
+            .contentShape(Capsule())
+        }
+        .buttonStyle(.plain)
+        .fixedSize(horizontal: true, vertical: false)
+      }
+    }
+    .padding(2)
+    .background(appearance.surface, in: Capsule())
+    .overlay(Capsule().strokeBorder(appearance.edge, lineWidth: 0.5))
+  }
+
   private var requestsTabContent: some View {
     VStack(spacing: 0) {
       VStack(alignment: .leading, spacing: 7) {
         HStack(spacing: 6) {
           groupModeTogglePill
           Spacer(minLength: 4)
+          windowTogglePill
         }
 
         ScrollView(.horizontal, showsIndicators: false) {
@@ -1087,6 +1155,7 @@ private struct OwnerRequestRowCard: View {
       if showReplyBox {
         HStack(alignment: .bottom, spacing: 5) {
           TextField("Reply to Supervisor about this request…", text: $replyDraft, axis: .vertical)
+            .shiftReturnInsertsNewline()
             .textFieldStyle(.plain)
             .font(.system(size: 11))
             .foregroundStyle(appearance.ink)

@@ -1033,11 +1033,15 @@ final class FleetConsumer: ObservableObject {
 
   /// Fetches the Owner Requests Ledger from `GET /fleet/api/requests`.
   /// Degrades cleanly on older Hubs (404/503).
-  func fetchOwnerRequests(limit: Int = 250) async {
+  func fetchOwnerRequests(limit: Int = 250, windowDays: Int? = nil) async {
     let clamped = max(1, min(300, limit))
     isLoadingOwnerRequests = true
     defer { isLoadingOwnerRequests = false }
-    let req = request(path: "/fleet/api/requests?limit=\(clamped)", method: "GET", timeout: 20)
+    var path = "/fleet/api/requests?limit=\(clamped)"
+    if let windowDays, windowDays > 0 {
+      path += "&windowDays=\(max(1, min(90, windowDays)))"
+    }
+    let req = request(path: path, method: "GET", timeout: 20)
     do {
       let (data, response) = try await fetchDetail(req)
       let code = (response as? HTTPURLResponse)?.statusCode ?? 0
