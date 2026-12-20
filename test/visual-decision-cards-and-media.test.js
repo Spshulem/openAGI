@@ -359,7 +359,7 @@ test("extractTurnDecisionCards auto-synthesizes one-click approval cards and ski
   assert.deepEqual(cards[1].options.map((o) => o.reply), ["yes 61", "no 61"]);
 });
 
-test("fleet_act_card and fleet_batch_cards keep 10m static TTL while using 2h TTL for non-merge/non-deploy ops", () => {
+test("fleet_act_card and fleet_batch_cards use no-clock-expiry (approvalTtlMs === 0) with live state validation", () => {
   const registry = new ToolRegistry();
   registerFleetTools(registry, {
     config: { mode: "auto", paseo: { enabled: true } },
@@ -370,15 +370,26 @@ test("fleet_act_card and fleet_batch_cards keep 10m static TTL while using 2h TT
   });
   const actCard = registry.get("fleet_act_card");
   const batchCards = registry.get("fleet_batch_cards");
-  const TWO_HOURS = 2 * 60 * 60_000;
-  const TEN_MINUTES = 10 * 60_000;
 
-  assert.equal(actCard.approvalTtlMs, TEN_MINUTES);
-  assert.equal(batchCards.approvalTtlMs, TEN_MINUTES);
-  assert.equal(resolveApprovalTtlMs(actCard, { op: "primary", actionLabel: "drop BoB; re-record all" }), TWO_HOURS);
-  assert.equal(resolveApprovalTtlMs(actCard, { op: "answer", actionLabel: "Answer" }), TWO_HOURS);
-  assert.equal(resolveApprovalTtlMs(actCard, { op: "merge", actionLabel: "Merge PR #366" }), TEN_MINUTES);
-  assert.equal(resolveApprovalTtlMs(actCard, { op: "primary", actionLabel: "Merge PR #366" }), TEN_MINUTES);
-  assert.equal(resolveApprovalTtlMs(batchCards, { op: "dismiss" }), TWO_HOURS);
-  assert.equal(resolveApprovalTtlMs(batchCards, { op: "merge" }), TEN_MINUTES);
+  assert.equal(actCard.approvalTtlMs, 0);
+  assert.equal(batchCards.approvalTtlMs, 0);
+  assert.equal(resolveApprovalTtlMs(actCard, { op: "primary", actionLabel: "drop BoB; re-record all" }), 0);
+  assert.equal(resolveApprovalTtlMs(actCard, { op: "merge", actionLabel: "Merge PR #366" }), 0);
+  assert.equal(resolveApprovalTtlMs(batchCards, { op: "dismiss" }), 0);
+  assert.equal(typeof actCard.approvalStillValid, "function");
+  assert.equal(typeof batchCards.approvalStillValid, "function");
+});
+
+test("extractTurnDecisionCards synthesizes a fresh re-confirm card when a spoken approval is reraised", () => {
+  const cards = extractTurnDecisionCards([], [{
+    code: "61",
+    summary: "Approve Sales v2.1 recut",
+    status: "not run: Sales v2.1 has a new agent reply since this was asked, so nothing ran. Nothing was sent or started. A fresh approval is waiting (code 88); approve it to send.",
+    reraised: { actionId: "act_new", code: "88" }
+  }]);
+  assert.equal(cards.length, 1);
+  assert.equal(cards[0].id, "approval-88");
+  assert.equal(cards[0].kind, "approval");
+  assert.deepEqual(cards[0].options.map((o) => o.reply), ["yes 88", "no 88"]);
+  assert.match(cards[0].summary, /new agent reply/i);
 });

@@ -248,3 +248,180 @@ test("a re-raised chat card keeps the owner's instruction", async (t) => {
   assert.equal(moved.status, 410);
   assert.equal(h.pendingActions.ownerIntentFor(moved.body.reraised.actionId), "Send the plan to amman, then to the iOS chat");
 });
+
+function setupRichFleet(t, { now }) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "approval-state-valid-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const rows = [{
+    key: "paseo:s.sales",
+    workspace: "sales",
+    title: "Sales v2.1 recut",
+    lastOwnerAt: null,
+    lastAgentAt: new Date(now.value - 60_000).toISOString(),
+    prompt: { stateId: "0123456789abcdef" },
+    pr: { ref: "buildbetter-app/bb-website#366", state: "OPEN", head: "aaaaaaa1111111" }
+  }];
+  const questions = [{
+    id: "fq_sales",
+    status: "open",
+    kind: "agent-ask",
+    threadKey: "paseo:s.sales",
+    title: "Sales v2.1 recut choices",
+    options: ["drop BoB", "keep BoB"]
+  }, {
+    id: "fq_merge",
+    status: "open",
+    kind: "ready",
+    threadKey: "paseo:s.sales",
+    prRef: "buildbetter-app/bb-website#366",
+    prHead: "aaaaaaa1111111",
+    title: "bb-website #366 ready"
+  }];
+  const cards = [
+    {
+      id: "fq_sales",
+      questionId: "fq_sales",
+      threadKey: "paseo:s.sales",
+      headline: "Sales v2.1 recut choices",
+      primaryAction: { op: "answer", label: "drop BoB", value: "drop BoB" }
+    },
+    {
+      id: "fq_merge",
+      questionId: "fq_merge",
+      threadKey: "paseo:s.sales",
+      prRef: "buildbetter-app/bb-website#366",
+      prHead: "aaaaaaa1111111",
+      headline: "bb-website #366 ready",
+      primaryAction: { op: "merge", label: "Merge #366", value: "buildbetter-app/bb-website#366" }
+    }
+  ];
+  const calls = { acted: [], batched: [], clicked: [], sent: [] };
+  const supervisor = {
+    lastThreads: new Map(),
+    getState: () => ({ mode: "auto", enabled: true, questions, cards, actions: [], snapshot: { threads: rows }, preferences: {} }),
+    sendOwnerMessage: async (key, message) => { calls.sent.push({ key, message }); return { delivery: { status: "sent", route: "paseo", detail: "ok" } }; },
+    actCard: async (cardId, opts) => { calls.acted.push({ cardId, opts }); return { ok: true }; },
+    batchActCards: async (opts) => { calls.batched.push(opts); return { ok: true }; },
+    clickThread: async (key, label, opts) => { calls.clicked.push({ key, label, opts }); return { delivery: { status: "sent", route: "paseo", detail: "clicked" } }; },
+    screenThread: async () => ({ status: "ok" })
+  };
+  const pendingActions = new PendingActionStore({ dir: path.join(dir, "pending"), now: () => now.value });
+  const tools = new ToolRegistry();
+  tools.bindPendingActions(pendingActions);
+  registerFleetTools(tools, supervisor);
+  return { rows, questions, cards, calls, pendingActions, runtime: { pendingActions, tools } };
+}
+
+test("fleet_act_card approval survives 48 hours when nothing moved", async (t) => {
+  const now = { value: Date.parse("2026-12-20T10:00:00.000Z") };
+  const h = setupRichFleet(t, { now });
+  const queued = await h.runtime.tools.invoke("fleet_act_card", { cardId: "fq_sales", op: "primary" }, { sessionId: "sup" });
+  assert.equal(queued.result.status, "awaiting_confirmation");
+  assert.equal(h.pendingActions.get(queued.result.actionId).expiresAt, null);
+
+  now.value += 48 * 60 * 60_000;
+  const reloaded = new PendingActionStore({ dir: h.pendingActions.dir, now: () => now.value });
+  assert.equal(reloaded.get(queued.result.actionId)?.status, "pending");
+
+  const ran = await executeApprovedAction({ pendingActions: reloaded, tools: h.runtime.tools }, queued.result.actionId);
+  assert.equal(ran.status, 200);
+  assert.equal(h.calls.acted.length, 1);
+  assert.equal(h.calls.acted[0].cardId, "fq_sales");
+});
+
+test("fleet_act_card retires and reraises when agent replies; retires without reraise when card closes", async (t) => {
+  const now = { value: Date.parse("2026-12-20T10:00:00.000Z") };
+  const h = setupRichFleet(t, { now });
+  const first = await h.runtime.tools.invoke("fleet_act_card", { cardId: "fq_sales", op: "primary" }, { sessionId: "sup" });
+  h.rows[0].lastAgentAt = new Date(now.value + 120_000).toISOString();
+  now.value += 30 * 60_000;
+  const moved = await executeApprovedAction(h.runtime, first.result.actionId);
+  assert.equal(moved.status, 410);
+  assert.match(moved.body.error, /new agent reply/i);
+  assert.ok(moved.body.reraised?.code);
+  assert.equal(h.calls.acted.length, 0);
+
+  // Closing the card retires the fresh approval without re-raising.
+  h.cards.splice(0, 1);
+  h.questions[0].status = "resolved";
+  const closed = await executeApprovedAction(h.runtime, moved.body.reraised.actionId);
+  assert.equal(closed.status, 410);
+  assert.match(closed.body.error, /no longer open/i);
+  assert.equal(closed.body.reraised, undefined);
+});
+
+test("fleet_act_card merge approval detects changed PR head SHA and already-merged PRs", async (t) => {
+  const now = { value: Date.parse("2026-12-20T10:00:00.000Z") };
+  const h = setupRichFleet(t, { now });
+  const first = await h.runtime.tools.invoke("fleet_act_card", { cardId: "fq_merge", op: "primary" }, { sessionId: "sup" });
+  h.cards[1].prHead = "bbbbbbb2222222";
+  h.questions[1].prHead = "bbbbbbb2222222";
+  h.rows[0].pr.head = "bbbbbbb2222222";
+  const shifted = await executeApprovedAction(h.runtime, first.result.actionId);
+  assert.equal(shifted.status, 410);
+  assert.match(shifted.body.error, /moved to commit bbbbbbb/i);
+  assert.ok(shifted.body.reraised?.code);
+  assert.equal(h.calls.acted.length, 0);
+
+  h.rows[0].pr.state = "MERGED";
+  const already = await executeApprovedAction(h.runtime, shifted.body.reraised.actionId);
+  assert.equal(already.status, 410);
+  assert.match(already.body.error, /already merged/i);
+  assert.equal(already.body.reraised, undefined);
+});
+
+test("fleet_send_message retires and reraises when the agent posts a new reply", async (t) => {
+  const now = { value: Date.parse("2026-12-20T10:00:00.000Z") };
+  const h = setupRichFleet(t, { now });
+  const queued = await h.runtime.tools.invoke("fleet_send_message", { key: "paseo:s.sales", message: "Ship it" }, { sessionId: "sup" });
+  h.rows[0].lastAgentAt = new Date(now.value + 90_000).toISOString();
+  now.value += 30 * 60_000;
+  const res = await executeApprovedAction(h.runtime, queued.result.actionId);
+  assert.equal(res.status, 410);
+  assert.match(res.body.error, /posted a new reply/i);
+  assert.ok(res.body.reraised?.code);
+  assert.equal(h.calls.sent.length, 0);
+});
+
+test("fleet_click survives 12 hours when stateId is unchanged and retires when stateId changes", async (t) => {
+  const now = { value: Date.parse("2026-12-20T10:00:00.000Z") };
+  const h = setupRichFleet(t, { now });
+  const okClick = await h.runtime.tools.invoke("fleet_click", { key: "paseo:s.sales", label: "Allow", stateId: "0123456789abcdef" }, { sessionId: "sup" });
+  now.value += 12 * 60 * 60_000;
+  const ran = await executeApprovedAction(h.runtime, okClick.result.actionId);
+  assert.equal(ran.status, 200);
+  assert.equal(h.calls.clicked.length, 1);
+
+  const staleClick = await h.runtime.tools.invoke("fleet_click", { key: "paseo:s.sales", label: "Allow", stateId: "0123456789abcdef" }, { sessionId: "sup" });
+  h.rows[0].prompt.stateId = "fedcba9876543210";
+  const blocked = await executeApprovedAction(h.runtime, staleClick.result.actionId);
+  assert.equal(blocked.status, 410);
+  assert.match(blocked.body.error, /permission prompt.*changed or cleared/i);
+  assert.equal(h.calls.clicked.length, 1);
+});
+
+test("fleet_batch_cards survives 24 hours when unchanged and retires when a target moved or all closed", async (t) => {
+  const now = { value: Date.parse("2026-12-20T10:00:00.000Z") };
+  const h = setupRichFleet(t, { now });
+  const batchOk = await h.runtime.tools.invoke("fleet_batch_cards", { op: "dismiss", cardIds: ["fq_sales"] }, { sessionId: "sup" });
+  now.value += 24 * 60 * 60_000;
+  const ran = await executeApprovedAction(h.runtime, batchOk.result.actionId);
+  assert.equal(ran.status, 200);
+  assert.equal(h.calls.batched.length, 1);
+
+  const batchMove = await h.runtime.tools.invoke("fleet_batch_cards", { op: "merge", cardIds: ["fq_merge"] }, { sessionId: "sup" });
+  h.cards[1].prHead = "ccccccc3333333";
+  h.questions[1].prHead = "ccccccc3333333";
+  h.rows[0].pr.head = "ccccccc3333333";
+  const moved = await executeApprovedAction(h.runtime, batchMove.result.actionId);
+  assert.equal(moved.status, 410);
+  assert.match(moved.body.error, /moved since this batch was asked/i);
+  assert.ok(moved.body.reraised?.code);
+
+  h.cards.length = 0;
+  h.questions.forEach((q) => { q.status = "resolved"; });
+  const gone = await executeApprovedAction(h.runtime, moved.body.reraised.actionId);
+  assert.equal(gone.status, 410);
+  assert.match(gone.body.error, /None of those decision cards are still open/i);
+  assert.equal(gone.body.reraised, undefined);
+});

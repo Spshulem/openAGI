@@ -109,7 +109,7 @@ function collectTurnVisualMedia(toolCalls, replyText) {
   return normalizeVisualMedia([...byUrl.values()]);
 }
 
-export function extractTurnDecisionCards(toolCalls = []) {
+export function extractTurnDecisionCards(toolCalls = [], extraReceipts = []) {
   const out = [];
   const seen = new Set();
   const coveredCodes = new Set();
@@ -161,6 +161,38 @@ export function extractTurnDecisionCards(toolCalls = []) {
     if (!synthesized || seen.has(synthesized.id)) continue;
     seen.add(synthesized.id);
     coveredCodes.add(code);
+    out.push(synthesized);
+  }
+
+  for (const receipt of Array.isArray(extraReceipts) ? extraReceipts : []) {
+    if (out.length >= 6) break;
+    const reraisedCode = receipt?.reraised?.code != null ? String(receipt.reraised.code).trim() : "";
+    if (!/^\d{1,6}$/.test(reraisedCode) || coveredCodes.has(reraisedCode)) continue;
+    const rawTitle = typeof receipt.summary === "string" && receipt.summary.trim()
+      ? receipt.summary.trim()
+      : `Re-confirm action (yes ${reraisedCode})`;
+    const title = rawTitle.length > 120 ? `${rawTitle.slice(0, 117)}...` : rawTitle;
+    const rawSummary = typeof receipt.status === "string" && receipt.status.trim()
+      ? receipt.status.trim()
+      : `Target moved since your last approval; reply yes ${reraisedCode} to proceed.`;
+    const summary = rawSummary.length > 320 ? `${rawSummary.slice(0, 317)}...` : rawSummary;
+    const [synthesized] = normalizeDecisionCards([{
+      id: `approval-${reraisedCode}`,
+      title,
+      summary,
+      kind: "approval",
+      badges: [
+        { label: `Code ${reraisedCode}`, tone: "warn" },
+        { label: "Moved — re-confirm", tone: "neutral" }
+      ],
+      options: [
+        { label: `Approve (yes ${reraisedCode})`, reply: `yes ${reraisedCode}`, style: "primary" },
+        { label: `Cancel (no ${reraisedCode})`, reply: `no ${reraisedCode}`, style: "secondary" }
+      ]
+    }]);
+    if (!synthesized || seen.has(synthesized.id)) continue;
+    seen.add(synthesized.id);
+    coveredCodes.add(reraisedCode);
     out.push(synthesized);
   }
 
@@ -1127,7 +1159,10 @@ export class AgentHost {
     const finalUserText = turnScrubSecrets ? scrubSecretsFromText(text, turnScrubSecrets) : text;
     const finalSignalSummary = turnScrubSecrets ? scrubSecretsFromText(signal.summary, turnScrubSecrets) : signal.summary;
     const turnVisualMedia = collectTurnVisualMedia(modelResult.toolCalls, finalReplyText);
-    const turnDecisionCards = extractTurnDecisionCards(modelResult.toolCalls);
+    const confirmReceipts = confirmation
+      ? (Array.isArray(confirmation.results) ? confirmation.results : [confirmation])
+      : [];
+    const turnDecisionCards = extractTurnDecisionCards(modelResult.toolCalls, confirmReceipts);
 
     const outcomeRecord = ephemeral || !implicitCapture || !meaningfulAutopilotWork ? null : this.runtime.outcomes?.record({
       kind: input.origin === "autopilot" ? "autopilot-fire" : input.origin === "cron" ? "cron-fire" : "agent-reply",

@@ -3952,7 +3952,7 @@ export function registerActiveWorkTools(registry, supervisor, { source = "integr
           ...(args.state ? { state: args.state } : {})
         };
       },
-      approvalTtlMs: 2 * 60 * 60_000,
+      approvalTtlMs: 0,
       approvalDedupeKey: (args, context) => `fleet-track-work:${shortHash(JSON.stringify([context?.sessionId ?? null, args]))}`,
       summarize: (args) => `Track Active Work in ${args.project}${args.theme ? ` / ${args.theme}` : ""}${args.customer ? ` (${args.customer})` : ""}: ${cleanText(args.goal, 140)}`,
       handler: async (args, context) => {
@@ -4049,7 +4049,7 @@ export function registerActiveWorkTools(registry, supervisor, { source = "integr
           ...(args.dailyAt !== undefined ? { dailyAt: String(args.dailyAt) } : {})
         };
       },
-      approvalTtlMs: 2 * 60 * 60_000,
+      approvalTtlMs: 0,
       approvalDedupeKey: (args, context) => {
         const { itemTitle: _t, itemProject: _p, itemPrRef: _pr, ...canonical } = args ?? {};
         return `fleet-act-aw:${shortHash(JSON.stringify([context?.sessionId ?? null, canonical]))}`;
