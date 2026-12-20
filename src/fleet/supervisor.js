@@ -12574,6 +12574,15 @@ Command preview: ${card.command ?? "(not supplied)"}`,
           removeGenericGoalContinuation(thread.key);
           continue;
         }
+        const recentUnconfirmedBlock = (store.actions(this.config.limits.maxActionsKept) ?? []).some((a) => {
+          if (a?.threadKey !== thread.key || a?.playbook !== "goal-contract-continue" || a?.status !== "blocked") return false;
+          if (!/both unconfirmed; held|has no confirmed turn/i.test(String(a?.detail ?? ""))) return false;
+          const actionMs = Date.parse(a?.finishedAt ?? a?.at ?? "") || 0;
+          return actionMs >= lastAgentMs && (started - actionMs) < 60 * MIN;
+        });
+        if (recentUnconfirmedBlock) {
+          continue;
+        }
         const lastSentNudge = [...(ledger.nudges ?? [])].reverse().find((entry) => entry?.status === "sent");
         const lastSentNudgeMs = Date.parse(lastSentNudge?.sentAt ?? lastSentNudge?.at ?? "") || 0;
         const awaitingReplyToPriorNudge = Boolean(
@@ -12669,6 +12678,15 @@ Command preview: ${card.command ?? "(not supplied)"}`,
         const ledger = store.ledgerFor(thread.key);
         if (isOwnerHoldActive(ledger)) {
           removeGenericGoalContinuation(thread.key);
+          continue;
+        }
+        const recentUnconfirmedBlock = (store.actions(this.config.limits.maxActionsKept) ?? []).some((a) => {
+          if (a?.threadKey !== thread.key || a?.playbook !== "goal-contract-continue" || a?.status !== "blocked") return false;
+          if (!/both unconfirmed; held|has no confirmed turn/i.test(String(a?.detail ?? ""))) return false;
+          const actionMs = Date.parse(a?.finishedAt ?? a?.at ?? "") || 0;
+          return actionMs >= lastAgentMs && (started - actionMs) < 60 * MIN;
+        });
+        if (recentUnconfirmedBlock) {
           continue;
         }
         const matchedHabit = this.historyMiner.matchHabitForThread(thread, {
@@ -19633,6 +19651,50 @@ Command preview: ${card.command ?? "(not supplied)"}`,
       if ((qPr && canonicalPrRefs.has(qPr)) || (q.threadKey && canonicalThreads.has(q.threadKey))) {
         store.resolveQuestion(q.id, "superseded by existing open PR decision card");
         this.resolveOutreach(q, "resolved", "dismissed");
+      }
+    }
+    // Deduplicate overlapping open cards sharing the same PR reference
+    // (multiple ready/completed cards, completed alongside an actionable card,
+    // or a generic non-judge agent-ask alongside a structured agent-card).
+    const prGroups = new Map();
+    for (const q of store.openQuestions()) {
+      if (!q?.prRef || q.pinned === true) continue;
+      const prKey = String(q.prRef).trim().toLowerCase();
+      if (!prKey) continue;
+      const list = prGroups.get(prKey) ?? [];
+      list.push(q);
+      prGroups.set(prKey, list);
+    }
+    for (const group of prGroups.values()) {
+      if (group.length < 2) continue;
+      const readyCards = sortNewestFirst(group.filter((q) => q.kind === "ready"));
+      if (readyCards.length >= 2) {
+        for (const older of readyCards.slice(1)) {
+          store.resolveQuestion(older.id, "superseded by newer merge-ready card for the same PR");
+          this.resolveOutreach(older, "resolved", "dismissed");
+        }
+      }
+      const completedCards = sortNewestFirst(group.filter((q) => q.kind === "completed"));
+      const hasActionable = group.some((q) => ["ready", "agent-ask", "agent-card", "prompt"].includes(q.kind) || isGoalGateQuestion(q));
+      if (hasActionable) {
+        for (const comp of completedCards) {
+          store.resolveQuestion(comp.id, "superseded by open actionable card for the same PR");
+          this.resolveOutreach(comp, "resolved", "dismissed");
+        }
+      } else if (completedCards.length >= 2) {
+        for (const older of completedCards.slice(1)) {
+          store.resolveQuestion(older.id, "superseded by newer completion notice for the same PR");
+          this.resolveOutreach(older, "resolved", "dismissed");
+        }
+      }
+      const hasAgentCard = group.some((q) => q.kind === "agent-card");
+      if (hasAgentCard) {
+        for (const ask of group) {
+          if (ask.kind === "agent-ask" && ask.askedBy !== "judge") {
+            store.resolveQuestion(ask.id, "superseded by structured agent-card for the same PR");
+            this.resolveOutreach(ask, "resolved", "dismissed");
+          }
+        }
       }
     }
     this.reapGhostQuestions({ prs, byKey, now: started });

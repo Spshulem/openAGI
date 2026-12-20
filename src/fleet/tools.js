@@ -721,7 +721,7 @@ export function registerFleetTools(registry, supervisor, options = {}) {
       additionalProperties: false
     },
     prepareApprovalArgs: (args) => fleetCardTarget(supervisor, args),
-    approvalTtlMs: 10 * 60_000,
+    approvalTtlMs: CHAT_APPROVAL_TTL_MS,
     approvalDedupeKey: (args, context) => `fleet-card:${digest([context?.sessionId ?? null, args.cardId, args.op, args.value ?? null])}`,
     summarize: (args) => `${args.actionLabel} on "${args.headline}" (${args.cardId})`,
     handler: async (args, context) => {
@@ -1029,7 +1029,7 @@ export function registerFleetTools(registry, supervisor, options = {}) {
       additionalProperties: false
     },
     prepareApprovalArgs: (args) => fleetBatchCardsTarget(supervisor, args),
-    approvalTtlMs: 10 * 60_000,
+    approvalTtlMs: CHAT_APPROVAL_TTL_MS,
     approvalDedupeKey: (args, context) => `fleet-batch:${digest([context?.sessionId ?? null, args.op, args.pinnedTargets ?? args.cardIds ?? null, args.value ?? null])}`,
     summarize: (args) => args.summaryLabel,
     handler: async (args, context) => {

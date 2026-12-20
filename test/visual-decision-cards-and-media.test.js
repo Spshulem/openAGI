@@ -309,3 +309,65 @@ test("POST /fleet/api/screen/website delegates to supervisor.captureWebsiteScree
   assert.equal(res.body.base64, relayPng.toString("base64"));
   assert.deepEqual(relayCalls, [{ url: "https://buildbetter.ai/", dims: { width: 1440, height: 900 } }]);
 });
+
+test("extractTurnDecisionCards auto-synthesizes one-click approval cards and skips codes already covered", () => {
+  const cards = extractTurnDecisionCards([
+    {
+      name: "fleet_act_card",
+      result: {
+        ok: true,
+        result: {
+          status: "awaiting_owner_confirmation",
+          code: "61",
+          summary: "Approve Sales v2.1 recut on card fq_02d7",
+          say: "Say 'yes 61' to drop BoB and re-record narration."
+        }
+      }
+    },
+    {
+      name: "fleet_send_message",
+      result: {
+        ok: true,
+        result: {
+          status: "awaiting_confirmation",
+          code: "72",
+          summary: "Send weekly changelog video scoping prompt",
+          message: "Queued for owner approval (code 72)."
+        }
+      }
+    },
+    {
+      name: "fleet_screen",
+      result: {
+        ok: true,
+        result: {
+          mode: "decision_cards",
+          cards: [{
+            id: "explicit-72",
+            title: "Weekly changelog video scoping",
+            kind: "approval",
+            options: [{ label: "Send scoping", reply: "yes 72", style: "primary" }]
+          }]
+        }
+      }
+    }
+  ]);
+  assert.equal(cards.length, 2);
+  assert.equal(cards[0].id, "explicit-72");
+  assert.equal(cards[1].id, "approval-61");
+  assert.equal(cards[1].kind, "approval");
+  assert.deepEqual(cards[1].options.map((o) => o.reply), ["yes 61", "no 61"]);
+});
+
+test("fleet_act_card and fleet_batch_cards use the 2-hour CHAT_APPROVAL_TTL_MS", () => {
+  const registry = new ToolRegistry();
+  registerFleetTools(registry, {
+    config: { mode: "auto", paseo: { enabled: true } },
+    store: { openQuestions: () => [], preferences: () => ({}) },
+    getState: () => ({ questions: [], snapshot: { threads: [] }, preferences: {} }),
+    actCard: async () => ({ ok: true }),
+    batchActCards: async () => ({ ok: true })
+  });
+  assert.equal(registry.get("fleet_act_card").approvalTtlMs, 2 * 60 * 60_000);
+  assert.equal(registry.get("fleet_batch_cards").approvalTtlMs, 2 * 60 * 60_000);
+});

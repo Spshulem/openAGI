@@ -582,3 +582,57 @@ test("GoalContractStore clears title-imposed reportOnly when owner later promote
   assert.equal(c3.ownerReportOnly, true);
   assert.equal(c3.reportOnly, true);
 });
+
+test("same-PR open question dedupe resolves duplicate ready/completed, completed+actionable, and agent-ask+agent-card", async (t) => {
+  const dir = makeTempDir(t);
+  let nowMs = Date.parse("2026-12-20T06:00:00Z");
+  const supervisor = new FleetSupervisor({
+    dataDir: dir,
+    config: { mode: "observe", github: { enabled: false }, paseo: { enabled: false }, review: { enabled: false }, judge: { enabled: false } },
+    now: () => nowMs
+  });
+  const s = supervisor.store;
+
+  // 1. Two ready cards on same PR -> keep newer
+  const rOld = s.upsertQuestion({ dedupeKey: "ready:skills26:old", kind: "ready", threadKey: "paseo:s.1", prRef: "buildbetter-app/skills#26", title: "skills #26 old" });
+  nowMs += 60_000;
+  const rNew = s.upsertQuestion({ dedupeKey: "ready:skills26:new", kind: "ready", threadKey: "paseo:s.2", prRef: "buildbetter-app/skills#26", title: "skills #26 new" });
+
+  // 2. Two completed cards on same PR -> keep newer
+  const cOld = s.upsertQuestion({ dedupeKey: "done:td41:old", kind: "completed", threadKey: "paseo:s.3", prRef: "Spshulem/titan-defense#41", title: "td #41 old" });
+  nowMs += 60_000;
+  const cNew = s.upsertQuestion({ dedupeKey: "done:td41:new", kind: "completed", threadKey: "paseo:s.4", prRef: "Spshulem/titan-defense#41", title: "td #41 new" });
+
+  // 3. completed + agent-ask on same PR -> drop completed
+  const compWithAsk = s.upsertQuestion({ dedupeKey: "done:bb12453", kind: "completed", threadKey: "paseo:s.5", prRef: "buildbetter-app/buildbetter#12453", title: "finished" });
+  const askWithComp = s.upsertQuestion({ dedupeKey: "ask:bb12453", kind: "agent-ask", threadKey: "paseo:s.6", prRef: "buildbetter-app/buildbetter#12453", title: "deploy and QA?" });
+
+  // 4. agent-ask + agent-card on same PR -> keep agent-card
+  const askWithCard = s.upsertQuestion({ dedupeKey: "ask:bb11889", kind: "agent-ask", threadKey: "paseo:s.7", prRef: "buildbetter-app/buildbetter#11889", title: "merge now?" });
+  const cardWithAsk = s.upsertQuestion({ dedupeKey: "card:bb11889", kind: "agent-card", threadKey: "paseo:s.8", prRef: "buildbetter-app/buildbetter#11889", title: "UI evidence (2 open)" });
+
+  await supervisor.act([], {
+    mode: "observe",
+    byKey: new Map(),
+    manager: null,
+    started: nowMs,
+    config: supervisor.config,
+    prs: new Map(),
+    items: [],
+    unknownPrefixes: ["paseo:"]
+  });
+
+  const openIds = new Set(s.openQuestions().map((q) => q.id));
+  assert.equal(openIds.has(rOld.id), false);
+  assert.match(s.question(rOld.id).resolveReason, /newer merge-ready card/);
+  assert.equal(openIds.has(rNew.id), true);
+  assert.equal(openIds.has(cOld.id), false);
+  assert.match(s.question(cOld.id).resolveReason, /newer completion notice/);
+  assert.equal(openIds.has(cNew.id), true);
+  assert.equal(openIds.has(compWithAsk.id), false);
+  assert.match(s.question(compWithAsk.id).resolveReason, /open actionable card/);
+  assert.equal(openIds.has(askWithComp.id), true);
+  assert.equal(openIds.has(askWithCard.id), false);
+  assert.match(s.question(askWithCard.id).resolveReason, /structured agent-card/);
+  assert.equal(openIds.has(cardWithAsk.id), true);
+});

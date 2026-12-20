@@ -112,16 +112,58 @@ function collectTurnVisualMedia(toolCalls, replyText) {
 export function extractTurnDecisionCards(toolCalls = []) {
   const out = [];
   const seen = new Set();
-  for (const call of Array.isArray(toolCalls) ? toolCalls : []) {
+  const coveredCodes = new Set();
+  const list = Array.isArray(toolCalls) ? toolCalls : [];
+
+  for (const call of list) {
     if (call?.name !== "fleet_screen" && call?.name !== "present_decision_cards") continue;
     const res = call?.result?.result ?? call?.result;
     const rawCards = Array.isArray(res?.cards) ? res.cards : [];
     for (const card of normalizeDecisionCards(rawCards)) {
       if (seen.has(card.id)) continue;
       seen.add(card.id);
+      for (const opt of card.options ?? []) {
+        const m = /\byes\s+(\d{1,6})\b/i.exec(String(opt?.reply ?? ""));
+        if (m) coveredCodes.add(m[1]);
+      }
       out.push(card);
     }
   }
+
+  for (const call of list) {
+    if (out.length >= 6) break;
+    const res = call?.result?.result ?? call?.result;
+    if (res?.status !== "awaiting_owner_confirmation" && res?.status !== "awaiting_confirmation") continue;
+    const code = res?.code != null ? String(res.code).trim() : "";
+    if (!/^\d{1,6}$/.test(code) || coveredCodes.has(code)) continue;
+    const rawTitle = typeof res.summary === "string" && res.summary.trim()
+      ? res.summary.trim()
+      : `Approve action (yes ${code})`;
+    const title = rawTitle.length > 120 ? `${rawTitle.slice(0, 117)}...` : rawTitle;
+    const rawSummary = typeof res.say === "string" && res.say.trim()
+      ? res.say.trim()
+      : (typeof res.message === "string" && res.message.trim() ? res.message.trim() : `Reply yes ${code} to execute.`);
+    const summary = rawSummary.length > 320 ? `${rawSummary.slice(0, 317)}...` : rawSummary;
+    const [synthesized] = normalizeDecisionCards([{
+      id: `approval-${code}`,
+      title,
+      summary,
+      kind: "approval",
+      badges: [
+        { label: `Code ${code}`, tone: "warn" },
+        { label: "Not yet run", tone: "neutral" }
+      ],
+      options: [
+        { label: `Approve (yes ${code})`, reply: `yes ${code}`, style: "primary" },
+        { label: `Cancel (no ${code})`, reply: `no ${code}`, style: "secondary" }
+      ]
+    }]);
+    if (!synthesized || seen.has(synthesized.id)) continue;
+    seen.add(synthesized.id);
+    coveredCodes.add(code);
+    out.push(synthesized);
+  }
+
   return out;
 }
 
