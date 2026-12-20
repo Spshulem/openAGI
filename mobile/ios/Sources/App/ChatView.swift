@@ -738,11 +738,15 @@ struct ChatConversationView: View {
                 }
                 .padding(.top, 2)
             }
-            let hasApprovalDecisionCard = item.message.decisionCards?.contains(where: {
-                $0.kind == "approval" && !$0.options.isEmpty
-            }) == true
-            if isLatestReply, !conversation.isReadOnly, !approvalItems.isEmpty, !hasApprovalDecisionCard {
-                ChatConfirmationCodeBar(items: approvalItems, conversation: conversation)
+            let coveredCardCodes = ApprovalCodePrompt.coveredApprovalCodes(from: item.message.decisionCards ?? [])
+            let uncoveredApprovalItems = approvalItems.filter { !coveredCardCodes.contains($0.code) }
+            let showBulkApprovalBar = approvalItems.count > 1
+            if isLatestReply, !conversation.isReadOnly, !approvalItems.isEmpty, (showBulkApprovalBar || !uncoveredApprovalItems.isEmpty) {
+                ChatConfirmationCodeBar(
+                    allItems: approvalItems,
+                    uncoveredItems: uncoveredApprovalItems,
+                    conversation: conversation
+                )
             }
             if item.message.id == messages.last?.id, !conversation.isReadOnly,
                BudgetLimitPrompt.isBudgetExceeded(item.message) {
@@ -1502,21 +1506,45 @@ enum ApprovalCodePrompt {
     static func extractAll(from text: String) -> [ApprovalCodePromptItem] {
         ApprovalCodeParser.extractAll(from: text)
     }
+
+    static func coveredApprovalCodes(from cards: [DecisionCardItem]) -> Set<String> {
+        var codes = Set<String>()
+        let pattern = try? NSRegularExpression(pattern: #"\b(?:yes|no|approve|cancel|code)\s+(\d{1,6})\b"#, options: [.caseInsensitive])
+        func scan(_ text: String) {
+            guard let pattern, !text.isEmpty else { return }
+            let range = NSRange(text.startIndex..<text.endIndex, in: text)
+            for match in pattern.matches(in: text, range: range) {
+                if match.numberOfRanges >= 2, let r = Range(match.range(at: 1), in: text) {
+                    codes.insert(String(text[r]))
+                }
+            }
+        }
+        for card in cards {
+            scan(card.title)
+            scan(card.id)
+            for opt in card.options {
+                scan(opt.reply)
+                scan(opt.label)
+            }
+        }
+        return codes
+    }
 }
 
 private struct ChatConfirmationCodeBar: View {
-    let items: [ApprovalCodePromptItem]
+    let allItems: [ApprovalCodePromptItem]
+    let uncoveredItems: [ApprovalCodePromptItem]
     let conversation: ChatConversation
 
     var body: some View {
-        if !conversation.isSending && !items.isEmpty {
+        if !conversation.isSending && !allItems.isEmpty && (allItems.count > 1 || !uncoveredItems.isEmpty) {
             VStack(alignment: .leading, spacing: Theme.Spacing.x2) {
-                if items.count > 1 {
+                if allItems.count > 1 {
                     HStack(spacing: Theme.Spacing.x2) {
                         Button {
-                            Task { await conversation.send(ApprovalCodeParser.approveAllCommand(for: items)) }
+                            Task { await conversation.send(ApprovalCodeParser.approveAllCommand(for: allItems)) }
                         } label: {
-                            Label("Approve all (\(items.count))", systemImage: "checkmark.circle.fill")
+                            Label("Approve all (\(allItems.count))", systemImage: "checkmark.circle.fill")
                                 .font(.subheadline.weight(.semibold))
                                 .padding(.horizontal, 14)
                                 .padding(.vertical, 8)
@@ -1527,7 +1555,7 @@ private struct ChatConfirmationCodeBar: View {
                         .accessibilityIdentifier("chat-confirm-yes-all")
 
                         Button {
-                            Task { await conversation.send(ApprovalCodeParser.cancelAllCommand(for: items)) }
+                            Task { await conversation.send(ApprovalCodeParser.cancelAllCommand(for: allItems)) }
                         } label: {
                             Text("Cancel all")
                                 .font(.subheadline.weight(.semibold))
@@ -1541,19 +1569,19 @@ private struct ChatConfirmationCodeBar: View {
                     }
                 }
 
-                ForEach(items) { item in
+                ForEach(uncoveredItems) { item in
                     HStack(spacing: Theme.Spacing.x2) {
                         Button {
                             Task { await conversation.send("yes \(item.code)") }
                         } label: {
-                            Label(items.count == 1 ? item.approveTitle : item.approveTitle, systemImage: "checkmark.circle.fill")
-                                .font(items.count == 1 ? .subheadline.weight(.semibold) : .caption.weight(.semibold))
+                            Label(allItems.count == 1 ? item.approveTitle : item.approveTitle, systemImage: "checkmark.circle.fill")
+                                .font(allItems.count == 1 ? .subheadline.weight(.semibold) : .caption.weight(.semibold))
                                 .lineLimit(1)
-                                .padding(.horizontal, items.count == 1 ? 14 : 12)
-                                .padding(.vertical, items.count == 1 ? 8 : 6)
-                                .foregroundStyle(items.count == 1 ? Color(uiColor: .systemBackground) : Theme.ink)
+                                .padding(.horizontal, allItems.count == 1 ? 14 : 12)
+                                .padding(.vertical, allItems.count == 1 ? 8 : 6)
+                                .foregroundStyle(allItems.count == 1 ? Color(uiColor: .systemBackground) : Theme.ink)
                                 .background(
-                                    items.count == 1 ? Theme.ink : Theme.edge.opacity(0.18),
+                                    allItems.count == 1 ? Theme.ink : Theme.edge.opacity(0.18),
                                     in: Capsule()
                                 )
                         }
@@ -1563,10 +1591,10 @@ private struct ChatConfirmationCodeBar: View {
                         Button {
                             Task { await conversation.send("no \(item.code)") }
                         } label: {
-                            Text(items.count == 1 ? "Cancel" : "Cancel \(item.code)")
-                                .font(items.count == 1 ? .subheadline.weight(.semibold) : .caption.weight(.semibold))
-                                .padding(.horizontal, items.count == 1 ? 14 : 10)
-                                .padding(.vertical, items.count == 1 ? 8 : 6)
+                            Text(allItems.count == 1 ? "Cancel" : "Cancel \(item.code)")
+                                .font(allItems.count == 1 ? .subheadline.weight(.semibold) : .caption.weight(.semibold))
+                                .padding(.horizontal, allItems.count == 1 ? 14 : 10)
+                                .padding(.vertical, allItems.count == 1 ? 8 : 6)
                                 .foregroundStyle(Theme.ink)
                                 .overlay(Capsule().strokeBorder(Theme.edge, lineWidth: 1))
                         }
