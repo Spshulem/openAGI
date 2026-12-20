@@ -31,6 +31,37 @@ const DEFAULT_STALE_DAYS = 30;
 const GENERIC_BRANCHES = new Set(["main", "master", "develop", "dev", "head", "staging", "stage", "prod", "production"]);
 const SAFE_REPO_RE = /^[A-Za-z0-9_.-]{1,100}\/[A-Za-z0-9_.-]{1,100}$/;
 const SAFE_SLUG_RE = /^[A-Za-z0-9_-]{1,80}$/;
+const PREVIEW_URL_RE = /https:\/\/[A-Za-z0-9._~:/?#[\]@!$&*+,;=%-]+/g;
+const PREVIEW_HOST_RE = /(?:^|\.)(?:vercel\.app|netlify\.app|pages\.dev|onrender\.com|fly\.dev)$/i;
+const MAX_PREVIEW_URLS = 4;
+
+/**
+ * Extracts deduplicated preview deployment URLs from PR comments (newest comment first),
+ * ignoring dashboard/non-preview URLs like vercel.com.
+ */
+export function extractPreviewUrls(commentNodes, { max = MAX_PREVIEW_URLS } = {}) {
+  if (!Array.isArray(commentNodes) || commentNodes.length === 0) return [];
+  const seen = new Set();
+  const out = [];
+  for (let i = commentNodes.length - 1; i >= 0; i -= 1) {
+    const body = typeof commentNodes[i]?.body === "string" ? commentNodes[i].body : "";
+    if (!body) continue;
+    const matches = body.match(PREVIEW_URL_RE);
+    if (!matches) continue;
+    for (const raw of matches) {
+      const cleaned = raw.replace(/[).,;>`\]"']+$/g, "");
+      let parsed;
+      try { parsed = new URL(cleaned); } catch { continue; }
+      if (parsed.protocol !== "https:" || !PREVIEW_HOST_RE.test(parsed.hostname)) continue;
+      const normalized = parsed.href;
+      if (seen.has(normalized)) continue;
+      seen.add(normalized);
+      out.push(normalized);
+      if (out.length >= max) return out;
+    }
+  }
+  return out;
+}
 
 const OPEN_PRS_SEARCH_QUERY = `
 query($q: String!, $cursor: String) {
@@ -176,6 +207,10 @@ export function normalizeAuditPrNode(node, { now = Date.now(), config = null } =
   const headOid = commitNode?.oid ?? node.headOid ?? null;
   const commentsTruncated = node.comments?.pageInfo?.hasPreviousPage === true;
   const commentNodes = Array.isArray(node.comments?.nodes) ? node.comments.nodes : null;
+  const fixturePreviewUrls = Array.isArray(node.previewUrls)
+    ? node.previewUrls.filter((u) => typeof u === "string" && u.trim())
+    : (typeof node.previewUrl === "string" && node.previewUrl.trim() ? [node.previewUrl.trim()] : []);
+  const previewUrls = fixturePreviewUrls.length > 0 ? fixturePreviewUrls.slice(0, MAX_PREVIEW_URLS) : extractPreviewUrls(commentNodes);
   const codexReview = node.codexReview && typeof node.codexReview === "object"
     ? node.codexReview
     : (commentNodes
@@ -215,6 +250,8 @@ export function normalizeAuditPrNode(node, { now = Date.now(), config = null } =
     ...(codexReview ? { codexReview } : {}),
     ...(qa ? { qa } : {}),
     ...(uiQaPolicyConfigured ? { uiQaPolicyConfigured: true } : {}),
+    previewUrl: previewUrls[0] ?? null,
+    ...(previewUrls.length > 0 ? { previewUrls } : {}),
     unresolvedThreads: unresolvedKnown,
     hasUninspectedThreads,
     threadsTruncated: hasUninspectedThreads,
@@ -694,6 +731,7 @@ export async function auditOpenPrs(
     onlyOrphaned = false,
     hasAgent = null,
     query = null,
+    sort = "priority",
     refresh = false,
     offset = 0,
     limit = 50,
@@ -799,39 +837,63 @@ export async function auditOpenPrs(
   }
 
   if (!fromCache) {
-    const queries = [];
-    let mineLogin = null;
-    if (effectiveScope === "repo" && cleanRepo) {
-      queries.push(`is:pr is:open repo:${cleanRepo}${cleanAuthor ? ` author:${cleanAuthor}` : ""}`);
-    } else if (effectiveScope === "org" && cleanOrg) {
-      queries.push(`is:pr is:open org:${cleanOrg}${cleanAuthor ? ` author:${cleanAuthor}` : ""}`);
-    } else {
-      const login = cleanAuthor || await resolveViewerLogin(supervisor, runImpl, ghBin);
-      mineLogin = login.toLowerCase();
-      queries.push(`is:pr is:open author:${login}`);
-      if (!cleanAuthor) queries.push(`is:pr is:open user:${login}`);
+    const fetchCold = async () => {
+      const queries = [];
+      let mineLogin = null;
+      if (effectiveScope === "repo" && cleanRepo) {
+        queries.push(`is:pr is:open repo:${cleanRepo}${cleanAuthor ? ` author:${cleanAuthor}` : ""} sort:updated-desc`);
+      } else if (effectiveScope === "org" && cleanOrg) {
+        queries.push(`is:pr is:open org:${cleanOrg}${cleanAuthor ? ` author:${cleanAuthor}` : ""} sort:updated-desc`);
+      } else {
+        const login = cleanAuthor || await resolveViewerLogin(supervisor, runImpl, ghBin);
+        mineLogin = login.toLowerCase();
+        queries.push(`is:pr is:open author:${login} sort:updated-desc`);
+        if (!cleanAuthor) queries.push(`is:pr is:open user:${login} sort:updated-desc`);
+      }
+
+      const settled = await Promise.allSettled(
+        queries.map((q) => fetchPaginatedPrSearch(q, { runImpl, ghBin, maxPages, now, config: supervisor?.config ?? null }))
+      );
+
+      const byRef = new Map();
+      let incomplete = false;
+      let coldFetchErr = null;
+      for (const outcome of settled) {
+        if (outcome.status === "fulfilled") {
+          if (outcome.value.incomplete) incomplete = true;
+          for (const pr of outcome.value.prs) {
+            byRef.set(pr.ref.toLowerCase(), pr);
+          }
+        } else {
+          if (!coldFetchErr) coldFetchErr = outcome.reason;
+          incomplete = true;
+        }
+      }
+      if (byRef.size > 0) {
+        coldFetchErr = null;
+      }
+
+      return { byRef, incomplete, coldFetchErr, mineLogin };
+    };
+
+    const coldInflightMap = !refresh && supervisor && typeof supervisor === "object"
+      ? (supervisor._prAuditColdInflight instanceof Map
+        ? supervisor._prAuditColdInflight
+        : (supervisor._prAuditColdInflight = new Map()))
+      : null;
+
+    let fetchPromise = coldInflightMap?.get(cacheKey) ?? null;
+    if (!fetchPromise) {
+      fetchPromise = fetchCold();
+      if (coldInflightMap) {
+        coldInflightMap.set(cacheKey, fetchPromise);
+        fetchPromise.finally(() => {
+          if (coldInflightMap.get(cacheKey) === fetchPromise) coldInflightMap.delete(cacheKey);
+        }).catch(() => {});
+      }
     }
 
-    const byRef = new Map();
-    let incomplete = false;
-    let coldFetchErr = null;
-    for (const q of queries) {
-      let res;
-      try {
-        res = await fetchPaginatedPrSearch(q, { runImpl, ghBin, maxPages, now, config: supervisor?.config ?? null });
-      } catch (err) {
-        if (byRef.size === 0) {
-          coldFetchErr = err;
-          break;
-        }
-        incomplete = true;
-        break;
-      }
-      if (res.incomplete) incomplete = true;
-      for (const pr of res.prs) {
-        byRef.set(pr.ref.toLowerCase(), pr);
-      }
-    }
+    const { byRef, incomplete, coldFetchErr, mineLogin } = await fetchPromise;
 
     if (coldFetchErr) {
       const isTimeoutOrUnavailable = /timed? out|timeout|abort|ECONNRESET|ETIMEDOUT/i.test(String(coldFetchErr?.message ?? coldFetchErr));
@@ -863,6 +925,8 @@ export async function auditOpenPrs(
             ciState: pr.ciState ?? null,
             unresolvedThreads: Number(pr.unresolvedThreads ?? 0),
             changedFiles: Number(pr.changedFiles ?? 0),
+            previewUrl: pr.previewUrl ?? null,
+            ...(Array.isArray(pr.previewUrls) && pr.previewUrls.length ? { previewUrls: pr.previewUrls } : {}),
             updatedAt: pr.updatedAt ?? new Date(now).toISOString(),
             ageDays: Number.isFinite(pr.ageDays) ? pr.ageDays : 0
           });
@@ -1097,6 +1161,8 @@ export async function auditOpenPrs(
       ciState: pr.ciState,
       unresolvedThreads: pr.unresolvedThreads,
       changedFiles: pr.changedFiles,
+      previewUrl: pr.previewUrl ?? null,
+      ...(Array.isArray(pr.previewUrls) && pr.previewUrls.length ? { previewUrls: pr.previewUrls } : {}),
       updatedAt: pr.updatedAt,
       ageDays: pr.ageDays,
       hasLiveAgent,
@@ -1127,8 +1193,14 @@ export async function auditOpenPrs(
     return true;
   });
 
+  const cleanSort = String(sort ?? "priority").trim().toLowerCase() === "updated" ? "updated" : "priority";
   const priorityOrder = new Map(PR_AUDIT_STATUSES.map((s, idx) => [s, idx]));
   filtered.sort((a, b) => {
+    if (cleanSort === "updated") {
+      return String(b.updatedAt ?? "").localeCompare(String(a.updatedAt ?? ""))
+        || ((Number(b.number) || 0) - (Number(a.number) || 0))
+        || String(a.ref).localeCompare(String(b.ref));
+    }
     const pDiff = (priorityOrder.get(a.auditStatus) ?? 9) - (priorityOrder.get(b.auditStatus) ?? 9);
     if (pDiff !== 0) return pDiff;
     if (a.auditStatus === "close_candidate") {
