@@ -4,7 +4,8 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
-import { isModelUnavailableError } from "../src/fleet/proxy-health.js";
+import { extractMentionedModelId, isModelUnavailableError, isProviderFailoverErrorReason, isRateLimitOrCooldownError } from "../src/fleet/proxy-health.js";
+import { failoverPaseoSessionProvider } from "../src/fleet/paseo-delivery.js";
 import { FleetSupervisor } from "../src/fleet/supervisor.js";
 import { DEFAULTS, resolveFleetConfig } from "../src/fleet/contracts.js";
 
@@ -354,4 +355,233 @@ test("act() auto-fails over sleeping 429 cooling-down Paseo session on attempt 1
   assert.ok(!openIds.has(errCard.id), "open session-error card should be cleared after failover");
   assert.ok(openIds.has(readyCard.id), "canonical ready card must remain open");
   assert.ok(!openIds.has(dupJudgeCard.id), "duplicate generic judge 'Needs your decision' card must be closed");
+});
+
+test("proxy-health helpers classify 429 cooldown reasons and extract real model IDs", () => {
+  const cooldownMsg = "[System Error] API Error: Request rejected (429) · All credentials for model claude-opus-5-5 are cooling down (last error: rate_limit_error: This request would exceed your account's rate limit.)";
+  assert.equal(isRateLimitOrCooldownError(cooldownMsg), true);
+  assert.equal(isRateLimitOrCooldownError("CI red on bb-recorder#472"), false);
+  assert.equal(isProviderFailoverErrorReason(cooldownMsg, null), true);
+  assert.equal(isProviderFailoverErrorReason("CI red on bb-recorder#472", null), false);
+  assert.equal(extractMentionedModelId(cooldownMsg), "claude-opus-5-5");
+  assert.equal(extractMentionedModelId("The model is unavailable right now"), null);
+});
+
+test("failoverPaseoSessionProvider with respawnSleeping and 429 cooldown reason crosses over to codex instead of staying on claude", async () => {
+  const created = [];
+  const existingAgents = [
+    {
+      id: "sleeping-429",
+      title: "Coordinate BoB release",
+      cwd: "/home/dev/Dev/buildbetter",
+      provider: "claude",
+      model: "claude-opus-5-5",
+      status: "closed",
+      updatedAt: "2026-12-20T00:30:00.000Z"
+    }
+  ];
+  const api = {
+    serverId: "srv_local",
+    providers: {
+      waitForReady: async () => ({
+        entries: [
+          {
+            provider: "claude",
+            status: "ready",
+            models: [{ id: "claude-opus-5-5", label: "Opus 5.5" }, { id: "claude-sonnet-5-5", label: "Sonnet 5.5" }],
+            modes: [{ id: "bypassPermissions", label: "Bypass" }]
+          },
+          {
+            provider: "codex",
+            status: "ready",
+            models: [{ id: "gpt-6.3-astra", label: "Astra" }],
+            modes: [{ id: "full-access", label: "Full access" }]
+          }
+        ]
+      })
+    },
+    agents: {
+      ref: (id) => ({
+        current: () => existingAgents.find((a) => a.id === id) ?? null,
+        refresh: async () => {},
+        send: async () => { throw new Error("should not call ref.send on closed 429 failover"); },
+        applyConfig: async () => { throw new Error("should not call ref.applyConfig on closed 429 failover"); },
+        timeline: {
+          refetch: async () => ({
+            entries: [
+              { item: { type: "user_message", text: "Coordinate the authorized BoB release." } },
+              { item: { type: "assistant_message", text: "Checking release PRs now." } }
+            ]
+          })
+        }
+      }),
+      list: async () => ({ entries: existingAgents.map((agent) => ({ agent })), pageInfo: { hasMore: false } }),
+      create: async (opts) => {
+        created.push(opts);
+        const rec = {
+          id: `cont-${created.length}`,
+          title: opts.title,
+          cwd: opts.cwd,
+          provider: String(opts.config.provider).split("/")[0],
+          model: String(opts.config.provider).split("/")[1],
+          status: "idle",
+          createdAt: "2026-12-20T01:25:05.000Z",
+          updatedAt: "2026-12-20T01:25:05.000Z"
+        };
+        existingAgents.push(rec);
+        return { id: rec.id, ...rec };
+      }
+    }
+  };
+  const client = {
+    ...api,
+    info: { serverId: "srv_local" },
+    connect: async () => {},
+    close: async () => {},
+    hosts: {
+      list: async () => ({ self: { serverId: "srv_local" }, hosts: [{ serverId: "srv_local", enabled: true, status: "online" }] }),
+      client: async () => api
+    }
+  };
+  const thread = {
+    key: "paseo:srv_local.sleeping-429",
+    id: "sleeping-429",
+    kind: "paseo",
+    title: "Coordinate BoB release",
+    lastAgentAt: "2026-12-20T00:30:00.000Z",
+    error: null,
+    meta: { serverId: "srv_local", paseoCwd: "/home/dev/Dev/buildbetter", provider: "claude", model: "claude-opus-5-5", paseoClosed: true }
+  };
+  const res = await failoverPaseoSessionProvider({
+    config: { paseo: { enabled: true, url: "ws://127.0.0.1:6767/ws" } },
+    thread,
+    reason: "[System Error] API Error: Request rejected (429) · All credentials for model claude-opus-5-5 are cooling down (last error: rate_limit_error: This request would exceed your account's rate limit.)",
+    factory: () => client,
+    respawnSleeping: true
+  });
+  assert.equal(res.ok, true, JSON.stringify(res));
+  assert.equal(res.toProvider, "codex");
+  assert.equal(res.toModel, "gpt-6.3-astra");
+  assert.equal(created.length, 1);
+  assert.match(created[0].prompt, /Automatic provider failover/);
+  assert.doesNotMatch(created[0].prompt, /Continuing sleeping session/);
+});
+
+test("act() recovers aborted Paseo thread with open 429 session-error card and dedupes rewritten judge cards", async (t) => {
+  const switches = [];
+  const sup = makeSupervisor(t);
+  sup.switchPaseoProvider = async (key, opts) => {
+    switches.push({ key, opts });
+    return {
+      ok: true,
+      reused: false,
+      fromProvider: "claude",
+      fromModel: "claude-opus-5-5",
+      toProvider: "codex",
+      toModel: "gpt-6.3-astra",
+      provider: "codex/gpt-6.3-astra",
+      newKey: "paseo:srv_1.aborted_respawned",
+      detail: "Switched to codex/gpt-6.3-astra"
+    };
+  };
+
+  const errText = "[System Error] API Error: Request rejected (429) · All credentials for model claude-opus-5-5 are cooling down (last error: rate_limit_error: rate limit exceeded)";
+  const abortedThread = {
+    key: "paseo:srv_1.sales_aborted",
+    kind: "paseo",
+    title: "Sales v1 PR review",
+    agentStatus: "aborted",
+    watchOnly: false,
+    meta: { provider: "claude/claude-opus-5-5", model: "claude-opus-5-5", paseoClosed: false },
+    error: null,
+    lastAgentAt: new Date(NOW - 30 * MIN).toISOString(),
+    lastActivityAt: new Date(NOW - 30 * MIN).toISOString()
+  };
+  const abortedWatchOnly = {
+    ...abortedThread,
+    key: "paseo:srv_1.sales_watch_only",
+    watchOnly: true,
+    meta: { ...abortedThread.meta, watchOnly: true }
+  };
+  const abortedErrCard = sup.store.upsertQuestion({
+    dedupeKey: "session-error:paseo:srv_1.sales_aborted:1",
+    kind: "session-error",
+    threadKey: abortedThread.key,
+    title: "Sales v1 PR review: session hit an error",
+    body: errText,
+    options: ["Switch model", "Retry", "Got it"]
+  });
+  const watchOnlyErrCard = sup.store.upsertQuestion({
+    dedupeKey: "session-error:paseo:srv_1.sales_watch_only:1",
+    kind: "session-error",
+    threadKey: abortedWatchOnly.key,
+    title: "Sales v1 watchOnly: session hit an error",
+    body: errText,
+    options: ["Switch model", "Retry", "Got it"]
+  });
+
+  // Rewritten judge card on #12438 alongside canonical ready card, plus standalone judge card on #9300.
+  const ready12438 = sup.store.upsertQuestion({
+    dedupeKey: "ready:buildbetter-app/buildbetter#12438:head",
+    kind: "ready",
+    threadKey: "paseo:srv_1.pr12438",
+    prRef: "buildbetter-app/buildbetter#12438",
+    title: "buildbetter #12438 ready. Needs approve.",
+    options: ["approved", "later"]
+  });
+  const rewrittenDupJudge = sup.store.upsertQuestion({
+    dedupeKey: "ask:paseo:srv_1.pr12438_judge:1",
+    kind: "agent-ask",
+    askedBy: "judge",
+    threadKey: "paseo:srv_1.pr12438_judge",
+    prRef: "buildbetter-app/buildbetter#12438",
+    title: "buildbetter #12438: approve optional tools fix?",
+    options: ["approve PR #12438", "wait"]
+  });
+  const standaloneJudge9300 = sup.store.upsertQuestion({
+    dedupeKey: "ask:paseo:srv_1.pr9300_judge:1",
+    kind: "agent-ask",
+    askedBy: "judge",
+    threadKey: "paseo:srv_1.pr9300_judge",
+    prRef: "buildbetter-app/buildbetter#9300",
+    title: "buildbetter #9300: approve staff import changes?",
+    options: ["approve PR #9300", "wait"]
+  });
+
+  await sup.act(
+    [],
+    {
+      mode: "auto",
+      config: sup.config,
+      manager: null,
+      items: [
+        { thread: abortedThread, classified: { state: "stopped", reason: "aborted" }, pr: null },
+        { thread: abortedWatchOnly, classified: { state: "stopped", reason: "aborted" }, pr: null }
+      ],
+      prs: new Map([
+        ["buildbetter-app/buildbetter#12438", { ref: "buildbetter-app/buildbetter#12438", state: "OPEN", ci: { state: "SUCCESS" }, reviewDecision: "REVIEW_REQUIRED", mergeable: "MERGEABLE" }],
+        ["buildbetter-app/buildbetter#9300", { ref: "buildbetter-app/buildbetter#9300", state: "OPEN", ci: { state: "SUCCESS" }, reviewDecision: "REVIEW_REQUIRED", mergeable: "MERGEABLE" }]
+      ]),
+      byKey: new Map([
+        [abortedThread.key, abortedThread],
+        [abortedWatchOnly.key, abortedWatchOnly],
+        ["paseo:srv_1.pr12438", { key: "paseo:srv_1.pr12438", kind: "paseo", title: "buildbetter #12438", agentStatus: "idle", meta: { paseoClosed: false }, lastAgentAt: new Date(NOW - 10 * MIN).toISOString(), lastActivityAt: new Date(NOW - 10 * MIN).toISOString() }],
+        ["paseo:srv_1.pr9300_judge", { key: "paseo:srv_1.pr9300_judge", kind: "paseo", title: "buildbetter #9300", agentStatus: "idle", meta: { paseoClosed: false }, lastAgentAt: new Date(NOW - 10 * MIN).toISOString(), lastActivityAt: new Date(NOW - 10 * MIN).toISOString() }]
+      ]),
+      started: NOW,
+      skipReview: true
+    }
+  );
+
+  assert.equal(switches.length, 1, "only non-watchOnly aborted 429 thread should fail over");
+  assert.equal(switches[0].key, abortedThread.key);
+  assert.equal(switches[0].opts.respawnSleeping, true);
+  assert.match(switches[0].opts.reason, /cooling down/i);
+
+  const openIds = new Set(sup.store.openQuestions().map((q) => q.id));
+  assert.ok(!openIds.has(abortedErrCard.id), "aborted thread 429 session-error card must resolve after failover");
+  assert.ok(openIds.has(watchOnlyErrCard.id), "watchOnly thread session-error card must remain open");
+  assert.ok(openIds.has(ready12438.id), "canonical ready card #12438 must remain open");
+  assert.ok(!openIds.has(rewrittenDupJudge.id), "rewritten duplicate judge card on #12438 must be closed");
+  assert.ok(openIds.has(standaloneJudge9300.id), "standalone judge card on #9300 must remain open");
 });
