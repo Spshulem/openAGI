@@ -36,8 +36,8 @@ function relayAnswerActor(actor) {
   return { options: {}, body: {} };
 }
 
-const THREAD_ROUTE = new RegExp(String.raw`^\/fleet\/api\/(state|scan|reconcile|walkthrough|mode|send|owner-directive|delivery-hold|handoff-files|screen|click|feedback|diagnose|load-balancer|hooks\/turn-settled|search|search\/(index|reindex)|workspaces|hierarchy|portfolio|requests|requests\/[A-Za-z0-9_-]{1,80}\/status|ask-supervisor|catch-up\/actions|active-work|active-work\/scan|active-work\/[A-Za-z0-9_-]{1,80}\/(act|verify)|cleanup\/(candidates|closeout|archive)|secrets\/deliver|projects|projects\/[A-Za-z0-9_.%-]{1,120}|themes\/sync|dispatch|repo-status|prs\/audit|preferences|checkin-job|stall-review-job|route|tasks\/claim|sessions\/(start|lifecycle|tag)|cards\/batch|cards\/[A-Za-z0-9:%_-]{1,160}\/(?:act|admin-merge)|suggestions|suggestions\/[A-Za-z0-9_-]{1,80}|fixes|fixes\/[A-Za-z0-9_-]{1,80}\/(stop|revise)|apps\/(conductor|codex)\/(open|quit|restart|running)|questions\/[A-Za-z0-9_-]{1,80}|actions\/[A-Za-z0-9_-]{1,80}\/send|threads\/(?:${THREAD_KIND_PATTERN})(:|%3A)[A-Za-z0-9_.-]{1,120}(\/(push|mute|unmute|transcript|organize|archive|unarchive|settings|failover))?)$`);
-const LIGHTWEIGHT_REMOTE_ROUTES = /^\/fleet\/api\/(checkin-job|stall-review-job|owner-directive|delivery-hold|load-balancer|hierarchy|search|workspaces|portfolio|requests(?:\/[A-Za-z0-9_-]{1,80}\/status)?|ask-supervisor|prs\/audit|repo-status|diagnose|cleanup\/candidates|projects(?:\/[A-Za-z0-9_.%-]{1,120})?|threads\/[^/]+\/(?:transcript|organize|settings)|hooks\/turn-settled)$/;
+const THREAD_ROUTE = new RegExp(String.raw`^\/fleet\/api\/(state|scan|reconcile|walkthrough|mode|send|owner-directive|delivery-hold|handoff-files|screen(?:\/website)?|click|feedback|diagnose|load-balancer|hooks\/turn-settled|search|search\/(index|reindex)|workspaces|hierarchy|portfolio|requests|requests\/[A-Za-z0-9_-]{1,80}\/status|ask-supervisor|catch-up\/actions|active-work|active-work\/scan|active-work\/[A-Za-z0-9_-]{1,80}\/(act|verify)|cleanup\/(candidates|closeout|archive)|secrets\/deliver|projects|projects\/[A-Za-z0-9_.%-]{1,120}|themes\/sync|dispatch|repo-status|prs\/audit|preferences|checkin-job|stall-review-job|route|tasks\/claim|sessions\/(start|lifecycle|tag)|cards\/batch|cards\/[A-Za-z0-9:%_-]{1,160}\/(?:act|admin-merge)|suggestions|suggestions\/[A-Za-z0-9_-]{1,80}|fixes|fixes\/[A-Za-z0-9_-]{1,80}\/(stop|revise)|apps\/(conductor|codex)\/(open|quit|restart|running)|questions\/[A-Za-z0-9_-]{1,80}|actions\/[A-Za-z0-9_-]{1,80}\/send|threads\/(?:${THREAD_KIND_PATTERN})(:|%3A)[A-Za-z0-9_.-]{1,120}(\/(push|mute|unmute|transcript|organize|archive|unarchive|settings|failover))?)$`);
+const LIGHTWEIGHT_REMOTE_ROUTES = /^\/fleet\/api\/(checkin-job|stall-review-job|owner-directive|delivery-hold|load-balancer|hierarchy|search|workspaces|portfolio|requests(?:\/[A-Za-z0-9_-]{1,80}\/status)?|ask-supervisor|prs\/audit|repo-status|diagnose|cleanup\/candidates|screen\/website|projects(?:\/[A-Za-z0-9_.%-]{1,120})?|threads\/[^/]+\/(?:transcript|organize|settings)|hooks\/turn-settled)$/;
 
 // Exactly the fleet requests main may send this computer's capability. A
 // worker-only fleet computer serves this same set locally
@@ -1165,6 +1165,13 @@ export class RemoteFleetSupervisor {
   async screenThread(threadKey) {
     const { state: _state, ...screen } = await this.request('POST', '/fleet/api/screen', { threadKey });
     return screen;
+  }
+  async captureWebsiteScreenshot(url, { width = 1440, height = 900 } = {}) {
+    const res = await this.request('POST', '/fleet/api/screen/website', { url, width, height });
+    if (!res?.base64 || typeof res.base64 !== 'string') {
+      throw new Error('Remote website screenshot returned no image data.');
+    }
+    return Buffer.from(res.base64, 'base64');
   }
   async clickThread(threadKey, label, { stateId = null } = {}) {
     const body = await this.request('POST', '/fleet/api/click', { threadKey, label, ...(stateId ? { stateId } : {}) });

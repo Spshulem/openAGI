@@ -706,9 +706,40 @@ export async function auditOpenPrs(
   const cleanScope = ["mine", "repo", "org"].includes(String(scope ?? "mine").trim().toLowerCase())
     ? String(scope ?? "mine").trim().toLowerCase()
     : "mine";
-  const cleanRepo = typeof repo === "string" && repo.trim() ? repo.trim() : null;
+  const rawRepo = typeof repo === "string" && repo.trim() ? repo.trim() : null;
+  let cleanRepo = rawRepo;
   const cleanOrg = typeof org === "string" && org.trim() ? org.trim() : null;
   const cleanAuthor = typeof author === "string" && author.trim() ? author.trim() : null;
+
+  if (cleanRepo && !SAFE_REPO_RE.test(cleanRepo) && SAFE_SLUG_RE.test(cleanRepo) && !cleanRepo.includes("/")) {
+    const suffix = `/${cleanRepo.toLowerCase()}`;
+    const matches = new Map();
+    const considerRepo = (value) => {
+      const candidate = typeof value === "string" ? value.trim() : "";
+      if (!candidate || !SAFE_REPO_RE.test(candidate)) return;
+      const low = candidate.toLowerCase();
+      if (low.endsWith(suffix) && !matches.has(low)) matches.set(low, candidate);
+    };
+    const sources = [
+      supervisor?.getState?.()?.snapshot?.threads,
+      supervisor?.lastThreads?.values?.(),
+      supervisor?.knownThreads?.values?.()
+    ];
+    for (const source of sources) {
+      if (!source) continue;
+      for (const thread of source) {
+        considerRepo(thread?.repo);
+        if (Array.isArray(thread?.prRefs)) {
+          for (const ref of thread.prRefs) {
+            if (typeof ref === "string" && ref.includes("#")) considerRepo(ref.split("#")[0]);
+          }
+        }
+      }
+    }
+    if (matches.size === 1) {
+      cleanRepo = [...matches.values()][0];
+    }
+  }
 
   if (cleanRepo && !SAFE_REPO_RE.test(cleanRepo)) {
     throw new Error("Pass repo as 'owner/name'.");

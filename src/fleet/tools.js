@@ -547,16 +547,39 @@ export function registerFleetTools(registry, supervisor, options = {}) {
       const mode = explicitMode || (Array.isArray(args?.cards) ? "decision_cards" : args?.url ? "website" : args?.filePath ? "publish_image" : "app");
       if (mode === "decision_cards") {
         const cards = normalizeDecisionCards(args?.cards);
-        return { ok: true, mode: "decision_cards", count: cards.length, cards };
+        return {
+          ok: true,
+          mode: "decision_cards",
+          count: cards.length,
+          cards,
+          presentationRule: "Cards already display every title, summary, before/after point, badge, media preview, and action button. Keep your final reply to 2-3 crisp sentences under 350 characters total — no bullet lists, headings, or restated card details."
+        };
       }
       if (mode === "website") {
         const mediaStore = resolveMediaStore(context);
         if (!mediaStore) throw new Error("Media store is not configured on this Hub.");
         const parsedUrl = validateWebsiteScreenshotUrl(args?.url);
-        const captureFn = typeof options?.captureWebsiteScreenshot === "function"
-          ? options.captureWebsiteScreenshot
-          : captureWebsiteScreenshotBuffer;
-        const buffer = await captureFn(parsedUrl.href, { width: 1440, height: 900, timeoutMs: 20_000 });
+        const hasLocal = typeof options?.hasLocalChromium === "function"
+          ? Boolean(options.hasLocalChromium())
+          : Boolean(findLocalChromiumBinary());
+        let buffer;
+        if (typeof options?.captureWebsiteScreenshot === "function") {
+          buffer = await options.captureWebsiteScreenshot(parsedUrl.href, { width: 1440, height: 900, timeoutMs: 20_000 });
+        } else if (hasLocal) {
+          try {
+            buffer = await captureWebsiteScreenshotBuffer(parsedUrl.href, { width: 1440, height: 900, timeoutMs: 20_000 });
+          } catch (err) {
+            if (/No local Chromium binary found/i.test(String(err?.message ?? "")) && typeof supervisor.captureWebsiteScreenshot === "function") {
+              buffer = await supervisor.captureWebsiteScreenshot(parsedUrl.href, { width: 1440, height: 900 });
+            } else {
+              throw err;
+            }
+          }
+        } else if (typeof supervisor.captureWebsiteScreenshot === "function") {
+          buffer = await supervisor.captureWebsiteScreenshot(parsedUrl.href, { width: 1440, height: 900 });
+        } else {
+          throw new Error("No local Chromium binary found for headless website screenshots.");
+        }
         const saved = mediaStore.saveBuffer({
           buffer,
           mimeType: "image/png",
@@ -868,7 +891,7 @@ export function registerFleetTools(registry, supervisor, options = {}) {
       type: "object",
       properties: {
         project: { type: "string", maxLength: 160, description: "Optional project name filter." },
-        limit: { type: "integer", minimum: 1, maximum: 100 },
+        limit: { type: "integer", minimum: 1, maximum: 100, description: "Max items per page (pass 100 on the first call to avoid extra paging turns)." },
         cursor: { type: "string", maxLength: 100, description: "Continue the same portfolio with nextCursor until null." },
         questionId: { type: "string", maxLength: 180, description: "Read the original agent reply for a specific open decision. Omit cursor." }
       },
@@ -2153,7 +2176,7 @@ export function registerFleetTools(registry, supervisor, options = {}) {
         type: "object",
         properties: {
           scope: { type: "string", enum: ["mine", "repo", "org"], description: "'mine' (default: all open PRs authored by the authenticated GitHub user or in their personal repos), 'repo' (pass `repo`), or 'org' (pass `org`)." },
-          repo: { type: "string", maxLength: 160, description: "Optional exact 'owner/name' repository filter." },
+          repo: { type: "string", maxLength: 160, description: "Optional repository filter as 'owner/name' (bare repo slug also resolves when it uniquely matches a known fleet repo)." },
           org: { type: "string", maxLength: 80, description: "Optional GitHub organization login (when scope='org')." },
           author: { type: "string", maxLength: 80, description: "Optional GitHub author login filter." },
           status: { type: "string", enum: ["ready_to_merge", "needs_agent_fix", "orphaned_no_agent", "close_candidate", "waiting_ci", "draft_wip", "needs_review_or_decision"], description: "Filter PRs to one audit status bucket." },
@@ -3517,7 +3540,7 @@ export function validateWebsiteScreenshotUrl(rawUrl) {
   return parsed;
 }
 
-async function captureWebsiteScreenshotBuffer(targetUrl, { width = 1440, height = 900, timeoutMs = 20_000 } = {}) {
+export async function captureWebsiteScreenshotBuffer(targetUrl, { width = 1440, height = 900, timeoutMs = 20_000 } = {}) {
   const binary = findLocalChromiumBinary();
   if (!binary) {
     throw new Error("No local Chromium binary found for headless website screenshots.");

@@ -20,6 +20,7 @@ import { latestMorningBrief, getBriefScheduleConfig, triggerBriefNow, upsertBrie
 import { runDayOneBootstrap } from "./bootstrap.js";
 import { CHARTER_CADENCES, CHARTER_MODES, extractCharterInput } from "./project-charters.js";
 import { REQUEST_STATUS_VALUES, RequestsLedgerStore } from "./requests-ledger.js";
+import { captureWebsiteScreenshotBuffer, validateWebsiteScreenshotUrl } from "./tools.js";
 
 const CATCH_UP_OUTCOME_WINDOW = 60;
 const CATCH_UP_ACTION_WINDOW = 50;
@@ -351,7 +352,7 @@ export function slimHttpState(raw) {
 // it and its callers read only named fields of the body (error, activeWork,
 // result, delivery, question, ...). A main's own route (its apps and web
 // page) keeps them.
-export function createFleetRoute({ supervisor, pendingActions, dataDir, actAnswerMs = CARD_ACT_ANSWER_MS, getSupervisorChatMessages = null, cron = null, runtime = null, bodyState = true } = {}) {
+export function createFleetRoute({ supervisor, pendingActions, dataDir, actAnswerMs = CARD_ACT_ANSWER_MS, getSupervisorChatMessages = null, cron = null, runtime = null, bodyState = true, captureWebsiteScreenshot = captureWebsiteScreenshotBuffer } = {}) {
   const resolveCron = () => cron ?? runtime?.cron ?? supervisor?.runtime?.cron ?? null;
   const resolveRuntime = () => runtime ?? supervisor?.runtime ?? null;
   const walkthrough = supervisor ? new SupervisorWalkthrough({ dataDir: dataDir ?? supervisor.dataDir }) : null;
@@ -2140,6 +2141,36 @@ export function createFleetRoute({ supervisor, pendingActions, dataDir, actAnswe
         if (typeof supervisor.screenThread !== "function") return fail(503, "Screen reads are not available.");
         const screen = await supervisor.screenThread(threadKey, sendOptions);
         return ok({ ...screen, state: state() });
+      }
+      // Capture a headless Chromium screenshot of an http(s) URL (used when the
+      // Hub lacks a local Chromium binary and relays to a worker node).
+      if (parts.length === 2 && parts[0] === "screen" && parts[1] === "website") {
+        if (method !== "POST") return fail(405, "Use POST.");
+        const body = await readObject(readBody);
+        let parsedUrl;
+        try {
+          parsedUrl = validateWebsiteScreenshotUrl(body?.url);
+        } catch (err) {
+          return fail(400, err?.message || "Invalid website URL.");
+        }
+        const rawW = Number(body?.width);
+        const rawH = Number(body?.height);
+        const width = Number.isFinite(rawW) ? Math.max(320, Math.min(2560, Math.round(rawW))) : 1440;
+        const height = Number.isFinite(rawH) ? Math.max(320, Math.min(2560, Math.round(rawH))) : 900;
+        try {
+          const buffer = await captureWebsiteScreenshot(parsedUrl.href, { width, height, timeoutMs: 25_000 });
+          return ok({
+            ok: true,
+            mimeType: "image/png",
+            width,
+            height,
+            base64: buffer.toString("base64")
+          });
+        } catch (err) {
+          const msg = err?.message || "Website screenshot failed.";
+          if (/No local Chromium binary found/i.test(msg)) return fail(503, msg);
+          return fail(502, msg);
+        }
       }
       // One button of a thread's permission card (or its Resume button), by
       // exact label; stateId pins the card the caller read.
