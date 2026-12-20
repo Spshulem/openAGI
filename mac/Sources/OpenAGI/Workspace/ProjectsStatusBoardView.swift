@@ -1365,7 +1365,7 @@ struct ProjectsStatusBoardView: View {
       extraMetrics.append("\(autoUnblocking) auto-unblocking")
     }
     let extraSuffix = extraMetrics.isEmpty ? "" : "; \(extraMetrics.joined(separator: ", "))"
-    return "Give me a human Chief-of-Staff portfolio brief across the entire fleet (\(s.waitingOnYouProjects) waiting on me, \(s.movingForwardProjects) moving forward, \(s.idleProjects) quiet, \(s.doneProjects) done; \(s.runningAgents) running, \(s.waitingCI) waiting CI, \(s.needsYouDecisions) decisions, \(s.blockedCount) blocked\(extraSuffix)).\(pinnedContext) Include full decision context with recommended options, inline before/after visuals and screenshots where available, clickable website and PR links, concrete blockers, 24h shipped wins, and the highest-leverage next actions."
+    return "Chief-of-Staff portfolio brief (\(s.waitingOnYouProjects) waiting, \(s.runningAgents) running, \(s.blockedCount) blocked\(extraSuffix)).\(pinnedContext) Keep it concise: what needs my call, 24h wins, and any dropped balls."
   }
 
   private var supervisorBriefPrompt: String {

@@ -199,5 +199,43 @@ final class ChiefOfStaffBriefAndVisualsTests: XCTestCase {
       ProjectsStatusBoardView.buildSupervisorBriefPrompt(for: hubBoard),
       "Hub canonical Chief-of-Staff brief prompt covering all 9 pinned projects."
     )
+    XCTAssertLessThan(fallbackPrompt.count, 420)
+  }
+
+  @MainActor
+  func testFleetPreferencesDecodesAutoApproveCategoriesAndCollapsesLegacyBriefUserBubble() throws {
+    let json = """
+    {
+      "autoApprove": true,
+      "autoApproveCategories": {
+        "session_messaging": "auto",
+        "session_launch": "auto",
+        "active_work": "default",
+        "card_triage": "auto"
+      }
+    }
+    """
+    let prefs = try JSONDecoder().decode(FleetPreferences.self, from: Data(json.utf8))
+    XCTAssertEqual(prefs.autoApproveCategories["session_messaging"], "auto")
+    XCTAssertEqual(prefs.autoApproveCategories["active_work"], "default")
+
+    let stateJSON = """
+    {
+      "mode": "auto",
+      "enabled": true,
+      "running": true,
+      "preferences": \(json)
+    }
+    """
+    let state = try JSONDecoder().decode(FleetState.self, from: Data(stateJSON.utf8))
+    XCTAssertEqual(state.status.autoApproveCategories["card_triage"], "auto")
+
+    let legacyBrief = "Live Chief-of-Staff Portfolio Brief — " + String(repeating: "rubric details ", count: 60)
+    XCTAssertTrue(SupervisorWorkspaceView.isLegacyBriefRubricPrompt(legacyBrief))
+    XCTAssertEqual(
+      SupervisorWorkspaceView.collapsedUserPreview(legacyBrief),
+      "Portfolio brief (click Show more for full prompt)"
+    )
+    XCTAssertFalse(SupervisorWorkspaceView.isLegacyBriefRubricPrompt("Portfolio brief — what needs my call?"))
   }
 }

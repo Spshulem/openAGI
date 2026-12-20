@@ -4,10 +4,16 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
-import { isSupervisorActionableDirective } from "../src/owner-authority.js";
+import {
+  isDirectOwnerAnswerToQuestion,
+  isSupervisorActionableDirective,
+  ownerPrincipal
+} from "../src/owner-authority.js";
+import { PendingActionStore } from "../src/pending-actions.js";
+import { ToolRegistry } from "../src/tool-registry.js";
 import { FleetStore } from "../src/fleet/store.js";
 import { FleetSupervisor } from "../src/fleet/supervisor.js";
-import { fleetThread } from "../src/fleet/tools.js";
+import { fleetThread, registerFleetTools } from "../src/fleet/tools.js";
 import { DEFAULT_SUPERVISOR_SKILLS } from "../src/supervisor-skills.js";
 
 function tmpDir(prefix) {
@@ -173,4 +179,165 @@ test("FleetStore.actionsForThread recovers rotated deliveries from actions.jsonl
   assert.match(followSkill.instructions, /Chain-Solving Persistence/);
   const briefSkill = DEFAULT_SUPERVISOR_SKILLS.find((s) => s.name === "supervisor-briefing");
   assert.match(briefSkill.instructions, /Scannable Multi-Project Status Formatting/);
+  assert.match(briefSkill.instructions, /Brevity & Scannability Budget/);
+});
+
+test("direct owner answer to assistant open question auto-approves routine session sends while blocking refusals, queries, smalltalk, and hard red lines", async (t) => {
+  const prevAsk = "Defense Chronicles Android: Chrome is signed into spencer@buildbetter.app, not spshulem@gmail.com. Switch accounts, or tell me which account should own the app.";
+  const directAnswer = "openagi and defence chronciesl is spshulem@gmail, bb recorder and bob is buildbetter";
+
+  assert.equal(isDirectOwnerAnswerToQuestion(directAnswer, prevAsk), true);
+  assert.equal(isSupervisorActionableDirective(directAnswer, { previousAssistantText: prevAsk }), true);
+
+  // Negatives: passive queries, smalltalk, refusals, and vetoes stay strictly false
+  for (const negative of [
+    "What's the status of Defense Chronicles?",
+    "which account is OpenAGI using?",
+    "Thanks",
+    "Got it",
+    "Cool, thanks!",
+    "Don't send anything yet",
+    "Hold off on that",
+    "no"
+  ]) {
+    assert.equal(
+      isDirectOwnerAnswerToQuestion(negative, prevAsk),
+      false,
+      `expected "${negative}" to be rejected by isDirectOwnerAnswerToQuestion`
+    );
+  }
+  assert.equal(isDirectOwnerAnswerToQuestion(directAnswer, "Here is your weekly rollup summary."), false);
+
+  // End-to-end ToolRegistry repro of MSG 1566 -> 1567 on a tainted turn
+  const dir = tmpDir("openagi-direct-answer-");
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const store = new FleetStore({ dir });
+  const sup = new FleetSupervisor({ dataDir: dir, store, config: { paseo: { enabled: false } } });
+  let sentCount = 0;
+  let mergeCount = 0;
+  let deleteCount = 0;
+  sup.sendOwnerMessage = async () => {
+    sentCount += 1;
+    return { ok: true, delivery: { status: "sent" } };
+  };
+  sup.store.state.snapshot = {
+    at: "2026-12-20T23:25:00.000Z",
+    threads: [
+      { key: "paseo:srv_1.dc1", kind: "paseo", id: "dc1", title: "Defense Chronicles Android" },
+      { key: "paseo:srv_1.oa1", kind: "paseo", id: "oa1", title: "OpenAGI Android" }
+    ],
+    sourceErrors: {}
+  };
+  sup.actCard = async () => {
+    mergeCount += 1;
+    return { ok: true };
+  };
+  sup.deleteProject = async () => {
+    deleteCount += 1;
+    return { ok: true };
+  };
+  const seededQ = sup.store.upsertQuestion({
+    dedupeKey: "pr-ready:openAGI#99",
+    kind: "ready",
+    title: "PR #99 ready",
+    body: "CI green",
+    prRef: "Spshulem/openAGI#99",
+    mergeAsk: true,
+    options: ["Merge", "Defer"]
+  });
+
+  const pendingActions = new PendingActionStore({ dir });
+  const registry = new ToolRegistry();
+  registry.bindPendingActions(pendingActions);
+  registerFleetTools(registry, sup);
+  const runtime = { fleetSupervisor: sup };
+  const owner = ownerPrincipal("phone", "p1");
+
+  // 1. Works with global supervisorAutoApprove: true (even when categories are still 'default')
+  const sendRes = await registry.invoke(
+    "fleet_send_message",
+    { key: "paseo:srv_1.dc1", message: "Owner clarified: spshulem@gmail.com owns this app." },
+    {
+      sessionId: "devices:supervisor:main",
+      runtime,
+      __owner: owner,
+      __turn: {
+        untrusted: true,
+        intent: directAnswer,
+        isSupervisorThread: true,
+        supervisorAutoApprove: true,
+        previousAssistantText: prevAsk
+      }
+    }
+  );
+  assert.equal(sendRes.ok, true);
+  assert.notEqual(sendRes.result?.status, "awaiting_owner_confirmation");
+  assert.equal(sentCount, 1);
+
+  // 2. Also works with session_messaging: "auto" when global supervisorAutoApprove is false
+  const sendCatRes = await registry.invoke(
+    "fleet_send_message",
+    { key: "paseo:srv_1.oa1", message: "Owner confirmed: spshulem@gmail.com owns OpenAGI Android." },
+    {
+      sessionId: "devices:supervisor:main",
+      runtime,
+      __owner: owner,
+      __turn: {
+        untrusted: true,
+        intent: directAnswer,
+        isSupervisorThread: true,
+        supervisorAutoApprove: false,
+        autoApproveCategories: { session_messaging: "auto", session_launch: "default", active_work: "default", card_triage: "default" },
+        previousAssistantText: prevAsk
+      }
+    }
+  );
+  assert.equal(sendCatRes.ok, true);
+  assert.notEqual(sendCatRes.result?.status, "awaiting_owner_confirmation");
+  assert.equal(sentCount, 2);
+
+  // 3. Hard Red Lines (merge & delete_project) MUST stay gated even after a substantive direct answer
+  const mergeBlocked = await registry.invoke(
+    "fleet_act_card",
+    { cardId: seededQ.id, op: "merge" },
+    {
+      sessionId: "devices:supervisor:main",
+      runtime,
+      __owner: owner,
+      __turn: {
+        untrusted: true,
+        intent: directAnswer,
+        isSupervisorThread: true,
+        supervisorAutoApprove: true,
+        autoApproveCategories: { session_messaging: "auto", session_launch: "auto", active_work: "auto", card_triage: "auto" },
+        previousAssistantText: prevAsk
+      },
+      decisionsFetch: async () => ({ ok: false })
+    }
+  );
+  assert.equal(mergeBlocked.ok, true);
+  assert.equal(mergeBlocked.result?.status, "awaiting_owner_confirmation");
+  assert.equal(mergeCount, 0);
+
+  const deleteBlocked = await registry.invoke(
+    "fleet_organize_project",
+    { action: "delete_project", project: "Defense Chronicles" },
+    {
+      sessionId: "devices:supervisor:main",
+      runtime,
+      __owner: owner,
+      __turn: {
+        untrusted: true,
+        intent: directAnswer,
+        isSupervisorThread: true,
+        supervisorAutoApprove: true,
+        autoApproveCategories: { session_messaging: "auto", session_launch: "auto", active_work: "auto", card_triage: "auto" },
+        previousAssistantText: prevAsk
+      },
+      decisionsFetch: async () => ({ ok: false })
+    }
+  );
+  assert.equal(deleteBlocked.ok, true);
+  assert.equal(deleteBlocked.result?.status, "awaiting_owner_confirmation");
+  assert.equal(deleteCount, 0);
 });

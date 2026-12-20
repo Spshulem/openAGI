@@ -563,6 +563,7 @@ struct FleetActivityEvent: Decodable, Equatable, Identifiable {
 /// Owner-configurable Supervisor preferences reported on GET /fleet/api/state.
 struct FleetPreferences: Decodable, Equatable {
   let autoApprove: Bool
+  let autoApproveCategories: [String: String]
   let mergePolicy: String?
   let allowAdminMergeOnOwnerApproval: Bool
   let cadence: String?
@@ -572,11 +573,12 @@ struct FleetPreferences: Decodable, Equatable {
   let defaultAgentHost: String?
 
   enum CodingKeys: String, CodingKey {
-    case autoApprove, mergePolicy, allowAdminMergeOnOwnerApproval, cadence, defaultPermittedNudges, autoSlices, defaultAgentLocation, defaultAgentHost
+    case autoApprove, autoApproveCategories, mergePolicy, allowAdminMergeOnOwnerApproval, cadence, defaultPermittedNudges, autoSlices, defaultAgentLocation, defaultAgentHost
   }
 
   init(
     autoApprove: Bool = true,
+    autoApproveCategories: [String: String] = [:],
     mergePolicy: String? = nil,
     allowAdminMergeOnOwnerApproval: Bool = false,
     cadence: String? = nil,
@@ -586,6 +588,7 @@ struct FleetPreferences: Decodable, Equatable {
     defaultAgentHost: String? = nil
   ) {
     self.autoApprove = autoApprove
+    self.autoApproveCategories = autoApproveCategories
     self.mergePolicy = mergePolicy
     self.allowAdminMergeOnOwnerApproval = allowAdminMergeOnOwnerApproval
     self.cadence = cadence
@@ -598,6 +601,7 @@ struct FleetPreferences: Decodable, Equatable {
   init(from decoder: Decoder) throws {
     let c = try decoder.container(keyedBy: CodingKeys.self)
     autoApprove = (try? c.decodeIfPresent(Bool.self, forKey: .autoApprove)) ?? true
+    autoApproveCategories = (try? c.decodeIfPresent([String: String].self, forKey: .autoApproveCategories)) ?? [:]
     mergePolicy = try? c.decodeIfPresent(String.self, forKey: .mergePolicy)
     let explicitAdmin = try? c.decodeIfPresent(Bool.self, forKey: .allowAdminMergeOnOwnerApproval)
     allowAdminMergeOnOwnerApproval = explicitAdmin ?? (mergePolicy == "admin_when_owner_approves")
@@ -635,6 +639,7 @@ struct FleetStatus: Equatable {
   /// one line per source that is not live. Empty while everything is live.
   let freshness: [String]
   let autoApprove: Bool?
+  let autoApproveCategories: [String: String]
   let allowAdminMergeOnOwnerApproval: Bool
   let cadence: String?
   let defaultPermittedNudges: String?
@@ -652,6 +657,7 @@ struct FleetStatus: Equatable {
     nextTickAt: String? = nil,
     freshness: [String] = [],
     autoApprove: Bool? = nil,
+    autoApproveCategories: [String: String] = [:],
     allowAdminMergeOnOwnerApproval: Bool = false,
     cadence: String? = nil,
     defaultPermittedNudges: String? = nil,
@@ -668,6 +674,7 @@ struct FleetStatus: Equatable {
     self.nextTickAt = nextTickAt
     self.freshness = freshness
     self.autoApprove = autoApprove
+    self.autoApproveCategories = autoApproveCategories
     self.allowAdminMergeOnOwnerApproval = allowAdminMergeOnOwnerApproval
     self.cadence = cadence
     self.defaultPermittedNudges = defaultPermittedNudges
@@ -730,6 +737,7 @@ struct FleetState: Decodable, Equatable {
       nextTickAt: nextTickAt,
       freshness: freshnessBanner?.text ?? [],
       autoApprove: preferences?.autoApprove,
+      autoApproveCategories: preferences?.autoApproveCategories ?? [:],
       allowAdminMergeOnOwnerApproval: preferences?.allowAdminMergeOnOwnerApproval ?? false,
       cadence: preferences?.cadence,
       defaultPermittedNudges: preferences?.defaultPermittedNudges,

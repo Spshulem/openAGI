@@ -3769,6 +3769,49 @@ struct SupervisorWorkspaceView: View {
             }
           }
         }
+        let approveCats = fleet.status?.autoApproveCategories ?? [:]
+        let catEntries: [(id: String, label: String)] = [
+          ("session_messaging", "Message Coding Sessions"),
+          ("session_launch", "Start New Sessions"),
+          ("active_work", "Active Work & Nudges"),
+          ("card_triage", "Routine Card Triage (Non-Merge)")
+        ]
+        let activeCats = catEntries.filter { approveCats[$0.id] == "auto" }.count
+        Menu("Auto-Approve Categories (\(activeCats)/\(catEntries.count) Auto)") {
+          ForEach(catEntries, id: \.id) { cat in
+            let isAuto = approveCats[cat.id] == "auto"
+            Button {
+              Task { await supervisor.setFleetAutoApproveCategories([cat.id: isAuto ? "default" : "auto"]) }
+            } label: {
+              if isAuto {
+                Label(cat.label, systemImage: "checkmark")
+              } else {
+                Text(cat.label)
+              }
+            }
+          }
+          Divider()
+          Button("Auto-Approve All Routine Actions (Keep Red Lines Gated)") {
+            Task {
+              await supervisor.setFleetAutoApproveCategories([
+                "session_messaging": "auto",
+                "session_launch": "auto",
+                "active_work": "auto",
+                "card_triage": "auto"
+              ])
+            }
+          }
+          Button("Reset Categories to Default") {
+            Task {
+              await supervisor.setFleetAutoApproveCategories([
+                "session_messaging": "default",
+                "session_launch": "default",
+                "active_work": "default",
+                "card_triage": "default"
+              ])
+            }
+          }
+        }
         let slices = fleet.status?.autoSlices ?? [:]
         let sliceEntries: [(id: String, label: String)] = [
           ("in_scope_test_fix", "In-Scope Test & Lint Fixes"),
@@ -6034,11 +6077,26 @@ struct SupervisorWorkspaceView: View {
     return collapsed
   }
 
-  private static func isLongUserMessage(_ text: String) -> Bool {
-    text.filter({ $0 == "\n" }).count > 7 || text.count > 480
+  static func isLegacyBriefRubricPrompt(_ text: String) -> Bool {
+    guard text.count > 400 else { return false }
+    let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+    let prefixes = [
+      "Live Chief-of-Staff Portfolio Brief",
+      "Morning Portfolio Brief",
+      "Midday Portfolio Brief",
+      "Evening Portfolio Brief"
+    ]
+    return prefixes.contains { trimmed.hasPrefix($0) }
   }
 
-  private static func collapsedUserPreview(_ text: String) -> String {
+  private static func isLongUserMessage(_ text: String) -> Bool {
+    isLegacyBriefRubricPrompt(text) || text.filter({ $0 == "\n" }).count > 7 || text.count > 480
+  }
+
+  static func collapsedUserPreview(_ text: String) -> String {
+    if isLegacyBriefRubricPrompt(text) {
+      return "Portfolio brief (click Show more for full prompt)"
+    }
     let lines = text.components(separatedBy: "\n")
     var preview = lines.prefix(6).joined(separator: "\n")
     if preview.count > 380 {
@@ -7075,11 +7133,37 @@ struct SupervisorWorkspaceView: View {
           }
         }
       }
-      Text(ScheduledMessageDisplay.label(msg.text) ?? msg.text)
-        .font(WorkspaceTheme.Typography.chatBody)
-        .foregroundStyle(WorkspaceTheme.ink)
-        .textSelection(.enabled)
-        .padding(.horizontal, WorkspaceTheme.Spacing.x4)
+      let rawUserText = ScheduledMessageDisplay.label(msg.text) ?? msg.text
+      let isLegacyBrief = Self.isLegacyBriefRubricPrompt(rawUserText)
+      let isBriefExpanded = !isLegacyBrief || expandedUserMessageIDs.contains(msg.id)
+      let bubbleText = isBriefExpanded ? rawUserText : Self.collapsedUserPreview(rawUserText)
+      VStack(alignment: .leading, spacing: 6) {
+        Text(bubbleText)
+          .font(WorkspaceTheme.Typography.chatBody)
+          .foregroundStyle(WorkspaceTheme.ink)
+          .textSelection(.enabled)
+        if isLegacyBrief {
+          Button {
+            withAnimation(.easeInOut(duration: 0.18)) {
+              if expandedUserMessageIDs.contains(msg.id) {
+                expandedUserMessageIDs.remove(msg.id)
+              } else {
+                expandedUserMessageIDs.insert(msg.id)
+              }
+            }
+          } label: {
+            HStack(spacing: 4) {
+              Text(isBriefExpanded ? "Show less" : "Show more")
+              Image(systemName: isBriefExpanded ? "chevron.up" : "chevron.down")
+                .font(.system(size: 9.5, weight: .semibold))
+            }
+            .font(.system(size: 11.5, weight: .medium))
+            .foregroundStyle(appearance.inkSecondary)
+          }
+          .buttonStyle(.plain)
+        }
+      }
+      .padding(.horizontal, WorkspaceTheme.Spacing.x4)
         .padding(.vertical, WorkspaceTheme.Spacing.x3)
         .background(
           WorkspaceTheme.surfaceFill,

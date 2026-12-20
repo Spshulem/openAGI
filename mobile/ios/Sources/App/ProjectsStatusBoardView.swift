@@ -1332,7 +1332,7 @@ struct ProjectsStatusBoardView: View {
             extraMetrics.append("\(autoUnblocking) auto-unblocking")
         }
         let extraSuffix = extraMetrics.isEmpty ? "" : "; \(extraMetrics.joined(separator: ", "))"
-        return "Give me a human Chief-of-Staff portfolio brief across the entire fleet (\(snapshot.waitingOnYouCount) waiting on me, \(snapshot.movingForwardCount) moving forward, \(snapshot.idleCount) quiet, \(snapshot.doneCount) done; \(snapshot.runningAgentsCount) running, \(snapshot.waitingCiCount) waiting CI, \(snapshot.needsYouCount) decisions, \(snapshot.blockedCount) blocked\(extraSuffix)).\(pinnedContext) Include full decision context with recommended options, inline before/after visuals and screenshots where available, clickable website and PR links, concrete blockers, 24h shipped wins, and the highest-leverage next actions."
+        return "Chief-of-Staff portfolio brief (\(snapshot.waitingOnYouCount) waiting, \(snapshot.runningAgentsCount) running, \(snapshot.blockedCount) blocked\(extraSuffix)).\(pinnedContext) Keep it concise: what needs my call, 24h wins, and any dropped balls."
     }
 
     nonisolated static func buildAuditGoalsPrompt(for snapshot: ProjectStatusBoardSnapshot) -> String {
