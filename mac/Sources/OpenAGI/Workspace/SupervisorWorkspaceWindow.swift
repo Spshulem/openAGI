@@ -166,6 +166,14 @@ enum WorkspaceComposerMode: String, CaseIterable, Identifiable {
 @MainActor
 final class SupervisorWorkspaceNavigation: ObservableObject {
   @Published var selectedChannel: WorkspaceChannel? = .general
+  /// Reopening a retained window or selecting Supervisor again doesn't remount the transcript.
+  @Published private(set) var supervisorPresentation = 0
+
+  func openSupervisor() {
+    selectedChannel = .general
+    supervisorPresentation &+= 1
+  }
+
   /// A Needs You question to select and open in the inspector (a deep link
   /// or the review snapshot); the workspace clears it once opened.
   @Published var requestedQuestionID: String? = nil
@@ -200,7 +208,9 @@ final class SupervisorWindowController {
   }
 
   func show(channel: WorkspaceChannel? = nil) {
-    if let channel {
+    if channel == .general || (channel == nil && window?.isVisible == false && navigation.selectedChannel == .general) {
+      navigation.openSupervisor()
+    } else if let channel {
       navigation.selectedChannel = channel
     }
     if AppState.shared.showsInDock {
@@ -384,7 +394,7 @@ enum MacLaunchModelCatalog {
 struct SupervisorWorkspaceView: View {
   @ObservedObject var nav: SupervisorWorkspaceNavigation
   @ObservedObject private var app = AppState.shared
-  @ObservedObject private var supervisor = SharedSupervisorClient.shared
+  @ObservedObject var supervisor = SharedSupervisorClient.shared
   /// Observed so the composer's busy line follows the tray menu at once.
   @AppStorage(BusySendBehavior.defaultsKey) private var busySendPreference = BusySendBehavior.default.rawValue
   @AppStorage("workspace.pinnedAgentKeys") private var pinnedAgentKeysRaw = ""
@@ -556,7 +566,7 @@ struct SupervisorWorkspaceView: View {
   @State private var showPulseAgentsPopover: Bool = false
   @State private var requestedScrollMessageID: String? = nil
   @State private var highlightedMessageID: String? = nil
-  @State private var lastStreamScrollAt: Date = .distantPast
+  @State private var transcriptLayout: TranscriptLayout?
   @State private var cachedChatPulse: SupervisorChatPulseSnapshot = .init(pendingApprovals: [], workingAgents: [])
   @State private var cachedBackgroundWatches: [SupervisorBackgroundWatch] = []
   @State private var cachedSessionBriefs: [SupervisorSessionBrief] = []
@@ -1544,7 +1554,7 @@ struct SupervisorWorkspaceView: View {
                 trailingTone: .accent,
                 isActive: activeSidebarRowID == "nav:general"
               ) {
-                nav.selectedChannel = .general
+                nav.openSupervisor()
               }
 
               sidebarNavRow(
@@ -2857,141 +2867,77 @@ struct SupervisorWorkspaceView: View {
         } else if case let .agentChat(threadKey) = activeChannel {
           agentChatStage(threadKey)
             .frame(maxWidth: .infinity, maxHeight: .infinity)
+        } else if activeChannel == .general {
+          VStack(spacing: 0) {
+            supervisorTranscript
+            floatingBottomDock
+          }
         } else {
           ScrollViewReader { proxy in
-            ZStack(alignment: .bottomTrailing) {
-              ScrollView {
-                LazyVStack(alignment: .leading, spacing: WorkspaceTheme.Spacing.x4) {
-                  switch activeChannel {
-                  case .general:
-                    generalStage
-                  case .needsYou:
-                    needsYouStage
-                  case .projects:
-                    ProjectsStatusBoardView(
-                      fleet: fleet,
-                      selectedProjectId: selectedBoardProjectId,
-                      onSelectProject: { projectId in
-                        selectedBoardProjectId = projectId
-                        inspectorSelection = nil
-                        isInspectorOpen = true
-                      },
-                      onOpenProject: { projectName in
-                        previousChannelWasProjects = true
-                        nav.selectedChannel = .project(projectName)
-                      },
-                      onOpenNeedsYou: { questionId in
-                        nav.selectedChannel = .needsYou
-                        if let questionId {
-                          openInspector(.question(questionId))
-                        }
-                      },
-                      onOpenThread: { threadKey in
-                        previousChannelWasProjects = true
-                        nav.selectedChannel = .agentChat(threadKey)
-                      },
-                      onAskSupervisorForBrief: { prompt in
-                        nav.selectedChannel = .general
-                        Task {
-                          _ = await supervisor.sendMessage(
-                            prompt,
-                            attachments: [],
-                            override: nil,
-                            parallel: false
-                          )
-                        }
+            ScrollView {
+              LazyVStack(alignment: .leading, spacing: WorkspaceTheme.Spacing.x4) {
+                switch activeChannel {
+                case .needsYou:
+                  needsYouStage
+                case .projects:
+                  ProjectsStatusBoardView(
+                    fleet: fleet,
+                    selectedProjectId: selectedBoardProjectId,
+                    onSelectProject: { projectId in
+                      selectedBoardProjectId = projectId
+                      inspectorSelection = nil
+                      isInspectorOpen = true
+                    },
+                    onOpenProject: { projectName in
+                      previousChannelWasProjects = true
+                      nav.selectedChannel = .project(projectName)
+                    },
+                    onOpenNeedsYou: { questionId in
+                      nav.selectedChannel = .needsYou
+                      if let questionId {
+                        openInspector(.question(questionId))
                       }
-                    )
-                  case .tasks:
-                    tasksStage
-                  case .sessions:
-                    sessionsStage
-                  case .codingWorkspace, .agentChat:
-                    EmptyView()
-                  case .activity:
-                    activityStage
-                  case .hosts:
-                    WorkspaceHostsView(store: infraStore, fleet: fleet)
-                  case .schedules:
-                    WorkspaceSchedulesView(store: infraStore, fleet: fleet)
-                  case let .project(projName):
-                    projectStage(projName)
-                  case let .subchannel(projName, subName):
-                    projectStage(projName, subchannel: subName)
-                  }
-                  Color.clear
-                    .frame(height: 1)
-                    .id("workspace-bottom-anchor")
-                    .onAppear { isSupervisorScrollAtBottom = true }
-                    .onDisappear { isSupervisorScrollAtBottom = false }
-                }
-                .padding(.horizontal, WorkspaceTheme.Spacing.x6)
-                .padding(.top, WorkspaceTheme.Spacing.x4)
-                .padding(.bottom, WorkspaceTheme.Spacing.x5)
-                .frame(maxWidth: activeChannel == .general ? 780 : (activeChannel == .projects ? 1040 : 880), alignment: .leading)
-                .frame(maxWidth: .infinity)
-              }
-
-              if activeChannel == .general && !isSupervisorScrollAtBottom {
-                Button {
-                  isSupervisorScrollAtBottom = true
-                  withAnimation(.easeOut(duration: 0.18)) {
-                    proxy.scrollTo("workspace-bottom-anchor", anchor: .bottom)
-                  }
-                } label: {
-                  HStack(spacing: 5) {
-                    Image(systemName: "arrow.down")
-                      .font(.system(size: 11, weight: .semibold))
-                    Text("Latest")
-                      .font(.system(size: 11.5, weight: .medium))
-                  }
-                  .foregroundStyle(appearance.ink)
-                  .padding(.horizontal, 10)
-                  .padding(.vertical, 6)
-                  .background(appearance.elevated, in: Capsule())
-                  .overlay(Capsule().strokeBorder(appearance.edgeStrong, lineWidth: 1))
-                }
-                .buttonStyle(.plain)
-                .padding(.trailing, 18)
-                .padding(.bottom, 12)
-                .help("Jump to latest messages")
-              }
-            }
-            .onChange(of: supervisor.messages.count) { _, _ in
-              if activeChannel == .general && isSupervisorScrollAtBottom {
-                proxy.scrollTo("workspace-bottom-anchor", anchor: .bottom)
-              }
-            }
-            .onChange(of: supervisor.streamingReplyText) { _, text in
-              if activeChannel == .general && isSupervisorScrollAtBottom, text != nil {
-                let now = Date()
-                if now.timeIntervalSince(lastStreamScrollAt) >= 0.15 {
-                  lastStreamScrollAt = now
-                  proxy.scrollTo("workspace-bottom-anchor", anchor: .bottom)
+                    },
+                    onOpenThread: { threadKey in
+                      previousChannelWasProjects = true
+                      nav.selectedChannel = .agentChat(threadKey)
+                    },
+                    onAskSupervisorForBrief: { prompt in
+                      nav.selectedChannel = .general
+                      Task {
+                        _ = await supervisor.sendMessage(
+                          prompt,
+                          attachments: [],
+                          override: nil,
+                          parallel: false
+                        )
+                      }
+                    }
+                  )
+                case .tasks:
+                  tasksStage
+                case .sessions:
+                  sessionsStage
+                case .general, .codingWorkspace, .agentChat:
+                  EmptyView()
+                case .activity:
+                  activityStage
+                case .hosts:
+                  WorkspaceHostsView(store: infraStore, fleet: fleet)
+                case .schedules:
+                  WorkspaceSchedulesView(store: infraStore, fleet: fleet)
+                case let .project(projName):
+                  projectStage(projName)
+                case let .subchannel(projName, subName):
+                  projectStage(projName, subchannel: subName)
                 }
               }
+              .padding(.horizontal, WorkspaceTheme.Spacing.x6)
+              .padding(.top, WorkspaceTheme.Spacing.x4)
+              .padding(.bottom, WorkspaceTheme.Spacing.x5)
+              .frame(maxWidth: activeChannel == .projects ? 1040 : 880, alignment: .leading)
+              .frame(maxWidth: .infinity)
             }
-            .onAppear {
-              if activeChannel == .general {
-                isSupervisorScrollAtBottom = true
-                Task { @MainActor in
-                  proxy.scrollTo("workspace-bottom-anchor", anchor: .bottom)
-                }
-              }
-            }
-            .onChange(of: activeChannel) { _, next in
-              if next == .general {
-                if let pendingId = requestedScrollMessageID {
-                  performSupervisorMessageJump(pendingId, proxy: proxy)
-                } else {
-                  isSupervisorScrollAtBottom = true
-                  Task { @MainActor in
-                    proxy.scrollTo("workspace-bottom-anchor", anchor: .bottom)
-                  }
-                }
-              }
-            }
-            // Keyboard selection keeps the selected row in view.
             .onChange(of: inspectorSelection) { _, selection in
               if case let .question(id)? = selection {
                 withAnimation(.easeOut(duration: 0.15)) {
@@ -2999,27 +2945,112 @@ struct SupervisorWorkspaceView: View {
                 }
               }
             }
-            .onChange(of: requestedScrollMessageID) { _, messageId in
-              guard let messageId, activeChannel == .general else { return }
-              performSupervisorMessageJump(messageId, proxy: proxy)
-            }
-            .overlay {
-              if activeChannel == .general, let rootId = focusedThreadRootID {
-                focusedThreadOverlay(rootId: rootId)
-                  .transition(.opacity.combined(with: .scale(scale: 0.97)))
-              }
-            }
           }
         }
       }
       .frame(maxWidth: .infinity, maxHeight: .infinity)
       .safeAreaInset(edge: .bottom, spacing: 0) {
-        if activeChannel.showsSupervisorBottomDock {
+        if activeChannel != .general && activeChannel.showsSupervisorBottomDock {
           floatingBottomDock
         }
       }
     }
     .background(appearance.canvas)
+  }
+
+  /// Keep pixel-by-pixel scroll offsets out of workspace state. A change to
+  /// either size is layout work, not the reader deciding to leave the bottom.
+  private struct TranscriptLayout: Equatable {
+    let content: CGSize
+    let viewport: CGSize
+    let atBottom: Bool
+  }
+
+  private var supervisorTranscript: some View {
+    ScrollViewReader { proxy in
+      ZStack(alignment: .bottomTrailing) {
+        ScrollView {
+          // The newest page contains variable-height Markdown, cards and media.
+          // Measure it before jumping; a lazy stack can place the viewport beyond
+          // the rows that actually exist when a history read replaces the page.
+          VStack(alignment: .leading, spacing: WorkspaceTheme.Spacing.x4) {
+            generalStage
+          }
+          .padding(.horizontal, WorkspaceTheme.Spacing.x6)
+          .padding(.top, WorkspaceTheme.Spacing.x4)
+          .padding(.bottom, WorkspaceTheme.Spacing.x5)
+          .frame(maxWidth: 780, alignment: .leading)
+          .frame(maxWidth: .infinity)
+          .id("workspace-bottom-anchor")
+          .onGeometryChange(for: TranscriptLayout?.self) { geometry in
+            guard let visible = geometry.bounds(of: .scrollView) else { return nil }
+            return TranscriptLayout(content: geometry.size, viewport: visible.size,
+                                    atBottom: visible.maxY >= geometry.size.height - 8)
+          } action: { layout in
+            guard let layout else { return }
+            let resized = layout.content != transcriptLayout?.content || layout.viewport != transcriptLayout?.viewport
+            transcriptLayout = layout
+            if resized && isSupervisorScrollAtBottom && !layout.atBottom {
+              proxy.scrollTo("workspace-bottom-anchor", anchor: .bottom)
+            } else {
+              isSupervisorScrollAtBottom = layout.atBottom
+            }
+          }
+        }
+
+        if !isSupervisorScrollAtBottom {
+          Button {
+            isSupervisorScrollAtBottom = true
+            withAnimation(.easeOut(duration: 0.18)) {
+              proxy.scrollTo("workspace-bottom-anchor", anchor: .bottom)
+            }
+          } label: {
+            HStack(spacing: 5) {
+              Image(systemName: "arrow.down")
+                .font(.system(size: 11, weight: .semibold))
+              Text("Latest")
+                .font(.system(size: 11.5, weight: .medium))
+            }
+            .foregroundStyle(appearance.ink)
+            .padding(.horizontal, 10)
+            .padding(.vertical, 6)
+            .background(appearance.elevated, in: Capsule())
+            .overlay(Capsule().strokeBorder(appearance.edgeStrong, lineWidth: 1))
+          }
+          .buttonStyle(.plain)
+          .padding(.trailing, 18)
+          .padding(.bottom, 12)
+          .help("Jump to latest messages")
+        }
+      }
+      .onChange(of: nav.supervisorPresentation, initial: true) { _, _ in
+        if let pending = requestedScrollMessageID {
+          performSupervisorMessageJump(pending, proxy: proxy)
+        } else {
+          isSupervisorScrollAtBottom = true
+          proxy.scrollTo("workspace-bottom-anchor", anchor: .bottom)
+        }
+      }
+      .onChange(of: supervisor.messages.map(\.id)) { old, new in
+        guard !new.isEmpty, requestedScrollMessageID == nil else { return }
+        if Set(old).isDisjoint(with: new) {
+          isSupervisorScrollAtBottom = true
+        }
+        if isSupervisorScrollAtBottom && old.last != new.last {
+          proxy.scrollTo("workspace-bottom-anchor", anchor: .bottom)
+        }
+      }
+      .onChange(of: requestedScrollMessageID) { _, messageId in
+        guard let messageId else { return }
+        performSupervisorMessageJump(messageId, proxy: proxy)
+      }
+      .overlay {
+        if let rootId = focusedThreadRootID {
+          focusedThreadOverlay(rootId: rootId)
+            .transition(.opacity.combined(with: .scale(scale: 0.97)))
+        }
+      }
+    }
   }
 
   /// Single unified `40pt` top header across the right canvas (replaces macOS
@@ -9144,7 +9175,7 @@ struct SupervisorWorkspaceView: View {
     let anchor = SupervisorChatPulseCalculator.messageScrollAnchorID(for: messageId)
     Task { @MainActor in
       await Task.yield()
-      // Instant non-animated jump avoids macOS LazyVStack animating through
+      // Instant non-animated jump avoids animating through
       // hundreds of variable-height Markdown rows on the main thread.
       proxy.scrollTo(anchor, anchor: .center)
       try? await Task.sleep(nanoseconds: 90_000_000)
