@@ -5,7 +5,7 @@ import os from "node:os";
 import path from "node:path";
 
 import { buildCanonicalPortfolio } from "../src/fleet/portfolio.js";
-import { buildOwnerRequestsLedger, isSubstantiveOwnerRequest, RequestsLedgerStore } from "../src/fleet/requests-ledger.js";
+import { buildOwnerRequestsLedger, isSubstantiveOwnerRequest, isSyntheticAgentDispatchNoise, RequestsLedgerStore } from "../src/fleet/requests-ledger.js";
 import { buildDecisionView } from "../src/fleet/decision-view.js";
 import { buildSupervisorDeck } from "../src/fleet/cards.js";
 import { FleetStore } from "../src/fleet/store.js";
@@ -1317,4 +1317,63 @@ test("Requests Ledger: non-inverted stages, 'yes 261' confirmation follow-up, re
   assert.equal(routeMax.status, 200);
   const routeTooHigh = await route("GET", "/fleet/api/requests", new URL("http://127.0.0.1/fleet/api/requests?limit=401"), async () => ({}));
   assert.equal(routeTooHigh.status, 400);
+});
+
+test("RequestsLedger evicts pre-existing synthetic agent-dispatch and interruption noise while preserving real owner requests", (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "openagi-noise-evict-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const now = Date.parse("2026-12-20T21:00:00.000Z");
+  const at = new Date(now - 60_000).toISOString();
+
+  const noiseSamples = [
+    ["req_noise_1", "UPDATE FROM SPENCER: You are explicitly authorized to squash-merge PR #12456 now."],
+    ["req_noise_2", "You are building **Autonomy Wave PR 3** on branch feature/docs-reader."],
+    ["req_noise_3", "[Request interrupted by user for tool use]"],
+    ["req_noise_4", "[Image: original 1440x16000, displayed at 180x2000. Multiply coordinates by 8.00]"],
+    ["req_noise_5", "Paseo change request update for https://github.com/spshulem/openagi/pull/671 Checks passed"]
+  ];
+  for (const [, text] of noiseSamples) {
+    assert.equal(isSyntheticAgentDispatchNoise(text), true, `expected noise: ${text}`);
+  }
+  const realText = "Check why the Strictly lead came through without a cell number and report back.";
+  assert.equal(isSyntheticAgentDispatchNoise(realText), false);
+
+  const ledgerFile = path.join(dir, "fleet", "requests-ledger.json");
+  fs.mkdirSync(path.dirname(ledgerFile), { recursive: true });
+  const captured = {};
+  for (const [id, text] of [...noiseSamples, ["req_real_1", realText]]) {
+    captured[id] = {
+      id,
+      rootMessageId: `evt_${id}`,
+      messageId: `evt_${id}`,
+      createdAt: at,
+      updatedAt: at,
+      text,
+      summary: text.slice(0, 80),
+      stage: "moving_forward",
+      status: "moving_forward"
+    };
+  }
+  fs.writeFileSync(ledgerFile, JSON.stringify({ version: 1, overrides: {}, captured }));
+
+  const store = new RequestsLedgerStore({ dataDir: dir });
+  const result = store.reconcile({ messages: [], state: {}, now, windowDays: 7 });
+  assert.deepEqual(result.items.map((x) => x.id), ["req_real_1"]);
+
+  // recordCaptured skips new noise rows and prunes pre-existing unoverridden noise from disk
+  store.recordCaptured([
+    {
+      id: "req_noise_6",
+      rootMessageId: "evt_noise_6",
+      messageId: "evt_noise_6",
+      createdAt: at,
+      updatedAt: at,
+      text: "Merge command: gh pr merge 123 --squash",
+      summary: "Merge command: gh pr merge 123 --squash",
+      stage: "moving_forward",
+      status: "moving_forward"
+    }
+  ]);
+  const persisted = JSON.parse(fs.readFileSync(ledgerFile, "utf8"));
+  assert.deepEqual(Object.keys(persisted.captured), ["req_real_1"]);
 });

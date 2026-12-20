@@ -78,7 +78,7 @@ import { buildFleetHierarchy, dispatchManagerGoal, syncThemesToPaseoLabels } fro
 import { buildCanonicalPortfolio, reconcileOrphanedDecisions } from "./portfolio.js";
 import { OwnerDirectiveStore, directiveFor, directiveReason, directiveTimestamp, parseOwnerDirectives } from "./owner-directives.js";
 import { isOwnerPrincipal } from "../owner-authority.js";
-import { RequestsLedgerStore } from "./requests-ledger.js";
+import { isSyntheticAgentDispatchNoise, RequestsLedgerStore } from "./requests-ledger.js";
 import { BoundedMemo, memoized } from "./bounded-memo.js";
 import { FRESHNESS_REASONS, SourceHealth, buildFreshness, markCardEvidence, prEvidence } from "./freshness.js";
 import { UsageMeter } from "./usage-meter.js";
@@ -11731,7 +11731,7 @@ Command preview: ${card.command ?? "(not supplied)"}`,
           if (eventSource === "supervisor" || eventSource === "system" || eventSource === "cron") continue;
           const text = ownerRequestText(raw, { includeReplies: true });
           if (!text) continue;
-          if (/^(?:UPDATE\s+FROM\s+SPENCER:|STATUS\s+NOTE:|You\s+are\s+working\s+in\s+isolated\s+worktree\b|You\s+are\s+building\b|Merge\s+command:|Open\s+PR\s+using\b|\[OpenAGI\b|Previous\s+conversation\s*\(reference\s+only|DECISION\s+CONTEXT\b)/i.test(text)) continue;
+          if (isSyntheticAgentDispatchNoise(text)) continue;
           latestOwnerMessageId = eventId;
           normalized.push({
             id: eventId,
