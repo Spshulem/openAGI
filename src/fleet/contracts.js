@@ -599,8 +599,9 @@ export function resolveFleetConfig(env = process.env, overrides = {}) {
       const apiKey = decisionsKey(overrides.decisions, env);
       const pool = !apiKey && !overrides.decisions?.url ? privateKeepAlive(env) : null;
       const requested = Boolean(apiKey || pool || env.OPENAI_API_KEY);
+      const organOnly = String(env.OPENAGI_FLEET_DECISIONS ?? "").trim().toLowerCase() === "organ";
       return {
-        enabled: overrides.decisions?.enabled ?? (requested && !envOff(env.OPENAGI_FLEET_DECISIONS)),
+        enabled: overrides.decisions?.enabled ?? (requested && !organOnly && !envOff(env.OPENAGI_FLEET_DECISIONS)),
         ...(pool ? { keepAliveProxy: pool } : requested && !apiKey ? { transportUnavailable: true } : {}),
         apiKey,
         url: overrides.decisions?.url ?? (String(env.OPENAGI_DECISIONS_URL ?? "").trim() || "https://api.openai.com/v1/decisions"),
@@ -608,6 +609,27 @@ export function resolveFleetConfig(env = process.env, overrides = {}) {
         threshold: typeof overrides.decisions?.threshold === "number" ? overrides.decisions.threshold : 0.5,
         needsOwnerThreshold: typeof overrides.decisions?.needsOwnerThreshold === "number" ? overrides.decisions.needsOwnerThreshold : 0.6,
         timeoutMs: overrides.decisions?.timeoutMs ?? envNumber(env.OPENAGI_DECISIONS_TIMEOUT_MS, pool ? PRIVATE_KEEP_ALIVE_TIMEOUT_MS : 8_000)
+      };
+    })(),
+    // Optional Executive Organ v3.1 supervisor decisions plugin.
+    // Completely inert unless OPENAGI_FLEET_ORGAN_MODE is set (or OPENAGI_FLEET_DECISIONS=organ)
+    // alongside an API URL and key.
+    organ: (() => {
+      const rawMode = String(overrides.organ?.mode ?? env.OPENAGI_FLEET_ORGAN_MODE ?? "").trim().toLowerCase();
+      const validModes = ["off", "shadow", "hybrid", "replace"];
+      const mode = validModes.includes(rawMode)
+        ? rawMode
+        : (String(env.OPENAGI_FLEET_DECISIONS ?? "").trim().toLowerCase() === "organ" ? "replace" : "off");
+      return {
+        mode,
+        url: overrides.organ?.url ?? (String(env.OPENAGI_FLEET_ORGAN_URL ?? env.OPENAGI_ORGAN_API_URL ?? "").trim() || null),
+        apiKey: overrides.organ?.apiKey ?? (String(env.OPENAGI_FLEET_ORGAN_KEY ?? env.OPENAGI_ORGAN_API_KEY ?? "").trim() || null),
+        apiKeyFile: overrides.organ?.apiKeyFile ?? (String(env.OPENAGI_FLEET_ORGAN_KEY_FILE ?? env.OPENAGI_ORGAN_API_KEY_FILE ?? "").trim() || null),
+        streamId: String(overrides.organ?.streamId ?? env.OPENAGI_FLEET_ORGAN_STREAM_ID ?? "fleet_supervisor_gate").trim() || "fleet_supervisor_gate",
+        timeoutMs: overrides.organ?.timeoutMs ?? envNumber(env.OPENAGI_FLEET_ORGAN_TIMEOUT_MS ?? env.OPENAGI_ORGAN_TIMEOUT_MS, 1_500),
+        sigmaMax: typeof overrides.organ?.sigmaMax === "number" ? overrides.organ.sigmaMax : envNumber(env.OPENAGI_FLEET_ORGAN_SIGMA_MAX, 0.12),
+        minConfidence: typeof overrides.organ?.minConfidence === "number" ? overrides.organ.minConfidence : envNumber(env.OPENAGI_FLEET_ORGAN_MIN_CONFIDENCE, 0.65),
+        coldStartMinLabels: overrides.organ?.coldStartMinLabels ?? envNumber(env.OPENAGI_FLEET_ORGAN_COLD_LABELS, 20)
       };
     })(),
     // Disk space: safe cleanup, archive to the SD card, and asks. On with
