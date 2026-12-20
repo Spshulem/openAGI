@@ -72,7 +72,8 @@ export const TASK_PROFILES = {
   mine:      { tier: "mini", label: "Session mining",      why: "Cluster intents out of a transcript — mini is enough." },
   plan:      { tier: "mini", label: "Daily plan / recap",  why: "Summarize the day — mini is enough." },
   extract:   { tier: "nano", label: "iMessage extraction", why: "Pull follow-ups/events from a batch of texts, runs often — nano is plenty." },
-  sweep:     { tier: "mini", label: "Task list hygiene",    why: "Classify queue + dedupe/stale-judge the task list — mini has the judgment for it." }
+  sweep:     { tier: "mini", label: "Task list hygiene",    why: "Classify queue + dedupe/stale-judge the task list — mini has the judgment for it." },
+  pebble:    { tier: "mini", label: "Pebble auto-routing",  why: "Classify Pebble Index voice recordings into memory, note, task, agent work, or direct chat — mini is fast and cheap." }
 };
 
 // Order matters for display (strongest → cheapest).

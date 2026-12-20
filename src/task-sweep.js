@@ -144,8 +144,10 @@ export class TaskSweep {
           const targetQueue = v.queue === "agent" || v.queue === "user" ? v.queue : t.queue;
           if (targetQueue !== t.queue && tasks.setQueue) { tasks.setQueue(t.id, targetQueue); summary.requeued++; }
           // Agent tasks: draft-only (external send) carry `plan-action`; safe ones don't.
+          // Never strip `plan-action` from an untrusted-input draft-locked task (e.g. Pebble ring).
           if (targetQueue === "agent") {
-            const changed = v.action === "draft" ? addTag(tasks, t, "plan-action") : removeTag(tasks, t, "plan-action");
+            const lockedDraft = t.sourceMeta?.untrustedInput === true && t.sourceMeta?.action === "draft";
+            const changed = (v.action === "draft" || lockedDraft) ? addTag(tasks, t, "plan-action") : removeTag(tasks, t, "plan-action");
             if (changed) summary.retagged++;
           }
         }
