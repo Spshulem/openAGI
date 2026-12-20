@@ -2846,6 +2846,10 @@ final class SharedSupervisorClient: ObservableObject {
     await setFleetPreferences(["autoSlices": slices])
   }
 
+  func setFleetAutoApproveCategories(_ categories: [String: String]) async {
+    await setFleetPreferences(["autoApproveCategories": categories])
+  }
+
   func setFleetDefaultAgentLocation(_ location: String, host: String? = nil) async {
     var patch: [String: Any] = ["defaultAgentLocation": location]
     if let host = host?.trimmingCharacters(in: .whitespacesAndNewlines), !host.isEmpty {

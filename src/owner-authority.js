@@ -426,7 +426,7 @@ function hasDelegatedActionDirective(rawText) {
 }
 
 const PROPOSED_ACTION_RE =
-  /\?|\b(?:recommendation|options|reply)\s*:|\b(?:my recommendation|recommended|want me to|would you like|should i|shall i|continue,\s*inspect|or skip|reply with|choose one|option\s*[1-4a-d]|pending confirmation|delivery is pending|dropped before|no new chat was created|brief (?:has not been|was not) sent|drafted\s+but\s+(?:hasn['’]t|has\s+not|not)\b|(?:hasn['’]t|has\s+not|wasn['’]t|was\s+not)\s+been\s+(?:sent|run|dispatched|merged|started|submitted)\b|say\s+['"“]?yes\s+\d{2,3}\b|timed out|could not|couldn['’]t)\b/i;
+  /\?|\b(?:recommendation|options|reply)\s*:|\b(?:my recommendation|recommended|want me to|would you like|should i|shall i|continue,\s*inspect|or skip|reply with|choose one|option\s*[1-4a-d]|pending confirmation|delivery is pending|dropped before|no new chat was created|brief (?:has not been|was not) sent|drafted\s+but\s+(?:hasn['’]t|has\s+not|not)\b|(?:hasn['’]t|has\s+not|wasn['’]t|was\s+not)\s+been\s+(?:sent|run|dispatched|merged|started|submitted)\b|say\s+['"“]?yes\s+\d{2,3}\b|timed out|could not|couldn['’]t|tell me (?:which|what|who|if|whether)|needed from you|still waiting on you|let me know (?:which|what|if|whether)|confirm (?:which|what|whether))\b/i;
 
 const CONVERSATIONAL_ASSENT_RE =
   /^\s*(?:yes|yeah|yep|yup|sure|ok|okay|alright|continue|proceed|go ahead|do it|do that|do it again|run it again|try again|retry|sounds good|looks good|lgtm|skip(?:\s+it)?|defer(?:\s+it)?|next(?:\s+one)?|(?:the\s+)?(?:first|second|third)(?:\s+one)?|option\s*[1-4a-d]|[1-4])(?:\s*[.!])?(?:\s+(?:please|now|and\s+(?:continue|move\s+on|next)))?\s*$/i;
@@ -549,11 +549,41 @@ const SEND_VERIFICATION_QUERY_RE =
 const PRIOR_HANDOFF_CLAIM_RE =
   /\b(?:sent|delivered|handed\s+off|queued|message\s+landed|turn\s+started)\b/i;
 
+const DIRECT_ANSWER_LEADING_REFUSAL_RE =
+  /^\s*(?:no|nope|nah|don['’]?t|do\s+not|wait|hold\s+off|stop|cancel|never\s*mind)\b/i;
+const DIRECT_ANSWER_PASSIVE_QUERY_RE =
+  /^\s*(?:what|which|who|where|when|why|how|is\s+there|are\s+there|did\s+you|have\s+you|has\s+|can\s+you\s+check|could\s+you\s+check|status\b|update\s+me\b|show\s+me\b|list\b|tell\s+me\b|summarize\b|give\s+me\s+a\s+(?:brief|summary|status))\b/i;
+const DIRECT_ANSWER_SMALLTALK_RE =
+  /^\s*(?:thanks?|thank\s+you|ty|cool|nice|awesome|great|good|got\s+it|noted|interesting|hmm+|huh|weird|wild|crazy|lol|lmao|haha+|k+|kk|word|bet|fair|makes\s+sense|understood|copy|roger|np|no\s+problem)(?:[.!,\s]+(?:thanks?|thank\s+you|ty|cool|nice|got\s+it|noted))*\s*[.!]?\s*$/i;
+const DIRECT_ANSWER_ASSIGNMENT_RE =
+  /(?:@|https?:\/\/|#\d+\b|\b(?:is|are|uses?|using|belongs?\s+to|owns?|owned\s+by|for|should\s+be)\b)/i;
+
+// Recognizes a substantive direct owner answer (e.g. "openagi and defence
+// chronciesl is spshulem@gmail, bb recorder and bob is buildbetter") immediately
+// following an open question/prompt from the assistant. Refusals, passive
+// queries, and pure smalltalk/acknowledgements always return false. Hard Red
+// Lines remain strictly gated in ToolRegistry regardless of this check.
+export function isDirectOwnerAnswerToQuestion(intent, previousAssistantText) {
+  const unquoted = stripQuotedText(String(intent ?? "")).trim();
+  if (!unquoted || unquoted.length > 400) return false;
+  if (!assistantProposedActionOrQuestion(previousAssistantText)) return false;
+  const cleaned = unquoted.replace(DELEGATION_RED_LINE_CARVEOUT_RE, " ");
+  if (DELEGATION_GLOBAL_VETO_RE.test(cleaned)) return false;
+  if (DIRECT_ANSWER_LEADING_REFUSAL_RE.test(unquoted)) return false;
+  if (/\?\s*$/.test(unquoted)) return false;
+  if (DIRECT_ANSWER_PASSIVE_QUERY_RE.test(unquoted)) return false;
+  if (DIRECT_ANSWER_SMALLTALK_RE.test(unquoted)) return false;
+  if (DIRECT_ANSWER_ASSIGNMENT_RE.test(unquoted)) return true;
+  const meaningfulTokens = unquoted.match(/[a-z0-9@#._/-]{2,}/gi) ?? [];
+  return meaningfulTokens.length >= 2;
+}
+
 export function isSupervisorActionableDirective(intent, options = {}) {
   const value = String(intent ?? "").trim();
   if (!value) return false;
   if (intentFamilies(value).length > 0) return true;
   if (isConversationalAssentOrChoice(value, options.previousAssistantText)) return true;
+  if (isDirectOwnerAnswerToQuestion(value, options.previousAssistantText)) return true;
   if (FOLLOW_THROUGH_DIRECTIVE_RE.test(stripQuotedText(value))) return true;
   const prev = stripQuotedText(String(options.previousAssistantText ?? "")).trim();
   if (prev && SEND_VERIFICATION_QUERY_RE.test(value) && PRIOR_HANDOFF_CLAIM_RE.test(prev)) {

@@ -62,6 +62,8 @@ test("buildChiefOfStaffBriefPrompt enforces 4 human Chief-of-Staff sections, ban
   assert.match(prompt, /Use only current fleet_portfolio decision records/);
   assert.match(prompt, /preserve the original choices and consequences/);
   assert.match(prompt, /Hard Red Lines/i);
+  assert.match(prompt, /Brevity & Scannability Budget/i);
+  assert.match(prompt, /Skip meta-preamble/i);
   assert.match(prompt, /10 pinned projects/);
   assert.match(prompt, /BuildBetter, OpenAGI, Paid Ads, AI-SEO/);
 });
@@ -363,8 +365,11 @@ test("buildCanonicalPortfolio enriches shippedLast24h, decisionView, evidenceUrl
   assert.equal(openagi.evidenceUrls.some((e) => e.url.includes("openagi-preview.vercel.app")), true);
   assert.equal(openagi.recentMedia.some((m) => m.url === "/api/media/med_3333333333333333"), true);
 
-  // Brief prompt embedded at top level
+  // Brief prompt embedded at top level is a concise single-line trigger, NOT the full rubric
   assert.equal(typeof portfolio.briefPrompt, "string");
+  assert.ok(portfolio.briefPrompt.length < 400, `expected concise briefPrompt < 400 chars, got ${portfolio.briefPrompt.length}`);
+  assert.equal(portfolio.briefPrompt.includes("\n"), false, "concise briefPrompt must be a single line");
+  assert.doesNotMatch(portfolio.briefPrompt, /### Role & Voice/);
   assert.match(portfolio.briefPrompt, /BB Website/);
   assert.match(portfolio.briefPrompt, /OpenAGI/);
   assert.match(portfolio.briefPrompt, /AI-SEO/);

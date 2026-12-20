@@ -10,7 +10,7 @@ import { SETTLED_PR_ASK_MAX_AGE_MS, STALE_AGENT_ASK_MAX_AGE_MS, clampText, isSel
 import { isReviewerWork, needsOwnerDecision } from "./cards.js";
 import { buildDecisionView } from "./decision-view.js";
 import { decisionSource, isClosedOrContradictoryDecision, isDecisionRecap } from "./decision-context.js";
-import { buildChiefOfStaffBriefPrompt } from "./brief.js";
+import { buildConciseBriefTrigger } from "./brief.js";
 import { hasFollowupChoice, terminalEntry, treatsPrAsOpen } from "./terminal-prs.js";
 import { consideredStands, reviewCitesEarlierPrClose } from "./store.js";
 
@@ -2157,12 +2157,11 @@ export function buildCanonicalPortfolio({
     overduePinnedGoalCount: overduePinnedGoals.length,
     overduePinnedGoals
   };
-  const briefPrompt = buildChiefOfStaffBriefPrompt({
+  const briefPrompt = buildConciseBriefTrigger({
     cadence: "live",
     summary,
     pinnedProjects: pinnedProjectNames,
-    totalProjects: matchingProjects.length,
-    ownerName
+    totalProjects: matchingProjects.length
   });
 
   return {
