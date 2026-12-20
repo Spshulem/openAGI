@@ -1046,7 +1046,7 @@ test("unified supervisor sync: POST /conversations/supervisor/append deduplicate
   assert.deepEqual(hist.messages.map((m) => m.id), ["paseo_u1", "paseo_a1"]);
 });
 
-test("pending-actions: default 2h chat TTL, overlay surface filter, and dismiss-all cleanup", async (t) => {
+test("pending-actions: no-clock-expiry chat default, overlay surface filter, and dismiss-all cleanup", async (t) => {
   const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "unified-pending-cleanup-"));
   let fakeNow = Date.parse("2026-11-18T00:00:00.000Z");
   const pendingActions = new PendingActionStore({ dir: path.join(dataDir, "pending-actions"), now: () => fakeNow });
@@ -1058,7 +1058,8 @@ test("pending-actions: default 2h chat TTL, overlay surface filter, and dismiss-
     mode: "chat",
     announce: false
   });
-  assert.equal(oldChat.expiresAt, "2026-11-18T02:00:00.000Z");
+  assert.equal(oldChat.expiresAt, null);
+  assert.equal(oldChat.noClockExpiry, true);
 
   // Manually backdate raisedAt/createdAt on oldChat to simulate legacy >2h pre-fix record without expiration
   oldChat.createdAt = new Date(Date.now() - 4 * 60 * 60 * 1000).toISOString();
