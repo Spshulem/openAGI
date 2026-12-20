@@ -448,6 +448,7 @@ install_mac() {
     say "OpenAGI $TAG installed at $APP_PATH."
   fi
   say "Supervisor: $WEB_ORIGIN/fleet"
+  say "Optional guided setup: sh $(shell_quote "$APP_PATH/Contents/Resources/openAGI/scripts/setup-agent.sh")"
   if [ "$LAUNCH" = desktop ]; then
     check_desktop_port
     spctl --assess --type execute "$APP_PATH" || fail "Gatekeeper rejected the installed application."
