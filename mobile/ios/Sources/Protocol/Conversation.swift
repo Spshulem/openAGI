@@ -284,6 +284,156 @@ public struct InlineVisualItem: Identifiable, Hashable, Codable, Sendable {
     }
 }
 
+/// A structured inline decision card attached to a Supervisor reply (Before/After
+/// comparison, visual media pair, approval prompt, or masked secret request).
+/// Kept Foundation-only in `Sources/Protocol` so both `OpenAGI` and
+/// `OpenAGIWidget` compile cleanly.
+public struct DecisionCardItem: Codable, Hashable, Identifiable, Sendable {
+    public struct ComparisonSide: Codable, Hashable, Sendable {
+        public let label: String
+        public let points: [String]
+
+        public init(label: String, points: [String]) {
+            self.label = label
+            self.points = points
+        }
+    }
+
+    public struct Badge: Codable, Hashable, Identifiable, Sendable {
+        public let label: String
+        public let tone: String
+        public var id: String { "\(tone):\(label)" }
+
+        public init(label: String, tone: String = "neutral") {
+            self.label = label
+            self.tone = tone
+        }
+    }
+
+    public struct Option: Codable, Hashable, Identifiable, Sendable {
+        public let label: String
+        public let reply: String
+        public let style: String
+        public var id: String { "\(style):\(label):\(reply)" }
+
+        public init(label: String, reply: String, style: String = "secondary") {
+            self.label = label
+            self.reply = reply
+            self.style = style
+        }
+    }
+
+    public let id: String
+    public let title: String
+    public let summary: String?
+    public let kind: String
+    public let before: ComparisonSide?
+    public let after: ComparisonSide?
+    public let badges: [Badge]
+    public let recommendation: String?
+    public let media: [InlineVisualItem]
+    public let targetThreadKey: String?
+    public let envName: String?
+    public let options: [Option]
+
+    private enum CodingKeys: String, CodingKey {
+        case id, title, summary, kind, before, after, badges, recommendation, media
+        case targetThreadKey
+        case targetThreadKeySnake = "target_thread_key"
+        case envName
+        case envNameSnake = "env_name"
+        case options
+    }
+
+    public init(
+        id: String,
+        title: String,
+        summary: String? = nil,
+        kind: String = "choice",
+        before: ComparisonSide? = nil,
+        after: ComparisonSide? = nil,
+        badges: [Badge] = [],
+        recommendation: String? = nil,
+        media: [InlineVisualItem] = [],
+        targetThreadKey: String? = nil,
+        envName: String? = nil,
+        options: [Option] = []
+    ) {
+        let trimmedTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedID = id.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.id = trimmedID.isEmpty ? trimmedTitle : trimmedID
+        self.title = trimmedTitle
+        self.summary = Self.cleanString(summary)
+        let cleanedKind = Self.cleanString(kind)?.lowercased() ?? "choice"
+        self.kind = cleanedKind
+        self.before = before
+        self.after = after
+        self.badges = badges
+        self.recommendation = Self.cleanString(recommendation)
+        self.media = media
+        self.targetThreadKey = Self.cleanString(targetThreadKey)
+        self.envName = Self.cleanString(envName)
+        self.options = options
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        guard let title = Self.cleanString((try? c.decodeIfPresent(String.self, forKey: .title)) ?? nil) else {
+            throw DecodingError.dataCorruptedError(forKey: .title, in: c, debugDescription: "DecisionCardItem missing title")
+        }
+        let rawID = (try? c.decodeIfPresent(String.self, forKey: .id)) ?? ""
+        let summary = try? c.decodeIfPresent(String.self, forKey: .summary)
+        let kind = (try? c.decodeIfPresent(String.self, forKey: .kind)) ?? "choice"
+        let before = try? c.decodeIfPresent(ComparisonSide.self, forKey: .before)
+        let after = try? c.decodeIfPresent(ComparisonSide.self, forKey: .after)
+        let badges = (try? c.decodeIfPresent([Lenient<Badge>].self, forKey: .badges))?.compactMap(\.value) ?? []
+        let recommendation = try? c.decodeIfPresent(String.self, forKey: .recommendation)
+        let media = (try? c.decodeIfPresent([Lenient<InlineVisualItem>].self, forKey: .media))?.compactMap(\.value) ?? []
+        let targetThreadKey = Self.cleanString((try? c.decodeIfPresent(String.self, forKey: .targetThreadKey)) ?? nil)
+            ?? Self.cleanString((try? c.decodeIfPresent(String.self, forKey: .targetThreadKeySnake)) ?? nil)
+        let envName = Self.cleanString((try? c.decodeIfPresent(String.self, forKey: .envName)) ?? nil)
+            ?? Self.cleanString((try? c.decodeIfPresent(String.self, forKey: .envNameSnake)) ?? nil)
+        let options = (try? c.decodeIfPresent([Lenient<Option>].self, forKey: .options))?.compactMap(\.value) ?? []
+        self.init(
+            id: rawID,
+            title: title,
+            summary: summary,
+            kind: kind,
+            before: before,
+            after: after,
+            badges: badges,
+            recommendation: recommendation,
+            media: media,
+            targetThreadKey: targetThreadKey,
+            envName: envName,
+            options: options
+        )
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(id, forKey: .id)
+        try c.encode(title, forKey: .title)
+        try c.encodeIfPresent(summary, forKey: .summary)
+        try c.encode(kind, forKey: .kind)
+        try c.encodeIfPresent(before, forKey: .before)
+        try c.encodeIfPresent(after, forKey: .after)
+        if !badges.isEmpty { try c.encode(badges, forKey: .badges) }
+        try c.encodeIfPresent(recommendation, forKey: .recommendation)
+        if !media.isEmpty { try c.encode(media, forKey: .media) }
+        try c.encodeIfPresent(targetThreadKey, forKey: .targetThreadKey)
+        try c.encodeIfPresent(envName, forKey: .envName)
+        if !options.isEmpty { try c.encode(options, forKey: .options) }
+    }
+
+    private static func cleanString(_ raw: String?) -> String? {
+        guard let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty else {
+            return nil
+        }
+        return trimmed
+    }
+}
+
 // One stored turn, user or assistant text -- plus, on a reply, the names of
 // the tools it used and whether each worked (never their arguments or
 // results). `sourceName` is the device that sent a user turn
@@ -314,6 +464,8 @@ public struct ConversationMessage: Codable, Sendable, Equatable, Identifiable {
     public let dispatchedAgents: [DispatchedAgentRef]?
     // Inline visual media attached to this assistant reply.
     public let media: [InlineVisualItem]?
+    // Structured inline decision cards attached to this assistant reply.
+    public let decisionCards: [DecisionCardItem]?
 
     public var isBudgetError: Bool {
         guard role == .assistant else { return false }
@@ -327,7 +479,8 @@ public struct ConversationMessage: Codable, Sendable, Equatable, Identifiable {
     public init(id: String, threadRootId: String? = nil, role: Role, text: String, at: Date, sourceNodeId: String? = nil, sourceName: String? = nil,
                 attachments: [ChatAttachment]? = nil, requestId: String? = nil, status: String? = nil,
                 errorCode: String? = nil, tools: [ConversationTool]? = nil,
-                dispatchedAgents: [DispatchedAgentRef]? = nil, media: [InlineVisualItem]? = nil) {
+                dispatchedAgents: [DispatchedAgentRef]? = nil, media: [InlineVisualItem]? = nil,
+                decisionCards: [DecisionCardItem]? = nil) {
         self.threadRootId = threadRootId
         self.id = id
         self.role = role
@@ -342,10 +495,13 @@ public struct ConversationMessage: Codable, Sendable, Equatable, Identifiable {
         self.tools = tools
         self.dispatchedAgents = dispatchedAgents
         self.media = media
+        self.decisionCards = decisionCards
     }
 
     private enum CodingKeys: String, CodingKey {
         case id, threadRootId, role, text, at, sourceNodeId, sourceName, attachments, requestId, status, errorCode, tools, dispatchedAgents, media
+        case decisionCards
+        case decisionCardsSnake = "decision_cards"
     }
 
     public init(from decoder: Decoder) throws {
@@ -374,6 +530,32 @@ public struct ConversationMessage: Codable, Sendable, Equatable, Identifiable {
         } else {
             media = nil
         }
+        if let rawCards = (try? c.decodeIfPresent([Lenient<DecisionCardItem>].self, forKey: .decisionCards)) ?? nil
+            ?? (try? c.decodeIfPresent([Lenient<DecisionCardItem>].self, forKey: .decisionCardsSnake)) ?? nil {
+            let validCards = rawCards.compactMap(\.value)
+            decisionCards = validCards.isEmpty ? nil : validCards
+        } else {
+            decisionCards = nil
+        }
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encodeIfPresent(threadRootId, forKey: .threadRootId)
+        try c.encode(id, forKey: .id)
+        try c.encode(role, forKey: .role)
+        try c.encode(text, forKey: .text)
+        try c.encode(at, forKey: .at)
+        try c.encodeIfPresent(sourceNodeId, forKey: .sourceNodeId)
+        try c.encodeIfPresent(sourceName, forKey: .sourceName)
+        try c.encodeIfPresent(attachments, forKey: .attachments)
+        try c.encodeIfPresent(requestId, forKey: .requestId)
+        try c.encodeIfPresent(status, forKey: .status)
+        try c.encodeIfPresent(errorCode, forKey: .errorCode)
+        try c.encodeIfPresent(tools, forKey: .tools)
+        try c.encodeIfPresent(dispatchedAgents, forKey: .dispatchedAgents)
+        try c.encodeIfPresent(media, forKey: .media)
+        try c.encodeIfPresent(decisionCards, forKey: .decisionCards)
     }
 }
 

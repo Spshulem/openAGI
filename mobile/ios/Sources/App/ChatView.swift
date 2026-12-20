@@ -232,6 +232,7 @@ struct ChatConversationView: View {
     @State private var showingBudgetSheet = false
     @State private var showingWaitingPulseSheet = false
     @State private var showingAgentsPulseSheet = false
+    @State private var secretHandoffRequest: SecretHandoffRequest?
     @State private var directAgentRoute: DirectAgentRoute?
     // Cards put away in this chat. The approval stays in the Inbox.
     @State private var hiddenApprovals: Set<String> = []
@@ -348,6 +349,14 @@ struct ChatConversationView: View {
                 hierarchy: model.latestFleetHierarchy,
                 onOpen: { thread in openDispatchedAgent(thread) },
                 onReply: { ref in replyToDispatchedAgent(ref) }
+            )
+        }
+        .sheet(item: $secretHandoffRequest) { req in
+            SecretHandoffSheet(
+                client: model.client,
+                threads: liveFleetThreads,
+                initialThreadKey: req.threadKey,
+                initialEnvName: req.envName
             )
         }
         .navigationDestination(item: $directAgentRoute) { route in
@@ -705,7 +714,34 @@ struct ChatConversationView: View {
                     onReply: { replyToDispatchedAgent($0) }
                 )
             }
-            if isLatestReply, !conversation.isReadOnly, !approvalItems.isEmpty {
+            if item.message.role == .assistant,
+               let cards = item.message.decisionCards,
+               !cards.isEmpty {
+                VStack(alignment: .leading, spacing: 8) {
+                    ForEach(cards) { card in
+                        InlineDecisionCardView(
+                            card: card,
+                            isDisabled: conversation.isReadOnly,
+                            onSelectOption: { reply in
+                                Task { await conversation.send(reply) }
+                            },
+                            onSendSecret: conversation.isReadOnly ? nil : { threadKey, envName in
+                                secretHandoffRequest = SecretHandoffRequest(threadKey: threadKey, envName: envName)
+                            },
+                            onInspectThread: { threadKey in
+                                if let match = liveFleetThreads.first(where: { $0.key == threadKey }) {
+                                    openDispatchedAgent(match)
+                                }
+                            }
+                        )
+                    }
+                }
+                .padding(.top, 2)
+            }
+            let hasApprovalDecisionCard = item.message.decisionCards?.contains(where: {
+                $0.kind == "approval" && !$0.options.isEmpty
+            }) == true
+            if isLatestReply, !conversation.isReadOnly, !approvalItems.isEmpty, !hasApprovalDecisionCard {
                 ChatConfirmationCodeBar(items: approvalItems, conversation: conversation)
             }
             if item.message.id == messages.last?.id, !conversation.isReadOnly,
@@ -1054,6 +1090,16 @@ struct ChatConversationView: View {
                 Task { await pasteImagesFromClipboard() }
             }
             Button("Choose Image File", systemImage: "folder") { showingFiles = true }
+            if !conversation.isReadOnly {
+                Divider()
+                Button("Send Secret (Masked)…", systemImage: "key.fill") {
+                    secretHandoffRequest = SecretHandoffRequest(
+                        threadKey: conversation.focusedThreadKey,
+                        envName: nil
+                    )
+                }
+                .accessibilityIdentifier("chat-send-secret")
+            }
             #if DEBUG
             if ProcessInfo.processInfo.arguments.contains("--ui-attachment-fixture") {
                 Button("Attach synthetic image") {

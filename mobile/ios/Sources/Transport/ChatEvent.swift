@@ -60,15 +60,27 @@ public struct ChatFinalFrame: Codable, Sendable, Equatable {
     public let reply: String?
     public let session: ChatSessionFrame?
     public let dispatchedAgents: [DispatchedAgentRef]?
+    public let media: [InlineVisualItem]?
+    public let decisionCards: [DecisionCardItem]?
 
-    public init(reply: String?, session: ChatSessionFrame? = nil, dispatchedAgents: [DispatchedAgentRef]? = nil) {
+    public init(
+        reply: String?,
+        session: ChatSessionFrame? = nil,
+        dispatchedAgents: [DispatchedAgentRef]? = nil,
+        media: [InlineVisualItem]? = nil,
+        decisionCards: [DecisionCardItem]? = nil
+    ) {
         self.reply = reply
         self.session = session
         self.dispatchedAgents = dispatchedAgents
+        self.media = media
+        self.decisionCards = decisionCards
     }
 
     private enum CodingKeys: String, CodingKey {
-        case reply, session, dispatchedAgents
+        case reply, session, dispatchedAgents, media
+        case decisionCards
+        case decisionCardsSnake = "decision_cards"
     }
 
     public init(from decoder: Decoder) throws {
@@ -81,6 +93,28 @@ public struct ChatFinalFrame: Codable, Sendable, Equatable {
         } else {
             dispatchedAgents = nil
         }
+        if let rawMedia = (try? c.decodeIfPresent([Lenient<InlineVisualItem>].self, forKey: .media)) ?? nil {
+            let validMedia = rawMedia.compactMap(\.value)
+            media = validMedia.isEmpty ? nil : validMedia
+        } else {
+            media = nil
+        }
+        if let rawCards = (try? c.decodeIfPresent([Lenient<DecisionCardItem>].self, forKey: .decisionCards)) ?? nil
+            ?? (try? c.decodeIfPresent([Lenient<DecisionCardItem>].self, forKey: .decisionCardsSnake)) ?? nil {
+            let validCards = rawCards.compactMap(\.value)
+            decisionCards = validCards.isEmpty ? nil : validCards
+        } else {
+            decisionCards = nil
+        }
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encodeIfPresent(reply, forKey: .reply)
+        try c.encodeIfPresent(session, forKey: .session)
+        try c.encodeIfPresent(dispatchedAgents, forKey: .dispatchedAgents)
+        try c.encodeIfPresent(media, forKey: .media)
+        try c.encodeIfPresent(decisionCards, forKey: .decisionCards)
     }
 }
 

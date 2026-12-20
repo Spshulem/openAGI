@@ -960,6 +960,12 @@ final class ChatConversation {
                     if let agents = frame.dispatchedAgents, !agents.isEmpty {
                         messages[index].dispatchedAgents = agents
                     }
+                    if let media = frame.media, !media.isEmpty {
+                        messages[index].media = media
+                    }
+                    if let cards = frame.decisionCards, !cards.isEmpty {
+                        messages[index].decisionCards = cards
+                    }
                     messages[index].isStreaming = false
                     messages[index].activity = nil
                 case .failure(let frame):
