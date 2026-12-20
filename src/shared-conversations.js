@@ -60,6 +60,99 @@ export function normalizeVisualMedia(raw) {
   return out;
 }
 
+const MAX_DECISION_CARDS = 6;
+const DECISION_CARD_KINDS = new Set(["before_after", "approval", "choice", "visual_compare", "secret_request"]);
+const DECISION_BADGE_TONES = new Set(["good", "warn", "danger", "neutral"]);
+const DECISION_OPTION_STYLES = new Set(["primary", "secondary", "destructive"]);
+
+function normalizeComparisonSide(raw, fallbackLabel) {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const label = typeof raw.label === "string" && raw.label.trim()
+    ? raw.label.trim().slice(0, 60)
+    : fallbackLabel;
+  const points = Array.isArray(raw.points)
+    ? raw.points
+        .filter((p) => typeof p === "string" && p.trim())
+        .map((p) => p.trim().slice(0, 160))
+        .slice(0, 5)
+    : [];
+  if (points.length === 0) return null;
+  return { label, points };
+}
+
+export function normalizeDecisionCards(raw) {
+  if (!Array.isArray(raw) || raw.length === 0) return [];
+  const out = [];
+  const seen = new Set();
+  for (let i = 0; i < raw.length && out.length < MAX_DECISION_CARDS; i += 1) {
+    const card = raw[i];
+    if (!card || typeof card !== "object" || Array.isArray(card)) continue;
+    const title = typeof card.title === "string" ? card.title.trim().slice(0, 120) : "";
+    if (!title) continue;
+    const rawId = typeof card.id === "string" && /^[\w.:-]{1,80}$/.test(card.id.trim())
+      ? card.id.trim()
+      : `dc_${out.length + 1}`;
+    const id = seen.has(rawId) ? `dc_${out.length + 1}` : rawId;
+    seen.add(id);
+    const rawKind = typeof card.kind === "string" ? card.kind.trim().toLowerCase() : "";
+    const kind = DECISION_CARD_KINDS.has(rawKind) ? rawKind : "choice";
+    const summary = typeof card.summary === "string" && card.summary.trim()
+      ? card.summary.trim().slice(0, 320)
+      : null;
+    const before = normalizeComparisonSide(card.before, "Before");
+    const after = normalizeComparisonSide(card.after, "After");
+    const badges = Array.isArray(card.badges)
+      ? card.badges
+          .filter((b) => b && typeof b === "object" && typeof b.label === "string" && b.label.trim())
+          .map((b) => ({
+            label: b.label.trim().slice(0, 40),
+            tone: DECISION_BADGE_TONES.has(String(b.tone ?? "").trim().toLowerCase())
+              ? String(b.tone).trim().toLowerCase()
+              : "neutral"
+          }))
+          .slice(0, 4)
+      : [];
+    const recommendation = typeof card.recommendation === "string" && card.recommendation.trim()
+      ? card.recommendation.trim().slice(0, 220)
+      : null;
+    const media = normalizeVisualMedia(card.media);
+    const targetThreadKey = typeof card.targetThreadKey === "string" && card.targetThreadKey.trim()
+      ? card.targetThreadKey.trim().slice(0, 200)
+      : null;
+    const envName = typeof card.envName === "string" && /^[A-Za-z_][A-Za-z0-9_]{0,127}$/.test(card.envName.trim())
+      ? card.envName.trim()
+      : null;
+    const options = Array.isArray(card.options)
+      ? card.options
+          .filter((o) => o && typeof o === "object" && typeof o.label === "string" && o.label.trim() && typeof o.reply === "string" && o.reply.trim())
+          .map((o) => {
+            const st = String(o.style ?? "").trim().toLowerCase();
+            return {
+              label: o.label.trim().slice(0, 60),
+              reply: o.reply.trim().slice(0, 240),
+              style: DECISION_OPTION_STYLES.has(st) ? st : "secondary"
+            };
+          })
+          .slice(0, 5)
+      : [];
+    out.push({
+      id,
+      title,
+      ...(summary ? { summary } : {}),
+      kind,
+      ...(before ? { before } : {}),
+      ...(after ? { after } : {}),
+      ...(badges.length ? { badges } : {}),
+      ...(recommendation ? { recommendation } : {}),
+      ...(media.length ? { media } : {}),
+      ...(targetThreadKey ? { targetThreadKey } : {}),
+      ...(envName ? { envName } : {}),
+      ...(options.length ? { options } : {})
+    });
+  }
+  return out;
+}
+
 // One conversation per thread for every paired device (phones and G2s). The
 // session ids are fixed and never derived from anything a client sends, so a
 // device can join the shared thread but can never address the owner's own
@@ -262,6 +355,7 @@ export function appendSharedThreadMessages(
         } : null;
     const dispatchedAgents = role === "assistant" ? sanitizeDispatchedAgents(item.dispatchedAgents) : [];
     const media = role === "assistant" ? normalizeVisualMedia(item.media) : [];
+    const decisionCards = role === "assistant" ? normalizeDecisionCards(item.decisionCards) : [];
     const replyToMessageId = typeof item.replyToMessageId === "string" && MESSAGE_ID.test(item.replyToMessageId.trim())
       ? item.replyToMessageId.trim()
       : null;
@@ -271,7 +365,7 @@ export function appendSharedThreadMessages(
     const replyToText = typeof item.replyToText === "string" && item.replyToText.trim()
       ? item.replyToText.trim().replace(/\s+/g, " ").slice(0, 160)
       : null;
-    normalized.push({ id, role, text, at, sourceName: itemSourceName, sourceNodeId: itemSourceNodeId, proactive, proactiveMeta, portfolioBrief, dispatchedAgents, media, replyToMessageId, threadRootId, replyToText });
+    normalized.push({ id, role, text, at, sourceName: itemSourceName, sourceNodeId: itemSourceNodeId, proactive, proactiveMeta, portfolioBrief, dispatchedAgents, media, decisionCards, replyToMessageId, threadRootId, replyToText });
   }
   const existingSession = store.getSession(sessionId);
   const existingIds = new Set((existingSession?.messages ?? []).map((m) => m?.id).filter(Boolean));
@@ -294,6 +388,7 @@ export function appendSharedThreadMessages(
         ...(entry.portfolioBrief ?? {}),
         ...(entry.role === "assistant" && entry.dispatchedAgents?.length ? { dispatchedAgents: entry.dispatchedAgents } : {}),
         ...(entry.role === "assistant" && entry.media?.length ? { media: entry.media } : {}),
+        ...(entry.role === "assistant" && entry.decisionCards?.length ? { decisionCards: entry.decisionCards } : {}),
         ...(entry.replyToMessageId ? { replyToMessageId: entry.replyToMessageId } : {}),
         ...(entry.threadRootId ? { threadRootId: entry.threadRootId } : {}),
         ...(entry.replyToText ? { replyToText: entry.replyToText } : {}),
@@ -319,12 +414,16 @@ function projectMessage(m) {
   const media = !user && Array.isArray(m.metadata?.media) && m.metadata.media.length
     ? normalizeVisualMedia(m.metadata.media)
     : [];
+  const decisionCards = !user && Array.isArray(m.metadata?.decisionCards) && m.metadata.decisionCards.length
+    ? normalizeDecisionCards(m.metadata.decisionCards)
+    : [];
   return {
     id: m.id, role: m.role, text: m.content.slice(0, 16000), at: m.createdAt,
     sourceNodeId: user && typeof m.metadata?.sourceNodeId === "string" ? m.metadata.sourceNodeId : null,
     sourceName: user && typeof m.metadata?.sourceName === "string" ? m.metadata.sourceName : null,
     ...(user && m.metadata?.attachments?.length ? { attachments: imageHistoryPreview(m.metadata.attachments) } : {}),
     ...(media.length ? { media } : {}),
+    ...(decisionCards.length ? { decisionCards } : {}),
     // The turn this line belongs to: a client matches its own send and the
     // reply to it by this, never by text.
     ...(typeof m.metadata?.requestId === "string" && /^[A-Za-z0-9_.:-]{1,200}$/.test(m.metadata.requestId) ? { requestId: m.metadata.requestId } : {}),

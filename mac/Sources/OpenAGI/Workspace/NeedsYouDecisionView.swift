@@ -816,10 +816,14 @@ struct NeedsYouMediaGallery: View {
         }
       } else {
         ForEach(Array(pairedGroups.enumerated()), id: \.offset) { _, pair in
-          HStack(spacing: 8) {
-            tile(pair.before, height: 112, width: nil)
-            tile(pair.after, height: 112, width: nil)
-          }
+          BeforeAfterComparisonView(
+            before: InlineVisualItem(id: pair.before.id, url: pair.before.url, label: pair.before.label, kind: "before"),
+            after: InlineVisualItem(id: pair.after.id, url: pair.after.url, label: pair.after.label, kind: "after"),
+            maxHeight: 190,
+            onTapItem: { tapped in
+              selectedItem = tapped.id == pair.before.id ? pair.before : pair.after
+            }
+          )
         }
         if !unpairedItems.isEmpty {
           ScrollView(.horizontal, showsIndicators: false) {

@@ -460,10 +460,12 @@ struct InlineVisualGalleryView: View {
         ForEach(displayChunks) { chunk in
           switch chunk {
           case let .pair(_, before, after):
-            HStack(alignment: .top, spacing: 10) {
-              visualCard(before, maxImageHeight: 260, showKindBadge: true)
-              visualCard(after, maxImageHeight: 260, showKindBadge: true)
-            }
+            BeforeAfterComparisonView(
+              before: before,
+              after: after,
+              maxHeight: 260,
+              onTapItem: { lightboxItem = $0 }
+            )
           case let .single(item):
             visualCard(item, maxImageHeight: 360, showKindBadge: item.normalizedKind != "screenshot")
           case let .grid(_, gridItems):
@@ -672,5 +674,175 @@ private struct InlineVisualLightboxSheet: View {
     }
     .padding(16)
     .frame(minWidth: 640, minHeight: 460)
+  }
+}
+
+/// Interactive Before/After comparison view supporting both side-by-side and draggable wipe slider modes.
+struct BeforeAfterComparisonView: View {
+  let before: InlineVisualItem
+  let after: InlineVisualItem
+  var maxHeight: CGFloat = 260
+  let onTapItem: (InlineVisualItem) -> Void
+
+  enum DisplayMode: String, CaseIterable, Identifiable {
+    case slider = "Slider"
+    case sideBySide = "Side-by-Side"
+    var id: String { rawValue }
+  }
+
+  @State private var mode: DisplayMode = .slider
+  @State private var splitFraction: CGFloat = 0.5
+
+  var body: some View {
+    VStack(alignment: .leading, spacing: 6) {
+      HStack(spacing: 8) {
+        Text("Before → After")
+          .font(.system(size: 10.5, weight: .semibold))
+          .foregroundStyle(WorkspaceTheme.inkSecondary)
+        Spacer(minLength: 0)
+        Picker("Comparison mode", selection: $mode) {
+          ForEach(DisplayMode.allCases) { item in
+            Text(item.rawValue).tag(item)
+          }
+        }
+        .pickerStyle(.segmented)
+        .labelsHidden()
+        .controlSize(.small)
+        .frame(width: 170)
+      }
+
+      if mode == .sideBySide {
+        HStack(alignment: .top, spacing: 8) {
+          pairTile(before, label: before.label ?? "Before", isAfter: false)
+          pairTile(after, label: after.label ?? "After", isAfter: true)
+        }
+      } else {
+        GeometryReader { geo in
+          let w = max(1, geo.size.width)
+          let h = maxHeight
+          let splitX = w * min(0.95, max(0.05, splitFraction))
+
+          ZStack(alignment: .leading) {
+            // After image (full width behind)
+            AuthenticatedHubImage(
+              rawURL: after.url,
+              contentMode: .fit,
+              showExternalFallbackLink: false,
+              placeholderMinHeight: h
+            )
+            .frame(width: w, height: h)
+            .background(WorkspaceTheme.surfaceFill)
+
+            // Before image (clipped left side)
+            AuthenticatedHubImage(
+              rawURL: before.url,
+              contentMode: .fit,
+              showExternalFallbackLink: false,
+              placeholderMinHeight: h
+            )
+            .frame(width: w, height: h)
+            .background(WorkspaceTheme.surfaceFill)
+            .mask(
+              HStack(spacing: 0) {
+                Rectangle().frame(width: splitX)
+                Spacer(minLength: 0)
+              }
+            )
+
+            // Vertical divider & drag handle
+            Rectangle()
+              .fill(Color.white.opacity(0.95))
+              .frame(width: 2, height: h)
+              .shadow(color: .black.opacity(0.45), radius: 2)
+              .offset(x: splitX - 1)
+
+            ZStack {
+              Circle()
+                .fill(Color.black.opacity(0.75))
+                .frame(width: 28, height: 28)
+                .overlay(Circle().stroke(Color.white.opacity(0.9), lineWidth: 1.5))
+              Image(systemName: "chevron.left.chevron.right")
+                .font(.system(size: 11, weight: .bold))
+                .foregroundStyle(.white)
+            }
+            .offset(x: splitX - 14)
+
+            // Corner badges
+            VStack {
+              HStack {
+                Text("BEFORE")
+                  .font(.system(size: 9.5, weight: .bold))
+                  .foregroundStyle(.white)
+                  .padding(.horizontal, 7)
+                  .padding(.vertical, 3)
+                  .background(Color.black.opacity(0.72), in: Capsule())
+                  .onTapGesture { onTapItem(before) }
+                Spacer()
+                Text("AFTER")
+                  .font(.system(size: 9.5, weight: .bold))
+                  .foregroundStyle(WorkspaceTheme.accentForeground)
+                  .padding(.horizontal, 7)
+                  .padding(.vertical, 3)
+                  .background(WorkspaceTheme.live, in: Capsule())
+                  .onTapGesture { onTapItem(after) }
+              }
+              .padding(8)
+              Spacer()
+            }
+          }
+          .frame(width: w, height: h)
+          .clipShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
+          .overlay(
+            RoundedRectangle(cornerRadius: 9, style: .continuous)
+              .strokeBorder(WorkspaceTheme.edgeStrong, lineWidth: 0.75)
+          )
+          .contentShape(Rectangle())
+          .gesture(
+            DragGesture(minimumDistance: 0)
+              .onChanged { value in
+                splitFraction = min(0.95, max(0.05, value.location.x / w))
+              }
+          )
+        }
+        .frame(height: maxHeight)
+      }
+    }
+  }
+
+  private func pairTile(_ item: InlineVisualItem, label: String, isAfter: Bool) -> some View {
+    Button { onTapItem(item) } label: {
+      VStack(alignment: .leading, spacing: 0) {
+        ZStack(alignment: .topLeading) {
+          AuthenticatedHubImage(
+            rawURL: item.url,
+            contentMode: .fit,
+            showExternalFallbackLink: false,
+            placeholderMinHeight: min(140, maxHeight)
+          )
+          .frame(maxWidth: .infinity, maxHeight: maxHeight)
+          .background(WorkspaceTheme.surfaceFill)
+          .clipped()
+
+          Text(isAfter ? "AFTER" : "BEFORE")
+            .font(.system(size: 9.5, weight: .bold))
+            .foregroundStyle(isAfter ? WorkspaceTheme.accentForeground : .white)
+            .padding(.horizontal, 7)
+            .padding(.vertical, 3)
+            .background(isAfter ? WorkspaceTheme.live : Color.black.opacity(0.72), in: Capsule())
+            .padding(8)
+        }
+        Text(label)
+          .font(WorkspaceTheme.Typography.caption)
+          .foregroundStyle(WorkspaceTheme.inkSecondary)
+          .lineLimit(1)
+          .padding(.horizontal, 8)
+          .padding(.vertical, 5)
+          .frame(maxWidth: .infinity, alignment: .leading)
+          .background(WorkspaceTheme.surface)
+      }
+      .clipShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
+      .overlay(RoundedRectangle(cornerRadius: 9, style: .continuous).strokeBorder(WorkspaceTheme.edgeStrong, lineWidth: 0.5))
+    }
+    .buttonStyle(.plain)
   }
 }
