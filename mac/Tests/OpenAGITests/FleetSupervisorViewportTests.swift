@@ -119,9 +119,6 @@ final class FleetSupervisorViewportTests: XCTestCase {
   }
 
   private func scrollUp(in root: NSView) async throws {
-    // A synchronous snapshot can finish in the same layout pass as the
-    // initial scrollTo. Let AppKit commit it before simulating reader input.
-    try await Task.sleep(for: .milliseconds(100))
     let scroll = try XCTUnwrap(scrollView(root))
     scroll.contentView.scroll(to: .zero)
     scroll.reflectScrolledClipView(scroll.contentView)
@@ -143,9 +140,32 @@ final class FleetSupervisorViewportTests: XCTestCase {
 
   @discardableResult
   private func check(_ window: NSWindow, _ step: String, _ dir: String) async throws -> CGSize {
-    try await Task.sleep(for: .milliseconds(900))
-    window.displayIfNeeded()
     let root = try XCTUnwrap(window.contentView)
+    // History, chips and the initial scroll can commit on separate frames.
+    // Observe the end over multiple display passes without moving the scroll
+    // view ourselves. On timeout the assertions below report the actual gap.
+    let clock = ContinuousClock()
+    let deadline = clock.now.advanced(by: .seconds(6))
+    var lastVisible: NSRect?
+    var stablePasses = 0
+    repeat {
+      try await Task.sleep(for: .milliseconds(100))
+      window.displayIfNeeded()
+      guard let scroll = scrollView(root), let document = scroll.documentView else {
+        lastVisible = nil
+        stablePasses = 0
+        continue
+      }
+      let visible = scroll.contentView.bounds
+      let gap = document.isFlipped ? document.frame.height - visible.maxY : visible.minY
+      if document.frame.height > visible.height * 2, abs(gap) < 3, lastVisible == visible {
+        stablePasses += 1
+        if stablePasses == 2 { break }
+      } else {
+        stablePasses = 0
+      }
+      lastVisible = visible
+    } while clock.now < deadline
     let scroll = try XCTUnwrap(scrollView(root))
     let document = try XCTUnwrap(scroll.documentView)
     let visible = scroll.contentView.bounds
@@ -168,6 +188,7 @@ final class FleetSupervisorViewportTests: XCTestCase {
     print("Supervisor \(step): viewport \(visible), document \(document.frame.height), gap \(gap)")
     try image.representation(using: .png, properties: [:])?.write(to: URL(fileURLWithPath: dir + "/pane-\(step).png"))
     XCTAssertLessThan(abs(gap), 3, "\(step): latest not in view")
+    XCTAssertEqual(stablePasses, 2, "\(step): transcript did not settle at the end")
     XCTAssertGreaterThan(min(light, dark), 30, "\(step): empty viewport")
     return visible.size
   }
