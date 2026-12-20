@@ -234,6 +234,9 @@ struct SupervisorRightRailView: View {
   let onMessageSupervisorAboutProject: (String, String) -> Void
   let onSendToSupervisor: (String) -> Void
   let onOpenQuestion: ((String) -> Void)?
+  var chatDecisionCards: [SyncedDecisionCard] = []
+  var onSendChatReply: ((String) -> Void)? = nil
+  var onSendSecret: ((String?, String?) -> Void)? = nil
 
   @AppStorage("supervisor.requests.groupMode") private var groupMode: OwnerRequestGroupMode = .byProject
   @State private var requestFilter: OwnerRequestFilter = .open
@@ -310,6 +313,36 @@ struct SupervisorRightRailView: View {
       VStack(spacing: 0) {
         railHeader
         Rectangle().fill(appearance.edge).frame(height: 0.5)
+
+        if !chatDecisionCards.isEmpty {
+          ScrollView {
+            VStack(alignment: .leading, spacing: 8) {
+              HStack(spacing: 6) {
+                Circle()
+                  .fill(appearance.caution)
+                  .frame(width: 6, height: 6)
+                Text("Decisions in Chat (\(chatDecisionCards.count))")
+                  .font(.system(size: 11, weight: .semibold))
+                  .foregroundStyle(appearance.ink)
+                Spacer()
+              }
+              ForEach(chatDecisionCards) { card in
+                InlineDecisionCardView(
+                  card: card,
+                  compact: true,
+                  onSelectOption: { reply in
+                    (onSendChatReply ?? onSendToSupervisor)(reply)
+                  },
+                  onSendSecret: onSendSecret,
+                  onInspectThread: onOpenThread
+                )
+              }
+            }
+            .padding(10)
+          }
+          .frame(maxHeight: 340)
+          Rectangle().fill(appearance.edge).frame(height: 0.5)
+        }
 
         switch selectedTab {
         case .requests:
@@ -768,6 +801,9 @@ private struct OwnerRequestRowCard: View {
   let onOpenThread: (String) -> Void
   let onSendToSupervisor: (String) -> Void
   let onOpenQuestion: ((String) -> Void)?
+  var chatDecisionCards: [SyncedDecisionCard] = []
+  var onSendChatReply: ((String) -> Void)? = nil
+  var onSendSecret: ((String?, String?) -> Void)? = nil
 
   @State private var showReplyBox: Bool = false
   @State private var replyDraft: String = ""

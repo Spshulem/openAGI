@@ -13,6 +13,7 @@ import path from "node:path";
 import { spawn } from "node:child_process";
 import { findLocalChromiumBinary } from "../coding/browser/cdp-engine.js";
 import { MEDIA_ID_RE } from "../media-store.js";
+import { normalizeDecisionCards } from "../shared-conversations.js";
 import { isOwnerPrincipal } from "../owner-authority.js";
 import { isVerifiedApprovalActor } from "../approval-executor.js";
 import { SUPERVISOR_PREFIX, threadHealth } from "./classify.js";
@@ -68,7 +69,7 @@ const TOOL_NAMES = [
   "fleet_session_settings", "fleet_update_session_settings",
   "fleet_switch_provider", "fleet_precedents",
   "fleet_cleanup_candidates", "fleet_request_closeout", "fleet_archive_session", "fleet_session_lifecycle", "fleet_pr_audit", "fleet_deliver_secret",
-  "fleet_requests", CHECKIN_SUBMIT_TOOL, STALL_SUBMIT_TOOL,
+  "fleet_requests", "present_decision_cards", CHECKIN_SUBMIT_TOOL, STALL_SUBMIT_TOOL,
   ...ACTIVE_WORK_TOOL_NAMES
 ];
 const APPS = { conductor: "Conductor", codex: "Codex" };
@@ -2470,6 +2471,104 @@ export function registerFleetTools(registry, supervisor, options = {}) {
       }
     });
   }
+  registry.register({
+    name: "present_decision_cards",
+    source: SOURCE,
+    needsConfirmation: false,
+    description:
+      "Attach structured, visual Decision Cards (Before → After comparison points, badges, optional inline media/screenshots, one-click option buttons, or masked secret requests) directly to your Supervisor chat reply and right-hand Inspector. Call this whenever asking the owner to choose, approve a pending action (`yes NN`), review a UI/website/video change, or provide an API key/secret. When you call this tool, keep your prose reply to a concise 2–4 line TL;DR.",
+    parameters: {
+      type: "object",
+      properties: {
+        cards: {
+          type: "array",
+          minItems: 1,
+          maxItems: 6,
+          items: {
+            type: "object",
+            properties: {
+              id: { type: "string", maxLength: 80 },
+              title: { type: "string", minLength: 1, maxLength: 120 },
+              summary: { type: "string", maxLength: 320 },
+              kind: { type: "string", enum: ["before_after", "approval", "choice", "visual_compare", "secret_request"] },
+              before: {
+                type: "object",
+                properties: {
+                  label: { type: "string", maxLength: 60 },
+                  points: { type: "array", items: { type: "string", maxLength: 160 }, maxItems: 5 }
+                },
+                required: ["points"],
+                additionalProperties: false
+              },
+              after: {
+                type: "object",
+                properties: {
+                  label: { type: "string", maxLength: 60 },
+                  points: { type: "array", items: { type: "string", maxLength: 160 }, maxItems: 5 }
+                },
+                required: ["points"],
+                additionalProperties: false
+              },
+              badges: {
+                type: "array",
+                maxItems: 4,
+                items: {
+                  type: "object",
+                  properties: {
+                    label: { type: "string", minLength: 1, maxLength: 40 },
+                    tone: { type: "string", enum: ["good", "warn", "danger", "neutral"] }
+                  },
+                  required: ["label"],
+                  additionalProperties: false
+                }
+              },
+              recommendation: { type: "string", maxLength: 220 },
+              media: {
+                type: "array",
+                maxItems: 6,
+                items: {
+                  type: "object",
+                  properties: {
+                    id: { type: "string" },
+                    url: { type: "string" },
+                    label: { type: "string", maxLength: 200 },
+                    kind: { type: "string", maxLength: 40 },
+                    pairGroupId: { type: "string", maxLength: 80 }
+                  },
+                  required: ["url"],
+                  additionalProperties: false
+                }
+              },
+              targetThreadKey: { type: "string", maxLength: 200 },
+              envName: { type: "string", maxLength: 128 },
+              options: {
+                type: "array",
+                maxItems: 5,
+                items: {
+                  type: "object",
+                  properties: {
+                    label: { type: "string", minLength: 1, maxLength: 60 },
+                    reply: { type: "string", minLength: 1, maxLength: 240 },
+                    style: { type: "string", enum: ["primary", "secondary", "destructive"] }
+                  },
+                  required: ["label", "reply"],
+                  additionalProperties: false
+                }
+              }
+            },
+            required: ["title"],
+            additionalProperties: false
+          }
+        }
+      },
+      required: ["cards"],
+      additionalProperties: false
+    },
+    handler: async (args) => {
+      const cards = normalizeDecisionCards(args?.cards);
+      return { ok: true, count: cards.length, cards };
+    }
+  });
   registerActiveWorkTools(registry, supervisor, { source: SOURCE });
 }
 

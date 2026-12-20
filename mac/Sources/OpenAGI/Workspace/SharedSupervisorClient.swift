@@ -411,6 +411,92 @@ struct SyncedVisualMedia: Codable, Hashable, Identifiable, Sendable {
   }
 }
 
+struct SyncedDecisionCard: Codable, Hashable, Identifiable, Sendable {
+  struct ComparisonSide: Codable, Hashable, Sendable {
+    let label: String
+    let points: [String]
+  }
+
+  struct Badge: Codable, Hashable, Identifiable, Sendable {
+    let label: String
+    let tone: String
+    var id: String { "\(tone):\(label)" }
+  }
+
+  struct Option: Codable, Hashable, Identifiable, Sendable {
+    let label: String
+    let reply: String
+    let style: String
+    var id: String { "\(style):\(label):\(reply)" }
+  }
+
+  let id: String
+  let title: String
+  let summary: String?
+  let kind: String
+  let before: ComparisonSide?
+  let after: ComparisonSide?
+  let badges: [Badge]
+  let recommendation: String?
+  let media: [SyncedVisualMedia]
+  let targetThreadKey: String?
+  let envName: String?
+  let options: [Option]
+
+  enum CodingKeys: String, CodingKey {
+    case id, title, summary, kind, before, after, badges, recommendation, media, targetThreadKey, envName, options
+  }
+
+  init(
+    id: String,
+    title: String,
+    summary: String? = nil,
+    kind: String = "choice",
+    before: ComparisonSide? = nil,
+    after: ComparisonSide? = nil,
+    badges: [Badge] = [],
+    recommendation: String? = nil,
+    media: [SyncedVisualMedia] = [],
+    targetThreadKey: String? = nil,
+    envName: String? = nil,
+    options: [Option] = []
+  ) {
+    self.id = id
+    self.title = title
+    self.summary = summary
+    self.kind = kind
+    self.before = before
+    self.after = after
+    self.badges = badges
+    self.recommendation = recommendation
+    self.media = media
+    self.targetThreadKey = targetThreadKey
+    self.envName = envName
+    self.options = options
+  }
+
+  init(from decoder: Decoder) throws {
+    let c = try decoder.container(keyedBy: CodingKeys.self)
+    let rawTitle = (try? c.decode(String.self, forKey: .title))?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+    guard !rawTitle.isEmpty else {
+      throw DecodingError.dataCorruptedError(forKey: .title, in: c, debugDescription: "SyncedDecisionCard missing title")
+    }
+    let rawID = (try? c.decodeIfPresent(String.self, forKey: .id))?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+    self.id = rawID.isEmpty ? rawTitle : rawID
+    self.title = rawTitle
+    self.summary = try? c.decodeIfPresent(String.self, forKey: .summary)
+    self.kind = ((try? c.decodeIfPresent(String.self, forKey: .kind)) ?? "choice").lowercased()
+    self.before = try? c.decodeIfPresent(ComparisonSide.self, forKey: .before)
+    self.after = try? c.decodeIfPresent(ComparisonSide.self, forKey: .after)
+    self.badges = ((try? c.decodeIfPresent([LossySyncedItem<Badge>].self, forKey: .badges)) ?? []).compactMap(\.value)
+    self.recommendation = try? c.decodeIfPresent(String.self, forKey: .recommendation)
+    self.media = ((try? c.decodeIfPresent([LossySyncedItem<SyncedVisualMedia>].self, forKey: .media)) ?? []).compactMap(\.value)
+    self.targetThreadKey = try? c.decodeIfPresent(String.self, forKey: .targetThreadKey)
+    self.envName = try? c.decodeIfPresent(String.self, forKey: .envName)
+    self.options = ((try? c.decodeIfPresent([LossySyncedItem<Option>].self, forKey: .options)) ?? []).compactMap(\.value)
+  }
+}
+
 struct BriefScheduleSlot: Codable, Hashable, Identifiable, Sendable {
   let id: String
   var label: String
@@ -686,6 +772,8 @@ struct SyncedSupervisorMessage: Identifiable, Decodable, Equatable, Sendable {
   var dispatchedAgents: [SyncedDispatchedAgent]? = nil
   /// Inline visual media attached to this assistant reply (Hub `/api/media/...` or external URLs).
   var media: [SyncedVisualMedia]? = nil
+  /// Structured visual decision cards attached via `present_decision_cards`.
+  var decisionCards: [SyncedDecisionCard]? = nil
   /// Optional turn completion status from main (e.g., "failed").
   var status: String? = nil
   /// Optional structured error code from main (e.g., "budget", "input-limit", "provider-rate-limit").
@@ -759,7 +847,7 @@ struct SyncedSupervisorMessage: Identifiable, Decodable, Equatable, Sendable {
   }
 
   enum CodingKeys: String, CodingKey {
-    case id, role, text, at, sourceName, sourceNodeId, attachments, requestId, parallelLane, replyToText, replyToMessageId, threadRootId, tools, dispatchedAgents, media, status, errorCode
+    case id, role, text, at, sourceName, sourceNodeId, attachments, requestId, parallelLane, replyToText, replyToMessageId, threadRootId, tools, dispatchedAgents, media, decisionCards, status, errorCode
   }
 
   init(
@@ -779,6 +867,7 @@ struct SyncedSupervisorMessage: Identifiable, Decodable, Equatable, Sendable {
     tools: [SyncedSupervisorToolCall]? = nil,
     dispatchedAgents: [SyncedDispatchedAgent]? = nil,
     media: [SyncedVisualMedia]? = nil,
+    decisionCards: [SyncedDecisionCard]? = nil,
     status: String? = nil,
     errorCode: String? = nil
   ) {
@@ -798,6 +887,7 @@ struct SyncedSupervisorMessage: Identifiable, Decodable, Equatable, Sendable {
     self.tools = tools
     self.dispatchedAgents = dispatchedAgents
     self.media = media
+    self.decisionCards = decisionCards
     self.status = status
     self.errorCode = errorCode
   }
@@ -829,6 +919,12 @@ struct SyncedSupervisorMessage: Identifiable, Decodable, Equatable, Sendable {
       media = parsedMedia.isEmpty ? nil : parsedMedia
     } else {
       media = nil
+    }
+    if let rawCards = try? c.decodeIfPresent([LossySyncedItem<SyncedDecisionCard>].self, forKey: .decisionCards) {
+      let parsedCards = rawCards.compactMap(\.value)
+      decisionCards = parsedCards.isEmpty ? nil : parsedCards
+    } else {
+      decisionCards = nil
     }
     status = try? c.decodeIfPresent(String.self, forKey: .status)
     errorCode = try? c.decodeIfPresent(String.self, forKey: .errorCode)
@@ -2756,6 +2852,55 @@ final class SharedSupervisorClient: ObservableObject {
       patch["defaultAgentHost"] = host
     }
     await setFleetPreferences(patch)
+  }
+
+  func deliverSecretOutOfBand(
+    key: String,
+    envName: String,
+    value: String,
+    instruction: String? = nil,
+    queue: Bool = true,
+    cleanupAfterUse: Bool = true
+  ) async -> (ok: Bool, detail: String, mode: String?) {
+    let cleanKey = key.trimmingCharacters(in: .whitespacesAndNewlines)
+    let cleanEnv = envName.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !cleanKey.isEmpty, !cleanEnv.isEmpty, !value.isEmpty else {
+      return (false, "Target session, env variable name, and secret value are required.", nil)
+    }
+    var payload: [String: Any] = [
+      "key": cleanKey,
+      "envName": cleanEnv,
+      "value": value,
+      "queue": queue,
+      "cleanupAfterUse": cleanupAfterUse,
+      "allowPlaintextFallback": false,
+      "confirmed": true
+    ]
+    if let instruction, !instruction.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+      payload["instruction"] = instruction.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+    var req = URLRequest(url: AppState.buildURL(base: baseURL, path: "/fleet/api/secrets/deliver"))
+    req.httpMethod = "POST"
+    req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+    req.httpBody = try? JSONSerialization.data(withJSONObject: payload)
+    req.timeoutInterval = 30
+    authed(&req)
+    do {
+      let (data, response) = try await session.data(for: req)
+      try AppState.ensureOK(response, data)
+      if let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+         let res = root["result"] as? [String: Any] {
+        let ok = (res["ok"] as? Bool) ?? false
+        let mode = res["mode"] as? String
+        let detail = (res["detail"] as? String) ?? (ok ? "Delivered out-of-band." : "Secret delivery failed.")
+        return (ok, detail, mode)
+      }
+      return (true, "Delivered out-of-band.", "out_of_band_env_file")
+    } catch {
+      // Never echo request payloads or raw secret values in error text.
+      let safeErr = error.localizedDescription.replacingOccurrences(of: value, with: "[redacted]")
+      return (false, safeErr, nil)
+    }
   }
 
   func setFleetPreferences(_ patch: [String: Any]) async {

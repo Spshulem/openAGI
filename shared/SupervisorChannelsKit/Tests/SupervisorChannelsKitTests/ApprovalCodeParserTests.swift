@@ -31,5 +31,17 @@ final class ApprovalCodeParserTests: XCTestCase {
     func testReturnsEmptyWhenNoApprovalCodePresent() {
         XCTAssertTrue(ApprovalCodeParser.extractAll(from: "All checks passed.").isEmpty)
         XCTAssertNil(ApprovalCodeParser.extractFirstCode(from: "Say yes to proceed."))
+        XCTAssertTrue(ApprovalCodeParser.extractAll(from: "Reply 'no 97' to cancel.").isEmpty)
+    }
+
+    func testExtractsWaitingOnAndInlineBacktickApprovalCodes() {
+        let reply = """
+        SEO content: held at the approval gate for `yes 85`.
+        Say `yes 85` to unblock AI-SEO #12.
+        Sales recut: the earlier recut message is still waiting on `yes 97`.
+        """
+        let items = ApprovalCodeParser.extractAll(from: reply)
+        XCTAssertEqual(items.map(\.code), ["85", "97"])
+        XCTAssertEqual(items[0].label, "unblock AI-SEO #12")
     }
 }

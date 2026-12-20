@@ -21,7 +21,7 @@ public struct ApprovalCodePromptItem: Identifiable, Equatable, Sendable {
 }
 
 public enum ApprovalCodeParser {
-    private static let pattern = #"(?i)\bsay\s+['"\u2018\u2019\u201C\u201D`]*yes\s+(\d{2,3})['"\u2018\u2019\u201C\u201D`]*(?:\s+to\s+([^\n]+))?"#
+    private static let pattern = #"(?i)(?:\b(?:say|reply(?:\s+with)?|confirm(?:\s+with)?|waiting\s+on|pending)\s+['"\u2018\u2019\u201C\u201D`]*yes\s+(\d{2,3})['"\u2018\u2019\u201C\u201D`]*(?:\s+to\s+([^\n]+))?|`yes\s+(\d{2,3})`(?:\s+to\s+([^\n]+))?)"#
     private static let codeRegex: NSRegularExpression? = try? NSRegularExpression(pattern: pattern)
     private static let stripRegexes: [NSRegularExpression] = [
         #"(?i),?\s*queued behind its active turn\.?$"#,
@@ -42,16 +42,30 @@ public enum ApprovalCodeParser {
         var items: [ApprovalCodePromptItem] = []
 
         for match in matches {
-            guard match.numberOfRanges > 1,
-                  let codeRange = Range(match.range(at: 1), in: text) else { continue }
-            let code = String(text[codeRange])
-            guard seen.insert(code).inserted else { continue }
-            var label: String? = nil
-            if match.numberOfRanges > 2,
-               match.range(at: 2).location != NSNotFound,
-               let rawRange = Range(match.range(at: 2), in: text) {
-                label = cleanLabel(String(text[rawRange]))
+            let codeRange: Range<String.Index>?
+            let rawLabelRange: Range<String.Index>?
+            if match.numberOfRanges > 1, match.range(at: 1).location != NSNotFound {
+                codeRange = Range(match.range(at: 1), in: text)
+                rawLabelRange = (match.numberOfRanges > 2 && match.range(at: 2).location != NSNotFound) ? Range(match.range(at: 2), in: text) : nil
+            } else if match.numberOfRanges > 3, match.range(at: 3).location != NSNotFound {
+                codeRange = Range(match.range(at: 3), in: text)
+                rawLabelRange = (match.numberOfRanges > 4 && match.range(at: 4).location != NSNotFound) ? Range(match.range(at: 4), in: text) : nil
+            } else {
+                continue
             }
+            guard let codeRange else { continue }
+            let code = String(text[codeRange])
+            var label: String? = nil
+            if let rawLabelRange {
+                label = cleanLabel(String(text[rawLabelRange]))
+            }
+            if let existingIdx = items.firstIndex(where: { $0.code == code }) {
+                if items[existingIdx].label == nil, let label, !label.isEmpty {
+                    items[existingIdx] = ApprovalCodePromptItem(code: code, label: label)
+                }
+                continue
+            }
+            seen.insert(code)
             items.append(ApprovalCodePromptItem(code: code, label: label))
         }
         return items

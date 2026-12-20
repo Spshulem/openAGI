@@ -578,12 +578,23 @@ export function buildDecisionView({ ctx = null, options = [], recommendation = n
 }
 
 const IMAGE_URL_EXT_RE = /\.(?:png|jpe?g|webp|gif)(?:[?#].*)?$/i;
+const VIDEO_URL_EXT_RE = /\.(?:mp4|mov|webm|m4v)(?:[?#].*)?$/i;
+const HUB_MEDIA_PATH_RE = /^\/api\/media\/med_[a-f0-9]{16,32}$/i;
+const GITHUB_ATTACHMENT_URL_RE = /^https:\/\/(?:github\.com\/user-attachments\/assets\/|private-user-images\.githubusercontent\.com\/)/i;
+
+function isSupportedDecisionMediaUrl(url) {
+  if (!url) return false;
+  if (HUB_MEDIA_PATH_RE.test(url)) return true;
+  if (!/^https?:\/\//i.test(url)) return false;
+  return IMAGE_URL_EXT_RE.test(url) || VIDEO_URL_EXT_RE.test(url) || GITHUB_ATTACHMENT_URL_RE.test(url);
+}
 
 function classifyMediaKind(label, url) {
   const hay = `${label ?? ""} ${url ?? ""}`;
   if (/\bbefore\b|before[-_]|[-_]before\./i.test(hay)) return "before";
   if (/\bafter\b|after[-_]|[-_]after\./i.test(hay)) return "after";
   if (/\bdiff\b/i.test(hay)) return "diff";
+  if (VIDEO_URL_EXT_RE.test(String(url ?? ""))) return "video";
   return "screenshot";
 }
 
@@ -593,11 +604,11 @@ function extractDecisionMedia({ texts = [], sources = [] } = {}) {
   const push = (rawUrl, rawLabel = null) => {
     if (found.length >= 6) return;
     const url = String(rawUrl ?? "").trim().replace(/[.,;:!?]+$/, "");
-    if (!/^https?:\/\//i.test(url) || !IMAGE_URL_EXT_RE.test(url) || seen.has(url)) return;
+    if (!isSupportedDecisionMediaUrl(url) || seen.has(url)) return;
     seen.add(url);
     const cleanedLabel = cleanDecisionProse(rawLabel, { max: 60, dropRouting: false });
     const kind = classifyMediaKind(cleanedLabel, url);
-    const defaultLabel = kind === "before" ? "Before" : kind === "after" ? "After" : kind === "diff" ? "Diff" : "Screenshot";
+    const defaultLabel = kind === "before" ? "Before" : kind === "after" ? "After" : kind === "diff" ? "Diff" : kind === "video" ? "Video" : "Screenshot";
     found.push({
       id: `media_${found.length + 1}`,
       kind,
@@ -610,10 +621,13 @@ function extractDecisionMedia({ texts = [], sources = [] } = {}) {
   for (const raw of texts) {
     const str = asText(raw);
     if (!str) continue;
-    for (const m of str.matchAll(/!?\[([^\]]{1,80})\]\((https?:\/\/[^\s)>"']+)\)/g)) {
+    for (const m of str.matchAll(/!?\[([^\]]{1,80})\]\(((?:https?:\/\/|\/api\/media\/)[^\s)>"']+)\)/g)) {
       push(m[2], m[1]);
     }
     for (const m of str.matchAll(/https?:\/\/[^\s)>"'`]+/g)) {
+      push(m[0], null);
+    }
+    for (const m of str.matchAll(/\/api\/media\/med_[a-f0-9]{16,32}\b/gi)) {
       push(m[0], null);
     }
   }

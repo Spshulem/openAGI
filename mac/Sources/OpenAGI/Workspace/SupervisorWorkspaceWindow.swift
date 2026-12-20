@@ -548,6 +548,9 @@ struct SupervisorWorkspaceView: View {
   @State private var showImportMigrationSheet: Bool = false
   @State private var showOnboardingSheet: Bool = false
   @State private var showQuickNewAgentSheet: Bool = false
+  @State private var showSecretHandoffSheet: Bool = false
+  @State private var secretHandoffTargetKey: String? = nil
+  @State private var secretHandoffEnvName: String? = nil
   @State private var composerReplyTarget: SupervisorReplyTarget? = nil
   @State private var showPulseApprovalsPopover: Bool = false
   @State private var showPulseAgentsPopover: Bool = false
@@ -1357,6 +1360,15 @@ struct SupervisorWorkspaceView: View {
     }
     .sheet(isPresented: $showQuickNewAgentSheet) {
       quickNewAgentSheet
+    }
+    .sheet(isPresented: $showSecretHandoffSheet) {
+      SecretHandoffSheet(
+        fleet: fleet,
+        supervisor: supervisor,
+        initialThreadKey: secretHandoffTargetKey,
+        initialEnvName: secretHandoffEnvName,
+        onClose: { showSecretHandoffSheet = false }
+      )
     }
     .overlay {
       FleetSearchPaletteHost(
@@ -3478,6 +3490,15 @@ struct SupervisorWorkspaceView: View {
             if !questionId.isEmpty {
               openInspector(.question(questionId))
             }
+          },
+          chatDecisionCards: activeChatDecisionCards,
+          onSendChatReply: { reply in
+            Task { _ = await supervisor.sendMessage(reply) }
+          },
+          onSendSecret: { tk, env in
+            secretHandoffTargetKey = tk
+            secretHandoffEnvName = env
+            showSecretHandoffSheet = true
           }
         )
       } else {
@@ -7064,6 +7085,20 @@ struct SupervisorWorkspaceView: View {
     .frame(maxWidth: .infinity, alignment: .trailing)
   }
 
+  private var activeChatDecisionCards: [SyncedDecisionCard] {
+    var collected: [SyncedDecisionCard] = []
+    var seen = Set<String>()
+    for msg in supervisor.messages.reversed() where msg.role == "assistant" {
+      guard let cards = msg.decisionCards, !cards.isEmpty else { continue }
+      for card in cards where seen.insert(card.id).inserted {
+        collected.append(card)
+        if collected.count >= 6 { return collected }
+      }
+      if !collected.isEmpty { break }
+    }
+    return collected
+  }
+
   private static func extractApprovalCode(from text: String) -> String? {
     ApprovalCodeParser.extractFirstCode(from: text)
   }
@@ -7107,6 +7142,28 @@ struct SupervisorWorkspaceView: View {
         }
       }
 
+      if let cards = msg.decisionCards, !cards.isEmpty {
+        VStack(alignment: .leading, spacing: 8) {
+          ForEach(cards) { card in
+            InlineDecisionCardView(
+              card: card,
+              onSelectOption: { reply in
+                Task { _ = await supervisor.sendMessage(reply) }
+              },
+              onSendSecret: { tk, env in
+                secretHandoffTargetKey = tk
+                secretHandoffEnvName = env
+                showSecretHandoffSheet = true
+              },
+              onInspectThread: { tk in
+                nav.selectedChannel = .agentChat(tk)
+              }
+            )
+          }
+        }
+        .padding(.top, 2)
+      }
+
       if !dispatchedAgents.isEmpty {
         VStack(alignment: .leading, spacing: 5) {
           ForEach(dispatchedAgents) { agent in
@@ -7116,42 +7173,42 @@ struct SupervisorWorkspaceView: View {
         .padding(.top, 2)
       }
 
-      if showsActions {
-        let approvalItems = ApprovalCodeParser.extractAll(from: msg.text)
-        if !approvalItems.isEmpty {
-          VStack(alignment: .leading, spacing: 6) {
-            if approvalItems.count > 1 {
-              HStack(spacing: 8) {
-                WorkspaceActionButton(prominent: true, small: true) {
-                  Task { _ = await supervisor.sendMessage(ApprovalCodeParser.approveAllCommand(for: approvalItems)) }
-                } label: {
-                  Label("Approve all (\(approvalItems.count))", systemImage: "checkmark.circle.fill")
-                }
-                WorkspaceActionButton(small: true) {
-                  Task { _ = await supervisor.sendMessage(ApprovalCodeParser.cancelAllCommand(for: approvalItems)) }
-                } label: {
-                  Text("Cancel all")
-                }
+      let approvalItems = ApprovalCodeParser.extractAll(from: msg.text)
+      let pendingCodes = Set(cachedChatPulse.pendingApprovals.map(\.code))
+      let hasActiveApprovalInMsg = showsActions || approvalItems.contains(where: { pendingCodes.contains($0.code) })
+      if hasActiveApprovalInMsg && !approvalItems.isEmpty {
+        VStack(alignment: .leading, spacing: 6) {
+          if approvalItems.count > 1 {
+            HStack(spacing: 8) {
+              WorkspaceActionButton(prominent: true, small: true) {
+                Task { _ = await supervisor.sendMessage(ApprovalCodeParser.approveAllCommand(for: approvalItems)) }
+              } label: {
+                Label("Approve all (\(approvalItems.count))", systemImage: "checkmark.circle.fill")
               }
-            }
-            ForEach(approvalItems) { item in
-              HStack(spacing: 8) {
-                WorkspaceActionButton(prominent: approvalItems.count == 1, small: true) {
-                  Task { _ = await supervisor.sendMessage("yes \(item.code)") }
-                } label: {
-                  Label(item.approveTitle, systemImage: "checkmark.circle.fill")
-                    .lineLimit(1)
-                }
-                WorkspaceActionButton(small: true) {
-                  Task { _ = await supervisor.sendMessage("no \(item.code)") }
-                } label: {
-                  Text(approvalItems.count == 1 ? "Cancel" : "Cancel \(item.code)")
-                }
+              WorkspaceActionButton(small: true) {
+                Task { _ = await supervisor.sendMessage(ApprovalCodeParser.cancelAllCommand(for: approvalItems)) }
+              } label: {
+                Text("Cancel all")
               }
             }
           }
-          .padding(.top, 2)
+          ForEach(approvalItems) { item in
+            HStack(spacing: 8) {
+              WorkspaceActionButton(prominent: approvalItems.count == 1, small: true) {
+                Task { _ = await supervisor.sendMessage("yes \(item.code)") }
+              } label: {
+                Label(item.approveTitle, systemImage: "checkmark.circle.fill")
+                  .lineLimit(1)
+              }
+              WorkspaceActionButton(small: true) {
+                Task { _ = await supervisor.sendMessage("no \(item.code)") }
+              } label: {
+                Text(approvalItems.count == 1 ? "Cancel" : "Cancel \(item.code)")
+              }
+            }
+          }
         }
+        .padding(.top, 2)
       }
 
       let showInlineBudgetRecovery = !supervisor.usesCodexPlan && (
@@ -8491,6 +8548,22 @@ struct SupervisorWorkspaceView: View {
             }
           } label: {
             Label("Paste Image from Clipboard", systemImage: "doc.on.clipboard")
+              .frame(maxWidth: .infinity, alignment: .leading)
+              .padding(.horizontal, 10)
+              .padding(.vertical, 6)
+          }
+          .buttonStyle(.plain)
+
+          Divider()
+            .padding(.vertical, 2)
+
+          Button {
+            showAttachPopover = false
+            secretHandoffTargetKey = nil
+            secretHandoffEnvName = nil
+            showSecretHandoffSheet = true
+          } label: {
+            Label("Send Secret to Agent (Masked)…", systemImage: "key.fill")
               .frame(maxWidth: .infinity, alignment: .leading)
               .padding(.horizontal, 10)
               .padding(.vertical, 6)

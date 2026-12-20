@@ -48,6 +48,7 @@ export const PROGRESSIVE_CORE_TOOL_NAMES = new Set([
   "fleet_thread",
   "fleet_answer",
   "fleet_goals",
+  "present_decision_cards",
   "remember",
   "recall",
   "search_sessions",
