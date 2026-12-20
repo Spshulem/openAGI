@@ -87,15 +87,18 @@ test("normalizeDecisionCards sanitizes, clamps, drops invalid entries, and round
   assert.deepEqual(projected.decisionCards[0].after.points, ["6 knowledge-base questions", "Adds Guru, Slite, Glean, Notion"]);
 });
 
-test("present_decision_cards is registered, progressive-core advertised, and projected by extractTurnDecisionCards", async () => {
-  assert.equal(PROGRESSIVE_CORE_TOOL_NAMES.has("present_decision_cards"), true);
+test("fleet_screen decision_cards mode is progressive-core advertised and projected by extractTurnDecisionCards without adding a top-level tool", async () => {
+  assert.equal(PROGRESSIVE_CORE_TOOL_NAMES.has("fleet_screen"), true);
+  assert.equal(PROGRESSIVE_CORE_TOOL_NAMES.has("present_decision_cards"), false);
   const registry = new ToolRegistry();
   registerFleetTools(registry, {
     config: { mode: "auto", paseo: { enabled: true } },
     store: { openQuestions: () => [], preferences: () => ({}) },
-    getState: () => ({ questions: [], snapshot: { threads: [] }, preferences: {} })
+    getState: () => ({ questions: [], snapshot: { threads: [] }, preferences: {} }),
+    screenThread: async () => ({})
   });
-  const inv = await registry.invoke("present_decision_cards", {
+  const inv = await registry.invoke("fleet_screen", {
+    mode: "decision_cards",
     cards: [{
       id: "card-1",
       title: "Approve Sales v2.1 recut",
@@ -106,9 +109,10 @@ test("present_decision_cards is registered, progressive-core advertised, and pro
     }]
   });
   assert.equal(inv.ok, true);
+  assert.equal(inv.result.mode, "decision_cards");
   assert.equal(inv.result.count, 1);
 
-  const extracted = extractTurnDecisionCards([{ name: "present_decision_cards", result: inv }]);
+  const extracted = extractTurnDecisionCards([{ name: "fleet_screen", result: inv }]);
   assert.equal(extracted.length, 1);
   assert.equal(extracted[0].id, "card-1");
   assert.equal(extracted[0].options[0].reply, "yes 97");
