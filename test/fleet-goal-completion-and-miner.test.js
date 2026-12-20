@@ -4,6 +4,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import {
+  DEFAULT_MAX_GOAL_CONTINUATIONS,
   GoalContractStore,
   deriveGoalContract,
   evaluateGoalCompletion,
@@ -170,11 +171,10 @@ test("GoalContract tracks training/benchmark milestones: continues open E0/E3 mi
   assert.match(verdictB.blockedReason, /missing consequence data/i);
 
   // Case C: Continuation cap escalates cleanly instead of looping forever.
-  store.recordContinuation(threadOpen.key, { nextStage: "train_and_eval" });
-  store.recordContinuation(threadOpen.key, { nextStage: "train_and_eval" });
+  for (let i = 0; i < DEFAULT_MAX_GOAL_CONTINUATIONS; i++) store.recordContinuation(threadOpen.key, { nextStage: "train_and_eval" });
   const cappedVerdict = evaluateGoalCompletion(store.get(threadOpen.key), threadOpen);
   assert.equal(cappedVerdict.verdict, "blocked_on_owner");
-  assert.match(cappedVerdict.blockedReason, /Paused after 2 goal continuations/);
+  assert.match(cappedVerdict.blockedReason, new RegExp(`Paused after ${DEFAULT_MAX_GOAL_CONTINUATIONS} goal continuations`));
 });
 
 test("GoalContract drives ship_and_qa end-to-end: fix -> CI -> owner merge -> deploy -> QA -> fix QA bugs -> QA clean -> global feature flag gate -> done", (t) => {
@@ -1522,9 +1522,8 @@ test("PR #459 Round 9 regressions: goal edit clears obsolete milestones, neutral
   renewSup.store.saveDiagnosis({ dailyDay: "2026-12-05", hourlyAt: new Date(now).toISOString() });
   renewSup.knownThreads.set(renewThread.key, renewThread);
   renewSup.goalContracts.syncThread(renewThread);
-  renewSup.goalContracts.recordContinuation(renewThread.key, { nextStage: "train_and_eval" });
-  renewSup.goalContracts.recordContinuation(renewThread.key, { nextStage: "train_and_eval" });
-  assert.equal(renewSup.goalContracts.get(renewThread.key).continuationCount, 2);
+  for (let i = 0; i < DEFAULT_MAX_GOAL_CONTINUATIONS; i++) renewSup.goalContracts.recordContinuation(renewThread.key, { nextStage: "train_and_eval" });
+  assert.equal(renewSup.goalContracts.get(renewThread.key).continuationCount, DEFAULT_MAX_GOAL_CONTINUATIONS);
 
   await renewSup.tick({ reason: "test" });
   const capCard = renewSup.store.openQuestions().find((q) => q.threadKey === renewThread.key && q.meta?.goalContractId === renewThread.key);
@@ -2557,8 +2556,7 @@ test("PR #459 Round 20 regressions: pending/in-progress milestones stay open, pr
   });
   // Exhaust round 0 cap -> first escalation question!
   capSup.goalContracts.syncThread(capThread, { activeGoal: capSup.activeWork.state.items[0] });
-  capSup.goalContracts.recordContinuation(capThread.key, { nextStage: "train_and_eval", at: clock });
-  capSup.goalContracts.recordContinuation(capThread.key, { nextStage: "train_and_eval", at: clock });
+  for (let i = 0; i < DEFAULT_MAX_GOAL_CONTINUATIONS; i++) capSup.goalContracts.recordContinuation(capThread.key, { nextStage: "train_and_eval", at: clock });
   await capSup.tick({ reason: "round0-cap" });
   const q1 = capSup.store.openQuestions().find((q) => q.threadKey === capThread.key && String(q.dedupeKey ?? "").startsWith("goal-gate:"));
   assert.ok(q1, "first exhausted round should surface an open goal-gate question");
@@ -2570,8 +2568,7 @@ test("PR #459 Round 20 regressions: pending/in-progress milestones stay open, pr
 
   // Exhaust round 1 cap -> MUST surface a SECOND open question (not suppressed by answered q1)!
   clock += 60 * 60_000;
-  capSup.goalContracts.recordContinuation(capThread.key, { nextStage: "train_and_eval", at: clock });
-  capSup.goalContracts.recordContinuation(capThread.key, { nextStage: "train_and_eval", at: clock });
+  for (let i = 0; i < DEFAULT_MAX_GOAL_CONTINUATIONS; i++) capSup.goalContracts.recordContinuation(capThread.key, { nextStage: "train_and_eval", at: clock });
   await capSup.tick({ reason: "round1-cap" });
   const q2 = capSup.store.openQuestions().find((q) => q.threadKey === capThread.key && String(q.dedupeKey ?? "").startsWith("goal-gate:"));
   assert.ok(q2, "second exhausted round after owner resume must surface a new open question");
@@ -4720,13 +4717,12 @@ test("PR #459 Round 47 regressions: negated prod QA rejected, generic unblock bu
     lastAgentFull: "Deployed to staging. QA passed cleanly on staging.\n- **Documentation:** pending."
   };
   gcStore.syncThread(docThread, { pr: prMerged });
-  gcStore.recordContinuation(docThread.key, { nextStage: "remaining_milestones" });
-  gcStore.recordContinuation(docThread.key, { nextStage: "remaining_milestones" });
-  assert.equal(gcStore.get(docThread.key).continuationCount, 2);
+  for (let i = 0; i < DEFAULT_MAX_GOAL_CONTINUATIONS; i++) gcStore.recordContinuation(docThread.key, { nextStage: "remaining_milestones" });
+  assert.equal(gcStore.get(docThread.key).continuationCount, DEFAULT_MAX_GOAL_CONTINUATIONS);
   assert.equal(evaluateGoalCompletion(gcStore.get(docThread.key), docThread, { pr: prMerged }).verdict, "blocked_on_owner");
-  // Next scan: PR becomes transiently unreadable (`pr: null`) -> continuationCount MUST stay 2!
+  // Next scan: PR becomes transiently unreadable (`pr: null`) -> continuationCount MUST stay at cap!
   const syncedUnreadable = gcStore.syncThread(docThread, { pr: null });
-  assert.equal(syncedUnreadable.continuationCount, 2, "transient pr: null must not reset exhausted continuationCount");
+  assert.equal(syncedUnreadable.continuationCount, DEFAULT_MAX_GOAL_CONTINUATIONS, "transient pr: null must not reset exhausted continuationCount");
   assert.equal(
     evaluateGoalCompletion(syncedUnreadable, docThread, { pr: null, prUnreadable: true }).verdict,
     "blocked_on_owner",
@@ -5372,11 +5368,10 @@ test("PR #459 Round 60 regressions: bullet verification failures persist as open
   gcStore.syncThread(repThreadOld, { activeGoal: { goal: "Old goal", doneCriteria: "Old done" }, pr: prMerged });
   const replacedGoal = { goal: "Deploy to staging, QA, and finish documentation.", doneCriteria: "Docs done", goalUpdatedAt: "2026-12-05T10:10:00.000Z" };
   gcStore.syncThread(repThread, { activeGoal: replacedGoal, pr: prMerged });
-  gcStore.recordContinuation(repThread.key, { nextStage: "remaining_milestones" });
-  gcStore.recordContinuation(repThread.key, { nextStage: "remaining_milestones" });
-  assert.equal(gcStore.get(repThread.key).continuationCount, 2);
+  for (let i = 0; i < DEFAULT_MAX_GOAL_CONTINUATIONS; i++) gcStore.recordContinuation(repThread.key, { nextStage: "remaining_milestones" });
+  assert.equal(gcStore.get(repThread.key).continuationCount, DEFAULT_MAX_GOAL_CONTINUATIONS);
   const afterUnreadable = gcStore.syncThread(repThread, { activeGoal: replacedGoal, pr: null });
-  assert.equal(afterUnreadable.continuationCount, 2, "unchanged replaced goal must preserve continuationCount across transient pr: null scan");
+  assert.equal(afterUnreadable.continuationCount, DEFAULT_MAX_GOAL_CONTINUATIONS, "unchanged replaced goal must preserve continuationCount across transient pr: null scan");
   assert.equal(evaluateGoalCompletion(afterUnreadable, repThread, { pr: null, prUnreadable: true }).verdict, "blocked_on_owner");
 
   // 3. FleetSupervisor.minePrecedentHistory() honors config.paths.codexHome & claudeHome overrides!

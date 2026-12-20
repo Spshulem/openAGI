@@ -4887,12 +4887,7 @@ function makeContinuationOrEscalate(contract, { currentStage, nextStage, openMil
         blockingRedLine = { blocked: true, id: "prod_deploy_or_release", label: "Production deployment requires explicit production approval" };
         break;
       }
-      const isStagingOnlyDeploy = !flags?.prodDeploy
-        && !hasAnyAffirmativeMilestoneMatch(msText, PROD_DEPLOY_MILESTONE_RE, WORKFLOW_PROHIBITED_PREFIX_RE)
-        && /\b(?:staging|preview|testing|test\s+env|qa\s+env)\b/i.test(msText);
-      if ((flags?.deploy || hasAnyAffirmativeMilestoneMatch(msText, DEPLOY_MILESTONE_RE, WORKFLOW_PROHIBITED_PREFIX_RE))
-          && !contract.deployAuthorized
-          && !isStagingOnlyDeploy) {
+      if ((flags?.deploy || hasAnyAffirmativeMilestoneMatch(msText, DEPLOY_MILESTONE_RE, WORKFLOW_PROHIBITED_PREFIX_RE)) && !contract.deployAuthorized) {
         blockingRedLine = { blocked: true, id: "deploy_approval", label: "Deployment requires owner approval" };
         break;
       }
