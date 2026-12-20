@@ -1,4 +1,5 @@
 import { isOwnerPrincipal } from "./owner-authority.js";
+import { resolveApprovalTtlMs } from "./tool-registry.js";
 
 const VERIFIED_APPROVAL_ACTORS = new WeakSet();
 
@@ -167,7 +168,7 @@ function reraiseStaleApproval(runtime, action, reason, ownerIntent = null) {
       summary: action.summary,
       reason: `Asked again: ${String(reason ?? "").slice(0, 200)}`,
       dedupeKey: action.dedupeKey,
-      ttlMs: tool?.approvalTtlMs ?? null,
+      ttlMs: resolveApprovalTtlMs(tool, action.args),
       mode: action.mode ?? "queue",
       announce: action.mode !== "chat",
       ...(ownerIntent ? { ownerIntent } : {})

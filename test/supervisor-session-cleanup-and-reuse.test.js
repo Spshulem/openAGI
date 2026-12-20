@@ -1742,3 +1742,60 @@ test("Codex #449 Round 8 fix: live hydration clears resolved pendingPermission a
   assert.equal(sup.knownThreads.get(resolvedKey)?.meta?.pendingCard, undefined);
   assert.equal(sup.knownThreads.get(resolvedKey)?.meta?.blockedOnOwner, false);
 });
+
+test("dispatchManagerGoal rejects a cross-project titled thread (AI SEO) when dispatching an openAGI bug", async (t) => {
+  const dir = tmpDir();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const nowMs = Date.now();
+  const aiSeoKey = "paseo:srv_1.aiseo_chat";
+  const sup = makeMockSupervisor(dir, {
+    threads: [
+      {
+        key: aiSeoKey,
+        kind: "paseo",
+        id: "aiseo_chat",
+        workspace: "openAGI",
+        repo: "Spshulem/openAGI",
+        title: "Execute the approved AI SEO measurement follow-up and report back",
+        agentStatus: "idle",
+        state: "idle-no-pr",
+        lastActivityAt: new Date(nowMs - 10 * 60_000).toISOString(),
+        lastAgentText: "Supervisor blank screen chat view report follow-up",
+        meta: { serverId: "srv_1", paseoCwd: "/home/dev/openAGI" }
+      },
+      {
+        key: "paseo:srv_1.aiseo_proj_seed",
+        kind: "paseo",
+        id: "aiseo_proj_seed",
+        workspace: "AI-SEO",
+        repo: "buildbetter-app/ai-seo",
+        title: "AI-SEO weekly tracker",
+        agentStatus: "idle",
+        state: "idle-no-pr",
+        lastActivityAt: new Date(nowMs - 20 * 60_000).toISOString(),
+        meta: { serverId: "srv_1", paseoCwd: "/home/dev/ai-seo" }
+      }
+    ]
+  });
+  const fakeHost = {
+    agents: {
+      list: async () => ({ entries: [] }),
+      ref: () => ({ timeline: async () => ({ entries: [] }) })
+    }
+  };
+  const factory = () => ({
+    connect: async () => {},
+    close: async () => {},
+    hosts: { list: async () => ({ self: { serverId: "srv_1" }, hosts: [] }), client: () => fakeHost },
+    ...fakeHost
+  });
+
+  const preview = await dispatchManagerGoal(sup, {
+    project: "openAGI",
+    goal: "Bug in the OpenAGI Mac app Supervisor chat view showing a blank black screen on open",
+    mode: "preview",
+    factory
+  });
+  assert.notEqual(preview.matchedSession?.key, aiSeoKey);
+  assert.equal(preview.status, "suggest_new");
+});

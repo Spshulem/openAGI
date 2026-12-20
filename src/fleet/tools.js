@@ -722,6 +722,14 @@ export function registerFleetTools(registry, supervisor, options = {}) {
     },
     prepareApprovalArgs: (args) => fleetCardTarget(supervisor, args),
     approvalTtlMs: 10 * 60_000,
+    approvalTtlForArgs: (args) => {
+      const op = String(args?.op ?? "").trim().toLowerCase();
+      const label = String(args?.actionLabel ?? "");
+      if (["merge", "merge_and_deploy", "ship"].includes(op) || /\b(?:merge|deploy|publish|release)\b/i.test(label)) {
+        return 10 * 60_000;
+      }
+      return CHAT_APPROVAL_TTL_MS;
+    },
     approvalDedupeKey: (args, context) => `fleet-card:${digest([context?.sessionId ?? null, args.cardId, args.op, args.value ?? null])}`,
     summarize: (args) => `${args.actionLabel} on "${args.headline}" (${args.cardId})`,
     handler: async (args, context) => {
@@ -1030,6 +1038,7 @@ export function registerFleetTools(registry, supervisor, options = {}) {
     },
     prepareApprovalArgs: (args) => fleetBatchCardsTarget(supervisor, args),
     approvalTtlMs: 10 * 60_000,
+    approvalTtlForArgs: (args) => (["defer", "dismiss", "veto"].includes(String(args?.op ?? "").trim().toLowerCase()) ? CHAT_APPROVAL_TTL_MS : 10 * 60_000),
     approvalDedupeKey: (args, context) => `fleet-batch:${digest([context?.sessionId ?? null, args.op, args.pinnedTargets ?? args.cardIds ?? null, args.value ?? null])}`,
     summarize: (args) => args.summaryLabel,
     handler: async (args, context) => {

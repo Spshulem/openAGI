@@ -6,7 +6,7 @@ import path from "node:path";
 
 import { buildDecisionView } from "../src/fleet/decision-view.js";
 import { appendSharedThreadMessages, normalizeDecisionCards, sharedThreadHistory } from "../src/shared-conversations.js";
-import { PROGRESSIVE_CORE_TOOL_NAMES, ToolRegistry } from "../src/tool-registry.js";
+import { PROGRESSIVE_CORE_TOOL_NAMES, ToolRegistry, resolveApprovalTtlMs } from "../src/tool-registry.js";
 import { captureWebsiteScreenshotBuffer, registerFleetTools } from "../src/fleet/tools.js";
 import { createFleetRoute } from "../src/fleet/routes.js";
 import { RemoteFleetSupervisor, isFleetCapabilityRequest } from "../src/fleet/remote.js";
@@ -308,4 +308,77 @@ test("POST /fleet/api/screen/website delegates to supervisor.captureWebsiteScree
   assert.equal(res.body.height, 900);
   assert.equal(res.body.base64, relayPng.toString("base64"));
   assert.deepEqual(relayCalls, [{ url: "https://buildbetter.ai/", dims: { width: 1440, height: 900 } }]);
+});
+
+test("extractTurnDecisionCards auto-synthesizes one-click approval cards and skips codes already covered", () => {
+  const cards = extractTurnDecisionCards([
+    {
+      name: "fleet_act_card",
+      result: {
+        ok: true,
+        result: {
+          status: "awaiting_owner_confirmation",
+          code: "61",
+          summary: "Approve Sales v2.1 recut on card fq_02d7",
+          say: "Say 'yes 61' to drop BoB and re-record narration."
+        }
+      }
+    },
+    {
+      name: "fleet_send_message",
+      result: {
+        ok: true,
+        result: {
+          status: "awaiting_confirmation",
+          code: "72",
+          summary: "Send weekly changelog video scoping prompt",
+          message: "Queued for owner approval (code 72)."
+        }
+      }
+    },
+    {
+      name: "fleet_screen",
+      result: {
+        ok: true,
+        result: {
+          mode: "decision_cards",
+          cards: [{
+            id: "explicit-72",
+            title: "Weekly changelog video scoping",
+            kind: "approval",
+            options: [{ label: "Send scoping", reply: "yes 72", style: "primary" }]
+          }]
+        }
+      }
+    }
+  ]);
+  assert.equal(cards.length, 2);
+  assert.equal(cards[0].id, "explicit-72");
+  assert.equal(cards[1].id, "approval-61");
+  assert.equal(cards[1].kind, "approval");
+  assert.deepEqual(cards[1].options.map((o) => o.reply), ["yes 61", "no 61"]);
+});
+
+test("fleet_act_card and fleet_batch_cards keep 10m static TTL while using 2h TTL for non-merge/non-deploy ops", () => {
+  const registry = new ToolRegistry();
+  registerFleetTools(registry, {
+    config: { mode: "auto", paseo: { enabled: true } },
+    store: { openQuestions: () => [], preferences: () => ({}) },
+    getState: () => ({ questions: [], snapshot: { threads: [] }, preferences: {} }),
+    actCard: async () => ({ ok: true }),
+    batchActCards: async () => ({ ok: true })
+  });
+  const actCard = registry.get("fleet_act_card");
+  const batchCards = registry.get("fleet_batch_cards");
+  const TWO_HOURS = 2 * 60 * 60_000;
+  const TEN_MINUTES = 10 * 60_000;
+
+  assert.equal(actCard.approvalTtlMs, TEN_MINUTES);
+  assert.equal(batchCards.approvalTtlMs, TEN_MINUTES);
+  assert.equal(resolveApprovalTtlMs(actCard, { op: "primary", actionLabel: "drop BoB; re-record all" }), TWO_HOURS);
+  assert.equal(resolveApprovalTtlMs(actCard, { op: "answer", actionLabel: "Answer" }), TWO_HOURS);
+  assert.equal(resolveApprovalTtlMs(actCard, { op: "merge", actionLabel: "Merge PR #366" }), TEN_MINUTES);
+  assert.equal(resolveApprovalTtlMs(actCard, { op: "primary", actionLabel: "Merge PR #366" }), TEN_MINUTES);
+  assert.equal(resolveApprovalTtlMs(batchCards, { op: "dismiss" }), TWO_HOURS);
+  assert.equal(resolveApprovalTtlMs(batchCards, { op: "merge" }), TEN_MINUTES);
 });

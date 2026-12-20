@@ -1964,6 +1964,56 @@ export async function dispatchManagerGoal(
     entry.decisionProb = null;
   }
 
+  // Cross-project title guard: never let a thread explicitly named after another
+  // project (e.g. "Execute the approved AI SEO measurement follow-up...") win
+  // when dispatching a goal for a different project (e.g. "openAGI") unless the
+  // goal itself names that other project or matches an exact PR number.
+  const GENERIC_PROJECT_LABELS = new Set(["general", "other", "misc", "default", "work"]);
+  const targetNameLow = String(targetProject.name ?? "").trim().toLowerCase();
+  const targetIdLow = String(targetProject.id ?? "").trim().toLowerCase();
+  const otherProjectLabels = [];
+  const seenOtherLabels = new Set();
+  const considerOtherLabel = (raw) => {
+    const clean = String(raw ?? "").trim().toLowerCase();
+    if (clean.length < 4 || GENERIC_PROJECT_LABELS.has(clean)) return;
+    if (clean === targetNameLow || clean === targetIdLow) return;
+    if (targetNameLow.includes(clean) || targetIdLow.includes(clean)) return;
+    if (seenOtherLabels.has(clean)) return;
+    seenOtherLabels.add(clean);
+    otherProjectLabels.push(clean);
+  };
+  for (const p of Array.isArray(hierarchy.projects) ? hierarchy.projects : []) {
+    if (!p || p.id === targetProject.id) continue;
+    considerOtherLabel(p.name);
+    considerOtherLabel(p.id);
+  }
+  for (const thSource of [
+    supervisor?.getState?.()?.snapshot?.threads,
+    supervisor?.lastThreads?.values?.(),
+    supervisor?.knownThreads?.values?.()
+  ]) {
+    if (!thSource) continue;
+    for (const th of thSource) {
+      considerOtherLabel(th?.project);
+      considerOtherLabel(th?.workspace);
+    }
+  }
+  const matchesProjectLabel = (text, label) => {
+    if (!text || !label) return false;
+    const escaped = label.replace(/[.*+?^${}()|[\]\\]/g, "\\$&").replace(/[-\s]+/g, "[-\\s]+");
+    return new RegExp(`(?<![a-z0-9])${escaped}(?![a-z0-9])`, "i").test(String(text));
+  };
+  const hasCrossProjectTitleMismatch = (title) => {
+    const cleanTitle = String(title ?? "");
+    if (!cleanTitle) return false;
+    for (const label of otherProjectLabels) {
+      if (matchesProjectLabel(cleanTitle, label) && !matchesProjectLabel(cleanGoal, label)) {
+        return true;
+      }
+    }
+    return false;
+  };
+
   // Check if a permission-blocked (`waiting`) session is the clear owner of this
   // PR/topic so we surface it instead of spawning a duplicate clone.
   let matchedWaitingOwner = null;
@@ -1975,6 +2025,7 @@ export async function dispatchManagerGoal(
         ...(ws.prRefs ?? []).map((r) => String(r).split("#")[1]).filter(Boolean)
       ]);
       const wsPrHit = goalPrNumbers.size > 0 && [...goalPrNumbers].some((n) => wsPrNums.has(n));
+      if (!wsPrHit && hasCrossProjectTitleMismatch(ws.title)) continue;
       const wsLex = lexicalSimilarity(cleanGoal, goalTerms, wsText, ws);
       const score = wsPrHit ? 0.9 : wsLex;
       if (score >= 0.48 && (!matchedWaitingOwner || score > matchedWaitingOwner.score)) {
@@ -2026,7 +2077,11 @@ export async function dispatchManagerGoal(
   }
   preRanked.sort((a, b) => b.finalScore - a.finalScore);
 
-  const best = preRanked[0] ?? null;
+  for (const entry of preRanked) {
+    entry.crossProjectTitleMismatch = (entry.prBoost ?? 0) < 0.85 && hasCrossProjectTitleMismatch(entry.session?.title);
+  }
+  const eligibleCandidates = preRanked.filter((entry) => !entry.crossProjectTitleMismatch);
+  const best = eligibleCandidates[0] ?? null;
   const strongExistingMatch = normalizedMode !== "force_new" && Boolean(best) && (
     (best.prBoost ?? 0) >= 0.85
     || (usedDecisionsModel
