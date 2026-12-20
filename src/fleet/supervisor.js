@@ -74,6 +74,7 @@ import { buildSessionLifecycleAudit } from "./session-lifecycle.js";
 import { auditOpenPrs } from "./pr-audit.js";
 import { deliverSecretToSession } from "./secret-handoff.js";
 import { DEFAULT_DECISIONS_MODEL, DEFAULT_DECISIONS_TIMEOUT_MS, DEFAULT_DECISIONS_URL, createDecisionsKeepAliveGate, evaluateQuestionsRelevanceWithDecisions } from "./decisions-gate.js";
+import { createOrganDecisionsGate } from "./organ-decisions-gate.js";
 import { buildFleetHierarchy, dispatchManagerGoal, syncThemesToPaseoLabels } from "./themes.js";
 import { buildCanonicalPortfolio, reconcileOrphanedDecisions } from "./portfolio.js";
 import { OwnerDirectiveStore, directiveFor, directiveReason, directiveTimestamp, parseOwnerDirectives } from "./owner-directives.js";
@@ -2185,16 +2186,54 @@ export class FleetSupervisor {
   }
 
   // Private pools use Responses; the public predicate service is separate.
+  // When the optional Executive Organ plugin is configured, it wraps or
+  // replaces the keep-alive gate cleanly with fail-open fallback.
   get decisionsGate() {
     if (this.deps.decisionsGate !== undefined) return this.deps.decisionsGate;
-    this._decisionsGate ??= createDecisionsKeepAliveGate({
-      config: this.config,
-      env: this.deps.env ?? { OPENAGI_MODEL_DENY: process.env.OPENAGI_MODEL_DENY },
-      fetchImpl: this.deps.decisionsFetch ?? this.deps.fetchImpl ?? globalThis.fetch,
-      now: () => this.now(),
-      meter: (record) => this.usage.model("decisions:keep-alive", record)
-    });
+    if (!this._decisionsGate) {
+      const fallbackGate = createDecisionsKeepAliveGate({
+        config: this.config,
+        env: this.deps.env ?? { OPENAGI_MODEL_DENY: process.env.OPENAGI_MODEL_DENY },
+        fetchImpl: this.deps.decisionsFetch ?? this.deps.fetchImpl ?? globalThis.fetch,
+        now: () => this.now(),
+        meter: (record) => this.usage.model("decisions:keep-alive", record)
+      });
+      const organMode = this.config.organ?.mode ?? "off";
+      if (organMode !== "off") {
+        const wrapped = createOrganDecisionsGate({
+          config: this.config,
+          env: this.deps.env ?? process.env,
+          fallbackGate,
+          fetchImpl: this.deps.organFetch ?? this.deps.decisionsFetch ?? this.deps.fetchImpl ?? globalThis.fetch,
+          now: () => this.now(),
+          meter: (record) => this.usage.model("decisions:organ", record)
+        });
+        this._decisionsGate = wrapped.organEnabled ? wrapped : fallbackGate;
+      } else {
+        this._decisionsGate = fallbackGate;
+      }
+    }
     return this._decisionsGate;
+  }
+
+  async organTelemetry({ includeRemote = false } = {}) {
+    const gate = this.decisionsGate;
+    if (typeof gate?.telemetry === "function") {
+      return await gate.telemetry({ includeRemote });
+    }
+    return {
+      ok: true,
+      enabled: false,
+      mode: this.config.organ?.mode ?? "off",
+      streamId: this.config.organ?.streamId ?? null,
+      host: null,
+      timeoutMs: this.config.organ?.timeoutMs ?? null,
+      circuitOpen: false,
+      fallbackEnabled: Boolean(gate?.enabled),
+      fallbackModel: gate?.model ?? null,
+      stats: null,
+      remote: null
+    };
   }
 
   // Per-source freshness (freshness.js) and the usage meter (usage-meter.js),
@@ -4807,7 +4846,14 @@ Command preview: ${card.command ?? "(not supplied)"}`,
         },
         decisions: {
           enabled: Boolean(this.decisionsGate?.enabled),
-          model: this.decisionsGate?.model ?? this.config.decisions?.model ?? null
+          model: this.decisionsGate?.model ?? this.config.decisions?.model ?? null,
+          ...(this.decisionsGate?.organEnabled ? {
+            organ: {
+              enabled: true,
+              mode: this.decisionsGate.mode,
+              streamId: this.decisionsGate.streamId
+            }
+          } : {})
         }
       }
     };
@@ -5417,6 +5463,9 @@ Command preview: ${card.command ?? "(not supplied)"}`,
     this.applyOverride(question, "dismiss");
     this.resolveOutreach(question, "dismiss", "dismissed");
     const dismissed = this.store.dismissQuestion(id);
+    if (dismissed && question.threadKey) {
+      this.decisionsGate?.recordOutcome?.(question.threadKey, "wait", { tResolvedMs: this.now() })?.catch?.(() => {});
+    }
     if (dismissed && question.kind === "work-blocker") {
       const item = this.activeWork.state.items.find(it => it.id === question.meta?.workId);
       if (item) {
@@ -6688,6 +6737,9 @@ Command preview: ${card.command ?? "(not supplied)"}`,
         }
       };
     }
+    if (ownerAnswered && question.threadKey) {
+      this.decisionsGate?.recordOutcome?.(question.threadKey, "ask-owner", { tResolvedMs: this.now() })?.catch?.(() => {});
+    }
     // "merge" on a PR's merge card is the card's Merge button, not an
     // answer: answering it would close the card with nothing merged. It is
     // refused here, visibly and logged; Merge on the card runs the live
@@ -7549,6 +7601,9 @@ Command preview: ${card.command ?? "(not supplied)"}`,
           detail: "Stale goal-gate question: the goal or PR no longer matches this approval; nothing was sent."
         }
       };
+    }
+    if (ownerAnswered && question.threadKey) {
+      this.decisionsGate?.recordOutcome?.(question.threadKey, "ask-owner", { tResolvedMs: this.now() })?.catch?.(() => {});
     }
     this.answering.add(id);
     this.ownerAnsweredAt.set(question.threadKey, this.now());
@@ -16453,6 +16508,7 @@ Command preview: ${card.command ?? "(not supplied)"}`,
       this.judgeCache.set(key, { verdict, at: started });
       const said = verdict.action === "send" ? { message: verdict.message } : verdict.action === "ask-owner" ? { message: verdict.question.title } : {};
       this.store.recordAction({ kind: "judge", threadKey: thread.key, playbook: decision.playbook, verdict: verdict.action, status: "done", reason: verdict.reason, ...said });
+      this.decisionsGate?.recordOutcome?.(thread.key, verdict.action, { tResolvedMs: started })?.catch?.(() => {});
       item.decision = this.applyJudgeVerdict(item, verdict);
     }));
     // Only calls that ran count: one the time cap cut off is no failure.

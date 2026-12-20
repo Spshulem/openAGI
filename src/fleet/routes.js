@@ -2533,6 +2533,14 @@ export function createFleetRoute({ supervisor, pendingActions, dataDir, actAnswe
         }
         return ok({ result, state: state() });
       }
+      if (parts.length === 1 && parts[0] === "organ") {
+        if (method !== "GET") return fail(405, "Use GET.");
+        if (typeof supervisor.organTelemetry !== "function") {
+          return ok({ ok: true, enabled: false, mode: "off", streamId: null, host: null, stats: null, remote: null });
+        }
+        const includeRemote = !["0", "false", "no"].includes(String(url.searchParams.get("remote") ?? "1").toLowerCase());
+        return ok(await supervisor.organTelemetry({ includeRemote }));
+      }
       if (parts.length === 3 && parts[0] === "actions" && parts[2] === "send") {
         if (method !== "POST") return fail(405, "Use POST.");
         if (!ID_PATTERN.test(parts[1])) return fail(400, "Bad action id.");
