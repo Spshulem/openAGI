@@ -298,10 +298,12 @@ struct InlineVisualGalleryView: View {
                 ForEach(displayChunks) { chunk in
                     switch chunk {
                     case let .pair(_, before, after):
-                        HStack(alignment: .top, spacing: 8) {
-                            visualCard(before, maxImageHeight: 190, showKindBadge: true)
-                            visualCard(after, maxImageHeight: 190, showKindBadge: true)
-                        }
+                        BeforeAfterComparisonView(
+                            before: before,
+                            after: after,
+                            maxHeight: 220,
+                            onTapItem: { lightboxItem = $0 }
+                        )
                     case let .single(item):
                         visualCard(item, maxImageHeight: 280, showKindBadge: item.normalizedKind != "screenshot")
                     case let .strip(_, stripItems):
@@ -415,6 +417,181 @@ struct InlineVisualGalleryView: View {
         }
         .buttonStyle(.plain)
         .accessibilityLabel(item.label ?? item.badgeText)
+    }
+}
+
+/// Interactive Before/After comparison view supporting both draggable wipe slider
+/// and side-by-side modes on iOS.
+struct BeforeAfterComparisonView: View {
+    let before: InlineVisualItem
+    let after: InlineVisualItem
+    var maxHeight: CGFloat = 220
+    let onTapItem: (InlineVisualItem) -> Void
+
+    enum DisplayMode: String, CaseIterable, Identifiable {
+        case slider = "Slider"
+        case sideBySide = "Side-by-Side"
+        var id: String { rawValue }
+    }
+
+    @State private var mode: DisplayMode = .slider
+    @State private var splitFraction: CGFloat = 0.5
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 8) {
+                Text("Before → After")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(Theme.muted)
+                Spacer(minLength: 0)
+                Picker("Comparison mode", selection: $mode) {
+                    ForEach(DisplayMode.allCases) { item in
+                        Text(item.rawValue).tag(item)
+                    }
+                }
+                .pickerStyle(.segmented)
+                .labelsHidden()
+                .frame(width: 170)
+            }
+
+            if mode == .sideBySide {
+                HStack(alignment: .top, spacing: 8) {
+                    pairTile(before, label: before.label ?? "Before", isAfter: false)
+                    pairTile(after, label: after.label ?? "After", isAfter: true)
+                }
+            } else {
+                GeometryReader { geo in
+                    let w = max(1, geo.size.width)
+                    let h = maxHeight
+                    let splitX = w * min(0.95, max(0.05, splitFraction))
+
+                    ZStack(alignment: .leading) {
+                        AuthenticatedHubImage(
+                            rawURL: after.url,
+                            contentMode: .fit,
+                            showExternalFallbackLink: false,
+                            placeholderMinHeight: h
+                        )
+                        .frame(width: w, height: h)
+                        .background(Theme.surfaceFill)
+
+                        AuthenticatedHubImage(
+                            rawURL: before.url,
+                            contentMode: .fit,
+                            showExternalFallbackLink: false,
+                            placeholderMinHeight: h
+                        )
+                        .frame(width: w, height: h)
+                        .background(Theme.surfaceFill)
+                        .mask(
+                            HStack(spacing: 0) {
+                                Rectangle().frame(width: splitX)
+                                Spacer(minLength: 0)
+                            }
+                        )
+
+                        Rectangle()
+                            .fill(Color.white.opacity(0.95))
+                            .frame(width: 2, height: h)
+                            .shadow(color: .black.opacity(0.45), radius: 2)
+                            .offset(x: splitX - 1)
+
+                        ZStack {
+                            Circle()
+                                .fill(Color.black.opacity(0.75))
+                                .frame(width: 30, height: 30)
+                                .overlay(Circle().stroke(Color.white.opacity(0.9), lineWidth: 1.5))
+                            Image(systemName: "chevron.left.chevron.right")
+                                .font(.caption2.weight(.bold))
+                                .foregroundStyle(.white)
+                        }
+                        .offset(x: splitX - 15)
+
+                        VStack {
+                            HStack {
+                                Text("BEFORE")
+                                    .font(.caption2.weight(.bold))
+                                    .foregroundStyle(.white)
+                                    .padding(.horizontal, 7)
+                                    .padding(.vertical, 3)
+                                    .background(Color.black.opacity(0.72), in: Capsule())
+                                    .onTapGesture { onTapItem(before) }
+                                Spacer()
+                                Text("AFTER")
+                                    .font(.caption2.weight(.bold))
+                                    .foregroundStyle(.white)
+                                    .padding(.horizontal, 7)
+                                    .padding(.vertical, 3)
+                                    .background(Theme.live, in: Capsule())
+                                    .onTapGesture { onTapItem(after) }
+                            }
+                            .padding(8)
+                            Spacer()
+                        }
+                    }
+                    .frame(width: w, height: h)
+                    .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 10, style: .continuous)
+                            .strokeBorder(Theme.edge, lineWidth: 1)
+                    )
+                    .contentShape(Rectangle())
+                    .gesture(
+                        DragGesture(minimumDistance: 6)
+                            .onChanged { value in
+                                splitFraction = min(0.95, max(0.05, value.location.x / w))
+                            }
+                    )
+                }
+                .frame(height: maxHeight)
+                .accessibilityIdentifier("before-after-slider")
+            }
+        }
+    }
+
+    private func pairTile(_ item: InlineVisualItem, label: String, isAfter: Bool) -> some View {
+        Button {
+            onTapItem(item)
+        } label: {
+            VStack(alignment: .leading, spacing: 0) {
+                ZStack(alignment: .topLeading) {
+                    AuthenticatedHubImage(
+                        rawURL: item.url,
+                        contentMode: .fit,
+                        showExternalFallbackLink: false,
+                        placeholderMinHeight: min(130, maxHeight)
+                    )
+                    .frame(maxWidth: .infinity, maxHeight: min(190, maxHeight))
+                    .background(Theme.surfaceFill)
+                    .clipped()
+
+                    Text(isAfter ? "AFTER" : "BEFORE")
+                        .font(.caption2.weight(.bold))
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 3)
+                        .background(isAfter ? Theme.live : Color.black.opacity(0.72), in: Capsule())
+                        .padding(7)
+                }
+
+                Text(label)
+                    .font(.caption)
+                    .foregroundStyle(Theme.muted)
+                    .lineLimit(2)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 6)
+                    .background(Theme.surface)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .strokeBorder(Theme.edge, lineWidth: 1)
+            )
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(label)
     }
 }
 

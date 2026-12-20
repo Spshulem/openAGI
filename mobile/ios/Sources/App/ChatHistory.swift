@@ -44,6 +44,8 @@ struct ChatMessage: Identifiable, Equatable, Sendable {
     var dispatchedAgents: [DispatchedAgentRef]? = nil
     // Inline visual media attached to this assistant reply.
     var media: [InlineVisualItem]? = nil
+    // Structured inline decision cards attached to this assistant reply.
+    var decisionCards: [DecisionCardItem]? = nil
     // Turn recovery (mobile/PROTOCOL.md §3.1). The client's id for the turn,
     // on the user line and on the reply placeholder.
     var requestID: String?
@@ -74,7 +76,7 @@ struct ChatMessage: Identifiable, Equatable, Sendable {
     init(id: UUID = UUID(), role: Role, text: String, isStreaming: Bool = false, isFailed: Bool = false,
          errorCode: String? = nil, timestamp: Date = Date(), serverID: String? = nil, sourceNodeId: String? = nil,
          sourceName: String? = nil, attachments: [ChatAttachment] = [], dispatchedAgents: [DispatchedAgentRef]? = nil,
-         media: [InlineVisualItem]? = nil) {
+         media: [InlineVisualItem]? = nil, decisionCards: [DecisionCardItem]? = nil) {
         self.id = id
         self.role = role
         self.text = text
@@ -88,6 +90,7 @@ struct ChatMessage: Identifiable, Equatable, Sendable {
         self.attachments = attachments
         self.dispatchedAgents = dispatchedAgents
         self.media = media
+        self.decisionCards = decisionCards
     }
 }
 
@@ -138,7 +141,8 @@ enum ChatHistoryCodec {
             receiptCheck: message.receiptCheck ? true : nil,
             tools: savedTools(message),
             dispatchedAgents: (message.dispatchedAgents?.isEmpty == false) ? message.dispatchedAgents : nil,
-            media: (message.media?.isEmpty == false) ? message.media : nil
+            media: (message.media?.isEmpty == false) ? message.media : nil,
+            decisionCards: (message.decisionCards?.isEmpty == false) ? message.decisionCards : nil
         )
     }
 
@@ -168,6 +172,7 @@ enum ChatHistoryCodec {
         message.tools = (entry.tools ?? []).map { ChatToolStep(name: $0.name, ok: $0.ok, approval: $0.approval == true) }
         message.dispatchedAgents = (entry.dispatchedAgents?.isEmpty == false) ? entry.dispatchedAgents : nil
         message.media = (entry.media?.isEmpty == false) ? entry.media : nil
+        message.decisionCards = (entry.decisionCards?.isEmpty == false) ? entry.decisionCards : nil
         if entry.deliveryUnknown == true, entry.requestID != nil {
             message.deliveryUnknown = true
             message.isFailed = false
@@ -239,7 +244,8 @@ enum ChatHistoryMerge {
                                             sourceNodeId: item.sourceNodeId, sourceName: item.sourceName,
                                             attachments: item.attachments ?? [],
                                             dispatchedAgents: item.dispatchedAgents,
-                                            media: item.media)
+                                            media: item.media,
+                                            decisionCards: item.decisionCards)
                 result[index].threadRootId = item.threadRootId
                 result[index].requestID = item.requestId
                 result[index].tools = ChatToolStep.from(item.tools)
@@ -256,7 +262,8 @@ enum ChatHistoryMerge {
                                     serverID: item.id, sourceNodeId: item.sourceNodeId, sourceName: item.sourceName,
                                     attachments: item.attachments ?? [],
                                     dispatchedAgents: item.dispatchedAgents,
-                                    media: item.media)
+                                    media: item.media,
+                                    decisionCards: item.decisionCards)
             older.threadRootId = item.threadRootId
             older.requestID = item.requestId
             older.tools = ChatToolStep.from(item.tools)
@@ -329,7 +336,8 @@ enum ChatHistoryMerge {
                     local.first(where: { $0.id == uuidForServerID[item.id] })?.attachments.first(where: { $0.id == preview.id && $0.data != nil }) ?? preview
                 },
                 dispatchedAgents: item.dispatchedAgents,
-                media: item.media
+                media: item.media,
+                decisionCards: item.decisionCards
             )
             message.threadRootId = item.threadRootId
             message.requestID = item.requestId

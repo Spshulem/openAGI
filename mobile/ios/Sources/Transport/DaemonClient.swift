@@ -1167,6 +1167,72 @@ public actor DaemonClient {
                 .internationalRoamingOff, .dataNotAllowed, .secureConnectionFailed].contains(url.code)
     }
 
+    public struct SecretDeliveryResult: Sendable, Equatable {
+        public let ok: Bool
+        public let detail: String
+        public let mode: String?
+
+        public init(ok: Bool, detail: String, mode: String? = nil) {
+            self.ok = ok
+            self.detail = detail
+            self.mode = mode
+        }
+    }
+
+    /// Delivers a secret out-of-band to a Paseo coding session via
+    /// `POST /fleet/api/secrets/deliver` without placing the raw value in chat text.
+    /// Never echoes the raw secret value in error strings.
+    public func deliverSecretOutOfBand(
+        key: String,
+        envName: String,
+        value: String,
+        instruction: String? = nil,
+        queue: Bool = true,
+        cleanupAfterUse: Bool = true
+    ) async -> SecretDeliveryResult {
+        let cleanKey = key.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanEnv = envName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanKey.isEmpty, !cleanEnv.isEmpty, !value.isEmpty else {
+            return SecretDeliveryResult(
+                ok: false,
+                detail: "Target session, env variable name, and secret value are required."
+            )
+        }
+
+        var payload: [String: Any] = [
+            "key": cleanKey,
+            "envName": cleanEnv,
+            "value": value,
+            "queue": queue,
+            "cleanupAfterUse": cleanupAfterUse,
+            "allowPlaintextFallback": false,
+            "confirmed": true
+        ]
+        if let instruction, !instruction.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            payload["instruction"] = instruction.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+
+        do {
+            var request = try authorizedRequest(path: "/fleet/api/secrets/deliver", method: "POST")
+            request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            request.httpBody = try JSONSerialization.data(withJSONObject: payload)
+            request.timeoutInterval = 30
+            let (data, _) = try await perform(request)
+            if let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+               let res = root["result"] as? [String: Any] {
+                let ok = (res["ok"] as? Bool) ?? false
+                let mode = res["mode"] as? String
+                let rawDetail = (res["detail"] as? String) ?? (ok ? "Delivered out-of-band." : "Secret delivery failed.")
+                let safeDetail = rawDetail.replacingOccurrences(of: value, with: "[redacted]")
+                return SecretDeliveryResult(ok: ok, detail: safeDetail, mode: mode)
+            }
+            return SecretDeliveryResult(ok: true, detail: "Delivered out-of-band.", mode: "out_of_band_env_file")
+        } catch {
+            let safeError = error.localizedDescription.replacingOccurrences(of: value, with: "[redacted]")
+            return SecretDeliveryResult(ok: false, detail: safeError)
+        }
+    }
+
     /// `GET /fleet/api/catch-up`: verified outcomes, what the Supervisor did,
     /// and decisions new or changed since the owner last looked.
     public func fleetCatchUp() async throws -> SupervisorCatchUp {
