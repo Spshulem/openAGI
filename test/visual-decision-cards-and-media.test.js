@@ -6,7 +6,7 @@ import path from "node:path";
 
 import { buildDecisionView } from "../src/fleet/decision-view.js";
 import { appendSharedThreadMessages, normalizeDecisionCards, sharedThreadHistory } from "../src/shared-conversations.js";
-import { PROGRESSIVE_CORE_TOOL_NAMES, ToolRegistry } from "../src/tool-registry.js";
+import { PROGRESSIVE_CORE_TOOL_NAMES, ToolRegistry, resolveApprovalTtlMs } from "../src/tool-registry.js";
 import { captureWebsiteScreenshotBuffer, registerFleetTools } from "../src/fleet/tools.js";
 import { createFleetRoute } from "../src/fleet/routes.js";
 import { RemoteFleetSupervisor, isFleetCapabilityRequest } from "../src/fleet/remote.js";
@@ -359,7 +359,7 @@ test("extractTurnDecisionCards auto-synthesizes one-click approval cards and ski
   assert.deepEqual(cards[1].options.map((o) => o.reply), ["yes 61", "no 61"]);
 });
 
-test("fleet_act_card and fleet_batch_cards use the 2-hour CHAT_APPROVAL_TTL_MS", () => {
+test("fleet_act_card and fleet_batch_cards keep 10m static TTL while using 2h TTL for non-merge/non-deploy ops", () => {
   const registry = new ToolRegistry();
   registerFleetTools(registry, {
     config: { mode: "auto", paseo: { enabled: true } },
@@ -368,6 +368,17 @@ test("fleet_act_card and fleet_batch_cards use the 2-hour CHAT_APPROVAL_TTL_MS",
     actCard: async () => ({ ok: true }),
     batchActCards: async () => ({ ok: true })
   });
-  assert.equal(registry.get("fleet_act_card").approvalTtlMs, 2 * 60 * 60_000);
-  assert.equal(registry.get("fleet_batch_cards").approvalTtlMs, 2 * 60 * 60_000);
+  const actCard = registry.get("fleet_act_card");
+  const batchCards = registry.get("fleet_batch_cards");
+  const TWO_HOURS = 2 * 60 * 60_000;
+  const TEN_MINUTES = 10 * 60_000;
+
+  assert.equal(actCard.approvalTtlMs, TEN_MINUTES);
+  assert.equal(batchCards.approvalTtlMs, TEN_MINUTES);
+  assert.equal(resolveApprovalTtlMs(actCard, { op: "primary", actionLabel: "drop BoB; re-record all" }), TWO_HOURS);
+  assert.equal(resolveApprovalTtlMs(actCard, { op: "answer", actionLabel: "Answer" }), TWO_HOURS);
+  assert.equal(resolveApprovalTtlMs(actCard, { op: "merge", actionLabel: "Merge PR #366" }), TEN_MINUTES);
+  assert.equal(resolveApprovalTtlMs(actCard, { op: "primary", actionLabel: "Merge PR #366" }), TEN_MINUTES);
+  assert.equal(resolveApprovalTtlMs(batchCards, { op: "dismiss" }), TWO_HOURS);
+  assert.equal(resolveApprovalTtlMs(batchCards, { op: "merge" }), TEN_MINUTES);
 });

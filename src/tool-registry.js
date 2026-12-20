@@ -64,6 +64,16 @@ export const PROGRESSIVE_CORE_TOOL_NAMES = new Set([
 
 const sortByName = (tools) => [...tools].sort((a, b) => String(a.name).localeCompare(String(b.name), "en"));
 
+export function resolveApprovalTtlMs(tool, args) {
+  if (typeof tool?.approvalTtlForArgs === "function") {
+    try {
+      const dynamic = Number(tool.approvalTtlForArgs(args));
+      if (Number.isFinite(dynamic) && dynamic > 0) return Math.trunc(dynamic);
+    } catch { /* fall back to static approvalTtlMs */ }
+  }
+  return tool?.approvalTtlMs ?? null;
+}
+
 export class ToolRegistry {
   constructor() {
     this.tools = new Map();
@@ -124,6 +134,7 @@ export class ToolRegistry {
       approvalTtlMs: Number.isFinite(Number(tool.approvalTtlMs)) && Number(tool.approvalTtlMs) > 0
         ? Math.trunc(Number(tool.approvalTtlMs))
         : null,
+      approvalTtlForArgs: typeof tool.approvalTtlForArgs === "function" ? tool.approvalTtlForArgs : null,
       // Checked again when an approval is used: null while the context it was
       // asked in still holds, or why it no longer does. A tool with one keeps
       // its card for as long as that context lasts, not a short fixed time.
@@ -360,7 +371,7 @@ export class ToolRegistry {
       const summary = tool.summarize ? safeSummarize(tool.summarize, invocationArgs) : `Run ${name}`;
       const dedupeKey = safeApprovalDedupeKey(tool.approvalDedupeKey, invocationArgs, context);
       const supersedeKey = safeApprovalSupersedeKey(tool.approvalSupersedeKey, invocationArgs, context);
-      const ttlMs = toolConfirm ? tool.approvalTtlMs : null;
+      const ttlMs = toolConfirm ? resolveApprovalTtlMs(tool, invocationArgs) : null;
       if (isOwnerPrincipal(context?.__owner)) {
         return this.ownerInvoke(tool, invocationArgs, context, { summary, dedupeKey, supersedeKey, ttlMs });
       }
