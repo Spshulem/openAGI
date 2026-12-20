@@ -30,6 +30,34 @@ enum OwnerRequestGroupMode: String, CaseIterable, Identifiable, Equatable, Senda
     var id: String { rawValue }
 }
 
+enum OwnerRequestWindow: Int, CaseIterable, Identifiable, Equatable, Sendable {
+    case today = 1
+    case week = 7
+    case all = 30
+
+    var id: Int { rawValue }
+
+    var title: String {
+        switch self {
+        case .today: return "24h"
+        case .week: return "7d"
+        case .all: return "All"
+        }
+    }
+
+    func matches(_ req: FleetOwnerRequest, now: Date = Date()) -> Bool {
+        if self == .all { return true }
+        if !req.isDone && req.normalizedStage == "waiting_on_you" && req.questionId != nil {
+            return true
+        }
+        guard let raw = req.updatedAt ?? req.createdAt, !raw.isEmpty,
+              let date = CachedISO8601Parser.parse(raw) else {
+            return true
+        }
+        return now.timeIntervalSince(date) <= TimeInterval(rawValue) * 86_400
+    }
+}
+
 struct OwnerRequestGroupSection: Identifiable, Equatable, Sendable {
     let id: String
     let title: String
@@ -207,8 +235,14 @@ struct OwnerRequestsSheet: View {
     @State private var searchText: String = ""
     @State private var collapsedSections: Set<String> = []
 
+    @AppStorage("ios.requests.windowDays") private var selectedWindowRaw: Int = OwnerRequestWindow.week.rawValue
+
+    private var selectedWindow: OwnerRequestWindow {
+        OwnerRequestWindow(rawValue: selectedWindowRaw) ?? .week
+    }
+
     private var allRequests: [FleetOwnerRequest] {
-        model.latestFleetRequests?.requests ?? []
+        (model.latestFleetRequests?.requests ?? []).filter { selectedWindow.matches($0) }
     }
 
     private var filteredRequests: [FleetOwnerRequest] {
@@ -381,6 +415,30 @@ struct OwnerRequestsSheet: View {
                 .overlay(Capsule().strokeBorder(Theme.edge, lineWidth: Theme.hairlineWidth))
 
                 Spacer(minLength: 4)
+
+                HStack(spacing: 2) {
+                    ForEach(OwnerRequestWindow.allCases) { window in
+                        let isSelected = selectedWindow == window
+                        Button {
+                            withAnimation(.easeOut(duration: 0.15)) {
+                                selectedWindowRaw = window.rawValue
+                            }
+                        } label: {
+                            Text(window.title)
+                                .font(.caption.weight(isSelected ? .semibold : .medium).monospacedDigit())
+                                .foregroundStyle(isSelected ? accentPalette.onAccentColor : Theme.muted)
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 5)
+                                .background(isSelected ? accentPalette.color : Color.clear, in: Capsule())
+                        }
+                        .buttonStyle(.plain)
+                        .fixedSize(horizontal: true, vertical: false)
+                        .accessibilityIdentifier("owner-requests-window-\(window.title)")
+                    }
+                }
+                .padding(2.5)
+                .background(Theme.surface, in: Capsule())
+                .overlay(Capsule().strokeBorder(Theme.edge, lineWidth: Theme.hairlineWidth))
             }
 
             filterChipsBar
