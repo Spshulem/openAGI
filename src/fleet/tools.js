@@ -364,10 +364,33 @@ function formatThreadResult(state, row, key, supervisor = null) {
   const questions = (state.questions ?? [])
     .filter((q) => q.threadKey === key || (Array.isArray(q.threadKeys) && q.threadKeys.includes(key)))
     .map((q) => ({ id: q.id, title: q.title, body: q.body ?? "", options: q.options ?? [], kind: q.kind ?? null, prRef: q.prRef ?? null, createdAt: q.createdAt ?? null }));
-  const recentDeliveries = (state.actions ?? []).filter(action => action.threadKey === key && (action.route || action.playbook === "owner-message"))
-    .slice(0, 8).map(action => ({ actionId: action.id ?? null, status: action.status ?? "unknown",
-      route: action.route ?? null, detail: clip(action.detail ?? "", 200),
-      unconfirmed: action.unconfirmed === true, at: action.finishedAt ?? action.at ?? null }));
+  const rawThreadActions = typeof supervisor?.store?.actionsForThread === "function"
+    ? supervisor.store.actionsForThread(key, 12)
+    : (state.actions ?? []).filter((action) => action.threadKey === key).slice(0, 12);
+  const recentDeliveries = rawThreadActions
+    .filter((action) => action.route || action.playbook === "owner-message")
+    .slice(0, 12)
+    .map((action) => ({
+      actionId: action.id ?? null,
+      status: action.status ?? "unknown",
+      route: action.route ?? null,
+      detail: clip(action.detail ?? "", 200),
+      unconfirmed: action.unconfirmed === true,
+      at: action.finishedAt ?? action.at ?? null
+    }));
+  const allWatches = supervisor?.store?.state?.followThroughWatches ?? state.followThroughWatches ?? [];
+  const recentFollowThroughWatches = (Array.isArray(allWatches) ? allWatches : [])
+    .filter((w) => w?.threadKey === key)
+    .sort((a, b) => (Date.parse(b.resolvedAt ?? b.sentAt ?? b.createdAt ?? "") || 0) - (Date.parse(a.resolvedAt ?? a.sentAt ?? a.createdAt ?? "") || 0))
+    .slice(0, 5)
+    .map((w) => ({
+      id: w.id ?? null,
+      status: w.status ?? null,
+      outcome: w.outcome ?? null,
+      sentAt: w.sentAt ?? null,
+      resolvedAt: w.resolvedAt ?? null,
+      detail: clip(w.detail ?? "", 240)
+    }));
   const queuedMessages = [];
   try {
     if (key.startsWith("coding:")) {
@@ -398,6 +421,7 @@ function formatThreadResult(state, row, key, supervisor = null) {
   } catch { /* non-fatal queue inspection */ }
   return { scannedAt: state.snapshot?.at ?? null, thread: { ...row, health: healthOf(row) }, questions,
     ...(queuedMessages.length ? { queuedMessages: queuedMessages.slice(0, 10) } : {}),
+    ...(recentFollowThroughWatches.length ? { recentFollowThroughWatches } : {}),
     recentDeliveries, deliveryEvidence: "Journal records for this target only. An empty list means delivery is unverified; it does not prove failure. Only sent without unconfirmed confirms delivery, not completion of the requested work." };
 }
 

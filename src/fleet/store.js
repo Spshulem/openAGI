@@ -1886,6 +1886,48 @@ export class FleetStore {
     return this.state.actions.slice(-Math.max(0, limit)).reverse().map((a) => ({ ...a }));
   }
 
+  actionsForThread(threadKey, limit = 12) {
+    const cleanKey = String(threadKey ?? "").trim();
+    const max = Math.max(1, Math.min(50, Number(limit) || 12));
+    if (!cleanKey) return [];
+    const matched = this.state.actions.filter((a) => a?.threadKey === cleanKey);
+    if (matched.length < max && this.journalPath) {
+      const TAIL_BYTES = 512 * 1024;
+      let fd = null;
+      try {
+        const stat = fs.statSync(this.journalPath);
+        if (stat.size > 0) {
+          const start = Math.max(0, stat.size - TAIL_BYTES);
+          const length = stat.size - start;
+          const buf = Buffer.allocUnsafe(length);
+          fd = fs.openSync(this.journalPath, "r");
+          const bytesRead = fs.readSync(fd, buf, 0, length, start);
+          let text = buf.subarray(0, bytesRead).toString("utf8");
+          if (start > 0) {
+            const firstNl = text.indexOf("\n");
+            text = firstNl >= 0 ? text.slice(firstNl + 1) : "";
+          }
+          for (const line of text.split(/\r?\n/)) {
+            if (!line || !line.includes(cleanKey)) continue;
+            try {
+              const row = JSON.parse(line);
+              if (row?.threadKey === cleanKey) matched.push(row);
+            } catch { /* skip malformed line */ }
+          }
+        }
+      } catch (error) {
+        if (error?.code !== "ENOENT") { /* best-effort tail read */ }
+      } finally {
+        if (fd !== null) {
+          try { fs.closeSync(fd); } catch { /* ignore */ }
+        }
+      }
+    }
+    const folded = foldActions(matched);
+    folded.sort((a, b) => (Date.parse(b.finishedAt ?? b.updatedAt ?? b.at ?? "") || 0) - (Date.parse(a.finishedAt ?? a.updatedAt ?? a.at ?? "") || 0));
+    return folded.slice(0, max).map((a) => ({ ...a }));
+  }
+
   actionHistory() {
     let rows = [];
     try {

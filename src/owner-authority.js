@@ -540,11 +540,25 @@ export function intentMentionsCheckinSettings(intent) {
 // question, or typos) in the Supervisor chat while still blocking passive
 // status queries ("what's going on?", "what did X say?") from executing
 // side-effecting tools on untrusted transcript reads.
+const FOLLOW_THROUGH_DIRECTIVE_RE =
+  /\b(?:figure\s+(?:it|that|this)\s+out|sort\s+(?:it|that|this)\s+out|get\s+(?:it|that|this)\s+done|get\s+(?:them|it|that|this)\s+moving|push\s+(?:it|that|this|them)\s+forward|keep\s+pushing|work\s+around|go\s+ahead\s+and|tell\s+them\s+to|have\s+them)\b/i;
+
+const SEND_VERIFICATION_QUERY_RE =
+  /\b(?:you\s+sent\s+(?:this|that|it)|did\s+you\s+send\s+(?:this|that|it)|did\s+(?:this|that|it)\s+(?:go\s+out|send|land)|why\s+didn['’]?t\s+you\s+send)\b/i;
+
+const PRIOR_HANDOFF_CLAIM_RE =
+  /\b(?:sent|delivered|handed\s+off|queued|message\s+landed|turn\s+started)\b/i;
+
 export function isSupervisorActionableDirective(intent, options = {}) {
   const value = String(intent ?? "").trim();
   if (!value) return false;
   if (intentFamilies(value).length > 0) return true;
   if (isConversationalAssentOrChoice(value, options.previousAssistantText)) return true;
+  if (FOLLOW_THROUGH_DIRECTIVE_RE.test(stripQuotedText(value))) return true;
+  const prev = stripQuotedText(String(options.previousAssistantText ?? "")).trim();
+  if (prev && SEND_VERIFICATION_QUERY_RE.test(value) && PRIOR_HANDOFF_CLAIM_RE.test(prev)) {
+    return true;
+  }
   return SUPERVISOR_DIRECTIVE_RE.test(value) || hasDelegatedActionDirective(value);
 }
 
