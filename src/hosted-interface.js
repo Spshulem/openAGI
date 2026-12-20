@@ -891,6 +891,7 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
   events.on("draft-resolved", (data) => broadcast("draft-resolved", data));
   events.on("task-reminder", (data) => broadcast("task-reminder", data));
   events.on("task-auto-changed", (data) => broadcast("task-auto-changed", data));
+  events.on("pebble-routed", (data) => broadcast("pebble-routed", data));
   events.on("pending-action", (data) => broadcast("pending-action", data));
   events.on("pending-action-resolved", (data) => {
     broadcast("pending-action-resolved", data);
@@ -5362,7 +5363,7 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
           { id: "google", name: "Gmail & Google Calendar", description: "Read mail and events; authorize drafts, sends and invitations.", paths: [{ kind: "connection", label: "Google OAuth", configured: Boolean(runtime.google?.status().configured), detail: "Connect your account and manage its consent in Connections." }] },
           { id: "sendblue", name: "Partner messaging", description: "Dedicated agent iMessage/SMS number with separate partner and group memory.", paths: [{ kind: "connection", label: "Sendblue", configured: Boolean(channels?.sendblue?.status().configured), detail: "Configure the number, webhook and approved contacts in Connections." }] },
           ...["linq", "twilio", "telnyx", "surge"].map(id => ({ id, name: `${id[0].toUpperCase()}${id.slice(1)} partner messaging`, description: "Dedicated agent number with isolated partner conversations.", paths: [{ kind: "connection", label: id, configured: Boolean(channels?.[id]?.status().configured), detail: "Configure credentials, signed webhook and approved contacts in Connections." }] })),
-          { id: "pebble-index", name: "Pebble Index", description: "Signed voice memos into memory and reminder tasks.", paths: [{ kind: "connection", label: "Index 01 webhook", configured: Boolean(process.env.PEBBLE_WEBHOOK_SECRET), detail: "Configure the signed transcription webhook in Connections." }] },
+          { id: "pebble-index", name: "Pebble Index", description: "Signed voice capture with dynamic auto-routing to memory, notes, tasks, and agents.", paths: [{ kind: "connection", label: "Index 01 webhook", configured: Boolean(process.env.PEBBLE_WEBHOOK_SECRET || runtime.pebblePeri?.status?.("")?.configured), detail: "Configure the signed transcription webhook in Connections." }] },
           {
             id: "linear",
             name: "Linear",
