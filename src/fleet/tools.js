@@ -56,10 +56,10 @@ import {
 } from "./secret-handoff.js";
 
 const SOURCE = "integration:fleet-supervisor";
-// Match PendingActionStore's 2-hour chat confirmation window for non-ephemeral
-// Supervisor tools so an owner replying 15-90 minutes later doesn't silently
-// hit a 10-minute timeout. Ephemeral UI tools (fleet_click, fleet_app) keep 10m.
-const CHAT_APPROVAL_TTL_MS = 2 * 60 * 60_000;
+// Fleet confirmation codes do not expire on an arbitrary wall-clock timer;
+// instead each state-sensitive tool checks live thread/PR/card state via
+// approvalStillValid when the owner approves, reporting what moved if stale.
+const NO_CLOCK_EXPIRY = 0;
 const TOOL_NAMES = [
   "fleet_status", "fleet_thread", "fleet_scan", "fleet_send_message",
   "fleet_answer_question", "fleet_screen", "fleet_click", "fleet_app",
@@ -415,9 +415,9 @@ export function registerFleetTools(registry, supervisor, options = {}) {
     description: "Send the owner's own message to one coding thread the supervisor watches (key from fleet_status or fleet_search, including Paseo `paseo:<serverId>.<agentId>` and Workbench `workbench:<sessionId>`). For Paseo sessions (`paseo:<serverId>.<agentId>`): if the session is mid-turn, messages queue cleanly behind the active turn by default (`queue` defaults to true for busy Paseo sessions; pass `queue: false` only if you want to steer/interrupt immediately) and deliver automatically once the turn finishes—NEVER create a new 'Continue'/'Resume' session just because an existing session is busy. Never blindly keep resending the same prompt to a session repeating a provider/model/auth error (e.g. `503 auth_not_found`, `400 unknown provider for model`): inspect live settings with `fleet_session_settings` first and adjust `serviceTier` (e.g. `ultrafast` -> `priority`) or `model` via `fleet_update_session_settings`, or escalate once to the owner. Images attached to this Supervisor turn are automatically forwarded alongside the message (unless `forwardImages: false`), and setting `attachRecentImages: true` attaches images from an earlier message in this Supervisor conversation. Runs immediately on the owner's instruction when Auto-Approve is on. Pass the owner's explicit directive faithfully—never silently rewrite an explicit owner instruction into 'read-only' or 'do not do X' and claim it is underway. A blocked or failed delivery is NOT success; report the detail.",
     parameters: { type: "object", properties: { key: { type: "string", maxLength: KEY_MAX }, message: { type: "string", minLength: 1, maxLength: SEND_MESSAGE_MAX, description: "Your own words to the chat. To pass on text the owner wrote, use verbatim instead of retyping it." }, verbatim: { type: "object", description: "Forward the owner's own text from their current message exactly, instead of retyping it: { whole: true } for their whole message, or { from, to } with the exact opening and closing words of the span (each must appear once). Long text is delivered whole as a file with a pointer; never split it into several sends.", properties: { whole: { type: "boolean" }, from: { type: "string", minLength: 8, maxLength: 300 }, to: { type: "string", minLength: 8, maxLength: 300 } }, additionalProperties: false }, note: { type: "string", maxLength: MESSAGE_MAX, description: "With verbatim: a short line of your own put before the owner's text." }, queue: { type: "boolean", description: "Paseo: queues behind an active turn by default when the session is busy (pass false to steer/interrupt immediately). Conductor: true queues behind running background tasks; default sends now (⌘↩)." }, forwardImages: { type: "boolean", description: "Paseo only: forward images attached to this Supervisor turn (default true)." }, attachRecentImages: { type: "boolean", description: "Paseo only: attach image(s) from the owner's recent message in this conversation when none are attached on this exact turn (e.g. 'can you attach it?')." } }, required: ["key"], additionalProperties: false },
     prepareApprovalArgs: (args, context) => fleetTarget(supervisor, withVerbatim(args, context)),
-    // Valid while its chat is and the owner has not written to it since;
-    // a day at most. The send itself checks the chat again as it goes out.
-    approvalTtlMs: 24 * 60 * 60_000,
+    // Valid while its chat is still there and neither the owner nor the agent
+    // has moved the conversation forward since the code was issued.
+    approvalTtlMs: NO_CLOCK_EXPIRY,
     approvalStillValid: (args, action) => fleetSendStillValid(supervisor, args, action),
     // One card per chat, thread and text: a repeated ask reuses it.
     approvalDedupeKey: (args, context) => `fleet-send:${digest([context?.sessionId ?? null, args.key, args.message, args.queue ?? null, args.attachRecentImages === true])}`,
@@ -637,7 +637,8 @@ export function registerFleetTools(registry, supervisor, options = {}) {
     description: "Click one button in a coding thread's app: a button of its permission or approval card (Allow, Allow once, Approve, Deny, Run, Yes, No...) or its single Resume goal / Retry / Resume button, by the exact label fleet_screen or fleet_status showed. Pass that card's stateId so a changed card is not clicked. Runs on the owner's instruction; from anyone else it waits for the owner's approval. A blocked or failed click is NOT success; report the detail.",
     parameters: { type: "object", properties: { key: { type: "string", maxLength: KEY_MAX }, label: { type: "string", minLength: 1, maxLength: LABEL_MAX }, stateId: { type: "string", maxLength: 16 } }, required: ["key", "label"], additionalProperties: false },
     prepareApprovalArgs: (args) => fleetClickTarget(supervisor, args),
-    approvalTtlMs: 10 * 60_000,
+    approvalTtlMs: NO_CLOCK_EXPIRY,
+    approvalStillValid: (args) => fleetClickStillValid(supervisor, args),
     approvalDedupeKey: (args, context) => `fleet-click:${digest([context?.sessionId ?? null, args.key, args.label, args.stateId ?? null])}`,
     summarize: (args) => `Click "${args.label}" in ${args.name} (${args.key})`,
     handler: async (args, context) => {
@@ -649,7 +650,7 @@ export function registerFleetTools(registry, supervisor, options = {}) {
     description: "Open, quit or restart Conductor or the Codex app on the coding Mac. Open launches it in the background. To restart, use restart (one step), not quit then open. Quit and restart stop every turn running in that app; the chats it stopped are pinned when this is asked, a quit or restart is refused if more are running by then, and each stopped chat gets one resume message once the app is back. Never force-quits; an app asking to confirm quit is reported. Runs on the owner's instruction (quit and restart with running chats ask the owner to confirm by code); from anyone else it waits for the owner's approval.",
     parameters: { type: "object", properties: { app: { type: "string", enum: Object.keys(APPS) }, action: { type: "string", enum: ["open", "quit", "restart"] } }, required: ["app", "action"], additionalProperties: false },
     prepareApprovalArgs: (args) => fleetAppTarget(supervisor, args),
-    approvalTtlMs: 10 * 60_000,
+    approvalTtlMs: NO_CLOCK_EXPIRY,
     approvalDedupeKey: (args, context) => `fleet-app:${digest([context?.sessionId ?? null, args.app, args.action, args.running.map((row) => row.key)])}`,
     // Stopping running chats is the one owner instruction that still asks for
     // the spoken code, naming what stops.
@@ -665,7 +666,8 @@ export function registerFleetTools(registry, supervisor, options = {}) {
     description: "Answer one of the supervisor's open questions (id from fleet_status) with one of that question's own options, exactly as listed. Runs on the owner's instruction; from anyone else it waits for the owner's approval. The answer reaches the agent the same way a tap in the Supervisor tab does; on a permission-card question, a button label clicks that button. If the question stays open, the answer did not reach the agent yet; say so.",
     parameters: { type: "object", properties: { questionId: { type: "string", maxLength: 80 }, answer: { type: "string", maxLength: 200 } }, required: ["questionId", "answer"], additionalProperties: false },
     prepareApprovalArgs: (args) => fleetAnswerTarget(supervisor, args),
-    approvalTtlMs: CHAT_APPROVAL_TTL_MS,
+    approvalTtlMs: NO_CLOCK_EXPIRY,
+    approvalStillValid: (args, action) => fleetQuestionStillValid(supervisor, args, action),
     summarize: (args) => `Answer "${args.title}" with: ${args.answer}`,
     handler: async (args, context) => {
       if (context?.__confirmed !== true) throw new Error("Explicit approval is required.");
@@ -721,15 +723,8 @@ export function registerFleetTools(registry, supervisor, options = {}) {
       additionalProperties: false
     },
     prepareApprovalArgs: (args) => fleetCardTarget(supervisor, args),
-    approvalTtlMs: 10 * 60_000,
-    approvalTtlForArgs: (args) => {
-      const op = String(args?.op ?? "").trim().toLowerCase();
-      const label = String(args?.actionLabel ?? "");
-      if (["merge", "merge_and_deploy", "ship"].includes(op) || /\b(?:merge|deploy|publish|release)\b/i.test(label)) {
-        return 10 * 60_000;
-      }
-      return CHAT_APPROVAL_TTL_MS;
-    },
+    approvalTtlMs: NO_CLOCK_EXPIRY,
+    approvalStillValid: (args, action) => fleetCardStillValid(supervisor, args, action),
     approvalDedupeKey: (args, context) => `fleet-card:${digest([context?.sessionId ?? null, args.cardId, args.op, args.value ?? null])}`,
     summarize: (args) => `${args.actionLabel} on "${args.headline}" (${args.cardId})`,
     handler: async (args, context) => {
@@ -783,15 +778,29 @@ export function registerFleetTools(registry, supervisor, options = {}) {
         consent: preview.consent
       };
     },
-    approvalTtlMs: 5 * 60_000,
+    approvalTtlMs: NO_CLOCK_EXPIRY,
+    approvalStillValid: (args, action) => fleetAdminMergeStillValid(supervisor, args, action),
     approvalDedupeKey: (args, context) => `fleet-admin-merge:${digest([context?.sessionId ?? null, args.cardId, args.headSha ?? null])}`,
     summarize: (args) => `Admin Merge ${args.prRef || args.cardId}${args.headSha ? ` at ${String(args.headSha).slice(0, 7)}` : ""} on "${args.headline}" (waives required approving review only)`,
     handler: async (args, context) => {
       if (context?.__confirmed !== true) throw new Error("Explicit approval is required.");
       if (!args?.consent?.token) throw new Error("Admin Merge requires a live owner preview consent token.");
+      let consent = args.consent;
+      const consentExpMs = Date.parse(consent?.expiresAt ?? "");
+      if (Number.isFinite(consentExpMs) && consentExpMs <= Date.now() && typeof supervisor.previewAdminMerge === "function") {
+        const refreshed = await supervisor.previewAdminMerge(args.cardId, { initiator: "owner" });
+        if (!refreshed || refreshed.ok !== true || !refreshed.consent?.token) {
+          throw new Error(clip(refreshed?.detail ?? `Admin Merge halted (${refreshed?.reason ?? refreshed?.status ?? "blocked"}).`, 280));
+        }
+        const refreshedHead = refreshed.plan?.headSha ?? refreshed.consent?.headSha ?? null;
+        if (args.headSha && refreshedHead && refreshedHead !== args.headSha) {
+          throw new Error(`Admin Merge halted: ${args.prRef || args.cardId} moved to commit ${String(refreshedHead).slice(0, 7)} since approval.`);
+        }
+        consent = refreshed.consent;
+      }
       const outcome = await supervisor.adminMergeCard(args.cardId, {
         initiator: "owner",
-        consent: args.consent
+        consent
       });
       if (!outcome) throw new Error("That decision card is no longer open.");
       if (outcome.ok === false || (outcome.status !== "merged" && outcome.status !== "already_merged")) {
@@ -866,7 +875,7 @@ export function registerFleetTools(registry, supervisor, options = {}) {
       additionalProperties: false
     },
     prepareApprovalArgs: (args) => fleetPreferenceTarget(args),
-    approvalTtlMs: CHAT_APPROVAL_TTL_MS,
+    approvalTtlMs: NO_CLOCK_EXPIRY,
     approvalDedupeKey: (args, context) => `fleet-pref:${digest([context?.sessionId ?? null, args])}`,
     summarize: (args) => `Update Supervisor preferences (${args.summaryLabel})`,
     handler: async (args, context) => {
@@ -989,7 +998,7 @@ export function registerFleetTools(registry, supervisor, options = {}) {
       additionalProperties: false
     },
     prepareApprovalArgs: (args) => fleetStartSessionTarget(supervisor, args),
-    approvalTtlMs: CHAT_APPROVAL_TTL_MS,
+    approvalTtlMs: NO_CLOCK_EXPIRY,
     approvalDedupeKey: (args, context) => `fleet-start:${digest([context?.sessionId ?? null, args.fromThreadKey ?? null, args.workspace ?? null, args.cwd ?? null, args.serverId ?? null, args.hostNodeId ?? null, args.location ?? null, args.provider ?? null, args.model ?? null, args.effort ?? null, args.forceNew === true, args.prompt, args.attachRecentImages === true])}`,
     supersedeKey: (args) => {
       const scope = [
@@ -1037,8 +1046,8 @@ export function registerFleetTools(registry, supervisor, options = {}) {
       additionalProperties: false
     },
     prepareApprovalArgs: (args) => fleetBatchCardsTarget(supervisor, args),
-    approvalTtlMs: 10 * 60_000,
-    approvalTtlForArgs: (args) => (["defer", "dismiss", "veto"].includes(String(args?.op ?? "").trim().toLowerCase()) ? CHAT_APPROVAL_TTL_MS : 10 * 60_000),
+    approvalTtlMs: NO_CLOCK_EXPIRY,
+    approvalStillValid: (args, action) => fleetBatchCardsStillValid(supervisor, args, action),
     approvalDedupeKey: (args, context) => `fleet-batch:${digest([context?.sessionId ?? null, args.op, args.pinnedTargets ?? args.cardIds ?? null, args.value ?? null])}`,
     summarize: (args) => args.summaryLabel,
     handler: async (args, context) => {
@@ -1442,7 +1451,8 @@ export function registerFleetTools(registry, supervisor, options = {}) {
     prepareApprovalArgs: (args) => fleetDispatchGoalTarget(supervisor, args),
     confirmationRequired: (args) => args?.pinnedAction !== "blocked_waiting_session",
     scrutinyConfirmationRequired: (args) => args?.pinnedAction !== "blocked_waiting_session",
-    approvalTtlMs: CHAT_APPROVAL_TTL_MS,
+    approvalTtlMs: NO_CLOCK_EXPIRY,
+    approvalStillValid: (args, action) => fleetDispatchStillValid(supervisor, args, action),
     approvalDedupeKey: (args, context) => `fleet-goal:${digest([context?.sessionId ?? null, args.pinnedAction, args.targetKey ?? null, args.project ?? null, args.serverId ?? null, args.hostNodeId ?? null, args.location ?? null, args.cwd ?? null, args.provider ?? null, args.model ?? null, args.effort ?? null, args.goal, args.attachRecentImages === true])}`,
     supersedeKey: (args) => {
       const project = String(args?.project ?? "").trim().toLowerCase() || "workspace";
@@ -1501,7 +1511,7 @@ export function registerFleetTools(registry, supervisor, options = {}) {
       additionalProperties: false
     },
     prepareApprovalArgs: (args) => fleetSyncThemesTarget(supervisor, args),
-    approvalTtlMs: CHAT_APPROVAL_TTL_MS,
+    approvalTtlMs: NO_CLOCK_EXPIRY,
     approvalDedupeKey: (args, context) => `fleet-sync-themes:${digest([context?.sessionId ?? null, args.project ?? null, args.pinnedAssignments])}`,
     summarize: (args) => args.summaryLabel,
     handler: async (args, context) => {
@@ -1714,7 +1724,7 @@ export function registerFleetTools(registry, supervisor, options = {}) {
         ...(threadKey ? { threadKey } : {})
       };
     },
-    approvalTtlMs: CHAT_APPROVAL_TTL_MS,
+    approvalTtlMs: NO_CLOCK_EXPIRY,
     confirmationRequired: (args) => args?.action !== "list_projects",
     scrutinyConfirmationRequired: (args) => args?.action !== "list_projects",
     approvalDedupeKey: (args, context) => `fleet-org:${digest([context?.sessionId ?? null, args.action, args.project ?? null, args.theme ?? null, args.alias ?? null, args.pinned ?? null, args.priority ?? null, args.deadlineAt ?? null, args.goal ?? null, args.matchers ?? null, args.charter ?? null, args.projects ?? null, args.threadKey ?? null])}`,
@@ -1894,7 +1904,7 @@ export function registerFleetTools(registry, supervisor, options = {}) {
         additionalProperties: false
       },
       prepareApprovalArgs: (args) => fleetSessionSettingsTarget(supervisor, args),
-      approvalTtlMs: CHAT_APPROVAL_TTL_MS,
+      approvalTtlMs: NO_CLOCK_EXPIRY,
       approvalDedupeKey: (args, context) => `fleet-session-settings:${digest([
         context?.sessionId ?? null,
         args.key,
@@ -1989,7 +1999,7 @@ export function registerFleetTools(registry, supervisor, options = {}) {
           ...(args.reason ? { reason: clip(args.reason, 240) } : {})
         };
       },
-      approvalTtlMs: CHAT_APPROVAL_TTL_MS,
+      approvalTtlMs: NO_CLOCK_EXPIRY,
       approvalDedupeKey: (args, context) => `fleet-switch-provider:${digest([context?.sessionId ?? null, args.key, args.preferredProviders])}`,
       summarize: (args) => {
         const target = args.name && args.name !== args.key
@@ -2107,7 +2117,7 @@ export function registerFleetTools(registry, supervisor, options = {}) {
         additionalProperties: false
       },
       prepareApprovalArgs: (args) => fleetCloseoutTarget(supervisor, args),
-      approvalTtlMs: CHAT_APPROVAL_TTL_MS,
+      approvalTtlMs: NO_CLOCK_EXPIRY,
       approvalDedupeKey: (args, context) => `fleet-closeout:${digest([context?.sessionId ?? null, args.keys, args.extraChecks ?? [], args.note ?? null])}`,
       summarize: (args) => `Send close-out check to ${args.keys.length} session${args.keys.length === 1 ? "" : "s"} (${args.preview})`,
       handler: async (args, context) => {
@@ -2245,7 +2255,7 @@ export function registerFleetTools(registry, supervisor, options = {}) {
         additionalProperties: false
       },
       prepareApprovalArgs: (args) => fleetArchiveTarget(supervisor, args),
-      approvalTtlMs: CHAT_APPROVAL_TTL_MS,
+      approvalTtlMs: NO_CLOCK_EXPIRY,
       approvalDedupeKey: (args, context) => `fleet-archive:${digest([context?.sessionId ?? null, args.action, args.keys, args.force === true, args.requireCloseout !== false])}`,
       summarize: (args) => {
         const verb = args.action === "unarchive" ? "Restore archived" : (args.force ? "Force-archive" : "Archive");
@@ -2356,7 +2366,7 @@ export function registerFleetTools(registry, supervisor, options = {}) {
           allowPlaintextFallback: args?.allowPlaintextFallback === true
         };
       },
-      approvalTtlMs: 15 * 60_000,
+      approvalTtlMs: NO_CLOCK_EXPIRY,
       approvalDedupeKey: (args, context) => `fleet-secret:${digest([
         context?.sessionId ?? null,
         args.key,
@@ -2516,7 +2526,7 @@ export function registerFleetTools(registry, supervisor, options = {}) {
         const note = typeof args.note === "string" && args.note.trim() ? clip(args.note.trim(), 200) : null;
         return { action: "update", id, status, ...(note ? { note } : {}) };
       },
-      approvalTtlMs: CHAT_APPROVAL_TTL_MS,
+      approvalTtlMs: NO_CLOCK_EXPIRY,
       approvalDedupeKey: (args, context) => `fleet-requests:${digest([context?.sessionId ?? null, args.action ?? "list", args.id ?? null, args.status ?? null, args.note ?? null])}`,
       summarize: (args) => (args?.action === "update"
         ? `Mark request ${args.id} as ${args.status}${args.note ? ` — ${clip(args.note, 100)}` : ""}`
@@ -2919,6 +2929,7 @@ function fleetBatchCardsTarget(supervisor, args = {}) {
       op: pinned.op,
       ...(pinned.value ? { value: pinned.value } : {}),
       ...(card.prRef ? { prRef: card.prRef } : {}),
+      ...(pinned.headSha ? { headSha: pinned.headSha } : {}),
       headline: pinned.headline,
       actionLabel: pinned.actionLabel
     };
@@ -3065,18 +3076,11 @@ function fleetTarget(supervisor, args = {}) {
   throw new Error(`No fleet thread with key "${clip(key, KEY_MAX)}". Call fleet_status for the current keys.`);
 }
 
-async function fleetSendStillValid(supervisor, args, action) {
-  await fleetTarget(supervisor, args);
-  // Only the owner's own words in the chat since the card was (last) raised
-  // retire it: they can change what a waiting "yes" or "go ahead" answers.
-  // The supervisor's own messages there (a goal nudge, an earlier handoff)
-  // do not. Counting them let a routine nudge cancel an approved handoff.
-  const askedAt = Date.parse(action?.raisedAt ?? action?.createdAt ?? "");
-  if (!Number.isFinite(askedAt)) return null;
-  const state = readState(supervisor);
-  const thread = supervisor.lastThreads?.get?.(args?.key) ?? null;
-  const row = (state.snapshot?.threads ?? []).find((item) => item?.key === args?.key);
-  const marks = supervisorWriteMarks(state, args?.key, thread, row);
+function checkThreadMoved(supervisor, state, key, askedAt) {
+  if (!key || !Number.isFinite(askedAt)) return null;
+  const thread = supervisor.lastThreads?.get?.(key) ?? null;
+  const row = (state.snapshot?.threads ?? []).find((item) => item?.key === key) ?? null;
+  const marks = supervisorWriteMarks(state, key, thread, row);
   const turns = [{ at: thread?.lastUserAt, text: thread?.lastUserText }];
   // The snapshot row's turn is this computer's reader's turn again when the
   // times match: the reader's own attribution (its text, its receipts)
@@ -3087,10 +3091,202 @@ async function fleetSendStillValid(supervisor, args, action) {
     const ms = Date.parse(at ?? "") || 0;
     return ms > askedAt && (owner === true || !supervisorWrote(ms, text, marks));
   });
-  // The chat is still there, so the handoff still stands: it is raised
-  // again for a fresh yes instead of being dropped.
-  if (ownerWrote) {
+  if (ownerWrote) return { kind: "owner" };
+  const lastAgentMs = Math.max(
+    Date.parse(thread?.lastAgentAt ?? "") || 0,
+    Date.parse(row?.lastAgentAt ?? "") || 0
+  );
+  if (lastAgentMs > askedAt) return { kind: "agent" };
+  return null;
+}
+
+function findCardPrRow(state, { threadKey = null, prRef = null } = {}) {
+  const threads = state.snapshot?.threads ?? [];
+  if (threadKey) {
+    const byKey = threads.find((item) => item?.key === threadKey);
+    if (byKey) return byKey;
+  }
+  if (prRef) {
+    const norm = String(prRef).trim().toLowerCase();
+    return threads.find((item) => String(item?.pr?.ref ?? "").trim().toLowerCase() === norm) ?? null;
+  }
+  return null;
+}
+
+function isMergeOrDeployCardOp(op, actionLabel = "") {
+  const norm = String(op ?? "").trim().toLowerCase();
+  return ["merge", "merge_and_deploy", "ship"].includes(norm)
+    || /\b(?:merge|deploy|publish|release)\b/i.test(String(actionLabel ?? ""));
+}
+
+async function fleetSendStillValid(supervisor, args, action) {
+  await fleetTarget(supervisor, args);
+  const askedAt = Date.parse(action?.raisedAt ?? action?.createdAt ?? "");
+  if (!Number.isFinite(askedAt)) return null;
+  const state = readState(supervisor);
+  const moved = checkThreadMoved(supervisor, state, args?.key, askedAt);
+  if (moved?.kind === "owner") {
     return { reason: `${clip(args?.name || args?.key, 80)} has new messages from you since this was asked, so it was not sent.`, reraise: true };
+  }
+  if (moved?.kind === "agent") {
+    return { reason: `${clip(args?.name || args?.key, 80)} posted a new reply since this was asked, so it was not sent.`, reraise: true };
+  }
+  return null;
+}
+
+function fleetCardStillValid(supervisor, args, action) {
+  const cardId = typeof args?.cardId === "string" ? args.cardId.trim() : "";
+  const op = String(args?.op ?? "").trim().toLowerCase();
+  if (!cardId || cardId.startsWith("pref:") || op === "preference" || op === "veto") return null;
+  const state = readState(supervisor);
+  const liveCard = (state.cards ?? []).find((c) => c.id === cardId || c.questionId === cardId) ?? null;
+  const liveQuestion = (state.questions ?? []).find((q) => q.id === (liveCard?.questionId ?? cardId)) ?? null;
+  const openQuestion = liveQuestion && (!liveQuestion.status || liveQuestion.status === "open") ? liveQuestion : null;
+  if (!liveCard && !openQuestion) {
+    return { reason: `"${clip(args?.headline || cardId, 80)}" is no longer open (already resolved or closed), so nothing ran.`, reraise: false };
+  }
+  const threadKey = args?.threadKey ?? liveCard?.threadKey ?? openQuestion?.threadKey ?? null;
+  const prRef = args?.prRef ?? liveCard?.prRef ?? openQuestion?.prRef ?? null;
+  if (isMergeOrDeployCardOp(op, args?.actionLabel)) {
+    const liveRow = findCardPrRow(state, { threadKey, prRef });
+    const prState = String(liveRow?.pr?.state ?? "").trim().toUpperCase();
+    if (prState === "MERGED" || prState === "CLOSED") {
+      return { reason: `${prRef || args.headline} is already ${prState.toLowerCase()}, so nothing ran.`, reraise: false };
+    }
+    const liveHead = liveCard?.prHead ?? openQuestion?.prHead ?? liveRow?.pr?.head ?? null;
+    if (args?.headSha && liveHead && liveHead !== args.headSha) {
+      return { reason: `${prRef || args.headline} moved to commit ${String(liveHead).slice(0, 7)} since this was asked, so it was not merged.`, reraise: true };
+    }
+  }
+  const askedAt = Date.parse(action?.raisedAt ?? action?.createdAt ?? "");
+  if (!["defer", "dismiss"].includes(op) && threadKey && Number.isFinite(askedAt)) {
+    const moved = checkThreadMoved(supervisor, state, threadKey, askedAt);
+    if (moved?.kind === "agent") {
+      return { reason: `${clip(args?.headline || threadKey, 80)} has a new agent reply since this was asked, so nothing ran.`, reraise: true };
+    }
+    if (moved?.kind === "owner") {
+      return { reason: `${clip(args?.headline || threadKey, 80)} has new messages from you since this was asked, so nothing ran.`, reraise: true };
+    }
+  }
+  return null;
+}
+
+function fleetQuestionStillValid(supervisor, args, action) {
+  const id = typeof args?.questionId === "string" ? args.questionId.trim() : "";
+  const state = readState(supervisor);
+  const liveQ = (state.questions ?? []).find((q) => q?.id === id) ?? null;
+  if (!liveQ || (liveQ.status && liveQ.status !== "open")) {
+    return { reason: `"${clip(args?.title || id, 80)}" is no longer open, so nothing ran.`, reraise: false };
+  }
+  const askedAt = Date.parse(action?.raisedAt ?? action?.createdAt ?? "");
+  if (liveQ.threadKey && Number.isFinite(askedAt)) {
+    const moved = checkThreadMoved(supervisor, state, liveQ.threadKey, askedAt);
+    if (moved?.kind === "agent") {
+      return { reason: `"${clip(args?.title || id, 80)}" has a new agent reply since this was asked, so nothing ran.`, reraise: true };
+    }
+    if (moved?.kind === "owner") {
+      return { reason: `"${clip(args?.title || id, 80)}" has new messages from you since this was asked, so nothing ran.`, reraise: true };
+    }
+  }
+  return null;
+}
+
+function fleetBatchCardsStillValid(supervisor, args, action) {
+  const targets = Array.isArray(args?.pinnedTargets) ? args.pinnedTargets : [];
+  if (!targets.length) return null;
+  const state = readState(supervisor);
+  const openTargets = [];
+  for (const target of targets) {
+    const liveCard = (state.cards ?? []).find((c) => c.id === target.cardId || c.questionId === target.cardId) ?? null;
+    const liveQuestion = (state.questions ?? []).find((q) => q.id === (liveCard?.questionId ?? target.cardId)) ?? null;
+    const openQuestion = liveQuestion && (!liveQuestion.status || liveQuestion.status === "open") ? liveQuestion : null;
+    if (liveCard || openQuestion) openTargets.push({ target, liveCard, openQuestion });
+  }
+  if (openTargets.length === 0) {
+    return { reason: "None of those decision cards are still open, so nothing ran.", reraise: false };
+  }
+  const askedAt = Date.parse(action?.raisedAt ?? action?.createdAt ?? "");
+  const moved = [];
+  for (const { target, liveCard, openQuestion } of openTargets) {
+    const threadKey = target.threadKey ?? liveCard?.threadKey ?? openQuestion?.threadKey ?? null;
+    const prRef = target.prRef ?? liveCard?.prRef ?? openQuestion?.prRef ?? null;
+    if (isMergeOrDeployCardOp(target.op, target.actionLabel)) {
+      const liveRow = findCardPrRow(state, { threadKey, prRef });
+      const liveHead = liveCard?.prHead ?? openQuestion?.prHead ?? liveRow?.pr?.head ?? null;
+      if (target.headSha && liveHead && liveHead !== target.headSha) {
+        moved.push(clip(target.headline || prRef || target.cardId, 48));
+        continue;
+      }
+    }
+    if (!["defer", "dismiss"].includes(String(target.op ?? "").trim().toLowerCase()) && threadKey && Number.isFinite(askedAt)) {
+      if (checkThreadMoved(supervisor, state, threadKey, askedAt)) {
+        moved.push(clip(target.headline || threadKey, 48));
+      }
+    }
+  }
+  if (moved.length > 0) {
+    const summary = moved.slice(0, 3).join(", ") + (moved.length > 3 ? ` +${moved.length - 3} more` : "");
+    return { reason: `${summary} moved since this batch was asked, so nothing ran.`, reraise: true };
+  }
+  return null;
+}
+
+function fleetAdminMergeStillValid(supervisor, args) {
+  const cardId = typeof args?.cardId === "string" ? args.cardId.trim() : "";
+  const state = readState(supervisor);
+  const liveCard = (state.cards ?? []).find((c) => c.id === cardId || c.questionId === cardId) ?? null;
+  const liveQuestion = (state.questions ?? []).find((q) => q.id === (liveCard?.questionId ?? cardId)) ?? null;
+  const openQuestion = liveQuestion && (!liveQuestion.status || liveQuestion.status === "open") ? liveQuestion : null;
+  if (!liveCard && !openQuestion) {
+    return { reason: `"${clip(args?.headline || cardId, 80)}" is no longer open, so nothing ran.`, reraise: false };
+  }
+  const threadKey = liveCard?.threadKey ?? openQuestion?.threadKey ?? null;
+  const prRef = args?.prRef ?? liveCard?.prRef ?? openQuestion?.prRef ?? null;
+  const liveRow = findCardPrRow(state, { threadKey, prRef });
+  const prState = String(liveRow?.pr?.state ?? "").trim().toUpperCase();
+  if (prState === "MERGED" || prState === "CLOSED") {
+    return { reason: `${prRef || args.headline} is already ${prState.toLowerCase()}, so nothing ran.`, reraise: false };
+  }
+  const liveHead = liveCard?.prHead ?? openQuestion?.prHead ?? liveRow?.pr?.head ?? null;
+  if (args?.headSha && liveHead && liveHead !== args.headSha) {
+    return { reason: `${prRef || args.headline} moved to commit ${String(liveHead).slice(0, 7)} since this was asked, so it was not merged.`, reraise: true };
+  }
+  return null;
+}
+
+function fleetClickStillValid(supervisor, args) {
+  const key = typeof args?.key === "string" ? args.key.trim() : "";
+  const row = (readState(supervisor).snapshot?.threads ?? []).find((item) => item?.key === key);
+  if (!row) {
+    return { reason: `No fleet thread with key "${clip(key, 80)}", so nothing was clicked.`, reraise: false };
+  }
+  if (args?.stateId && row.prompt?.stateId !== args.stateId) {
+    return { reason: `The permission prompt in ${clip(args?.name || key, 80)} changed or cleared since this was asked, so nothing was clicked.`, reraise: false };
+  }
+  return null;
+}
+
+function fleetDispatchStillValid(supervisor, args, action) {
+  const targetKey = typeof args?.targetKey === "string" && args.targetKey.trim() ? args.targetKey.trim() : null;
+  if (!targetKey) return null;
+  const state = readState(supervisor);
+  const row = (state.snapshot?.threads ?? []).find((item) => item?.key === targetKey) ?? null;
+  if (!row && !supervisor.lastThreads?.get?.(targetKey)) {
+    return { reason: `Target session "${clip(targetKey, 80)}" is no longer available, so nothing was dispatched.`, reraise: false };
+  }
+  const thread = supervisor.lastThreads?.get?.(targetKey) ?? null;
+  if (String(row?.state ?? thread?.state ?? "").toLowerCase() === "archived") {
+    return { reason: `Target session "${clip(row?.title || thread?.title || targetKey, 80)}" was archived, so nothing was dispatched.`, reraise: false };
+  }
+  const askedAt = Date.parse(action?.raisedAt ?? action?.createdAt ?? "");
+  if (Number.isFinite(askedAt)) {
+    const moved = checkThreadMoved(supervisor, state, targetKey, askedAt);
+    if (moved?.kind === "agent") {
+      return { reason: `${clip(row?.title || thread?.title || targetKey, 80)} posted a new reply since this was asked, so nothing was dispatched.`, reraise: true };
+    }
+    if (moved?.kind === "owner") {
+      return { reason: `${clip(row?.title || thread?.title || targetKey, 80)} has new messages from you since this was asked, so nothing was dispatched.`, reraise: true };
+    }
   }
   return null;
 }
@@ -3202,9 +3398,16 @@ function fleetCardTarget(supervisor, args = {}) {
           : resolvedOp === "merge" || resolvedOp === "ship"
             ? clip(`${actionObj?.label || `Merge ${card?.prRef ?? resolvedValue ?? "PR"}`}${adminSuffix}`, 96)
             : clip(resolvedValue || actionObj?.label || resolvedOp, 60);
+  const pinnedThreadKey = card?.threadKey ?? question?.threadKey ?? null;
+  const pinnedPrRef = card?.prRef ?? question?.prRef ?? null;
+  const pinnedRow = findCardPrRow(state, { threadKey: pinnedThreadKey, prRef: pinnedPrRef });
+  const pinnedHeadSha = card?.prHead ?? question?.prHead ?? pinnedRow?.pr?.head ?? null;
   return {
     cardId: card?.id ?? question.id,
     op: resolvedOp,
+    ...(pinnedThreadKey ? { threadKey: pinnedThreadKey } : {}),
+    ...(pinnedPrRef ? { prRef: pinnedPrRef } : {}),
+    ...(pinnedHeadSha ? { headSha: pinnedHeadSha } : {}),
     ...(resolvedValue ? { value: resolvedValue } : {}),
     ...(args?.clarification ? { clarification: String(args.clarification).trim() } : {}),
     ...(args?.instructions ? { instructions: String(args.instructions).trim() } : {}),

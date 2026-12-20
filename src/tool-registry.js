@@ -68,10 +68,11 @@ export function resolveApprovalTtlMs(tool, args) {
   if (typeof tool?.approvalTtlForArgs === "function") {
     try {
       const dynamic = Number(tool.approvalTtlForArgs(args));
+      if (dynamic === 0) return 0;
       if (Number.isFinite(dynamic) && dynamic > 0) return Math.trunc(dynamic);
     } catch { /* fall back to static approvalTtlMs */ }
   }
-  return tool?.approvalTtlMs ?? null;
+  return tool?.approvalTtlMs === 0 ? 0 : (tool?.approvalTtlMs ?? null);
 }
 
 export class ToolRegistry {
@@ -131,9 +132,11 @@ export class ToolRegistry {
             : null)),
       // Particularly sensitive approvals (for example physical computer
       // control) expire even if the dashboard card is left untouched.
-      approvalTtlMs: Number.isFinite(Number(tool.approvalTtlMs)) && Number(tool.approvalTtlMs) > 0
-        ? Math.trunc(Number(tool.approvalTtlMs))
-        : null,
+      approvalTtlMs: tool.approvalTtlMs === 0
+        ? 0
+        : (Number.isFinite(Number(tool.approvalTtlMs)) && Number(tool.approvalTtlMs) > 0
+          ? Math.trunc(Number(tool.approvalTtlMs))
+          : null),
       approvalTtlForArgs: typeof tool.approvalTtlForArgs === "function" ? tool.approvalTtlForArgs : null,
       // Checked again when an approval is used: null while the context it was
       // asked in still holds, or why it no longer does. A tool with one keeps

@@ -117,7 +117,8 @@ test("an owner turn that hits a gated tool records the card on the reply", async
   assert.deepEqual(reply.metadata.pendingApprovals, [{
     id: action.id, code: "42", summary: "Click Allow", toolName: "fleet_click", expiresAt: action.expiresAt
   }]);
-  assert.ok(action.expiresAt, "chat cards carry an expiry");
+  assert.equal(action.expiresAt, null, "chat cards do not expire on the clock");
+  assert.equal(action.noClockExpiry, true, "chat cards use state validation instead of clock expiry");
   // The call only asked: its record says so, so no client shows it as done.
   assert.deepEqual(reply.metadata.toolCalls.map((c) => [c.name, c.ok, c.approval]), [["fleet_click", true, true]]);
 

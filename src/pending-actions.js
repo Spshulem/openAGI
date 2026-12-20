@@ -89,18 +89,18 @@ export class PendingActionStore {
   // owner's own instruction ran. Every card gets a short spoken code.
   enqueue({ toolName, args, context, summary, reason, dedupeKey, supersedeKey = null, ttlMs = null, announce = true, mode = "queue", confirmCode = true, ownerIntent = null, autoApproveCategory = null, approvalSource = null, _reuse = true }) {
     const cardMode = ["queue", "chat", "owner"].includes(mode) ? mode : "queue";
-    const defaultChatTtlMs = 2 * 60 * 60 * 1000;
     const defaultFleetQueueTtlMs = 2 * 60 * 60 * 1000;
     const defaultQueueTtlMs = 7 * 24 * 60 * 60 * 1000;
     const maxTtlMs = cardMode === "queue" ? defaultQueueTtlMs : 24 * 60 * 60 * 1000;
     const isFleetTool = typeof toolName === "string" && toolName.startsWith("fleet_");
-    const effectiveTtlMs = (ttlMs === null || ttlMs === undefined)
-      ? (cardMode === "chat"
-        ? defaultChatTtlMs
-        : cardMode === "queue"
+    const explicitNoExpiry = ttlMs === 0 || (cardMode === "chat" && (ttlMs === null || ttlMs === undefined));
+    const effectiveTtlMs = explicitNoExpiry
+      ? 0
+      : (ttlMs === null || ttlMs === undefined)
+        ? (cardMode === "queue"
           ? (isFleetTool ? defaultFleetQueueTtlMs : defaultQueueTtlMs)
           : null)
-      : ttlMs;
+        : ttlMs;
     const boundedDedupeKey = typeof dedupeKey === "string" && dedupeKey
       ? dedupeKey.slice(0, 500)
       : cardMode === "chat" ? argsDigest(toolName, args, context?.sessionId) : null;
@@ -163,6 +163,7 @@ export class PendingActionStore {
       createdAt,
       raisedAt: createdAt,
       expiresAt: boundedTtlMs ? new Date(createdMs + boundedTtlMs).toISOString() : null,
+      ...(explicitNoExpiry ? { noClockExpiry: true } : {}),
       decidedAt: null,
       decidedBy: null,
       result: null,
@@ -466,6 +467,7 @@ export class PendingActionStore {
     const legacyQueueMaxAgeMs = 7 * 24 * 60 * 60 * 1000;
     for (const action of this.actions.values()) {
       if (action.status !== "pending") continue;
+      if (action.noClockExpiry === true && !action.expiresAt) continue;
       let expired = false;
       if (action.expiresAt) {
         const expiresAt = Date.parse(action.expiresAt);

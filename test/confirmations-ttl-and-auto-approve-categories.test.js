@@ -50,8 +50,6 @@ test("chat-confirmed internal fleet tools use 2-hour TTL while UI, merges, deplo
   const registry = new ToolRegistry();
   registerFleetTools(registry, sup);
 
-  const TWO_HOURS = 2 * 60 * 60_000;
-  const TEN_MINUTES = 10 * 60_000;
   for (const name of [
     "fleet_dispatch_goal",
     "fleet_start_session",
@@ -61,19 +59,26 @@ test("chat-confirmed internal fleet tools use 2-hour TTL while UI, merges, deplo
     "fleet_organize_project",
     "fleet_switch_provider",
     "fleet_track_work",
-    "fleet_act_active_work"
-  ]) {
-    assert.equal(registry.get(name)?.approvalTtlMs, TWO_HOURS, `${name} should use 2h TTL`);
-  }
-  for (const shortName of [
+    "fleet_act_active_work",
     "fleet_click",
     "fleet_app",
     "fleet_act_card",
     "fleet_batch_cards",
+    "fleet_send_message",
     "self_fix_start",
     "self_fix_revise"
   ]) {
-    assert.equal(registry.get(shortName)?.approvalTtlMs, TEN_MINUTES, `${shortName} must keep short 10m TTL`);
+    assert.equal(registry.get(name)?.approvalTtlMs, 0, `${name} should use state-based validation with no arbitrary clock expiry`);
+  }
+  for (const validatedName of [
+    "fleet_send_message",
+    "fleet_act_card",
+    "fleet_batch_cards",
+    "fleet_answer_question",
+    "fleet_click",
+    "fleet_dispatch_goal"
+  ]) {
+    assert.equal(typeof registry.get(validatedName)?.approvalStillValid, "function", `${validatedName} must validate live state at approval time`);
   }
 });
 
