@@ -360,7 +360,7 @@ export async function fleetScan(supervisor, { waitMs = SCAN_WAIT_MS } = {}) {
   return { scan: outcome === "running" ? "still running; this is the previous scan, ask again in a minute" : "failed; this is the previous scan", ...previous };
 }
 
-function formatThreadResult(state, row, key) {
+function formatThreadResult(state, row, key, supervisor = null) {
   const questions = (state.questions ?? [])
     .filter((q) => q.threadKey === key || (Array.isArray(q.threadKeys) && q.threadKeys.includes(key)))
     .map((q) => ({ id: q.id, title: q.title, body: q.body ?? "", options: q.options ?? [], kind: q.kind ?? null, prRef: q.prRef ?? null, createdAt: q.createdAt ?? null }));
@@ -368,7 +368,36 @@ function formatThreadResult(state, row, key) {
     .slice(0, 8).map(action => ({ actionId: action.id ?? null, status: action.status ?? "unknown",
       route: action.route ?? null, detail: clip(action.detail ?? "", 200),
       unconfirmed: action.unconfirmed === true, at: action.finishedAt ?? action.at ?? null }));
+  const queuedMessages = [];
+  try {
+    if (key.startsWith("coding:")) {
+      const chatId = key.slice("coding:".length).trim();
+      const chatQueue = supervisor?.runtime?.codingChatQueue ?? supervisor?.runtime?.getCodingChatQueue?.() ?? null;
+      if (chatId && typeof chatQueue?.list === "function") {
+        for (const item of chatQueue.list(chatId) ?? []) {
+          if (["queued", "waiting_for_host", "editing"].includes(item?.status)) {
+            queuedMessages.push({
+              id: item.requestId ?? null,
+              status: item.status,
+              preview: clip(String(item.text ?? ""), 160),
+              queuedAt: item.createdAt ?? item.enqueuedAt ?? null
+            });
+          }
+        }
+      }
+    } else if (typeof supervisor?.store?.queuedOwnerMessages === "function") {
+      for (const item of supervisor.store.queuedOwnerMessages(key) ?? []) {
+        queuedMessages.push({
+          id: item.id ?? item.queueId ?? null,
+          status: "queued",
+          preview: clip(String(item.text ?? item.message ?? ""), 160),
+          queuedAt: item.queuedAt ?? item.createdAt ?? null
+        });
+      }
+    }
+  } catch { /* non-fatal queue inspection */ }
   return { scannedAt: state.snapshot?.at ?? null, thread: { ...row, health: healthOf(row) }, questions,
+    ...(queuedMessages.length ? { queuedMessages: queuedMessages.slice(0, 10) } : {}),
     recentDeliveries, deliveryEvidence: "Journal records for this target only. An empty list means delivery is unverified; it does not prove failure. Only sent without unconfirmed confirms delivery, not completion of the requested work." };
 }
 
@@ -377,16 +406,16 @@ export function fleetThread(supervisor, args = {}) {
   if (!key) throw new Error("Pass a thread key from fleet_status, like codex:<id>.");
   const state = readState(supervisor);
   const row = (state.snapshot?.threads ?? []).find((item) => item?.key === key);
-  if (row) return formatThreadResult(state, row, key);
+  if (row) return formatThreadResult(state, row, key, supervisor);
   if (typeof supervisor.threadDetail === "function") {
     const detail = supervisor.threadDetail(key);
     if (detail && typeof detail.then === "function") {
       return detail.then((resolved) => {
         if (!resolved) throw new Error(`No fleet thread with key "${clip(key, KEY_MAX)}". Call fleet_status or fleet_search for the current keys.`);
-        return formatThreadResult(state, resolved, key);
+        return formatThreadResult(state, resolved, key, supervisor);
       });
     }
-    if (detail) return formatThreadResult(state, detail, key);
+    if (detail) return formatThreadResult(state, detail, key, supervisor);
   }
   throw new Error(`No fleet thread with key "${clip(key, KEY_MAX)}". Call fleet_status for the current keys.`);
 }
@@ -412,8 +441,8 @@ export function registerFleetTools(registry, supervisor, options = {}) {
     parameters: { type: "object", properties: { key: { type: "string", maxLength: KEY_MAX } }, required: ["key"], additionalProperties: false },
     handler: (args) => fleetThread(supervisor, args) });
   if (typeof supervisor.sendOwnerMessage === "function") registry.register({ name: "fleet_send_message", source: SOURCE, needsConfirmation: true, supervisorAutoApprove: true,
-    description: "Send the owner's own message to one coding thread the supervisor watches (key from fleet_status or fleet_search, including Paseo `paseo:<serverId>.<agentId>` and Workbench `workbench:<sessionId>`). For Paseo sessions (`paseo:<serverId>.<agentId>`): if the session is mid-turn, messages queue cleanly behind the active turn by default (`queue` defaults to true for busy Paseo sessions; pass `queue: false` only if you want to steer/interrupt immediately) and deliver automatically once the turn finishes—NEVER create a new 'Continue'/'Resume' session just because an existing session is busy. Never blindly keep resending the same prompt to a session repeating a provider/model/auth error (e.g. `503 auth_not_found`, `400 unknown provider for model`): inspect live settings with `fleet_session_settings` first and adjust `serviceTier` (e.g. `ultrafast` -> `priority`) or `model` via `fleet_update_session_settings`, or escalate once to the owner. Images attached to this Supervisor turn are automatically forwarded alongside the message (unless `forwardImages: false`), and setting `attachRecentImages: true` attaches images from an earlier message in this Supervisor conversation. Runs immediately on the owner's instruction when Auto-Approve is on. Pass the owner's explicit directive faithfully—never silently rewrite an explicit owner instruction into 'read-only' or 'do not do X' and claim it is underway. A blocked or failed delivery is NOT success; report the detail.",
-    parameters: { type: "object", properties: { key: { type: "string", maxLength: KEY_MAX }, message: { type: "string", minLength: 1, maxLength: SEND_MESSAGE_MAX, description: "Your own words to the chat. To pass on text the owner wrote, use verbatim instead of retyping it." }, verbatim: { type: "object", description: "Forward the owner's own text from their current message exactly, instead of retyping it: { whole: true } for their whole message, or { from, to } with the exact opening and closing words of the span (each must appear once). Long text is delivered whole as a file with a pointer; never split it into several sends.", properties: { whole: { type: "boolean" }, from: { type: "string", minLength: 8, maxLength: 300 }, to: { type: "string", minLength: 8, maxLength: 300 } }, additionalProperties: false }, note: { type: "string", maxLength: MESSAGE_MAX, description: "With verbatim: a short line of your own put before the owner's text." }, queue: { type: "boolean", description: "Paseo: queues behind an active turn by default when the session is busy (pass false to steer/interrupt immediately). Conductor: true queues behind running background tasks; default sends now (⌘↩)." }, forwardImages: { type: "boolean", description: "Paseo only: forward images attached to this Supervisor turn (default true)." }, attachRecentImages: { type: "boolean", description: "Paseo only: attach image(s) from the owner's recent message in this conversation when none are attached on this exact turn (e.g. 'can you attach it?')." } }, required: ["key"], additionalProperties: false },
+    description: "Send the owner's own message to one coding thread the supervisor watches (key from fleet_status or fleet_search, including Paseo `paseo:<serverId>.<agentId>`, OpenAGI native `coding:<chatId>`, and Workbench `workbench:<sessionId>`). For both Paseo (`paseo:*`) and OpenAGI native coding (`coding:*`) sessions: if the session is mid-turn, messages queue cleanly behind the active turn by default (`queue: true`) and deliver sequentially in FIFO order once the active turn finishes (pass `queue: false` only to steer/interrupt immediately)—NEVER create a new 'Continue'/'Resume' session just because an existing session is busy. If you want to run parallel work that keeps the parent session's context without waiting in its queue, use `fleet_start_session` with `fromThreadKey` and `fork: true` instead. Never blindly keep resending the same prompt to a session repeating a provider/model/auth error (e.g. `503 auth_not_found`, `400 unknown provider for model`): inspect live settings with `fleet_session_settings` first and adjust `serviceTier` (e.g. `ultrafast` -> `priority`) or `model` via `fleet_update_session_settings`, or escalate once to the owner. Images attached to this Supervisor turn are automatically forwarded alongside the message (unless `forwardImages: false`), and setting `attachRecentImages: true` attaches images from an earlier message in this Supervisor conversation. Runs immediately on the owner's instruction when Auto-Approve is on. Pass the owner's explicit directive faithfully—never silently rewrite an explicit owner instruction into 'read-only' or 'do not do X' and claim it is underway. A blocked or failed delivery is NOT success; report the detail.",
+    parameters: { type: "object", properties: { key: { type: "string", maxLength: KEY_MAX }, message: { type: "string", minLength: 1, maxLength: SEND_MESSAGE_MAX, description: "Your own words to the chat. To pass on text the owner wrote, use verbatim instead of retyping it." }, verbatim: { type: "object", description: "Forward the owner's own text from their current message exactly, instead of retyping it: { whole: true } for their whole message, or { from, to } with the exact opening and closing words of the span (each must appear once). Long text is delivered whole as a file with a pointer; never split it into several sends.", properties: { whole: { type: "boolean" }, from: { type: "string", minLength: 8, maxLength: 300 }, to: { type: "string", minLength: 8, maxLength: 300 } }, additionalProperties: false }, note: { type: "string", maxLength: MESSAGE_MAX, description: "With verbatim: a short line of your own put before the owner's text." }, queue: { type: "boolean", description: "Paseo & OpenAGI native coding (`coding:*`): queues behind an active turn in FIFO order by default when the session is busy (pass false only to steer/interrupt immediately). Conductor: true queues behind running background tasks; default sends now (⌘↩)." }, forwardImages: { type: "boolean", description: "Paseo only: forward images attached to this Supervisor turn (default true)." }, attachRecentImages: { type: "boolean", description: "Paseo only: attach image(s) from the owner's recent message in this conversation when none are attached on this exact turn (e.g. 'can you attach it?')." } }, required: ["key"], additionalProperties: false },
     prepareApprovalArgs: (args, context) => fleetTarget(supervisor, withVerbatim(args, context)),
     // Valid while its chat is still there and neither the owner nor the agent
     // has moved the conversation forward since the code was issued.
@@ -994,7 +1023,7 @@ export function registerFleetTools(registry, supervisor, options = {}) {
       limit: Number.isInteger(args?.limit) ? args.limit : 15
     }) });
   if (typeof supervisor.startPaseoSession === "function" || typeof supervisor.startSession === "function") registry.register({ name: "fleet_start_session", source: SOURCE, needsConfirmation: true, supervisorAutoApprove: true,
-    description: "Reuse-first coding session launcher: new sessions default to `preferences.defaultAgentLocation` (OpenAGI native coding agents by default, or Paseo when selected or overridden via `location`). Before spawning a new chat, prefer `fleet_search` or `fleet_dispatch_goal` to check for an existing session with relevant context. By default (`forceNew: false`), `fleet_start_session` checks active, idle, and wakeable sessions across both native OpenAGI (`coding:*`) and Paseo runtimes in the target workspace/project for matching PRs, titles, continuations, or strong contextual overlap and reuses the best match instead of spawning a duplicate chat. Pass `forceNew: true` ONLY when you intentionally need a separate parallel session. If a launch call times out, NEVER blindly retry with another launch tool (`fleet_dispatch_goal` or another `fleet_start_session`) or dump the task into an unrelated old chat: OpenAGI automatically deduplicates in-flight launches, reconciles sessions created during a prior timed-out launch, and prefers reusing existing sessions with context. Always picks a healthy ready provider/model and sends the initial prompt (plus any attached images). NEVER use computer-use tools to create a coding chat; always use this tool.",
+    description: "Reuse-first coding session launcher & context-preserving forker: new sessions default to `preferences.defaultAgentLocation` (OpenAGI native coding agents by default, or Paseo when selected or overridden via `location`). Before spawning a new chat, prefer `fleet_search` or `fleet_dispatch_goal` to check for an existing session with relevant context. By default (`forceNew: false`), `fleet_start_session` checks active, idle, and wakeable sessions across both native OpenAGI (`coding:*`) and Paseo runtimes in the target workspace/project for matching PRs, titles, continuations, or strong contextual overlap and reuses the best match instead of spawning a duplicate chat. Pass `fork: true` with `fromThreadKey` to fork a brand-new parallel session carrying recent conversation context, repo/branch/PR metadata, and inherited provider/model/effort (implies `forceNew: true` and uses an isolated git worktree by default for native `coding:*` sessions) without disturbing the parent's active turn. Pass `forceNew: true` ONLY when you intentionally need a separate blank parallel session. If a launch call times out, NEVER blindly retry with another launch tool (`fleet_dispatch_goal` or another `fleet_start_session`) or dump the task into an unrelated old chat: OpenAGI automatically deduplicates in-flight launches, reconciles sessions created during a prior timed-out launch, and prefers reusing existing sessions with context. Always picks a healthy ready provider/model and sends the initial prompt (plus any attached images). NEVER use computer-use tools to create a coding chat; always use this tool.",
     parameters: {
       type: "object",
       properties: {
@@ -1010,6 +1039,9 @@ export function registerFleetTools(registry, supervisor, options = {}) {
         effort: { type: "string", enum: ["minimal", "low", "medium", "high", "xhigh", "max"], description: "Optional reasoning/thinking effort level" },
         modeId: { type: "string", maxLength: 60, description: "Optional permission mode override (e.g. 'accept-edits' for OpenAGI native, or 'bypassPermissions' / 'full-access' for Paseo)" },
         forceNew: { type: "boolean", description: "Bypass contextual session reuse and force creating a brand-new coding chat (use when starting separate parallel work or when the owner explicitly requests a fresh or specific-provider session)." },
+        fork: { type: "boolean", description: "Fork from `fromThreadKey` into a brand-new parallel session carrying recent conversation context, repo/branch/PR metadata, and inherited provider/model/effort (implies `forceNew: true`, never interrupts or collapses into the parent). Use when starting parallel work that needs the parent thread's context." },
+        forkContextTurns: { type: "integer", minimum: 1, maximum: 20, description: "Number of recent turns from `fromThreadKey` to carry into the forked session (default 8)." },
+        isolatedWorktree: { type: "boolean", description: "For OpenAGI native coding sessions: create an isolated git worktree for parallel edits (defaults to true when `fork: true`, false otherwise)." },
         prompt: { type: "string", minLength: 1, maxLength: 4000 },
         attachRecentImages: { type: "boolean", description: "Attach image(s) from an earlier turn in this conversation when none were attached on this turn." }
       },
@@ -1018,7 +1050,7 @@ export function registerFleetTools(registry, supervisor, options = {}) {
     },
     prepareApprovalArgs: (args) => fleetStartSessionTarget(supervisor, args),
     approvalTtlMs: NO_CLOCK_EXPIRY,
-    approvalDedupeKey: (args, context) => `fleet-start:${digest([context?.sessionId ?? null, args.fromThreadKey ?? null, args.workspace ?? null, args.cwd ?? null, args.serverId ?? null, args.hostNodeId ?? null, args.location ?? null, args.provider ?? null, args.model ?? null, args.effort ?? null, args.forceNew === true, args.prompt, args.attachRecentImages === true])}`,
+    approvalDedupeKey: (args, context) => `fleet-start:${digest([context?.sessionId ?? null, args.fromThreadKey ?? null, args.workspace ?? null, args.cwd ?? null, args.serverId ?? null, args.hostNodeId ?? null, args.location ?? null, args.provider ?? null, args.model ?? null, args.effort ?? null, args.forceNew === true, args.fork === true, args.isolatedWorktree ?? null, args.prompt, args.attachRecentImages === true])}`,
     supersedeKey: (args) => {
       const scope = [
         args?.project ?? args?.workspace,
@@ -1027,7 +1059,7 @@ export function registerFleetTools(registry, supervisor, options = {}) {
       ].map((v) => String(v ?? "").trim().toLowerCase()).filter(Boolean).join("|");
       return scope ? `fleet-start:${scope}` : null;
     },
-    summarize: (args) => `Start ${args.resolvedLocation === "openagi" ? "OpenAGI" : "Paseo"} session in ${args.targetLabel}${args.title ? ` ("${args.title}")` : ""}${args.forceNew ? " [force new]" : ""}:\n${clip(args.prompt, 240)}`,
+    summarize: (args) => `${args.fork ? "Fork" : "Start"} ${args.resolvedLocation === "openagi" ? "OpenAGI" : "Paseo"} session ${args.fork ? "from" : "in"} ${args.targetLabel}${args.title ? ` ("${args.title}")` : ""}${args.fork ? " [parallel fork]" : (args.forceNew ? " [force new]" : "")}:\n${clip(args.prompt, 240)}`,
     handler: async (args, context) => {
       if (context?.__confirmed !== true) throw new Error("Explicit approval is required.");
       const images = resolveFleetTurnImages(args, context);
@@ -1047,6 +1079,9 @@ export function registerFleetTools(registry, supervisor, options = {}) {
         effort: args.effort ?? null,
         modeId: args.modeId ?? null,
         ...(args.forceNew === true ? { forceNew: true } : {}),
+        ...(args.fork === true ? { fork: true } : {}),
+        ...(Number.isInteger(args.forkContextTurns) ? { forkContextTurns: args.forkContextTurns } : {}),
+        ...(typeof args.isolatedWorktree === "boolean" ? { isolatedWorktree: args.isolatedWorktree } : {}),
         prompt: args.prompt,
         ...(images ? { images } : {})
       });
@@ -2871,6 +2906,9 @@ async function fleetStartSessionTarget(supervisor, args = {}) {
   const modeId = typeof args?.modeId === "string" && args.modeId.trim() ? clip(args.modeId.trim(), 60) : null;
   const resolvedLocation = resolveSessionSpawnLocation(supervisor, { location, probeCreate: false });
 
+  if (args?.fork === true && !fromThreadKey) {
+    throw new Error("fromThreadKey is required when fork is true.");
+  }
   if (fromThreadKey && (!cwd || !serverId)) {
     const refThread = supervisor?.lastThreads?.get?.(fromThreadKey)
       ?? supervisor?.knownThreads?.get?.(fromThreadKey)
@@ -2924,6 +2962,9 @@ async function fleetStartSessionTarget(supervisor, args = {}) {
     ...(effort ? { effort } : {}),
     ...(modeId ? { modeId } : {}),
     ...(args?.forceNew === true ? { forceNew: true } : {}),
+    ...(args?.fork === true ? { fork: true } : {}),
+    ...(Number.isInteger(args?.forkContextTurns) ? { forkContextTurns: args.forkContextTurns } : {}),
+    ...(typeof args?.isolatedWorktree === "boolean" ? { isolatedWorktree: args.isolatedWorktree } : {}),
     ...(args?.attachRecentImages === true ? { attachRecentImages: true } : {}),
     prompt,
     targetLabel: clip(workspace || cwd || fromThreadKey || "workspace", 80)

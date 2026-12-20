@@ -8140,10 +8140,26 @@ Command preview: ${card.command ?? "(not supplied)"}`,
         if (typeof chatQueue.drain === "function") {
           chatQueue.drain(chatId).catch(() => {});
         }
+        const enqId = enq?.receipt?.requestId ?? requestId;
+        const queuedItem = typeof chatQueue.list === "function"
+          ? (chatQueue.list(chatId) ?? []).find((i) => i.requestId === enqId)
+          : null;
+        if (queuedItem && ["queued", "waiting_for_host"].includes(queuedItem.status)) {
+          return {
+            status: "queued",
+            queued: true,
+            route: "coding-queue",
+            chatId,
+            queueId: enqId,
+            requestId: enqId,
+            receipt: enq?.receipt ?? null,
+            detail: "Message is durably queued behind the active turn on this OpenAGI coding chat and will run automatically once the current turn finishes."
+          };
+        }
         return {
           status: "sent",
           chatId,
-          requestId: enq?.receipt?.requestId ?? requestId,
+          requestId: enqId,
           detail: "queued via OpenAGI native coding queue"
         };
       } catch (err) {
@@ -8326,21 +8342,32 @@ Command preview: ${card.command ?? "(not supplied)"}`,
               safeDurableText,
               { questionId, resumeOnlyAlerts: resume, actor }
             );
+            const enqId = enq?.receipt?.requestId ?? requestId;
+            const queuedItem = typeof chatQueue.list === "function"
+              ? (chatQueue.list(chatId) ?? []).find((i) => i.requestId === enqId)
+              : null;
+            const isQueuedBehindActive = Boolean(queuedItem && ["queued", "waiting_for_host"].includes(queuedItem.status));
+            const deliveryRoute = isQueuedBehindActive ? "coding-queue" : "coding-send";
+            const deliveryDetail = isQueuedBehindActive
+              ? "Message is durably queued behind the active turn on this OpenAGI coding chat and will run automatically once the current turn finishes."
+              : "queued via OpenAGI native coding queue";
             const action = this.store.recordAction({
               threadKey: effectiveKey,
               playbook: "owner-message",
-              status: "sent",
-              route: "coding-send",
-              detail: "queued via OpenAGI native coding queue"
+              status: isQueuedBehindActive ? "queued" : "sent",
+              route: deliveryRoute,
+              detail: deliveryDetail
             });
             const watch = registerCodingWatch();
             return {
               delivery: {
-                status: "sent",
-                route: "coding-send",
+                status: isQueuedBehindActive ? "queued" : "sent",
+                ...(isQueuedBehindActive ? { queued: true, queueId: enqId } : {}),
+                route: deliveryRoute,
                 chatId,
-                requestId: enq?.receipt?.requestId ?? requestId,
+                requestId: enqId,
                 receipt: enq?.receipt ?? null,
+                ...(isQueuedBehindActive ? { detail: deliveryDetail } : {}),
                 actionId: action?.id ?? null,
                 ...(watch?.id ? { followThroughWatchId: watch.id } : {})
               }
@@ -11354,6 +11381,19 @@ Command preview: ${card.command ?? "(not supplied)"}`,
     const hold = this.ownerDirective({ project: options.project, prRef: options.prRef }, "act");
     if (hold) return { ok: false, status: "blocked", detail: directiveReason(hold.kind) };
     return startSession(this, { ...options, factory: options.factory ?? this.deps.paseoFactory });
+  }
+
+  async forkThread(fromThreadKey, options = {}) {
+    const cleanKey = String(fromThreadKey ?? "").trim();
+    if (!cleanKey) return { ok: false, status: "blocked", detail: "fromThreadKey is required to fork a thread." };
+    const hold = this.ownerDirective({ project: options.project, prRef: options.prRef }, "act");
+    if (hold) return { ok: false, status: "blocked", detail: directiveReason(hold.kind) };
+    return this.startSession({
+      ...options,
+      fromThreadKey: cleanKey,
+      fork: true,
+      forceNew: true
+    });
   }
 
   async startNativeCodingSession(options = {}) {

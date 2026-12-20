@@ -125,7 +125,7 @@ const LABEL_MAX = 80;
 const THREAD_KEY = THREAD_KEY_PATTERN;
 const APPS = new Set(["conductor", "codex"]);
 const APP_ACTIONS = new Set(["open", "quit", "restart"]);
-const THREAD_ACTIONS = new Set(["push", "mute", "unmute", "archive", "unarchive", "failover"]);
+const THREAD_ACTIONS = new Set(["push", "mute", "unmute", "archive", "unarchive", "failover", "fork"]);
 // The Supervisor's built-in review schedules, by the route a main reads
 // and changes each on.
 const SUPERVISOR_SCHEDULE_ROUTES = new Map([
@@ -2385,6 +2385,42 @@ export function createFleetRoute({ supervisor, pendingActions, dataDir, actAnswe
           if (typeof supervisor.pushNow !== "function") return fail(503, "Push now is not available.");
           const result = await supervisor.pushNow(threadKey, sendOptions);
           return ok({ delivery: result?.delivery ?? null, action: result?.action ?? null, state: state() });
+        }
+        if (parts[2] === "fork") {
+          if (typeof supervisor.forkThread !== "function") return fail(503, "Thread forking is not available.");
+          const body = (await readObject(readBody)) ?? {};
+          const prompt = typeof body.prompt === "string" ? body.prompt.trim() : "";
+          if (!prompt || prompt.length > 4000) return fail(400, "prompt must be 1-4000 characters.");
+          const title = typeof body.title === "string" && body.title.trim() ? body.title.trim().slice(0, 120) : null;
+          const location = typeof body.location === "string" && ["openagi", "paseo", "auto"].includes(body.location.trim().toLowerCase())
+            ? body.location.trim().toLowerCase()
+            : null;
+          const provider = typeof body.provider === "string" && body.provider.trim() ? body.provider.trim().slice(0, 80) : null;
+          const model = typeof body.model === "string" && body.model.trim() ? body.model.trim().slice(0, 120) : null;
+          const effort = typeof body.effort === "string" && body.effort.trim() ? body.effort.trim().slice(0, 40) : null;
+          const isolatedWorktree = typeof body.isolatedWorktree === "boolean" ? body.isolatedWorktree : undefined;
+          const rawTurns = body.forkContextTurns;
+          const forkContextTurns = rawTurns !== undefined && Number.isInteger(Number(rawTurns)) && Number(rawTurns) >= 1 && Number(rawTurns) <= 20
+            ? Number(rawTurns)
+            : 8;
+          try {
+            const result = await supervisor.forkThread(threadKey, {
+              prompt,
+              ...(title ? { title } : {}),
+              ...(location ? { location } : {}),
+              ...(provider ? { provider } : {}),
+              ...(model ? { model } : {}),
+              ...(effort ? { effort } : {}),
+              ...(isolatedWorktree !== undefined ? { isolatedWorktree } : {}),
+              forkContextTurns
+            });
+            if (!result?.ok) {
+              return fail(400, result?.detail ?? "Could not fork thread.", { result, state: state() });
+            }
+            return ok({ result, state: state() });
+          } catch (err) {
+            return fail(400, String(err?.message ?? "Could not fork thread.").slice(0, 200));
+          }
         }
         if (parts[2] === "failover") {
           if (typeof supervisor.switchPaseoProvider !== "function") return fail(503, "Provider failover is not available.");
