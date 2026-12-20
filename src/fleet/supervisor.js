@@ -92,7 +92,7 @@ import { cleanTranscriptMessageText, getTransferredPaseoRefs, isPaseoThreadTrans
 import { syncChatFromLocalTranscript } from "../coding/importers/index.js";
 import { buildRedactedHandoffBrief } from "../coding/failover.js";
 import { verifyCodexCliStatus } from "../cli-subscription-providers.js";
-import { getModelDegradationPenalty, inferProviderFamilyFromModel, isModelUnavailableError, pickHealthyProviderAndModel, probeProxyAvailableProviders, recordModelTransientFailure } from "./proxy-health.js";
+import { extractMentionedModelId, getModelDegradationPenalty, inferProviderFamilyFromModel, isModelUnavailableError, isProviderFailoverErrorReason, isRateLimitOrCooldownError, pickHealthyProviderAndModel, probeProxyAvailableProviders, recordModelTransientFailure } from "./proxy-health.js";
 import { readExhaustedLoadBalancerProviders } from "./lb-status.js";
 import { autoResumeOwnsPaseoFailover, priorityModelFor } from "./provider-priority.js";
 import { WORD_OF_MODEL_CACHE_TTL_MS, refreshWordOfModelCache } from "./word-of-model.js";
@@ -13328,17 +13328,21 @@ Command preview: ${card.command ?? "(not supplied)"}`,
     const unavailableModelsByProvider = parsed?.serverId
       ? (this.store.unavailableModelsByProvider?.(parsed.serverId) ?? {})
       : {};
-    const healthySleepingRespawn = Boolean(respawnSleeping && !thread?.error?.kind);
+    const combinedFailoverReason = `${failoverReason} ${String(thread.error?.text ?? "")}`;
+    const healthySleepingRespawn = Boolean(respawnSleeping && !isProviderFailoverErrorReason(failoverReason, thread?.error));
+    const mentionedModel = !healthySleepingRespawn ? extractMentionedModelId(combinedFailoverReason) : null;
+    const isRateLimitCooldown = isRateLimitOrCooldownError(combinedFailoverReason);
     const ancestorExcludeModels = [
       ...(srcProvider && Array.isArray(chain.triedModelsByProvider?.[srcProvider]) ? chain.triedModelsByProvider[srcProvider] : []),
-      ...(!healthySleepingRespawn && srcModel ? [srcModel] : [])
+      ...(!healthySleepingRespawn && srcModel ? [srcModel] : []),
+      ...(mentionedModel ? [mentionedModel] : [])
     ];
     // Allow at most 1 same-provider model retry per chain; if that retry also
     // failed (or this provider was already tried in an earlier hop), cross over
     // to an alternate provider instead of ping-ponging between two broken models.
     const allowSameProvider = healthySleepingRespawn
       ? true
-      : (chain.sameProviderHops < 1 && !(srcProvider && chain.triedProviders?.has?.(srcProvider)));
+      : (!isRateLimitCooldown && chain.sameProviderHops < 1 && !(srcProvider && chain.triedProviders?.has?.(srcProvider)));
     let exhaustedProviders = [];
     const readExhausted = this.deps.readExhaustedProviders
       ?? (process.env.NODE_TEST_CONTEXT ? null : () => readExhaustedLoadBalancerProviders());
@@ -16439,9 +16443,9 @@ Command preview: ${card.command ?? "(not supplied)"}`,
 
   hasOpenActionableCardForPrOrThread(threadKey, prRef, pendingAsks = []) {
     const targetPr = prRef ? String(prRef).trim().toLowerCase() : null;
-    const isGenericJudgeTitle = (q) => q?.askedBy === "judge" && /(?:^|:\s*)needs your decision[.!]?$/i.test(String(q?.title ?? "").trim());
+    const isJudgeAsk = (q) => q?.kind === "agent-ask" && q?.askedBy === "judge";
     const matches = (q) => {
-      if (!q || isGenericJudgeTitle(q)) return false;
+      if (!q || isJudgeAsk(q)) return false;
       const actionable = ["ready", "agent-ask", "agent-card", "prompt"].includes(q.kind) || isGoalGateQuestion(q);
       if (!actionable) return false;
       if (threadKey && q.threadKey === threadKey) return true;
@@ -17569,7 +17573,15 @@ Command preview: ${card.command ?? "(not supplied)"}`,
       const activeGoal = this.activeWork.findActiveGoalForThread(thread.key, thread.prRefs?.[0] ?? null);
       const attnReason = thread.meta?.requiresAttention === true ? String(thread.meta?.attentionReason ?? "") : "";
       const isGenericAgentError = thread.agentStatus === "error" && (!thread.error?.kind || thread.error.kind === "other");
-      const isErr = attnReason === "error" || Boolean(thread.error) || isGenericAgentError;
+      const openCooldownErrCard = (thread.agentStatus === "aborted" || thread.meta?.paseoClosed === true)
+        ? (store.openQuestions().find((q) =>
+            q.kind === "session-error"
+            && q.threadKey === thread.key
+            && isRateLimitOrCooldownError(q.body ?? "")
+          ) ?? null)
+        : null;
+      const isOpenCooldownErr = Boolean(openCooldownErrCard);
+      const isErr = attnReason === "error" || Boolean(thread.error) || isGenericAgentError || isOpenCooldownErr;
 
       // Historical owner precedent recovery nudges (e.g. AppFolio -> buildbetter-staging MCP,
       // TestFlight MISSING_EXPORT_COMPLIANCE, transient stream disconnect).
@@ -17724,13 +17736,16 @@ Command preview: ${card.command ?? "(not supplied)"}`,
       const isConfiguredCompletion = this.config?.completionCards === true
         && ["idle-no-pr", "done"].includes(classified.state)
         && Boolean(thread.lastAgentAt && (!thread.lastUserAt || Date.parse(thread.lastAgentAt) >= Date.parse(thread.lastUserAt)));
-      if (!isPaseoAttention && !isConfiguredCompletion && !isGenericAgentError) continue;
-      const bodySource = stripAgentInternalMarkup(thread.error?.text || thread.lastAgentFull || thread.lastAgentText || (isGenericAgentError ? (classified.reason || "Session hit an error") : ""));
+      if (!isPaseoAttention && !isConfiguredCompletion && !isGenericAgentError && !isOpenCooldownErr) continue;
+      const rawBodyText = stripAgentInternalMarkup(thread.error?.text || thread.lastAgentFull || thread.lastAgentText || (isGenericAgentError ? (classified.reason || "Session hit an error") : ""));
+      const bodySource = (isOpenCooldownErr && !isRateLimitOrCooldownError(rawBodyText))
+        ? stripAgentInternalMarkup(openCooldownErrCard.body || rawBodyText)
+        : rawBodyText;
       if (!bodySource) continue;
       const stampIso = thread.lastAgentAt || thread.lastActivityAt || null;
       const stampMs = Date.parse(stampIso ?? "") || 0;
       const reviewedMs = store.reviewedCompletionAt(thread.key);
-      if (reviewedMs > 0 && stampMs > 0 && reviewedMs >= stampMs - 500) continue;
+      if (!isOpenCooldownErr && reviewedMs > 0 && stampMs > 0 && reviewedMs >= stampMs - 500) continue;
       const qKind = isErr ? "session-error" : "completed";
       const threadPrRef = thread.prRefs?.[0] ?? null;
       const threadPr = threadPrRef ? (prs.get(threadPrRef) ?? null) : null;
@@ -17836,7 +17851,7 @@ Command preview: ${card.command ?? "(not supplied)"}`,
               } else if (thread.kind === "paseo" || keyStr.startsWith("paseo:")) {
                 const chainInfo = store.failoverChainInfo?.(thread.key) ?? { recentHops: 0 };
                 this._paseoClosedRespawnCooldown ??= new Map();
-                const isClosedPaseo = Boolean(thread.meta?.paseoClosed);
+                const isClosedPaseo = Boolean(thread.meta?.paseoClosed || thread.agentStatus === "aborted");
                 const cooldownOkForClosed = !isClosedPaseo || ((this._paseoClosedRespawnCooldown.get(thread.key) ?? 0) <= started && sleepingRespawnsThisTick < MAX_SLEEPING_RESPAWNS_PER_TICK);
                 if (chainInfo.recentHops < 2 && cooldownOkForClosed) {
                   if (isClosedPaseo) this._paseoClosedRespawnCooldown.set(thread.key, started + AUTO_MODEL_FAILOVER_COOLDOWN_MS);
@@ -17900,6 +17915,8 @@ Command preview: ${card.command ?? "(not supplied)"}`,
           }
         }
       }
+      // Do not churn/re-upsert an existing open 429 session-error card if auto-recovery did not run (e.g., watchOnly or hop-limited).
+      if (isOpenCooldownErr && !isPaseoAttention && !isConfiguredCompletion && !isGenericAgentError) continue;
       // Suppress synthetic canary / smoke-test completion cards and never
       // mislabel an unresolved disk failure or active blocker as "finished".
       if (qKind === "completed") {
@@ -19606,12 +19623,12 @@ Command preview: ${card.command ?? "(not supplied)"}`,
         this.resolveOutreach(older, "resolved", "dismissed");
       }
     }
-    const isGenericJudgeAsk = (q) => q?.kind === "agent-ask" && q?.askedBy === "judge" && /(?:^|:\s*)needs your decision[.!]?$/i.test(String(q?.title ?? "").trim());
-    const openCanonical = store.openQuestions().filter((q) => !isGenericJudgeAsk(q) && (["ready", "agent-ask", "agent-card", "prompt"].includes(q.kind) || isGoalGateQuestion(q)));
+    const isJudgeAsk = (q) => q?.kind === "agent-ask" && q?.askedBy === "judge";
+    const openCanonical = store.openQuestions().filter((q) => !isJudgeAsk(q) && (["ready", "agent-ask", "agent-card", "prompt"].includes(q.kind) || isGoalGateQuestion(q)));
     const canonicalPrRefs = new Set(openCanonical.map((q) => q.prRef ? String(q.prRef).trim().toLowerCase() : null).filter(Boolean));
     const canonicalThreads = new Set(openCanonical.map((q) => q.threadKey).filter(Boolean));
     for (const q of store.openQuestions()) {
-      if (!isGenericJudgeAsk(q)) continue;
+      if (!isJudgeAsk(q)) continue;
       const qPr = q.prRef ? String(q.prRef).trim().toLowerCase() : null;
       if ((qPr && canonicalPrRefs.has(qPr)) || (q.threadKey && canonicalThreads.has(q.threadKey))) {
         store.resolveQuestion(q.id, "superseded by existing open PR decision card");

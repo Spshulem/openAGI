@@ -8,6 +8,7 @@ import { withPaseo, hostApi, providerLimitNotice } from "./sources/paseo.js";
 import { attachmentManifest, filesFingerprint } from "./handoff-blobs.js";
 import { enforceCreatedPaseoSessionSettings } from "./paseo-settings.js";
 import { priorityModelFor, priorityOrder } from "./provider-priority.js";
+import { extractMentionedModelId, isProviderFailoverErrorReason, isRateLimitOrCooldownError } from "./proxy-health.js";
 
 const active = new Set();
 
@@ -579,10 +580,15 @@ export async function failoverPaseoSessionProvider({
     const unavailableMap = unavailableModelsByProvider && typeof unavailableModelsByProvider === "object"
       ? unavailableModelsByProvider
       : {};
-    const extraExcludedSame = (Array.isArray(excludeModelIds) ? excludeModelIds : [])
+    const combinedReason = `${String(reason ?? "")} ${String(thread?.error?.text ?? "")}`;
+    const healthySleepingRespawn = Boolean(respawnSleeping && !isProviderFailoverErrorReason(reason, thread?.error));
+    const mentionedModel = !healthySleepingRespawn ? extractMentionedModelId(combinedReason) : null;
+    const extraExcludedSame = [
+      ...(Array.isArray(excludeModelIds) ? excludeModelIds : []),
+      ...(mentionedModel ? [mentionedModel] : [])
+    ]
       .map((m) => String(m ?? "").trim().toLowerCase())
       .filter(Boolean);
-    const healthySleepingRespawn = Boolean(respawnSleeping && !thread?.error?.kind);
     const excludedModelsFor = (providerId) => {
       const p = String(providerId ?? "").trim().toLowerCase();
       const hostBlocked = Array.isArray(unavailableMap[p])
@@ -593,8 +599,8 @@ export async function failoverPaseoSessionProvider({
         : hostBlocked;
       return [...new Set(base.filter(Boolean))];
     };
-    const combinedReason = `${String(reason ?? "")} ${String(thread?.error?.text ?? "")}`;
-    const routeScopedFailure = /model|capacity|overload|route|unknown provider|unavailable/i.test(combinedReason)
+    const routeScopedFailure = !isRateLimitOrCooldownError(combinedReason)
+      && /model|capacity|overload|route|unknown provider|unavailable/i.test(combinedReason)
       && !/usage|weekly|daily|session\s+limit|quota|rate\s+limit|logged\s*out|auth|no\s+auth\s+available|no\s+available\s+accounts|out\s+of\s+credits|all\s+accounts\s+(?:are\s+)?(?:disabled|exhausted|unavailable)|provider\s+(?:is\s+)?(?:disabled|unavailable)/i.test(combinedReason);
     // Prefer a different ready model on the same provider first (at most once
     // per chain via `allowSameProvider`). For a healthy sleeping respawn (no
