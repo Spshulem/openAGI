@@ -119,10 +119,15 @@ final class FleetSupervisorViewportTests: XCTestCase {
   }
 
   private func scrollUp(in root: NSView) async throws {
+    // A synchronous snapshot can finish in the same layout pass as the
+    // initial scrollTo. Let AppKit commit it before simulating reader input.
+    try await Task.sleep(for: .milliseconds(100))
     let scroll = try XCTUnwrap(scrollView(root))
     scroll.contentView.scroll(to: .zero)
     scroll.reflectScrolledClipView(scroll.contentView)
     try await Task.sleep(for: .milliseconds(250))
+    XCTAssertEqual(scroll.contentView.bounds.minY, 0, accuracy: 1,
+                   "The transcript must stay scrolled up before the next action")
   }
 
   private func scrollView(_ root: NSView) -> NSScrollView? {
