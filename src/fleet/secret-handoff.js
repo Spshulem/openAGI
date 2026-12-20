@@ -676,6 +676,7 @@ export async function deliverSecretToSession(
     queue = true,
     cleanupAfterUse = true,
     allowPlaintextFallback = false,
+    allowLocalDirect = false,
     confirmed = false,
     factory
   } = {}
@@ -776,6 +777,19 @@ export async function deliverSecretToSession(
         } catch { /* best-effort pre-upload archive probe */ }
       }
       if (typeof api?.uploadFile !== "function") {
+        const canWriteLocalDirect = isSelfHost && (allowLocalDirect === true || (!factory && typeof supervisor?.dataDir === "string" && supervisor.dataDir.trim() !== ""));
+        if (canWriteLocalDirect) {
+          const secretDir = path.join(supervisor.dataDir || os.tmpdir(), "fleet", "paseo-secrets");
+          fs.mkdirSync(secretDir, { recursive: true, mode: 0o700 });
+          const localPath = path.join(secretDir, fileName);
+          fs.writeFileSync(localPath, envBytes, { mode: 0o600 });
+          try { fs.chmodSync(localPath, 0o600); } catch { /* best-effort */ }
+          const statSize = fs.statSync(localPath).size;
+          if (statSize !== envBytes.length) {
+            return { error: `local secret file size mismatch (${statSize} != ${envBytes.length})`, orphanPath: localPath, isSelfHost: true };
+          }
+          return { path: localPath, size: envBytes.length, uploadId: null, isSelfHost: true, localDirect: true };
+        }
         return { unsupported: true };
       }
       const res = await api.uploadFile({

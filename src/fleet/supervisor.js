@@ -2469,6 +2469,15 @@ export class FleetSupervisor {
           continue;
         }
       }
+      if ((question.kind === "stuck" || question.kind === "ready") && inferredRef && inferredRefs.length <= 1) {
+        const prInfo = this.resolveKnownPrForQuestion(question, known, inferredRef);
+        if (prInfo?.state === "MERGED") {
+          const number = parsePrRef(prInfo.ref ?? inferredRef)?.number;
+          this.store.resolveQuestion(question.id, `${number ? `#${number}` : "PR"} merged`, PR_CLOSED);
+          this.resolveOutreach(question, "resolved", "dismissed");
+          continue;
+        }
+      }
       const entry = mergeCardBlocked(ledger, { ...question, prRef: inferredRef ?? question.prRef, mergeAsk: question.mergeAsk === true });
       if (!entry) continue;
       // The same wording as settledAsk ("#7 merged").
@@ -11718,8 +11727,11 @@ Command preview: ${card.command ?? "(not supplied)"}`,
         const eventId = event.eventId ?? `coding:${chat.chatId}:${event.seq ?? normalized.length + 1}`;
         const at = event.ts ?? event.at ?? event.createdAt ?? null;
         if (event.role === "user") {
+          const eventSource = String(event.source ?? event.metadata?.origin ?? "").toLowerCase();
+          if (eventSource === "supervisor" || eventSource === "system" || eventSource === "cron") continue;
           const text = ownerRequestText(raw, { includeReplies: true });
           if (!text) continue;
+          if (/^(?:UPDATE\s+FROM\s+SPENCER:|STATUS\s+NOTE:|You\s+are\s+working\s+in\s+isolated\s+worktree\b|You\s+are\s+building\b|Merge\s+command:|Open\s+PR\s+using\b|\[OpenAGI\b|Previous\s+conversation\s*\(reference\s+only|DECISION\s+CONTEXT\b)/i.test(text)) continue;
           latestOwnerMessageId = eventId;
           normalized.push({
             id: eventId,
@@ -11937,7 +11949,7 @@ Command preview: ${card.command ?? "(not supplied)"}`,
     };
   }
 
-  getRequests({ limit = 250, status = null, windowDays = 14, messages = null } = {}) {
+  getRequests({ limit = 250, status = null, windowDays = 14, filterByWindow = false, messages = null } = {}) {
     const msgs = Array.isArray(messages) ? messages : this.getSupervisorChatMessages();
     const portfolio = this.getPortfolio();
     const activeWork = this.activeWork.projectAllItems();
@@ -11951,6 +11963,7 @@ Command preview: ${card.command ?? "(not supplied)"}`,
       limit,
       statusFilter: status,
       windowDays,
+      filterByWindow,
       now: this.now()
     });
   }
@@ -11960,11 +11973,11 @@ Command preview: ${card.command ?? "(not supplied)"}`,
   // requests; this read reuses that ledger and only refreshes live state used
   // to close or reclassify existing rows. New transcript intake continues in
   // reconcileOwnerRequestIntake() on the normal fleet cadence.
-  getRequestsFast({ limit = 250, status = null, project = null, windowDays = 14 } = {}) {
+  getRequestsFast({ limit = 250, status = null, project = null, windowDays = 14, filterByWindow = false } = {}) {
     const now = this.now();
     const cached = this._fastRequestsCache;
     if (cached && cached.windowDays >= windowDays && now - cached.cachedAt < 15_000) {
-      return this._filterFastRequests(cached.result, { limit, status, project, windowDays, now });
+      return this._filterFastRequests(cached.result, { limit, status, project, windowDays, filterByWindow, now });
     }
     const state = this.getState();
     const portfolio = this.getPortfolio({ limit: 100 });
@@ -11989,10 +12002,10 @@ Command preview: ${card.command ?? "(not supplied)"}`,
       now
     });
     this._fastRequestsCache = { cachedAt: now, windowDays, result };
-    return this._filterFastRequests(result, { limit, status, project, windowDays, now });
+    return this._filterFastRequests(result, { limit, status, project, windowDays, filterByWindow, now });
   }
 
-  _filterFastRequests(result, { limit = 250, status = null, project = null, windowDays = 14, now = this.now() } = {}) {
+  _filterFastRequests(result, { limit = 250, status = null, project = null, windowDays = 14, filterByWindow = false, now = this.now() } = {}) {
     const cutoff = now - Math.max(1, Math.min(90, Number(windowDays) || 14)) * 86_400_000;
     const normStatus = typeof status === "string" ? status.trim().toLowerCase() : "";
     const normProject = typeof project === "string" ? project.trim().toLowerCase() : "";
@@ -12012,11 +12025,15 @@ Command preview: ${card.command ?? "(not supplied)"}`,
       waitingOnYou: items.filter(item => item.stage === "waiting_on_you").length,
       movingForward: items.filter(item => item.stage === "moving_forward").length,
       done: items.filter(item => item.stage === "done" && item.status !== "dismissed").length,
-      dismissed: items.filter(item => item.status === "dismissed").length
+      dismissed: items.filter(item => item.status === "dismissed").length,
+      blocked: items.filter(item => ["blocked", "retrying", "unblocking"].includes(item.status)).length,
+      retrying: items.filter(item => item.status === "retrying").length,
+      unblocking: items.filter(item => item.status === "unblocking").length,
+      readyToVerify: items.filter(item => item.readyToVerify).length
     };
-    const counts = !normStatus && !normProject && result?.counts
-      ? { ...result.counts }
-      : filteredCounts;
+    const counts = filterByWindow || normStatus || normProject || !result?.counts
+      ? filteredCounts
+      : { ...result.counts };
     return {
       ...(result ?? {}),
       at: new Date(now).toISOString(),
