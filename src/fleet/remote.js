@@ -1425,6 +1425,9 @@ export class RemoteFleetSupervisor {
     };
   }
   async getSearchIndexStats() { return this.request('GET', '/fleet/api/search/index'); }
+  async organTelemetry({ includeRemote = true } = {}) {
+    return this.request('GET', `/fleet/api/organ?remote=${includeRemote ? '1' : '0'}`);
+  }
   async reindexSearchIndex(options = {}) { return this.request('POST', '/fleet/api/search/reindex', options); }
   async updatePreferences(input = {}, options = {}) {
     return (await this.request('POST', '/fleet/api/preferences', input, {
