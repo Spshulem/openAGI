@@ -2158,7 +2158,16 @@ export function createFleetRoute({ supervisor, pendingActions, dataDir, actAnswe
         const width = Number.isFinite(rawW) ? Math.max(320, Math.min(2560, Math.round(rawW))) : 1440;
         const height = Number.isFinite(rawH) ? Math.max(320, Math.min(2560, Math.round(rawH))) : 900;
         try {
-          const buffer = await captureWebsiteScreenshot(parsedUrl.href, { width, height, timeoutMs: 25_000 });
+          let buffer;
+          try {
+            buffer = await captureWebsiteScreenshot(parsedUrl.href, { width, height, timeoutMs: 25_000 });
+          } catch (err) {
+            if (/No local Chromium binary found/i.test(String(err?.message ?? "")) && typeof supervisor?.captureWebsiteScreenshot === "function") {
+              buffer = await supervisor.captureWebsiteScreenshot(parsedUrl.href, { width, height });
+            } else {
+              throw err;
+            }
+          }
           return ok({
             ok: true,
             mimeType: "image/png",
