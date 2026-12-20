@@ -262,12 +262,22 @@ export class ProactiveObserver {
       const mode = learnedModeFor("suggestions", client);
       if (mode === "off") return null;
       const scored = await client.scoreSuggestion({
+        id: proposal.id,
         title: proposal.title,
         rationale: proposal.rationale,
-        category: proposal.category
+        category: proposal.category,
+        bucket: proposal.bucket,
+        source: proposal.source
       });
       if (!scored) return null;
-      const learned = { pAccept: scored.pAccept, version: scored.version, mode };
+      const learned = {
+        pAccept: scored.pAccept,
+        version: scored.version,
+        mode,
+        ...(scored.decisionId ? { decisionId: scored.decisionId } : {}),
+        ...(scored.sigma !== null && scored.sigma !== undefined ? { sigma: scored.sigma } : {}),
+        ...(scored.route ? { route: scored.route } : {})
+      };
       if (mode !== "live") return { learned };
       const health = await client.health();
       const threshold = health?.thresholds?.suggestion;

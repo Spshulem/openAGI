@@ -127,6 +127,21 @@ export class GroundedOutcomes {
       if (existing) return existing;
       const outcome = this.outcomes.recordWork({ kind: "work-draft", refId: draft.id, signal, metadata: routingMetadata(signal) });
       this._requestCluster(outcome, draft.title);
+      const client = this.runtime?.modelClient;
+      if (client?.enabled?.() && typeof client.decideDraft === "function") {
+        Promise.resolve(client.decideDraft(draft)).then((scored) => {
+          if (!scored) return;
+          patchOutcomeMetadata(this.outcomes, outcome, {
+            learned: {
+              pApprove: scored.pApprove,
+              version: scored.version,
+              ...(scored.decisionId ? { decisionId: scored.decisionId } : {}),
+              ...(scored.sigma !== null && scored.sigma !== undefined ? { sigma: scored.sigma } : {}),
+              ...(scored.route ? { route: scored.route } : {})
+            }
+          });
+        }).catch(() => {});
+      }
       return outcome;
     });
   }
@@ -153,7 +168,8 @@ export class GroundedOutcomes {
     return this._safe(() => {
       let outcome = this.outcomes.byWorkRef("work-suggestion", suggestion.id);
       if (!outcome) {
-        outcome = this.outcomes.recordWork({ kind: "work-suggestion", refId: suggestion.id, at: suggestion.proposedAt });
+        const meta = suggestion?.learned?.decisionId ? { learned: suggestion.learned } : undefined;
+        outcome = this.outcomes.recordWork({ kind: "work-suggestion", refId: suggestion.id, at: suggestion.proposedAt, metadata: meta });
         this._requestCluster(outcome, suggestion.title);
       }
       return outcome?.id ?? null;

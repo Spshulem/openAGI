@@ -4539,6 +4539,17 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
       if (method === "POST" && pathname === "/scrutiny/fit") {
         return sendJson(res, 200, runtime.scrutinyFitter?.fit() ?? { error: "no fitter" });
       }
+      if (method === "GET" && pathname === "/learning/organ") {
+        if (typeof runtime.modelClient?.telemetry === "function") {
+          return sendJson(res, 200, await runtime.modelClient.telemetry());
+        }
+        return sendJson(res, 200, {
+          ok: true,
+          enabled: Boolean(runtime.modelClient?.enabled?.()),
+          backend: runtime.modelClient?.enabled?.() ? "legacy-local-model" : "none"
+        });
+      }
+
       if (method === "GET" && pathname === "/outcomes") {
         const limit = Number.parseInt(url.searchParams.get("limit") ?? "50", 10);
         const kind = url.searchParams.get("kind");

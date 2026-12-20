@@ -1717,6 +1717,7 @@ export class AgentHost {
       const lateFields = state ? !state.settled : false;
       const turnScore = chatTurn && signal?.learned?.mode
         ? this.runtime.modelClient.scoreTurn({
+            entity_id: outcome?.refId ?? signal?.id ?? undefined,
             agent_text: String(reply ?? "").slice(-LEARNED_TURN_TEXT_CHARS),
             prev_owner_text: String(text ?? "").slice(-LEARNED_TURN_TEXT_CHARS),
             provider: typeof provider === "string" ? provider : ""
@@ -1724,7 +1725,16 @@ export class AgentHost {
         : null;
       Promise.all([state?.promise, turnScore]).then(([, turn]) => {
         const patch = lateFields ? this.learnedOutcomeFields(signal, output) : {};
-        if (turn) patch.learnedTurn = { pStop: turn.pStop, pNudge: turn.pNudge, version: turn.version };
+        if (turn) {
+          patch.learnedTurn = {
+            pStop: turn.pStop,
+            pNudge: turn.pNudge,
+            version: turn.version,
+            ...(turn.decisionId ? { decisionId: turn.decisionId } : {}),
+            ...(turn.sigma !== null && turn.sigma !== undefined ? { sigma: turn.sigma } : {}),
+            ...(turn.route ? { route: turn.route } : {})
+          };
+        }
         patchOutcomeMetadata(this.runtime.outcomes, outcome, patch);
       }).catch(() => {});
     } catch { /* logging a learned score never fails a turn */ }
