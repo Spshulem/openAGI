@@ -362,8 +362,10 @@ function hasOwnMethodOrGetter(obj, key) {
 
 // `@getpaseo/client`'s high-level `createPaseoApi()` exposes `ref.setOptions`
 // but omits `DaemonClient`'s per-session model/thinking/mode/feature/config
-// mutators. Attach those daemon RPCs on `api.agents` (both local and routed
-// remote hosts) so session settings updates work without bypassing the SDK.
+// mutators and file transfer RPCs (`uploadFile`, `deleteFileEntry`). Attach
+// those daemon RPCs on `api` / `api.agents` (both local and routed remote
+// hosts) so session settings updates and out-of-band file/secret handoffs work
+// without bypassing the SDK.
 export function attachPaseoDaemonMutators(api, daemonClient) {
   if (!api || typeof api !== "object" || !daemonClient) return api;
   const baseAgents = api.agents ?? {};
@@ -398,7 +400,18 @@ export function attachPaseoDaemonMutators(api, daemonClient) {
   if (!hasOwnMethodOrGetter(agents, "setOptions") && typeof daemonClient.setAgentOptions === "function") {
     agents.setOptions = (agentId, patch) => daemonClient.setAgentOptions(agentId, patch);
   }
-  return { ...api, agents };
+  const uploadFile = !hasOwnMethodOrGetter(api, "uploadFile") && typeof daemonClient.uploadFile === "function"
+    ? (input) => daemonClient.uploadFile(input)
+    : undefined;
+  const deleteFileEntry = !hasOwnMethodOrGetter(api, "deleteFileEntry") && typeof daemonClient.deleteFileEntry === "function"
+    ? (input) => daemonClient.deleteFileEntry(input)
+    : undefined;
+  return {
+    ...api,
+    agents,
+    ...(uploadFile ? { uploadFile } : {}),
+    ...(deleteFileEntry ? { deleteFileEntry } : {})
+  };
 }
 
 export function createRichPaseoClientFactory({ DaemonClient, createPaseoApi, createHostActions }) {
