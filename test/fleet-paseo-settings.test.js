@@ -691,6 +691,14 @@ test("createRichPaseoClientFactory exposes DaemonClient mutators on local and re
         calls.push(["setAgentOptions", agentId, patch]);
         Object.assign(state.options, patch);
         return null;
+      },
+      uploadFile: async (input) => {
+        calls.push(["uploadFile", input.fileName, Buffer.from(input.bytes).length]);
+        return { file: { id: `up-${serverId}`, path: `/home/dev/.paseo/uploads/${input.fileName}`, size: Buffer.from(input.bytes).length } };
+      },
+      deleteFileEntry: async (input) => {
+        calls.push(["deleteFileEntry", input.cwd, input.path]);
+        return { ok: true };
       }
     };
     return client;
@@ -792,6 +800,55 @@ test("createRichPaseoClientFactory exposes DaemonClient mutators on local and re
   } finally {
     await createdClient.close();
   }
+
+  // Case 4: uploadFile and deleteFileEntry forward cleanly on both local and remote routed host clients.
+  const fileLocalDaemon = makeFakeDaemon("host-local");
+  const fileRemoteDaemon = makeFakeDaemon("host-remote");
+  const fileFactory = createRichPaseoClientFactory({
+    DaemonClient: function FakeDaemonCtor() { return fileLocalDaemon; },
+    createPaseoApi,
+    createHostActions: (origin, owner) => ({
+      list: () => origin.listHosts(),
+      async client(serverId) {
+        const target = serverId === "host-remote" ? fileRemoteDaemon : origin;
+        await target.connect();
+        const api = owner.api(target, { signal: owner.signal });
+        const scope = owner.own(() => ({
+          release: async () => {
+            try { await api.dispose(); } finally { if (target !== origin) await target.close(); }
+          }
+        }));
+        return { ...api, dispose: () => scope.release() };
+      }
+    })
+  });
+  const fileClient = fileFactory({ url: "ws://127.0.0.1:6767/ws" });
+  await fileClient.connect();
+  try {
+    assert.equal(typeof fileClient.uploadFile, "function");
+    assert.equal(typeof fileClient.deleteFileEntry, "function");
+    const upLocal = await fileClient.uploadFile({ fileName: "local.env", mimeType: "text/plain", bytes: Buffer.from("A=1\n") });
+    assert.equal(upLocal.file.path, "/home/dev/.paseo/uploads/local.env");
+    await fileClient.deleteFileEntry({ cwd: "/home/dev/.paseo/uploads", path: "local.env" });
+    assert.deepEqual(fileLocalDaemon.calls, [
+      ["uploadFile", "local.env", 4],
+      ["deleteFileEntry", "/home/dev/.paseo/uploads", "local.env"]
+    ]);
+
+    const remoteApi = await fileClient.hosts.client("host-remote");
+    assert.equal(typeof remoteApi.uploadFile, "function");
+    assert.equal(typeof remoteApi.deleteFileEntry, "function");
+    const upRemote = await remoteApi.uploadFile({ fileName: "remote.env", mimeType: "text/plain", bytes: Buffer.from("B=22\n") });
+    assert.equal(upRemote.file.path, "/home/dev/.paseo/uploads/remote.env");
+    await remoteApi.deleteFileEntry({ cwd: "/home/dev/.paseo/uploads", path: "remote.env" });
+    assert.deepEqual(fileRemoteDaemon.calls, [
+      ["uploadFile", "remote.env", 5],
+      ["deleteFileEntry", "/home/dev/.paseo/uploads", "remote.env"]
+    ]);
+  } finally {
+    await fileClient.close();
+  }
+  assert.equal(fileRemoteDaemon.closed, true);
 });
 
 test("loadDefaultPaseoClientFactory wires real @getpaseo/client internal mutators without silent fallback", async () => {
@@ -806,6 +863,8 @@ test("loadDefaultPaseoClientFactory wires real @getpaseo/client internal mutator
     assert.equal(typeof client.agents.setMode, "function");
     assert.equal(typeof client.agents.setFeature, "function");
     assert.equal(typeof client.agents.setOptions, "function");
+    assert.equal(typeof client.uploadFile, "function");
+    assert.equal(typeof client.deleteFileEntry, "function");
   } finally {
     await client.close();
   }

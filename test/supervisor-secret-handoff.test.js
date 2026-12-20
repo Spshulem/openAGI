@@ -6,6 +6,7 @@ import path from "node:path";
 
 import { FleetStore } from "../src/fleet/store.js";
 import { FleetSupervisor } from "../src/fleet/supervisor.js";
+import { createRichPaseoClientFactory } from "../src/fleet/sources/paseo.js";
 import { isHardRedLineAction } from "../src/fleet/preferences.js";
 import {
   EphemeralSecretVault,
@@ -1353,4 +1354,97 @@ test("Codex #450 Round 5 fix: scrubbing memory removes condensed principle vecto
 
   assert.equal(vectorStore.list("principle").length, 0);
   assert.equal(fs.readFileSync(vectorStore.path, "utf8").includes(secretVal), false);
+});
+
+test("deliverSecretToSession uploads out-of-band through createRichPaseoClientFactory on both local and remote hosts when createPaseoApi omits uploadFile", async (t) => {
+  const dir = tmpDir();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+
+  const localKey = "paseo:srv_local.agent_local";
+  const remoteKey = "paseo:srv_remote.agent_remote";
+  const secretVal = "sk_demo_rich_factory_secret_424242";
+  const uploads = [];
+
+  function makeDaemon(serverId) {
+    return {
+      connect: async () => {},
+      close: async () => {},
+      ensureConnected: () => {},
+      getConnectionState: () => ({ status: "connected" }),
+      getLastServerInfoMessage: () => ({ serverId, features: {} }),
+      listHosts: async () => ({
+        self: { serverId: "srv_local" },
+        hosts: [{ serverId: "srv_remote", enabled: true, status: "online" }]
+      }),
+      fetchAgent: async ({ agentId }) => ({ agent: { id: agentId, archivedAt: null } }),
+      uploadFile: async ({ fileName, mimeType, bytes }) => {
+        const buf = Buffer.from(bytes);
+        const remotePath = `/home/dev/.paseo/uploads/${fileName}`;
+        uploads.push({ serverId, fileName, mimeType, size: buf.length, content: buf.toString("utf8"), remotePath });
+        return { file: { id: `up_${serverId}`, path: remotePath, size: buf.length } };
+      },
+      deleteFileEntry: async () => ({ ok: true })
+    };
+  }
+
+  const localDaemon = makeDaemon("srv_local");
+  const remoteDaemon = makeDaemon("srv_remote");
+  // Simulate @getpaseo/client's createPaseoApi(), which omits uploadFile/deleteFileEntry.
+  const minimalCreatePaseoApi = (daemonClient) => ({
+    dispose: async () => {},
+    agents: {
+      ref: (agentId) => ({
+        refresh: async () => {},
+        current: () => ({ id: agentId, archivedAt: null })
+      })
+    },
+    hosts: { list: () => daemonClient.listHosts() }
+  });
+  const factory = createRichPaseoClientFactory({
+    DaemonClient: function FakeDaemon() { return localDaemon; },
+    createPaseoApi: minimalCreatePaseoApi,
+    createHostActions: (origin, owner) => ({
+      list: () => origin.listHosts(),
+      async client(serverId) {
+        const target = serverId === "srv_remote" ? remoteDaemon : origin;
+        await target.connect();
+        const api = owner.api(target, { signal: owner.signal });
+        const scope = owner.own(() => ({
+          release: async () => {
+            try { await api.dispose(); } finally { if (target !== origin) await target.close(); }
+          }
+        }));
+        return { ...api, dispose: () => scope.release() };
+      }
+    })
+  });
+
+  const sup = makeMockSupervisor(dir, {
+    threads: [
+      { key: localKey, kind: "paseo", id: "agent_local", title: "Local Sales", agentStatus: "idle", meta: { serverId: "srv_local", paseoCwd: "/home/dev/sales" } },
+      { key: remoteKey, kind: "paseo", id: "agent_remote", title: "Remote BB3", agentStatus: "idle", meta: { serverId: "srv_remote", paseoCwd: "/home/dev/bb3" } }
+    ]
+  });
+  sup.paseoFactory = factory;
+
+  const localRes = await sup.deliverSecretToSession({ key: localKey, envName: "ELEVENLABS_API_KEY", value: secretVal, confirmed: true });
+  assert.equal(localRes.ok, true, JSON.stringify(localRes));
+  assert.equal(localRes.mode, "out_of_band_env_file");
+  assert.equal(localRes.status, "delivered_out_of_band");
+
+  const remoteRes = await sup.deliverSecretToSession({ key: remoteKey, envName: "ELEVENLABS_API_KEY", value: secretVal, confirmed: true });
+  assert.equal(remoteRes.ok, true, JSON.stringify(remoteRes));
+  assert.equal(remoteRes.mode, "out_of_band_env_file");
+  assert.equal(remoteRes.status, "delivered_out_of_band");
+
+  assert.equal(uploads.length, 2);
+  assert.equal(uploads[0].serverId, "srv_local");
+  assert.equal(uploads[1].serverId, "srv_remote");
+  assert.match(uploads[0].content, new RegExp(`export ELEVENLABS_API_KEY='${secretVal}'`));
+  assert.match(uploads[1].content, new RegExp(`export ELEVENLABS_API_KEY='${secretVal}'`));
+  assert.equal(sup.sentMessages.length, 2);
+  for (const sent of sup.sentMessages) {
+    assert.equal(sent.message.includes(secretVal), false, "raw secret must never appear in chat pointer message");
+    assert.equal(sent.opts.exactThread, true);
+  }
 });
