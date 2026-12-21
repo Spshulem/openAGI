@@ -7204,17 +7204,10 @@ struct SupervisorWorkspaceView: View {
   }
 
   private var activeChatDecisionCards: [SyncedDecisionCard] {
-    var collected: [SyncedDecisionCard] = []
-    var seen = Set<String>()
-    for msg in supervisor.messages.reversed() where msg.role == "assistant" {
-      guard let cards = msg.decisionCards, !cards.isEmpty else { continue }
-      for card in cards where seen.insert(card.id).inserted {
-        collected.append(card)
-        if collected.count >= 6 { return collected }
-      }
-      if !collected.isEmpty { break }
-    }
-    return collected
+    SupervisorChatDecisionResolver.activeDecisionCards(
+      in: supervisor.messages,
+      pendingApprovals: cachedChatPulse.pendingApprovals
+    )
   }
 
   private static func extractApprovalCode(from text: String) -> String? {
@@ -7260,9 +7253,19 @@ struct SupervisorWorkspaceView: View {
         }
       }
 
+      let pendingCodes = Set(cachedChatPulse.pendingApprovals.map(\.code))
       if let cards = msg.decisionCards, !cards.isEmpty {
+        let msgIndex = supervisor.messages.firstIndex(where: { $0.id == msg.id }) ?? supervisor.messages.count
+        let resolvedCards = cards.map { card in
+          SupervisorChatDecisionResolver.resolvedCard(
+            card,
+            afterMessageIndex: msgIndex,
+            in: supervisor.messages,
+            pendingCodes: pendingCodes
+          )
+        }
         VStack(alignment: .leading, spacing: 8) {
-          ForEach(cards) { card in
+          ForEach(resolvedCards) { card in
             InlineDecisionCardView(
               card: card,
               onSelectOption: { reply in
@@ -7294,7 +7297,6 @@ struct SupervisorWorkspaceView: View {
       let approvalItems = ApprovalCodeParser.extractAll(from: msg.text)
       let coveredCardCodes = WorkspaceMarkdownSectionGrouper.coveredApprovalCodes(from: msg.decisionCards ?? [])
       let uncoveredApprovalItems = approvalItems.filter { !coveredCardCodes.contains($0.code) }
-      let pendingCodes = Set(cachedChatPulse.pendingApprovals.map(\.code))
       let hasActiveApprovalInMsg = showsActions || approvalItems.contains(where: { pendingCodes.contains($0.code) })
       let shouldShowBulkRow = approvalItems.count > 1
       if hasActiveApprovalInMsg && !approvalItems.isEmpty && (shouldShowBulkRow || !uncoveredApprovalItems.isEmpty) {

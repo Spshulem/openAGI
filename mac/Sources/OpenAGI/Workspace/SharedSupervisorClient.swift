@@ -442,9 +442,10 @@ struct SyncedDecisionCard: Codable, Hashable, Identifiable, Sendable {
   let targetThreadKey: String?
   let envName: String?
   let options: [Option]
+  let resolvedStatus: String?
 
   enum CodingKeys: String, CodingKey {
-    case id, title, summary, kind, before, after, badges, recommendation, media, targetThreadKey, envName, options
+    case id, title, summary, kind, before, after, badges, recommendation, media, targetThreadKey, envName, options, resolvedStatus
   }
 
   init(
@@ -459,7 +460,8 @@ struct SyncedDecisionCard: Codable, Hashable, Identifiable, Sendable {
     media: [SyncedVisualMedia] = [],
     targetThreadKey: String? = nil,
     envName: String? = nil,
-    options: [Option] = []
+    options: [Option] = [],
+    resolvedStatus: String? = nil
   ) {
     self.id = id
     self.title = title
@@ -473,6 +475,7 @@ struct SyncedDecisionCard: Codable, Hashable, Identifiable, Sendable {
     self.targetThreadKey = targetThreadKey
     self.envName = envName
     self.options = options
+    self.resolvedStatus = resolvedStatus
   }
 
   init(from decoder: Decoder) throws {
@@ -494,6 +497,183 @@ struct SyncedDecisionCard: Codable, Hashable, Identifiable, Sendable {
     self.targetThreadKey = try? c.decodeIfPresent(String.self, forKey: .targetThreadKey)
     self.envName = try? c.decodeIfPresent(String.self, forKey: .envName)
     self.options = ((try? c.decodeIfPresent([LossySyncedItem<Option>].self, forKey: .options)) ?? []).compactMap(\.value)
+    let rawResolved = (try? c.decodeIfPresent(String.self, forKey: .resolvedStatus))?
+      .trimmingCharacters(in: .whitespacesAndNewlines)
+      .lowercased()
+    self.resolvedStatus = (rawResolved?.isEmpty == false) ? rawResolved : nil
+  }
+}
+
+enum SupervisorChatDecisionResolver {
+  private static let cardIDCodeRegex = try? NSRegularExpression(pattern: #"^approval-(\d{1,6})$"#)
+  private static let optionCodeRegex = try? NSRegularExpression(pattern: #"\b(?:yes|no|approve|cancel|deny)\s+(\d{1,6})\b"#, options: [.caseInsensitive])
+  private static let staleBadgeRegex = try? NSRegularExpression(pattern: #"^(?:not yet run|moved\s*[—–-]\s*re-confirm)$"#, options: [.caseInsensitive])
+  private static let codeBadgeRegex = try? NSRegularExpression(pattern: #"^code\s+\d{1,6}$"#, options: [.caseInsensitive])
+  private static let bulkApproveRegex = try? NSRegularExpression(pattern: #"(?:^|\b)(?:yes|approve)\s+(?:all|both)\b"#, options: [.caseInsensitive])
+  private static let bulkCancelRegex = try? NSRegularExpression(pattern: #"(?:^|\b)(?:no|cancel|deny)\s+(?:all|both)\b"#, options: [.caseInsensitive])
+
+  static func approvalCode(for card: SyncedDecisionCard) -> String? {
+    let trimmedID = card.id.trimmingCharacters(in: .whitespacesAndNewlines)
+    if let rx = cardIDCodeRegex {
+      let ns = trimmedID as NSString
+      if let m = rx.firstMatch(in: trimmedID, range: NSRange(location: 0, length: ns.length)), m.numberOfRanges > 1 {
+        return ns.substring(with: m.range(at: 1))
+      }
+    }
+    if let rx = optionCodeRegex {
+      for opt in card.options {
+        let reply = opt.reply
+        let ns = reply as NSString
+        if let m = rx.firstMatch(in: reply, range: NSRange(location: 0, length: ns.length)), m.numberOfRanges > 1 {
+          return ns.substring(with: m.range(at: 1))
+        }
+      }
+    }
+    return nil
+  }
+
+  static func isResolved(_ card: SyncedDecisionCard) -> Bool {
+    if let status = card.resolvedStatus, !status.isEmpty {
+      return true
+    }
+    return card.kind == "approval" && card.options.isEmpty
+  }
+
+  private static func matchesRegex(_ rx: NSRegularExpression?, in text: String) -> Bool {
+    guard let rx else { return false }
+    let ns = text as NSString
+    return rx.firstMatch(in: text, range: NSRange(location: 0, length: ns.length)) != nil
+  }
+
+  private static func userReplyState(forCode code: String, in text: String) -> String? {
+    let escaped = NSRegularExpression.escapedPattern(for: code)
+    if let approveRx = try? NSRegularExpression(pattern: #"\b(?:yes|yeah|yep|approve|approved|confirm)\s+(?:code\s+)?\#(escaped)\b"#, options: [.caseInsensitive]),
+       matchesRegex(approveRx, in: text) {
+      return "approved"
+    }
+    if let cancelRx = try? NSRegularExpression(pattern: #"\b(?:no|nope|cancel|deny|reject)\s+(?:code\s+)?\#(escaped)\b"#, options: [.caseInsensitive]),
+       matchesRegex(cancelRx, in: text) {
+      return "canceled"
+    }
+    if matchesRegex(bulkApproveRegex, in: text) {
+      return "approved"
+    }
+    if matchesRegex(bulkCancelRegex, in: text) {
+      return "canceled"
+    }
+    return nil
+  }
+
+  private static func withResolved(
+    _ card: SyncedDecisionCard,
+    status: String,
+    badge: SyncedDecisionCard.Badge
+  ) -> SyncedDecisionCard {
+    var replaced = false
+    var nextBadges = card.badges.map { existing -> SyncedDecisionCard.Badge in
+      let label = existing.label.trimmingCharacters(in: .whitespacesAndNewlines)
+      if matchesRegex(staleBadgeRegex, in: label) {
+        replaced = true
+        return badge
+      }
+      if matchesRegex(codeBadgeRegex, in: label) && existing.tone == "warn" {
+        return .init(label: existing.label, tone: "neutral")
+      }
+      return existing
+    }
+    if !replaced && nextBadges.count < 4 {
+      nextBadges.append(badge)
+    }
+    return SyncedDecisionCard(
+      id: card.id,
+      title: card.title,
+      summary: card.summary,
+      kind: card.kind,
+      before: card.before,
+      after: card.after,
+      badges: Array(nextBadges.prefix(4)),
+      recommendation: card.recommendation,
+      media: card.media,
+      targetThreadKey: card.targetThreadKey,
+      envName: card.envName,
+      options: [],
+      resolvedStatus: status
+    )
+  }
+
+  static func resolvedCard(
+    _ card: SyncedDecisionCard,
+    afterMessageIndex: Int,
+    in messages: [SyncedSupervisorMessage],
+    pendingCodes: Set<String>
+  ) -> SyncedDecisionCard {
+    if isResolved(card) {
+      return card
+    }
+    let nextStart = afterMessageIndex + 1
+    let subsequentUsers: [String] = nextStart < messages.count
+      ? messages[nextStart...].compactMap { $0.role == "user" ? $0.text : nil }
+      : []
+
+    if let code = approvalCode(for: card) {
+      for replyText in subsequentUsers {
+        if let state = userReplyState(forCode: code, in: replyText) {
+          let badge: SyncedDecisionCard.Badge = state == "approved"
+            ? .init(label: "Approved", tone: "good")
+            : .init(label: "Canceled", tone: "neutral")
+          return withResolved(card, status: state, badge: badge)
+        }
+      }
+      return card
+    }
+
+    if !card.options.isEmpty {
+      let optionReplies = Set(
+        card.options.map { $0.reply.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
+      )
+      for replyText in subsequentUsers {
+        let normalized = replyText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if optionReplies.contains(normalized) {
+          return withResolved(card, status: "answered", badge: .init(label: "Answered", tone: "good"))
+        }
+      }
+    }
+    return card
+  }
+
+  static func activeDecisionCards(
+    in messages: [SyncedSupervisorMessage],
+    pendingApprovals: [PendingChatApproval],
+    limit: Int = 6
+  ) -> [SyncedDecisionCard] {
+    let pendingCodes = Set(pendingApprovals.map(\.code))
+    var collected: [SyncedDecisionCard] = []
+    var seen = Set<String>()
+    var capturedNonApprovalMessage = false
+
+    for idx in messages.indices.reversed() {
+      let msg = messages[idx]
+      guard msg.role == "assistant", let cards = msg.decisionCards, !cards.isEmpty else { continue }
+      var hasNonApprovalInMessage = false
+      for rawCard in cards {
+        if seen.contains(rawCard.id) { continue }
+        let isApproval = approvalCode(for: rawCard) != nil || rawCard.kind == "approval"
+        if !isApproval {
+          hasNonApprovalInMessage = true
+          if capturedNonApprovalMessage { continue }
+        }
+        let resolved = resolvedCard(rawCard, afterMessageIndex: idx, in: messages, pendingCodes: pendingCodes)
+        if !isResolved(resolved) {
+          seen.insert(resolved.id)
+          collected.append(resolved)
+          if collected.count >= limit { return collected }
+        }
+      }
+      if hasNonApprovalInMessage {
+        capturedNonApprovalMessage = true
+      }
+    }
+    return collected
   }
 }
 

@@ -3155,6 +3155,7 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
         try {
           const historyActor = requestNodeId ? `node:${requestNodeId}` : "owner";
           return sendJson(res, 200, sharedThreadHistory(store, sharedHistoryThread(pathname), { before: url.searchParams.get("before") || undefined, limit, conversationId: url.searchParams.get("conversationId") ?? "main", liveTurns,
+            pendingActions: runtime.pendingActions,
             queue: { snapshot: (sessionId) => conversationQueue.snapshot(sessionId, historyActor) } }));
         } catch (error) {
           if (error instanceof SharedConversationError) return sendJson(res, error.status, { error: error.code, message: error.message });
