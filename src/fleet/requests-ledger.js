@@ -47,7 +47,7 @@ const MULTI_CONFIRM_REPLY_RE = new RegExp(
 const SCHEDULED_OR_SYSTEM_PREFIX_RE = /^(?:\[(?:scheduled|cron|proactive|system)\b|morning portfolio brief\b|midday portfolio brief\b|evening portfolio brief\b|daily 11-category\b|daily portfolio\b|weekly portfolio\b|give me a concise live portfolio status brief\b|audit all pinned and active projects\b)/i;
 const NON_OWNER_RELAY_RE = /^(?:UPDATE\s+FROM\s+SPENCER:|STATUS\s+NOTE:|You\s+are\s+working\s+in\s+isolated\s+worktree\b|You\s+are\s+building\b|Merge\s+command:|Open\s+PR\s+using\b|\[OpenAGI\b|Previous\s+conversation\s*\(reference\s+only|DECISION\s+CONTEXT\b|Answers\s+to\s+your\s+questions:\s*Loopit)/i;
 const SYNTHETIC_ENVELOPE_NOISE_RE = /(?:<paseo-message\b|<\/agent-response>|<chat-history-summary>|<command-name>|<local-command-|<cross-session-message\b)/i;
-export const SYNTHETIC_AGENT_DISPATCH_NOISE_RE = /^(?:\[Request\s+interrupted\s+by\s+user\b|\[Image:\s*(?:original\s+\d+x\d+|source:\s*\/)|UPDATE\s+FROM\s+SPENCER:|STATUS\s+NOTE:|You\s+are\s+(?:working|building|finishing|implementing|reviewing|fixing|auditing|testing|helping)\b|Merge\s+command:|Open\s+PR\s+using\b|\[OpenAGI\b|Previous\s+conversation\s*\(reference\s+only|DECISION\s+CONTEXT\b|Paseo\s+change\s+request\s+update\s+for\b|Another\s+Claude\s+session\s+sent\s+a\s+message:|\[BuildBot\d+\s+verifier\b|Base\s+directory\s+for\s+this\s+skill:|First\s+read\s+these\s+files\s+carefully|Read\s+the\s+file\s+\/|Reply\s+with\s+the\s+word\s+|Run\s+`?\/home\/dev\/bin\/bb-|Verify\s+`?pwd`?,\s+`?git\s+branch\b|Check\s+\/tmp\/|Orchestrator:|From\s+the\s+orchestrator\b|Coordinator:|From\s+W\d+\s+agent\b|W\d+(?:\/W\d+)*\b(?:\s+(?:agent|report|role|staging|share|channel|empty-reply|check|fix|pr)\b|[:—–-])|Agent\s+[0-9a-f-]{8,}\b|Could\s+not\s+observe\s+child\s+agent\b|Owner\s+(?:\(Spencer\)\s*)?(?:request|directive|update|clarification|question|decision|note|message|instruction)\b|Read-only\s+(?:check|status\s+check|investigation|audit|visual\s+QA|verification)\b|Spencer\s+(?:approved|asked|confirmed|said|requested|wants|directed)\b|Continue\s+(?:Spencer['’]s|the\s+interrupted)\b|New\s+follow-up\s+task\s*\(authorized\s+by\s+Spencer\)|Answers\s+to\s+your\s+questions:|Ack\.|FIX\s+IN\s+#\d+|Fix-main\s+#\d+|Fix\s+\d+\/\d+\b|#\d+\s+(?:\([^)]+\),?\s*rebased|ready:|updated\s+with\b|is\s+ready\b)|The\s+no-queue\s+fallback\s+PR\s+is\s+ready|Send\s+#\d+\s+when\s+its\s+certificate|Push\s+to\s+`?origin\s+|merge\s+the\s+post-#\d+|[a-z0-9._-]+@[A-Za-z0-9._-]+\s+[^\n]*[%$#]\s+)/i;
+export const SYNTHETIC_AGENT_DISPATCH_NOISE_RE = /^(?:\[Request\s+interrupted\s+by\s+user\b|\[Image:\s*(?:original\s+\d+x\d+|source:\s*\/)|UPDATE\s+FROM\s+SPENCER:|STATUS\s+NOTE:|You\s+are\s+(?:working|building|finishing|implementing|reviewing|fixing|auditing|testing|helping)\b|You\s+are\s+the\s+PR\s+sweep\s+orchestrator\b|Merge\s+command:|Open\s+PR\s+using\b|\[OpenAGI\b|Previous\s+conversation\s*\(reference\s+only|DECISION\s+CONTEXT\b|Paseo\s+change\s+request\s+update\s+for\b|Another\s+Claude\s+session\s+sent\s+a\s+message:|\[BuildBot\d+\s+verifier\b|Base\s+directory\s+for\s+this\s+skill:|First\s+read\s+(?:these\s+files\s+carefully|\/home\/dev\/)|Read\s+the\s+file\s+\/|Reply\s+with\s+the\s+(?:single\s+)?word\s+|Run\s+(?:`?\/home\/dev\/bin\/bb-|only\s+your\s+\/)|Verify\s+`?pwd`?,\s+`?git\s+branch\b|Check\s+(?:\/tmp\/|CI\s+result\s+for\s+.*\(background\s+task\b)|Orchestrator:|From\s+the\s+orchestrator\b|Coordinator:|Release\s+coordinator\s*\([0-9a-f-]{6,}\):|IMPORTANT\s*(?:from\s+coordinator|[—–-]\s*Codex\b)|Coordination\s+only:|Follow-up\s+from\s+agent\s+[0-9a-f-]{6,}\b|From\s+W\d+\s+agent\b|W\d+(?:\/W\d+)*\b(?:\s+(?:agent|report|role|staging|share|channel|empty-reply|check|fix|pr)\b|[:—–-]|\s*\([^)]+\):)|Agent\s+[0-9a-f-]{8,}\b|Could\s+not\s+observe\s+child\s+agent\b|The\s+following\s+is\s+the\s+Codex\s+agent\s+history\b|Owner\s+(?:\(Spencer\)\s*)?(?:request|directive|update|clarification|question|decision|note|message|instruction)\b|Read[- ]only(?:\s+(?:check|status\s+check|investigation|audit|visual\s+QA|verification|recovery|staging\s+QA)|;)|Safe\s+private\s+recovery\s+task\b|Spencer\s+(?:approved|asked|confirmed|said|requested|wants|directed)\b|Continue\s+(?:Spencer['’]s|the\s+interrupted)\b|New\s+(?:verification\/merge|desktop-app|follow-up)\s+(?:task|issue)\b|Goal\s*\(from\s+Spencer,\s*owner\b|Answers\s+to\s+your\s+questions:|Ack\.|FIX\s+IN\s+#\d+|Fix:\s*PR\s+#\d+,\s*https:\/\/|Fix-main\s+#\d+|Fix\s+\d+\/\d+\b|Fix\s+the\s+(?:1\s+remaining|final)\s+Codex\s+P\d+\b|#\d+\s+(?:\([^)]+\),?\s*rebased|ready:|updated\s+with\b|is\s+ready\b)|BoB\s+list\s+payload:\s*PR\s+#\d+|The\s+no-queue\s+fallback\s+PR\s+is\s+ready|Almost\s+there\s+[—–-]\s*PR\s+#\d+\s+just\s+merged\b|Resetting\s+finished\s+cleanly\s+to\s+|Send\s+#\d+\s+when\s+its\s+certificate|Push\s+to\s+`?origin\s+|merge\s+(?:the\s+)?post-#\d+(?:\s+origin\/main\b)?|Review\s+path:\s*<|Update\/add\s+tests\s+in\s+packages\/|Yes,\s+this\s+session\s+cut\s+staging\/|#\s+Workflow\s+authoring\s+reference\b|amp_[0-9a-f]{12,}$|[a-z0-9._-]+@[A-Za-z0-9._-]+\s+[^\n]*[%$#]\s+)/i;
 
 export function isSyntheticAgentDispatchNoise(text) {
   const s = String(text ?? "").trim();
@@ -60,7 +60,8 @@ export function isNonSubstantiveCapturedNoise(text) {
   return isSyntheticAgentDispatchNoise(s)
     || SCHEDULED_OR_SYSTEM_PREFIX_RE.test(s)
     || MULTI_CONFIRM_REPLY_RE.test(s)
-    || NOISE_ONLY_RE.test(s);
+    || NOISE_ONLY_RE.test(s)
+    || /^status\??$/i.test(s);
 }
 
 function isCapturedNoiseRow(row) {
@@ -113,7 +114,7 @@ const EXPLICIT_FOLLOWUP_PREFIX_RE = /^\s*(?:Regarding\s+my\s+earlier\s+request\b
 const STATUS_CHECK_FOLLOWUP_RE = /^\s*(?:Give\s+me\s+a\s+quick\s+concrete\s+status\s+update\s+on:|Check\s+progress\s+on\s+my\s+earlier\s+request\b)/i;
 
 const GITHUB_PR_URL_RE = /https:\/\/github\.com\/([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)\/pull\/(\d+)\b/i;
-const EXPLICIT_PR_REF_RE = /\b([A-Za-z0-9_.-]+(?:\/[A-Za-z0-9_.-]+)?)#(\d{1,7})\b/;
+const EXPLICIT_PR_REF_RE = /\b([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+|[A-Za-z0-9][A-Za-z0-9_.-]*[A-Za-z0-9])#(\d{1,7})\b/;
 const BARE_PR_NUM_RE = /(?:\bpr\s*#?|(?<![\w.-])#)(\d{1,7})\b/i;
 const EXPLICIT_TICKET_NUM_RE = /\b(?:ticket|issue|case|bug)\s*(?:number|no\.?|#)?\s*(\d{2,8})\b/i;
 const THREAD_KEY_IN_TEXT_RE = /\b((?:paseo|coding|conductor|codex|claude):[A-Za-z0-9_.:-]{3,120})\b/;
@@ -1559,6 +1560,7 @@ function isManuallyClosedBefore(item, candidateCreatedMs, overrideMap) {
 function evaluateLifecycle({
   entry,
   prRef,
+  prIsActive = Boolean(prRef),
   matchedThread,
   threadKey = matchedThread?.key ?? null,
   matchedActiveWork,
@@ -1636,7 +1638,7 @@ function evaluateLifecycle({
   const reqAgeMs = reqCreatedMs !== null ? Math.max(0, effectiveNowMs - reqCreatedMs) : 0;
   const threadLastMs = toMs(matchedThread?.lastActivityAt ?? matchedThread?.lastAgentAt ?? null);
   const threadIdleMs = threadLastMs !== null ? Math.max(0, effectiveNowMs - threadLastMs) : 0;
-  const unthreadedAndUnbound = !matchedThread && !threadKey && !prRef && questionId == null && !effectiveReplyNeedsOwner && !overrideStatus && !requiresArtifactReceipt(affirmativeScope);
+  const unthreadedAndUnbound = !matchedThread && !threadKey && !prIsActive && questionId == null && !effectiveReplyNeedsOwner && !overrideStatus && !requiresArtifactReceipt(affirmativeScope);
   const threadSettledCleanly = Boolean(
     matchedThread
     && (
@@ -1954,6 +1956,8 @@ export function buildOwnerRequestsLedger({
   }
   const knownPrsByNumber = collectKnownPrsByNumber({ threads, portfolio, state });
   const openPrRefSet = collectOpenPrRefSet({ threads, portfolio });
+  const hasLiveFleetContext = threads.length > 0 || openPrRefSet.size > 0;
+  const isPrActiveInFleet = (ref) => Boolean(ref) && (!hasLiveFleetContext || openPrRefSet.has(String(ref).toLowerCase()));
   const knownRepos = collectKnownRepos(projects, threads, knownPrsByNumber);
 
   const openQuestions = [];
@@ -2235,6 +2239,7 @@ export function buildOwnerRequestsLedger({
     const lifecycle = evaluateLifecycle({
       entry,
       prRef,
+      prIsActive: isPrActiveInFleet(prRef),
       matchedThread,
       threadKey,
       matchedActiveWork,
@@ -2356,7 +2361,7 @@ export function buildOwnerRequestsLedger({
       || (sourceThreadKey && q.threadKey === sourceThreadKey))?.id ?? null;
     const refresh = checkControl || override || cap.stage !== "done" || legacyUnproven || changedAcceptance;
     const lifecycle = refresh ? evaluateLifecycle({
-      entry, prRef: cap.prRef, matchedThread,
+      entry, prRef: cap.prRef, prIsActive: isPrActiveInFleet(cap.prRef), matchedThread,
       threadKey: sourceThreadKey ?? cap.threadKey ?? null,
       matchedActiveWork, questionId,
       handoffConfirmed: Boolean(sourceThreadKey || cap.handoffConfirmed), replyNeedsOwner: replyActuallyNeedsOwner(entry.replyText),
@@ -2510,6 +2515,7 @@ export function buildOwnerRequestsLedger({
     const updatedLifecycle = evaluateLifecycle({
       entry: itemB._entry,
       prRef: targetA.prRef,
+      prIsActive: isPrActiveInFleet(targetA.prRef),
       matchedThread: targetA._matchedThread,
       threadKey: targetA.threadKey ?? targetA._sourceThreadKey ?? null,
       matchedActiveWork: targetA._matchedActiveWork,

@@ -240,3 +240,105 @@ test("coding-chat intake skips archived chats, filters relay turns, folds follow
   assert.ok(goal);
   assert.ok(tailscale.turnCount >= 2);
 });
+
+test("expanded Codex review, coordinator, and PR-sweep noise filters reject remaining live patterns and avoid bogus post- PR refs", () => {
+  const moreSynthetic = [
+    "The following is the Codex agent history added since your last approval assessment. Continue the same review.",
+    "New verification/merge task (authorized by Spencer): PR #12506 (`bugfix/fix-main-scout`).",
+    "New desktop-app issue from Spencer (BB Recorder main desktop app). Three items, diagnose first.",
+    "Read only; no edits, agents, network or staging calls. Inspect local source via git show origin/main.",
+    "Read-only recovery task. Inspect the retained workspace.",
+    "Read-only staging QA request from the BoB Canvas owner agent.",
+    "Safe private recovery task. Inspect launch/areas/sales in this workspace.",
+    "IMPORTANT from coordinator — do NOT skip browser QA or merge without real screenshot QA evidence.",
+    "IMPORTANT — Codex finished `b37a04f` right after you queried GraphQL.",
+    "Coordination only: I am verifying bb CLI onboarding against staging from main.",
+    "Follow-up from agent 2d469261: please do not ship #12204 to TestFlight on its own.",
+    "Release coordinator (273046e6): the staging verify for the Canvas merge failed.",
+    "You are the PR sweep orchestrator for ALL open PRs in the buildbetter-app GitHub org.",
+    "First read /home/dev/pr-sweep/BRIEF.md and follow it exactly.",
+    "BoB list payload: PR #12521 is ready for your checks.",
+    "W7 (BoB sets up every product area): current staging QA status.",
+    "Run only your /v3/rest/bob/thread/queue and web /bob tray smoke checks.",
+    "Check CI result for TitansRTS PR #3 run 50748710680 (background task bolwap8so) and write the final sweep.",
+    "Review path: <Fast Path | Owner Review, per docs/processes/review-operating-agreement.md>",
+    "Update/add tests in packages/domain/knowledge-source and real-Postgres packages/domain/knowledge.",
+    "merge post-#10520 origin/main into fix/qa-success-close-loop-releases-gaps.",
+    "Fix: PR #12271, https://github.com/buildbetter-app/buildbetter/pull/12271",
+    "Yes, this session cut staging/v1.348.0-rc.0 (sales-12257-12268-12269).",
+    "Goal (from Spencer, owner, 2026-12-16, about the BoB mobile app): approval cards read as alarming.",
+    "Reply with the single word OK.",
+    "Fix the 1 remaining Codex P2 thread on PR #12093.",
+    "Fix the final Codex P1 finding on PR #12093.",
+    "Almost there — PR #12098 just merged into `origin/main`.",
+    "Resetting finished cleanly to `09f4e80622d`.",
+    "# Workflow authoring reference",
+    "amp_71c83a6bb49a40d149b0"
+  ];
+  for (const sample of moreSynthetic) {
+    assert.equal(isSyntheticAgentDispatchNoise(sample), true, `expected synthetic noise: ${sample}`);
+    assert.equal(isNonSubstantiveCapturedNoise(sample), true, `expected captured noise: ${sample}`);
+  }
+  assert.equal(isNonSubstantiveCapturedNoise("status?"), true);
+  assert.equal(isNonSubstantiveCapturedNoise("status"), true);
+});
+
+test("reconcile avoids bogus post- PR refs and auto-closes >72h unthreaded rows whose PR is no longer open in live fleet", (t) => {
+  const dataDir = tempDir(t);
+  const store = new RequestsLedgerStore({ dataDir });
+  const oldTs = new Date(NOW - 5 * 86_400_000).toISOString();
+
+  store.recordCaptured([
+    {
+      id: "req_stale_pr",
+      text: "Check the typography on the settings panel for org/app#111.",
+      summary: "Check the typography on the settings panel for org/app#111.",
+      prRef: "org/app#111",
+      stage: "moving_forward",
+      status: "moving_forward",
+      handoffConfirmed: true,
+      createdAt: oldTs,
+      updatedAt: oldTs,
+      scopeUpdatedAt: oldTs
+    },
+    {
+      id: "req_open_pr",
+      text: "Finish the billing export cleanup for org/app#999.",
+      summary: "Finish the billing export cleanup for org/app#999.",
+      prRef: "org/app#999",
+      stage: "moving_forward",
+      status: "moving_forward",
+      handoffConfirmed: true,
+      createdAt: oldTs,
+      updatedAt: oldTs,
+      scopeUpdatedAt: oldTs
+    },
+    {
+      id: "req_bogus_post",
+      text: "Double check the post-#10520 follow-up behavior on the dashboard.",
+      summary: "Double check the post-#10520 follow-up behavior on the dashboard.",
+      stage: "moving_forward",
+      status: "moving_forward",
+      handoffConfirmed: false,
+      createdAt: new Date(NOW - 3600_000).toISOString(),
+      updatedAt: new Date(NOW - 3600_000).toISOString(),
+      scopeUpdatedAt: new Date(NOW - 3600_000).toISOString()
+    }
+  ]);
+
+  const state = {
+    snapshot: {
+      threads: [
+        { key: "paseo:host.live", state: "running", pr: { ref: "org/app#999", state: "OPEN" } }
+      ]
+    }
+  };
+  const { items } = new RequestsLedgerStore({ dataDir }).reconcile({ messages: [], state, now: NOW });
+  const byId = new Map(items.map((r) => [r.id, r]));
+
+  assert.equal(byId.get("req_stale_pr").stage, "done");
+  assert.equal(byId.get("req_stale_pr").closedBy, "auto_reconciled_stale");
+  assert.notEqual(byId.get("req_open_pr").stage, "done");
+  assert.notEqual(byId.get("req_bogus_post").prRef, "post-#10520");
+});
+
