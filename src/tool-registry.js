@@ -15,6 +15,8 @@ import {
   isBareAssent,
   isConversationalAssentOrChoice,
   isOwnerPrincipal,
+  isOwnerStatusOrProgressQuery,
+  isReadOnlyDiagnosticSend,
   isSupervisorActionableDirective,
   matchesActionTargetBinding,
   ownerAuthorityEnabled,
@@ -654,8 +656,20 @@ export class ToolRegistry {
     // intentCovers, the decisions check), which is how every reply to a
     // check-in was judged before check-ins were model-written.
     const assentToModelCheckin = turn.modelCheckinPending === true && isBareAssent(turn.intent ?? "");
-    const directiveMatch = categoryDirectiveAllowed && !assentToModelCheckin
-      && isSupervisorActionableDirective(turn.intent ?? "", { previousAssistantText: prevAssistant });
+    const readOnlyStatusCheckAllowed = Boolean(
+      categoryAutoApprove
+      && categoryId === "session_messaging"
+      && !hardRedLine
+      && !categoryAlwaysAsk
+      && !assentToModelCheckin
+      && isOwnerNonVoice
+      && tool.name === "fleet_send_message"
+      && isOwnerStatusOrProgressQuery(turn.intent ?? "")
+      && isReadOnlyDiagnosticSend(args?.message ?? "")
+    );
+    const directiveMatch = (categoryDirectiveAllowed && !assentToModelCheckin
+      && isSupervisorActionableDirective(turn.intent ?? "", { previousAssistantText: prevAssistant }))
+      || readOnlyStatusCheckAllowed;
     const autoCategoryUntainted = categoryAutoApprove && !turn.untrusted && !conversationalCover;
     const refinedBinding = turn.refinedConfirmedTools instanceof Map
       ? (turn.refinedConfirmedTools.get(tool.name) ?? null)

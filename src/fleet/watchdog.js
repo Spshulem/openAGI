@@ -20,7 +20,9 @@ const HUMAN_AUTH_WALL_RE = new RegExp([
   String.raw`\b(?:requires?|waiting (?:on|for)|blocked (?:by|on))\s+(?:an?\s+|your\s+)?(?:interactive\s+|browser\s+|manual\s+|2fa\s+|two[- ]factor\s+|sso\s+)?(?:log[- ]?in|sign[- ]?in|authentication|re-?authentication|2fa|two[- ]factor)\b`,
   String.raw`\b(?:captcha|verify you are human|cloudflare turnstile|recaptcha|hcaptcha)\b`,
   String.raw`\b(?:apple id|app store connect|testflight|developer portal)\s+(?:log[- ]?in|sign[- ]?in|2fa|authentication|credentials?)\b`,
-  String.raw`\bmissing\s+(?:production|prod|live|stripe|aws|gcp|cloudflare|twilio|slack|github|openai|anthropic)\s+(?:api[- ]?)?(?:secret|key|token|credentials?)\b`
+  String.raw`\bmissing\s+(?:production|prod|live|stripe|aws|gcp|cloudflare|twilio|slack|github|openai|anthropic)\s+(?:api[- ]?)?(?:secret|key|token|credentials?)\b`,
+  String.raw`\b(?:expired|refresh(?:ing)?|re-?auth(?:enticat\w*)?)\s+(?:the\s+)?(?:expired\s+)?(?:production|prod|live|aws|kubernetes|k8s|gcp|cloud|sso|operator)\b[^.!?\n]{0,40}\b(?:credentials?|sessions?|tokens?|login|access)\b`,
+  String.raw`\b(?:production|prod|aws|kubernetes|k8s)\s+(?:credentials?|sso|session)\b[^.!?\n]{0,30}\b(?:expired|invalid|needs?\s+refresh)\b`
 ].join("|"), "i");
 
 const ACCESS_CLAIM_RE = /\b(?:i\s+(?:do not|don['’]?t|cannot|can['’]?t)\s+have\s+(?:write\s+)?(?:access|permissions?|credentials?)|lack(?:ing)?\s+(?:access|permissions?|credentials?)|blocked\s+(?:by|on)\s+(?:missing\s+)?(?:access|permissions?|credentials?|auth(?:entication)?))\b/i;

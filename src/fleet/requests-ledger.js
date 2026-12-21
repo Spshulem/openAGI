@@ -44,7 +44,7 @@ const MULTI_CONFIRM_REPLY_RE = new RegExp(
   `^${CONFIRM_VERB_PART}[ \\t]+\\d{1,6}(?:(?:[ \\t]*(?:,|;|\\r?\\n|\\band\\b|&)[ \\t]*)+(?:${CONFIRM_VERB_PART}[ \\t]+)?\\d{1,6})*[.!?]*$`,
   "i"
 );
-const SCHEDULED_OR_SYSTEM_PREFIX_RE = /^(?:\[(?:scheduled|cron|proactive|system)\b|morning portfolio brief\b|midday portfolio brief\b|evening portfolio brief\b|daily 11-category\b|daily portfolio\b|weekly portfolio\b|give me a concise live portfolio status brief\b)/i;
+const SCHEDULED_OR_SYSTEM_PREFIX_RE = /^(?:\[(?:scheduled|cron|proactive|system)\b|morning portfolio brief\b|midday portfolio brief\b|evening portfolio brief\b|daily 11-category\b|daily portfolio\b|weekly portfolio\b|give me a concise live portfolio status brief\b|audit all pinned and active projects\b)/i;
 const NON_OWNER_RELAY_RE = /^(?:UPDATE\s+FROM\s+SPENCER:|STATUS\s+NOTE:|You\s+are\s+working\s+in\s+isolated\s+worktree\b|You\s+are\s+building\b|Merge\s+command:|Open\s+PR\s+using\b|\[OpenAGI\b|Previous\s+conversation\s*\(reference\s+only|DECISION\s+CONTEXT\b|Answers\s+to\s+your\s+questions:\s*Loopit)/i;
 export const SYNTHETIC_AGENT_DISPATCH_NOISE_RE = /^(?:\[Request\s+interrupted\s+by\s+user\b|\[Image:\s*original\s+\d+x\d+\b|UPDATE\s+FROM\s+SPENCER:|STATUS\s+NOTE:|You\s+are\s+working\s+in\s+isolated\s+worktree\b|You\s+are\s+building\b|Merge\s+command:|Open\s+PR\s+using\b|\[OpenAGI\b|Previous\s+conversation\s*\(reference\s+only|DECISION\s+CONTEXT\b|Paseo\s+change\s+request\s+update\s+for\b)/i;
 
@@ -1553,7 +1553,8 @@ function evaluateLifecycle({
   scopeUpdatedAt = entry.createdAt,
   explicitOwnerPrRef = null,
   verificationScope = entry.text,
-  deliveryReceipt = false
+  deliveryReceipt = false,
+  nowMs = Date.now()
 }) {
   const overrideStatus = override ? normalizeOverrideStatus(override.status) : null;
   const hasReply = Boolean(entry.replyText && entry.replyText.trim());
@@ -1607,6 +1608,31 @@ function evaluateLifecycle({
   const explicitPostMergeProdOrArtifact = requiresArtifactReceipt(affirmativeScope)
     || /\b(?:prod(?:uction)?|app\s+store|play\s+store|testflight|marketplace)\b/i.test(affirmativeScope);
   const autoCloseOnMerge = merged && (mergeOnly || !explicitPostMergeProdOrArtifact);
+  const STALE_UNTHREADED_CLOSE_MS = 72 * 60 * 60_000;
+  const STALLED_IDLE_THREAD_MS = 24 * 60 * 60_000;
+  const effectiveNowMs = Number.isFinite(Number(nowMs)) ? Number(nowMs) : Date.now();
+  const reqAgeMs = reqCreatedMs !== null ? Math.max(0, effectiveNowMs - reqCreatedMs) : 0;
+  const threadLastMs = toMs(matchedThread?.lastActivityAt ?? matchedThread?.lastAgentAt ?? null);
+  const threadIdleMs = threadLastMs !== null ? Math.max(0, effectiveNowMs - threadLastMs) : 0;
+  const unthreadedAndUnbound = !matchedThread && !prRef && questionId == null && !effectiveReplyNeedsOwner && !overrideStatus;
+  const threadSettledCleanly = Boolean(
+    matchedThread
+    && (
+      matchedThread.archived === true
+      || ((threadState === "done" || threadState === "completed") && threadIdleMs > STALE_UNTHREADED_CLOSE_MS)
+    )
+    && questionId == null
+    && !effectiveReplyNeedsOwner
+    && !overrideStatus
+  );
+  const threadIdleTooLong = Boolean(
+    matchedThread
+    && !threadIsLive
+    && (threadState === "idle" || threadState === "idle-no-pr")
+    && threadIdleMs > STALLED_IDLE_THREAD_MS
+    && questionId == null
+    && !overrideStatus
+  );
   if (overrideStatus === "done") {
     stage = "done";
     status = "done";
@@ -1633,7 +1659,7 @@ function evaluateLifecycle({
     stage = "waiting_on_you";
     status = "waiting_on_you";
     statusReason = "Supervisor reply is waiting on your input or confirmation";
-  } else if (!preserveOngoingWork && isInfoOrStatusQuery && handoffConfirmed && !threadIsLive
+  } else if (!preserveOngoingWork && isInfoOrStatusQuery && (handoffConfirmed || hasReply) && !threadIsLive
     && !deliveryUncertain && !REPLY_HANDED_OFF_RE.test(effectiveReplyText) && !REPLY_IN_PROGRESS_RE.test(effectiveReplyText)) {
     stage = "done";
     status = "done";
@@ -1656,6 +1682,16 @@ function evaluateLifecycle({
     status = "done";
     closedBy = "auto_shipped";
     statusReason = "Supervisor reported direct verification of the requested outcome";
+  } else if (threadSettledCleanly) {
+    stage = "done";
+    status = "done";
+    closedBy = "auto_thread_settled";
+    statusReason = "Linked session settled with no open blocker";
+  } else if (unthreadedAndUnbound && !preserveOngoingWork && reqAgeMs > STALE_UNTHREADED_CLOSE_MS) {
+    stage = "done";
+    status = "done";
+    closedBy = "auto_reconciled_stale";
+    statusReason = "Auto-reconciled: no linked active session or open decision after 72h";
   } else if (deliveryUncertain) {
     stage = "moving_forward";
     status = "unblocking";
@@ -1690,6 +1726,10 @@ function evaluateLifecycle({
     stage = "moving_forward";
     status = "unblocking";
     statusReason = clampText(`Agent snagged — Supervisor unblocking: ${redactSecrets(matchedThread.reason || matchedThread.state)}`, 160);
+  } else if (threadIdleTooLong) {
+    stage = "moving_forward";
+    status = "stalled_idle";
+    statusReason = "Linked session idle >24h — needs nudge or close-out";
   } else if (REPLY_HANDED_OFF_RE.test(effectiveReplyText)) {
     stage = "moving_forward";
     status = "moving_forward";
@@ -2182,7 +2222,8 @@ export function buildOwnerRequestsLedger({
       override,
       state,
       explicitOwnerPrRef: prFromReq.prRef,
-      deliveryReceipt: Boolean(sourceThreadKey)
+      deliveryReceipt: Boolean(sourceThreadKey),
+      nowMs: now
     });
 
     const summary = summarizeRequest(entry.text);
@@ -2299,7 +2340,8 @@ export function buildOwnerRequestsLedger({
       // A stored summary is useful for display, never fresh direct verification.
       isStatusCheckOnly: true, preserveOngoingWork: true,
       explicitOwnerPrRef: cap.explicitOwnerPrRef ?? null,
-      deliveryReceipt: Boolean(sourceThreadKey)
+      deliveryReceipt: Boolean(sourceThreadKey),
+      nowMs: now
     }) : cap;
     recoveryRows.push({
       ...cap, ...lifecycle, scopeTurns, questionId, deliveryThreads: [...receiptKeys],
@@ -2458,7 +2500,8 @@ export function buildOwnerRequestsLedger({
       scopeUpdatedAt: targetA.scopeUpdatedAt,
       explicitOwnerPrRef: targetA._explicitOwnerPrRef,
       verificationScope: targetA.scopeTurns.at(-1)?.text ?? targetA.text,
-      deliveryReceipt: Boolean(targetA._sourceThreadKey)
+      deliveryReceipt: Boolean(targetA._sourceThreadKey),
+      nowMs: now
     });
 
     targetA.handoffConfirmed = effectiveHandoff;

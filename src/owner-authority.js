@@ -609,6 +609,34 @@ export function isOwnerBugOrDefectReport(intent) {
   return OWNER_BUG_REPORT_RE.test(unquoted);
 }
 
+const OWNER_STATUS_QUERY_RE = /\b(?:what(?:'?s|\s+is)\s+(?:the\s+)?(?:status|update|state|latest)\b|where\s+(?:are\s+we|does\s+.*?\s+stand|is\s+.*?\s+at)\b|how(?:'?s|\s+is)\s+.*?\s+(?:going|looking|doing)\b|any\s+update\s+on\b|is\s+.*?\s+(?:in\s+prod|live|merged|shipped|deployed|done|blocked|fixed|running)\b)/i;
+const OWNER_PROHIBITION_RE = /\b(?:don['’]?t|do\s+not|never|hold\s+off|stop|wait\s+before)\s+(?:send|check|message|ping|nudge|ask|touch|run)\b/i;
+const READ_ONLY_DIAGNOSTIC_VERBS_RE = /\b(?:read[- ]?only|status|check|inspect|verify|diagnose|report|confirm\s+whether|what(?:'?s|\s+is)\s+(?:done|blocked|left|happening|pending)|has\s+.*?\s+(?:drained|finished|landed|deployed))\b/i;
+const MUTATING_OR_REDLINE_SEND_RE = /\b(?:merge|admin[- ]?merge|deploy|publish|release|push\s+(?:to|origin|main|force)|commit|cutover|cut\s+over|migrate|migration|spend|budget|delete|drop|apply|submit|resubmit|edit|modify|rewrite|create\s+(?:a\s+)?pr|open\s+(?:a\s+)?pr|send\s+(?:an?\s+)?email|post\s+to|charge|refund|restart|reboot|execute\s+the\s+(?:cutover|batch|migration)|run\s+(?:the\s+)?(?:cutover|batch|migration|deploy|apply))\b/i;
+
+// True when the owner asked a genuine status/progress question without telling
+// Supervisor not to check.
+export function isOwnerStatusOrProgressQuery(text) {
+  const s = stripQuotedText(String(text ?? "")).trim();
+  if (!s || OWNER_PROHIBITION_RE.test(s)) return false;
+  return OWNER_STATUS_QUERY_RE.test(s);
+}
+
+// True ONLY when a drafted worker message is strictly a read-only diagnostic /
+// status check with zero mutating, external, or Hard Red Line instructions.
+export function isReadOnlyDiagnosticSend(message) {
+  const s = String(message ?? "").trim();
+  if (!s) return false;
+  if (!READ_ONLY_DIAGNOSTIC_VERBS_RE.test(s)) return false;
+  // Strip explicit negations like "do not merge/deploy/modify/cutover" before checking write verbs
+  const affirmative = s
+    .split(/\r?\n|;\s*|(?<=[.!?])\s+/)
+    .filter((clause) => !/\b(?:do\s+not|don['’]?t|never|no|without|read[- ]?only)\b/i.test(clause))
+    .join(" ");
+  if (MUTATING_OR_REDLINE_SEND_RE.test(affirmative)) return false;
+  return true;
+}
+
 export function isSupervisorActionableDirective(intent, options = {}) {
   const value = String(intent ?? "").trim();
   if (!value) return false;

@@ -12190,6 +12190,7 @@ Command preview: ${card.command ?? "(not supplied)"}`,
       activeWork,
       ...this.requestDirectiveOptions(),
       followThroughWatches: this.store.state.followThroughWatches,
+      now: this.now(),
       // Cache the full bounded dashboard view; apply the caller's limit only
       // when returning it so a first small request cannot truncate later
       // refreshes for the Requests page.
