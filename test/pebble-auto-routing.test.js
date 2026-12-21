@@ -181,14 +181,14 @@ test("auto-route accepts both gestures by default and keeps chat & Home/Today qu
   assert.equal(h.memories[0].item.metadata.untrustedInput, true);
   assert.equal(h.memories[0].item.metadata.autoRouted, true);
 
-  // 2. Double click & hold -> note
-  assert.equal((await h.send({ trigger: PERI_TRIGGER, text: "Idea for landing page: lead with live ring demo" })).status, 202);
+  // 2. Double click & hold -> note (including short numeric Pebble recording delivery ID like "190")
+  assert.equal((await h.send({ trigger: PERI_TRIGGER, delivery: "190", text: "Idea for landing page: lead with live ring demo" })).status, 202);
   assert.equal(h.receiver.notes().length, 1);
   assert.equal(h.receiver.notes()[0].title, "Landing page demo idea");
   assert.equal(h.receiver.notes()[0].autoRouted, true);
 
-  // 3. Hold & talk -> non-urgent user task (should NOT clutter Today/Home!)
-  assert.equal((await h.send({ trigger: HOLD_AND_TALK_TRIGGER, text: "Make sure I pick up dry cleaning" })).status, 202);
+  // 3. Hold & talk -> non-urgent user task (underscore delivery ID, stays off Today/Home)
+  assert.equal((await h.send({ trigger: HOLD_AND_TALK_TRIGGER, delivery: "rec_191", text: "Make sure I pick up dry cleaning" })).status, 202);
   const userTasks = h.tasks.list({ queue: "user" });
   assert.equal(userTasks.length, 1);
   assert.equal(userTasks[0].title, "Pick up dry cleaning");
