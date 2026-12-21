@@ -6,6 +6,7 @@ import path from "node:path";
 import test from "node:test";
 import { OrganClient, createLearnedModelClient, validateOrganBaseUrl } from "../src/learning/organ-client.js";
 import { ModelClient } from "../src/learning/model-client.js";
+import { MemorySystem } from "../src/memory-system.js";
 
 test("validateOrganBaseUrl accepts https, loopback, and Tailscale hosts and rejects public plaintext http", () => {
   assert.equal(validateOrganBaseUrl("https://api.openagi.sh/"), "https://api.openagi.sh");
@@ -191,4 +192,69 @@ test("OrganClient fails open and trips circuit breaker on repeated errors", asyn
   clock += 61_000;
   assert.equal(await client.scoreSignal({ text: "hi", channel: "web" }), null);
   assert.equal(calls, 4); // Half-open probe after cooldown
+});
+
+test("OrganClient closes grounded loops for openagi_signals and openagi_memory via MemorySystem", async () => {
+  const recorded = [];
+  let seq = 0;
+  const client = new OrganClient({
+    url: "http://127.0.0.1:19998",
+    apiKey: "org_test_secret_token_999999",
+    fetchImpl: async (url, init) => {
+      const p = new URL(url).pathname;
+      const body = init.body ? JSON.parse(init.body) : null;
+      if (p === "/v1/streams") return { status: 200, async json() { return { ok: true }; }, body: { async cancel() {} } };
+      if (p === "/v1/decide") {
+        seq += 1;
+        return {
+          status: 200,
+          async json() {
+            return { ok: true, version: "organ-v3.1", decision_id: `d_${seq}`, probs: { high_value: 0.82, keep: 0.76 }, sigma: 0.04, route: "escalate" };
+          },
+          body: { async cancel() {} }
+        };
+      }
+      if (p === "/v1/outcome") {
+        recorded.push(body);
+        return { status: 200, async json() { return { ok: true }; }, body: { async cancel() {} } };
+      }
+      return { status: 404, async json() { return { ok: false }; }, body: { async cancel() {} } };
+    }
+  });
+
+  // 1. Signal decision -> downstream outcome closes openagi_signals loop
+  const sig = await client.scoreSignal({ text: "Production deploy failed", channel: "telegram" });
+  assert.equal(sig.decisionId, "d_1");
+  client.onOutcomeGraded({
+    id: "out_sig_1",
+    kind: "agent-reply",
+    channel: "telegram",
+    groundedFate: "rated-up",
+    metadata: { learnedMode: "live", learnedSignalDecisionId: sig.decisionId }
+  });
+
+  // 2. Memory keepScore -> MemorySystem recall ("keep") & correction supersede ("evict")
+  const mem = new MemorySystem({ onMemoryOutcome: (ev) => client.onMemoryOutcome(ev) });
+  const itemKeep = mem.remember({ content: "Deploy to staging before prod", tier: "long", kind: "rule", source: "owner" });
+  const itemDrop = mem.remember({ content: "Old wrong staging URL", tier: "medium", kind: "fact", source: "agent" });
+  await client.keepScores([
+    { id: itemKeep.id, text: itemKeep.content, tier: itemKeep.tier },
+    { id: itemDrop.id, text: itemDrop.content, tier: itemDrop.tier }
+  ]);
+  mem.recordRecalls([itemKeep.id], { source: "retrieve" });
+  mem.correct({ id: itemDrop.id, content: "New staging URL is staging.example.com" });
+
+  await new Promise((r) => setTimeout(r, 80));
+
+  const sigOut = recorded.find((r) => r.stream_id === "openagi_signals");
+  assert.ok(sigOut, "expected openagi_signals outcome");
+  assert.equal(sigOut.decision_id, "d_1");
+  assert.equal(sigOut.outcome, "high_value");
+
+  const keepOut = recorded.find((r) => r.stream_id === "openagi_memory" && r.outcome === "keep");
+  const evictOut = recorded.find((r) => r.stream_id === "openagi_memory" && r.outcome === "evict");
+  assert.ok(keepOut, "expected openagi_memory keep outcome on recall");
+  assert.equal(keepOut.decision_id, "d_2");
+  assert.ok(evictOut, "expected openagi_memory evict outcome on supersede");
+  assert.equal(evictOut.decision_id, "d_3");
 });

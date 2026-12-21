@@ -108,6 +108,9 @@ export class MemorySystem {
     // Optional gate from the runtime: whether the service reports its keep
     // head as usable. Live scores act only while it answers true.
     this.keepScoresUsable = typeof options.keepScoresUsable === "function" ? options.keepScoresUsable : null;
+    // Optional closed-loop observer called when a memory item is recalled ("keep")
+    // or superseded / evicted without recall ("evict").
+    this.onMemoryOutcome = typeof options.onMemoryOutcome === "function" ? options.onMemoryOutcome : null;
   }
 
   /** Store a learned keep-score on an item. Ids and numbers only. */
@@ -339,6 +342,9 @@ export class MemorySystem {
         }
       };
       updated.push(item);
+      try {
+        this.onMemoryOutcome?.({ id: item.id, outcome: "keep", reason: safeSource });
+      } catch { /* observer never blocks recall */ }
     }
     return updated;
   }
@@ -470,6 +476,9 @@ export class MemorySystem {
     for (const target of targets) {
       target.metadata = { ...target.metadata, supersededBy: corrected.id, supersededAt: at };
       this.dropPrincipleVector(target.id);
+      try {
+        this.onMemoryOutcome?.({ id: target.id, outcome: "evict", reason: "superseded" });
+      } catch { /* observer never blocks correction */ }
     }
 
     // Release evidence only when the replacement can join the next distillation.
@@ -916,6 +925,11 @@ export class MemorySystem {
       .forEach((item) => {
         this.items.delete(item.id);
         this.dropPrincipleVector(item.id);
+        if (!(Number(item.metadata?.recallCount) > 0)) {
+          try {
+            this.onMemoryOutcome?.({ id: item.id, outcome: "evict", reason: "cap-evicted" });
+          } catch { /* observer never blocks eviction */ }
+        }
       });
   }
 }

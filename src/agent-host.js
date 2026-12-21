@@ -1691,6 +1691,7 @@ export class AgentHost {
       fields.learnedMode = learned.mode;
       fields.learnedValue = learned.value ?? output?.scrutiny?.shadowLearnedValue ?? null;
       fields.learnedVersion = learned.version ?? null;
+      if (learned.decisionId) fields.learnedSignalDecisionId = learned.decisionId;
       fields.ruleScore = output?.scrutiny?.ruleScore ?? output?.scrutiny?.score ?? null;
     }
     const spawn = output?.learnedPropagation;
@@ -1909,7 +1910,13 @@ async function requestLearnedScores(runtime, signal, { text, channel }) {
     const requests = [];
     if (scrutinyMode !== "off") {
       requests.push(Promise.resolve(client.scoreSignal({ text, channel })).then((scored) => {
-        if (scored) Object.assign(learned, { value: scored.value, version: scored.version });
+        if (scored) {
+          Object.assign(learned, {
+            value: scored.value,
+            version: scored.version,
+            ...(scored.decisionId ? { decisionId: scored.decisionId } : {})
+          });
+        }
       }));
     }
     if (propagationMode !== "off") {

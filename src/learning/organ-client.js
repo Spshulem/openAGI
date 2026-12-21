@@ -486,12 +486,39 @@ export class OrganClient {
     try {
       if (!this.enabled() || !isPlainObject(outcome) || !outcome.id) return;
       const mapped = mapOutcomeToOrganUpdate(outcome);
-      if (!mapped) return;
-      if (this._gradedOutcomes.get(outcome.id) === mapped.outcome) return;
-      boundedSet(this._gradedOutcomes, outcome.id, mapped.outcome, MAX_GRADED_DEDUPE);
-      this.recordOutcome(mapped).catch(() => {});
+      if (mapped && this._gradedOutcomes.get(outcome.id) !== mapped.outcome) {
+        boundedSet(this._gradedOutcomes, outcome.id, mapped.outcome, MAX_GRADED_DEDUPE);
+        this.recordOutcome(mapped).catch(() => {});
+      }
+      const sigMapped = mapOutcomeToSignalUpdate(outcome);
+      const sigKey = `sig:${outcome.id}`;
+      if (sigMapped && this._gradedOutcomes.get(sigKey) !== sigMapped.outcome) {
+        boundedSet(this._gradedOutcomes, sigKey, sigMapped.outcome, MAX_GRADED_DEDUPE);
+        this.recordOutcome(sigMapped).catch(() => {});
+      }
     } catch {
       // Closed-loop grading is best-effort and must never affect callers.
+    }
+  }
+
+  onMemoryOutcome(event) {
+    try {
+      if (!this.enabled() || !isPlainObject(event)) return;
+      const id = event.id !== undefined && event.id !== null ? String(event.id).trim() : "";
+      const label = event.outcome === "keep" || event.outcome === "evict" ? event.outcome : null;
+      if (!id || !label) return;
+      const entityId = `mem:${id}`;
+      const memKey = `mem:${id}`;
+      if (this._gradedOutcomes.get(memKey) === label) return;
+      boundedSet(this._gradedOutcomes, memKey, label, MAX_GRADED_DEDUPE);
+      this.recordOutcome({
+        streamId: ORGAN_STREAMS.memory.stream_id,
+        entityId,
+        outcome: label,
+        positiveOutcome: label === "keep" ? 1.0 : 0.0
+      }).catch(() => {});
+    } catch {
+      // Memory outcome feedback is best-effort and never blocks recall or eviction.
     }
   }
 
@@ -589,6 +616,35 @@ function mapOutcomeToOrganUpdate(outcome) {
   }
 
   return null;
+}
+
+function mapOutcomeToSignalUpdate(outcome) {
+  const meta = isPlainObject(outcome.metadata) ? outcome.metadata : {};
+  const decisionId = typeof meta.learnedSignalDecisionId === "string" && meta.learnedSignalDecisionId.trim()
+    ? meta.learnedSignalDecisionId.trim()
+    : null;
+  if (!decisionId && !meta.learnedMode) return null;
+  const fate = outcome.groundedFate;
+  const score = typeof outcome.groundedScore === "number" ? outcome.groundedScore
+    : (typeof outcome.qualityScore === "number" ? outcome.qualityScore : null);
+  let label = null;
+  if (["accepted", "accepted-done", "approved", "sent", "rated-up", "held"].includes(fate)) {
+    label = "high_value";
+  } else if (["rejected", "dismissed", "discarded", "rated-down", "reopened", "silence-delivered", "ignored-delivered"].includes(fate)) {
+    label = "low_value";
+  } else if (outcome.resolved && typeof score === "number") {
+    if (score >= 0.65) label = "high_value";
+    else if (score <= 0.35) label = "low_value";
+  }
+  if (!label) return null;
+  const channel = typeof outcome.channel === "string" && outcome.channel.trim() ? outcome.channel.trim() : "general";
+  return {
+    streamId: ORGAN_STREAMS.signals.stream_id,
+    decisionId,
+    entityId: `channel:${channel}`,
+    outcome: label,
+    positiveOutcome: label === "high_value" ? 1.0 : 0.0
+  };
 }
 
 /**
