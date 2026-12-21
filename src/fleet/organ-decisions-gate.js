@@ -34,9 +34,32 @@ const CACHE_TTL_MS = 6 * 60 * 60_000;
 const CACHE_MAX_ENTRIES = 800;
 const MAX_PENDING_DECISIONS = 1_000;
 const MAX_LATENCY_SAMPLES = 256;
-const BATCH_CONCURRENCY = 6;
+const BATCH_CONCURRENCY = 4;
 const OUTCOME_CONCURRENCY = 2;
 const MAX_OUTCOME_QUEUE = 256;
+const TRANSIENT_RETRY_DELAY_MS = 100;
+
+function classifyTransportError(err) {
+  const msg = String(err?.cause?.code || err?.code || err?.name || err?.message || "").toLowerCase();
+  if (msg.includes("timeout") || msg.includes("abort")) return "timeout";
+  if (/http\s+5\d\d/.test(msg)) return "http5xx";
+  if (/http\s+4\d\d/.test(msg)) return "http4xx";
+  if (
+    msg.includes("econnreset")
+    || msg.includes("epipe")
+    || msg.includes("und_err_socket")
+    || msg.includes("socket")
+    || msg.includes("other side closed")
+    || msg.includes("fetch failed")
+    || msg.includes("econnrefused")
+  ) return "socket";
+  return "other";
+}
+
+function isRetryableOrganError(err) {
+  const kind = classifyTransportError(err);
+  return kind === "socket" || kind === "http5xx";
+}
 
 function resolveKeyFilePath(value) {
   if (typeof value !== "string" || value.trim() === "") return null;
@@ -325,13 +348,17 @@ export function createOrganDecisionsGate({
     nDecisions: 0,
     nOutcomes: 0,
     nErrors: 0,
+    nRetries: 0,
     nLocalResolved: 0,
     nEscalated: 0,
     shadowMatched: 0,
     shadowTotal: 0,
     latenciesMs: [],
     lastCallAt: null,
-    lastError: null
+    lastError: null,
+    lastErrorAt: null,
+    lastTransientError: null,
+    errorCounts: { timeout: 0, socket: 0, http5xx: 0, http4xx: 0, other: 0 }
   };
 
   function recordLatency(ms) {
@@ -346,6 +373,34 @@ export function createOrganDecisionsGate({
     return true;
   }
 
+  async function requestOnce(method, endpoint, body, token) {
+    const headers = {
+      accept: "application/json",
+      authorization: `Bearer ${token}`,
+      connection: "close"
+    };
+    const init = {
+      method,
+      headers,
+      redirect: "error",
+      signal: AbortSignal.timeout(timeoutMs)
+    };
+    if (body !== undefined) {
+      headers["content-type"] = "application/json";
+      init.body = JSON.stringify(body);
+    }
+    const res = await fetchImpl(`${baseUrl}${endpoint}`, init);
+    if (!res || res.status < 200 || res.status >= 300) {
+      try { await res?.body?.cancel?.(); } catch { /* ignore */ }
+      throw new Error(`HTTP ${res?.status ?? "error"}`);
+    }
+    const json = await res.json();
+    if (!json || typeof json !== "object" || Array.isArray(json)) {
+      throw new Error("non-object JSON");
+    }
+    return json;
+  }
+
   async function request(method, endpoint, body) {
     if (!organEnabled() || !admit()) return null;
     const token = readToken();
@@ -355,28 +410,14 @@ export function createOrganDecisionsGate({
     stats.nCalls += 1;
     stats.lastCallAt = new Date(t0).toISOString();
     try {
-      const headers = {
-        accept: "application/json",
-        authorization: `Bearer ${token}`
-      };
-      const init = {
-        method,
-        headers,
-        redirect: "error",
-        signal: AbortSignal.timeout(timeoutMs)
-      };
-      if (body !== undefined) {
-        headers["content-type"] = "application/json";
-        init.body = JSON.stringify(body);
-      }
-      const res = await fetchImpl(`${baseUrl}${endpoint}`, init);
-      if (!res || res.status < 200 || res.status >= 300) {
-        try { await res?.body?.cancel?.(); } catch { /* ignore */ }
-        throw new Error(`HTTP ${res?.status ?? "error"}`);
-      }
-      const json = await res.json();
-      if (!json || typeof json !== "object" || Array.isArray(json)) {
-        throw new Error("non-object JSON");
+      let json;
+      try {
+        json = await requestOnce(method, endpoint, body, token);
+      } catch (firstErr) {
+        if (!isRetryableOrganError(firstErr)) throw firstErr;
+        stats.nRetries += 1;
+        await new Promise((r) => setTimeout(r, TRANSIENT_RETRY_DELAY_MS));
+        json = await requestOnce(method, endpoint, body, token);
       }
       failures = 0;
       openUntil = 0;
@@ -386,7 +427,12 @@ export function createOrganDecisionsGate({
     } catch (err) {
       failures += 1;
       stats.nErrors += 1;
-      stats.lastError = scrubError(err, token);
+      const scrubbed = scrubError(err, token);
+      const kind = classifyTransportError(err);
+      stats.errorCounts[kind] = (stats.errorCounts[kind] ?? 0) + 1;
+      stats.lastError = scrubbed;
+      stats.lastTransientError = scrubbed;
+      stats.lastErrorAt = new Date(now()).toISOString();
       if (failures >= BREAKER_FAILURES) openUntil = now() + BREAKER_COOLDOWN_MS;
       return null;
     } finally {
@@ -724,6 +770,7 @@ export function createOrganDecisionsGate({
         nDecisions: stats.nDecisions,
         nOutcomes: stats.nOutcomes,
         nErrors: stats.nErrors,
+        nRetries: stats.nRetries,
         nLocalResolved: stats.nLocalResolved,
         nEscalated: stats.nEscalated,
         localResolutionRate,
@@ -733,7 +780,10 @@ export function createOrganDecisionsGate({
         p50Ms: percentile(stats.latenciesMs, 0.5),
         p95Ms: percentile(stats.latenciesMs, 0.95),
         lastCallAt: stats.lastCallAt,
-        lastError: stats.lastError
+        lastError: stats.lastError,
+        lastErrorAt: stats.lastErrorAt,
+        lastTransientError: stats.lastTransientError,
+        errorCounts: { ...stats.errorCounts }
       },
       remote
     };
