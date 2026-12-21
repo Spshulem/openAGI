@@ -501,3 +501,42 @@ test("RemoteFleetSupervisor capability allowlists and forwards lightweight GET /
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test("organ decisions gate retries once on transient socket close and tracks errorCounts", async () => {
+  let decideCalls = 0;
+  const fetchImpl = async (url) => {
+    const pathname = new URL(url).pathname;
+    if (pathname === "/v1/streams") return mockJsonResponse({ ok: true });
+    if (pathname === "/v1/decide") {
+      decideCalls += 1;
+      if (decideCalls === 1) {
+        const err = new TypeError("fetch failed");
+        err.cause = { code: "UND_ERR_SOCKET" };
+        throw err;
+      }
+      return mockJsonResponse({
+        ok: true,
+        decision_id: "t:g:d1",
+        choice: "wait",
+        confidence: 0.91,
+        probs: { wait: 0.91, send: 0.05, "ask-owner": 0.04 },
+        sigma: 0.03,
+        route: "local",
+        warm: true
+      });
+    }
+    return mockJsonResponse({ ok: true });
+  };
+
+  const gate = createOrganDecisionsGate({
+    config: { organ: { mode: "hybrid", url: "https://api.openagi.sh", apiKey: "org_live_retry_test" } },
+    fetchImpl
+  });
+
+  const verdicts = await gate.evaluateBatch([sampleEntry({ thread: { key: "paseo:h:retry" } })]);
+  assert.equal(verdicts.get("paseo:h:retry")?.action, "wait");
+  const tel = await gate.telemetry();
+  assert.equal(tel.stats.nRetries, 1);
+  assert.equal(tel.stats.nErrors, 0);
+  assert.equal(tel.stats.errorCounts.socket, 0);
+});
