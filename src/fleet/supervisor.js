@@ -43,7 +43,8 @@ import { HANDOFF_RETRY_MS, HandoffQueue, handoffStaleReason } from "./handoff-qu
 import { HandoffWatchStore, evaluateHandoffWatch, formatCharterHeaderForWorker } from "./handoff-watch.js";
 import { throttleFor } from "./github-throttle.js";
 import { AFFIRMATIVE_ANSWERS, applyPreferencePatch, classifyQuestionSlice, effectiveCheckinCooldownMs, isSuppressedByQuietCadence, isSuppressedFromProactiveChat, SAFE_SLICES, autoSliceAnswer, recordAutonomousSliceAction, recordPreferenceSignal, syncLearnedMergeHabitsToPreferences, checkinComposerInForce } from "./preferences.js";
-import { dedupeDecisionDeltas, reviewProactiveUpdateWithAgent, isProactiveCheckinMessage } from "./proactive-gate.js";
+import { dedupeDecisionDeltas, reviewProactiveUpdateWithAgent, isProactiveCheckinMessage, REWRITE_ONLY_KINDS } from "./proactive-gate.js";
+import { buildHumanRewriteContext, cleanSessionLabel, formatHumanFollowUpUpdate } from "./human-update.js";
 import {
   CHECKIN_DRAFT_TTL_MS,
   CHECKIN_FAILURES_BEFORE_FALLBACK,
@@ -9473,6 +9474,12 @@ Command preview: ${card.command ?? "(not supplied)"}`,
         ...(proactive ? { proactive: true, proactiveMeta } : {})
       };
     };
+    const rewriteSourceText = typeof metadata?.rawContext === "string" && metadata.rawContext.trim()
+      ? metadata.rawContext.trim().slice(0, 2400)
+      : null;
+    const cleanMetadata = metadata && typeof metadata === "object"
+      ? Object.fromEntries(Object.entries(metadata).filter(([k]) => k !== "rawContext"))
+      : {};
     if (workerOnlyPaired && metadata?.kind === "follow_through_verification") {
       const noticeId = stableMsgId || `msg_ftw_${shortHash(`${dedupeKey || cleanContent}:${nowMs}`)}`;
       this.store.enqueuePendingChatNotice({
@@ -9488,7 +9495,7 @@ Command preview: ${card.command ?? "(not supplied)"}`,
         threadRootId: resolvedThreadRootId,
         replyToText: resolvedReplyToText,
         proactive: proactive !== false,
-        metadata
+        metadata: rewriteSourceText ? { ...cleanMetadata, rawContext: rewriteSourceText } : cleanMetadata
       });
       if (dedupeKey) this.store.recordSupervisorChatNotice(dedupeKey, cleanContent);
       if (proactive) this.store.recordProactiveChatAt(nowMs);
@@ -9507,7 +9514,7 @@ Command preview: ${card.command ?? "(not supplied)"}`,
           sessionId: "devices:supervisor:main",
           proactive: true,
           at: nowIso,
-          ...(Object.keys(metadata).length ? { metadata } : {})
+          ...(Object.keys(cleanMetadata).length ? { metadata: cleanMetadata } : {})
         });
       }
       return true;
@@ -9536,15 +9543,17 @@ Command preview: ${card.command ?? "(not supplied)"}`,
       this.usage.model("proactive", { skipped: "budget" });
       if (!sendUnreviewed) return { posted: false, deferred: true, reason: "model_budget" };
     }
-    const skipProactiveJudge = metadata?.kind === "follow_through_verification" && typeof this.deps.judgeProactiveUpdate !== "function";
+    const isRewriteOnly = REWRITE_ONLY_KINDS.has(metadata?.kind);
     if (!sendUnreviewed && proactive && !remoteRequired && typeof this.runtime?.hubProactiveGuard?.evaluate === "function") {
       const verdict = await this.runtime.hubProactiveGuard.evaluate({
         text: cleanContent,
+        sourceText: rewriteSourceText,
         kind: metadata?.kind ?? "proactive_supervisor_delta",
         decisionKeys: Array.isArray(metadata?.decisionKeys) ? metadata.decisionKeys : [],
         decisionTokens: Array.isArray(metadata?.decisionTokens) ? metadata.decisionTokens : [],
         decisionKinds: Array.isArray(metadata?.decisionKinds) ? metadata.decisionKinds : [],
-        alreadyAgentReviewed: skipProactiveJudge,
+        alreadyAgentReviewed: false,
+        rewriteOnly: isRewriteOnly,
         judgeFn: this.deps.judgeProactiveUpdate ?? null,
         persist: async (finalText, { agentReviewed: reviewedFlag }) => {
           const clamped = clampTailLines(redactSecrets(String(finalText ?? cleanContent).trim()), clampedMaxChars);
@@ -9573,16 +9582,18 @@ Command preview: ${card.command ?? "(not supplied)"}`,
       if (dedupeKey) this.store.recordSupervisorChatNotice(dedupeKey, cleanContent);
       this.store.recordProactiveChatAt(nowMs);
       return { posted: true, deliveredRemote: false, deliveredLocal, remoteRequired: false, messageId: stableMsgId };
-    } else if (!sendUnreviewed && !skipProactiveJudge && proactive && (!remoteRequired || typeof this.deps.judgeProactiveUpdate === "function")) {
+    } else if (!sendUnreviewed && proactive && (!remoteRequired || typeof this.deps.judgeProactiveUpdate === "function")) {
       const recentMessages = sessionStore?.getSession?.("devices:supervisor:main")?.messages ?? [];
       const verdict = await reviewProactiveUpdateWithAgent({
         candidateText: cleanContent,
+        sourceText: rewriteSourceText,
         kind: metadata?.kind ?? "proactive_supervisor_delta",
         decisionKeys: Array.isArray(metadata?.decisionKeys) ? metadata.decisionKeys : [],
         recentMessages,
         preferences: this.store.preferences(),
         modelProvider: this.runtime?.agentHost?.modelProvider ?? null,
-        judgeFn: this.deps.judgeProactiveUpdate ?? null
+        judgeFn: this.deps.judgeProactiveUpdate ?? null,
+        rewriteOnly: isRewriteOnly
       });
       agentReviewed = verdict.agentReviewed === true;
       // A request that went out is spend, whatever verdict (if any) came back.
@@ -9734,7 +9745,8 @@ Command preview: ${card.command ?? "(not supplied)"}`,
       const blockedAsk = item?.classified?.state === "needs-human"
         ? (item.classified.ask?.text || item.classified.reason)
         : null;
-      let replyExcerpt = clampText(stripAgentInternalMarkup(thread.lastAgentFull || thread.lastAgentText || ""), 800);
+      let rawFullReply = clampTextLines(stripAgentInternalMarkup(thread.lastAgentFull || thread.lastAgentText || ""), 2400);
+      let replyExcerpt = clampText(rawFullReply, 800);
       const ownerDirected = ["owner-message", "owner-queued", "owner-send", "owner-reply", "owner-answer"].includes(String(watch.source ?? ""));
       if (!replyExcerpt && ownerDirected && typeof this.readChatTranscript === "function") {
         try {
@@ -9742,8 +9754,9 @@ Command preview: ${card.command ?? "(not supplied)"}`,
           const msgs = Array.isArray(tr?.messages) ? tr.messages : [];
           for (let i = msgs.length - 1; i >= 0; i -= 1) {
             if (msgs[i]?.role === "assistant" && msgs[i]?.text) {
-              const candidate = clampText(stripAgentInternalMarkup(String(msgs[i].text)), 800);
-              if (candidate) { replyExcerpt = candidate; break; }
+              const candidateLines = clampTextLines(stripAgentInternalMarkup(String(msgs[i].text)), 2400);
+              const candidate = clampText(candidateLines, 800);
+              if (candidate) { rawFullReply = candidateLines; replyExcerpt = candidate; break; }
             }
           }
         } catch { /* best-effort transcript fallback */ }
@@ -9759,6 +9772,7 @@ Command preview: ${card.command ?? "(not supplied)"}`,
             ? "unverified"
             : "completed";
 
+      const fullDetail = errText || blockedAsk || openQ?.title || rawFullReply || "Turn finished";
       const detail = errText || blockedAsk || openQ?.title || replyExcerpt || "Turn finished";
       const shouldNotify = notifyPrefs.cadence !== "off"
         && !(notifyPrefs.cadence === "quiet_until_ready" && outcomeKind !== "error")
@@ -9769,34 +9783,41 @@ Command preview: ${card.command ?? "(not supplied)"}`,
 
       // Whenever an owner-directed session finishes its turn in an error, owner-blocker,
       // unverified goal, or completed state (without a redundant completed card), report
-      // the verified truth back to Supervisor chat. If the hub defers the notice, keep the
-      // watch open so a later scan retries delivery instead of dropping it.
+      // the verified truth back to Supervisor chat in clean human prose. If the hub defers
+      // the notice, keep the watch open so a later scan retries delivery instead of dropping it.
       if (shouldNotify) {
-        const label = clampText(redactSecrets(thread.title || thread.workspace || thread.key), 80);
-        const statusHeadline = outcomeKind === "error"
-          ? "hit a session error"
-          : outcomeKind === "blocked"
-            ? "stopped on an owner blocker"
-            : outcomeKind === "unverified"
-              ? "finished its turn without completing the tracked goal"
-              : "finished";
+        const label = cleanSessionLabel(thread.title || thread.workspace || activeGoal?.project || "Workstream", "Workstream", 72);
         const prRef = thread.prRefs?.[0] ?? null;
-        const lines = [
-          `**Post-send verification — ${label} ${statusHeadline}**`,
-          `- **Session:** \`${thread.key}\`${activeGoal ? ` · **Goal:** ${clampText(activeGoal.goal, 140)}` : ""}${prRef ? ` · **PR:** ${prRef}` : ""}`,
-          `- **What happened:** ${clampText(detail, 800)}`
-        ];
-        if (openQ?.id) {
-          const opts = (openQ.options ?? []).filter((o) => o !== "dismiss").join(" / ");
-          lines.push(`- **Action card:** \`${openQ.id}\`${opts ? ` (options: ${opts})` : ""}`);
-        }
-        const postRes = await this.postSupervisorChatUpdate(lines.join("\n"), {
+        const humanText = formatHumanFollowUpUpdate({
+          label,
+          outcomeKind,
+          detail: fullDetail,
+          prRef,
+          activeGoal,
+          openQ
+        });
+        const rawContext = buildHumanRewriteContext({
+          label,
+          outcomeKind,
+          prRef,
+          activeGoal,
+          openQ,
+          rawDetail: fullDetail
+        });
+        const postRes = await this.postSupervisorChatUpdate(humanText, {
           dedupeKey: `ftw:${thread.key}:${shortHash(detail)}`,
           minGapMs: 10 * MIN,
           replyToMessageId: watch.originMessageId ?? null,
           threadRootId: watch.threadRootId ?? watch.originMessageId ?? null,
           replyToText: watch.originTextSnippet || (watch.directiveSummary ? String(watch.directiveSummary).slice(0, 160) : null),
-          metadata: { kind: "follow_through_verification", threadKey: thread.key, outcome: outcomeKind, goalId: activeGoal?.id ?? null }
+          metadata: {
+            kind: "follow_through_verification",
+            threadKey: thread.key,
+            outcome: outcomeKind,
+            goalId: activeGoal?.id ?? null,
+            ...(openQ?.id ? { questionId: openQ.id } : {}),
+            rawContext
+          }
         });
         if (postRes?.deferred === true) {
           continue;

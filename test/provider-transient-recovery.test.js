@@ -242,7 +242,7 @@ test("reconcileFollowThroughWatches keeps watch open when notice is deferred and
   });
   assert.equal(second.length, 1, "watch resolves once notice is delivered");
   assert.equal(supervisor.store.openFollowThroughWatches().length, 0);
-  assert.ok(messages.some((m) => String(m.content ?? m.text ?? "").includes("Post-send verification")));
+  assert.ok(messages.some((m) => String(m.content ?? m.text ?? "").includes("hit a snag")));
 });
 
 test("AgentHost and runScheduledPrompt propagate stoppedAtProviderFailure and retain paused one-shot job", async () => {

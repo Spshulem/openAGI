@@ -354,8 +354,8 @@ test("worker-only follow-through notices enqueue into pendingChatNotices and mir
   assert.equal(localMsgs.length, 0, "worker-only node must not write unread local copy");
   const state = workerSup.getState();
   assert.equal(state.pendingChatNotices.length, 1);
-  assert.match(state.pendingChatNotices[0].text, /Post-send verification/);
-  assert.match(state.pendingChatNotices[0].text, /finished/);
+  assert.doesNotMatch(state.pendingChatNotices[0].text, /Post-send verification/);
+  assert.doesNotMatch(state.pendingChatNotices[0].text, /paseo:srv_/);
   assert.match(state.pendingChatNotices[0].text, /sales-v2\.1\.mp4/);
   assert.match(state.pendingChatNotices[0].text, /Spshulem\/openAGI#702/);
 
@@ -398,7 +398,8 @@ test("worker-only follow-through notices enqueue into pendingChatNotices and mir
   await remote.request("GET", "/fleet/api/state");
   await new Promise((r) => setTimeout(r, 20));
   assert.equal(hubMsgs.length, 3);
-  assert.match(hubMsgs[2].content ?? hubMsgs[2].text, /Post-send verification/);
+  assert.doesNotMatch(hubMsgs[2].content ?? hubMsgs[2].text, /Post-send verification/);
+  assert.match(hubMsgs[2].content ?? hubMsgs[2].text, /sales-v2\.1\.mp4/);
   assert.equal(remote.deliveredChatNoticeIds.length, 1);
   assert.ok(emitted.some((e) => e.ev === "conversation.updated"));
 
@@ -418,7 +419,7 @@ test("worker-only follow-through notices enqueue into pendingChatNotices and mir
   assert.equal(hubMsgs.length, 3);
 });
 
-test("follow_through_verification passes alreadyAgentReviewed=true on hub when no judgeFn is injected", async (t) => {
+test("follow_through_verification passes rewriteOnly=true and alreadyAgentReviewed=false on hub for human rewriting", async (t) => {
   const dir = tempDir(t, "openagi-ftw-no-suppress-");
   let capturedArgs = null;
   let msgs = [];
@@ -444,10 +445,11 @@ test("follow_through_verification passes alreadyAgentReviewed=true on hub when n
   });
   t.after(() => sup.stop?.());
 
-  const res = await sup.postSupervisorChatUpdate("**Post-send verification — test finished**", {
+  const res = await sup.postSupervisorChatUpdate("**Test — done**\n\nAll checks passed.", {
     metadata: { kind: "follow_through_verification", threadKey: "paseo:srv.t1", outcome: "completed" }
   });
   assert.equal(res.posted, true);
-  assert.equal(capturedArgs.alreadyAgentReviewed, true, "explicit follow-through reports must not be suppressed by an LLM judge");
+  assert.equal(capturedArgs.alreadyAgentReviewed, false, "follow-through reports should flow through rewriteOnly humanization on the hub");
+  assert.equal(capturedArgs.rewriteOnly, true, "follow-through reports must never be suppressed by the hub LLM judge");
   assert.equal(msgs.length, 1);
 });
