@@ -118,6 +118,7 @@ test("sweep results collapse before delivery; archiving the digest leaves owner 
   assert.equal(state.questions.length, 2);
   const digest = state.cards.find(c => c.sweepResult);
   assert.equal(digest.collapsedQuestionIds.length, 10);
+  assert.equal(digest.summary.match(/^- \[acme\/mobile#\d+\]/gm)?.length, 10, "one linked list item per verdict");
   assert.match(digest.summary, /mobile#2.*CI failed/);
   assert.match(digest.summary, /mobile#10.*CI passed/);
   assert.equal(digest.threadKey, null);

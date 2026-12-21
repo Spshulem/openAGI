@@ -109,7 +109,8 @@ export function groupSweepResults(cards) {
   const lines = sweeps.map(c => {
     const label = c.prRef || c.headline;
     const verdict = c.summary.replace(" · " + label, "").replace(label + " · ", "").replace(/^PR #\d+:\s*/i, "").replace(/^\s*·\s*|\s*·\s*$/g, "").replace(/\s*·\s*·\s*/g, " · ");
-    return (c.prRef ? "[" + label + "](" + prUrlForRef(c.prRef) + ")" : label) + " — " + verdict;
+    const link = c.prRef ? "[" + label + "](" + prUrlForRef(c.prRef) + ")" : label;
+    return "- " + link + " — " + verdict.replace(/\. · /g, " · ");
   });
   const headline = "Sweep results · " + sweeps.length + " sessions";
   const summary = lines.join("\n");

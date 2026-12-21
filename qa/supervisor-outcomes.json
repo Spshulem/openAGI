@@ -19,7 +19,7 @@
     {
       "id": "fq_35b10d7844294561",
       "title": "Sweep results · 3 sessions",
-      "body": "[acme/mobile#501](https://github.com/acme/mobile/pull/501) — tests passed. Ready for review. · CI passed\n[acme/mobile#502](https://github.com/acme/mobile/pull/502) — failed the pagination test. · CI failed\n[acme/mobile#503](https://github.com/acme/mobile/pull/503) — merged after review. · merged · CI passed",
+      "body": "- [acme/mobile#501](https://github.com/acme/mobile/pull/501) — tests passed. Ready for review · CI passed\n- [acme/mobile#502](https://github.com/acme/mobile/pull/502) — failed the pagination test · CI failed\n- [acme/mobile#503](https://github.com/acme/mobile/pull/503) — merged after review · merged · CI passed",
       "kind": "completed",
       "options": [],
       "prRef": null,
@@ -72,11 +72,11 @@
       "id": "fq_35b10d7844294561",
       "questionId": "fq_35b10d7844294561",
       "headline": "Sweep results · 3 sessions",
-      "summary": "[acme/mobile#501](https://github.com/acme/mobile/pull/501) — tests passed. Ready for review. · CI passed\n[acme/mobile#502](https://github.com/acme/mobile/pull/502) — failed the pagination test. · CI failed\n[acme/mobile#503](https://github.com/acme/mobile/pull/503) — merged after review. · merged · CI passed",
+      "summary": "- [acme/mobile#501](https://github.com/acme/mobile/pull/501) — tests passed. Ready for review · CI passed\n- [acme/mobile#502](https://github.com/acme/mobile/pull/502) — failed the pagination test · CI failed\n- [acme/mobile#503](https://github.com/acme/mobile/pull/503) — merged after review · merged · CI passed",
       "kind": "completed",
       "recommendation": "Review the results, then archive the summary.",
       "brief": {
-        "currentState": "[acme/mobile#501](https://github.com/acme/mobile/pull/501) — tests passed. Ready for review. · CI passed\n[acme/mobile#502](https://github.com/acme/mobile/pull/502) — failed the pagination test. · CI failed\n[acme/mobile#503](https://github.com/acme/mobile/pull/503) — merged after review. · merged · CI passed",
+        "currentState": "- [acme/mobile#501](https://github.com/acme/mobile/pull/501) — tests passed. Ready for review · CI passed\n- [acme/mobile#502](https://github.com/acme/mobile/pull/502) — failed the pagination test · CI failed\n- [acme/mobile#503](https://github.com/acme/mobile/pull/503) — merged after review · merged · CI passed",
         "decision": "No owner action required."
       },
       "decisionView": null,
