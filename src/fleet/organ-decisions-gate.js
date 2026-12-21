@@ -35,6 +35,8 @@ const CACHE_MAX_ENTRIES = 800;
 const MAX_PENDING_DECISIONS = 1_000;
 const MAX_LATENCY_SAMPLES = 256;
 const BATCH_CONCURRENCY = 6;
+const OUTCOME_CONCURRENCY = 2;
+const MAX_OUTCOME_QUEUE = 256;
 
 function resolveKeyFilePath(value) {
   if (typeof value !== "string" || value.trim() === "") return null;
@@ -287,6 +289,36 @@ export function createOrganDecisionsGate({
   const cache = new Map();            // cacheKey -> { verdict, threadKey, at }
   const shadowCache = new Map();      // cacheKey -> { at }
   const pendingDecisions = new Map(); // threadKey -> { decisionId, at }
+  const outcomeQueue = [];
+  let outcomeInFlight = 0;
+
+  function enqueueOutcome(task) {
+    return new Promise((resolve) => {
+      if (outcomeQueue.length >= MAX_OUTCOME_QUEUE) {
+        const dropped = outcomeQueue.shift();
+        dropped?.resolve(false);
+      }
+      outcomeQueue.push({ task, resolve });
+      drainOutcomeQueue();
+    });
+  }
+
+  function drainOutcomeQueue() {
+    while (outcomeInFlight < OUTCOME_CONCURRENCY && outcomeQueue.length > 0) {
+      const next = outcomeQueue.shift();
+      outcomeInFlight += 1;
+      Promise.resolve()
+        .then(() => next.task())
+        .then(
+          (val) => next.resolve(Boolean(val)),
+          () => next.resolve(false)
+        )
+        .finally(() => {
+          outcomeInFlight -= 1;
+          drainOutcomeQueue();
+        });
+    }
+  }
 
   const stats = {
     nCalls: 0,
@@ -426,19 +458,21 @@ export function createOrganDecisionsGate({
       pendingDecisions.delete(threadKey);
     }
     clearThreadCache(threadKey);
-    if (!(await ensureStream())) return false;
     const body = {
       stream_id: streamId,
       outcome: cleanOutcome,
       ...(resolvedDecisionId ? { decision_id: resolvedDecisionId } : { entity_id: String(threadKey).slice(0, 128) }),
       ...(Number.isFinite(tResolvedMs) ? { t_resolved_ms: Math.floor(tResolvedMs) } : {})
     };
-    const res = await request("POST", "/v1/outcome", body);
-    if (res?.ok) {
-      stats.nOutcomes += 1;
-      return true;
-    }
-    return false;
+    return enqueueOutcome(async () => {
+      if (!(await ensureStream())) return false;
+      const res = await request("POST", "/v1/outcome", body);
+      if (res?.ok) {
+        stats.nOutcomes += 1;
+        return true;
+      }
+      return false;
+    });
   }
 
   function pruneCache(ts) {
@@ -658,15 +692,18 @@ export function createOrganDecisionsGate({
     if (includeRemote && active) {
       const state = await request("GET", `/v1/state?stream_id=${encodeURIComponent(streamId)}`);
       if (state?.ok) {
+        const metrics = state.metrics && typeof state.metrics === "object" ? state.metrics : state;
         remote = {
           version: typeof state.version === "string" ? state.version : null,
           streamId,
           warm: Boolean(state.warm),
           nDecisions: Number(state.n_decisions ?? 0),
           nOutcomes: Number(state.n_outcomes ?? 0),
-          accuracy: typeof state.accuracy === "number" ? state.accuracy : null,
-          nll: typeof state.nll === "number" ? state.nll : null,
-          meanSigma: typeof state.mean_sigma === "number" ? state.mean_sigma : null,
+          accuracy: typeof metrics.accuracy === "number" ? metrics.accuracy : null,
+          weightedAccuracy: typeof metrics.weighted_accuracy === "number" ? metrics.weighted_accuracy : null,
+          nll: typeof metrics.nll === "number" ? metrics.nll : null,
+          weightedNll: typeof metrics.weighted_nll === "number" ? metrics.weighted_nll : null,
+          meanSigma: typeof metrics.mean_sigma === "number" ? metrics.mean_sigma : null,
           localRouteRate: typeof state.local_route_rate === "number" ? state.local_route_rate : null
         };
       }
