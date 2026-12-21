@@ -18,7 +18,7 @@ final class FleetOutcomeSnapshotTests: XCTestCase {
     let fleet = FleetConsumer(fetchDetail: offline, send: offline, fetchState: offline)
     fleet.apply(state)
     for (name, index) in [("device", 0), ("sweep", 1), ("result", 4)] {
-      let q = try XCTUnwrap(state.questions.first { $0.threadKey == "paseo:srv.fixture\(index)" })
+      let q = try XCTUnwrap(state.questions.first { $0.threadKey == "paseo:srv.fixture\(index)" || (name == "sweep" && $0.title.hasPrefix("Sweep results")) })
       let inspector = SupervisorThreadInspectorView(
         selection: .question(q.id), fleet: fleet, supervisor: .shared,
         activeLabelFilters: .constant([]), canStepBackward: false, canStepForward: false,

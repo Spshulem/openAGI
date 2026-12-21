@@ -1525,19 +1525,18 @@ test("completion & Proceed plan cards, oai-mem-citation cleanup, and junk-folder
   assert.equal(planCard.primaryAction.label, "Proceed");
   assert.equal(planCard.project, "openAGI");
 
-  // 2. Finished session surfaced as "Finished" with safe "View Chat" + "Dismiss" (NEVER unconfirmed "Archive" in options!),
+  // 2. A concrete result can archive its notice, but never archive the chat without confirmation.
   //    junk hash folder "6baf" ignored in favor of migration.originalCwd ("webapp-client"),
   //    and <oai-mem-citation> + duplicate messages stripped!
   const doneCard = state.cards.find((c) => c.threadKey === "paseo:srv_bb3.done-agent-2");
   assert.ok(doneCard, "expected Finished card for done-agent-2");
   assert.equal(doneCard.kind, "completed");
-  assert.equal(doneCard.kindLabel, "Finished");
-  assert.equal(doneCard.headline, "SEO skills audit: finished");
-  assert.deepEqual(doneCard.options, ["Got it"], "push/card options must never include unconfirmed Archive");
-  assert.equal(doneCard.primaryAction.op, "open_chat");
-  assert.equal(doneCard.primaryAction.label, "View Chat");
-  assert.equal(doneCard.secondaryAction.op, "dismiss");
-  assert.equal(doneCard.secondaryAction.label, "Dismiss");
+  assert.equal(doneCard.kindLabel, "Result");
+  assert.equal(doneCard.headline, "Check phone/SMS links", "the bound goal wins over the workspace title");
+  assert.match(doneCard.summary, /Added call and SMS links/);
+  assert.deepEqual(doneCard.options, []);
+  assert.equal(doneCard.primaryAction.op, "dismiss");
+  assert.equal(doneCard.primaryAction.label, "Archive update");
   assert.equal(doneCard.extraActions[0]?.op, "archive_session");
   assert.equal(doneCard.extraActions[0]?.destructive, true);
   assert.equal(doneCard.project, "webapp-client");

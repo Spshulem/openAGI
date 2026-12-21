@@ -423,7 +423,13 @@ struct SupervisorThreadInspectorView: View {
         let fallbackPRURL = resolvedFallbackPRURL(card: card)
         let sanitizedBody = Self.sanitizeTranscriptText(q.body)
         let sanitizedContext = q.displayAskContext.map(Self.sanitizeTranscriptText)
-        if let decision {
+        if card?.kind == "completed" {
+          WorkspaceMarkdownContent(
+            blocks: WorkspaceMarkdownParser.parse(card?.summary ?? sanitizedBody),
+            bodyFont: WorkspaceTheme.Typography.secondary, textColor: WorkspaceTheme.ink
+          )
+          .textSelection(.enabled)
+        } else if let decision {
           // Goal, Status, Decision, Recommendation, then the buttons.
           NeedsYouDecisionSections(
             presentation: decision,
@@ -546,10 +552,10 @@ struct SupervisorThreadInspectorView: View {
               .foregroundStyle(WorkspaceTheme.muted)
               .fixedSize(horizontal: false, vertical: true)
           }
-        } else {
+        } else if card?.kind != "completed" {
           NeedsYouSections(digest: digest, kinds: [.evidence])
         }
-        if let url = GitHubPRLink.url(
+        if card?.kind != "completed", let url = GitHubPRLink.url(
           fromRef: card?.prRef ?? q.prRef ?? resolvedThread?.prRef ?? resolvedDetail?.pr?.ref,
           fallbackRepo: fallbackRepo,
           explicitURL: fallbackPRURL
@@ -783,7 +789,20 @@ struct SupervisorThreadInspectorView: View {
 
   @ViewBuilder
   private var actionStrip: some View {
-    if let q = resolvedQuestion {
+    if let q = resolvedQuestion, let card = fleet.cardBriefs[q.id], card.kind == "completed" {
+      HStack {
+        if let url = GitHubPRLink.url(fromRef: card.prRef ?? q.prRef, explicitURL: card.prUrl) {
+          Link("Open PR ↗", destination: url)
+        }
+        WorkspaceActionButton(small: true) {
+          Task { await fleet.dismiss(q) }
+        } label: {
+          Label(card.primaryAction?.op == "dismiss" ? card.primaryAction?.label ?? "Archive update" : "Archive update",
+                systemImage: "archivebox")
+        }
+        .disabled(fleet.inFlight.contains(q.id))
+      }
+    } else if let q = resolvedQuestion {
       let card = fleet.cardBriefs[q.id]
       // A merge of this PR running from any card holds this card's buttons.
       let busy = fleet.inFlight.contains(q.id) || fleet.stillSending.contains(q.id) || card?.mergeAttempt?.isPending == true

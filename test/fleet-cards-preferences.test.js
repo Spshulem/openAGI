@@ -2187,7 +2187,8 @@ test("card actions: every Later is { op: defer, value: null } and every Dismiss 
   const none = cardFor({ kind: "infra", options: [] });
   assert.deepEqual(none.primaryAction, dismiss, "a card with nothing to choose offers Dismiss, and it dismisses");
   const done = cardFor({ kind: "completed", threadKey: "codex:t1", options: ["got it"] });
-  assert.deepEqual(done.secondaryAction, dismiss);
+  assert.equal(done.primaryAction.op, "dismiss");
+  assert.equal(done.secondaryAction, null, "no duplicate dismissal beside Archive update");
   const appOnly = cardFor({ kind: "agent-card", threadKey: "codex:t1", options: ["opened"] });
   assert.deepEqual(appOnly.secondaryAction, later);
 
