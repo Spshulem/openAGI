@@ -550,7 +550,7 @@ final class FleetConsumer: ObservableObject {
   }
 
   /// Executes a card action (`merge`, `merge_and_deploy`, `dismiss`, `answer`, or custom hub op).
-  func actOnCard(_ question: FleetQuestion, op: String, value: String? = nil) async {
+  func actOnCard(_ question: FleetQuestion, op: String, value: String? = nil, confirmedArchive: Bool = false) async {
     let normalized = op.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
     if normalized == "merge" || normalized == "merge_and_deploy" {
       await mergeCard(question, op: normalized, optionKey: value ?? normalized)
@@ -577,6 +577,7 @@ final class FleetConsumer: ObservableObject {
     let rollback = markOptimisticallyActed(questionId: id)
     var req = request(path: Self.cardActPath(cardId), method: "POST", timeout: 150)
     var payload: [String: Any] = ["op": normalized]
+    if normalized == "archive_session" && confirmedArchive { payload["confirmed"] = true }
     if let value, !value.isEmpty { payload["value"] = value }
     req.httpBody = try? JSONSerialization.data(withJSONObject: payload)
     do {

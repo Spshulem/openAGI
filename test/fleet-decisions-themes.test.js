@@ -1535,10 +1535,9 @@ test("completion & Proceed plan cards, oai-mem-citation cleanup, and junk-folder
   assert.equal(doneCard.headline, "Check phone/SMS links", "the bound goal wins over the workspace title");
   assert.match(doneCard.summary, /Added call and SMS links/);
   assert.deepEqual(doneCard.options, []);
-  assert.equal(doneCard.primaryAction.op, "dismiss");
-  assert.equal(doneCard.primaryAction.label, "Archive update");
-  assert.equal(doneCard.extraActions[0]?.op, "archive_session");
-  assert.equal(doneCard.extraActions[0]?.destructive, true);
+  assert.equal(doneCard.primaryAction.op, "archive_session");
+  assert.equal(doneCard.primaryAction.destructive, true);
+  assert.equal(doneCard.secondaryAction.op, "dismiss");
   assert.equal(doneCard.project, "webapp-client");
   assert.ok(!String(doneCard.agentSummary ?? "").includes("oai-mem-citation"), "oai-mem-citation must be stripped");
   assert.equal(doneCard.recentMessages.filter((m) => m.role === "assistant").length, 1, "consecutive duplicate assistant messages must be deduplicated");

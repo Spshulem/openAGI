@@ -14665,6 +14665,9 @@ Command preview: ${card.command ?? "(not supplied)"}`,
     }
 
     if (effectiveOp === "archive_session" || (effectiveOp === "answer" && String(effectiveValue ?? "").toLowerCase() === "archive")) {
+      if (question.kind === "completed" && (card?.kind !== "completed" || !card.threadKey || card.collapsedQuestionIds)) {
+        return { ok: false, kind: "archive_session", status: "blocked", detail: "This session changed. Refresh it before archiving." };
+      }
       if (confirmed !== true) {
         return {
           ok: false,

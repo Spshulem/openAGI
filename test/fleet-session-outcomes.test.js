@@ -5,6 +5,7 @@ import path from "node:path";
 import test from "node:test";
 import { FleetSupervisor } from "../src/fleet/supervisor.js";
 import { buildSupervisorCard, buildSupervisorDeck } from "../src/fleet/cards.js";
+import { isFinishedNoticeCard } from "../src/fleet/coordinator.js";
 import { createFleetRoute } from "../src/fleet/routes.js";
 
 const now = Date.parse("2026-12-21T10:00:00Z");
@@ -70,11 +71,12 @@ test("waiting and actual owner questions outrank completion and use the bound go
     ["waiting", "Waiting for CI to finish.", "waiting"],
     ["idle", "Which region should I use?", "blocker"]
   ]) {
-    const card = buildSupervisorCard(notice(key, "Done."), {
+    const card = buildSupervisorCard({ ...notice(key, "Done."), id: "notice" }, {
       threadsByKey: new Map([[key, { ...session, agentStatus, lastAgentText }]]),
       activeGoalResolver: () => ({ goal: "Verify message delivery" })
     });
     assert.equal(card.kind, kind);
+    assert.equal(isFinishedNoticeCard(card), false);
     assert.equal(card.needsYou, kind === "blocker");
     assert.equal(card.decisionHeadline, "Verify message delivery");
     assert.doesNotMatch(card.recommendation, /finished/i);
@@ -97,7 +99,9 @@ test("empty receipts close silently but shipped results keep their PR, CI and ar
   assert.equal(card.primaryAction.label, "Open PR");
   assert.deepEqual(card.options, []);
   assert.equal(sent.length, 0);
-  assert.equal(buildSupervisorDeck({ questions: [notice(null, "Updated the documentation.")] }).cards.length, 0);
+  for (const thread of [null, "codex:no-archive"]) {
+    assert.equal(buildSupervisorDeck({ questions: [notice(thread, "Updated the documentation.")] }).cards.length, 0);
+  }
 });
 
 test("sweep results collapse before delivery; archiving the digest leaves owner blockers open", t => {
@@ -133,4 +137,15 @@ test("a scan records the physical step instead of a completion and never stores 
   const open = sup.store.openQuestions();
   assert.deepEqual(open.map(q => [q.threadKey, q.kind, q.options]), [[key, "owner-step", ["Done, retry"]]]);
   assert.equal(sent.length, 0);
+});
+
+test("a newly blocked session cannot be archived by a stale completion button", async t => {
+  const { sup } = fixture(t);
+  const q = sup.store.upsertQuestion(notice(key, "Verified offline queue delivery."));
+  assert.equal(sup.getState().cards[0].primaryAction.op, "archive_session");
+  sup.lastThreads.set(key, session);
+  sup.archiveThread = async () => assert.fail("must not archive");
+  const outcome = await sup.actCard(q.id, { op: "archive_session", confirmed: true });
+  assert.equal(outcome.status, "blocked");
+  assert.equal(sup.store.question(q.id).status, "open");
 });

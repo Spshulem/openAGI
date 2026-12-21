@@ -204,6 +204,7 @@ struct SupervisorThreadInspectorView: View {
   @State private var draftText = ""
   @State private var attachedImages: [WorkspaceImageAttachment] = []
   @State private var queuedReplies: [QueuedSupervisorMessage] = []
+  @State private var archiveQuestion: FleetQuestion?
   @State private var isSending = false
   @State private var replyFeedback: FleetNote? = nil
   @State private var showAttachMenu = false
@@ -793,12 +794,24 @@ struct SupervisorThreadInspectorView: View {
       HStack {
         if let url = GitHubPRLink.url(fromRef: card.prRef ?? q.prRef, explicitURL: card.prUrl) {
           Link("Open PR ↗", destination: url)
+        } else if card.primaryAction?.op == "archive_session" {
+          Button("Archive Chat…") { archiveQuestion = q }
+            .disabled(fleet.inFlight.contains(q.id))
+            .confirmationDialog("Archive this chat in Paseo?", isPresented: Binding(
+              get: { archiveQuestion?.id == q.id }, set: { if !$0 { archiveQuestion = nil } }
+            ), presenting: archiveQuestion) { target in
+              Button("Archive Chat", role: .destructive) {
+                Task { await fleet.actOnCard(target, op: "archive_session", confirmedArchive: true) }
+              }
+              Button("Cancel", role: .cancel) {}
+            } message: { target in
+              Text("This hides “\(target.title)” from active coding sessions.")
+            }
         }
         WorkspaceActionButton(small: true) {
           Task { await fleet.dismiss(q) }
         } label: {
-          Label(card.primaryAction?.op == "dismiss" ? card.primaryAction?.label ?? "Archive update" : "Archive update",
-                systemImage: "archivebox")
+          Text(card.primaryAction?.op == "dismiss" ? card.primaryAction?.label ?? "Archive summary" : "Dismiss update")
         }
         .disabled(fleet.inFlight.contains(q.id))
       }

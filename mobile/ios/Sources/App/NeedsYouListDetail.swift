@@ -95,7 +95,7 @@ struct NeedsYouActions: Equatable {
         if isCompletion {
             decisions = []
             let archiveLabel = op == "dismiss" ? card.primaryAction?.label : nil
-            dismiss = SupervisorCardAction(op: "dismiss", label: archiveLabel ?? "Archive update", value: "dismiss")
+            dismiss = SupervisorCardAction(op: "dismiss", label: archiveLabel ?? "Dismiss update", value: "dismiss")
         } else if card.hasQuestionWalkthrough || DecisionContract.walkthroughOps.contains((op ?? "").lowercased()) {
             // Answered question by question in the walkthrough; "Review N
             // questions" is not an answer and is never sent as one.
@@ -476,6 +476,9 @@ struct NeedsYouDetailView: View {
                         .textSelection(.enabled)
                     if let url = card.needsYouPullRequestURL {
                         Link("Open PR", destination: url)
+                    } else if let action = card.primaryAction, action.op == "archive_session" {
+                        Button(action.label, systemImage: "archivebox") { onAct(card, action) }
+                            .disabled(isBusy)
                     }
                     Button(actions.dismiss.label, systemImage: "archivebox") { onAct(card, actions.dismiss) }
                         .disabled(isBusy)

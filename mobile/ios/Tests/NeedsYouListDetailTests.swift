@@ -89,7 +89,7 @@ final class NeedsYouListDetailTests: XCTestCase {
         XCTAssertTrue(actions.decisions.isEmpty)
         XCTAssertTrue(actions.canReply)
         XCTAssertNil(actions.later, "A notice has nothing to come back to")
-        XCTAssertEqual(actions.dismiss.label, "Archive update")
+        XCTAssertEqual(actions.dismiss.label, "Dismiss update")
         XCTAssertFalse(actions.dismiss.destructive, "Clearing a notice is not confirmed")
     }
 
