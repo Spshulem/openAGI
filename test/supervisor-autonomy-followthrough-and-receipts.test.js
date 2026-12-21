@@ -6,6 +6,7 @@ import path from "node:path";
 
 import {
   isDirectOwnerAnswerToQuestion,
+  isOwnerBugOrDefectReport,
   isSupervisorActionableDirective,
   ownerPrincipal
 } from "../src/owner-authority.js";
@@ -463,4 +464,142 @@ test("drainQueuedOwnerMessages backs off 5m after permissionRequired busy result
   assert.equal(calls, 2);
   assert.equal(sup.store.queuedOwnerMessages().length, 0);
   assert.equal(sup._permissionHoldUntil.has(threadKey), false);
+});
+
+test("isOwnerBugOrDefectReport recognizes declarative bug reports while rejecting passive questions and prohibitions, and auto-approves fleet_send_message under session_messaging=auto", async (t) => {
+  const yes85Prompt = "I know we still need to get a new mobile Bob version out but The countdown stopped like counting and then the under button stayed, but it should've sent and then it should've confirmed it sent";
+  const yes14Prompt = "the OpenAGI iOS app Supervisor/Needs You UI feels haphazard and the right rail overlaps content";
+  const pasteCrashPrompt = "I tried to copy and paste an email that had images in it and then it just kind of gave me this error and crashed";
+
+  // Positives
+  for (const text of [
+    yes85Prompt,
+    yes14Prompt,
+    pasteCrashPrompt,
+    "the submit button isn't working",
+    "the modal is stuck on loading and never cleared"
+  ]) {
+    assert.equal(isOwnerBugOrDefectReport(text), true, `expected bug report: ${text}`);
+    assert.equal(isSupervisorActionableDirective(text), true, `expected directive: ${text}`);
+  }
+
+  // Negatives (passive questions, refusals, prohibitions, quoted-only)
+  for (const text of [
+    "What's with the UI issues here",
+    "What's the status of Defense Chronicles?",
+    "Why did the build crash?",
+    "Is the build broken?",
+    "It crashed, don't touch it yet",
+    "The build is broken, just tell me why and don't send anything",
+    "> The countdown stopped counting\nWhat does this mean?"
+  ]) {
+    assert.equal(isOwnerBugOrDefectReport(text), false, `expected non-bug-report: ${text}`);
+    assert.equal(isSupervisorActionableDirective(text), false, `expected non-directive: ${text}`);
+  }
+
+  // End-to-end ToolRegistry gate check on tainted Supervisor turn
+  const dir = tmpDir("openagi-yes85-");
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  let sentCount = 0;
+  let mergeCount = 0;
+  const sup = new FleetSupervisor({
+    dataDir: dir,
+    config: { paseo: { enabled: false } }
+  });
+  sup.sendOwnerMessage = async () => {
+    sentCount += 1;
+    return { ok: true, delivery: { status: "sent" } };
+  };
+  sup.store.state.snapshot = {
+    at: "2026-12-21T04:25:00.000Z",
+    threads: [
+      { key: "paseo:srv_1.bob", kind: "paseo", id: "bob", title: "Bob — native mobile app transcript" }
+    ],
+    sourceErrors: {}
+  };
+  sup.actCard = async () => {
+    mergeCount += 1;
+    return { ok: true };
+  };
+  const seededQ = sup.store.upsertQuestion({
+    dedupeKey: "pr-ready:buildbetter#999",
+    kind: "ready",
+    title: "PR #999 ready",
+    body: "CI green",
+    prRef: "buildbetter-app/buildbetter#999",
+    mergeAsk: true,
+    options: ["Merge", "Defer"]
+  });
+
+  const pendingActions = new PendingActionStore({ dir });
+  const registry = new ToolRegistry();
+  registry.bindPendingActions(pendingActions);
+  registerFleetTools(registry, sup);
+  const runtime = { fleetSupervisor: sup };
+  const owner = ownerPrincipal("phone", "p1");
+
+  // 1. session_messaging: "auto" -> executes immediately without awaiting confirmation
+  const autoRes = await registry.invoke(
+    "fleet_send_message",
+    { key: "paseo:srv_1.bob", message: "Bug: countdown froze at 30s and never confirmed sent." },
+    {
+      sessionId: "devices:supervisor:main",
+      runtime,
+      __owner: owner,
+      __turn: {
+        untrusted: true,
+        intent: yes85Prompt,
+        isSupervisorThread: true,
+        supervisorAutoApprove: true,
+        autoApproveCategories: { session_messaging: "auto", session_launch: "auto", active_work: "auto", card_triage: "auto" }
+      }
+    }
+  );
+  assert.equal(autoRes.ok, true);
+  assert.notEqual(autoRes.result?.status, "awaiting_owner_confirmation");
+  assert.equal(sentCount, 1);
+
+  // 2. session_messaging: "ask" -> stays gated
+  const askRes = await registry.invoke(
+    "fleet_send_message",
+    { key: "paseo:srv_1.bob", message: "Bug: countdown froze again." },
+    {
+      sessionId: "devices:supervisor:main",
+      runtime,
+      __owner: owner,
+      __turn: {
+        untrusted: true,
+        intent: yes85Prompt,
+        isSupervisorThread: true,
+        supervisorAutoApprove: true,
+        autoApproveCategories: { session_messaging: "ask", session_launch: "auto", active_work: "auto", card_triage: "auto" }
+      },
+      decisionsFetch: async () => ({ ok: false })
+    }
+  );
+  assert.equal(askRes.ok, true);
+  assert.equal(askRes.result?.status, "awaiting_owner_confirmation");
+  assert.equal(sentCount, 1);
+
+  // 3. Hard Red Line (merge) MUST stay gated even with 4/4 auto
+  const mergeRes = await registry.invoke(
+    "fleet_act_card",
+    { cardId: seededQ.id, op: "merge" },
+    {
+      sessionId: "devices:supervisor:main",
+      runtime,
+      __owner: owner,
+      __turn: {
+        untrusted: true,
+        intent: yes85Prompt,
+        isSupervisorThread: true,
+        supervisorAutoApprove: true,
+        autoApproveCategories: { session_messaging: "auto", session_launch: "auto", active_work: "auto", card_triage: "auto" }
+      },
+      decisionsFetch: async () => ({ ok: false })
+    }
+  );
+  assert.equal(mergeRes.ok, true);
+  assert.equal(mergeRes.result?.status, "awaiting_owner_confirmation");
+  assert.equal(mergeCount, 0);
 });
