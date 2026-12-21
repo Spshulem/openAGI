@@ -607,6 +607,19 @@ final class FleetConsumer: ObservableObject {
     await decide(question, body: ["dismiss": true], option: "dismiss", dismissed: true)
   }
 
+  /// Read-only render check. No progress notes, consent or state writes.
+  func inspectMerge(_ question: FleetQuestion) async -> FleetAdminMergeOutcome? {
+    guard let card = cardBriefs[question.id], card.mergeCandidate,
+          let encoded = card.id.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) else { return nil }
+    var req = request(path: "/fleet/api/cards/\(encoded)/admin-merge", method: "POST", timeout: 90)
+    req.httpBody = try? JSONSerialization.data(withJSONObject: ["preview": true, "inspect": true])
+    guard let (data, response) = try? await send(req),
+          (response as? HTTPURLResponse)?.statusCode == 200,
+          let result = try? JSONDecoder().decode(FleetAdminMergeResponse.self, from: data).result,
+          result.matchesInspection(pr: card.prRef, head: card.headSha) else { return nil }
+    return result
+  }
+
   /// Step 1 of owner-only Admin Merge: runs live GitHub preflight on the hub
   /// to verify CI green, clean mergeability, and that ONLY required review is waived.
   /// Every outcome lands in the card's note: a refusal (throttled until when,
@@ -634,6 +647,10 @@ final class FleetConsumer: ObservableObject {
       if let state = decoded?.state { apply(state) } else { await refresh() }
       if (200..<300).contains(code), let outcome = decoded?.result {
         if !outcome.ok {
+          if outcome.ordinary != nil {
+            notes[id] = nil
+            return outcome
+          }
           // A merge of this PR already running is news, not a failure.
           report(question, outcome.detail ?? "Admin Merge preflight refused. Nothing was merged.", isError: outcome.status != "in_progress")
           return outcome
@@ -696,7 +713,7 @@ final class FleetConsumer: ObservableObject {
   /// The card's own Merge (op "merge" or "merge_and_deploy"): the hub's
   /// guarded merge, one attempt per PR across every card. Never sent as an
   /// answer, which would merge nothing.
-  func mergeCard(_ question: FleetQuestion, op: String = "merge", optionKey: String? = nil) async {
+  func mergeCard(_ question: FleetQuestion, op: String = "merge", optionKey: String? = nil, ordinary: FleetOrdinaryMergeTarget? = nil) async {
     let id = question.id
     if let pending = pendingMergeNote(id) {
       report(question, pending.text, isError: pending.isError)
@@ -713,7 +730,9 @@ final class FleetConsumer: ObservableObject {
 
     let cardId = cardBriefs[id]?.id ?? id
     var req = request(path: Self.cardActPath(cardId), method: "POST", timeout: 150)
-    req.httpBody = try? JSONSerialization.data(withJSONObject: ["op": op])
+    var body: [String: Any] = ["op": op]
+    if let ordinary { body["expected"] = ordinary.expected }
+    req.httpBody = try? JSONSerialization.data(withJSONObject: body)
     do {
       let (data, response) = try await send(req)
       let code = (response as? HTTPURLResponse)?.statusCode ?? 0

@@ -212,6 +212,17 @@ struct SupervisorThreadInspectorView: View {
   @State private var expandedDecision = false
   @State private var inlineAnswerDraft: NeedsYouInlineAnswerDraft? = nil
   @State private var isPreviewingAdminMerge = false
+  @State private var mergeInspection: FleetAdminMergeOutcome?
+  @State private var inspectedCard: String?
+  @State private var mergeRefresh = 0
+
+  private var mergeKey: String? {
+    guard let q = resolvedQuestion, let card = fleet.cardBriefs[q.id], card.mergeCandidate,
+          let ref = card.prRef else { return nil }
+    let snapshot = [card.headSha, card.ciState, card.mergeState].map { $0 ?? "" }
+    let identity = [q.id, card.id, ref, String(card.adminMergeCandidate), String(mergeRefresh)]
+    return (identity + snapshot).joined(separator: "|")
+  }
   @State private var pendingAdminMerge: (question: FleetQuestion, consent: FleetAdminMergeConsent, detail: String)? = nil
   @FocusState private var replyFocused: Bool
 
@@ -334,6 +345,16 @@ struct SupervisorThreadInspectorView: View {
       }
     }
     .background(WorkspaceTheme.canvas)
+    .task(id: mergeKey) {
+      pendingAdminMerge = nil
+      mergeInspection = nil
+      inspectedCard = nil
+      guard let key = mergeKey, let q = resolvedQuestion else { return }
+      let result = await fleet.inspectMerge(q)
+      guard !Task.isCancelled, key == mergeKey else { return }
+      mergeInspection = result
+      inspectedCard = key
+    }
     .task(id: directThreadKey ?? "") {
       if let tk = directThreadKey, !tk.isEmpty {
         await fleet.loadDetail(tk)
@@ -370,7 +391,10 @@ struct SupervisorThreadInspectorView: View {
       Button("Merge (Admin)", role: .destructive) {
         if let pending = pendingAdminMerge {
           pendingAdminMerge = nil
-          Task { await fleet.confirmAdminMerge(pending.question, consent: pending.consent) }
+          Task {
+            await fleet.confirmAdminMerge(pending.question, consent: pending.consent)
+            mergeRefresh += 1
+          }
         }
       }
     } message: {
@@ -512,7 +536,7 @@ struct SupervisorThreadInspectorView: View {
         actionStrip
         if let note = fleet.notes[q.id] {
           FleetNoteRow(note: note) { fleet.clearNote(q.id) }
-        } else if let note = FleetConsumer.mergeAttemptNote(fleet.cardBriefs[q.id]?.mergeAttempt) {
+        } else if fleet.cardBriefs[q.id]?.mergeAttempt?.reason != "nothing_to_waive", let note = FleetConsumer.mergeAttemptNote(fleet.cardBriefs[q.id]?.mergeAttempt) {
           // The hub's Merge / Admin Merge of this PR, from any card naming it.
           FleetNoteRow(note: note) {}
         }
@@ -782,51 +806,76 @@ struct SupervisorThreadInspectorView: View {
   }
 
   @ViewBuilder
+  private func liveMergeControl(_ q: FleetQuestion, key: String) -> some View {
+    if inspectedCard != key || isPreviewingAdminMerge {
+      ProgressView("Checking PR…").controlSize(.small)
+    } else {
+      HStack {
+        if let target = mergeInspection?.ordinary {
+          WorkspaceActionButton(prominent: true, small: true) {
+            Task {
+              await fleet.mergeCard(q, ordinary: target)
+              mergeRefresh += 1
+            }
+          } label: {
+            Label("Merge", systemImage: "arrow.triangle.merge")
+          }
+          VStack(alignment: .leading, spacing: 2) {
+            Text("\(target.prRef) · \(target.headSha.prefix(7))")
+            Text("No override needed").foregroundStyle(WorkspaceTheme.muted)
+          }
+          .font(.caption)
+        } else if mergeInspection?.ok == true, mergeInspection?.adminMergeEligible == true, mergeInspection?.status == "review_required" {
+          WorkspaceActionButton(small: true) {
+            guard !isPreviewingAdminMerge else { return }
+            isPreviewingAdminMerge = true
+            Task {
+              defer { isPreviewingAdminMerge = false }
+              let outcome = await fleet.previewAdminMerge(q)
+              guard key == mergeKey else { return }
+              if let outcome, outcome.ok, let consent = outcome.consent {
+                pendingAdminMerge = (question: q, consent: consent, detail: outcome.detail ?? "Waive required review only.")
+              } else {
+                // A newly clean PR gets a fresh Merge button, never an
+                // implicit approval. FleetConsumer owns the single error row.
+                if let card = fleet.cardBriefs[q.id], outcome?.matchesInspection(pr: card.prRef, head: card.headSha) == true {
+                  mergeInspection = outcome
+                } else {
+                  mergeRefresh += 1
+                }
+              }
+            }
+          } label: {
+            Label("Merge (Admin)…", systemImage: "arrow.triangle.merge")
+          }
+          Text("Waives required review only").font(.caption)
+        } else if fleet.notes[q.id] == nil && (fleet.cardBriefs[q.id]?.mergeAttempt == nil || fleet.cardBriefs[q.id]?.mergeAttempt?.reason == "nothing_to_waive") {
+          Text(mergeInspection?.detail ?? (mergeInspection?.status == "review_required"
+            ? "An approving review is required." : "Couldn’t verify this PR."))
+            .font(.caption)
+        }
+        Button("Refresh PR") {
+          fleet.clearNote(q.id)
+          mergeRefresh += 1
+        }
+      }
+    }
+  }
+
+  @ViewBuilder
   private var actionStrip: some View {
     if let q = resolvedQuestion {
       let card = fleet.cardBriefs[q.id]
       // A merge of this PR running from any card holds this card's buttons.
       let busy = fleet.inFlight.contains(q.id) || fleet.stillSending.contains(q.id) || card?.mergeAttempt?.isPending == true
-      let canAdminMerge = card?.adminMergeEligible == true
       VStack(alignment: .leading, spacing: 8) {
-        // The agent's options side by side when they fit the inspector,
-        // else one per line: never truncated.
+        if let key = mergeKey {
+          liveMergeControl(q, key: key)
+            .disabled(busy || isPreviewingAdminMerge)
+        }
         ViewThatFits(in: .horizontal) {
           HStack(spacing: 6) { optionButtons(q, busy: busy) }
           VStack(alignment: .leading, spacing: 6) { optionButtons(q, busy: busy) }
-        }
-        if canAdminMerge {
-          HStack(spacing: 8) {
-            WorkspaceActionButton(small: true) {
-              guard !isPreviewingAdminMerge else { return }
-              isPreviewingAdminMerge = true
-              replyFeedback = nil
-              Task {
-                defer { isPreviewingAdminMerge = false }
-                let outcome = await fleet.previewAdminMerge(q)
-                if let outcome, outcome.ok, let consent = outcome.consent {
-                  pendingAdminMerge = (question: q, consent: consent, detail: outcome.detail ?? "Admin Merge waives required approving review only.")
-                } else {
-                  let msg = fleet.notes[q.id]?.text ?? outcome?.detail ?? "Admin Merge is currently blocked for this PR."
-                  replyFeedback = FleetNote(text: msg, isError: true)
-                }
-              }
-            } label: {
-              if isPreviewingAdminMerge {
-                HStack(spacing: 4) {
-                  ProgressView().controlSize(.mini)
-                  Text("Checking PR…")
-                }
-              } else {
-                Label("Merge (Admin)…", systemImage: "arrow.triangle.merge")
-              }
-            }
-            .disabled(busy || isPreviewingAdminMerge)
-            Text("Waives required review after live CI check")
-              .font(.caption2)
-              .foregroundStyle(WorkspaceTheme.muted)
-              .lineLimit(1)
-          }
         }
         if let draftConfig = inlineAnswerDraft {
           NeedsYouInlineAnswerComposer(
@@ -942,7 +991,8 @@ struct SupervisorThreadInspectorView: View {
       }
     } else if let decision = q.decisionPresentation(card: fleet.cardBriefs[q.id]) {
       // One button per option, the recommended one prominent.
-      NeedsYouDecisionButtons(buttons: decision.buttons, inFlightOption: fleet.inFlightOption[q.id]) { button in
+      let buttons = decision.buttons.filter { mergeKey == nil || (!$0.adminBypass && Self.mergeOp(option: $0.value, card: fleet.cardBriefs[q.id]) == nil) }
+      NeedsYouDecisionButtons(buttons: buttons, inFlightOption: fleet.inFlightOption[q.id]) { button in
         if button.needsCustomInput {
           inlineAnswerDraft = NeedsYouInlineAnswerDraft.forButton(button, headline: q.decisionHeadline ?? q.title)
         } else {
@@ -959,7 +1009,12 @@ struct SupervisorThreadInspectorView: View {
   @ViewBuilder
   private func legacyOptionButtons(_ q: FleetQuestion, busy: Bool) -> some View {
     let cardActions = fleet.cardBriefs[q.id]?.allActions ?? []
-    ForEach(Array(q.tappableOptions.prefix(4).enumerated()), id: \.offset) { idx, opt in
+    let options = q.tappableOptions.filter { option in
+      mergeKey == nil || (Self.mergeOp(option: option, card: fleet.cardBriefs[q.id]) == nil
+        && !option.localizedCaseInsensitiveContains("admin merge")
+        && !option.localizedCaseInsensitiveContains("merge (admin)"))
+    }
+    ForEach(Array(options.prefix(4).enumerated()), id: \.offset) { idx, opt in
       let label = q.label(for: opt)
       let matchingAction = cardActions.first {
         FleetDecisionPresentation.normalized($0.value ?? "") == FleetDecisionPresentation.normalized(opt)
