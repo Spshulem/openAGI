@@ -371,7 +371,15 @@ test("FleetSupervisor wires Organ plugin into decisionsGate, state, telemetry, a
     }
     if (pathname === "/v1/outcome") return mockJsonResponse({ ok: true, n_outcomes: 21 });
     if (pathname === "/v1/state") {
-      return mockJsonResponse({ ok: true, version: "organ-v3.1", warm: true, n_decisions: 1, n_outcomes: 21, accuracy: 0.95, local_route_rate: 0.85 });
+      return mockJsonResponse({
+        ok: true,
+        version: "organ-v3.1",
+        warm: true,
+        n_decisions: 1,
+        n_outcomes: 21,
+        local_route_rate: 0.85,
+        metrics: { accuracy: 0.95, weighted_accuracy: 0.96, nll: 0.21, weighted_nll: 0.19, mean_sigma: 0.03 }
+      });
     }
     return mockJsonResponse({ ok: false }, 404);
   };
@@ -430,6 +438,40 @@ test("FleetSupervisor wires Organ plugin into decisionsGate, state, telemetry, a
   assert.equal(tel.stats.nDecisions, 1);
   assert.equal(tel.stats.nOutcomes, 1);
   assert.equal(tel.remote.accuracy, 0.95);
+  assert.equal(tel.remote.weightedAccuracy, 0.96);
+  assert.equal(tel.remote.nll, 0.21);
+  assert.equal(tel.remote.meanSigma, 0.03);
+});
+
+test("recordOutcome bounds in-flight concurrency during burst fallback batches", async () => {
+  let activeOutcomes = 0;
+  let maxConcurrentOutcomes = 0;
+  const fetchImpl = async (url, init) => {
+    const pathname = new URL(url).pathname;
+    if (pathname === "/v1/streams") return mockJsonResponse({ ok: true });
+    if (pathname === "/v1/outcome") {
+      activeOutcomes += 1;
+      maxConcurrentOutcomes = Math.max(maxConcurrentOutcomes, activeOutcomes);
+      await new Promise((r) => setTimeout(r, 8));
+      activeOutcomes -= 1;
+      return mockJsonResponse({ ok: true });
+    }
+    return mockJsonResponse({ ok: false }, 404);
+  };
+
+  const gate = createOrganDecisionsGate({
+    config: { organ: { mode: "hybrid", url: "https://api.openagi.sh", apiKey: "org_live_burst_test" } },
+    fetchImpl
+  });
+
+  const results = await Promise.all(
+    Array.from({ length: 12 }, (_, idx) => gate.recordOutcome(`paseo:h:t${idx}`, "wait", { decisionId: `t:g:d${idx}` }))
+  );
+  assert.equal(results.every(Boolean), true);
+  assert.ok(maxConcurrentOutcomes <= 2, `expected <= 2 concurrent outcomes, saw ${maxConcurrentOutcomes}`);
+  const tel = await gate.telemetry();
+  assert.equal(tel.stats.nOutcomes, 12);
+  assert.equal(tel.stats.nErrors, 0);
 });
 
 
