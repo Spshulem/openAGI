@@ -195,6 +195,9 @@ export class AbiRuntime {
     if (memoryMode !== "off" && this.memory instanceof MemorySystem) {
       this.memory.learnedMode = memoryMode;
       this.memory.keepScoresUsable = () => this.modelClient.usable(LEARNED_HEADS.keep);
+      if (typeof this.modelClient?.onMemoryOutcome === "function") {
+        this.memory.onMemoryOutcome = (ev) => this.modelClient.onMemoryOutcome(ev);
+      }
     }
     // Per-topic grades for need-based spawning; created on first use, and
     // only while OPENAGI_LEARNED_PROPAGATION is not off (learnedClusterStats).
