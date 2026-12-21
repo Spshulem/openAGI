@@ -122,7 +122,6 @@ struct NeedsYouActions: Equatable {
             }
             let options = localOptions
                 .filter { !$0.isEmpty && $0.lowercased() != "open thread" && $0.lowercased() != "dismiss" }
-                .prefix(4)
                 .map { SupervisorCardAction(op: "answer", label: Self.capitalizedFirst($0), value: $0) }
             if !options.isEmpty {
                 decisions = Array(options)
@@ -152,8 +151,6 @@ struct NeedsYouRowLabel: View {
     var isUpdate: Bool = false
 
     @ScaledMetric(relativeTo: .subheadline) private var dotSize: CGFloat = 7
-    /// At accessibility text sizes rows wrap in full instead of clipping.
-    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
 
     var body: some View {
         HStack(alignment: .firstTextBaseline, spacing: 10) {
@@ -162,13 +159,13 @@ struct NeedsYouRowLabel: View {
                 Text(card.headline)
                     .font(.subheadline.weight(isUpdate ? .regular : .semibold))
                     .foregroundStyle(isUpdate ? Theme.muted : Theme.ink)
-                    .lineLimit(dynamicTypeSize.isAccessibilitySize ? nil : 3)
+                    .fixedSize(horizontal: false, vertical: true)
                     .multilineTextAlignment(.leading)
                 if let reason, !reason.isEmpty {
                     Text(reason)
                         .font(.footnote)
                         .foregroundStyle(Theme.muted)
-                        .lineLimit(dynamicTypeSize.isAccessibilitySize ? nil : 2)
+                        .fixedSize(horizontal: false, vertical: true)
                         .multilineTextAlignment(.leading)
                 }
                 let badge = isUpdate ? nil : card.needsYouBadge
@@ -318,12 +315,7 @@ struct NeedsYouAnswerComposerSheet: View {
                             .focused($isFocused)
                             .textInputAutocapitalization(.never)
                             .autocorrectionDisabled(false)
-                            .padding(12)
-                            .background(Theme.surface, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-                            .overlay(
-                                RoundedRectangle(cornerRadius: 12, style: .continuous)
-                                    .strokeBorder(Theme.edge, lineWidth: 1)
-                            )
+                            .textFieldStyle(.roundedBorder)
                             .accessibilityIdentifier("needs-you-answer-input")
                     }
 
@@ -355,6 +347,7 @@ struct NeedsYouAnswerComposerSheet: View {
                 }
                 .padding(16)
             }
+            .scrollDismissesKeyboard(.interactively)
             .background(Theme.canvas)
             .navigationTitle("Your Answer")
             .navigationBarTitleDisplayMode(.inline)
@@ -446,11 +439,14 @@ struct NeedsYouDetailView: View {
                             .font(.caption.weight(.semibold))
                             .foregroundStyle(badge.tone.color)
                     }
-                    Text(digest.title)
+                    Text(card.decisionHeadline ?? digest.title)
                         .font(.title3.weight(.semibold))
                         .foregroundStyle(Theme.ink)
                         .fixedSize(horizontal: false, vertical: true)
                         .accessibilityAddTraits(.isHeader)
+                    if let headline = card.decisionHeadline, headline != digest.title {
+                        Text(digest.title).fixedSize(horizontal: false, vertical: true)
+                    }
                     let meta = [
                         card.needsYouProject == "general" ? nil : "#\(card.needsYouProject)",
                         card.needsYouMeta()
@@ -478,12 +474,14 @@ struct NeedsYouDetailView: View {
             }
 
             Section {
-                Button {
-                    onOpenContext(card)
-                } label: {
-                    Label("Conversation and sources", systemImage: "text.bubble")
+                if card.threadKey != nil || !card.threadKeys.isEmpty || card.kind == "preference" {
+                    Button {
+                        onOpenContext(card)
+                    } label: {
+                        Label("Conversation and sources", systemImage: "text.bubble")
+                    }
+                    .accessibilityIdentifier("needs-you-conversation")
                 }
-                .accessibilityIdentifier("needs-you-conversation")
                 if let url = card.needsYouPullRequestURL {
                     Link(destination: url) {
                         Label("Open pull request", systemImage: "arrow.up.right.square")
