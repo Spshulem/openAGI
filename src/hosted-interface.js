@@ -515,6 +515,15 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
   if (runtime && typeof runtime.getCodingChatQueue !== "function") {
     runtime.getCodingChatQueue = () => getCodingChatQueue();
   }
+  if (runtime && typeof runtime.getCodingApprovals !== "function") {
+    runtime.getCodingApprovals = (opts = null) => (
+      opts?.create === true
+        || codingApprovals
+        || fsSync.existsSync(path.join(dataDir, "coding", "approvals", "approvals.json"))
+        ? getCodingApprovals()
+        : null
+    );
+  }
   if (runtime && typeof runtime.getLocalNodeId !== "function") {
     runtime.getLocalNodeId = () => localIdentity.nodeId;
   }

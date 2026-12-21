@@ -415,6 +415,7 @@ export class DirectRunnerManager {
     model,
     effort,
     serviceTier,
+    mode,
     recoveryBrief,
     nativeSessionId,
     requestId,
@@ -479,6 +480,7 @@ export class DirectRunnerManager {
         model,
         effort,
         serviceTier,
+        ...(mode !== undefined ? { mode } : {}),
         recoveryBrief,
         nativeSessionId: effectiveNativeSessionId,
         requestId
@@ -794,6 +796,8 @@ export class DirectRunnerManager {
     const effectiveModel = binding.model ?? latestChat.model ?? null;
     const effort = binding.effort ?? binding.reasoningEffort ?? latestChat.metadata?.thinkingOptionId ?? null;
     const serviceTier = binding.serviceTier ?? null;
+    const rawMode = binding.modeId ?? latestChat.metadata?.modeId ?? binding.mode ?? latestChat.metadata?.mode ?? undefined;
+    const effectiveMode = (rawMode === "direct_owned" || rawMode === "linked_live") ? undefined : rawMode;
     const recoveryBrief = () => provider === "codex" && binding.nativeSessionId && this.store?.readEvents
       ? buildRedactedHandoffBrief(this.store, latestChat.chatId) : "";
     const retryDelayForAttempt = (attempt) => {
@@ -815,6 +819,7 @@ export class DirectRunnerManager {
           model: effectiveModel,
           effort,
           serviceTier,
+          mode: effectiveMode,
           recoveryBrief: recoveryBrief(),
           nativeSessionId: observedNativeSessionId ?? binding.nativeSessionId ?? null,
           requestId,
@@ -836,7 +841,7 @@ export class DirectRunnerManager {
         effort,
         serviceTier,
         recoveryBrief,
-        mode: binding.modeId ?? latestChat.metadata?.modeId ?? undefined,
+        mode: effectiveMode,
         signal: turnController.signal,
         onDelta: emitDelta,
         onApproval,
@@ -1167,6 +1172,7 @@ export function createCodingDirectCapability({
           model: payload.model ?? null,
           effort: payload.effort ?? null,
           serviceTier: payload.serviceTier ?? null,
+          mode: payload.mode ?? null,
           recoveryBrief: payload.recoveryBrief ?? "",
           signal: controller.signal,
           onSession: (sid) => {

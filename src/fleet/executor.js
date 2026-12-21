@@ -818,7 +818,7 @@ export function createExecutor({ config, run, paseoDelivery = deliverPaseo, work
       if (typeof codingDelivery !== "function") return blocked("OpenAGI native coding runner is unavailable for this chat.");
       active.add(thread.key);
       try {
-        const result = await codingDelivery({ config, thread, text, queue, ownerChoice });
+        const result = await codingDelivery({ config, thread, text, queue, ownerChoice, expectedPermissionId });
         const status = ["sent", "failed", "blocked", "queued"].includes(result?.status) ? result.status : "failed";
         const detail = detailText(result?.detail || status);
         const id = journal(actionId, { ...base, status, detail, finishedAt: new Date().toISOString() });

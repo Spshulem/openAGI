@@ -1582,7 +1582,12 @@ export function isTransientModelErrorStuckQuestion(question, thread = null) {
 // An unanswered live permission can be days old. Match its identity, not just
 // the chat: a new prompt must not keep an earlier, answered card alive.
 function stillPendingInPaseo(question, thread) {
-  if (thread?.kind !== "paseo" || thread.archived || thread.excluded) return false;
+  if (!thread || thread.archived || thread.excluded) return false;
+  if (thread.kind === "coding") {
+    const id = question?.meta?.codingApprovalId;
+    return Boolean(id && id === thread.meta?.pendingPermission?.id);
+  }
+  if (thread.kind !== "paseo") return false;
   const id = question?.meta?.paseoPermissionId;
   return Boolean(id && (id === thread.meta?.pendingCard?.requestId || id === thread.meta?.pendingPermission?.id));
 }
@@ -7333,6 +7338,7 @@ Command preview: ${card.command ?? "(not supplied)"}`,
     const chosen = thread ? chooseRoute(thread, this.mode === "auto" ? "auto" : "propose", deliveryState) : null;
     const route = risky && chosen && !DIRECT_OWNER_ROUTES.has(chosen) ? null : chosen;
     const expectedPermissionId = question?.meta?.paseoPermissionId
+      ?? question?.meta?.codingApprovalId
       ?? (question?.meta?.app === "paseo" && String(question?.meta?.cardId ?? "").startsWith("permission-") ? question.meta.cardId : null);
     // queueIfBusy (an answer to the agent's own ask): a Paseo agent mid-turn
     // gets it once that turn ends, as any owner message to it does, instead
@@ -8174,13 +8180,52 @@ Command preview: ${card.command ?? "(not supplied)"}`,
     return res;
   }
 
-  async _deliverCodingThread({ thread, text, queue = false } = {}) {
+  async _deliverCodingThread({ thread, text, queue = false, ownerChoice = null, expectedPermissionId = null } = {}) {
     const hold = this.ownerDirective(thread, "act");
     if (hold) return { status: "blocked", detail: directiveReason(hold.kind) };
     const rawKey = String(thread?.key ?? "").trim();
     const chatId = String(thread?.id ?? (rawKey.startsWith("coding:") ? rawKey.slice("coding:".length) : "")).trim();
     if (!chatId) {
       return { status: "blocked", detail: "Missing OpenAGI coding chat id." };
+    }
+    if (expectedPermissionId) {
+      const approvalStore = this.runtime?.codingApprovalStore ?? this.runtime?.getCodingApprovals?.() ?? null;
+      if (approvalStore && typeof approvalStore.resolve === "function") {
+        const choiceStr = String(ownerChoice ?? text ?? "").trim();
+        const decision = /^(?:deny|decline|reject|no|cancel|stop)\b/i.test(choiceStr) ? "deny" : "approve";
+        const upgradeFullAccess = decision === "approve" && /full[- ]?access|bypass/i.test(String(ownerChoice ?? ""));
+        if (upgradeFullAccess) {
+          const codingStore = this.runtime?.codingStore ?? this.runtime?.getCodingStore?.() ?? null;
+          if (codingStore && typeof codingStore.getChat === "function" && typeof codingStore.updateChat === "function") {
+            const curChat = codingStore.getChat(chatId);
+            if (curChat) {
+              codingStore.updateChat(chatId, {
+                executionBinding: { ...(curChat.executionBinding ?? {}), modeId: "bypass", mode: "bypass" },
+                metadata: { ...(curChat.metadata ?? {}), modeId: "bypass" }
+              });
+            }
+          }
+        }
+        try {
+          await approvalStore.resolve(expectedPermissionId, { decision, decidedBy: "owner" });
+          return {
+            status: "sent",
+            route: "coding-approval",
+            chatId,
+            approvalId: expectedPermissionId,
+            decision,
+            ...(upgradeFullAccess ? { upgradedMode: "bypass" } : {}),
+            detail: upgradeFullAccess
+              ? `Resolved approval (${decision}) and switched chat to bypass mode.`
+              : `Resolved approval (${decision}).`
+          };
+        } catch (err) {
+          return {
+            status: "blocked",
+            detail: clampText(redactSecrets(String(err?.message ?? err ?? "approval resolve error")), 180)
+          };
+        }
+      }
     }
     const chatQueue = this.runtime?.codingChatQueue ?? this.runtime?.getCodingChatQueue?.() ?? null;
     const writeRouter = this.runtime?.codingWriteRouter ?? this.runtime?.getCodingWriteRouter?.() ?? null;
@@ -13768,7 +13813,11 @@ Command preview: ${card.command ?? "(not supplied)"}`,
           try { for (const cid of chatQueue.activeChatIds() ?? []) activeTurnChatIds.add(cid); } catch { /* non-fatal */ }
         }
         try {
-          const codingThreads = listCodingFleetThreads(codingStore, { includeArchived: true, activeTurnChatIds });
+          const codingThreads = listCodingFleetThreads(codingStore, {
+            includeArchived: true,
+            activeTurnChatIds,
+            approvalStore: this.runtime?.codingApprovalStore ?? this.runtime?.getCodingApprovals?.() ?? null
+          });
           const byCodingKey = new Map(codingThreads.map((t) => [t.key, t]));
           for (const tKey of codingKeys) {
             const fresh = byCodingKey.get(tKey) ?? this.syntheticCodingThread(tKey, open.find((q) => q.threadKey === tKey));
@@ -15659,7 +15708,10 @@ Command preview: ${card.command ?? "(not supplied)"}`,
     this.lastSuppressedPaseoCount = suppressedPaseoCount;
     const directRunner = this.runtime?.codingDirectRunner ?? this.runtime?.getCodingDirectRunner?.() ?? null;
     const activeTurnChatIds = new Set(directRunner?.status?.()?.activeTurnChatIds ?? []);
-    const codingThreads = listCodingFleetThreads(codingStore, { activeTurnChatIds });
+    const codingThreads = listCodingFleetThreads(codingStore, {
+      activeTurnChatIds,
+      approvalStore: this.runtime?.codingApprovalStore ?? this.runtime?.getCodingApprovals?.() ?? null
+    });
     const threads = linkUiHosts(mergeThreads({
       codex: codexThreads ?? [],
       claude: claudeThreads ?? [],

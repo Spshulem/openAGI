@@ -177,7 +177,7 @@ export function classifySessionLifecycle(
       q && q.status !== "open"
       && q.kind === "prompt"
       && q.threadKey === key
-      && q.meta?.paseoPermissionId === pendingPermId
+      && (q.meta?.paseoPermissionId === pendingPermId || q.meta?.codingApprovalId === pendingPermId)
     )
   );
   if (openDecision || (thread?.meta?.blockedOnOwner === true && !permAlreadyAnswered)) {
