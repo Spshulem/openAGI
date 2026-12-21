@@ -5,7 +5,7 @@
 
 const MONTHS = { jan: 0, feb: 1, mar: 2, apr: 3, may: 4, jun: 5, jul: 6, aug: 7, sep: 8, oct: 9, nov: 10, dec: 11 };
 
-const PROVIDER_AUTH = /\bauth_not_found\b|\bauth_unavailable\b|\bno auth available\b/i;
+const PROVIDER_AUTH = /\bauth_not_found\b|\bauth_unavailable\b|\bno auth available\b|\bmissing environment variable:\s*[`"']?(?:PASEO_CPA_TOKEN|OPENAI_API_KEY|ANTHROPIC_API_KEY|ANTHROPIC_AUTH_TOKEN|GEMINI_API_KEY|GOOGLE_API_KEY)[`"']?/i;
 
 const RULES = [
   // Order matters: the most specific signal wins.

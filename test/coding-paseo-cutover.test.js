@@ -390,10 +390,11 @@ test("AntigravityDirectDriver parses native agy event-keyed init/step_update/res
   );
 });
 
-test("buildSafeChildEnv allows CODEX_LB_API_KEY, CCODEX_HOME, ANTHROPIC_AUTH_TOKEN while blocking host secrets", () => {
+test("buildSafeChildEnv allows CODEX_LB_API_KEY, PASEO_CPA_TOKEN, CCODEX_HOME, ANTHROPIC_AUTH_TOKEN while blocking host secrets", () => {
   const safe = buildSafeChildEnv({
     PATH: "/usr/bin",
     CODEX_LB_API_KEY: "lb-key-123",
+    PASEO_CPA_TOKEN: "cpa-token-123",
     CCODEX_HOME: "/home/dev/.ccodex",
     ANTHROPIC_AUTH_TOKEN: "ant-auth-123",
     CLAUDE_EFFORT: "medium",
@@ -401,6 +402,7 @@ test("buildSafeChildEnv allows CODEX_LB_API_KEY, CCODEX_HOME, ANTHROPIC_AUTH_TOK
     OPENAGI_INTERNAL_SECRET: "must-strip"
   });
   assert.equal(safe.CODEX_LB_API_KEY, "lb-key-123");
+  assert.equal(safe.PASEO_CPA_TOKEN, "cpa-token-123");
   assert.equal(safe.CCODEX_HOME, "/home/dev/.ccodex");
   assert.equal(safe.ANTHROPIC_AUTH_TOKEN, "ant-auth-123");
   assert.equal(safe.CLAUDE_EFFORT, "medium");

@@ -131,3 +131,11 @@ test("unknown provider / unavailable model errors classify as model-limit and ca
   assert.equal(classifyErrorText("Selected model is currently at capacity. Try again later.", now).kind, "overloaded");
   assert.equal(classifyErrorText("Provider capacity exhausted", now).kind, "overloaded");
 });
+
+test("missing provider credential env vars classify as provider-auth while unrelated env vars stay null", () => {
+  assert.deepEqual(
+    classifyErrorText("Native turn failed (codex/gpt-6.3-astra): Missing environment variable: `PASEO_CPA_TOKEN`.", now),
+    { kind: "provider-auth", resetAt: null }
+  );
+  assert.equal(classifyErrorText("Missing environment variable: STRIPE_KEY", now), null);
+});
