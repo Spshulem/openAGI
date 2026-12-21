@@ -174,6 +174,67 @@ test("render checks never issue consent; a CLEAN preview offers one pinned ordin
   } finally { t.cleanup(); }
 });
 
+test("paired iOS inspection is read-only and returns only the live action and exact target", async () => {
+  const gh = fakeGh();
+  const t = tempSupervisor(gh);
+  try {
+    const path = `/fleet/api/cards/${t.question.id}/merge-options`;
+    const route = createFleetRoute({ supervisor: t.supervisor });
+    const get = (actor = "owner") => route("GET", path, new URL(`http://localhost${path}`), null, { actor });
+    assert.equal(isMobileRouteAllowed("GET", path), true);
+    assert.equal(isMobileRouteAllowed("POST", path), false);
+    assert.equal(isMobileRouteAllowed("POST", path.replace("merge-options", "admin-merge")), false);
+    assert.equal((await get("agent")).status, 403);
+    assert.equal(gh.calls.length, 0);
+    assert.equal((await get()).body.mode, null, "no waiver preference");
+    t.supervisor.store.savePreferences({ allowAdminMergeOnOwnerApproval: true });
+    const target = { prRef: PR, headSha: SHA, baseRef: "main" };
+    assert.deepEqual((await get()).body, { mode: "admin_merge", ...target });
+    Object.assign(gh.view, cleanView);
+    assert.deepEqual((await get()).body, { mode: "merge", ...target });
+    gh.view.statusCheckRollup = [{ name: "build", status: "IN_PROGRESS" }];
+    assert.equal((await get()).body.mode, null);
+    assert.equal(t.supervisor.adminMergeConsents.size, 0);
+    assert.equal(t.supervisor.mergeAttempts.view(PR), null);
+    assert.equal(gh.merges().length, 0);
+  } finally { t.cleanup(); }
+});
+
+test("phone approval never escalates or downgrades without matching the owner's exact target", async () => {
+  for (const [change, outcome] of [
+    [{}, "admin"], [{ view: cleanView }, "ordinary"],
+    [{ ordinary: true }, "blocked"], [{ actor: "agent" }, "blocked"], [{ policy: false }, "blocked"],
+    [{ confirmed: false, view: cleanView }, "blocked"], [{ expected: { prRef: "acme/other#42" } }, "blocked"],
+    [{ expected: { headSha: SHA.slice(0, 10) }, view: cleanView }, "blocked"],
+    [{ expected: { headSha: NEW_SHA } }, "blocked"], [{ expected: { baseRef: "other" } }, "blocked"],
+    [{ view: { ...cleanView, headRefOid: SHA.slice(0, 10) + NEW_SHA.slice(10) } }, "blocked"],
+    [{ view: { ...cleanView, mergeable: "CONFLICTING" } }, "blocked"],
+    [{ view: { ...cleanView, statusCheckRollup: [{ name: "CI", status: "QUEUED" }] } }, "blocked"],
+    [{ view: { statusCheckRollup: [{ name: "CI", status: "COMPLETED", conclusion: "FAILURE" }] } }, "blocked"],
+    [{ rules: [{ type: "merge_queue" }] }, "blocked"]
+  ]) {
+    const gh = fakeGh({ view: change.view, rules: change.rules, plainMerge: { code: 0 } });
+    const t = tempSupervisor(gh);
+    try {
+      t.supervisor.store.savePreferences({ allowAdminMergeOnOwnerApproval: change.policy ?? true });
+      const path = `/fleet/api/cards/${t.question.id}/act`;
+      const body = { op: "merge", confirmed: change.confirmed ?? !change.ordinary,
+        expected: { prRef: PR, baseRef: "main", headSha: SHA, ...change.expected,
+          ...(change.ordinary ? { ordinaryOnly: true } : { reviewWaiver: true }) } };
+      const result = await createFleetRoute({ supervisor: t.supervisor })("POST", path, new URL(`http://localhost${path}`),
+        async () => body, { actor: change.actor ?? "owner", actorVia: "node:paired" });
+      assert.equal(gh.merges().length, outcome === "blocked" ? 0 : 1, JSON.stringify(change));
+      if (outcome !== "blocked") {
+        assert.equal(result.body.result.status, "merged");
+        assert.equal(gh.merges()[0].includes("--admin"), outcome === "admin");
+        assert.deepEqual(gh.merges()[0].slice(-2), ["--match-head-commit", SHA]);
+      }
+      assert.equal(t.supervisor.adminMergeConsents.size, 0);
+      assert.equal(t.delivered.length, 0);
+    } finally { t.cleanup(); }
+  }
+});
+
 test("inspection hides Admin Merge when a second branch rule blocks it and does not record a click", async () => {
   const gh = fakeGh({ rules: [{ type: "pull_request" }, { type: "merge_queue" }] });
   const t = tempSupervisor(gh);
@@ -586,9 +647,9 @@ function tempSupervisor(gh, { now = null } = {}) {
     options: ["merged", "later"]
   });
   const route = createFleetRoute({ supervisor });
-  const post = (id, body, suffix = "admin-merge") => {
+  const post = (id, body, suffix = "admin-merge", actor = "owner") => {
     const p = `/fleet/api/cards/${encodeURIComponent(id)}/${suffix}`;
-    return route("POST", p, new URL(`http://localhost${p}`), async () => body);
+    return route("POST", p, new URL(`http://localhost${p}`), async () => body, { actor });
   };
   return { supervisor, question, post, delivered, cleanup: () => fs.rmSync(dir, { recursive: true, force: true }) };
 }
@@ -700,6 +761,7 @@ test("non-owner paths cannot Admin Merge: direct calls, card actions, agent tool
     }
     assert.equal((await t.supervisor.actCard(t.question.id, { op: "admin_merge" })).status, "owner_required");
     assert.equal((await t.supervisor.actCard(t.question.id, { op: "admin_merge", confirmed: true })).status, "owner_required");
+    assert.equal((await t.post(t.question.id, { consent: p.consent }, "admin-merge", "agent")).status, 403);
     // The route's own card action path is no way in either.
     const viaAct = await t.post(t.question.id, { op: "admin_merge", confirmed: true }, "act");
     assert.equal(viaAct.body.result.status, "owner_required");
@@ -798,7 +860,7 @@ test("a remote fleet computer accepts the owner's admin-merge request path", asy
     previewAdminMerge: async (id, opts) => { seen.push(["preview", id, opts.initiator]); return { ok: false, status: "halted" }; },
     adminMergeCard: async (id, opts) => { seen.push(["confirm", id, opts.initiator]); return { ok: false, status: "halted" }; }
   });
-  const res = await capability.invoke("request", { method: "POST", path: "/fleet/api/cards/q1/admin-merge", body: { preview: true } });
+  const res = await capability.invoke("request", { method: "POST", path: "/fleet/api/cards/q1/admin-merge", actor: "owner", body: { preview: true } });
   assert.equal(res.response.status, 200);
   assert.deepEqual(seen, [["preview", "q1", "owner"]]);
 });

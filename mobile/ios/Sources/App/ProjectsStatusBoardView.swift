@@ -3543,7 +3543,7 @@ private struct ProjectInlineDecisionCardView: View {
         for action in raw {
             let op = action.op.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
             let label = action.label.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !label.isEmpty, op != "defer", op != "dismiss" else { continue }
+            guard !label.isEmpty, op != "defer", op != "dismiss", !card.replacesMerge(action) else { continue }
             let key = "\(op)::\(action.value ?? label)".lowercased()
             if seen.insert(key).inserted {
                 result.append(action)
@@ -3554,7 +3554,7 @@ private struct ProjectInlineDecisionCardView: View {
 
     private var fallbackOptions: [String] {
         let raw = card.options.isEmpty ? (portfolioDecision?.options ?? []) : card.options
-        return raw
+        return raw.filter { !card.replacesMerge($0) }
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
             .filter {
                 let lower = $0.lowercased()
@@ -3799,6 +3799,7 @@ private struct ProjectInlineDecisionCardView: View {
             }
 
             // ALL Option Buttons (stacked full-width)
+            if card.usesLiveMerge { LiveMergeControl(card: card, busy: effectiveBusy).id(card.id) }
             if !actions.isEmpty {
                 VStack(alignment: .leading, spacing: 6) {
                     ForEach(Array(actions.prefix(4).enumerated()), id: \.offset) { idx, action in

@@ -1090,6 +1090,15 @@ public actor DaemonClient {
         return try Self.decodeJSON(FleetMutationResult.self, from: data)
     }
 
+    func fleetMergeOptions(id: String) async throws -> LiveMergeOptions {
+        guard !id.isEmpty, !id.contains("/") else { throw DaemonError.malformedResponse }
+        var request = try authorizedRequest(path: "/fleet/api/cards/\(id)/merge-options", method: "GET")
+        request.cachePolicy = .reloadIgnoringLocalCacheData
+        request.timeoutInterval = 90
+        let (data, _) = try await perform(request)
+        return try Self.decodeJSON(LiveMergeOptions.self, from: data)
+    }
+
     public func fleetActCard(id: String, op: String, value: String? = nil,
                              confirmed: Bool = false,
                              clarification: String? = nil, instructions: String? = nil,

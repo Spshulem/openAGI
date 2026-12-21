@@ -124,7 +124,7 @@ function twoCards(gh, { throttle = null, now = null } = {}) {
   const route = createFleetRoute({ supervisor });
   const post = (id, body, suffix = "act") => {
     const p = `/fleet/api/cards/${encodeURIComponent(id)}/${suffix}`;
-    return route("POST", p, new URL(`http://localhost${p}`), async () => body);
+    return route("POST", p, new URL(`http://localhost${p}`), async () => body, { actor: "owner" });
   };
   // Main collapses duplicate cards for one PR into one (#444), so a question
   // may have no card of its own; its question carries the same attempt.

@@ -102,6 +102,8 @@ final class AppModel {
     var requestedScrollToServerMessageID: String? = nil
     var workspaceChannel: iOSWorkspaceChannel = .general
     @ObservationIgnored private var isUpdatingFleetCache = false
+    // One submission per card even if the same decision is open in two panes.
+    var mergingCardIDs = Set<String>()
     var latestFleetState: FleetState? = nil {
         didSet {
             guard !isUpdatingFleetCache, latestFleetState != oldValue else { return }
