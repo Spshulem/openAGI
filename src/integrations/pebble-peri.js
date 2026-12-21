@@ -52,7 +52,9 @@ const MAX_DEVICES = 8;
 const MAX_NOTES = 2000;
 const MAX_ROUTES = 500;
 const DEVICE_ID = /^[a-f0-9]{32}$/;
-const DELIVERY_ID = /^[A-Za-z0-9-]{8,128}$/;
+// Real Pebble recordings use short numeric or alphanumeric row IDs (e.g. "190"),
+// while test events use a fresh UUID. Still blocks slashes, dots, and whitespace.
+const DELIVERY_ID = /^[A-Za-z0-9_-]{1,200}$/;
 const FIELDS = new Set(["transcription", "recordedAt", "client", "test", "latitude", "longitude"]);
 
 const LEAD = String.raw`^\s*(?:(?:hey|hi|ok|okay)[\s,]+)?(?:peri[\s,:;.!-]+)?(?:(?:please|ok|okay)[\s,]+)?`;
@@ -176,6 +178,7 @@ export class PebblePeriReceiver {
     this.receiptsDir = path.join(dir, "peri-receipts");
     this.inflight = new Map();
     this.dispatching = new Set();
+    this.lastRejectedByDevice = new Map();
     ensureDir(this.receiptsDir);
     this.pruneReceipts();
   }
@@ -202,6 +205,7 @@ export class PebblePeriReceiver {
       lastDeliveryAt: device.lastDeliveryAt ?? null,
       ignoredHoldAndTalk: device.ignoredHoldAndTalk ?? 0,
       ignoredDoubleClick: device.ignoredDoubleClick ?? 0,
+      lastRejected: this.lastRejectedByDevice.get(device.id) ?? null,
       routeCounts: {
         memory: device.routeCounts?.memory ?? 0,
         note: device.routeCounts?.note ?? 0,
@@ -383,7 +387,7 @@ export class PebblePeriReceiver {
     const delivery = header(headers, "x-index-delivery"), trigger = header(headers, "x-index-trigger");
     if (!delivery || !DELIVERY_ID.test(delivery) || !TRIGGERS.has(trigger)) return reject(400, "invalid_delivery");
     const testHeader = header(headers, "x-index-test");
-    if (testHeader !== null && testHeader !== "true") return reject(400, "invalid_delivery");
+    if (testHeader !== null && testHeader !== "true" && testHeader !== "false") return reject(400, "invalid_delivery");
     const isTest = testHeader === "true";
     if ((trigger === "test-event") !== isTest) return reject(400, "invalid_delivery");
     if (!device) return reject(401, "invalid_pebble_signature");
@@ -395,16 +399,46 @@ export class PebblePeriReceiver {
     return { ok: true, delivery, trigger, isTest };
   }
 
+  noteRejection(device, headers, result, extra = null) {
+    if (!device || !result || result.status < 400) return;
+    const delivery = header(headers, "x-index-delivery");
+    this.lastRejectedByDevice.set(device.id, {
+      status: result.status,
+      error: result.body?.error ?? "rejected",
+      version: header(headers, "x-index-webhook-version"),
+      trigger: header(headers, "x-index-trigger"),
+      testHeader: header(headers, "x-index-test"),
+      deliveryLength: typeof delivery === "string" ? delivery.length : 0,
+      hasTimestamp: Boolean(header(headers, "x-index-timestamp")),
+      hasSignature: Boolean(header(headers, "x-index-signature")),
+      hasAudioSize: header(headers, "x-audio-size") !== null,
+      ...(extra ?? {}),
+      at: new Date(this.now()).toISOString()
+    });
+  }
+
   async handle(deviceId, headers, raw) {
     const device = DEVICE_ID.test(String(deviceId)) ? this.readDevices().devices[deviceId] ?? null : null;
-    if (!Buffer.isBuffer(raw) || raw.length > PEBBLE_PERI_MAX_BODY_BYTES) return reject(413, "payload_too_large");
+    if (!Buffer.isBuffer(raw) || raw.length > PEBBLE_PERI_MAX_BODY_BYTES) {
+      const r = reject(413, "payload_too_large");
+      this.noteRejection(device, headers, r);
+      return r;
+    }
     const verified = this.verify(device, headers, raw);
-    if (!verified.ok) return verified;
+    if (!verified.ok) {
+      this.noteRejection(device, headers, verified);
+      return verified;
+    }
     const key = createHash("sha256").update(`${device.id}:${verified.delivery}`).digest("hex");
     if (this.inflight.has(key)) return this.inflight.get(key);
     const work = this.ingest(device, key, verified, headers, raw);
     this.inflight.set(key, work);
-    try { return await work; } finally { this.inflight.delete(key); }
+    try {
+      const result = await work;
+      if (result?.status >= 400) this.noteRejection(device, headers, result);
+      else if (device && result?.status < 300) this.lastRejectedByDevice.delete(device.id);
+      return result;
+    } finally { this.inflight.delete(key); }
   }
 
   async ingest(device, key, { trigger, isTest }, headers, raw) {
@@ -434,7 +468,7 @@ export class PebblePeriReceiver {
       this.updateDevice(device.id, d => { d.lastTestAt = new Date(this.now()).toISOString(); });
       return { status: 200, body: { ok: true, test: true } };
     }
-    if (fields.test !== undefined) return reject(400, "invalid_delivery");
+    if (fields.test !== undefined && fields.test !== "false") return reject(400, "invalid_delivery");
     const text = fields.transcription;
     if (typeof text !== "string" || !text.trim()) return reject(422, "transcription_required");
     if (text.length > PEBBLE_PERI_MAX_TRANSCRIPT_CHARS || /[\x00]/.test(text)) return reject(413, "transcription_too_long");
