@@ -1413,15 +1413,7 @@ export class AgentHost {
           };
         }
         if (recent && recent.status !== "pending") {
-          return {
-            code: spoken.code,
-            decision: spoken.decision,
-            actionId: recent.id,
-            tool: recent.toolName,
-            summary: spokenSummary(recent.summary ?? recent.toolName),
-            status: `already ${recent.status}; nothing was run`,
-            delivered: false
-          };
+          return alreadyDecidedReceipt(spoken.code, spoken.decision, recent);
         }
         return { code: spoken.code, decision: spoken.decision, status: "no pending action has that code" };
       }
@@ -1565,15 +1557,7 @@ export class AgentHost {
         };
       }
       if (recent && recent.status !== "pending") {
-        return {
-          code: refined.code,
-          decision: "approve",
-          actionId: recent.id,
-          tool: recent.toolName,
-          summary: spokenSummary(recent.summary ?? recent.toolName),
-          status: `already ${recent.status}; nothing was run`,
-          delivered: false
-        };
+        return alreadyDecidedReceipt(refined.code, "approve", recent);
       }
       return null;
     }
@@ -2369,6 +2353,25 @@ function cleanOwnerHistory(messages = []) {
   return (messages ?? []).slice(-12).every((message) => (message?.role === "user"
     ? message.metadata?.authority?.kind === "owner"
     : message?.role === "assistant" && message.metadata?.ownerTurn?.untrusted === false));
+}
+
+function alreadyDecidedReceipt(code, decision, recent) {
+  const priorRanOk = recent.status === "approved" && recent.error == null;
+  const priorResult = priorRanOk && recent.result !== undefined ? boundedJson(recent.result, 1_500) : null;
+  return {
+    code,
+    decision,
+    actionId: recent.id,
+    tool: recent.toolName,
+    summary: spokenSummary(recent.summary ?? recent.toolName),
+    status: priorRanOk
+      ? `already approved; nothing was run a second time (original approval succeeded${recent.decidedAt ? ` at ${recent.decidedAt}` : ""})`
+      : `already ${recent.status}; nothing was run`,
+    alreadyApproved: recent.status === "approved",
+    ...(recent.decidedAt ? { decidedAt: recent.decidedAt } : {}),
+    ...(priorResult ? { priorResult } : {}),
+    ...(priorRanOk ? {} : { delivered: false })
+  };
 }
 
 function boundedJson(value, limit) {

@@ -7370,6 +7370,7 @@ Command preview: ${card.command ?? "(not supplied)"}`,
       delivery = await this.executor.deliver({ thread, message, route, playbook: "owner-answer", spentMs: Date.now() - startedAt, deadlineAt, ownerChoice, expectedPermissionId, actor, ...(queueBehindTurn ? { queue: true } : {}), ...(risky ? { typedOnly: true } : {}) });
       progress.dispatching = false;
       progress.delivery = delivery;
+      if (delivery?.status === "sent") this._permissionHoldUntil?.delete(thread.key);
       if (queueBehindTurn && delivery?.status === "busy") return queueAnswer("The agent is mid-turn");
       if ((delivery.route ?? route) === "computer-use") this.noteUiResult(thread, delivery);
       if (delivery.done) settling.push(delivery.done.then((reached) => (reached ? null : thread.key)));
@@ -9237,6 +9238,9 @@ Command preview: ${card.command ?? "(not supplied)"}`,
       if (!pausedForHuman && ["running", "initializing"].includes(String(thread.agentStatus ?? "").toLowerCase())) {
         continue;
       }
+      if (entry.ownerChoice == null && (this._permissionHoldUntil?.get(effectiveKey) ?? 0) > started) {
+        continue;
+      }
       const delivery = await this.executor.deliver({
         thread,
         message: entry.message,
@@ -9250,9 +9254,19 @@ Command preview: ${card.command ?? "(not supplied)"}`,
         ...(entry.ownerChoice != null ? { ownerChoice: entry.ownerChoice } : {})
       });
       if (delivery?.status === "busy") {
+        if (delivery.permissionRequired === true && entry.ownerChoice == null) {
+          this._permissionHoldUntil = this._permissionHoldUntil ?? new Map();
+          this._permissionHoldUntil.set(effectiveKey, started + 5 * 60_000);
+          if (this._permissionHoldUntil.size > 200) {
+            const oldestKey = this._permissionHoldUntil.keys().next().value;
+            if (oldestKey) this._permissionHoldUntil.delete(oldestKey);
+          }
+        }
         continue;
       }
       if (delivery?.status === "sent") {
+        this._permissionHoldUntil?.delete(effectiveKey);
+        this._permissionHoldUntil?.delete(entry.threadKey);
         this.store.removeQueuedOwnerMessage(entry.id);
         for (const k of approvalKeys) {
           this.handoffs.update(k, { status: "delivered", deliveredAt: new Date(this.now()).toISOString(), deliveredActionId: delivery.actionId ?? null, detail: delivery.detail ?? "sent" });
