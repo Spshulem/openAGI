@@ -116,7 +116,9 @@ final class WatchBridge: NSObject, WCSessionDelegate {
             snapshot.glance = SupervisorGlanceFile.load()
             if let state = try? await client.fleetState() {
                 snapshot.hubReachable = true
-                snapshot.glance = SupervisorGlanceBuilder.glance(from: state)
+                // Same Needs You decisions the phone counts (cards plus any
+                // remaining questions, deduplicated), not the hub's summary.
+                snapshot.glance = SupervisorGlanceBuilder.glance(from: state, decisions: SupervisorFormat.allActionableCards(state))
                 snapshot.cards = SupervisorWatchCards.cards(from: state)
                 snapshot.openCardIds = SupervisorFormat.resolvedCards(state).prefix(500).map(\.id)
                 lastCards = snapshot.cards
