@@ -1,0 +1,527 @@
+{
+  "enabled": true,
+  "questions": [
+    {
+      "id": "fq_9c0e6074f4e948bd",
+      "title": "Durable queued messages and midstream interrupt: finished",
+      "body": "Portal sign-in is complete. Staging candidate 31bd4c2 passed. The release cut for #412 failed. Blocked: Fold phone is missing from the Mac device list. Please re-enable Wireless debugging on the Fold.",
+      "kind": "completed",
+      "options": [
+        "Got it"
+      ],
+      "prRef": "acme/mobile#412",
+      "needsYou": false,
+      "decisionHeadline": "Sign in to the requested portals",
+      "decisionFact": "The release cut for #412 failed.",
+      "threadKey": "paseo:srv.fixture0",
+      "canReply": true
+    },
+    {
+      "id": "fq_06e5246141e04fe7",
+      "title": "Sweep g01: checkout: finished",
+      "body": "PR #501: tests passed. Ready for review.",
+      "kind": "completed",
+      "options": [
+        "Got it"
+      ],
+      "prRef": "acme/mobile#501",
+      "needsYou": false,
+      "decisionHeadline": "PR #501: tests passed.",
+      "decisionFact": "PR #501: tests passed. Ready for review.",
+      "threadKey": "paseo:srv.fixture1",
+      "canReply": true
+    },
+    {
+      "id": "fq_fdc5b1618e354f5a",
+      "title": "Sweep g02: search: finished",
+      "body": "PR #502: failed the pagination test.",
+      "kind": "completed",
+      "options": [
+        "Got it"
+      ],
+      "prRef": "acme/mobile#502",
+      "needsYou": false,
+      "decisionHeadline": "PR #502: failed the pagination test.",
+      "decisionFact": "PR #502: failed the pagination test.",
+      "threadKey": "paseo:srv.fixture2",
+      "canReply": true
+    },
+    {
+      "id": "fq_8aa2d60da04e4755",
+      "title": "Sweep g03: settings: finished",
+      "body": "PR #503: merged after review.",
+      "kind": "completed",
+      "options": [
+        "Got it"
+      ],
+      "prRef": "acme/mobile#503",
+      "needsYou": false,
+      "decisionHeadline": "PR #503: merged after review.",
+      "decisionFact": "PR #503: merged after review.",
+      "threadKey": "paseo:srv.fixture3",
+      "canReply": true
+    },
+    {
+      "id": "fq_4f5a3472512447f7",
+      "title": "Checkout receipt: finished",
+      "body": "Shipped the checkout receipt fix in PR #504. All tests passed.",
+      "kind": "completed",
+      "options": [
+        "Got it"
+      ],
+      "prRef": "acme/mobile#504",
+      "needsYou": false,
+      "decisionHeadline": "Shipped the checkout receipt fix in PR #504.",
+      "decisionFact": "Shipped the checkout receipt fix in PR #504. All tests passed.",
+      "threadKey": "paseo:srv.fixture4",
+      "canReply": true
+    }
+  ],
+  "cards": [
+    {
+      "id": "fq_9c0e6074f4e948bd",
+      "questionId": "fq_9c0e6074f4e948bd",
+      "headline": "Durable queued messages and midstream interrupt: finished",
+      "summary": "Portal sign-in is complete. Staging candidate 31bd4c2 passed. The release cut for #412 failed. Blocked: Fold phone is missing from the Mac device list. Please re-enable Wireless debugging on the Fold.",
+      "kind": "completed",
+      "recommendation": "Session finished — inspect the result or Dismiss.",
+      "brief": {
+        "context": "Durable queued messages and midstream interrupt",
+        "currentState": "Portal sign-in is complete. Staging candidate 31bd4c2 passed. The release cut for #412 failed.",
+        "whatChanged": "Portal sign-in is complete. Staging candidate 31bd4c2 passed. The release cut for #412 failed.",
+        "decision": "Session finished. Tap View Chat to read the result or reply, or Dismiss to clear this notification.",
+        "details": "Portal sign-in is complete. Staging candidate 31bd4c2 passed. The release cut for #412 failed. Blocked: Fold phone is missing from the Mac device list. Please re-enable Wireless debugging on the Fold.\n\nVerified: CI is green on PR #412.\nChanged: Agent's latest update: Portal sign-in is complete. Staging candidate 31bd4c2 passed. The release cut for #412 failed. Please re-enable Wireless debugging on the Fold.\nBlocked: Blocked: Fold phone is missing from the Mac device list.",
+        "goal": null,
+        "assignment": null,
+        "whereItStands": "Portal sign-in is complete. Staging candidate 31bd4c2 passed. The release cut for #412 failed.",
+        "verified": "CI is green on PR #412.",
+        "blocked": "Blocked: Fold phone is missing from the Mac device list.",
+        "options": [
+          {
+            "label": "Got it",
+            "consequence": null
+          }
+        ],
+        "sources": [
+          {
+            "label": "PR #412",
+            "url": "https://github.com/acme/mobile/pull/412"
+          }
+        ],
+        "missing": [
+          "goal",
+          "assignment"
+        ]
+      },
+      "decisionView": {
+        "version": 1,
+        "goal": {
+          "title": "mobile · Durable queued messages and midstream interrupt",
+          "text": null,
+          "unknown": true
+        },
+        "status": {
+          "done": [
+            "CI is green on PR #412.",
+            "Portal sign-in is complete.",
+            "Staging candidate 31bd4c2 passed.",
+            "Please re-enable Wireless debugging on the Fold."
+          ],
+          "blocked": [
+            "Blocked: Fold phone is missing from the Mac device list.",
+            "The release cut for #412 failed."
+          ],
+          "unverified": [],
+          "prs": [
+            {
+              "ref": "acme/mobile#412",
+              "title": null,
+              "facts": [
+                "CI: success"
+              ]
+            }
+          ],
+          "unknown": false
+        },
+        "decision": {
+          "question": "Durable queued messages and midstream interrupt: finished",
+          "options": [
+            {
+              "value": "Got it",
+              "label": "Got it",
+              "consequence": null,
+              "adminBypass": false,
+              "recommended": false
+            }
+          ],
+          "unknown": false
+        },
+        "recommendation": {
+          "option": null,
+          "label": null,
+          "why": null,
+          "unknown": true
+        },
+        "unknowns": [
+          "Goal: not stated in the source",
+          "Unverified: the source does not say what is still unverified",
+          "Consequences: not stated for any option",
+          "Recommendation: none given"
+        ],
+        "evidence": [
+          {
+            "label": "PR #412",
+            "url": "https://github.com/acme/mobile/pull/412"
+          }
+        ]
+      },
+      "prRef": "acme/mobile#412",
+      "prUrl": "https://github.com/acme/mobile/pull/412",
+      "ciState": "SUCCESS",
+      "needsYou": false,
+      "primaryAction": {
+        "op": "open_chat",
+        "label": "View Chat",
+        "value": "open thread",
+        "destructive": false
+      },
+      "extraActions": [
+        {
+          "op": "archive_session",
+          "label": "Archive Chat…",
+          "value": "archive_session",
+          "destructive": true
+        }
+      ]
+    },
+    {
+      "id": "fq_06e5246141e04fe7",
+      "questionId": "fq_06e5246141e04fe7",
+      "headline": "Sweep g01: checkout: finished",
+      "summary": "PR #501: tests passed. Ready for review.",
+      "kind": "completed",
+      "recommendation": "Session finished — inspect the result or Dismiss.",
+      "brief": {
+        "context": "Sweep g01: checkout",
+        "currentState": "PR #501: tests passed. Ready for review. CI is green on PR #501.",
+        "whatChanged": "PR #501: tests passed. Ready for review. CI is green on PR #501.",
+        "decision": "Session finished. Tap View Chat to read the result or reply, or Dismiss to clear this notification.",
+        "details": "PR #501: tests passed. Ready for review.\n\nVerified: CI is green on PR #501.\nChanged: Agent's latest update: PR #501: tests passed. Ready for review.",
+        "goal": null,
+        "assignment": null,
+        "whereItStands": "PR #501: tests passed. Ready for review. CI is green on PR #501.",
+        "verified": "CI is green on PR #501.",
+        "blocked": null,
+        "options": [
+          {
+            "label": "Got it",
+            "consequence": null
+          }
+        ],
+        "sources": [
+          {
+            "label": "PR #501",
+            "url": "https://github.com/acme/mobile/pull/501"
+          }
+        ],
+        "missing": [
+          "goal",
+          "assignment",
+          "blocked"
+        ]
+      },
+      "decisionView": {
+        "version": 1,
+        "goal": {
+          "title": "mobile · Sweep g01: checkout",
+          "text": null,
+          "unknown": true
+        },
+        "status": {
+          "done": [
+            "CI is green on PR #501.",
+            "PR #501: tests passed."
+          ],
+          "blocked": [],
+          "unverified": [],
+          "prs": [
+            {
+              "ref": "acme/mobile#501",
+              "title": null,
+              "facts": [
+                "CI: success"
+              ]
+            }
+          ],
+          "unknown": false
+        },
+        "decision": {
+          "question": "Sweep g01: checkout: finished",
+          "options": [
+            {
+              "value": "Got it",
+              "label": "Got it",
+              "consequence": null,
+              "adminBypass": false,
+              "recommended": false
+            }
+          ],
+          "unknown": false
+        },
+        "recommendation": {
+          "option": null,
+          "label": null,
+          "why": null,
+          "unknown": true
+        },
+        "unknowns": [
+          "Goal: not stated in the source",
+          "Unverified: the source does not say what is still unverified",
+          "Consequences: not stated for any option",
+          "Recommendation: none given"
+        ],
+        "evidence": [
+          {
+            "label": "PR #501",
+            "url": "https://github.com/acme/mobile/pull/501"
+          }
+        ]
+      },
+      "prRef": "acme/mobile#501",
+      "prUrl": "https://github.com/acme/mobile/pull/501",
+      "ciState": "SUCCESS",
+      "needsYou": false,
+      "primaryAction": {
+        "op": "open_chat",
+        "label": "View Chat",
+        "value": "open thread",
+        "destructive": false
+      },
+      "extraActions": [
+        {
+          "op": "archive_session",
+          "label": "Archive Chat…",
+          "value": "archive_session",
+          "destructive": true
+        }
+      ]
+    },
+    {
+      "id": "fq_fdc5b1618e354f5a",
+      "questionId": "fq_fdc5b1618e354f5a",
+      "headline": "Sweep g02: search: finished",
+      "summary": "PR #502: failed the pagination test.",
+      "kind": "completed",
+      "recommendation": "Session finished — inspect the result or Dismiss.",
+      "brief": {
+        "context": "Sweep g02: search",
+        "currentState": "PR #502: failed the pagination test. CI is failing on PR #502.",
+        "whatChanged": "PR #502: failed the pagination test. CI is failing on PR #502.",
+        "decision": "Session finished. Tap View Chat to read the result or reply, or Dismiss to clear this notification.",
+        "details": "PR #502: failed the pagination test.\n\nVerified: CI is failing on PR #502.\nChanged: Agent's latest update: PR #502: failed the pagination test.",
+        "goal": null,
+        "assignment": null,
+        "whereItStands": "PR #502: failed the pagination test. CI is failing on PR #502.",
+        "verified": "CI is failing on PR #502.",
+        "blocked": null,
+        "options": [
+          {
+            "label": "Got it",
+            "consequence": null
+          }
+        ],
+        "sources": [
+          {
+            "label": "PR #502",
+            "url": "https://github.com/acme/mobile/pull/502"
+          }
+        ],
+        "missing": [
+          "goal",
+          "assignment",
+          "blocked"
+        ]
+      },
+      "decisionView": {
+        "version": 1,
+        "goal": {
+          "title": "mobile · Sweep g02: search",
+          "text": null,
+          "unknown": true
+        },
+        "status": {
+          "done": [],
+          "blocked": [
+            "CI is failing on PR #502.",
+            "PR #502: failed the pagination test."
+          ],
+          "unverified": [],
+          "prs": [
+            {
+              "ref": "acme/mobile#502",
+              "title": null,
+              "facts": [
+                "CI: failure"
+              ]
+            }
+          ],
+          "unknown": false
+        },
+        "decision": {
+          "question": "Sweep g02: search: finished",
+          "options": [
+            {
+              "value": "Got it",
+              "label": "Got it",
+              "consequence": null,
+              "adminBypass": false,
+              "recommended": false
+            }
+          ],
+          "unknown": false
+        },
+        "recommendation": {
+          "option": null,
+          "label": null,
+          "why": null,
+          "unknown": true
+        },
+        "unknowns": [
+          "Goal: not stated in the source",
+          "Done: nothing confirmed as done in the source",
+          "Unverified: the source does not say what is still unverified",
+          "Consequences: not stated for any option",
+          "Recommendation: none given"
+        ],
+        "evidence": [
+          {
+            "label": "PR #502",
+            "url": "https://github.com/acme/mobile/pull/502"
+          }
+        ]
+      },
+      "prRef": "acme/mobile#502",
+      "prUrl": "https://github.com/acme/mobile/pull/502",
+      "ciState": "FAILURE",
+      "needsYou": false,
+      "primaryAction": {
+        "op": "open_chat",
+        "label": "View Chat",
+        "value": "open thread",
+        "destructive": false
+      },
+      "extraActions": [
+        {
+          "op": "archive_session",
+          "label": "Archive Chat…",
+          "value": "archive_session",
+          "destructive": true
+        }
+      ]
+    },
+    {
+      "id": "fq_4f5a3472512447f7",
+      "questionId": "fq_4f5a3472512447f7",
+      "headline": "Checkout receipt: finished",
+      "summary": "Shipped the checkout receipt fix in PR #504. All tests passed.",
+      "kind": "completed",
+      "recommendation": "Session finished — inspect the result or Dismiss.",
+      "brief": {
+        "context": "Checkout receipt",
+        "currentState": "Shipped the checkout receipt fix in PR #504. All tests passed.",
+        "whatChanged": "Shipped the checkout receipt fix in PR #504. All tests passed.",
+        "decision": "Session finished. Tap View Chat to read the result or reply, or Dismiss to clear this notification.",
+        "details": "Shipped the checkout receipt fix in PR #504. All tests passed.\n\nChanged: Agent's latest update: Shipped the checkout receipt fix in PR #504. All tests passed.",
+        "goal": null,
+        "assignment": null,
+        "whereItStands": "Shipped the checkout receipt fix in PR #504. All tests passed.",
+        "verified": null,
+        "blocked": null,
+        "options": [
+          {
+            "label": "Got it",
+            "consequence": null
+          }
+        ],
+        "sources": [
+          {
+            "label": "PR #504",
+            "url": "https://github.com/acme/mobile/pull/504"
+          }
+        ],
+        "missing": [
+          "goal",
+          "assignment",
+          "blocked"
+        ]
+      },
+      "decisionView": {
+        "version": 1,
+        "goal": {
+          "title": "Checkout receipt",
+          "text": null,
+          "unknown": true
+        },
+        "status": {
+          "done": [
+            "Shipped the checkout receipt fix in PR #504.",
+            "All tests passed."
+          ],
+          "blocked": [],
+          "unverified": [],
+          "prs": [],
+          "unknown": false
+        },
+        "decision": {
+          "question": "Checkout receipt: finished",
+          "options": [
+            {
+              "value": "Got it",
+              "label": "Got it",
+              "consequence": null,
+              "adminBypass": false,
+              "recommended": false
+            }
+          ],
+          "unknown": false
+        },
+        "recommendation": {
+          "option": null,
+          "label": null,
+          "why": null,
+          "unknown": true
+        },
+        "unknowns": [
+          "Goal: not stated in the source",
+          "Unverified: the source does not say what is still unverified",
+          "Consequences: not stated for any option",
+          "Recommendation: none given"
+        ],
+        "evidence": [
+          {
+            "label": "PR #504",
+            "url": "https://github.com/acme/mobile/pull/504"
+          }
+        ]
+      },
+      "prRef": null,
+      "prUrl": null,
+      "ciState": null,
+      "needsYou": false,
+      "primaryAction": {
+        "op": "open_chat",
+        "label": "View Chat",
+        "value": "open thread",
+        "destructive": false
+      },
+      "extraActions": [
+        {
+          "op": "archive_session",
+          "label": "Archive Chat…",
+          "value": "archive_session",
+          "destructive": true
+        }
+      ]
+    }
+  ]
+}
