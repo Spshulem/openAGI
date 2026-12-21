@@ -123,11 +123,11 @@ struct SupervisorGlanceView: View {
     }
 
     private func updated(_ glance: SupervisorGlance) -> some View {
+        // One Text: a relative date alone in an HStack takes all the spare
+        // width and pushes "ago" to the far edge.
         HStack(spacing: 3) {
             if stale { Image(systemName: "clock") }
-            Text("Updated")
-            Text(glance.observedAt, style: .relative)
-            Text("ago")
+            Text("Updated \(Text(glance.observedAt, style: .relative)) ago").lineLimit(1)
         }
         .font(.caption2).foregroundStyle(.secondary)
     }
