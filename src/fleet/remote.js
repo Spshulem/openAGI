@@ -421,6 +421,10 @@ export class RemoteFleetSupervisor {
     this.answerNotes = new Map();
     this._lastStateSyncAt = 0;
     this._hierarchyCache = new Map();
+    this._portfolioCache = new Map();
+    this._portfolioInFlight = new Map();
+    this._orgCache = null;
+    this._orgInFlight = null;
     this._requestsCache = new Map();
     this._requestsInFlight = new Map();
     this._prAuditCache = new Map();
@@ -975,6 +979,8 @@ export class RemoteFleetSupervisor {
   }
   async tick() {
     this._hierarchyCache.clear();
+    this._portfolioCache.clear();
+    this._orgCache = null;
     this._lbCache = null;
     await this.request('POST', '/fleet/api/scan');
     return this.state.snapshot;
@@ -1489,7 +1495,53 @@ export class RemoteFleetSupervisor {
     }
     return fetchFresh();
   }
-  async getPortfolio(input = {}) { return this.request('GET', '/fleet/api/portfolio', input); }
+  async getPortfolio(input = {}) {
+    const cacheKey = JSON.stringify({
+      project: typeof input?.project === 'string' && input.project.trim() ? input.project.trim() : null,
+      limit: input?.limit ?? 60
+    });
+    const now = Date.now();
+    const cached = this._portfolioCache.get(cacheKey);
+    const age = cached ? (now - cached.at) : Infinity;
+    const fetchFresh = () => {
+      const existing = this._portfolioInFlight.get(cacheKey);
+      if (existing) return existing;
+      const promise = this.request('GET', '/fleet/api/portfolio', input)
+        .then((body) => {
+          if (body && typeof body === 'object') {
+            this._portfolioCache.set(cacheKey, { at: Date.now(), body });
+            while (this._portfolioCache.size > 12) {
+              const oldest = this._portfolioCache.keys().next().value;
+              if (oldest === undefined) break;
+              this._portfolioCache.delete(oldest);
+            }
+          }
+          return body;
+        })
+        .catch((err) => {
+          const fallback = this._portfolioCache.get(cacheKey);
+          if (fallback && (Date.now() - fallback.at) < 15 * 60_000) {
+            return fallback.body;
+          }
+          throw err;
+        })
+        .finally(() => {
+          if (this._portfolioInFlight.get(cacheKey) === promise) {
+            this._portfolioInFlight.delete(cacheKey);
+          }
+        });
+      this._portfolioInFlight.set(cacheKey, promise);
+      return promise;
+    };
+    if (cached && age < 15_000) {
+      return cached.body;
+    }
+    if (cached && age < 60_000) {
+      fetchFresh().catch(() => {});
+      return cached.body;
+    }
+    return fetchFresh();
+  }
   async getRequestsFast(input = {}) {
     const cacheKey = JSON.stringify({
       status: typeof input?.status === 'string' ? input.status.trim().toLowerCase() : null,
@@ -1547,29 +1599,73 @@ export class RemoteFleetSupervisor {
     return out;
   }
   async getSupervisorWork(input = {}) { return this.request('GET', '/fleet/api/ask-supervisor', input); }
-  async getOrganization() { return (await this.request('GET', '/fleet/api/projects')).organization; }
+  async getOrganization() {
+    const now = Date.now();
+    const cached = this._orgCache;
+    const age = cached ? (now - cached.at) : Infinity;
+    const fetchFresh = () => {
+      if (this._orgInFlight) return this._orgInFlight;
+      const promise = this.request('GET', '/fleet/api/projects')
+        .then((body) => {
+          const org = body?.organization ?? null;
+          if (org && typeof org === 'object') {
+            this._orgCache = { at: Date.now(), org };
+          }
+          return org;
+        })
+        .catch((err) => {
+          if (this._orgCache && (Date.now() - this._orgCache.at) < 15 * 60_000) {
+            return this._orgCache.org;
+          }
+          throw err;
+        })
+        .finally(() => {
+          if (this._orgInFlight === promise) {
+            this._orgInFlight = null;
+          }
+        });
+      this._orgInFlight = promise;
+      return promise;
+    };
+    if (cached && age < 30_000) {
+      return cached.org;
+    }
+    if (cached && age < 120_000) {
+      fetchFresh().catch(() => {});
+      return cached.org;
+    }
+    return fetchFresh();
+  }
   async upsertProject(input = {}) {
     const out = await this.request('POST', '/fleet/api/projects', input);
     if (out?.organization) this.state.organization = out.organization;
     this._hierarchyCache.clear();
+    this._portfolioCache.clear();
+    this._orgCache = null;
     return { project: out?.project ?? null, organization: out?.organization ?? this.state.organization ?? null };
   }
   async upsertProjects(projects = []) {
     const out = await this.request('POST', '/fleet/api/projects', { projects });
     if (out?.organization) this.state.organization = out.organization;
     this._hierarchyCache.clear();
+    this._portfolioCache.clear();
+    this._orgCache = null;
     return { projects: Array.isArray(out?.projects) ? out.projects : [], organization: out?.organization ?? this.state.organization ?? null };
   }
   async deleteProject(projectId) {
     const out = await this.request('DELETE', `/fleet/api/projects/${encodeURIComponent(projectId)}`);
     if (out?.organization) this.state.organization = out.organization;
     this._hierarchyCache.clear();
+    this._portfolioCache.clear();
+    this._orgCache = null;
     return { deleted: Boolean(out?.deleted), organization: out?.organization ?? this.state.organization ?? null };
   }
   async organizeThread(threadKey, input = {}) {
     const out = await this.request('POST', `/fleet/api/threads/${encodeURIComponent(threadKey)}/organize`, input);
     if (out?.organization) this.state.organization = out.organization;
     this._hierarchyCache.clear();
+    this._portfolioCache.clear();
+    this._orgCache = null;
     return { assignment: out?.assignment ?? null, organization: out?.organization ?? this.state.organization ?? null };
   }
   async paseoSessionSettings(threadKey) {
