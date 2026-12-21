@@ -336,9 +336,12 @@ struct DecisionRecommendedTag: View {
     var onFilled = false
 
     var body: some View {
-        Label("Recommended", systemImage: "star.fill")
-            .font(.caption.weight(.semibold))
-            .foregroundStyle(onFilled ? Color.white : Theme.live)
+        HStack(alignment: .firstTextBaseline, spacing: 4) {
+            Image(systemName: "star.fill").accessibilityHidden(true)
+            Text("Recommended").fixedSize(horizontal: false, vertical: true)
+        }
+        .font(.caption.weight(.semibold))
+        .foregroundStyle(onFilled ? Color.white : Theme.live)
     }
 }
 
@@ -706,7 +709,7 @@ private struct DecisionRecommendationBody: View {
             let recommendedChoice = choices.first(where: \.recommended)
             VStack(alignment: .leading, spacing: 3) {
                 if let label {
-                    HStack(alignment: .firstTextBaseline, spacing: 6) {
+                    VStack(alignment: .leading, spacing: 3) {
                         Text(label)
                             .font(compact ? .caption.weight(.semibold) : .subheadline.weight(.semibold))
                             .foregroundStyle(Theme.ink)

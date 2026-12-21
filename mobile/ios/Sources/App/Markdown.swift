@@ -45,7 +45,7 @@ public enum MarkdownParser {
     // and fenced code blocks.
     public static func parse(_ text: String) -> [MarkdownBlock] {
         var blocks: [MarkdownBlock] = []
-        let lines = text.components(separatedBy: "\n")
+        let lines = SupervisorLink.verificationMarkdown(text).components(separatedBy: "\n")
         var paragraphLines: [String] = []
         var bulletItems: [MarkdownListItem] = []
         var orderedItems: [String] = []

@@ -90,6 +90,31 @@ final class NeedsYouReviewTests: XCTestCase {
         tapButton(app, "supervisor-channel-needs-you")
     }
 
+    func testInboxPrimaryHasItsOwnRowAndDeckOpensDecision() {
+        let app = launch()
+        tab(app, "Inbox")
+        let primary = element(app, "inbox-primary-ny-deploy")
+        XCTAssertTrue(primary.waitForExistence(timeout: 10))
+        let chat = element(app, "inbox-open-chat-ny-deploy")
+        XCTAssertTrue(chat.exists)
+        XCTAssertGreaterThanOrEqual(primary.frame.height, 44)
+        XCTAssertGreaterThan(primary.frame.width, primary.frame.height * 2)
+        XCTAssertLessThanOrEqual(primary.frame.maxY, chat.frame.minY)
+        capture("owner-inbox-long-action", app: app)
+
+        tab(app, "Chat")
+        openSupervisorConversation(app)
+        let preview = app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH %@", "supervisor-question-context-")).firstMatch
+        XCTAssertTrue(preview.waitForExistence(timeout: 10))
+        capture("owner-deck", app: app)
+        preview.tap()
+        XCTAssertTrue(element(app, "needs-you-detail").waitForExistence(timeout: 5))
+        capture("owner-decision", app: app)
+        let openChat = element(app, "needs-you-open-agent-chat")
+        scrollUntilHittable(openChat, in: app)
+        XCTAssertTrue(openChat.isHittable)
+    }
+
     func testNeedsYouListWithLongNoisyData() {
         for (suffix, arguments) in [("dark", ["--ui-dark"]), ("light", [])] {
             let app = launch(arguments)

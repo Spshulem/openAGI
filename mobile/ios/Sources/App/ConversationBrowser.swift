@@ -34,8 +34,7 @@ struct ConversationBrowser: View {
     }
 
     private var fleetCards: [SupervisorCard] {
-        guard let state = model.latestFleetState else { return [] }
-        return SupervisorFormat.resolvedCards(state)
+        model.ownerDecisions
     }
 
     private var fleetThreads: [FleetThread] {

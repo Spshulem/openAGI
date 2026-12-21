@@ -569,7 +569,7 @@ enum UITestNeedsYouFixture {
    ],
    "primaryAction": {
     "op": "answer",
-    "label": "Merge & deploy",
+    "label": "Approve PR #412 and deploy the redesigned checkout to production",
     "value": "Merge & deploy"
    },
    "secondaryAction": {

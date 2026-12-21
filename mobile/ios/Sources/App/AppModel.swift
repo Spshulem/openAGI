@@ -329,12 +329,18 @@ final class AppModel {
         }
     }
 
-    var fleetNeedsYouCount: Int {
-        guard !isOnPhone, let fleet = latestFleetState else { return 0 }
-        return actionableFleetCards(from: fleet).count
+    var ownerDecisions: [SupervisorCard] {
+        guard let fleet = latestFleetState else { return [] }
+        return actionableFleetCards(from: fleet)
     }
 
-    var inboxBadgeCount: Int { pendingActionsCount + clarificationsCount + fleetNeedsYouCount }
+    var fleetNeedsYouCount: Int { ownerDecisions.count }
+
+    // Supervisor decisions own the badge once a fleet snapshot is available.
+    // Standalone inboxes still count local approvals and clarifications.
+    var inboxBadgeCount: Int {
+        latestFleetState == nil || isOnPhone ? pendingActionsCount + clarificationsCount : fleetNeedsYouCount
+    }
 
     init(credentials: Credentials, client: DaemonClient? = nil,
          store: SnapshotStore = SnapshotStore(), queue: OutboundQueue = OutboundQueue(),

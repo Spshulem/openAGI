@@ -14,7 +14,7 @@ struct InboxView: View {
     @Environment(\.themeSurfaceSchema) private var surfaceSchema
     @Environment(\.themeAccentPalette) private var accentPalette
 
-    @State private var fleetCards: [SupervisorCard] = []
+
     @State private var busyActionIDs: Set<String> = []
     @State private var actionBanner: String?
     @State private var selectedFilter: InboxFilterTab = .all
@@ -35,13 +35,12 @@ struct InboxView: View {
     private var hasLoaded: Bool { model.workspace.pendingActions != nil && model.workspace.clarifications != nil }
     private var isUITesting: Bool { ProcessInfo.processInfo.arguments.contains("--ui-testing") }
 
-    private var totalNeedsYouCount: Int {
+    private var totalInboxCount: Int {
         visibleFleetCards.count + pendingActions.count + clarifications.count
     }
 
     private var visibleFleetCards: [SupervisorCard] {
-        var seen = Set<String>()
-        return fleetCards.filter { !$0.id.isEmpty && seen.insert($0.id).inserted }
+        model.isOnPhone ? [] : model.ownerDecisions
     }
 
     private var showDecisions: Bool {
@@ -58,8 +57,8 @@ struct InboxView: View {
 
     private func count(for filter: InboxFilterTab) -> Int {
         switch filter {
-        case .all: return totalNeedsYouCount
-        case .decisions: return fleetCards.count
+        case .all: return totalInboxCount
+        case .decisions: return visibleFleetCards.count
         case .approvals: return pendingActions.count
         case .questions: return clarifications.count
         }
@@ -72,7 +71,7 @@ struct InboxView: View {
             List {
                 if !model.isSynced { Section { AgentConnectionRow() } }
 
-                if !isUITesting && (totalNeedsYouCount > 0 || !visibleFleetCards.isEmpty) {
+                if !isUITesting && (totalInboxCount > 0 || !visibleFleetCards.isEmpty) {
                     Section {
                         filterChipsBar
                             .listRowInsets(EdgeInsets(top: 4, leading: Theme.gutter, bottom: 4, trailing: Theme.gutter))
@@ -174,7 +173,7 @@ struct InboxView: View {
                     }
                 }
             }
-            .navigationTitle(totalNeedsYouCount > 0 && !isUITesting ? "Needs You (\(totalNeedsYouCount))" : (isUITesting ? "Inbox" : "Needs You"))
+            .navigationTitle(isUITesting ? "Inbox" : "Needs You (\(model.inboxBadgeCount))")
             .toolbar {
                 WorkspaceChatToolbar()
                 ToolbarItem(placement: .topBarTrailing) {
@@ -188,11 +187,6 @@ struct InboxView: View {
                     .environment(model)
             }
             .refreshable { await load(force: true) }
-            .onAppear {
-                if !model.isOnPhone && !isUITesting, let cached = model.latestFleetState {
-                    fleetCards = model.actionableFleetCards(from: cached)
-                }
-            }
             .task(id: "\(model.inboxGeneration)-\(model.fleetGeneration)") { await load() }
         }
     }
@@ -335,7 +329,7 @@ struct InboxView: View {
             .buttonStyle(.borderless)
             .accessibilityIdentifier("inbox-fleet-\(card.id)")
 
-            HStack(spacing: 8) {
+            VStack(alignment: .leading, spacing: 8) {
                 if let primary = quickPrimaryAction(for: card) {
                     Button {
                         if primary.isDirectAct {
@@ -345,13 +339,18 @@ struct InboxView: View {
                         }
                     } label: {
                         Label(primary.label, systemImage: primary.symbol)
-                            .font(.caption.weight(.semibold))
+                            .font(.subheadline.weight(.semibold))
+                            .lineLimit(nil)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .multilineTextAlignment(.leading)
                             .foregroundStyle(accentPalette.onAccentColor)
                             .padding(.horizontal, 12)
                             .padding(.vertical, 6)
-                            .background(accentPalette.color, in: Capsule())
+                            .frame(maxWidth: .infinity, minHeight: 44)
+                            .background(accentPalette.color, in: RoundedRectangle(cornerRadius: 16))
                     }
                     .buttonStyle(.borderless)
+                    .accessibilityIdentifier("inbox-primary-\(card.id)")
                     .disabled(busy)
                 } else {
                     Button {
@@ -369,13 +368,30 @@ struct InboxView: View {
                     .disabled(busy)
                 }
 
-                if let threadKey = card.threadKey ?? card.threadKeys.first, !threadKey.isEmpty {
+                FlowLayout(spacing: 8) {
+                    if let threadKey = card.threadKey ?? card.threadKeys.first, !threadKey.isEmpty {
+                        Button {
+                            openAgentChat(for: threadKey)
+                        } label: {
+                            Label("Open Chat", systemImage: "bubble.left.and.text.bubble.right")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(Theme.ink)
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 6)
+                                .background(Theme.surfaceFill, in: Capsule())
+                                .overlay(Capsule().strokeBorder(Theme.edge, lineWidth: Theme.hairlineWidth))
+                        }
+                        .buttonStyle(.borderless)
+                        .disabled(busy)
+                        .accessibilityIdentifier("inbox-open-chat-\(card.id)")
+                    }
+
                     Button {
-                        openAgentChat(for: threadKey)
+                        Task { await dismissFleetCard(card) }
                     } label: {
-                        Label("Open Chat", systemImage: "bubble.left.and.text.bubble.right")
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(Theme.ink)
+                        Text("Dismiss")
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(Theme.muted)
                             .padding(.horizontal, 10)
                             .padding(.vertical, 6)
                             .background(Theme.surfaceFill, in: Capsule())
@@ -383,24 +399,7 @@ struct InboxView: View {
                     }
                     .buttonStyle(.borderless)
                     .disabled(busy)
-                    .accessibilityIdentifier("inbox-open-chat-\(card.id)")
                 }
-
-                Button {
-                    Task { await dismissFleetCard(card) }
-                } label: {
-                    Text("Dismiss")
-                        .font(.caption.weight(.medium))
-                        .foregroundStyle(Theme.muted)
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 6)
-                        .background(Theme.surfaceFill, in: Capsule())
-                        .overlay(Capsule().strokeBorder(Theme.edge, lineWidth: Theme.hairlineWidth))
-                }
-                .buttonStyle(.borderless)
-                .disabled(busy)
-
-                Spacer(minLength: 0)
             }
         }
         .padding(.vertical, 2)
@@ -466,8 +465,8 @@ struct InboxView: View {
     private func inboxRow(title: String, secondary: String, busy: Bool = false) -> some View {
         HStack(spacing: 8) {
             VStack(alignment: .leading, spacing: 4) {
-                Text(title).foregroundStyle(.primary).lineLimit(2)
-                Text(secondary).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                Text(title).foregroundStyle(.primary).fixedSize(horizontal: false, vertical: true)
+                Text(secondary).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             }
             if busy {
                 Spacer(minLength: 4)
@@ -506,7 +505,6 @@ struct InboxView: View {
         busyActionIDs.insert(card.id)
         defer { busyActionIDs.remove(card.id) }
         let rollback = model.markCardActedOptimistically(cardID: card.id, questionID: card.questionId)
-        fleetCards.removeAll { $0.id == card.id }
         do {
             let result = try await model.client.fleetActCard(
                 id: card.id,
@@ -521,8 +519,7 @@ struct InboxView: View {
                 model.rollbackCardActed(rollback)
             }
             if let fresh = result.state {
-                let filtered = model.acceptFleetState(fresh)
-                fleetCards = model.actionableFleetCards(from: filtered)
+                model.acceptFleetState(fresh)
             } else {
                 await load(force: true)
             }
@@ -532,10 +529,7 @@ struct InboxView: View {
                 model.rollbackCardActed(rollback)
             }
             if let fresh = refusal.state {
-                let filtered = model.acceptFleetState(fresh)
-                fleetCards = model.actionableFleetCards(from: filtered)
-            } else if let cached = model.latestFleetState {
-                fleetCards = model.actionableFleetCards(from: cached)
+                model.acceptFleetState(fresh)
             }
             actionBanner = SupervisorFormat.refusalNote(refusal, op: action.op).text
         } catch {
@@ -549,8 +543,7 @@ struct InboxView: View {
                 if let res = fallbackRes {
                     actionBanner = SupervisorFormat.deliveryNote(res.delivery, fallback: "Sent to the agent.").text
                     if let fresh = res.state {
-                        let filtered = model.acceptFleetState(fresh)
-                        fleetCards = model.actionableFleetCards(from: filtered)
+                        model.acceptFleetState(fresh)
                     } else {
                         await load(force: true)
                     }
@@ -563,9 +556,6 @@ struct InboxView: View {
                 return
             }
             model.rollbackCardActed(rollback)
-            if let cached = model.latestFleetState {
-                fleetCards = model.actionableFleetCards(from: cached)
-            }
             actionBanner = "Couldn't send that decision right now."
         }
     }
@@ -575,13 +565,11 @@ struct InboxView: View {
         busyActionIDs.insert(card.id)
         defer { busyActionIDs.remove(card.id) }
         let rollback = model.markCardActedOptimistically(cardID: card.id, questionID: card.questionId)
-        fleetCards.removeAll { $0.id == card.id }
         do {
             let res = try await model.client.fleetActCard(id: card.id, op: "dismiss", value: "dismiss")
             actionBanner = "Dismissed: \(card.decisionHeadline ?? card.headline)"
             if let fresh = res.state {
-                let filtered = model.acceptFleetState(fresh)
-                fleetCards = model.actionableFleetCards(from: filtered)
+                model.acceptFleetState(fresh)
             } else {
                 await load(force: true)
             }
@@ -610,15 +598,10 @@ struct InboxView: View {
 
     private func load(force: Bool = false) async {
         await model.refreshInbox(force: force)
-        if !model.isOnPhone && !isUITesting {
+        if !model.isOnPhone && (!isUITesting || ProcessInfo.processInfo.arguments.contains("--ui-needs-you-fixture")) {
             if let fleet = try? await model.client.fleetState() {
-                let filtered = model.acceptFleetState(fleet)
-                fleetCards = model.actionableFleetCards(from: filtered)
-            } else if let cached = model.latestFleetState {
-                fleetCards = model.actionableFleetCards(from: cached)
+                model.acceptFleetState(fleet)
             }
-        } else {
-            fleetCards = []
         }
     }
 }

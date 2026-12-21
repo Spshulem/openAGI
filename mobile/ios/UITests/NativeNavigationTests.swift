@@ -273,7 +273,7 @@ final class NativeNavigationTests: XCTestCase {
         XCTAssertFalse(app.buttons["yes"].exists, "Read the full context before a thread decision")
         XCTAssertFalse(app.buttons["no"].exists)
         XCTAssertFalse(app.buttons["open thread"].exists, "Opening a thread must be navigation")
-        tap(app, "supervisor-question-context-context-fixture")
+        tap(app, "supervisor-card-review-question:context-fixture")
         XCTAssertTrue(app.navigationBars["Thread"].waitForExistence(timeout: 10))
         // Duo can stall resolving descendants of an Any-typed List query.
         // Query the native labels directly after verifying the sheet title.
