@@ -805,7 +805,7 @@ test("fleet_act_card pins the concrete resolved operation in queued approval arg
 });
 
 test("ordinary merge never bypasses REVIEW_REQUIRED; merge_and_deploy and inline Paseo choice cards", async () => {
-  // 1. REVIEW_REQUIRED + green checks: ordinary merge halts and offers Admin Merge; it never runs gh pr merge or --admin
+  // 1. REVIEW_REQUIRED + green checks but a partial SHA: ordinary merge halts; it never runs gh pr merge or --admin
   const calls = [];
   const runReviewProtected = async (cmd, args) => {
     calls.push([cmd, ...args]);
@@ -848,9 +848,9 @@ test("ordinary merge never bypasses REVIEW_REQUIRED; merge_and_deploy and inline
   });
   assert.equal(halted.status, "halted");
   assert.equal(halted.reason, "review_required");
-  assert.equal(halted.adminMergeOffered, true);
-  assert.match(halted.detail, /Admin Merge/);
-  assert.equal(calls.length, 1, "only the live read; no merge attempt");
+  assert.equal(halted.adminMergeOffered, false, "a partial head cannot prove waiver eligibility");
+  assert.match(halted.detail, /head commit/);
+  assert.equal(calls.length, 2, "live read and read-only waiver check; no merge attempt");
 
   // A legacy ownerConfirmed flag changes nothing: still no merge, no --admin.
   const legacyFlag = await executeSafePrMerge({

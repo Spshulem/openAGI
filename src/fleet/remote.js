@@ -2028,9 +2028,9 @@ export class RemoteFleetSupervisor {
   }
   // The owner's Admin Merge runs on the fleet computer, where its consent
   // lives. Only the main's owner route calls these.
-  async previewAdminMerge(cardId, { initiator = null } = {}) {
+  async previewAdminMerge(cardId, { initiator = null, inspect = false } = {}) {
     if (initiator !== 'owner') return { ok: false, kind: 'admin_merge', status: 'owner_required', detail: 'Admin Merge only runs from the owner\'s own Admin Merge control.' };
-    return this.adminMergeRequest(cardId, { preview: true });
+    return this.adminMergeRequest(cardId, { preview: true, ...(inspect ? { inspect: true } : {}) });
   }
   async adminMergeCard(cardId, { initiator = null, consent = null } = {}) {
     if (initiator !== 'owner') return { ok: false, kind: 'admin_merge', status: 'owner_required', detail: 'Admin Merge only runs from the owner\'s own Admin Merge control.' };

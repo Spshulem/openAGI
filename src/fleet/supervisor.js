@@ -37,7 +37,7 @@ import { FleetStore, answerActorForInitiator, clearedShown, formatSnoozeEnd, isQ
 import { SuggestionManager, createDiagnoseModels, diagnoseDue, runDiagnosis } from "./suggestions.js";
 import { localDay } from "./diagnose.js";
 import { buildCatchUpSummary, summaryCards, buildOwnerDecision, buildSupervisorDeck, computeBlockingImpact, deriveActorLabel, deriveBoardLabels, deriveCardProject, deriveSubchannel, extractExplicitQuestionPrRef, extractExplicitQuestionPrRefs, hasConflictingNamedRepoPr, isReviewerWork, needsOwnerDecision, noticeHoldScope, ownerInterruptionTier, prOnlyInRecoveryContext, resolveCanonicalCardProject } from "./cards.js";
-import { ADMIN_MERGE_WAIVER, executeAdminMerge, executeSafePrMerge, preflightAdminMerge } from "./intent-resolver.js";
+import { ADMIN_MERGE_WAIVER, executeAdminMerge, executeOrdinaryCardMerge, executeSafePrMerge, preflightAdminMerge } from "./intent-resolver.js";
 import { MergeAttempts, mergeAttemptKey } from "./merge-attempts.js";
 import { HANDOFF_RETRY_MS, HandoffQueue, handoffStaleReason } from "./handoff-queue.js";
 import { HandoffWatchStore, evaluateHandoffWatch, formatCharterHeaderForWorker } from "./handoff-watch.js";
@@ -14162,7 +14162,7 @@ Command preview: ${card.command ?? "(not supplied)"}`,
       if (mergeAttemptKey(card?.prRef ?? question.prRef) !== key) return false;
       const op = String(card?.primaryAction?.op ?? "");
       if (question.kind === "ready" || question.mergeAsk === true || card?.kind === "merge_ready"
-        || card?.adminMergeEligible === true || ["merge", "ship", "merge_and_deploy"].includes(op)) {
+        || card?.adminMergeCandidate === true || ["merge", "ship", "merge_and_deploy"].includes(op)) {
         return true;
       }
       if (question.meta?.ownerGate === "pr_merge") return true;
@@ -14304,11 +14304,11 @@ Command preview: ${card.command ?? "(not supplied)"}`,
     }
   }
 
-  async previewAdminMerge(cardId, { initiator = null } = {}) {
+  async previewAdminMerge(cardId, { initiator = null, inspect = false } = {}) {
     if (initiator !== "owner") return { ok: false, kind: "admin_merge", status: "owner_required", detail: ADMIN_MERGE_OWNER_ONLY };
     const target = this.adminMergeTarget(cardId);
     if (!target) {
-      this.noteClosedCardClick(cardId, "pr-admin-merge-preview");
+      if (!inspect) this.noteClosedCardClick(cardId, "pr-admin-merge-preview");
       return null;
     }
     if (!target.prRef) return { ok: false, kind: "admin_merge", status: "halted", reason: "no_pr", detail: "This card is not about a pull request." };
@@ -14327,6 +14327,24 @@ Command preview: ${card.command ?? "(not supplied)"}`,
       run: this.deps.run ?? runCommand,
       throttle: this.githubThrottle
     }));
+    // Concurrent cards for one PR share the GitHub read, not their pins.
+    const observed = preflight.plan?.headSha ?? preflight.ordinary?.headSha;
+    const pin = String(target.expectedHeadSha ?? "").toLowerCase();
+    if (observed && pin && (pin.length < 7 || !observed.startsWith(pin))) {
+      return { ok: false, status: "halted", reason: "head_changed", prRef: target.prRef,
+        detail: "This PR has new commits. Review the updated changes before merging." };
+    }
+    // Rendering a card must not mint consent, log a failed click or
+    // replace an earlier merge result. A stale preview gets the same target.
+    if (preflight.ordinary) {
+      return { ok: false, adminMergeEligible: false, kind: "merge", status: "ordinary_ready", reason: preflight.reason,
+        prRef: target.prRef, ordinary: preflight.ordinary, detail: preflight.detail };
+    }
+    if (inspect) {
+      if (!preflight.ok) return preflight;
+      return { ok: true, status: "review_required", prRef: target.prRef, headSha: preflight.plan.headSha,
+        adminMergeEligible: target.card?.adminMergeCandidate === true };
+    }
     if (!preflight.ok) {
       // Refused before anything could merge: the reason stays on every card
       // for this PR and in the action log (once, not per joined click).
@@ -14398,7 +14416,8 @@ Command preview: ${card.command ?? "(not supplied)"}`,
       return { ok: false, kind: "admin_merge", status: "consent_required", detail: `That Admin Merge confirmation expired or was already used. Preview Admin Merge again and confirm.${lastLine}`, ...(last ? { mergeAttempt: last } : {}) };
     }
     const headSha = String(consent.headSha ?? "").trim().toLowerCase();
-    if (issued.questionId !== target.question.id || consent.action !== issued.action
+    if (issued.questionId !== target.question.id || mergeAttemptKey(issued.prRef) !== mergeAttemptKey(target.prRef)
+        || consent.action !== issued.action
         || consent.repo !== issued.repo || consent.number !== issued.number || headSha !== issued.headSha
         || consent.baseRef !== issued.baseRef) {
       return { ok: false, kind: "admin_merge", status: "consent_mismatch", detail: `The confirmation does not match the Admin Merge you previewed (${issued.prRef} at ${issued.headSha.slice(0, 7)} into ${issued.baseRef}). Nothing was merged.` };
@@ -14434,14 +14453,21 @@ Command preview: ${card.command ?? "(not supplied)"}`,
         throttle: this.githubThrottle
       });
       const merged = outcome.status === "merged" || outcome.status === "already_merged";
+      const waivedReview = outcome.adminOverride === true;
       if (merged) this.recordPrOutcome(issued.prRef, this.mergeOutcomeRecord(outcome, issued.headSha), { via: "live-action" });
+      const ordinary = outcome.adminOverride === false;
+      if (ordinary && attempt) attempt.kind = "merge";
       this.store.updateAction(intent.id, {
+        // Keep the original consent, but do not teach the preference miner
+        // that an ordinary merge used an admin waiver.
+        ...(ordinary ? { kind: "pr-merge", playbook: "owner-merge" } : {}),
         status: merged ? "done" : "blocked",
         reason: outcome.detail,
         ...(outcome.retryAt ? { retryAt: outcome.retryAt } : {}),
         clicks: attempt?.clicks ?? 1,
         adminMerge: {
           ...intent.adminMerge,
+          waived: outcome.waived ?? [],
           result: outcome.status,
           resultReason: outcome.reason ?? null,
           githubLogin: outcome.githubLogin ?? null,
@@ -14450,21 +14476,21 @@ Command preview: ${card.command ?? "(not supplied)"}`,
       });
       let cleared = [];
       if (merged) {
-        this.store.resolveQuestion(target.question.id, outcome.status === "merged" ? `admin merged ${issued.prRef}` : `merged ${issued.prRef}`, PR_CLOSED);
+        this.store.resolveQuestion(target.question.id, waivedReview ? `admin merged ${issued.prRef}` : `merged ${issued.prRef}`, PR_CLOSED);
         this.resolveOutreach(target.question, "merged", "acted");
-        cleared = this.clearMergedPrCards(issued.prRef, { exceptId: target.question.id, via: "admin merge" });
-        this.store.savePreferences(recordPreferenceSignal(this.store.preferences(), {
+        cleared = this.clearMergedPrCards(issued.prRef, { exceptId: target.question.id, via: waivedReview ? "admin merge" : "merge" });
+        if (waivedReview) this.store.savePreferences(recordPreferenceSignal(this.store.preferences(), {
           type: "admin_merge",
           question: target.question,
           prRef: issued.prRef,
           now: this.now()
         }));
-        this.emitFleet("pr-admin-merged");
+        this.emitFleet(waivedReview ? "pr-admin-merged" : "pr-merged");
       } else {
         this.emitFleet("pr-admin-merge-halted");
       }
       const { plan: _plan, ...rest } = outcome;
-      return { kind: "admin_merge", ...rest, auditId: intent.id, ...(cleared.length ? { clearedCards: cleared } : {}) };
+      return { kind: outcome.adminOverride === false ? "merge" : "admin_merge", ...rest, auditId: intent.id, ...(cleared.length ? { clearedCards: cleared } : {}) };
     });
     if (joined) return this.joinedMergeResult("admin_merge", attempt, result);
     return { ...result, ...(attempt ? { mergeAttempt: this.mergeAttempts.view(issued.prRef) } : {}) };
@@ -14507,7 +14533,7 @@ Command preview: ${card.command ?? "(not supplied)"}`,
     return { ...result, ...(delivery ? { delivery } : {}), ...(outcome ? { outcome } : {}) };
   }
 
-  async _actCard(cardId, { op = "primary", value = null, confirmed = false, clarification = null, instructions = null, images = null, deadlineAt = null, items = null, skip = null, actor = null, actorVia = null, answerActor = null } = {}) {
+  async _actCard(cardId, { expected = null, op = "primary", value = null, confirmed = false, clarification = null, instructions = null, images = null, deadlineAt = null, items = null, skip = null, actor = null, actorVia = null, answerActor = null } = {}) {
     const id = String(cardId ?? "").trim();
     if (!id) return null;
     const cardActorBy = (typeof actor === "object" && actor !== null ? actor.by : actor) || "owner";
@@ -14687,7 +14713,7 @@ Command preview: ${card.command ?? "(not supplied)"}`,
             || prefs.mergePolicy === "admin_when_owner_approves"
             || prefs.mergePolicy === "auto_admin_when_green");
         const expectedHeadSha = this.mergeHeadFor(prRef, card, question, currentState.cards);
-        const mergeOutcome = await executeSafePrMerge({
+        const mergeOptions = {
           throttle: this.githubThrottle,
           prRef,
           expectedHeadSha,
@@ -14696,7 +14722,10 @@ Command preview: ${card.command ?? "(not supplied)"}`,
           config: this.config,
           ghBin: this.config.bins?.gh ?? "gh",
           run: this.deps.run ?? runCommand
-        });
+        };
+        const mergeOutcome = expected?.ordinaryOnly === true
+          ? await executeOrdinaryCardMerge({ target: expected, ...mergeOptions })
+          : await executeSafePrMerge(mergeOptions);
 
         const playbookPrefix = cardActorBy === "owner" ? "owner" : "client";
         if (mergeOutcome.status === "merged" || mergeOutcome.status === "already_merged") {

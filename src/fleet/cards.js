@@ -2148,15 +2148,12 @@ export function buildSupervisorCard(
       && ["agent-ask", "agent-card", "ready"].includes(String(question.kind ?? ""))
       && /\b(?:merge|reviewer|non[- ]?author|approv(?:e|ing)\s+(?:human\s+)?review|release|ship)\b/i.test(mergeOrReviewerText)
     );
-  const adminMergeEligible = Boolean(
-    allowAdminMerge
-    && prRef
+  const mergeCandidate = Boolean(
+    prRef
     && parsedPr
     && !hideSettledPr
     && prMeta?.isDraft !== true
-    && !["FAILURE", "ERROR"].includes(String(ciState ?? "").toUpperCase())
-    && mergeState !== "DIRTY"
-    && asksMergeOrReviewer
+    && (kind === "merge_ready" || (allowAdminMerge && asksMergeOrReviewer))
   );
 
   const effectiveAskType = (question?.askType === "fyi" || question?.meta?.askType === "fyi")
@@ -2169,7 +2166,10 @@ export function buildSupervisorCard(
   return {
     id: question.id,
     questionId: question.id,
-    adminMergeEligible,
+    // A snapshot can request live inspection, never authorize a waiver.
+    mergeCandidate,
+    adminMergeCandidate: mergeCandidate && allowAdminMerge,
+    adminMergeEligible: false,
     kind,
     kindLabel,
     rank,

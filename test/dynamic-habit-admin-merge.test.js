@@ -125,7 +125,7 @@ test("dynamic admin-merge streak progresses from manual_confirm -> admin_when_ow
   assert.equal(synced.prefs.streaks.adminMergeReviewWaiver.approvals, 0);
 });
 
-test("buildSupervisorCard marks review-wait agent-ask adminMergeEligible under auto_admin_when_green and executeSafePrMerge waives REVIEW_REQUIRED", async () => {
+test("buildSupervisorCard marks review-wait agent-ask for live admin inspection under auto_admin_when_green and executeSafePrMerge waives REVIEW_REQUIRED", async () => {
   const prefs = normalizePreferences({ mergePolicy: "auto_admin_when_green" });
   assert.equal(prefs.allowAdminMergeOnOwnerApproval, true);
 
@@ -158,7 +158,8 @@ test("buildSupervisorCard marks review-wait agent-ask adminMergeEligible under a
       now: Date.parse("2026-12-06T05:10:00.000Z")
     }
   );
-  assert.equal(card.adminMergeEligible, true);
+  assert.equal(card.adminMergeCandidate, true);
+  assert.equal(card.adminMergeEligible, false, "a snapshot is not a live preflight");
 
   // Verify executeSafePrMerge accepts mergePolicy: "auto_admin_when_green" and runs --admin after live preflight
   const SHA = "0123456789abcdef0123456789abcdef01234567";

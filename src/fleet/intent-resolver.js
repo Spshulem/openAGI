@@ -270,18 +270,6 @@ export async function executeSafePrMerge({
     const canAutoAdminWaiveReview = typeof allowAdminMerge === "boolean"
       ? allowAdminMerge
       : (mergePolicy === "admin_when_owner_approves" || mergePolicy === "auto_admin_when_green");
-    if (!canAutoAdminWaiveReview) {
-      return {
-        status: "halted",
-        reason: "review_required",
-        haltClass: "policy",
-        mergeConfirmed: false,
-        prRef,
-        headRefOid: liveSha || null,
-        adminMergeOffered: true,
-        detail: `${prRef} still needs the approving review its branch rules require. Ordinary Merge does not bypass that by default; use Admin Merge (fleet_admin_merge) to waive the required review for this PR, or enable allowAdminMergeOnOwnerApproval via fleet_preferences to remember this for future owner-approved merges.`
-      };
-    }
     const preflight = await preflightAdminMerge({
       prRef,
       expectedHeadSha: liveSha || expectedHeadSha,
@@ -291,6 +279,20 @@ export async function executeSafePrMerge({
       throttle,
       background
     });
+    if (!canAutoAdminWaiveReview) {
+      return {
+        status: "halted",
+        reason: "review_required",
+        haltClass: "policy",
+        mergeConfirmed: false,
+        prRef,
+        headRefOid: liveSha || null,
+        adminMergeOffered: preflight.ok === true,
+        detail: preflight.ok
+          ? "This PR requires an approving review. Admin Merge can waive that review only."
+          : preflight.detail
+      };
+    }
     if (!preflight.ok) {
       if (preflight.status === "already_merged") {
         return {
@@ -495,9 +497,9 @@ function rateLimitedHalt(prRef, cooldown, { step, action = "Merge" } = {}) {
 // bypass, and only where GitHub already lets the authenticated identity do
 // that. It never bypasses failing or pending checks, conflicts, drafts, a
 // moved head, or any other branch rule. It never edits rules, settings, or
-// credentials, never force-pushes, never falls back to anything else, and
-// runs only when the owner's consent names the exact repo, PR number, head
-// SHA, and action.
+// credentials or force-pushes. If the review clears before submission,
+// exact owner consent permits a pinned ordinary merge instead. A rejected
+// GitHub write is never retried with different privileges.
 
 export const ADMIN_MERGE_ACTION = "admin_merge";
 export const ADMIN_MERGE_WAIVER = "required_review";
@@ -850,17 +852,33 @@ async function adminMergePreflight({ prRef, expectedHeadSha, config, ghBin, run 
   if (pending.length > 0) {
     return halt("ci_pending", ref, `Checks are still running on ${ref} (${pending.slice(0, 3).join(", ")}). Admin Merge never bypasses pending checks.`, { pendingChecks: pending.slice(0, 5) });
   }
+  if (!Array.isArray(view.statusCheckRollup) || view.statusCheckRollup.some((check) =>
+    !GREEN_STATES.has(String(check?.state ?? "").toUpperCase())
+      && !(String(check?.status ?? "").toUpperCase() === "COMPLETED"
+        && GREEN_CONCLUSIONS.has(String(check?.conclusion ?? "").toUpperCase())))) {
+    return halt("checks_unknown", ref, "GitHub has not confirmed all checks. Refresh the PR before merging.");
+  }
   if (!rollupPassesConfiguredGates(view.statusCheckRollup, parsed.repo, config)) {
     return halt("checks_not_green", ref, `A check Supervisor requires for ${parsed.repo} has not passed on ${ref}.`);
   }
 
   const reviewDecision = String(view.reviewDecision ?? "").toUpperCase();
-  if (mergeState !== "BLOCKED") {
-    const plainMergeable = mergeState === "CLEAN" || mergeState === "HAS_HOOKS";
-    return halt("nothing_to_waive", ref, `${ref} is not held by a required review (GitHub merge state: ${mergeState || "unknown"}).${plainMergeable ? " Use ordinary Merge." : " Admin Merge waives nothing else."}`);
-  }
   if (reviewDecision === "CHANGES_REQUESTED") {
     return halt("changes_requested", ref, `A reviewer requested changes on ${ref}. Admin Merge only waives a missing required review, not requested changes.`);
+  }
+  // CLEAN is a different action. A preview identifies the exact target,
+  // but never authorizes a write or issues a waiver.
+  if (mergeState === "CLEAN" && ["", "APPROVED"].includes(reviewDecision)) {
+    const baseRef = String(view.baseRefName ?? "").trim();
+    if (!baseRef) return halt("base_unknown", ref, "GitHub did not report the target branch. Refresh the PR.");
+    const required = await verifyRequiredBranchChecks(run, ghBin, parsed);
+    if (!required.ok) return halt("required_checks_not_passing", ref, required.detail);
+    return halt("nothing_to_waive", ref, "Review is no longer blocking this PR. Choose Merge to continue.", {
+      ordinary: { prRef: ref, headSha: liveSha, baseRef, url: view.url ?? null }
+    });
+  }
+  if (mergeState !== "BLOCKED") {
+    return halt("nothing_to_waive", ref, "GitHub could not confirm that only a required review is missing. Refresh the PR.");
   }
   if (reviewDecision !== "REVIEW_REQUIRED") {
     return halt("blocked_other", ref, `${ref} is blocked by something other than a required review (review decision: ${reviewDecision || "none"}). Admin Merge only waives a required review.`);
@@ -957,10 +975,36 @@ async function adminMergePreflight({ prRef, expectedHeadSha, config, ghBin, run 
   };
 }
 
-// Runs the owner's Admin Merge. consent must be the exact
-// { action: "admin_merge", repo, number, headSha, baseRef } the owner confirmed; the
-// full preflight runs again live first. One `gh pr merge --admin` call, no
-// retry or fallback. GitHub's own answer is returned verbatim (redacted).
+// Repeat the live checks. A new review requirement must never promote
+// an ordinary click to an admin bypass, even under an auto-admin policy.
+export async function executeOrdinaryCardMerge({ target, ...options }) {
+  if (!target || target.prRef !== options.prRef || !FULL_SHA.test(target.headSha ?? "") || !target.baseRef) {
+    return halt("consent_mismatch", options.prRef, "The PR changed. Refresh it and choose Merge again.");
+  }
+  const check = await preflightAdminMerge(options);
+  if (!check.ordinary) {
+    return check.ok ? halt("review_required", options.prRef, "A required review is now missing. Refresh the PR.") : check;
+  }
+  return mergeCleanHead(check.ordinary, target, options);
+}
+
+async function mergeCleanHead(live, approved, { ghBin = "gh", run = runCommand, throttle = githubThrottle }) {
+  const ref = live.prRef;
+  if (live.headSha !== approved.headSha) return halt("head_changed", ref, "The PR has new commits. Review them before merging.");
+  if (live.baseRef !== approved.baseRef) return halt("base_changed", ref, "The target branch changed. Review it before merging.");
+  const { repo, number } = parsePrRef(ref);
+  // GitHub enforces branch protection. Never retry a refusal with --admin.
+  const res = await throttledGh(run, ghBin,
+    ["pr", "merge", String(number), "--repo", repo, "--squash", "--match-head-commit", live.headSha],
+    { timeoutMs: 30_000 }, { throttle, background: false, coalesce: false, caller: "merge" });
+  if (res.throttled) return { ok: false, ...rateLimitedHalt(ref, res.cooldown ?? throttle.blocking({ background: false }), { step: "merge" }) };
+  if (res.code !== 0) return halt("github_rejected", ref, "Could not confirm the merge. Check GitHub before retrying: " + githubMessage(res));
+  return { ok: true, status: "merged", prRef: ref, headRefOid: live.headSha, url: live.url,
+    adminOverride: false, waived: [], detail: "Merged " + ref + " without an admin override." };
+}
+
+// Only an exact, confirmed Admin Merge may become a less privileged
+// ordinary merge. This decision precedes any GitHub write.
 export async function executeAdminMerge({
   prRef,
   consent = null,
@@ -984,6 +1028,9 @@ export async function executeAdminMerge({
   }
 
   const preflight = await preflightAdminMerge({ prRef: ref, expectedHeadSha, config, ghBin, run: rawRun, throttle });
+  if (preflight.ordinary) {
+    return mergeCleanHead(preflight.ordinary, { headSha: consentSha, baseRef: consent.baseRef }, { ghBin, run: rawRun, throttle });
+  }
   if (!preflight.ok) return preflight;
   const { plan } = preflight;
   if (plan.baseRef !== consent.baseRef) {
