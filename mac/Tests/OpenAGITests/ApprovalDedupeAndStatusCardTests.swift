@@ -90,4 +90,128 @@ final class ApprovalDedupeAndStatusCardTests: XCTestCase {
       XCTFail("Single section should stay plain Markdown")
     }
   }
+
+  func testDecisionResolverClearsApprovedCardsImmediatelyAndKeepsRemainingOpen() {
+    let card10 = SyncedDecisionCard(
+      id: "approval-10",
+      title: "Send to Defense Chronicles Android",
+      summary: "Say 'yes 10' to send.",
+      kind: "approval",
+      badges: [.init(label: "Code 10", tone: "warn"), .init(label: "Not yet run", tone: "neutral")],
+      options: [
+        .init(label: "Approve (yes 10)", reply: "yes 10", style: "primary"),
+        .init(label: "Cancel (no 10)", reply: "no 10", style: "secondary")
+      ]
+    )
+    let card39 = SyncedDecisionCard(
+      id: "approval-39",
+      title: "Send to OpenAGI Android",
+      summary: "Say 'yes 39' to send.",
+      kind: "approval",
+      badges: [.init(label: "Code 39", tone: "warn"), .init(label: "Not yet run", tone: "neutral")],
+      options: [
+        .init(label: "Approve (yes 39)", reply: "yes 39", style: "primary"),
+        .init(label: "Cancel (no 39)", reply: "no 39", style: "secondary")
+      ]
+    )
+
+    let msgApprovals = SyncedSupervisorMessage(
+      id: "m1",
+      role: "assistant",
+      text: "Reply yes 10 and yes 39 to send them.",
+      at: "2026-12-20T23:26:10Z",
+      sourceName: nil,
+      sourceNodeId: nil,
+      attachments: [],
+      decisionCards: [card10, card39]
+    )
+    let msgBrief = SyncedSupervisorMessage(
+      id: "m2",
+      role: "assistant",
+      text: "Portfolio brief — Defense Chronicles is waiting on code 10.",
+      at: "2026-12-20T23:29:21Z",
+      sourceName: nil,
+      sourceNodeId: nil,
+      attachments: []
+    )
+
+    // 1. Both pending -> 2 active cards
+    let initial = [msgApprovals, msgBrief]
+    let initialPulse = SupervisorChatPulseCalculator.compute(messages: initial, threads: [])
+    let activeBefore = SupervisorChatDecisionResolver.activeDecisionCards(
+      in: initial,
+      pendingApprovals: initialPulse.pendingApprovals
+    )
+    XCTAssertEqual(activeBefore.map(\.id), ["approval-10", "approval-39"])
+
+    // 2. User sends "yes 10" -> approval-10 immediately resolves; ONLY approval-39 stays in right rail
+    let withYes10 = initial + [
+      SyncedSupervisorMessage(id: "u1", role: "user", text: "yes 10", at: "2026-12-20T23:29:23Z", sourceName: nil, sourceNodeId: nil, attachments: [])
+    ]
+    let pulseAfter10 = SupervisorChatPulseCalculator.compute(messages: withYes10, threads: [])
+    let activeAfter10 = SupervisorChatDecisionResolver.activeDecisionCards(
+      in: withYes10,
+      pendingApprovals: pulseAfter10.pendingApprovals
+    )
+    XCTAssertEqual(activeAfter10.map(\.id), ["approval-39"])
+
+    let inline10 = SupervisorChatDecisionResolver.resolvedCard(
+      card10,
+      afterMessageIndex: 0,
+      in: withYes10,
+      pendingCodes: Set(pulseAfter10.pendingApprovals.map(\.code))
+    )
+    XCTAssertEqual(inline10.resolvedStatus, "approved")
+    XCTAssertTrue(inline10.options.isEmpty)
+    XCTAssertEqual(inline10.badges.map(\.label), ["Code 10", "Approved"])
+    XCTAssertEqual(inline10.badges[1].tone, "good")
+
+    // 3. User sends "no 39" -> canceled and right rail clears completely
+    let withNo39 = withYes10 + [
+      SyncedSupervisorMessage(id: "u2", role: "user", text: "no 39", at: "2026-12-20T23:29:41Z", sourceName: nil, sourceNodeId: nil, attachments: [])
+    ]
+    let pulseAfter39 = SupervisorChatPulseCalculator.compute(messages: withNo39, threads: [])
+    XCTAssertTrue(
+      SupervisorChatDecisionResolver.activeDecisionCards(
+        in: withNo39,
+        pendingApprovals: pulseAfter39.pendingApprovals
+      ).isEmpty
+    )
+    let inline39 = SupervisorChatDecisionResolver.resolvedCard(
+      card39,
+      afterMessageIndex: 0,
+      in: withNo39,
+      pendingCodes: Set(pulseAfter39.pendingApprovals.map(\.code))
+    )
+    XCTAssertEqual(inline39.resolvedStatus, "canceled")
+    XCTAssertTrue(inline39.options.isEmpty)
+    XCTAssertEqual(inline39.badges.map(\.label), ["Code 39", "Canceled"])
+  }
+
+  func testDecisionResolverHonorsServerResolvedStatusAndChoiceReplies() {
+    let serverResolved = SyncedDecisionCard(
+      id: "approval-77",
+      title: "Already approved on server",
+      kind: "approval",
+      badges: [.init(label: "Code 77", tone: "neutral"), .init(label: "Approved", tone: "good")],
+      options: [],
+      resolvedStatus: "approved"
+    )
+    let choiceCard = SyncedDecisionCard(
+      id: "choice-1",
+      title: "Pick launch copy",
+      kind: "choice",
+      options: [
+        .init(label: "Option A", reply: "Use option A", style: "primary"),
+        .init(label: "Option B", reply: "Use option B", style: "secondary")
+      ]
+    )
+    let msgs = [
+      SyncedSupervisorMessage(id: "a1", role: "assistant", text: "Choose:", at: "2026-12-20T23:00:00Z", sourceName: nil, sourceNodeId: nil, attachments: [], decisionCards: [serverResolved, choiceCard]),
+      SyncedSupervisorMessage(id: "u1", role: "user", text: "use option a", at: "2026-12-20T23:01:00Z", sourceName: nil, sourceNodeId: nil, attachments: [])
+    ]
+    XCTAssertTrue(
+      SupervisorChatDecisionResolver.activeDecisionCards(in: msgs, pendingApprovals: []).isEmpty
+    )
+  }
 }

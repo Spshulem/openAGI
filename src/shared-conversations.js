@@ -64,6 +64,99 @@ const MAX_DECISION_CARDS = 6;
 const DECISION_CARD_KINDS = new Set(["before_after", "approval", "choice", "visual_compare", "secret_request"]);
 const DECISION_BADGE_TONES = new Set(["good", "warn", "danger", "neutral"]);
 const DECISION_OPTION_STYLES = new Set(["primary", "secondary", "destructive"]);
+const RESOLVED_DECISION_STATUSES = new Set(["approved", "canceled", "denied", "completed", "superseded", "failed", "expired", "answered", "closed"]);
+const APPROVAL_CARD_ID_RE = /^approval-(\d{1,6})$/;
+const APPROVAL_OPTION_YES_RE = /\byes\s+(\d{1,6})\b/i;
+const STALE_STATUS_BADGE_RE = /^(?:not yet run|moved\s*[—–-]\s*re-confirm)$/i;
+const CODE_BADGE_RE = /^code\s+\d{1,6}$/i;
+
+function approvalCodeForCard(card) {
+  const idMatch = APPROVAL_CARD_ID_RE.exec(String(card?.id ?? "").trim());
+  if (idMatch) return idMatch[1];
+  for (const opt of card?.options ?? []) {
+    const optMatch = APPROVAL_OPTION_YES_RE.exec(String(opt?.reply ?? ""));
+    if (optMatch) return optMatch[1];
+  }
+  return null;
+}
+
+export function reconcileLiveDecisionCards(decisionCards, pendingApprovalsMeta, pendingActionsStore) {
+  if (
+    !Array.isArray(decisionCards)
+    || decisionCards.length === 0
+    || !pendingActionsStore
+    || typeof pendingActionsStore.get !== "function"
+  ) {
+    return decisionCards;
+  }
+  const byCode = new Map();
+  for (const meta of Array.isArray(pendingApprovalsMeta) ? pendingApprovalsMeta : []) {
+    const code = meta?.code != null ? String(meta.code).trim() : "";
+    if (code && typeof meta?.id === "string" && meta.id) {
+      byCode.set(code, meta);
+    }
+  }
+  if (byCode.size === 0) return decisionCards;
+
+  return decisionCards.map((card) => {
+    if (!card || card.resolvedStatus) return card;
+    const code = approvalCodeForCard(card);
+    if (!code) return card;
+    const meta = byCode.get(code);
+    if (!meta) return card;
+    const action = pendingActionsStore.get(meta.id) ?? null;
+    let resolvedStatus;
+    let liveBadge;
+    if (!action) {
+      resolvedStatus = "closed";
+      liveBadge = { label: "Closed", tone: "neutral" };
+    } else if (action.status === "pending") {
+      return card;
+    } else if (action.status === "approved" && action.error != null) {
+      resolvedStatus = "failed";
+      liveBadge = { label: "Failed", tone: "danger" };
+    } else if (action.status === "approved") {
+      resolvedStatus = "approved";
+      liveBadge = { label: "Approved", tone: "good" };
+    } else if (action.status === "denied" && /^superseded\b/i.test(String(action.error ?? ""))) {
+      resolvedStatus = "completed";
+      liveBadge = { label: "Completed", tone: "good" };
+    } else if (action.status === "denied") {
+      resolvedStatus = "canceled";
+      liveBadge = { label: "Canceled", tone: "neutral" };
+    } else if (action.status === "expired") {
+      resolvedStatus = "expired";
+      liveBadge = { label: "Expired", tone: "neutral" };
+    } else if (action.status === "executing") {
+      resolvedStatus = "approved";
+      liveBadge = { label: "Running…", tone: "neutral" };
+    } else {
+      resolvedStatus = "closed";
+      liveBadge = { label: "Closed", tone: "neutral" };
+    }
+
+    let replaced = false;
+    const nextBadges = (Array.isArray(card.badges) ? card.badges : []).map((badge) => {
+      if (STALE_STATUS_BADGE_RE.test(String(badge?.label ?? "").trim())) {
+        replaced = true;
+        return liveBadge;
+      }
+      if (CODE_BADGE_RE.test(String(badge?.label ?? "").trim()) && badge?.tone === "warn") {
+        return { ...badge, tone: "neutral" };
+      }
+      return badge;
+    });
+    if (!replaced && nextBadges.length < 4) {
+      nextBadges.push(liveBadge);
+    }
+    const { options: _droppedOptions, ...rest } = card;
+    return {
+      ...rest,
+      badges: nextBadges.slice(0, 4),
+      resolvedStatus
+    };
+  });
+}
 
 function normalizeComparisonSide(raw, fallbackLabel) {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
@@ -135,6 +228,8 @@ export function normalizeDecisionCards(raw) {
           })
           .slice(0, 5)
       : [];
+    const rawResolved = typeof card.resolvedStatus === "string" ? card.resolvedStatus.trim().toLowerCase() : "";
+    const resolvedStatus = RESOLVED_DECISION_STATUSES.has(rawResolved) ? rawResolved : null;
     out.push({
       id,
       title,
@@ -147,7 +242,8 @@ export function normalizeDecisionCards(raw) {
       ...(media.length ? { media } : {}),
       ...(targetThreadKey ? { targetThreadKey } : {}),
       ...(envName ? { envName } : {}),
-      ...(options.length ? { options } : {})
+      ...(options.length ? { options } : {}),
+      ...(resolvedStatus ? { resolvedStatus } : {})
     });
   }
   return out;
@@ -256,7 +352,7 @@ export function createSharedConversation(store, { thread, sourceId } = {}) {
 // show "Used fleet status, web search" under it). Never tool arguments, tool
 // results or other private metadata. Oldest-first; `before` pages
 // toward older messages and `nextBefore` is the cursor for the next page.
-export function sharedThreadHistory(store, thread, { before, limit, conversationId = "main", liveTurns = null, queue = null } = {}) {
+export function sharedThreadHistory(store, thread, { before, limit, conversationId = "main", liveTurns = null, queue = null, pendingActions = null } = {}) {
   if (!store?.getSession) throw fail("history_unavailable", 503, "Main history is not configured.");
   const sessionId = visibleSessionID(store, thread, conversationId);
   const size = limit === undefined || limit === null ? 50 : limit;
@@ -279,7 +375,7 @@ export function sharedThreadHistory(store, thread, { before, limit, conversation
   const start = Math.max(0, end - size);
   return {
     thread,
-    messages: visible.slice(start, end).map(projectMessage),
+    messages: visible.slice(start, end).map((m) => projectMessage(m, { pendingActions })),
     nextBefore: start > 0 ? visible[start].id : null,
     // Turns still running here with no client attached (the phone that sent
     // one was backgrounded or lost its stream): "still working", not gone.
@@ -409,13 +505,16 @@ export function appendSharedThreadMessages(
   return { ok: true, thread, conversationId, appended };
 }
 
-function projectMessage(m) {
+function projectMessage(m, { pendingActions = null } = {}) {
   const user = m.role === "user";
   const media = !user && Array.isArray(m.metadata?.media) && m.metadata.media.length
     ? normalizeVisualMedia(m.metadata.media)
     : [];
-  const decisionCards = !user && Array.isArray(m.metadata?.decisionCards) && m.metadata.decisionCards.length
+  const rawDecisionCards = !user && Array.isArray(m.metadata?.decisionCards) && m.metadata.decisionCards.length
     ? normalizeDecisionCards(m.metadata.decisionCards)
+    : [];
+  const decisionCards = rawDecisionCards.length
+    ? reconcileLiveDecisionCards(rawDecisionCards, m.metadata?.pendingApprovals, pendingActions)
     : [];
   return {
     id: m.id, role: m.role, text: m.content.slice(0, 16000), at: m.createdAt,
