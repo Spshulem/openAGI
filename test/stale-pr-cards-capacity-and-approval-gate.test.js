@@ -65,7 +65,7 @@ test("reconcileOpenQuestions and settleMergedMergeCards settle multi-PR merge as
   const sup = new FleetSupervisor({
     dataDir: dir,
     config: { mode: "auto", paseo: { enabled: false }, bins: {}, limits: {} },
-    now: () => NOW
+    deps: { now: () => NOW }
   });
   sup.lastPrReads.set("Spshulem/openAGI#701", { ref: "Spshulem/openAGI#701", state: "OPEN" });
   sup.lastPrReads.set("Spshulem/openAGI#702", { ref: "Spshulem/openAGI#702", state: "OPEN" });
