@@ -46,11 +46,30 @@ const MULTI_CONFIRM_REPLY_RE = new RegExp(
 );
 const SCHEDULED_OR_SYSTEM_PREFIX_RE = /^(?:\[(?:scheduled|cron|proactive|system)\b|morning portfolio brief\b|midday portfolio brief\b|evening portfolio brief\b|daily 11-category\b|daily portfolio\b|weekly portfolio\b|give me a concise live portfolio status brief\b|audit all pinned and active projects\b)/i;
 const NON_OWNER_RELAY_RE = /^(?:UPDATE\s+FROM\s+SPENCER:|STATUS\s+NOTE:|You\s+are\s+working\s+in\s+isolated\s+worktree\b|You\s+are\s+building\b|Merge\s+command:|Open\s+PR\s+using\b|\[OpenAGI\b|Previous\s+conversation\s*\(reference\s+only|DECISION\s+CONTEXT\b|Answers\s+to\s+your\s+questions:\s*Loopit)/i;
-export const SYNTHETIC_AGENT_DISPATCH_NOISE_RE = /^(?:\[Request\s+interrupted\s+by\s+user\b|\[Image:\s*original\s+\d+x\d+\b|UPDATE\s+FROM\s+SPENCER:|STATUS\s+NOTE:|You\s+are\s+working\s+in\s+isolated\s+worktree\b|You\s+are\s+building\b|Merge\s+command:|Open\s+PR\s+using\b|\[OpenAGI\b|Previous\s+conversation\s*\(reference\s+only|DECISION\s+CONTEXT\b|Paseo\s+change\s+request\s+update\s+for\b)/i;
+const SYNTHETIC_ENVELOPE_NOISE_RE = /(?:<paseo-message\b|<\/agent-response>|<chat-history-summary>|<command-name>|<local-command-|<cross-session-message\b)/i;
+export const SYNTHETIC_AGENT_DISPATCH_NOISE_RE = /^(?:\[Request\s+interrupted\s+by\s+user\b|\[Image:\s*(?:original\s+\d+x\d+|source:\s*\/)|UPDATE\s+FROM\s+SPENCER:|STATUS\s+NOTE:|You\s+are\s+(?:working|building|finishing|implementing|reviewing|fixing|auditing|testing|helping)\b|Merge\s+command:|Open\s+PR\s+using\b|\[OpenAGI\b|Previous\s+conversation\s*\(reference\s+only|DECISION\s+CONTEXT\b|Paseo\s+change\s+request\s+update\s+for\b|Another\s+Claude\s+session\s+sent\s+a\s+message:|\[BuildBot\d+\s+verifier\b|Base\s+directory\s+for\s+this\s+skill:|First\s+read\s+these\s+files\s+carefully|Read\s+the\s+file\s+\/|Reply\s+with\s+the\s+word\s+|Run\s+`?\/home\/dev\/bin\/bb-|Verify\s+`?pwd`?,\s+`?git\s+branch\b|Check\s+\/tmp\/|Orchestrator:|From\s+the\s+orchestrator\b|Coordinator:|From\s+W\d+\s+agent\b|W\d+(?:\/W\d+)*\b(?:\s+(?:agent|report|role|staging|share|channel|empty-reply|check|fix|pr)\b|[:—–-])|Agent\s+[0-9a-f-]{8,}\b|Could\s+not\s+observe\s+child\s+agent\b|Owner\s+(?:\(Spencer\)\s*)?(?:request|directive|update|clarification|question|decision|note|message|instruction)\b|Read-only\s+(?:check|status\s+check|investigation|audit|visual\s+QA|verification)\b|Spencer\s+(?:approved|asked|confirmed|said|requested|wants|directed)\b|Continue\s+(?:Spencer['’]s|the\s+interrupted)\b|New\s+follow-up\s+task\s*\(authorized\s+by\s+Spencer\)|Answers\s+to\s+your\s+questions:|Ack\.|FIX\s+IN\s+#\d+|Fix-main\s+#\d+|Fix\s+\d+\/\d+\b|#\d+\s+(?:\([^)]+\),?\s*rebased|ready:|updated\s+with\b|is\s+ready\b)|The\s+no-queue\s+fallback\s+PR\s+is\s+ready|Send\s+#\d+\s+when\s+its\s+certificate|Push\s+to\s+`?origin\s+|merge\s+the\s+post-#\d+|[a-z0-9._-]+@[A-Za-z0-9._-]+\s+[^\n]*[%$#]\s+)/i;
 
 export function isSyntheticAgentDispatchNoise(text) {
   const s = String(text ?? "").trim();
-  return Boolean(s && SYNTHETIC_AGENT_DISPATCH_NOISE_RE.test(s));
+  return Boolean(s && (SYNTHETIC_AGENT_DISPATCH_NOISE_RE.test(s) || SYNTHETIC_ENVELOPE_NOISE_RE.test(s)));
+}
+
+export function isNonSubstantiveCapturedNoise(text) {
+  const s = String(text ?? "").trim();
+  if (!s) return false;
+  return isSyntheticAgentDispatchNoise(s)
+    || SCHEDULED_OR_SYSTEM_PREFIX_RE.test(s)
+    || MULTI_CONFIRM_REPLY_RE.test(s)
+    || NOISE_ONLY_RE.test(s);
+}
+
+function isCapturedNoiseRow(row) {
+  if (!row || typeof row !== "object") return false;
+  if (isNonSubstantiveCapturedNoise(row.text ?? row.summary ?? "")) return true;
+  if (Array.isArray(row.scopeTurns) && row.scopeTurns.length === 1) {
+    return isNonSubstantiveCapturedNoise(row.scopeTurns[0]?.text ?? "");
+  }
+  return false;
 }
 const FAILED_HANDOFF_RE = /\b(?:couldn'?t\s+complete|could\s+not\s+complete|not\s+delivered|didn'?t\s+confirm\s+a?\s*handoff|did\s+not\s+confirm\s+a?\s*handoff|awaiting\s+confirmation|couldn'?t\s+find|could\s+not\s+find|model\s+provider\s+(?:is\s+unavailable|failed)|provider\s+is\s+unavailable|unavailable\s+right\s+now|failed\s+to\s+deliver|unable\s+to\s+reach|handoff\s+blocked|follow[- ]?through\s+is\s+blocked|not\s+sent|queued\s+for\s+later|spawn\s+e2big|timed\s+out)\b/i;
 
@@ -181,6 +200,7 @@ export function isSubstantiveOwnerRequest(msg, cleanedText = null) {
   if (/\b(?:password|passcode|verification code|one.time code|private key|api key|this key|access token)\s*(?:is\s+|[:=]\s*|\s+)(?=\S{6,})(?=\S*[\d_+/=-])\S+/i.test(trimmed)) return false;
   if (SCHEDULED_OR_SYSTEM_PREFIX_RE.test(trimmed)) return false;
   if (NON_OWNER_RELAY_RE.test(trimmed)) return false;
+  if (isSyntheticAgentDispatchNoise(trimmed)) return false;
   if (NOISE_ONLY_RE.test(trimmed)) return false;
   if (MULTI_CONFIRM_REPLY_RE.test(trimmed)) return false;
   const hasPrOrQuestion = /#\d+/.test(trimmed) || trimmed.includes("?");
@@ -1540,6 +1560,7 @@ function evaluateLifecycle({
   entry,
   prRef,
   matchedThread,
+  threadKey = matchedThread?.key ?? null,
   matchedActiveWork,
   questionId,
   resolvedQuestionMatched,
@@ -1549,6 +1570,7 @@ function evaluateLifecycle({
   state,
   isStatusCheckOnly = false,
   preserveOngoingWork = false,
+  allowReportedVerification = true,
   scopeText = entry.text,
   scopeUpdatedAt = entry.createdAt,
   explicitOwnerPrRef = null,
@@ -1614,7 +1636,7 @@ function evaluateLifecycle({
   const reqAgeMs = reqCreatedMs !== null ? Math.max(0, effectiveNowMs - reqCreatedMs) : 0;
   const threadLastMs = toMs(matchedThread?.lastActivityAt ?? matchedThread?.lastAgentAt ?? null);
   const threadIdleMs = threadLastMs !== null ? Math.max(0, effectiveNowMs - threadLastMs) : 0;
-  const unthreadedAndUnbound = !matchedThread && !prRef && questionId == null && !effectiveReplyNeedsOwner && !overrideStatus;
+  const unthreadedAndUnbound = !matchedThread && !threadKey && !prRef && questionId == null && !effectiveReplyNeedsOwner && !overrideStatus && !requiresArtifactReceipt(affirmativeScope);
   const threadSettledCleanly = Boolean(
     matchedThread
     && (
@@ -1677,7 +1699,7 @@ function evaluateLifecycle({
     status = "done";
     closedBy = "auto_pr_merged";
     statusReason = mergeOnly ? "Requested PR merge verified" : "Linked PR merged";
-  } else if (handoffConfirmed && !threadIsLive && verifiedDirectly && !isStatusCheckOnly) {
+  } else if (allowReportedVerification && handoffConfirmed && !threadIsLive && verifiedDirectly && !isStatusCheckOnly) {
     stage = "done";
     status = "done";
     closedBy = "auto_shipped";
@@ -2214,6 +2236,7 @@ export function buildOwnerRequestsLedger({
       entry,
       prRef,
       matchedThread,
+      threadKey,
       matchedActiveWork,
       questionId,
       resolvedQuestionMatched,
@@ -2305,7 +2328,7 @@ export function buildOwnerRequestsLedger({
     const ids = cap?.mergedIds ?? (cap?.id ? [cap.id] : []);
     if (!cap?.id || liveIds.has(cap.id)) continue;
     const override = resolveBestOverride(ids, overrideMap);
-    if (!override && isSyntheticAgentDispatchNoise(cap.text ?? cap.summary ?? "")) continue;
+    if (!override && isCapturedNoiseRow(cap)) continue;
     const legacyUnproven = ["auto_thread_done", "auto_superseded", "auto_verified_stale"].includes(cap.closedBy)
       || (cap.closedBy === "auto_shipped" && requiresArtifactReceipt([cap.text, ...(cap.scopeTurns ?? []).map(t => t.text)].join("\n")))
       || (["auto_pr_merged", "auto_shipped", "auto_active_work"].includes(cap.closedBy) && !cap.scopeTurns);
@@ -2333,12 +2356,14 @@ export function buildOwnerRequestsLedger({
       || (sourceThreadKey && q.threadKey === sourceThreadKey))?.id ?? null;
     const refresh = checkControl || override || cap.stage !== "done" || legacyUnproven || changedAcceptance;
     const lifecycle = refresh ? evaluateLifecycle({
-      entry, prRef: cap.prRef, matchedThread, matchedActiveWork, questionId,
+      entry, prRef: cap.prRef, matchedThread,
+      threadKey: sourceThreadKey ?? cap.threadKey ?? null,
+      matchedActiveWork, questionId,
       handoffConfirmed: Boolean(sourceThreadKey || cap.handoffConfirmed), replyNeedsOwner: replyActuallyNeedsOwner(entry.replyText),
       override, state, scopeText: scopeTurns.map(turn => turn.text).join("\n"),
       scopeUpdatedAt: cap.scopeUpdatedAt ?? cap.createdAt,
       // A stored summary is useful for display, never fresh direct verification.
-      isStatusCheckOnly: true, preserveOngoingWork: true,
+      isStatusCheckOnly: false, preserveOngoingWork: false, allowReportedVerification: false,
       explicitOwnerPrRef: cap.explicitOwnerPrRef ?? null,
       deliveryReceipt: Boolean(sourceThreadKey),
       nowMs: now
@@ -2486,6 +2511,7 @@ export function buildOwnerRequestsLedger({
       entry: itemB._entry,
       prRef: targetA.prRef,
       matchedThread: targetA._matchedThread,
+      threadKey: targetA.threadKey ?? targetA._sourceThreadKey ?? null,
       matchedActiveWork: targetA._matchedActiveWork,
       questionId: targetA.questionId,
       resolvedQuestionMatched: targetA._resolvedQuestionMatched,
@@ -2938,19 +2964,19 @@ export class RequestsLedgerStore {
   }
 
   recordCaptured(items = []) {
-    if (!Array.isArray(items) || items.length === 0) return;
+    if (!Array.isArray(items)) return;
     const doc = this._read();
     let changed = false;
     const rootByChild = new Map();
     for (const [k, row] of Object.entries(doc.captured)) {
-      if (!doc.overrides[k] && isSyntheticAgentDispatchNoise(row?.text ?? row?.summary ?? "")) {
+      if (!doc.overrides[k] && isCapturedNoiseRow(row)) {
         delete doc.captured[k];
         changed = true;
       }
     }
     for (const item of items) {
       if (!item?.id) continue;
-      if (!doc.overrides[item.id] && isSyntheticAgentDispatchNoise(item.text ?? item.summary ?? "")) continue;
+      if (!doc.overrides[item.id] && isCapturedNoiseRow(item)) continue;
       const { suggestedActions: _actions, ownerOverride: _override, ...next } = item;
       for (const child of next.mergedIds ?? []) if (child !== next.id) rootByChild.set(child, next.id);
       const prev = doc.captured[item.id];

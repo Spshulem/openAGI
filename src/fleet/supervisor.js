@@ -11905,9 +11905,10 @@ Command preview: ${card.command ?? "(not supplied)"}`,
 
     const codingMessages = [];
     let chats = [];
-    try { chats = coding.listAllChats({ includeArchived: true }) ?? []; } catch { chats = []; }
+    try { chats = coding.listAllChats({ includeArchived: false }) ?? []; } catch { chats = []; }
     for (const chat of chats) {
       if (!chat?.chatId) continue;
+      if (chat.archived === true || chat.archivedAt) continue;
       const lastSeq = Number.isSafeInteger(chat.lastSeq) ? chat.lastSeq : null;
       const cached = this._codingOwnerMessagesCache.get(chat.chatId);
       if (cached && lastSeq !== null && cached.lastSeq === lastSeq) {
@@ -11916,6 +11917,7 @@ Command preview: ${card.command ?? "(not supplied)"}`,
       }
       const normalized = [];
       let latestOwnerMessageId = null;
+      let firstOwnerMessageId = null;
       let events = [];
       try { events = coding.readAllEvents(chat.chatId) ?? []; } catch { events = []; }
       for (const event of events) {
@@ -11926,10 +11928,18 @@ Command preview: ${card.command ?? "(not supplied)"}`,
         const at = event.ts ?? event.at ?? event.createdAt ?? null;
         if (event.role === "user") {
           const eventSource = String(event.source ?? event.metadata?.origin ?? "").toLowerCase();
-          if (eventSource === "supervisor" || eventSource === "system" || eventSource === "cron") continue;
+          if (["supervisor", "system", "cron", "agent", "orchestrator"].includes(eventSource)) continue;
+          if (isSyntheticAgentDispatchNoise(raw)) continue;
           const text = ownerRequestText(raw, { includeReplies: true });
           if (!text) continue;
           if (isSyntheticAgentDispatchNoise(text)) continue;
+          const isNewGoal = /^\s*\/goal\b/i.test(text);
+          let replyToMessageId = null;
+          if (firstOwnerMessageId === null || isNewGoal) {
+            firstOwnerMessageId = eventId;
+          } else {
+            replyToMessageId = firstOwnerMessageId;
+          }
           latestOwnerMessageId = eventId;
           normalized.push({
             id: eventId,
@@ -11938,10 +11948,12 @@ Command preview: ${card.command ?? "(not supplied)"}`,
             content: text,
             createdAt: at,
             at,
+            ...(replyToMessageId ? { replyToMessageId } : {}),
             metadata: {
               authority: { kind: "owner" },
               source: "coding-chat",
               chatId: chat.chatId,
+              ...(replyToMessageId ? { replyToMessageId } : {}),
               ...(event.sourceEventKey ? { sourceEventKey: event.sourceEventKey } : {})
             }
           });
