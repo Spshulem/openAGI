@@ -667,7 +667,18 @@ export class ToolRegistry {
       && refinedBinding
       && matchesActionTargetBinding(refinedBinding, tool.name, args)
     );
-    const autoApproved = isNonDestructiveOwnerBookkeeping || directiveMatch || conversationalCover || refinedConfirmed;
+    const SESSION_PIVOT_CATEGORIES = new Set(["session_messaging", "session_launch"]);
+    const sessionPivotConfirmed = Boolean(
+      !hardRedLine
+      && !isAutonomyPreferenceMutation
+      && !categoryAlwaysAsk
+      && isOwnerNonVoice
+      && categoryId
+      && SESSION_PIVOT_CATEGORIES.has(categoryId)
+      && turn.approvedSessionPivot
+      && Number(turn.approvedSessionPivot.remaining) > 0
+    );
+    const autoApproved = isNonDestructiveOwnerBookkeeping || directiveMatch || conversationalCover || refinedConfirmed || sessionPivotConfirmed;
     const intentAuthorizesTool = !assentToModelCheckin && (isAutonomyPreferenceMutation
       ? intentFamilies(turn.intent ?? "").includes("preferences")
       : intentCovers(turn.intent ?? "", tool.name));
@@ -691,12 +702,17 @@ export class ToolRegistry {
     if (refinedConfirmed && !insist) {
       turn.refinedConfirmedTools.delete(tool.name);
     }
+    if (sessionPivotConfirmed && !insist && turn.approvedSessionPivot) {
+      turn.approvedSessionPivot.remaining = Math.max(0, Number(turn.approvedSessionPivot.remaining) - 1);
+    }
     const allowedByCategory = (categoryAutoApprove && (directiveMatch || autoCategoryUntainted))
       ? categoryId
       : (isNonDestructiveOwnerBookkeeping && categoryId && turn.supervisorAutoApprove !== true)
         ? categoryId
         : null;
-    let approvedBy = allowedByCategory ? `owner:${owner.via}:category:${allowedByCategory}` : `owner:${owner.via}`;
+    let approvedBy = allowedByCategory
+      ? `owner:${owner.via}:category:${allowedByCategory}`
+      : (sessionPivotConfirmed ? `owner:${owner.via}:failover-pivot` : `owner:${owner.via}`);
     if (
       tainted
       && !insist
@@ -751,7 +767,7 @@ export class ToolRegistry {
       ?? (autoApproved && categoryId ? categoryId : null);
     // A category label can also accompany the owner's assent. Keep actual
     // automatic authorization separate from owner authorization in the receipt.
-    const approvalSource = isNonDestructiveOwnerBookkeeping || ((directiveMatch || autoCategoryUntainted) && !conversationalCover)
+    const approvalSource = isNonDestructiveOwnerBookkeeping || ((directiveMatch || autoCategoryUntainted) && !conversationalCover && !sessionPivotConfirmed)
       ? "automatic" : "owner";
     const claim = this.pendingActions.recordOwnerApproved({
       toolName: tool.name, args, context, summary, reason: context.__reason ?? null,
