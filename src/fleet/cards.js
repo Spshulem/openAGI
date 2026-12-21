@@ -1558,10 +1558,48 @@ function buildSummary(question, row, { headline = "", prMeta = null, agentSummar
     parts.push(cleanBriefProse(row.lastAgentText));
   }
   const joined = parts.filter(Boolean).join(" — ");
-  if (expandedFragment && parts.length === 1) {
-    return clampTextLines(redactSecrets(joined), 460);
+  const signInHint = buildSignInActionHint(question, row, joined);
+  const withHint = signInHint && !joined.toLowerCase().includes(signInHint.marker.toLowerCase())
+    ? `${joined}${joined ? " — " : ""}${signInHint.text}`
+    : joined;
+  if (expandedFragment && parts.length === 1 && !signInHint) {
+    return clampTextLines(redactSecrets(withHint), 460);
   }
-  return clampText(redactSecrets(joined || row?.reason || "Waiting for your decision."), 460);
+  return clampText(redactSecrets(withHint || row?.reason || "Waiting for your decision."), 460);
+}
+
+const SIGN_IN_ASK_RE = /\b(?:sign[- ]?in|log[- ]?in|sso|credentials?|2fa|re-?auth(?:enticat\w*)?)\b/i;
+
+function extractSignInMeta(question, row) {
+  const blob = [question?.title, question?.body, question?.askContext, row?.lastAgentFull, row?.lastAgentText]
+    .filter((v) => typeof v === "string" && v.trim())
+    .join("\n");
+  if (!blob || !SIGN_IN_ASK_RE.test(blob)) return null;
+  const urlMatch = /https:\/\/[^\s)>\]"'`]+/i.exec(blob);
+  const ssoCodeMatch = /\b([A-Z]{4}-[A-Z]{4})\b/.exec(blob);
+  const emailMatch = /\b([a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,})\b/i.exec(blob);
+  const isPlayConsole = /\bplay\s+console|google\s+play|closed[- ]test\s+(?:submission|upload)\b/i.test(blob);
+  const isAwsSso = /\baws\s+sso|buildbetterprodoperator|awsapps\.com\b/i.test(blob);
+  const url = urlMatch ? urlMatch[0].replace(/[.,;!?]+$/, "") : (isPlayConsole ? "https://play.google.com/console" : null);
+  const ssoCode = ssoCodeMatch ? ssoCodeMatch[1] : null;
+  const email = emailMatch ? emailMatch[1] : null;
+  const host = /\bbuildbot\s*3\b/i.test(blob) ? "buildbot3" : (/\bchrome\b/i.test(blob) ? "Chrome on your Mac" : (/\bsafari\b/i.test(blob) ? "Safari on your Mac" : null));
+  if (!url && !ssoCode && !email && !host && !isPlayConsole && !isAwsSso) return null;
+  return { url, ssoCode, email, host, isPlayConsole, isAwsSso };
+}
+
+function buildSignInActionHint(question, row) {
+  const meta = extractSignInMeta(question, row);
+  if (!meta) return null;
+  const bits = [];
+  if (meta.isPlayConsole) bits.push("Open Play Console");
+  else if (meta.isAwsSso) bits.push("Run aws sso login on buildbot3");
+  if (meta.email) bits.push(`as ${meta.email}`);
+  if (meta.host && !meta.isAwsSso) bits.push(`in ${meta.host}`);
+  if (meta.ssoCode) bits.push(`(code ${meta.ssoCode})`);
+  if (meta.url) bits.push(`(${meta.url})`);
+  if (!bits.length) return null;
+  return { marker: meta.ssoCode || meta.url || meta.email || "Play Console", text: bits.join(" ") };
 }
 
 function buildTimeline(question, row, actions = [], prMeta = null) {
@@ -1668,6 +1706,17 @@ function buildResources(question, row, prRef, { openChat = null, sessionTitle = 
       url: openChat.url,
       threadKey,
       ...(serverId && agentId ? { serverId, agentId } : {})
+    });
+  }
+  const signIn = extractSignInMeta(question, row);
+  if (signIn?.url && !resources.some((r) => r.url === signIn.url)) {
+    resources.push({
+      kind: "link",
+      label: signIn.isPlayConsole
+        ? "Open Google Play Console"
+        : (signIn.isAwsSso ? `Open AWS SSO${signIn.ssoCode ? ` (${signIn.ssoCode})` : ""}` : "Open sign-in page"),
+      url: signIn.url,
+      threadKey: null
     });
   }
   return resources;

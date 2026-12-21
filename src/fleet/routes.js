@@ -943,6 +943,7 @@ export function createFleetRoute({ supervisor, pendingActions, dataDir, actAnswe
               portfolio,
               activeWork,
               followThroughWatches: supervisor.store?.state?.followThroughWatches ?? [],
+              ...(typeof supervisor.now === "function" ? { now: supervisor.now() } : {}),
               limit,
               statusFilter: status || null,
               projectFilter: project || null,
