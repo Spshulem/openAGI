@@ -287,12 +287,13 @@ test("openChatFor: the link that opens exactly that chat, or a label that says w
 });
 
 test("thread keys come from the one kind list, Paseo, Workbench, and Coding included", () => {
-  assert.deepEqual(THREAD_KINDS, ["codex", "claude", "conductor", "antigravity", "paseo", "workbench", "coding"]);
-  assert.equal(THREAD_KIND_PATTERN, "codex|claude|conductor|antigravity|paseo|workbench|coding");
-  for (const key of ["codex:019f-a", "claude:abc", "conductor:c.1", "paseo:host.agent", "workbench:sess-1", "antigravity:e8b9db19-dae3-4406-84b6-81df9fff3df8", "coding:chat_0196f000-0000-7000-8000-000000000001"]) assert.equal(isThreadKey(key), true, key);
+  assert.deepEqual(THREAD_KINDS, ["codex", "claude", "conductor", "antigravity", "copilot", "paseo", "workbench", "coding"]);
+  assert.equal(THREAD_KIND_PATTERN, "codex|claude|conductor|antigravity|copilot|paseo|workbench|coding");
+  for (const key of ["codex:019f-a", "claude:abc", "conductor:c.1", "copilot:04e05df2-8aaa-4736-beba-1595044e2ed9", "paseo:host.agent", "workbench:sess-1", "antigravity:e8b9db19-dae3-4406-84b6-81df9fff3df8", "coding:chat_0196f000-0000-7000-8000-000000000001"]) assert.equal(isThreadKey(key), true, key);
   for (const key of ["gemini:x", "paseo:", "paseo:host.agent/other", "paseo:host agent", "antigravity:", "antigravity:a b", "xantigravity:1", "codex:a/b", null, 7]) assert.equal(isThreadKey(key), false, String(key));
   for (const kind of THREAD_KINDS) assert.ok(KIND_NAMES[kind], kind);
   assert.equal(kindName("antigravity"), "Antigravity");
+  assert.equal(kindName("copilot"), "Copilot");
   assert.equal(kindName("other"), "Agent");
 });
 

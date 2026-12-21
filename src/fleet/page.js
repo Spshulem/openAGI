@@ -276,7 +276,7 @@ textarea.reply{display:block;width:100%;min-height:76px;margin-top:10px;padding:
   var painters = new Map();
   var DETAIL_TTL_MS = 20000;
   var MUTE_HOURS = 24;
-  var APP_NAME = { conductor: 'Conductor', codex: 'Codex', claude: 'Claude Code', antigravity: 'Antigravity' };
+  var APP_NAME = { conductor: 'Conductor', codex: 'Codex', claude: 'Claude Code', antigravity: 'Antigravity', copilot: 'GitHub Copilot' };
 
   function $(id) { return document.getElementById(id); }
 
@@ -983,6 +983,7 @@ textarea.reply{display:block;width:100%;min-height:76px;margin-top:10px;padding:
   // Where the reply box sends: the question's own reply when it takes one,
   // else a message to the thread. null: only the agent's app answers it.
   function replyTarget(q, key) {
+    if (key && key.startsWith('copilot:')) return null;
     if (q && q.canReply === true) {
       return { id: 'q:' + q.id, label: 'Send reply', hint: 'Reply to the agent', path: '/fleet/api/questions/' + encodeURIComponent(q.id),
         body: function (text) { return { reply: text }; } };
@@ -996,7 +997,7 @@ textarea.reply{display:block;width:100%;min-height:76px;margin-top:10px;padding:
   // Chat and reply: the conversation, then a box for the owner's own words.
   function chatBlock(parent, key, q, oc) {
     var box = el('div', 'chat', null, parent);
-    el('p', 'k', 'Chat and reply', box);
+    el('p', 'k', key.startsWith('copilot:') ? 'Chat (read-only)' : 'Chat and reply', box);
     var log = el('div', 'log', null, box);
     var paint = function () {
       log.replaceChildren();
@@ -1015,7 +1016,7 @@ textarea.reply{display:block;width:100%;min-height:76px;margin-top:10px;padding:
     var id = 'q:' + q.id;
     var d = el('details', 'chatwrap', null, card);
     d.open = chatOpen.has(id);
-    el('summary', 'btn', 'Chat and reply', d);
+    el('summary', 'btn', key.startsWith('copilot:') ? 'View chat' : 'Chat and reply', d);
     var filled = false;
     var fill = function () {
       if (filled) return;

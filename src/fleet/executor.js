@@ -289,6 +289,7 @@ function antigravityBusy(thread) {
 
 function checkPreconditions(thread, route, message, config, fallback = false, playbook = null) {
   if (!thread?.key) return "no thread";
+  if (thread.kind === "copilot") return "Copilot sessions are read-only";
   if (["paseo-migrated", "paseo-discovery-unavailable"].includes(thread.excluded) || (config?.paseo?.enabled && config.paseo.only && thread.kind !== "paseo" && thread.kind !== "workbench" && thread.kind !== "coding")) return "chat is supervised through Paseo only";
   if (thread.kind === "paseo" && route !== "paseo-send") return "Paseo chats must use their native host and agent";
   if (thread.kind === "workbench" && route !== "workbench-send") return "Workbench sessions must use their native Workbench route";

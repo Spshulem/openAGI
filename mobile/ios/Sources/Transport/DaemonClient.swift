@@ -935,7 +935,7 @@ public actor DaemonClient {
     }
 
     private static func isValidFleetThreadKey(_ key: String) -> Bool {
-        key.range(of: #"^(codex|claude|conductor|antigravity|paseo):[A-Za-z0-9_.-]{1,120}$"#, options: .regularExpression) != nil
+        key.range(of: #"^(codex|claude|conductor|antigravity|copilot|paseo):[A-Za-z0-9_.-]{1,120}$"#, options: .regularExpression) != nil
     }
 
     public func fleetState() async throws -> FleetState {
@@ -1277,7 +1277,7 @@ public actor DaemonClient {
     }
 
     public func fleetUnarchiveThread(key: String) async throws -> FleetCardActResult {
-        guard key.range(of: #"^(codex|claude|conductor|antigravity|paseo):[A-Za-z0-9_.-]{1,120}$"#, options: .regularExpression) != nil else {
+        guard key.range(of: #"^(codex|claude|conductor|antigravity|copilot|paseo):[A-Za-z0-9_.-]{1,120}$"#, options: .regularExpression) != nil else {
             throw DaemonError.malformedResponse
         }
         var request = try authorizedRequest(path: "/fleet/api/threads/\(key)/unarchive", method: "POST")
@@ -1523,7 +1523,7 @@ public actor DaemonClient {
     }
 
     public func fleetOrganizeThread(key: String, project: String?, theme: String?) async throws {
-        guard key.range(of: #"^(codex|claude|conductor|antigravity|paseo):[A-Za-z0-9_.-]{1,120}$"#, options: .regularExpression) != nil else {
+        guard key.range(of: #"^(codex|claude|conductor|antigravity|copilot|paseo):[A-Za-z0-9_.-]{1,120}$"#, options: .regularExpression) != nil else {
             throw DaemonError.malformedResponse
         }
         var request = try authorizedRequest(path: "/fleet/api/threads/\(key)/organize", method: "POST")

@@ -422,8 +422,8 @@ export function threadHealth(state, error = null) {
 
 // A Claude transcript and a Conductor session are the same agent when the
 // Conductor row points at the transcript's session id. Conductor owns status.
-// Antigravity conversations stand alone.
-export function mergeThreads({ codex = [], claude = [], conductor = [], antigravity = [], paseo = [], workbench = [], coding = [] } = {}) {
+// Standalone conversations yield to matching Paseo or native coding sessions.
+export function mergeThreads({ codex = [], claude = [], conductor = [], antigravity = [], copilot = [], paseo = [], workbench = [], coding = [] } = {}) {
   const merged = conductor.filter(Boolean).map((thread) => ({ ...thread }));
   const byClaudeId = new Map();
   for (const thread of merged) if (thread.claudeSessionId) byClaudeId.set(thread.claudeSessionId, thread);
@@ -443,7 +443,7 @@ export function mergeThreads({ codex = [], claude = [], conductor = [], antigrav
       if (prov === "claude") migrated.add(`claude:${sid}`);
     }
   }
-  const legacy = [...codex.filter(Boolean).map(t => ({ ...t })), ...merged, ...loose, ...antigravity.filter(Boolean).map(t => ({ ...t }))];
+  const legacy = [...codex.filter(Boolean).map(t => ({ ...t })), ...merged, ...loose, ...antigravity.filter(Boolean).map(t => ({ ...t })), ...copilot.filter(Boolean).map(t => ({ ...t }))];
   const hasPaseo = paseo.length > 0;
   for (const t of legacy) {
     if (migrated.has(t.key) || migrated.has(`claude:${t.claudeSessionId}`) || (hasPaseo && t.kind === "claude" && t.meta?.paseoOwned === true)) {
@@ -584,6 +584,11 @@ function classifyRest(thread, { pr, infra, now, config, limits, readiness, resul
   if (isRunning(thread, now, limits)) return result("running", "turn in progress");
   // A live session on a permission prompt or dialog waits on the owner's
   // click. A nudge cannot clear it.
+  if (thread.kind === "copilot" && thread.meta?.blockedOnOwner) {
+    return result("needs-human", "blocked on a permission prompt", { ask: {
+      topic: "approval", text: thread.meta.waitingFor || BLOCKED_ON_OWNER_ASK.text, options: ["open thread"]
+    } });
+  }
   if (thread.meta?.blockedOnOwner === true) return result("needs-human", "blocked on a permission prompt", { ask: { ...BLOCKED_ON_OWNER_ASK, options: [...BLOCKED_ON_OWNER_ASK.options] } });
   // Codex request_user_input: the real question is structured, not in the text.
   // A card of acknowledgements ("Okay") only asks nothing.

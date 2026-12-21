@@ -5808,6 +5808,30 @@ test("Paseo genuine 503 overload still backs off, then resumes", async (t) => {
   assert.equal(supervisor.getState().questions.length, 0);
 });
 
+test("Auto observes a standalone Copilot session without dispatching a failing-PR nudge", async t => {
+  const thread = makeThread({ key: "copilot:abc", kind: "copilot", id: "abc" });
+  const { supervisor, delivered } = fixture(t, {
+    mode: "auto", threads: [], deps: { listCopilotThreads: async () => [thread] }
+  });
+  const snapshot = await supervisor.tick({ reason: "test" });
+  assert.equal(snapshot.threads[0].openChat.app, "copilot");
+  assert.equal(canReplyTo({ kind: "agent-ask", threadKey: thread.key }), false);
+  const { delivery } = await supervisor.sendOwnerMessage(thread.key, "continue");
+  assert.equal(delivery.status, "blocked");
+  assert.deepEqual(delivered, []);
+});
+
+test("Copilot permission prompts are answered only in the owning app", async t => {
+  const thread = makeThread({ key: "copilot:abc", kind: "copilot", id: "abc", agentStatus: "waiting",
+    prRefs: [], meta: { blockedOnOwner: true, waitingFor: "Run the sign-in test suite" } });
+  const { supervisor } = fixture(t, { threads: [], mode: "auto", deps: { listCopilotThreads: async () => [thread] } });
+  await supervisor.tick({ reason: "test" });
+  const prompt = supervisor.getState().questions.find(q => q.threadKey === thread.key);
+  assert.equal(prompt.answerIn, "agent app");
+  assert.match(prompt.body, /sign-in test suite/);
+  assert.deepEqual(prompt.options, ["open thread"]);
+});
+
 test("Paseo-only scan skips legacy sources, processes, LB and UI probes", async (t) => {
   let legacyCalls = 0;
   const forbidden = () => { legacyCalls++; throw new Error("legacy probe must not run"); };
@@ -5815,7 +5839,7 @@ test("Paseo-only scan skips legacy sources, processes, LB and UI probes", async 
     env: { OPENAGI_FLEET_PASEO: "1", OPENAGI_FLEET_PASEO_ONLY: "1" },
     deps: {
       readLivePeers: forbidden, listCodexThreads: forbidden, listClaudeThreads: forbidden,
-      listConductorThreads: forbidden, listAntigravityThreads: forbidden,
+      listConductorThreads: forbidden, listAntigravityThreads: forbidden, listCopilotThreads: forbidden,
       readCodexLbErrors: forbidden, findLocalHeavyVerification: forbidden,
       probeBuildBot3: forbidden, checkLb: forbidden, findManagerSession: forbidden,
       listPaseoThreads: async () => [makeThread({ kind: "paseo", key: "paseo:host.chat", id: "chat", cwd: null, repo: null, branch: null, prRefs: [], meta: { serverId: "host", historyKnown: true } })]

@@ -68,7 +68,7 @@ enum SupervisorFormat {
         let trimmed = key.trimmingCharacters(in: .whitespacesAndNewlines)
         guard let colon = trimmed.firstIndex(of: ":") else { return trimmed }
         let prefix = String(trimmed[..<colon]).lowercased()
-        guard ["paseo", "codex", "claude", "conductor", "antigravity"].contains(prefix) else { return trimmed }
+        guard ["paseo", "codex", "claude", "conductor", "antigravity", "copilot"].contains(prefix) else { return trimmed }
         let rest = String(trimmed[trimmed.index(after: colon)...])
         guard rest.count >= 8 else { return trimmed }
         let rawId: String

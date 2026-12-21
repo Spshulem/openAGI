@@ -106,6 +106,7 @@ import { applyPaseoSessionSettings, parsePaseoSettingsTarget, readPaseoSessionSe
 import { OwnerPrecedentStore, checkHardRedLine } from "./precedent-memory.js";
 import { supervisorOwnerGuidance } from "../owner-guidance.js";
 import * as antigravity from "./sources/antigravity.js";
+import * as copilot from "./sources/copilot.js";
 import * as buildbot3 from "./sources/buildbot3.js";
 import * as claude from "./sources/claude.js";
 import * as codex from "./sources/codex.js";
@@ -1394,6 +1395,7 @@ export function riskyQuestion(question) {
 }
 
 export function canReplyTo(question) {
+  if (String(question?.threadKey ?? "").startsWith("copilot:")) return false;
   const isInlineCard = ["agent-card", "prompt"].includes(question?.kind)
     && (
       question?.meta?.app === "paseo"
@@ -6051,7 +6053,7 @@ Command preview: ${card.command ?? "(not supplied)"}`,
       if (kind === "infra") return Boolean(sourceErrors[probe]);
       // Rotated out of a capped scan: not reassessed, so still waiting.
       if (deferred.has(key)) return true;
-      const capped = threads.filter((thread) => thread.kind === kind && (kind !== "antigravity" || !thread.excluded)).length >= config.limits.maxThreads;
+      const capped = threads.filter((thread) => thread.kind === kind && ((kind !== "antigravity" && kind !== "copilot") || !thread.excluded)).length >= config.limits.maxThreads;
       return !seen.has(key) && (Boolean(sourceErrors[kind]) || capped);
     };
     for (const key of [...this.uiBlockedSince.keys()]) if (!now.has(key) && !hidden(key)) this.uiBlockedSince.delete(key);
@@ -6192,6 +6194,11 @@ Command preview: ${card.command ?? "(not supplied)"}`,
       return listCodingFleetThreads({
         listAllChats: () => [chat], readEvents: (...args) => store.readEvents(...args)
       }).find(entry => entry.key === thread.key) ?? null;
+    }
+    if (thread?.kind === "copilot") {
+      const read = Promise.resolve().then(() => (d.listCopilotThreads ?? copilot.listCopilotThreads)(config, { now: this.now(), only: [thread.id] }));
+      const fresh = await withTimeout(read, SOURCE_TIMEOUT_MS, "copilot");
+      return (fresh ?? []).find((entry) => entry.key === thread.key) ?? null;
     }
     if (thread?.kind === "antigravity") {
       const read = Promise.resolve().then(() => (d.listAntigravityThreads ?? antigravity.listAntigravityThreads)(config, { now: this.now(), only: [thread.id] }));
@@ -8050,6 +8057,7 @@ Command preview: ${card.command ?? "(not supplied)"}`,
     const { idempotencyKey = null, resume = false } = opts ?? {};
     const raw = String(message ?? "").trim();
     const cleanKey = String(threadKey ?? "").trim();
+    if (cleanKey.startsWith("copilot:")) return { delivery: { status: "blocked", route: null, detail: "Answer in GitHub Copilot. This session is read-only." } };
     const isSupervisorInternal = Boolean(
       opts?.resume
       || opts?.sensitive
@@ -15494,6 +15502,7 @@ Command preview: ${card.command ?? "(not supplied)"}`,
     const freshSources = new Set();
     const asked = [
       ...(paseoOnly ? [] : ["codex", "claude", "conductor", "antigravity"]),
+      ...(!paseoOnly && this.config.copilot?.enabled ? ["copilot"] : []),
       ...(this.config.paseo?.enabled ? ["paseo"] : []),
       ...(this._isWorkbenchConnected() ? ["workbench"] : []),
       // As the scan reads them: codex-lb whenever not Paseo-only; BuildBot3
@@ -15533,7 +15542,7 @@ Command preview: ${card.command ?? "(not supplied)"}`,
     // not a stale source.
     const scanned = new Set(asked);
     for (const key of health.keys()) {
-      const scanSource = ["codex", "claude", "conductor", "antigravity", "paseo", "workbench", "bb3", "lb", "storage"].includes(key);
+      const scanSource = ["codex", "claude", "conductor", "antigravity", "copilot", "paseo", "workbench", "bb3", "lb", "storage"].includes(key);
       if ((scanSource && !scanned.has(key)) || (key === "github" && this.skip.github)
           || (key.startsWith("paseo-host:") && !this.config.paseo?.enabled)) health.forget(key);
     }
@@ -15664,10 +15673,11 @@ Command preview: ${card.command ?? "(not supplied)"}`,
     // The Codex keys whose open card this tick's scan settled (see act).
     const cardScanned = new Set();
     const storageOn = Boolean(this.config.storage?.enabled);
-    const [codexThreads, claudeThreads, conductorThreads, antigravityThreads, paseoThreads, workbenchThreads, lbErrors, localVerify, bb3, lb] = await Promise.all([
+    const [codexThreads, claudeThreads, conductorThreads, copilotThreads, antigravityThreads, paseoThreads, workbenchThreads, lbErrors, localVerify, bb3, lb] = await Promise.all([
       paseoOnly ? [] : guard("codex", () => (d.listCodexThreads ?? codex.listCodexThreads)(config, { now: started, run, cardScanned }), []),
       paseoOnly ? [] : guard("claude", () => (d.listClaudeThreads ?? claude.listClaudeThreads)(config, { now: started, peers }), []),
       paseoOnly ? [] : guard("conductor", () => (d.listConductorThreads ?? conductor.listConductorThreads)(config, { now: started, peers }), []),
+      paseoOnly || !config.copilot?.enabled ? [] : guard("copilot", () => (d.listCopilotThreads ?? copilot.listCopilotThreads)(config, { now: started }), []),
       paseoOnly ? [] : guard("antigravity", () => (d.listAntigravityThreads ?? antigravity.listAntigravityThreads)(config, { now: started, run, fetchImpl: d.fetchImpl }), []),
       guard("paseo", () => (d.listPaseoThreads ?? (this.paseoSource ??= createPaseoSource({ factory: d.paseoFactory })))(config), []),
       guard("workbench", () => (d.listWorkbenchThreads ?? listWorkbenchThreads)(config, { client: this.runtime?.workbench ?? null, now: started }), []),
@@ -15717,6 +15727,7 @@ Command preview: ${card.command ?? "(not supplied)"}`,
       claude: claudeThreads ?? [],
       conductor: conductorThreads ?? [],
       antigravity: antigravityThreads ?? [],
+      copilot: copilotThreads ?? [],
       paseo: activePaseoThreads,
       workbench: workbenchThreads ?? [],
       coding: codingThreads
@@ -15966,7 +15977,7 @@ Command preview: ${card.command ?? "(not supplied)"}`,
     if (config.paseo?.enabled && sourceErrors.paseo) for (const kind of THREAD_KINDS) unknownKinds.add(kind);
     // A source that returned a full page may have evicted older live threads,
     // so a missing thread of that kind is not proof it is gone.
-    const cappedKinds = new Set(THREAD_KINDS.filter((kind) => threads.filter((thread) => thread.kind === kind && (kind !== "antigravity" || !thread.excluded)).length >= config.limits.maxThreads));
+    const cappedKinds = new Set(THREAD_KINDS.filter((kind) => threads.filter((thread) => thread.kind === kind && ((kind !== "antigravity" && kind !== "copilot") || !thread.excluded)).length >= config.limits.maxThreads));
     // A failed disk read, or an SD card mounted but unreadable, is unknown.
     const storageUnknown = storageOn && (Boolean(sourceErrors.storage) || this.storage.sdUnknown);
     // Deliver any queued owner Paseo messages as soon as their target sessions

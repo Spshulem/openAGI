@@ -13,6 +13,7 @@ import path from "node:path";
 // running one on the developer's machine must not answer test runtimes.
 for (const key of [
   "CODEX_HOME",
+  "COPILOT_HOME",
   "CCODEX_HOME",
   "CODEX_LB_API_KEY",
   "CODEX_API_KEY",

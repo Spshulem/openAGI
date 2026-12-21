@@ -10,7 +10,7 @@ import os from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 
-export const THREAD_KINDS = Object.freeze(["codex", "claude", "conductor", "antigravity", "paseo", "workbench", "coding"]);
+export const THREAD_KINDS = Object.freeze(["codex", "claude", "conductor", "antigravity", "copilot", "paseo", "workbench", "coding"]);
 // The one list every thread-key matcher is built from (server routes, the
 // broker's and the phone's allowlists): "kind:id", the id as sources mint it.
 export const THREAD_KIND_PATTERN = THREAD_KINDS.join("|");
@@ -42,7 +42,7 @@ export function isSelfThread(thread, config) {
   if (thread.kind === "paseo") {
     for (const alias of thread.meta?.aliases ?? []) {
       if (typeof alias !== "string") continue;
-      const match = /^(?:codex|claude|conductor|antigravity):(.+)$/.exec(alias);
+      const match = /^(?:codex|claude|conductor|antigravity|copilot):(.+)$/.exec(alias);
       if (match) identities.push(alias, match[1]);
     }
   }
@@ -50,7 +50,7 @@ export function isSelfThread(thread, config) {
 }
 
 // What the owner calls each kind's app in questions and labels.
-export const KIND_NAMES = Object.freeze({ codex: "Codex", claude: "Claude", conductor: "Conductor", antigravity: "Antigravity", paseo: "Paseo", workbench: "Workbench", coding: "OpenAGI" });
+export const KIND_NAMES = Object.freeze({ codex: "Codex", claude: "Claude", conductor: "Conductor", antigravity: "Antigravity", copilot: "Copilot", paseo: "Paseo", workbench: "Workbench", coding: "OpenAGI" });
 
 export function kindName(kind) {
   return KIND_NAMES[kind] ?? "Agent";
@@ -300,6 +300,8 @@ export function defaultPaths(home = os.homedir(), exists = fs.existsSync) {
     home,
     codexHome: path.join(home, ".codex"),
     claudeHome: path.join(home, ".claude"),
+    // Copilot sessions: session-state/<id>/events.jsonl.
+    copilotHome: path.join(home, ".copilot"),
     conductorDb: path.join(home, "Library", "Application Support", "com.conductor.app", "conductor.db"),
     buzzEndpointFile: path.join(home, ".claude", "buzz", "endpoint"),
     codexLbEnvFile: codexLbCandidates.find((candidate) => exists(candidate)) ?? codexLbCandidates[0],
@@ -692,6 +694,9 @@ export function resolveFleetConfig(env = process.env, overrides = {}) {
         ...overrides.paseo
       };
     })(),
+    copilot: {
+      enabled: overrides.copilot?.enabled ?? !envOff(env.OPENAGI_FLEET_COPILOT)
+    },
     antigravity: {
       enabled: overrides.antigravity?.enabled ?? !envOff(env.OPENAGI_FLEET_ANTIGRAVITY)
     },
@@ -752,7 +757,7 @@ export function resolveFleetConfig(env = process.env, overrides = {}) {
         : {}),
       ...(overrides.limits ?? {})
     },
-    paths: { ...defaultPaths(home), ...(overrides.paths ?? {}) },
+    paths: { ...defaultPaths(home), ...(path.isAbsolute(env.COPILOT_HOME ?? "") ? { copilotHome: env.COPILOT_HOME } : {}), ...(overrides.paths ?? {}) },
     bins: { ...defaultBinaries(home), ocu: resolveOcuPath(env, { home }), ...(overrides.bins ?? {}) }
   };
 }
@@ -945,6 +950,7 @@ export function openChatFor(thread) {
   if (target?.app === "codex") return { app: "codex", url: target.deepLink, label: `${title || "untitled thread"} (Codex)`, note: null };
   const where = name(thread.workspace) || folder;
   if (thread.kind === "antigravity") return { app: "antigravity", url: null, label: `${[where, title && !sameName(title, where) ? title : ""].filter(Boolean).join(" · ") || "untitled conversation"} (Antigravity)`, note: "Antigravity has no link to one conversation: open it in Antigravity and pick it in the sidebar." };
+  if (thread.kind === "copilot") return { app: "copilot", url: null, label: `${[where, title && !sameName(title, where) ? title : ""].filter(Boolean).join(" · ") || "untitled chat"} (GitHub Copilot)`, note: "A GitHub Copilot session: open it in VS Code (Chat view) or run copilot --resume in its folder." };
   if (thread.kind === "conductor") return { app: "conductor", url: null, label: `${[where, title].filter(Boolean).join(" · ") || "untitled chat"} (Conductor)`, note: "Conductor gave no workspace or session id for this chat; open it from the sidebar." };
   if (thread.kind === "codex") {
     const inConductor = thread.meta?.originator === CONDUCTOR_CODEX_ORIGINATOR;
@@ -1290,8 +1296,8 @@ export async function openImmutableDb(filePath) {
 
 /**
  * @typedef {Object} FleetThread
- * @property {string} key                 "codex:<id>" | "claude:<sessionId>" | "conductor:<sessionId>" | "antigravity:<conversationId>"
- * @property {"codex"|"claude"|"conductor"|"antigravity"} kind
+ * @property {string} key                 "codex:<id>" | "claude:<sessionId>" | "conductor:<sessionId>" | "antigravity:<conversationId>" | "copilot:<sessionId>"
+ * @property {"codex"|"claude"|"conductor"|"antigravity"|"copilot"} kind
  * @property {string} id
  * @property {string} title
  * @property {string|null} cwd

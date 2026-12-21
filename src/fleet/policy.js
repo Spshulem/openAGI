@@ -92,6 +92,8 @@ export function chooseRoute(thread, mode, delivery = null) {
   if (thread.kind === "coding") return "coding-send";
   if (thread.kind === "workbench") return "workbench-send";
   if (thread.kind === "antigravity") return "antigravity-send";
+  // Copilot sessions are watched, never driven.
+  if (thread.kind === "copilot") return null;
   const ui = deliveryOf(delivery);
   if (ui.mode !== "cli") {
     const target = uiTargetFor(thread);
@@ -1881,6 +1883,7 @@ function stripTags(text) {
 }
 
 function question(ctx, title, body, options, dedupeKey, kind) {
+  if (ctx.thread?.kind === "copilot") options = ["open thread"];
   return clampQuestion({ title, body, options, dedupeKey, kind }, ctx.limits);
 }
 
