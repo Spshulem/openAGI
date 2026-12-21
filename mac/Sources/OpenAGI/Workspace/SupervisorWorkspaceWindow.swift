@@ -1569,10 +1569,10 @@ struct SupervisorWorkspaceView: View {
 
               let projSummary = cachedProjectsSummary
               let projBadgeText: String? = projSummary.waitingOnYouProjects > 0
-                ? "\(projSummary.waitingOnYouProjects)"
-                : (projSummary.pinnedProjects > 0
-                  ? "\(projSummary.pinnedProjects)"
-                  : (projSummary.totalProjects > 0 ? "\(projSummary.totalProjects)" : nil))
+                ? (projSummary.totalProjects > projSummary.waitingOnYouProjects
+                  ? "\(projSummary.waitingOnYouProjects)/\(projSummary.totalProjects)"
+                  : "\(projSummary.waitingOnYouProjects)")
+                : (projSummary.totalProjects > 0 ? "\(projSummary.totalProjects)" : nil)
               sidebarNavRow(
                 title: "Projects",
                 systemImage: "square.grid.2x2",
