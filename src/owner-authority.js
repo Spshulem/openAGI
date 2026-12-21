@@ -578,12 +578,44 @@ export function isDirectOwnerAnswerToQuestion(intent, previousAssistantText) {
   return meaningfulTokens.length >= 2;
 }
 
+const OWNER_BUG_REPORT_LEADING_QUERY_RE =
+  /^\s*(?:what(?:'s|’s|\s+(?:is|are|was|were|did|does|happened))?|why(?:'s|’s|\s+(?:is|are|did|does|was))?|how(?:'s|’s|\s+(?:is|are|did|does|come))?|where(?:'s|’s|\s+(?:is|are))?|when(?:'s|’s|\s+(?:is|was|did))?|who(?:'s|’s|\s+(?:is|was))?|is\s+(?:it|this|that|there)|are\s+(?:there|they|those|these)|was\s+(?:it|this|that)|did\s+(?:it|this|that|they)|has\s+(?:it|this|that)|have\s+(?:they|we))\b/i;
+
+const OWNER_BUG_REPORT_RE = new RegExp(
+  "(?:" + [
+    String.raw`\bstopped\s+(?:like\s+)?(?:working|counting|loading|responding|updating|sending|running|syncing)\b`,
+    String.raw`\b(?:froze|frozen|crashed|crashing|stuck\s+(?:at|on|in|loading|spinning|working)|keeps?\s+(?:crashing|failing|spinning|freezing|hanging|looping|reloading|truncating|cutting\s+off|overlapping))\b`,
+    String.raw`\b(?:isn['’]?t|is\s+not|aren['’]?t|are\s+not|doesn['’]?t|does\s+not|didn['’]?t|did\s+not|won['’]?t|will\s+not|never)\s+(?:work(?:ing)?|send(?:ing)?|sent|load(?:ing)?|save(?:d|ing)?|update(?:d|ing)?|confirm(?:ed)?|count(?:ing)?|finish(?:ed)?|appear(?:ed)?|open(?:ing)?|sync(?:ing)?|respond(?:ing)?|render(?:ing)?|show(?:ing)?|clear(?:ed|ing)?)\b`,
+    String.raw`\b(?:should(?:'ve|’ve|\s+have)|was\s+supposed\s+to|supposed\s+to)\s+(?:have\s+)?(?:sent|send|confirmed?|worked?|saved?|updated?|cleared?|closed?|opened?|loaded?|shown|rendered|disappeared?|finished?|routed?)\b`,
+    String.raw`\b(?:is|are|looks?|feels?)\s+(?:completely\s+|totally\s+|really\s+|super\s+|still\s+)?(?:broken|buggy|glitchy|haphazard|a\s+mess|garbled|unreadable|clipped|cut\s+off|overlapp(?:ing|ed)|squeezed|unresponsive)\b`,
+    String.raw`\b(?:gave\s+me\s+(?:an?\s+|this\s+)?error|threw\s+an?\s+error|shows?\s+(?:an?\s+|raw\s+)?error|blank\s+screen|white\s+screen)\b`
+  ].join("|") + ")",
+  "i"
+);
+
+// Recognizes declarative owner bug/defect reports (e.g., "the countdown
+// stopped counting, it should've sent and confirmed") even without an
+// imperative verb like "fix". Passive questions, refusals, and prohibitions
+// always return false. Hard Red Lines remain strictly gated in ToolRegistry.
+export function isOwnerBugOrDefectReport(intent) {
+  const unquoted = stripQuotedText(String(intent ?? "")).trim();
+  if (!unquoted) return false;
+  const cleaned = unquoted.replace(DELEGATION_RED_LINE_CARVEOUT_RE, " ");
+  if (DELEGATION_GLOBAL_VETO_RE.test(cleaned)) return false;
+  if (DIRECT_ANSWER_LEADING_REFUSAL_RE.test(unquoted)) return false;
+  if (/\?\s*$/.test(unquoted)) return false;
+  if (DIRECT_ANSWER_PASSIVE_QUERY_RE.test(unquoted)) return false;
+  if (OWNER_BUG_REPORT_LEADING_QUERY_RE.test(unquoted)) return false;
+  return OWNER_BUG_REPORT_RE.test(unquoted);
+}
+
 export function isSupervisorActionableDirective(intent, options = {}) {
   const value = String(intent ?? "").trim();
   if (!value) return false;
   if (intentFamilies(value).length > 0) return true;
   if (isConversationalAssentOrChoice(value, options.previousAssistantText)) return true;
   if (isDirectOwnerAnswerToQuestion(value, options.previousAssistantText)) return true;
+  if (isOwnerBugOrDefectReport(value)) return true;
   if (FOLLOW_THROUGH_DIRECTIVE_RE.test(stripQuotedText(value))) return true;
   const prev = stripQuotedText(String(options.previousAssistantText ?? "")).trim();
   if (prev && SEND_VERIFICATION_QUERY_RE.test(value) && PRIOR_HANDOFF_CLAIM_RE.test(prev)) {
