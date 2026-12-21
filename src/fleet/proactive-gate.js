@@ -12,6 +12,11 @@ export { isClosedOrContradictoryDecision } from "./decision-context.js";
 
 const LEGACY_PROACTIVE_PREFIX_RE = /^\s*\*\*(?:Supervisor check-in|Post-send verification)\b/i;
 const FOLLOW_THROUGH_PREFIX_RE = /^\s*\*\*Post-send verification\b/i;
+export const REWRITE_ONLY_KINDS = new Set([
+  "follow_through_verification",
+  "handoff-watch-result",
+  "handoff-watch-question-card"
+]);
 const CRITICAL_DECISION_KINDS = new Set(["ready", "merge", "risky", "prompt", "infra", "storage", "self-fix", "urgent-project"]);
 const HUB_DEDUPE_TTL_MS = 4 * 60 * 60_000;
 const REVIEW_ERROR_BACKOFF_MS = 5 * 60_000;
@@ -189,6 +194,7 @@ function formatRecentConversationForReview(messages = [], maxMessages = 10, maxC
 // conversation context instead of blindly blasting mechanical templates.
 export async function reviewProactiveUpdateWithAgent({
   candidateText,
+  sourceText = null,
   kind = "proactive_supervisor_delta",
   decisionKeys = [],
   recentMessages = [],
@@ -196,14 +202,16 @@ export async function reviewProactiveUpdateWithAgent({
   modelProvider = null,
   judgeFn = null,
   failClosed = false,
+  rewriteOnly = false,
   ownerName = null,
   assistantName = null
 } = {}) {
   const cleanCandidate = String(candidateText ?? "").trim();
   if (!cleanCandidate) return { send: false, reason: "empty", agentReviewed: false };
   const isFollowThrough = kind === "follow_through_verification";
+  const forceRewriteOnly = Boolean(rewriteOnly) || REWRITE_ONLY_KINDS.has(kind);
   const preserveDecision = kind === "proactive_supervisor_delta" && decisionKeys.length > 0;
-  const strictFailClosed = Boolean(failClosed) && !isFollowThrough;
+  const strictFailClosed = Boolean(failClosed) && !isFollowThrough && !forceRewriteOnly;
 
   if (typeof judgeFn === "function") {
     let verdict;
@@ -263,36 +271,64 @@ export async function reviewProactiveUpdateWithAgent({
     assistantName: assistant
   });
 
-  const instructions = [
-    `You are ${assistant}, ${ownerPossessive} OpenAGI Supervisor agent, deciding whether to proactively interrupt ${owner} in Supervisor chat with a candidate update.`,
-    "You have ZERO tools on this turn. Think carefully about usefulness and context awareness before sending anything.",
-    "Suppress the update (`\"send\": false`) if ANY of these are true:",
-    `1. You already sent ${owner} essentially the same update, decision, or project/PR blocker recently in the conversation history.`,
-    `2. ${owner === "the owner" ? "The owner" : owner} recently told you to stop, mute, pause, or ignore updates on this project/topic or in general.`,
-    "3. The candidate contradicts itself (e.g. says the goal is already closed/done/merged while asking for a decision, or reports a normal finished turn as an owner blocker).",
-    `4. It adds no actionable new information that warrants interrupting ${owner} right now.`,
-    `Approve (\`"send": true\`) ONLY if there is a genuinely new, concrete, actionable decision or real failure ${owner} needs to know about right now.`,
-    cadence === "quiet_until_ready"
-      ? "Cadence is quiet_until_ready: include ONLY merge-ready PRs, tool permission prompts, or hard infra/storage blockers — drop routine check-ins, and suppress if nothing critical remains."
-      : null,
-    preserveDecision
-      ? "Judge only whether to send this exact decision record. The application will preserve its wording, evidence, options and recommendation."
-      : formatPref
-      ? `When sending, strictly follow ${ownerPossessive} saved update format preference (use real Markdown line breaks and blank lines between headings, sections, and numbered items — never collapse items into a single line): ${formatPref}`
-      : "When sending, write a crisp, context-aware Markdown update using real line breaks and blank lines between headings, sections, and numbered items (remove any duplicate items, keep every real option and recommendation intact, include Goal, Where it stands, and exact Decision needed; never collapse multiple items onto one line or dump raw mechanical boilerplate).",
-    "Respond with ONLY valid JSON: {\"send\": true|false, \"reason\": \"short explanation\", \"message\": \"final markdown message with real \\n newlines when send is true\"}."
-  ].filter(Boolean).join("\n");
+  const instructions = forceRewriteOnly
+    ? [
+        `You are ${assistant}, ${ownerPossessive} sharp human chief of staff texting a busy founder.`,
+        "You have ZERO tools on this turn. Your job is to ALWAYS deliver this update (never suppress it) rewritten as crisp, plain-English human copy.",
+        "Hard formatting rules:",
+        "- NEVER use robotic labels like 'Post-send verification', 'Handoff update', 'Session:', 'Action card:', 'What happened:', 'Directive:', or 'Limits I set:'.",
+        "- NEVER paste raw internal IDs (no `paseo:srv_...`, `coding:...`, `fq_...`, `act_...`, `chat_...`, or UUIDs).",
+        "- NEVER paste or flatten Markdown tables (`| col | col |`); distill the real takeaway or verdicts into 1-3 crisp plain-English lines.",
+        "- NEVER cut off mid-sentence.",
+        "Structure (keep it tight — ideally 2-6 short lines total):",
+        "1. Bold headline naming the workstream + plain outcome (e.g. '**Defense Chronicles (#45) — ready to merge**' or '**Ads checkup — done**').",
+        "2. 1-3 plain lines with what actually happened, changed, or is blocked (only facts and PR/CI verdict that matter).",
+        `3. If ${owner} needs to decide or do anything, end with a crisp '**How to answer:**' (or '**Next:**') line telling them plainly what to do and the exact short words to reply with. If nothing is needed, say nothing is needed or omit.`,
+        "Respond with ONLY valid JSON: {\"send\": true, \"reason\": \"humanized\", \"message\": \"final concise markdown message with real \\n newlines\"}."
+      ].join("\n")
+    : [
+        `You are ${assistant}, ${ownerPossessive} OpenAGI Supervisor agent, deciding whether to proactively interrupt ${owner} in Supervisor chat with a candidate update.`,
+        "You have ZERO tools on this turn. Think carefully about usefulness and context awareness before sending anything.",
+        "Suppress the update (`\"send\": false`) if ANY of these are true:",
+        `1. You already sent ${owner} essentially the same update, decision, or project/PR blocker recently in the conversation history.`,
+        `2. ${owner === "the owner" ? "The owner" : owner} recently told you to stop, mute, pause, or ignore updates on this project/topic or in general.`,
+        "3. The candidate contradicts itself (e.g. says the goal is already closed/done/merged while asking for a decision, or reports a normal finished turn as an owner blocker).",
+        `4. It adds no actionable new information that warrants interrupting ${owner} right now.`,
+        `Approve (\`"send": true\`) ONLY if there is a genuinely new, concrete, actionable decision or real failure ${owner} needs to know about right now.`,
+        cadence === "quiet_until_ready"
+          ? "Cadence is quiet_until_ready: include ONLY merge-ready PRs, tool permission prompts, or hard infra/storage blockers — drop routine check-ins, and suppress if nothing critical remains."
+          : null,
+        preserveDecision
+          ? "Judge only whether to send this exact decision record. The application will preserve its wording, evidence, options and recommendation."
+          : formatPref
+          ? `When sending, strictly follow ${ownerPossessive} saved update format preference (use real Markdown line breaks and blank lines between headings, sections, and numbered items — never collapse items into a single line): ${formatPref}`
+          : "When sending, write a crisp, human, context-aware Markdown update using real line breaks and blank lines. Never dump raw internal IDs (`paseo:srv_...`, `fq_...`, UUIDs) or pipe-flattened Markdown tables, and always end with a clear plain-English 'How to answer' line when the owner needs to decide.",
+        "Respond with ONLY valid JSON: {\"send\": true|false, \"reason\": \"short explanation\", \"message\": \"final markdown message with real \\n newlines when send is true\"}."
+      ].filter(Boolean).join("\n");
 
-  const input = [
-    `Current cadence preference: ${cadence}`,
-    `Update kind: ${kind}`,
-    "",
-    "Recent Supervisor conversation (oldest to newest):",
-    recentHistory,
-    "",
-    "Candidate proactive update to evaluate:",
-    clampTextLines(cleanCandidate, 5500)
-  ].join("\n");
+  const rewriteSource = forceRewriteOnly && typeof sourceText === "string" && sourceText.trim()
+    ? sourceText.trim()
+    : cleanCandidate;
+  const input = forceRewriteOnly
+    ? [
+        `Update kind: ${kind}`,
+        "",
+        "Recent Supervisor conversation (for tone and context):",
+        recentHistory,
+        "",
+        "Raw update/source to rewrite into plain English for the owner:",
+        clampTextLines(rewriteSource, 3200)
+      ].join("\n")
+    : [
+        `Current cadence preference: ${cadence}`,
+        `Update kind: ${kind}`,
+        "",
+        "Recent Supervisor conversation (oldest to newest):",
+        recentHistory,
+        "",
+        "Candidate proactive update to evaluate:",
+        clampTextLines(cleanCandidate, 5500)
+      ].join("\n");
 
   // modelCalled: the provider request went out, whatever came back (the
   // usage meter counts it; a bad or missing verdict was still spent).
@@ -306,6 +342,18 @@ export async function reviewProactiveUpdateWithAgent({
       agent: { id: "supervisor-proactive-gate", name: assistant }
     });
     const parsed = extractJsonObject(result?.text ?? "");
+    if (forceRewriteOnly) {
+      const composed = parsed && typeof parsed.message === "string" && parsed.message.trim().length >= 20
+        ? clampTextLines(redactSecrets(parsed.message.trim()), 6000)
+        : cleanCandidate;
+      return {
+        send: true,
+        text: composed,
+        reason: parsed?.message ? "humanized_by_agent" : "rewrite_fallback",
+        agentReviewed: Boolean(parsed?.message),
+        modelCalled: true
+      };
+    }
     if (!parsed || typeof parsed.send !== "boolean") {
       if (!isFollowThrough) {
         return { send: false, deferred: true, reason: "unparseable_agent_verdict", agentReviewed: false, modelCalled: true };
@@ -331,6 +379,9 @@ export async function reviewProactiveUpdateWithAgent({
       modelCalled: true
     };
   } catch {
+    if (forceRewriteOnly) {
+      return { send: true, text: cleanCandidate, reason: "rewrite_error_fallback", agentReviewed: false, modelCalled: true };
+    }
     if (!isFollowThrough) {
       return { send: false, deferred: true, reason: "agent_review_error", agentReviewed: false, modelCalled: true };
     }
@@ -476,11 +527,13 @@ export function createHubProactiveGuard({
 
   const evaluateSerialized = async ({
     text,
+    sourceText = null,
     kind = "proactive_supervisor_delta",
     decisionKeys = [],
     decisionTokens = [],
     decisionKinds = [],
     alreadyAgentReviewed = false,
+    rewriteOnly = false,
     skipCooldown = false,
     judgeFn = null,
     persist = null
@@ -525,13 +578,15 @@ export function createHubProactiveGuard({
       }
       const verdict = await reviewProactiveUpdateWithAgent({
         candidateText: cleanText,
+        sourceText,
         kind,
         decisionKeys: cleanKeys,
         recentMessages,
         preferences: prefs,
         modelProvider: getModelProvider?.() ?? null,
         judgeFn: judgeFn ?? judgeProactiveUpdate,
-        failClosed: Boolean(failClosed) && !bypassCooldown
+        failClosed: Boolean(failClosed) && !bypassCooldown,
+        rewriteOnly: Boolean(rewriteOnly) || REWRITE_ONLY_KINDS.has(kind)
       });
       agentReviewed = verdict.agentReviewed;
       modelCalled = verdict.modelCalled === true;

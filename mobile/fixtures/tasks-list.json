@@ -21,7 +21,8 @@
       "createdAt": "2026-09-24T05:31:34.778Z",
       "updatedAt": "2026-09-24T05:31:34.778Z",
       "completedAt": null,
-      "completedVia": null
+      "completedVia": null,
+      "resultSummary": null
     },
     {
       "id": "task_d736413480614ea7",
@@ -44,7 +45,8 @@
       "createdAt": "2026-09-24T05:31:34.798Z",
       "updatedAt": "2026-09-24T05:31:34.798Z",
       "completedAt": null,
-      "completedVia": null
+      "completedVia": null,
+      "resultSummary": null
     },
     {
       "id": "task_fae45a0dec2245ce",
@@ -67,7 +69,8 @@
       "createdAt": "2026-09-24T05:31:34.788Z",
       "updatedAt": "2026-09-24T05:31:34.788Z",
       "completedAt": null,
-      "completedVia": null
+      "completedVia": null,
+      "resultSummary": null
     },
     {
       "id": "task_f1830d36b2c24040",
@@ -90,7 +93,8 @@
       "createdAt": "2026-09-24T05:31:34.824Z",
       "updatedAt": "2026-09-24T05:31:34.824Z",
       "completedAt": null,
-      "completedVia": null
+      "completedVia": null,
+      "resultSummary": null
     },
     {
       "id": "task_5f51dcd2aa414b7f",
@@ -113,7 +117,8 @@
       "createdAt": "2026-09-24T05:31:34.814Z",
       "updatedAt": "2026-09-24T05:31:34.814Z",
       "completedAt": null,
-      "completedVia": null
+      "completedVia": null,
+      "resultSummary": null
     }
   ],
   "stats": {

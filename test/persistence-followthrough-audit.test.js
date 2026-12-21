@@ -543,7 +543,9 @@ test("FleetSupervisor post-delivery followThroughWatch posts verified blocker to
     assert.equal(sup.store.openFollowThroughWatches().length, 0);
     assert.ok(appendedMessages.length >= 1);
     assert.equal(appendedMessages[0].sessionId, "devices:supervisor:main");
-    assert.match(appendedMessages[0].content, /Post-send verification/i);
+    assert.doesNotMatch(appendedMessages[0].content, /Post-send verification/i);
+    assert.doesNotMatch(appendedMessages[0].content, /paseo:srv_/i);
+    assert.match(appendedMessages[0].content, /needs you/i);
     assert.match(appendedMessages[0].content, /Submission: not started|xcodebuild -license accept/i);
   });
 });

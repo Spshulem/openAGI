@@ -2698,6 +2698,12 @@ export class RemoteFleetSupervisor {
           proactive: notice.proactive !== false,
           proactiveMeta: { kind, mirroredFromNode: this.nodeId }
         };
+        const cleanMetadata = notice.metadata && typeof notice.metadata === 'object'
+          ? Object.fromEntries(Object.entries(notice.metadata).filter(([k]) => k !== 'rawContext'))
+          : {};
+        const rawContext = typeof notice.metadata?.rawContext === 'string' && notice.metadata.rawContext.trim()
+          ? notice.metadata.rawContext.trim().slice(0, 2400)
+          : null;
         const persistFn = (finalText, reviewedFlag) => {
           const appendedRes = appendSharedThreadMessages(sessionStore, 'supervisor', {
             conversationId: 'main',
@@ -2712,16 +2718,21 @@ export class RemoteFleetSupervisor {
               sessionId: 'devices:supervisor:main',
               proactive: true,
               at: atIso,
-              metadata: notice.metadata ?? {}
+              metadata: cleanMetadata
             });
           }
           return { ok: true };
         };
         if (typeof this.runtime?.hubProactiveGuard?.evaluate === 'function') {
+          const isRewriteOnly = kind === 'follow_through_verification'
+            || kind === 'handoff-watch-result'
+            || kind === 'handoff-watch-question-card';
           const verdict = await this.runtime.hubProactiveGuard.evaluate({
             text: notice.text,
+            sourceText: rawContext,
             kind,
-            alreadyAgentReviewed: kind === 'follow_through_verification',
+            alreadyAgentReviewed: false,
+            rewriteOnly: isRewriteOnly,
             persist: async (finalText, { agentReviewed } = {}) => persistFn(finalText, agentReviewed === true)
           });
           const deferred = Boolean(verdict?.deferred === true || verdict?.reason === 'hub_cooldown' || verdict?.reason === 'persist_failed');

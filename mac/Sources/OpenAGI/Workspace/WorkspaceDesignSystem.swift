@@ -717,6 +717,7 @@ struct WorkspaceStatusCardSection: Equatable, Hashable {
     case needsReview
     case done
     case active
+    case muted
   }
 
   let title: String
@@ -773,7 +774,7 @@ enum WorkspaceMarkdownSectionGrouper {
       if i + 1 < blocks.count,
          let title = sectionTitle(from: blocks[i]),
          let rows = structuredRows(from: blocks[i + 1]) {
-        let (badgeLabel, tone) = classifyTone(rows: rows, ownerSection: ownerSectionLevel != nil)
+        let (badgeLabel, tone) = classifyTone(title: title, rows: rows, ownerSection: ownerSectionLevel != nil)
         result.append(.statusCard(WorkspaceStatusCardSection(
           title: title,
           badgeLabel: badgeLabel,
@@ -851,7 +852,8 @@ enum WorkspaceMarkdownSectionGrouper {
     return (label, rest)
   }
 
-  private static func classifyTone(rows: [WorkspaceStatusCardRow], ownerSection: Bool) -> (String, WorkspaceStatusCardSection.Tone) {
+  private static func classifyTone(title: String, rows: [WorkspaceStatusCardRow], ownerSection: Bool) -> (String, WorkspaceStatusCardSection.Tone) {
+    let lowerTitle = title.lowercased()
     let labels = rows.compactMap { $0.label?.lowercased() }
     let allText = rows.map { "\($0.label ?? "") \($0.body)".lowercased() }.joined(separator: " ")
     let asks = ["ask", "question", "open question", "owner question", "decision", "decision needed", "your decision",
@@ -861,7 +863,14 @@ enum WorkspaceMarkdownSectionGrouper {
         || allText.contains("needs your decision") || allText.contains("needs your approval") {
       return ("Needs you", .needsReview)
     }
-    if labels.contains(where: { $0 == "blocker" || $0 == "blocked" || $0 == "error" }) {
+    if ["ended", "paused", "stopped", "closed", "archived", "inactive", "skipped", "dismissed"].contains(where: lowerTitle.contains) {
+      return ("Paused", .muted)
+    }
+    if ["not promoting", "on hold", "holding", "waiting", "pending"].contains(where: lowerTitle.contains) {
+      return ("On hold", .needsReview)
+    }
+    if ["blocked", "failed", "error", "snag"].contains(where: lowerTitle.contains)
+        || labels.contains(where: { $0 == "blocker" || $0 == "blocked" || $0 == "error" }) {
       return ("Blocked", .blocked)
     }
     if labels.contains("not done")
@@ -871,7 +880,8 @@ enum WorkspaceMarkdownSectionGrouper {
         || allText.contains("nothing has been uploaded") {
       return ("Needs review", .needsReview)
     }
-    if labels.contains(where: { $0 == "done" || $0 == "verified" || $0 == "shipped" }) {
+    if ["done", "merged", "shipped", "completed", "ready"].contains(where: lowerTitle.contains)
+        || labels.contains(where: { $0 == "done" || $0 == "verified" || $0 == "shipped" }) {
       return ("Ready", .done)
     }
     return ("Active", .active)
@@ -1532,6 +1542,7 @@ private struct WorkspaceMarkdownStatusCardView: View {
     case .needsReview: return .orange
     case .done: return .green
     case .active: return WorkspaceTheme.live
+    case .muted: return .secondary
     }
   }
 

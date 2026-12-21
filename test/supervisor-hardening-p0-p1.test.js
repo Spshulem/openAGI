@@ -511,8 +511,8 @@ test("Post-send verification never blasts completed 'Got it' turns or 'fixed the
   assert.equal(outcomes.length, 1);
   assert.equal(outcomes[0].outcome, "completed");
   assert.equal(msgs.length, 1, "owner-directed completed follow-through always posts the answer back to chat");
-  assert.doesNotMatch(msgs[0].content, /stopped on an owner blocker/i, "must NOT blast completed Got it turns as owner blockers");
-  assert.match(msgs[0].content, /finished/i);
+  assert.doesNotMatch(msgs[0].content, /stopped on an owner blocker|needs you/i, "must NOT blast completed Got it turns as owner blockers");
+  assert.match(msgs[0].content, /— done\b/i);
   assert.match(msgs[0].content, /Fixed the failed test/i);
 });
 
