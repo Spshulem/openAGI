@@ -212,6 +212,25 @@ function defaultSpawnCodexTransport({ cwd, env, binary = "codex", subscriptionOn
   };
 }
 
+export function resolveCodexModeSettings(mode) {
+  const norm = String(mode ?? "").trim().toLowerCase();
+  if (["bypass", "bypasspermissions", "full", "full-access", "danger-full-access"].includes(norm)) {
+    return {
+      approvalPolicy: "never",
+      sandbox: "danger-full-access",
+      sandboxPolicy: { type: "dangerFullAccess" }
+    };
+  }
+  if (["plan", "read-only", "readonly"].includes(norm)) {
+    return {
+      approvalPolicy: "on-request",
+      sandbox: "read-only",
+      sandboxPolicy: { type: "readOnly" }
+    };
+  }
+  return null;
+}
+
 export class CodexDirectDriver {
   constructor({
     binary = "codex",
@@ -237,6 +256,7 @@ export class CodexDirectDriver {
     model = null,
     effort = null,
     serviceTier = null,
+    mode = null,
     recoveryBrief = "",
     signal = null,
     onDelta = () => {},
@@ -821,7 +841,13 @@ export class CodexDirectDriver {
         const account = await callRpc("account/read", { refreshToken: false });
         if (account?.account?.type !== "chatgpt") throw new Error("Codex needs ChatGPT sign-in on the runner host. API fallback is disabled.");
       }
-      const threadOptions = { cwd, ...(model ? { model } : {}), ...(subscriptionOnly ? { modelProvider: "openai" } : {}) };
+      const modeSettings = resolveCodexModeSettings(mode);
+      const threadOptions = {
+        cwd,
+        ...(model ? { model } : {}),
+        ...(subscriptionOnly ? { modelProvider: "openai" } : {}),
+        ...(modeSettings ? { approvalPolicy: modeSettings.approvalPolicy, sandbox: modeSettings.sandbox } : {})
+      };
       let effectiveInputText = String(text ?? "");
       if (!activeThreadId) {
         const started = await callRpc("thread/start", threadOptions);
@@ -867,6 +893,7 @@ export class CodexDirectDriver {
         cwd,
         // thread/resume otherwise silently reuses the previous turn's settings.
         ...(model ? { model } : {}),
+        ...(modeSettings ? { approvalPolicy: modeSettings.approvalPolicy, sandboxPolicy: modeSettings.sandboxPolicy } : {}),
         ...(["minimal", "low", "medium", "high", "xhigh", "max", "ultra"].includes(effort) ? { effort } : {}),
         ...(["default", "priority", "ultrafast"].includes(serviceTier) ? { serviceTier } : {}),
         input: [{ type: "text", text: effectiveInputText }]

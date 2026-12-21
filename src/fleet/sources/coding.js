@@ -386,7 +386,7 @@ export async function recoverOwnerHistory(store, thread) {
 
 export function listCodingFleetThreads(
   codingStore,
-  { includeArchived = false, activeTurnChatIds = new Set() } = {}
+  { includeArchived = false, activeTurnChatIds = new Set(), approvalStore = null } = {}
 ) {
   if (!codingStore || typeof codingStore !== "object") return [];
 
@@ -416,6 +416,21 @@ export function listCodingFleetThreads(
   const activeSet = activeTurnChatIds instanceof Set
     ? activeTurnChatIds
     : new Set(Array.isArray(activeTurnChatIds) ? activeTurnChatIds : []);
+
+  const pendingApprovalsByChat = new Map();
+  if (approvalStore && typeof approvalStore.list === "function") {
+    try {
+      for (const card of approvalStore.list({ status: "pending" }) ?? []) {
+        if (!card?.chatId || !card?.approvalId) continue;
+        const prev = pendingApprovalsByChat.get(card.chatId);
+        const cardTs = Date.parse(card.updatedAt ?? card.createdAt ?? "") || 0;
+        const prevTs = prev ? (Date.parse(prev.updatedAt ?? prev.createdAt ?? "") || 0) : -1;
+        if (!prev || cardTs >= prevTs) {
+          pendingApprovalsByChat.set(card.chatId, card);
+        }
+      }
+    } catch { /* non-fatal */ }
+  }
 
   const threads = [];
   for (const chat of Array.isArray(chats) ? chats : []) {
@@ -551,6 +566,22 @@ export function listCodingFleetThreads(
           at: terminalError.at, text: redactSecrets(terminalError.text).slice(0, 800) }
       : null;
 
+    const liveApproval = isRunning ? (pendingApprovalsByChat.get(chat.chatId) ?? null) : null;
+    const pendingPermission = liveApproval
+      ? {
+          id: liveApproval.approvalId,
+          kind: liveApproval.kind ?? "command",
+          name: liveApproval.kind === "file_change" ? "file edit" : (liveApproval.kind ?? "command"),
+          title: liveApproval.title ?? "Permission requested",
+          command: liveApproval.command ?? null,
+          rawCommand: liveApproval.command ?? null,
+          filePath: liveApproval.filePath ?? null,
+          description: liveApproval.title ?? null,
+          actions: [{ label: "Allow" }, { label: "Deny" }],
+          sourceKind: liveApproval.sourceKind ?? "direct"
+        }
+      : null;
+
     threads.push({
       key: `coding:${chat.chatId}`,
       kind: "coding",
@@ -583,6 +614,8 @@ export function listCodingFleetThreads(
         provider: chat.executionBinding?.provider ?? chat.provider ?? null,
         cwd,
         model: chat.executionBinding?.model ?? chat.model ?? null,
+        codingModeId: chat.executionBinding?.modeId ?? chat.metadata?.modeId ?? null,
+        ...(pendingPermission ? { blockedOnOwner: true, pendingPermission } : {}),
         nativeSessionId: chat.executionBinding?.nativeSessionId ?? null,
         resumeCommand: chat.executionBinding?.resumeCommand ?? null,
         hostNodeId: chat.executionBinding?.hostNodeId ?? chat.hostNodeId ?? "local",
