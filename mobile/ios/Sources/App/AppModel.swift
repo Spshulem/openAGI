@@ -106,8 +106,8 @@ final class AppModel {
         didSet {
             guard !isUpdatingFleetCache, latestFleetState != oldValue else { return }
             persistFleetSnapshot(state: latestFleetState, hierarchy: latestFleetHierarchy, fetchedAt: Date())
-            // Widgets and complications show the same counts the app does.
-            if let latestFleetState { SupervisorGlanceBuilder.publish(latestFleetState) }
+            // Widgets and complications show the same Needs You count the app does.
+            publishSupervisorGlance()
         }
     }
     var latestFleetHierarchy: FleetHierarchyResponse? = nil {
@@ -255,6 +255,13 @@ final class AppModel {
                 && seen.insert($0.id).inserted
                 && !Self.isCardTombstoned($0, tombstones: active)
         }
+    }
+
+    /// Widgets count the same deduplicated, tombstone-aware decisions as the
+    /// in-app Needs You list, not the hub's raw summary.
+    private func publishSupervisorGlance() {
+        guard let fleet = latestFleetState else { return }
+        SupervisorGlanceBuilder.publish(fleet, decisions: actionableFleetCards(from: fleet))
     }
 
     private func pruneExpiredTombstones(now: Date = Date()) {

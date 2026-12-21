@@ -40,9 +40,12 @@ struct SupervisorGlanceProvider: TimelineProvider {
         let now = Date()
         let glance = SupervisorGlanceFile.load()
         // The app reloads on every change; this later entry only lets the
-        // widget say "updated an hour ago" when nothing new has arrived.
+        // widget say "updated an hour ago" when nothing new has arrived. It
+        // lands when the stored glance actually turns stale.
+        let staleAt = glance.map { $0.observedAt.addingTimeInterval(SupervisorGlance.staleAfter + 1) }
+            ?? now.addingTimeInterval(SupervisorGlance.staleAfter)
         let entries = [SupervisorGlanceEntry(date: now, glance: glance),
-                       SupervisorGlanceEntry(date: now.addingTimeInterval(SupervisorGlance.staleAfter), glance: glance)]
+                       SupervisorGlanceEntry(date: max(staleAt, now.addingTimeInterval(1)), glance: glance)]
         completion(Timeline(entries: entries, policy: .after(now.addingTimeInterval(30 * 60))))
     }
 }

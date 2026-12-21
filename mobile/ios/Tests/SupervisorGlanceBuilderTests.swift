@@ -8,17 +8,18 @@ final class SupervisorGlanceBuilderTests: XCTestCase {
     private let at = Date(timeIntervalSince1970: 1_800_000_000)
 
     @MainActor
-    func testTheGlanceCarriesTheHubsCountsBlockedThreadsAndTheFirstDecision() {
+    func testTheGlanceCountsTheAppsDecisionsAndCarriesTheHubsActivityCounts() {
+        let decision = SupervisorCard(id: "card-1", headline: "Retry declined payments", decisionHeadline: "Merge PR #482?")
         let state = FleetState(
             snapshot: FleetSnapshot(at: at, threads: [
                 FleetThread(key: "a", state: "running", health: "green"),
                 FleetThread(key: "b", state: "needs-human", health: "red"),
                 FleetThread(key: "c", state: "waiting-ci", health: "green")
             ]),
-            cards: [SupervisorCard(id: "card-1", headline: "Retry declined payments", decisionHeadline: "Merge PR #482?")],
+            cards: [decision],
             activeSummary: SupervisorActiveSummary(running: 4, waitingCi: 1, needsYou: 2, total: 8))
-        let glance = SupervisorGlanceBuilder.glance(from: state, now: at.addingTimeInterval(60))
-        XCTAssertEqual(glance.needsYou, 2)
+        let glance = SupervisorGlanceBuilder.glance(from: state, decisions: [decision], now: at.addingTimeInterval(60))
+        XCTAssertEqual(glance.needsYou, 1, "the app's Needs You list, not the hub's raw summary")
         XCTAssertEqual(glance.running, 4)
         XCTAssertEqual(glance.waitingCi, 1)
         XCTAssertEqual(glance.blocked, 1, "red threads are blocked")
@@ -28,12 +29,50 @@ final class SupervisorGlanceBuilderTests: XCTestCase {
     }
 
     @MainActor
-    func testWithoutTheHubsSummaryTheGlanceCountsThreadsByState() {
+    func testWithoutTheHubsSummaryTheGlanceCountsThreadsLikeTheToolbarPill() {
         let state = FleetState(snapshot: FleetSnapshot(at: at, threads: [
-            FleetThread(key: "a", state: "running"), FleetThread(key: "b", state: "running"), FleetThread(key: "c", state: "waiting-ci")
+            FleetThread(key: "a", state: "running"), FleetThread(key: "b", state: "local-verify"),
+            FleetThread(key: "c", state: "waiting-ci"), FleetThread(key: "d", state: "done")
         ]))
-        let glance = SupervisorGlanceBuilder.glance(from: state)
+        let glance = SupervisorGlanceBuilder.glance(from: state, decisions: [])
         XCTAssertEqual([glance.running, glance.waitingCi, glance.total, glance.needsYou], [2, 1, 3, 0])
+        XCTAssertEqual(SupervisorFormat.activePill(state), "2 running · 1 CI")
+    }
+
+    @MainActor
+    func testTheGlanceUsesTheSameDecisionsAsTheInAppBadge() throws {
+        let directory = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let model = AppModel(
+            credentials: Credentials(server: URL(string: "https://daemon.example.com")!,
+                                     nodeID: "mobile:glance-test", token: "synthetic-test-token"),
+            store: SnapshotStore(directory: directory), queue: OutboundQueue(directory: directory),
+            chatDirectory: directory)
+        // The hub's summary says 3, the questions repeat the cards and one was
+        // just answered: the app shows 1, so the widget must too.
+        let state = try ProtocolDecoder.json.decode(FleetState.self, from: Data(#"""
+        {
+          "enabled": true,
+          "running": false,
+          "cards": [
+            { "id": "card_1", "questionId": "q_1", "headline": "Deploy TestFlight build?", "needsYou": true },
+            { "id": "card_2", "questionId": "q_2", "headline": "Merge PR #702?", "needsYou": true }
+          ],
+          "questions": [
+            { "id": "q_1", "title": "Deploy TestFlight build?", "needsYou": true },
+            { "id": "q_2", "title": "Merge PR #702?", "needsYou": true }
+          ],
+          "activeSummary": { "running": 0, "waitingCi": 0, "needsYou": 3, "total": 2 }
+        }
+        """#.utf8))
+        _ = model.acceptFleetState(state)
+        _ = model.markCardActedOptimistically(cardID: "card_1", questionID: "q_1")
+        let decisions = model.actionableFleetCards(from: try XCTUnwrap(model.latestFleetState))
+        let glance = SupervisorGlanceBuilder.glance(from: try XCTUnwrap(model.latestFleetState), decisions: decisions)
+        XCTAssertEqual(glance.needsYou, model.fleetNeedsYouCount)
+        XCTAssertEqual(glance.needsYou, 1)
+        XCTAssertEqual(glance.topDecision, "Merge PR #702?")
     }
 
     func testTheSharedFileIsRewrittenOnlyWhenTheCountsChange() throws {
