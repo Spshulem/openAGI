@@ -2472,19 +2472,27 @@ export function registerCoreTools(registry, runtime) {
 
   registry.register({
     name: "complete_task",
-    description: "Mark a task as completed. Moves it to the 'done' bucket.",
+    description: "Mark a task as completed. Moves it to the 'done' bucket. Pass a concise summary of the answer, findings, or outcome when finishing research, status checks, or auto-routed tasks.",
     parameters: {
       type: "object",
       properties: {
         id: { type: "string" },
-        completedVia: { type: "string", description: "Why/how it was completed (e.g. 'manual', 'observed-rize-activity', 'linear-webhook')." }
+        completedVia: { type: "string", description: "Why/how it was completed (e.g. 'manual', 'observed-rize-activity', 'linear-webhook')." },
+        summary: { type: "string", description: "Concise summary of the answer, findings, or outcome (saved on the completed task and delivered back to the user when the task requests report-back)." }
       },
       required: ["id"],
       additionalProperties: false
     },
     handler: async (args, context) => {
-      const task = runtime.tasks.complete(args.id, args.completedVia ?? "agent", { byAgent: true, signal: context?.__signal ?? null });
-      return task ? { id: task.id, status: task.status } : { error: "unknown task" };
+      const hasSummary = typeof args.summary === "string" && args.summary.trim().length > 0;
+      const task = runtime.tasks.complete(args.id, args.completedVia ?? "agent", {
+        byAgent: true,
+        signal: context?.__signal ?? null,
+        ...(hasSummary ? { resultSummary: args.summary } : {})
+      });
+      return task
+        ? { id: task.id, status: task.status, ...(task.resultSummary ? { resultSummary: task.resultSummary } : {}) }
+        : { error: "unknown task" };
     }
   });
 
@@ -3249,38 +3257,51 @@ export function registerPebbleNotesTool(registry, runtime) {
     handler: async (args) => {
       const query = typeof args?.query === "string" ? args.query.trim() : "";
       const limit = Number.isFinite(Number(args?.limit)) ? Math.max(1, Math.min(50, Math.floor(Number(args.limit)))) : 10;
-      let notes = [];
+      const fallbackSearch = (all) => {
+        if (!query) return [...all].reverse().slice(0, limit);
+        const lower = query.toLowerCase();
+        const tokens = lower.split(/\s+/).filter(Boolean);
+        return all
+          .map((n) => {
+            const hay = `${n.title ?? ""} ${n.text ?? ""} ${(n.tags ?? []).join(" ")}`.toLowerCase();
+            let score = hay.includes(lower) ? 3 : 0;
+            for (const tok of tokens) if (hay.includes(tok)) score += 1;
+            return { n, score };
+          })
+          .filter((x) => x.score > 0)
+          .sort((a, b) => (b.score - a.score) || String(b.n.createdAt ?? "").localeCompare(String(a.n.createdAt ?? "")))
+          .slice(0, limit)
+          .map((x) => x.n);
+      };
+
+      let pebbleNotes = [];
       if (typeof runtime.pebblePeri?.searchNotes === "function") {
-        notes = runtime.pebblePeri.searchNotes({ query, limit });
+        pebbleNotes = runtime.pebblePeri.searchNotes({ query, limit });
       } else {
         const notesPath = path.join(runtime.dataDir ?? resolveDataDir(), "pebble", "peri-notes.json");
-        const all = readJsonFile(notesPath, { notes: [] })?.notes ?? [];
-        if (!query) {
-          notes = [...all].reverse().slice(0, limit);
-        } else {
-          const lower = query.toLowerCase();
-          const tokens = lower.split(/\s+/).filter(Boolean);
-          notes = all
-            .map((n) => {
-              const hay = `${n.title ?? ""} ${n.text ?? ""} ${(n.tags ?? []).join(" ")}`.toLowerCase();
-              let score = hay.includes(lower) ? 3 : 0;
-              for (const tok of tokens) if (hay.includes(tok)) score += 1;
-              return { n, score };
-            })
-            .filter((x) => x.score > 0)
-            .sort((a, b) => (b.score - a.score) || String(b.n.createdAt ?? "").localeCompare(String(a.n.createdAt ?? "")))
-            .slice(0, limit)
-            .map((x) => x.n);
-        }
+        pebbleNotes = fallbackSearch(readJsonFile(notesPath, { notes: [] })?.notes ?? []);
       }
+
+      let intakeNotes = [];
+      if (typeof runtime.textIntake?.searchNotes === "function") {
+        intakeNotes = runtime.textIntake.searchNotes({ query, limit });
+      } else {
+        const intakeNotesPath = path.join(runtime.dataDir ?? resolveDataDir(), "intake", "notes.json");
+        intakeNotes = fallbackSearch(readJsonFile(intakeNotesPath, { notes: [] })?.notes ?? []);
+      }
+
+      const merged = [...pebbleNotes, ...intakeNotes]
+        .sort((a, b) => String(b.createdAt ?? "").localeCompare(String(a.createdAt ?? "")))
+        .slice(0, limit);
       return {
-        count: notes.length,
-        notes: notes.map((n) => ({
+        count: merged.length,
+        notes: merged.map((n) => ({
           id: n.id,
           title: n.title ?? null,
           text: n.text,
+          source: n.source ?? "pebble-index",
           tags: Array.isArray(n.tags) ? n.tags : [],
-          recordedAt: n.recordedAt ?? null,
+          recordedAt: n.recordedAt ?? n.capturedAt ?? null,
           createdAt: n.createdAt ?? null
         }))
       };

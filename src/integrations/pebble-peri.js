@@ -178,6 +178,7 @@ export class PebblePeriReceiver {
     this.receiptsDir = path.join(dir, "peri-receipts");
     this.inflight = new Map();
     this.dispatching = new Set();
+    this._reportingTasks = new Set();
     this.lastRejectedByDevice = new Map();
     ensureDir(this.receiptsDir);
     this.pruneReceipts();
@@ -526,6 +527,84 @@ export class PebblePeriReceiver {
     }
   }
 
+  onTaskCompleted(task) {
+    const job = this.deliverTaskResult(task).catch(() => { /* never log speech */ });
+    this.dispatching.add(job);
+    job.finally(() => this.dispatching.delete(job));
+    return job;
+  }
+
+  async deliverTaskResult(task, { allowFallbackTitle = false } = {}) {
+    if (!task || task.status !== "completed") return false;
+    const meta = task.sourceMeta;
+    if (!meta || meta.channel !== "pebble" || meta.reportBack !== true) return false;
+    if (meta.reportedBackAt) return false;
+    if (this._reportingTasks.has(task.id)) return false;
+
+    const rawSummary = typeof task.resultSummary === "string" ? task.resultSummary.trim() : "";
+    let finalSummary = rawSummary;
+    if (!finalSummary) {
+      if (!allowFallbackTitle) return false;
+      if (task.completedVia === "manual" || task.completedVia === "user") return false;
+      finalSummary = task.title ? `Completed: ${task.title}.` : "Completed.";
+    }
+
+    const device = meta.deviceId ? this.readDevices().devices[meta.deviceId] ?? null : null;
+    if (!device) return false;
+    const agentHost = this.getAgentHost();
+    const store = agentHost?.store;
+    if (!store) return false;
+
+    this._reportingTasks.add(task.id);
+    try {
+      const fresh = this.runtime?.tasks?.get?.(task.id) ?? task;
+      if (fresh?.sourceMeta?.reportedBackAt) return false;
+      const conversationId = this.conversationFor(device);
+      if (!conversationId) return false;
+      const sessionId = `devices:agent:${conversationId}`;
+      const content = task.title ? `**${task.title}**\n\n${finalSummary}` : finalSummary;
+      const post = () => {
+        store.appendMessage(sessionId, {
+          role: "assistant",
+          content,
+          channel: "pebble",
+          metadata: {
+            thread: "agent",
+            source: "pebble-index",
+            noCapture: true,
+            autoRouted: true,
+            reportBack: true,
+            pebbleTaskId: task.id
+          }
+        });
+      };
+      if (typeof agentHost.runInSession === "function") await agentHost.runInSession(sessionId, post);
+      else post();
+
+      const reportedBackAt = new Date(this.now()).toISOString();
+      if (typeof this.runtime?.tasks?.update === "function") {
+        this.runtime.tasks.update(task.id, {
+          sourceMeta: {
+            ...(fresh?.sourceMeta ?? meta),
+            reportedBackAt,
+            reportedBackConversationId: conversationId
+          }
+        });
+      }
+      try {
+        this.runtime?.events?.emit?.("pebble-reported-back", {
+          deviceId: device.id,
+          taskId: task.id,
+          conversationId,
+          reportedBackAt
+        });
+      } catch { /* best effort */ }
+      return true;
+    } finally {
+      this._reportingTasks.delete(task.id);
+    }
+  }
+
   async appendChatExchange(device, text, reply, { trigger, recordedAt }) {
     const agentHost = this.getAgentHost();
     const store = agentHost?.store;
@@ -562,6 +641,7 @@ export class PebblePeriReceiver {
     let targetId = null;
     let bucket = null;
     let action = null;
+    let reportBack = false;
     let surfaced = false;
 
     if (actualRoute === "chat") {
@@ -649,6 +729,7 @@ export class PebblePeriReceiver {
       if (typeof this.runtime?.tasks?.add === "function") {
         const draftOnly = decision.action === "draft" || isExternalSideEffect(text, decision.title, decision.content);
         action = draftOnly ? "draft" : "act";
+        reportBack = !draftOnly && Boolean(decision.reportBack);
         bucket = "today";
         const tags = uniqueStrings([
           "pebble",
@@ -656,10 +737,13 @@ export class PebblePeriReceiver {
           ...(draftOnly ? ["plan-action"] : []),
           ...decision.tags
         ]);
+        const description = reportBack
+          ? `${decision.content}\n\n[Auto-routed question from ${device.label}: when finished, call complete_task with a concise summary answering the user.]`
+          : decision.content;
         const task = this.runtime.tasks.add(
           {
             title: decision.title,
-            description: decision.content,
+            description,
             bucket,
             priority: decision.bucket === "today" ? 80 : 60,
             dueDate: decision.dueDate,
@@ -673,6 +757,8 @@ export class PebblePeriReceiver {
               untrustedInput: true,
               autoRouted: true,
               action,
+              reportBack,
+              replyTarget: { kind: "pebble-device", deviceId: device.id },
               pebbleRingLabel: device.label
             }
           },
@@ -717,6 +803,7 @@ export class PebblePeriReceiver {
       targetId,
       bucket,
       action,
+      reportBack,
       surfaced,
       classifier: decision.classifier,
       recordedAt

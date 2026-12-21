@@ -125,6 +125,7 @@ function makeHarness(t, {
   let clock = Date.parse("2026-12-20T18:00:00Z");
   const receiver = new PebblePeriReceiver({ dir, runtime, getAgentHost: () => agentHost, now: () => clock });
   runtime.pebblePeri = receiver;
+  tasks.runtime = runtime;
   const { device, secret } = receiver.provision({ label: "Auto ring", mode: "auto", gestures, autoWakeAgent }, ORIGIN);
 
   return {
@@ -205,9 +206,9 @@ test("auto-route accepts both gestures by default and keeps chat & Home/Today qu
   const routes = h.receiver.routes();
   assert.equal(routes.length, 3);
   assert.deepEqual(routes.map(r => r.route), ["user_task", "note", "memory"]);
-  assert.equal(h.emittedEvents.length, 3);
-  assert.equal(h.emittedEvents[0].name, "pebble-routed");
-  assert.equal("title" in h.emittedEvents[0].payload, false, "event bus omits spoken titles");
+  const routedEvents = h.emittedEvents.filter(e => e.name === "pebble-routed");
+  assert.equal(routedEvents.length, 3);
+  assert.equal("title" in routedEvents[0].payload, false, "event bus omits spoken titles");
   assert.equal(h.llmCalls.every(c => c.task === "pebble"), true, "router uses the dedicated pebble model tier");
 });
 
@@ -461,4 +462,61 @@ test("pebble-router loads cleanly on phone Node without ICU (no \\p{...} literal
   assert.equal(decision.route, "user_task");
   assert.equal(logged.join("\n").includes("secret-phrase-7781"), false);
   assert.equal(heuristicRoutePebble("secret-phrase-7781").route, "memory");
+});
+
+test("pebble reportBack delivers agent_task question answers to ring chat once with noCapture, while keeping draft-only tasks and Home quiet", async t => {
+  const h = makeHarness(t, {
+    llmReply: (req) => {
+      const { transcript } = JSON.parse(req.input);
+      if (transcript.includes("AISEO")) {
+        return { route: "agent_task", title: "Check status of AISEO project", content: transcript, action: "act", reportBack: true, bucket: "today" };
+      }
+      return { route: "agent_task", title: "Email Sarah the Q3 deck", content: transcript, action: "draft", bucket: "today" };
+    }
+  });
+
+  // 1. Question routed to agent_task -> reportBack: true, chat stays lazy while queued
+  await h.send({ text: "What's the status of our AISEO?" });
+  assert.equal(h.store.listSessions({ prefix: "devices:agent:" }).length, 0);
+  const qTask = h.tasks.list({ queue: "agent" }).find(x => x.title.includes("AISEO"));
+  assert.equal(qTask.sourceMeta.reportBack, true);
+
+  // 2. Draft-only task -> reportBack: false
+  await h.send({ text: "Email Sarah the Q3 deck" });
+  const dTask = h.tasks.list({ queue: "agent" }).find(x => x.title.includes("Sarah"));
+  assert.equal(dTask.sourceMeta.reportBack, false);
+
+  // Completing the draft task must NOT post into the ring chat.
+  const registry = new ToolRegistry();
+  registerCoreTools(registry, h.runtime);
+  await registry.invoke("complete_task", { id: dTask.id, summary: "Draft saved." });
+  await h.receiver.idle();
+  assert.equal(h.store.listSessions({ prefix: "devices:agent:" }).length, 0);
+
+  // Completing the reportBack question task posts the summary into the ring's private chat once.
+  const res = await registry.invoke("complete_task", {
+    id: qTask.id,
+    summary: "AISEO has 12 pages live and 4 queued for review."
+  });
+  assert.equal(res.ok, true);
+  assert.equal(res.result.resultSummary, "AISEO has 12 pages live and 4 queued for review.");
+  await h.receiver.idle();
+
+  const updatedQ = h.tasks.get(qTask.id);
+  assert.equal(updatedQ.resultSummary, "AISEO has 12 pages live and 4 queued for review.");
+  assert.ok(updatedQ.sourceMeta.reportedBackAt);
+  const convId = updatedQ.sourceMeta.reportedBackConversationId;
+  assert.ok(convId);
+  const msgs = h.store.getSession(`devices:agent:${convId}`).messages;
+  assert.equal(msgs.length, 1);
+  assert.equal(msgs[0].role, "assistant");
+  assert.equal(msgs[0].metadata.noCapture, true);
+  assert.match(msgs[0].content, /12 pages live/);
+
+  // Re-invoking delivery is idempotent.
+  assert.equal(await h.receiver.deliverTaskResult(h.tasks.get(qTask.id)), false);
+  assert.equal(h.store.getSession(`devices:agent:${convId}`).messages.length, 1);
+
+  // Today/Home screen stays completely empty throughout.
+  assert.equal(buildMobileSummary(h.runtime, { now: new Date(h.now()) }).today.length, 0);
 });
