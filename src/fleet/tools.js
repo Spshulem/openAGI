@@ -465,7 +465,7 @@ export function registerFleetTools(registry, supervisor, options = {}) {
     parameters: { type: "object", properties: { key: { type: "string", maxLength: KEY_MAX } }, required: ["key"], additionalProperties: false },
     handler: (args) => fleetThread(supervisor, args) });
   if (typeof supervisor.sendOwnerMessage === "function") registry.register({ name: "fleet_send_message", source: SOURCE, needsConfirmation: true, supervisorAutoApprove: true,
-    description: "Send the owner's own message to one coding thread the supervisor watches (key from fleet_status or fleet_search, including Paseo `paseo:<serverId>.<agentId>`, OpenAGI native `coding:<chatId>`, and Workbench `workbench:<sessionId>`). For both Paseo (`paseo:*`) and OpenAGI native coding (`coding:*`) sessions: if the session is mid-turn, messages queue cleanly behind the active turn by default (`queue: true`) and deliver sequentially in FIFO order once the active turn finishes (pass `queue: false` only to steer/interrupt immediately)—NEVER create a new 'Continue'/'Resume' session just because an existing session is busy. If you want to run parallel work that keeps the parent session's context without waiting in its queue, use `fleet_start_session` with `fromThreadKey` and `fork: true` instead. Never blindly keep resending the same prompt to a session repeating a provider/model/auth error (e.g. `503 auth_not_found`, `400 unknown provider for model`): inspect live settings with `fleet_session_settings` first and adjust `serviceTier` (e.g. `ultrafast` -> `priority`) or `model` via `fleet_update_session_settings`, or escalate once to the owner. Images attached to this Supervisor turn are automatically forwarded alongside the message (unless `forwardImages: false`), and setting `attachRecentImages: true` attaches images from an earlier message in this Supervisor conversation. Runs immediately on the owner's instruction when Auto-Approve is on. Pass the owner's explicit directive faithfully—never silently rewrite an explicit owner instruction into 'read-only' or 'do not do X' and claim it is underway. A blocked or failed delivery is NOT success; report the detail.",
+    description: "Send the owner's own message to one coding thread the supervisor watches (key from fleet_status or fleet_search, including Paseo `paseo:<serverId>.<agentId>`, OpenAGI native `coding:<chatId>`, and Workbench `workbench:<sessionId>`). For both Paseo (`paseo:*`) and OpenAGI native coding (`coding:*`) sessions: if the session is mid-turn, messages queue cleanly behind the active turn by default (`queue: true`) and deliver sequentially in FIFO order once the active turn finishes (pass `queue: false` only to steer/interrupt immediately)—NEVER create a new 'Continue'/'Resume' session just because an existing session is busy. Before proposing a send, check whether the Paseo host is offline; for read-only checks when the Paseo host is offline, pivot directly to an online host or native OpenAGI session instead of queuing to an offline host. If you want to run parallel work that keeps the parent session's context without waiting in its queue, use `fleet_start_session` with `fromThreadKey` and `fork: true` instead. Never blindly keep resending the same prompt to a session repeating a provider/model/auth error (e.g. `503 auth_not_found`, `400 unknown provider for model`): inspect live settings with `fleet_session_settings` first and adjust `serviceTier` (e.g. `ultrafast` -> `priority`) or `model` via `fleet_update_session_settings`, or escalate once to the owner. Images attached to this Supervisor turn are automatically forwarded alongside the message (unless `forwardImages: false`), and setting `attachRecentImages: true` attaches images from an earlier message in this Supervisor conversation. Runs immediately on the owner's instruction when Auto-Approve is on. Pass the owner's explicit directive faithfully—never silently rewrite an explicit owner instruction into 'read-only' or 'do not do X' and claim it is underway. A blocked or failed delivery is NOT success; report the detail.",
     parameters: { type: "object", properties: { key: { type: "string", maxLength: KEY_MAX }, message: { type: "string", minLength: 1, maxLength: SEND_MESSAGE_MAX, description: "Your own words to the chat. To pass on text the owner wrote, use verbatim instead of retyping it." }, verbatim: { type: "object", description: "Forward the owner's own text from their current message exactly, instead of retyping it: { whole: true } for their whole message, or { from, to } with the exact opening and closing words of the span (each must appear once). Long text is delivered whole as a file with a pointer; never split it into several sends.", properties: { whole: { type: "boolean" }, from: { type: "string", minLength: 8, maxLength: 300 }, to: { type: "string", minLength: 8, maxLength: 300 } }, additionalProperties: false }, note: { type: "string", maxLength: MESSAGE_MAX, description: "With verbatim: a short line of your own put before the owner's text." }, queue: { type: "boolean", description: "Paseo & OpenAGI native coding (`coding:*`): queues behind an active turn in FIFO order by default when the session is busy (pass false only to steer/interrupt immediately). Conductor: true queues behind running background tasks; default sends now (⌘↩)." }, forwardImages: { type: "boolean", description: "Paseo only: forward images attached to this Supervisor turn (default true)." }, attachRecentImages: { type: "boolean", description: "Paseo only: attach image(s) from the owner's recent message in this conversation when none are attached on this exact turn (e.g. 'can you attach it?')." } }, required: ["key"], additionalProperties: false },
     prepareApprovalArgs: (args, context) => fleetTarget(supervisor, withVerbatim(args, context)),
     // Valid while its chat is still there and neither the owner nor the agent
@@ -481,7 +481,8 @@ export function registerFleetTools(registry, supervisor, options = {}) {
     },
     summarize: (args) => {
       const target = args.name && args.name !== args.key ? `${args.name} (${args.key})` : args.key;
-      return `Send to ${target}${args.queue === true ? (String(args.key ?? "").startsWith("paseo:") ? ", queued behind its active turn" : ", queued behind its background tasks") : ""}:\n${sendPreview(args.message)}`;
+      const offlineNote = args.hostOffline === true ? " (host offline — will queue)" : "";
+      return `Send to ${target}${args.queue === true ? (String(args.key ?? "").startsWith("paseo:") ? ", queued behind its active turn" : ", queued behind its background tasks") : ""}${offlineNote}:\n${sendPreview(args.message)}`;
     },
     handler: async (args, context) => {
       if (context?.__confirmed !== true) throw new Error("Explicit approval is required.");
@@ -3145,18 +3146,21 @@ function fleetTarget(supervisor, args = {}) {
   const forwardImages = typeof args?.forwardImages === "boolean" ? { forwardImages: args.forwardImages } : {};
   const queueOpt = typeof args?.queue === "boolean" ? { queue: args.queue } : {};
   if (row) {
-    return { key, message, ...sendTargetNames(key, row), ...queueOpt, ...forwardImages };
+    const hostOffline = row.hostOnline === false || row.meta?.hostOffline === true;
+    return { key, message, ...sendTargetNames(key, row), ...queueOpt, ...forwardImages, ...(hostOffline ? { hostOffline: true } : {}) };
   }
   if (typeof supervisor.threadDetail === "function") {
     const detail = supervisor.threadDetail(key);
     if (detail && typeof detail.then === "function") {
       return detail.then((resolved) => {
         if (!resolved) throw new Error(`No fleet thread with key "${clip(key, KEY_MAX)}". Call fleet_status or fleet_search for the current keys.`);
-        return { key, message, ...sendTargetNames(key, resolved, { titleFirst: true }), ...queueOpt, ...forwardImages };
+        const hostOffline = resolved.hostOnline === false || resolved.meta?.hostOffline === true;
+        return { key, message, ...sendTargetNames(key, resolved, { titleFirst: true }), ...queueOpt, ...forwardImages, ...(hostOffline ? { hostOffline: true } : {}) };
       });
     }
     if (detail) {
-      return { key, message, ...sendTargetNames(key, detail, { titleFirst: true }), ...queueOpt, ...forwardImages };
+      const hostOffline = detail.hostOnline === false || detail.meta?.hostOffline === true;
+      return { key, message, ...sendTargetNames(key, detail, { titleFirst: true }), ...queueOpt, ...forwardImages, ...(hostOffline ? { hostOffline: true } : {}) };
     }
   }
   throw new Error(`No fleet thread with key "${clip(key, KEY_MAX)}". Call fleet_status for the current keys.`);
