@@ -15,6 +15,12 @@ const MODEL_FAILURE_MAX_KEYS = 200;
 
 export const MODEL_UNAVAILABLE_ERROR_RE = /\bunknown provider for model\b|\bmodel_not_found\b|\bauth_not_found\b|\bauth_unavailable\b|\bno auth available\b|\bno available accounts\b|\ball accounts (?:are )?(?:disabled|exhausted|unavailable)\b|\ball\s+credentials\s+for\s+model\b[^.\n]{0,80}\bcooling\s+down|\brate_limit_error\b|\brequest\s+rejected\s*\(429\)|\bexceed\s+your\s+account['’]?s?\s+rate\s+limit|\bprovider (?:is )?(?:disabled|unavailable)\b|\bunsupported model\b|\binvalid model\b|\bdoes not have access to model\b|\bselected model is at capacity\b|\bmodel is (?:currently )?at capacity\b|\bmodel_capacity_exhausted\b|\bprefill_queue_overloaded\b|\bserver_overloaded\b|\bserver_is_overloaded\b|\bservice_unavailable_error\b|503\s+Service\s+Unavailable|Our servers are currently overloaded|\bmodel\s+[`"']?[A-Za-z0-9._:/-]{2,64}[`"']?\s+(?:is\s+)?(?:not\s+(?:found|available|supported)|does not exist|unavailable)/i;
 
+export const PROVIDER_ENV_CONFIG_ERROR_RE = /\bmissing environment variable:\s*[`"']?[A-Z][A-Z0-9_]*[`"']?/i;
+
+export function isProviderEnvOrConfigError(text) {
+  return PROVIDER_ENV_CONFIG_ERROR_RE.test(String(text ?? ""));
+}
+
 const RATE_LIMIT_OR_COOLDOWN_RE = /\ball\s+credentials\s+for\s+model\b[^.\n]{0,80}\bcooling\s+down|\brate[_ -]?limit(?:_error)?\b|\brequest\s+rejected\s*\(429\)|\b(?:http|status(?:\s+code)?)\s*429\b|\bexceed\s+your\s+account['’]?s?\s+rate\s+limit/i;
 const PROVIDER_FAILOVER_REASON_RE = /\[system\s+error\]|\b(?:api\s+error|request\s+rejected\s*\((?:429|50[234])\)|cooling\s+down|overloaded|service_unavailable|auth_unavailable|usage\s+limit|out\s+of\s+credits|unblock-session-error|session\s+hit\s+an\s+error|quota\s+(?:exceeded|limit))\b/i;
 const MENTIONED_MODEL_ID_RE = /\bmodel\s+[`"']?([a-z0-9][a-z0-9._:/-]*[-./:0-9][a-z0-9._:/-]*)[`"']?/i;

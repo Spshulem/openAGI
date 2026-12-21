@@ -6,7 +6,7 @@
 import fs from "node:fs";
 import { createHash } from "node:crypto";
 import { CONDUCTOR_CODEX_ORIGINATOR, codexAppOwned, codexExecBarred } from "../fleet/contracts.js";
-import { isModelUnavailableError, pickHealthyProviderAndModel, probeProxyAvailableProviders } from "../fleet/proxy-health.js";
+import { isModelUnavailableError, isProviderEnvOrConfigError, pickHealthyProviderAndModel, probeProxyAvailableProviders } from "../fleet/proxy-health.js";
 import { buildRedactedHandoffBrief } from "./failover.js";
 import { normalizePriorityProvider, planSwitchBack } from "../fleet/provider-priority.js";
 import { LeaseConflictError } from "./leases.js";
@@ -522,6 +522,7 @@ export class CodingWriteRouter {
             sourceEventKey: `openagi:${chatId}:${requestId}:auth-rejected`
           }, { dedupe: true });
         }
+        const providerConfigErr = isProviderEnvOrConfigError(err?.message);
         if (
           runnerKey === "direct"
           && this.autoFailoverOnModelUnavailable
@@ -529,7 +530,7 @@ export class CodingWriteRouter {
           && !emittedSubstantiveDelta && err?.toolActivityObserved !== true
           && !turnController.signal.aborted
           && !leaseLostError
-          && isModelUnavailableError(err?.message)
+          && (isModelUnavailableError(err?.message) || providerConfigErr)
         ) {
           const proxyHealth = await probeProxyAvailableProviders({
             env: this.env,
@@ -542,6 +543,7 @@ export class CodingWriteRouter {
             failedModel: fromModel,
             proxyHealth,
             preferences: this.getPreferences(),
+            forceCrossProvider: providerConfigErr,
             exhaustedProviders: await this._readExhausted()
           });
           if (picked) {

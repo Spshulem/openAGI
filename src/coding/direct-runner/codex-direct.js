@@ -29,6 +29,7 @@ export const DIRECT_CHILD_ENV_ALLOWLIST = Object.freeze([
   "TEMP",
   "CODEX_HOME",
   "CODEX_LB_API_KEY",
+  "PASEO_CPA_TOKEN",
   "CCODEX_HOME",
   "OPENAI_API_KEY",
   "OPENAI_BASE_URL",
