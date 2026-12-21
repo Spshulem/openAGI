@@ -118,7 +118,21 @@ export function whyNoRow(run, handle, turnError) {
 export function logLostRows(event, run, handles, turnError) {
   const lost = handles.filter((handle) => !run.valid.has(handle));
   if (!lost.length) return;
+  const handleSet = new Set(handles);
+  const otherProblems = (Array.isArray(run.problems) ? run.problems : [])
+    .filter((entry) => !handleSet.has(entry.key))
+    .slice(0, 6)
+    .map((entry) => ({
+      key: entry.key ?? null,
+      problem: clampText(stripInternalIds(redactSecrets(entry.problem)), 200)
+    }));
   try {
-    console.error(JSON.stringify({ event, error: turnError, refused: lost.map((handle) => ({ handle, problems: refusedProblems(run, handle).slice(0, 3) })) }));
+    console.error(JSON.stringify({
+      event,
+      attempts: run.attempts ?? 0,
+      error: turnError,
+      refused: lost.map((handle) => ({ handle, problems: refusedProblems(run, handle).slice(0, 3) })),
+      ...(otherProblems.length ? { otherProblems } : {})
+    }));
   } catch { /* logging never blocks */ }
 }

@@ -256,6 +256,12 @@ test("one row per handle given and no other handle; a missing row is a problem f
   assert.match(problemsOf(unknown), /No row for this handle/);
   assert.equal(unknown.problems.find((entry) => /No row/.test(entry.problem)).key, "S-9f8e7d6c");
 
+  // Accept rows that supply `handle` (matching <evidence handle="...">) when `key` is omitted.
+  const { key: _omitKey, ...withoutKey } = cannotTellRow("S-1a2b3c4d");
+  const viaHandle = validateStallSubmission([{ handle: "S-1a2b3c4d", ...withoutKey }, cannotTellRow("S-9f8e7d6c")], expects);
+  assert.deepEqual([...viaHandle.valid.keys()], ["S-1a2b3c4d", "S-9f8e7d6c"]);
+  assert.deepEqual(viaHandle.problems, []);
+
   const twice = validateStallSubmission([cannotTellRow("S-1a2b3c4d"), { ...cannotTellRow("S-1a2b3c4d"), verdict: "finished" }, cannotTellRow("S-9f8e7d6c")], expects);
   assert.deepEqual([...twice.valid.keys()], ["S-9f8e7d6c"], "neither of two rows for one handle is kept");
   assert.match(problemsOf(twice), /more than one row/);

@@ -341,3 +341,126 @@ test("direct owner answer to assistant open question auto-approves routine sessi
   assert.equal(deleteBlocked.result?.status, "awaiting_owner_confirmation");
   assert.equal(deleteCount, 0);
 });
+
+test("duplicate yes NN on an already-succeeded approval preserves priorResult without delivered:false, and figure out/investigate directives pass while passive UI questions stay false", async (t) => {
+  assert.equal(
+    isSupervisorActionableDirective("Got this feedback for defense chronicle games can we figure out what they’re talking about as far as bugs or issues: screen fit broken"),
+    true
+  );
+  assert.equal(isSupervisorActionableDirective("can we investigate why buildbot3 stalled?"), true);
+  assert.equal(isSupervisorActionableDirective("What's the status of Defense Chronicles?"), false);
+  assert.equal(isSupervisorActionableDirective("What's with the UI issues here"), false);
+
+  const { AgentHost } = await import("../src/agent-host.js");
+  const dir = tmpDir("openagi-yes83-");
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const pendingActions = new PendingActionStore({ dir });
+  const tools = new ToolRegistry();
+  tools.bindPendingActions(pendingActions);
+  const act = pendingActions.enqueue({
+    toolName: "fleet_send_message",
+    args: { key: "paseo:srv_1.dc", message: "Investigate review" },
+    context: { sessionId: "devices:supervisor:main" },
+    summary: "Send to Defense Chronicles — game design review",
+    mode: "chat",
+    announce: false
+  });
+  const code = String(act.confirmCode);
+  pendingActions.decide(act.id, {
+    decision: "approve",
+    decidedBy: "user",
+    result: { status: "sent", route: "paseo-send", actionId: "fa_05a7", detail: "Paseo message and turn confirmed" }
+  });
+  const turns = [];
+  const host = new AgentHost({
+    runtime: {
+      tools,
+      pendingActions,
+      memory: { remember: () => ({ id: "m" }) },
+      outcomes: null,
+      processSignal: () => ({ id: "out", scrutiny: { action: "ask", score: 0.2, reasons: [], dimensions: { novelty: 0.2, risk: 0.2, repetition: 0.2 } }, customContext: [], propagation: {} })
+    },
+    modelProvider: {
+      isConfigured: () => true,
+      model: "stub",
+      generate: async (req) => {
+        turns.push(req);
+        return { text: "ok", provider: "stub", model: "stub", toolCalls: [] };
+      }
+    }
+  });
+  await host.handleMessage(
+    { text: `yes ${code}`, sessionId: "devices:supervisor:main", metadata: { thread: "supervisor" } },
+    { principal: ownerPrincipal("phone", "p1") }
+  );
+  const ctx = turns.at(-1).turnContext;
+  assert.match(ctx, /already approved; nothing was run a second time/);
+  assert.match(ctx, /"alreadyApproved":true/);
+  assert.match(ctx, /fa_05a7/);
+  assert.match(ctx, /Paseo message and turn confirmed/);
+  assert.doesNotMatch(ctx, /"delivered":false/);
+
+  // A denied prior action still reports delivered:false and no priorResult.
+  const denied = pendingActions.enqueue({
+    toolName: "fleet_send_message",
+    args: { key: "paseo:srv_1.dc2", message: "Denied msg" },
+    context: { sessionId: "devices:supervisor:main" },
+    summary: "Denied send",
+    mode: "chat",
+    announce: false
+  });
+  pendingActions.decide(denied.id, { decision: "deny", decidedBy: "user" });
+  await host.handleMessage(
+    { text: `yes ${denied.confirmCode}`, sessionId: "devices:supervisor:main", metadata: { thread: "supervisor" } },
+    { principal: ownerPrincipal("phone", "p1") }
+  );
+  const deniedCtx = turns.at(-1).turnContext;
+  assert.match(deniedCtx, /already denied; nothing was run/);
+  assert.match(deniedCtx, /"delivered":false/);
+  assert.doesNotMatch(deniedCtx, /"priorResult"/);
+});
+
+test("drainQueuedOwnerMessages backs off 5m after permissionRequired busy result and clears hold on sent", async (t) => {
+  const dir = tmpDir("openagi-drain-backoff-");
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  let now = Date.parse("2026-12-21T01:00:00.000Z");
+  let calls = 0;
+  let nextDelivery = { status: "busy", busy: true, permissionRequired: true, detail: "paused at prompt" };
+  const store = new FleetStore({ dir, now: () => now });
+  const threadKey = "paseo:srv_1.perm1";
+  const thread = { key: threadKey, kind: "paseo", id: "perm1", title: "Perm test", agentStatus: "idle" };
+  const sup = new FleetSupervisor({
+    dataDir: dir,
+    store,
+    config: { paseo: { enabled: false } },
+    deps: { now: () => now }
+  });
+  sup.store.state.snapshot = { at: new Date(now).toISOString(), threads: [thread], sourceErrors: {} };
+  sup.store.enqueueOwnerMessage({ threadKey, message: "Follow up after prompt", source: "owner-message" });
+  Object.defineProperty(sup, "executor", {
+    configurable: true,
+    value: {
+      deliver: async () => {
+        calls += 1;
+        return nextDelivery;
+      }
+    }
+  });
+  const byKey = new Map([[threadKey, thread]]);
+
+  await sup.drainQueuedOwnerMessages({ byKey, started: now });
+  assert.equal(calls, 1);
+
+  // Within 5 minutes -> skipped without calling deliver again!
+  now += 60_000;
+  await sup.drainQueuedOwnerMessages({ byKey, started: now });
+  assert.equal(calls, 1);
+
+  // After 5 minutes -> retries and succeeds, clearing the hold!
+  now += 5 * 60_000;
+  nextDelivery = { status: "sent", route: "paseo-send", actionId: "fa_ok", detail: "sent" };
+  await sup.drainQueuedOwnerMessages({ byKey, started: now });
+  assert.equal(calls, 2);
+  assert.equal(sup.store.queuedOwnerMessages().length, 0);
+  assert.equal(sup._permissionHoldUntil.has(threadKey), false);
+});

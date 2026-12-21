@@ -553,7 +553,9 @@ export function validateStallSubmission(rows, expectByHandle, { final = false, t
   const list = Array.isArray(rows) ? rows : [];
   if (!Array.isArray(rows)) problems.push({ key: null, problem: "rows must be a list with one row per handle." });
   for (const raw of list) {
-    const key = typeof raw?.key === "string" ? raw.key.trim() : "";
+    const key = typeof raw?.key === "string" && raw.key.trim()
+      ? raw.key.trim()
+      : (typeof raw?.handle === "string" ? raw.handle.trim() : "");
     const expect = expectByHandle.get(key);
     if (!expect) { problems.push({ key: key || null, problem: "This is not a handle you were given. Use only the handles of the evidence blocks." }); continue; }
     if (seen.has(key)) { problems.push({ key, problem: "This handle has more than one row. Send one row per handle." }); valid.delete(key); continue; }
