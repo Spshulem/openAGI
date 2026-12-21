@@ -1,6 +1,7 @@
 import path from "node:path";
 import { PebbleWebhook } from "./integrations/pebble.js";
 import { PebblePeriReceiver, PEBBLE_PERI_MAX_BODY_BYTES, WEBHOOK_PATH as PEBBLE_PERI_PATH } from "./integrations/pebble-peri.js";
+import { TextIntakeRouter, TEXT_INTAKE_MAX_BODY_BYTES } from "./integrations/text-intake.js";
 import { saveEnv } from "./setup-wizard.js";
 import { MESSAGING_CONFIG_KEYS, MESSAGING_PROVIDERS } from "./integrations/messaging-config.js";
 import { registerPebbleNotesTool } from "./tool-registry.js";
@@ -36,11 +37,13 @@ export function pebbleTransportSecure(req, origin) {
   return LOOPBACK.has(req.socket?.remoteAddress) && (proto === undefined || proto === "https");
 }
 
-export function createCompanionRoutes({ runtime, dataDir, getChannels, getOrigin, env = process.env, pebble, pebblePeri } = {}) {
+export function createCompanionRoutes({ runtime, dataDir, getChannels, getOrigin, env = process.env, pebble, pebblePeri, textIntake } = {}) {
   const index = pebble ?? new PebbleWebhook({ runtime, dir: path.join(dataDir, "pebble"), env });
-  const peri = pebblePeri ?? new PebblePeriReceiver({ runtime, dir: path.join(dataDir, "pebble"),
-    getAgentHost: () => runtime.agentHost ?? getChannels()?.agentHost ?? null });
+  const getAgentHost = () => runtime.agentHost ?? getChannels()?.agentHost ?? null;
+  const peri = pebblePeri ?? new PebblePeriReceiver({ runtime, dir: path.join(dataDir, "pebble"), getAgentHost });
+  const intake = textIntake ?? new TextIntakeRouter({ runtime, dir: path.join(dataDir, "intake"), getAgentHost });
   if (runtime && !runtime.pebblePeri) runtime.pebblePeri = peri;
+  if (runtime && !runtime.textIntake) runtime.textIntake = intake;
   if (runtime?.tools && (peri.status("").configured || Boolean(env.PEBBLE_WEBHOOK_SECRET))) {
     registerPebbleNotesTool(runtime.tools, runtime);
   }
@@ -50,9 +53,36 @@ export function createCompanionRoutes({ runtime, dataDir, getChannels, getOrigin
     const known = ["/connections/config", "/sharing/contacts", "/sharing/groups", "/sharing/revoke", "/sharing/retry", "/integrations/google/connect", "/integrations/google/callback", "/integrations/google/disconnect", "/channels/sendblue/webhook", ...WEBHOOKS.keys(), "/webhooks/pebble"];
     const periWebhook = PEBBLE_PERI_PATH.exec(pathname);
     const periOwnerRoutes = ["/pebble/peri/devices", "/pebble/peri/devices/settings", "/pebble/peri/devices/rotate", "/pebble/peri/devices/revoke", "/pebble/peri/notes", "/pebble/peri/routes"];
-    if (!known.includes(pathname) && !periWebhook && !periOwnerRoutes.includes(pathname)) return false;
+    const intakeOwnerRoutes = ["/intake", "/intake/routes", "/intake/notes"];
+    if (!known.includes(pathname) && !periWebhook && !periOwnerRoutes.includes(pathname) && !intakeOwnerRoutes.includes(pathname)) return false;
     const channels = getChannels();
     try {
+      if (intakeOwnerRoutes.includes(pathname)) {
+        res.setHeader("referrer-policy", "no-referrer");
+        if (pathname === "/intake/routes" && method === "GET") {
+          const limit = url.searchParams.get("limit") ?? 50;
+          const source = url.searchParams.get("source") || null;
+          json(res, 200, { routes: intake.routes({ limit, source }) }); return true;
+        }
+        if (pathname === "/intake/notes" && method === "GET") {
+          const query = url.searchParams.get("q") ?? "";
+          const limit = url.searchParams.get("limit");
+          const source = url.searchParams.get("source") || null;
+          const notes = query || limit || source ? intake.searchNotes({ query, limit: limit ?? 100, source }) : intake.notes();
+          json(res, 200, { notes }); return true;
+        }
+        if (pathname === "/intake" && method === "POST") {
+          const declared = Number(req.headers["content-length"]);
+          if (Number.isFinite(declared) && declared > TEXT_INTAKE_MAX_BODY_BYTES) {
+            json(res, 413, { error: "payload_too_large" }); return true;
+          }
+          const body = await bodyJson(req);
+          const result = await intake.submit(body);
+          if (runtime?.tools && result.status >= 200 && result.status < 300) registerPebbleNotesTool(runtime.tools, runtime);
+          json(res, result.status, result.body); return true;
+        }
+        json(res, 405, { error: "method_not_allowed" }); return true;
+      }
       if (periWebhook) {
         if (method !== "POST") { json(res, 405, { error: "method_not_allowed" }); return true; }
         if (!pebbleTransportSecure(req, getOrigin())) { json(res, 403, { error: "https_required" }); return true; }

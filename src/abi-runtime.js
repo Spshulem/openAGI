@@ -97,11 +97,14 @@ Do not invent work. Be conservative — fewer actions, higher signal.`;
 const AGENT_COMPLETION_RULE = `once the ENTIRE goal is verified. Preserve the original scope and acceptance criteria. A block, partial PR, draft or sent handoff is not completion. Record real blocks with move_task (status blocked), not complete_task.
    - For a claimed plan-action monitoring task blocked solely by the selected fleet computer being offline, call move_task with status blocked and waitForFleet true, leaving the brief intact. Never use this for a hold, an approval, an ambiguous send or an execution failure.`;
 
+const AGENT_RESULT_SUMMARY_RULE = `   - When calling \`complete_task\`, pass a concise \`summary\` with the actual answer, findings, or outcome (especially for questions, lookups, and Pebble/intake tasks with \`reportBack: true\`, where your \`summary\` is delivered back to the user).`;
+
 const AGENT_PULSE_PROMPT = `Agent autopilot pulse. Drain your queue and advance active goals until their Definition of Done is genuinely met.
 
 1. Call \`agent_pick_next\` to get the highest-priority task you've committed to do (and check \`list_goals\` if multi-batch goals are active).
 2. If there's a task: work on it. Use tools as needed (\`recall\`, \`run_mcp_tool\`, \`send_message\`, \`schedule_message\`, \`verify_goal_progress\`, etc).
    - **CRITICAL CONTINUATION RULE (Never Stop After 10 Items):** If the user's goal covers an exhaustive set (e.g. "clean ALL my emails", "go through all 888 issues", "verify all 10 customer questions"), processing one batch of 5-20 items is NOT completion. Update progress via \`verify_goal_progress\` (recording \`cursor.processed\`, \`cursor.remaining\`, and \`cursor.lastCursorToken\`) or \`move_task\` so the next pulse automatically continues the next batch until \`remaining === 0\` and \`doneCriteria\` is verified. Only call \`complete_task\` ${AGENT_COMPLETION_RULE}
+${AGENT_RESULT_SUMMARY_RULE}
    - DRAFT-ONLY & HARD RED LINES: Never merge PRs, deploy to production, send external emails/messages to customers, or spend money without explicit owner confirmation. Prepare drafts (\`save_draft\`) for human review when external sends are needed.
 3. If the queue is empty (\`{task: null}\`): you don't need to invent work. Glance at recent sessions only if something obviously needs a follow-up — otherwise reply "standing by" in one sentence and stop.
 
@@ -339,14 +342,19 @@ export class AbiRuntime {
       // 30 min; set OPENAGI_AUTOPILOT_INTERVAL_MIN to slow it (e.g. 120 = 2h).
       const autopilotMin = Number(process.env.OPENAGI_AUTOPILOT_INTERVAL_MIN) || 30;
       const existingPulse = this.cron.jobs?.get?.("agent-pulse") ?? null;
-      // Match the previous built-in wording exactly; do not overwrite custom instructions.
-      const previousPulse = AGENT_PULSE_PROMPT.replace(
+      // Match previous built-in wordings exactly; do not overwrite custom instructions.
+      const previousPulseV2 = AGENT_PULSE_PROMPT.replace(`\n${AGENT_RESULT_SUMMARY_RULE}`, "");
+      const previousPulseV1 = previousPulseV2.replace(
         AGENT_COMPLETION_RULE,
         "once the ENTIRE goal is satisfied or blocked on a hard owner red line."
       );
       const savedPrompt = String(existingPulse?.input?.prompt ?? "");
       const upgradeLegacyPulse = Boolean(
-        existingPulse && (!savedPrompt.includes("verify_goal_progress") || savedPrompt === previousPulse)
+        existingPulse && (
+          !savedPrompt.includes("verify_goal_progress")
+          || savedPrompt === previousPulseV1
+          || savedPrompt === previousPulseV2
+        )
       );
       if (upgradeLegacyPulse && typeof this.cron.updateJob === "function") {
         // Upgrade only the prompt: the owner's saved cadence, timeout, enabled
@@ -1642,6 +1650,11 @@ export class AbiRuntime {
     // id — an already-deployed weekly-harsh-review still gets the bar.
     const scrutinyOverrides = input.scrutinyOverrides
       ?? (job.id === "weekly-harsh-review" ? HARSH_REVIEW_SCRUTINY_OVERRIDES : null);
+    const pendingReportBackIds = new Set(
+      (this.tasks?.list?.({ queue: "agent", status: "active", limit: 200 }) ?? [])
+        .filter((t) => t?.sourceMeta?.reportBack === true && !t.sourceMeta?.reportedBackAt)
+        .map((t) => t.id)
+    );
     const result = await this.agentHost.handleMessage({
       channel: "autopilot",
       from: "autopilot",
@@ -1656,6 +1669,28 @@ export class AbiRuntime {
       },
       origin: "autopilot"
     });
+    // Fallback for reportBack tasks that autopilot completed without passing
+    // `summary` to complete_task: capture the autopilot turn's reply (when
+    // unambiguous — single task completed) and deliver it back to the source.
+    if (pendingReportBackIds.size > 0 && typeof this.tasks?.get === "function") {
+      const newlyCompleted = [...pendingReportBackIds]
+        .map((id) => this.tasks.get(id))
+        .filter((t) => t && t.status === "completed" && !t.sourceMeta?.reportedBackAt);
+      const rawReply = String(result?.reply ?? result?.text ?? "").trim();
+      const usableReply = rawReply && !/^standing\s+by\.?$/i.test(rawReply) ? rawReply.slice(0, 4000) : "";
+      for (const task of newlyCompleted) {
+        let finalTask = task;
+        if (!finalTask.resultSummary && newlyCompleted.length === 1 && usableReply) {
+          finalTask = this.tasks.update(task.id, { resultSummary: usableReply }) ?? finalTask;
+        }
+        for (const receiver of [this.pebblePeri, this.textIntake]) {
+          if (typeof receiver?.deliverTaskResult !== "function") continue;
+          try {
+            await receiver.deliverTaskResult(finalTask, { allowFallbackTitle: true });
+          } catch { /* best effort */ }
+        }
+      }
+    }
     result.autopilot = true;
     return result;
   }

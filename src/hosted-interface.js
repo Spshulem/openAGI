@@ -901,6 +901,9 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
   events.on("task-reminder", (data) => broadcast("task-reminder", data));
   events.on("task-auto-changed", (data) => broadcast("task-auto-changed", data));
   events.on("pebble-routed", (data) => broadcast("pebble-routed", data));
+  events.on("pebble-reported-back", (data) => broadcast("pebble-reported-back", data));
+  events.on("intake-routed", (data) => broadcast("intake-routed", data));
+  events.on("intake-reported-back", (data) => broadcast("intake-reported-back", data));
   events.on("pending-action", (data) => broadcast("pending-action", data));
   events.on("pending-action-resolved", (data) => {
     broadcast("pending-action-resolved", data);
@@ -5626,7 +5629,12 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
       if (method === "POST" && pathname.match(/^\/tasks\/[^/]+\/complete$/)) {
         const id = decodeURIComponent(pathname.split("/")[2]);
         const body = await readJson(req).catch(() => ({}));
-        const task = runtime.tasks.complete(id, body.completedVia ?? "manual");
+        const summaryArg = body.resultSummary !== undefined ? body.resultSummary : body.summary;
+        const task = runtime.tasks.complete(
+          id,
+          body.completedVia ?? "manual",
+          summaryArg !== undefined ? { resultSummary: summaryArg } : {}
+        );
         return task ? sendJson(res, 200, task) : sendJson(res, 404, { error: "unknown task" });
       }
       if (method === "DELETE" && pathname.match(/^\/tasks\/[^/]+$/)) {
@@ -11657,6 +11665,7 @@ async function renderTasks() {
             \${sourceBadge}
           </div>
           \${t.description ? \`<div class="ui-meta" style="margin-top:4px;">\${escapeHtml(t.description.slice(0, 240))}</div>\` : ""}
+          \${t.resultSummary ? \`<div class="ui-meta" style="margin-top:4px; color:var(--foreground);">Result: \${escapeHtml(t.resultSummary.slice(0, 400))}</div>\` : ""}
           \${t.sourceMeta?.identifier ? \`<div class="ui-meta" style="margin-top:2px;">\${escapeHtml(t.sourceMeta.identifier)}\${t.sourceMeta.team ? " · " + escapeHtml(t.sourceMeta.team) : ""}\${t.sourceMeta.project ? " · " + escapeHtml(t.sourceMeta.project) : ""}</div>\` : ""}
           \${t.sourceMeta?.file ? \`<div class="ui-meta" style="margin-top:2px;">📎 \${escapeHtml(t.sourceMeta.file)} (line \${t.sourceMeta.line})</div>\` : ""}
         </div>
