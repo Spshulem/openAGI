@@ -450,15 +450,14 @@ async function handleSend(request, env) {
   const req = buildRequest(env, p, s, Math.floor(clock() / 1000), jwt);
   const r = await apnsFetch(req.url, req.headers, req.payload);
   if (r.network) return json(502, { ok: false, error: "apns_unreachable" });
-  if (r.ok) {
-    const apnsId =
-      r.headers.get("apns-id") || r.headers.get("apns-request-id") || r.headers.get("apns-unique-id") || null;
-    return json(200, { ok: true, apnsId });
-  }
-  if (r.status === 410 || (r.reason && GONE_REASONS.has(r.reason))) {
-    return json(200, { ok: false, gone: true });
-  }
-  return json(502, { ok: false, error: r.reason || `apns_${r.status}` });
+  const apnsId = r.headers.get("apns-id") || r.headers.get("apns-request-id") || r.headers.get("apns-unique-id");
+  if (r.ok) return json(200, { ok: true, apnsId });
+  // Let the hub's existing retry mint a fresh JWT. A late rejection must
+  // not evict a newer token minted in another request.
+  if (r.reason === "ExpiredProviderToken" && jwtCache?.token === jwt) jwtCache = null;
+  const failure = { ok: false, error: r.reason || `apns_${r.status}`, ...(apnsId ? { apnsId } : {}) };
+  if (r.status === 410 || GONE_REASONS.has(r.reason)) return json(200, { ...failure, gone: true });
+  return json(502, failure);
 }
 
 async function handleUnregister(request, env) {

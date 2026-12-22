@@ -12,9 +12,14 @@ final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCent
         if UITestProtocol.isEnabled { return true }
         #endif
         UNUserNotificationCenter.current().delegate = self
+        // Register fixed categories before any background delivery. The
+        // notification service extension registers per-question categories
+        // later, but approval buttons must also exist when the app is cold.
+        SupervisorCategories.register(SupervisorCategories.base())
+        SupervisorCategories.register(SupervisorCategories.approval())
         // A paired phone refreshes its token every launch (Apple's advice:
         // tokens can change). Permission is asked later, by PushRegistrar.
-        if Credentials.load() != nil { application.registerForRemoteNotifications() }
+        if Credentials.load()?.isEmbedded == false { application.registerForRemoteNotifications() }
         // The Watch link and the outbox start with the process, not with a
         // screen: iOS may launch this app in the background just to deliver
         // a Watch action or recording, and no view appears then.
@@ -30,8 +35,9 @@ final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCent
     }
 
     // No team / no aps-environment (the default ad-hoc build) lands here.
-    // Nothing to do: the app works without push.
-    func application(_ application: UIApplication, didFailToRegisterForRemoteNotificationsWithError error: Error) {}
+    func application(_ application: UIApplication, didFailToRegisterForRemoteNotificationsWithError error: Error) {
+        PushRegistrar.shared.didFailToRegister(error: error)
+    }
 
     // In the foreground a supervisor alert still shows as a banner: the
     // owner may be on another tab.
@@ -80,7 +86,10 @@ final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCent
             switch action {
             case .open?:
                 // A verified-outcome alert opens the catch-up, not a card.
-                if let questionID, questionID.hasPrefix(SupervisorPushContent.outcomePrefix) {
+                if let questionID, let route = PushRouter.ChatRoute(questionID) {
+                    PushRouter.shared.dismissesSheets = true
+                    PushRouter.shared.pendingChat = route
+                } else if let questionID, questionID.hasPrefix(SupervisorPushContent.outcomePrefix) {
                     PushRouter.shared.wantsCatchUp = true
                     PushRouter.shared.wantsSupervisor = true
                 } else {
@@ -106,6 +115,21 @@ final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCent
 @MainActor
 final class PushRouter {
     static let shared = PushRouter()
+    struct ChatRoute: Equatable {
+        let thread: ConversationThread
+        let conversationID: String
+
+        init?(_ id: String) {
+            let parts = id.components(separatedBy: ":")
+            guard parts.count == 4, parts[0] == "message",
+                  let thread = ConversationThread(rawValue: parts[1]),
+                  parts[2] == "main" || UUID(uuidString: parts[2]) != nil,
+                  !parts[3].isEmpty else { return nil }
+            self.thread = thread
+            conversationID = parts[2]
+        }
+    }
+    var pendingChat: ChatRoute?
     var wantsSupervisor = false
     var pendingQuestionID: String?
     // A notification button or reply waiting for the owner to confirm it

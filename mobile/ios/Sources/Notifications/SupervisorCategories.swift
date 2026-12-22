@@ -31,7 +31,7 @@ enum SupervisorCategories {
     // is sent from the notification itself (the decision may have changed
     // or been answered since it arrived).
     static func category(for alert: SupervisorPushContent.Alert) -> UNNotificationCategory {
-        if alert.isOutcome { return base() }
+        if alert.isOutcome || alert.questionId.hasPrefix(SupervisorPushContent.messagePrefix) { return base() }
         var actions = alert.actionTitles.enumerated().map { index, title in
             UNNotificationAction(identifier: SupervisorPushContent.answerActionPrefix + String(index),
                                  title: title, options: [.authenticationRequired, .foreground])

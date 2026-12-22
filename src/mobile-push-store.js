@@ -1,4 +1,5 @@
 import path from "node:path";
+import { createHash } from "node:crypto";
 import { readJsonFile, writeJsonAtomic } from "./file-utils.js";
 import { decodePushKey } from "./mobile-push-envelope.js";
 
@@ -35,7 +36,7 @@ const FILE_VERSION = 1;
 /// { ok: false, error }, never throws.
 export function validatePushRegistration(body) {
   if (!body || typeof body !== "object" || Array.isArray(body)) return { ok: false, error: "body must be an object" };
-  const { pass, key, env, activities, alerts, questions, approvals, outcomes, previews } = body;
+  const { pass, key, env, activities, alerts, questions, messages, approvals, outcomes, previews } = body;
   if (typeof pass !== "string" || !pass.startsWith("p1.") || pass.length > PUSH_PASS_MAX) {
     return { ok: false, error: `pass must start with "p1." and be at most ${PUSH_PASS_MAX} chars` };
   }
@@ -44,12 +45,13 @@ export function validatePushRegistration(body) {
   if (activities !== undefined && typeof activities !== "boolean") return { ok: false, error: "activities must be a boolean" };
   if (alerts !== undefined && typeof alerts !== "boolean") return { ok: false, error: "alerts must be a boolean" };
   if (questions !== undefined && typeof questions !== "boolean") return { ok: false, error: "questions must be a boolean" };
+  if (messages !== undefined && typeof messages !== "boolean") return { ok: false, error: "messages must be a boolean" };
   if (approvals !== undefined && typeof approvals !== "boolean") return { ok: false, error: "approvals must be a boolean" };
   if (outcomes !== undefined && typeof outcomes !== "boolean") return { ok: false, error: "outcomes must be a boolean" };
   if (previews !== undefined && !["private", "full"].includes(previews)) return { ok: false, error: 'previews must be "private" or "full"' };
-  // Lock-screen privacy: card text, options and approval summaries leave the
+  // Lock-screen privacy: card text, custom options and approval summaries leave the
   // main only when the owner chose full previews on that phone.
-  return { ok: true, value: { pass, key, env, activities: activities !== false, alerts: alerts !== false, questions: questions !== false, approvals: approvals === true, outcomes: outcomes === true, previews: previews === "full" ? "full" : "private" } };
+  return { ok: true, value: { pass, key, env, activities: activities !== false, alerts: alerts !== false, questions: questions !== false, messages: messages === true, approvals: approvals === true, outcomes: outcomes === true, previews: previews === "full" ? "full" : "private" } };
 }
 
 const copy = (record) => ({
@@ -57,7 +59,8 @@ const copy = (record) => ({
   notified: [...record.notified],
   approvalsNotified: [...record.approvalsNotified],
   outcomesNotified: [...record.outcomesNotified],
-  activity: record.activity ? { ...record.activity } : null
+  activity: record.activity ? { ...record.activity } : null,
+  delivery: copyDelivery(record.delivery)
 });
 
 export class MobilePushStore {
@@ -66,6 +69,7 @@ export class MobilePushStore {
     this.now = now;
     const saved = readJsonFile(this.file, null);
     this.records = new Map();
+    this.rejections = new Map(Object.entries(saved?.rejections ?? {}));
     for (const record of Array.isArray(saved?.registrations) ? saved.registrations : []) {
       if (typeof record?.nodeId !== "string" || !record.nodeId) continue;
       if (!validatePushRegistration(record).ok) continue;
@@ -79,6 +83,9 @@ export class MobilePushStore {
         activities: record.activities !== false,
         alerts: record.alerts !== false,
         questions: record.questions !== false,
+        messages: record.messages === true,
+        pendingMessage: record.messages && record.alerts && typeof record.pendingMessage === "string" ? record.pendingMessage : null,
+        lastMessage: typeof record.lastMessage === "string" ? record.lastMessage : null,
         approvals: record.approvals === true,
         previews: record.previews === "full" ? "full" : "private",
         approvalsNotified: Array.isArray(record.approvalsNotified) ? record.approvalsNotified.filter((id) => typeof id === "string") : [],
@@ -87,6 +94,7 @@ export class MobilePushStore {
         outcomesNotified: Array.isArray(record.outcomesNotified) ? record.outcomesNotified.filter((id) => typeof id === "string") : [],
         outcomesThrough: Number.isFinite(Date.parse(record.outcomesThrough ?? "")) ? record.outcomesThrough : null,
         outcomesThroughId: Number.isFinite(Date.parse(record.outcomesThrough ?? "")) && typeof record.outcomesThroughId === "string" ? record.outcomesThroughId : "",
+        delivery: copyDelivery(record.delivery),
         renew: record.renew === true,
         noLiveActivity: record.noLiveActivity === true,
         activity: Number.isFinite(Date.parse(record.activity?.startedAt ?? "")) ? { startedAt: record.activity.startedAt } : null
@@ -107,19 +115,24 @@ export class MobilePushStore {
   // envelope key: this endpoint only explains whether delivery is wired.
   status(nodeId) {
     const record = this.records.get(nodeId);
-    if (!record) return { registered: false };
+    if (!record) return this.rejections.has(nodeId)
+      ? { registered: false, delivery: copyDelivery(this.rejections.get(nodeId)) }
+      : { registered: false };
     return {
       registered: true,
       updatedAt: record.updatedAt,
+      environment: record.env,
       alerts: record.alerts !== false,
       questions: record.questions !== false,
+      messages: record.messages === true,
       approvals: record.approvals === true,
       outcomes: record.outcomes === true,
       activities: record.activities !== false,
       previews: record.previews === "full" ? "full" : "private",
       renew: record.renew === true,
       noLiveActivity: record.noLiveActivity === true,
-      activityRunning: Boolean(record.activity?.startedAt)
+      activityRunning: Boolean(record.activity?.startedAt),
+      ...(record.delivery?.attemptedAt ? { delivery: copyDelivery(record.delivery) } : {})
     };
   }
 
@@ -127,8 +140,11 @@ export class MobilePushStore {
   /// the same pass keeps its activity state, a new pass is a new push-to-start
   /// token whose activity is not ours to update. The notified ids carry over
   /// either way: it is the same phone, which already saw those alerts.
-  put(nodeId, { pass, key, env, activities = true, alerts = true, questions = true, approvals = false, outcomes = false, previews = "private" }) {
+  put(nodeId, { pass, key, env, activities = true, alerts = true, questions = true, messages = false, approvals = false, outcomes = false, previews = "private" }) {
     const prior = this.records.get(nodeId);
+    const rejection = this.rejections.get(nodeId);
+    if (rejection?.passDigest === passDigest(pass)) return { renew: true };
+    this.rejections.delete(nodeId);
     const samePass = prior?.pass === pass;
     const record = {
       nodeId, pass, key, env,
@@ -141,9 +157,13 @@ export class MobilePushStore {
       outcomesNotified: outcomes === true ? (prior?.outcomesNotified ?? []) : [],
       outcomesThrough: outcomes === true ? (prior?.outcomesThrough ?? null) : null,
       outcomesThroughId: outcomes === true ? (prior?.outcomesThroughId ?? "") : "",
+      delivery: samePass && prior?.delivery ? copyDelivery(prior.delivery) : emptyDelivery(),
       activities: activities !== false,
       alerts: alerts !== false,
       questions: questions !== false,
+      messages: messages === true,
+      pendingMessage: messages && alerts ? prior?.pendingMessage ?? null : null,
+      lastMessage: prior?.lastMessage ?? null,
       approvals: approvals === true,
       previews: previews === "full" ? "full" : "private",
       // The relay's verdicts belong to the pass, not the request.
@@ -154,6 +174,46 @@ export class MobilePushStore {
     this.records.set(nodeId, record);
     this.save();
     return copy(record);
+  }
+
+  // Collapse a burst to the latest waiting reply per phone. Retain only
+  // the route and digest, never the contents of the conversation.
+  queueMessage(id) {
+    let changed = false;
+    for (const record of this.records.values()) {
+      if (!record.messages || !record.alerts || record.lastMessage === id || record.pendingMessage === id) continue;
+      record.pendingMessage = id;
+      changed = true;
+    }
+    if (changed) this.save();
+    return changed;
+  }
+
+  sentMessage(nodeId, id) {
+    const record = this.records.get(nodeId);
+    if (!record) return;
+    if (record.pendingMessage === id) record.pendingMessage = null;
+    record.lastMessage = id;
+    this.save();
+  }
+
+  // Keep the last relay/APNs receipt on the hub without retaining payloads,
+  // tokens, or sealed content. This is what lets the phone status screen tell
+  // "never attempted" from a concrete APNs rejection such as BadDeviceToken.
+  recordDelivery(nodeId, pass, { type, collapseId = null, result, error = null, apnsId = null } = {}) {
+    const record = this.records.get(nodeId);
+    if (!record || record.pass !== pass) return;
+    const next = {
+      attemptedAt: this.now().toISOString(),
+      type: typeof type === "string" ? type : null,
+      collapseId: typeof collapseId === "string" ? collapseId.slice(0, 64) : null,
+      result: typeof result === "string" ? result : "error",
+      error: typeof error === "string" && /^(?:[a-zA-Z0-9_]{1,50}|HTTP [0-9]{3})$/.test(error) ? error : null,
+      apnsId: typeof apnsId === "string" && /^[A-Za-z0-9-]{1,40}$/.test(apnsId) ? apnsId : null
+    };
+    if (type !== "alert" && record.delivery?.type === "alert") return;
+    record.delivery = next;
+    this.save();
   }
 
   /// Written only while the record still holds `pass`: a relay reply for an
@@ -178,7 +238,12 @@ export class MobilePushStore {
 
   /// A gone verdict is for the pass that was sent, not whatever is stored now.
   removeIfPass(nodeId, pass) {
-    return this.records.get(nodeId)?.pass === pass ? this.remove(nodeId) : false;
+    const current = this.records.get(nodeId);
+    if (!current || current.pass !== pass) return false;
+    if (current.delivery?.result === "gone") this.rejections.set(nodeId, { ...current.delivery, passDigest: passDigest(pass) });
+    this.records.delete(nodeId);
+    this.save();
+    return true;
   }
 
   /// The relay refused the pass itself (bad, expired, revoked).
@@ -191,7 +256,8 @@ export class MobilePushStore {
   }
 
   remove(nodeId) {
-    if (!this.records.delete(nodeId)) return false;
+    const cleared = this.rejections.delete(nodeId);
+    if (!this.records.delete(nodeId) && !cleared) return false;
     this.save();
     return true;
   }
@@ -241,6 +307,11 @@ export class MobilePushStore {
   }
 
   save() {
-    writeJsonAtomic(this.file, { version: FILE_VERSION, registrations: [...this.records.values()] });
+    writeJsonAtomic(this.file, { version: FILE_VERSION, rejections: Object.fromEntries(this.rejections), registrations: [...this.records.values()] });
   }
 }
+
+const passDigest = pass => createHash("sha256").update(pass).digest("hex");
+const emptyDelivery = () => ({ attemptedAt: null, type: null, collapseId: null, result: null, error: null, apnsId: null });
+const copyDelivery = (delivery) => Object.fromEntries(Object.keys(emptyDelivery())
+  .map(key => [key, typeof delivery?.[key] === "string" ? delivery[key] : null]));

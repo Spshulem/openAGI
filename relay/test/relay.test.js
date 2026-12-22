@@ -361,8 +361,23 @@ test("gone mapping: 410, BadDeviceToken, Unregistered, ChannelNotRegistered", as
   for (const [status, body, type] of cases) {
     responder = () => new Response(body ? JSON.stringify(body) : null, { status });
     const r = await send({ pass, type, sealed: SEALED });
-    assert.deepEqual([r.status, r.json], [200, { ok: false, gone: true }], `${status} ${JSON.stringify(body)}`);
+    assert.deepEqual([r.status, r.json], [200, { ok: false, gone: true, error: body?.reason || `apns_${status}` }], `${status} ${JSON.stringify(body)}`);
   }
+});
+
+test("a rejected alert preserves Apple's receipt and expires only a stale provider JWT", async () => {
+  const pass = await register();
+  const cached = calls[0].init.headers.authorization;
+  nowMs += 1000;
+  for (const reason of ["DeviceTokenNotForTopic", "ExpiredProviderToken"]) {
+    responder = () => new Response(JSON.stringify({ reason }), { status: 403, headers: { "apns-id": "request-42" } });
+    const r = await send({ pass, type: "alert", sealed: SEALED });
+    assert.equal(calls.at(-1).init.headers.authorization, cached);
+    assert.deepEqual(r.json, { ok: false, error: reason, apnsId: "request-42" });
+  }
+  responder = defaultResponder;
+  await send({ pass, type: "alert", sealed: SEALED });
+  assert.notEqual(calls.at(-1).init.headers.authorization, cached);
 });
 
 test("other APNs errors and network failures return ok:false with an error", async () => {

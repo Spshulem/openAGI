@@ -1,0 +1,10 @@
+{
+  "aps": {
+    "alert": {
+      "title": "OpenAGI notification test",
+      "body": "Expand to check Approve and Deny. No action is pending."
+    },
+    "category": "PENDING_APPROVAL",
+    "sound": "default"
+  }
+}

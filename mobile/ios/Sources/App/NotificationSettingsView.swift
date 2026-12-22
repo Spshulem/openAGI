@@ -4,11 +4,13 @@ import UserNotifications
 
 /// The phone's notification contract is explicit and inspectable. Progress
 /// stays in the Live Activity; alerts are reserved for a real owner decision,
-/// an approval, or a verified outcome.
+/// an approval, a message or a verified outcome.
 struct NotificationSettingsView: View {
+    @Environment(\.scenePhase) private var scenePhase
     @Environment(AppModel.self) private var model
     @Environment(\.appCanvas) private var canvas
     @AppStorage(PushRegistrar.alertsEnabledKey) private var alertsEnabled = true
+    @AppStorage(PushRegistrar.messagesEnabledKey) private var messagesEnabled = true
     @AppStorage(PushRegistrar.approvalsEnabledKey) private var approvalsEnabled = true
     @AppStorage(PushRegistrar.outcomesEnabledKey) private var outcomesEnabled = true
     @AppStorage(PushRegistrar.activitiesEnabledKey) private var activitiesEnabled = true
@@ -16,6 +18,7 @@ struct NotificationSettingsView: View {
 
     @State private var authorization: UNAuthorizationStatus = .notDetermined
     @State private var registration: PushRegistrationStatus?
+    @State private var localStatus = PushRegistrar.localStatus()
     @State private var isLoading = false
     @State private var error: String?
 
@@ -23,6 +26,23 @@ struct NotificationSettingsView: View {
         Form {
             Section {
                 statusRow
+                LabeledContent("APNs environment", value: localStatus.environment)
+                LabeledContent("Device token", value: localStatus.hasDeviceToken ? "Received" : "Not received")
+                if let tokenReceivedAt = localStatus.tokenReceivedAt {
+                    LabeledContent("Token updated", value: tokenReceivedAt.formatted(date: .abbreviated, time: .shortened))
+                }
+                if let delivery = registration?.delivery, let attemptedAt = delivery.attemptedAt {
+                    LabeledContent("Last push attempt", value: attemptedAt.formatted(date: .abbreviated, time: .shortened))
+                    LabeledContent("Relay result", value: delivery.result == "ok" ? "Accepted by APNs" : delivery.error ?? "Unknown")
+                    if let receipt = delivery.apnsId {
+                        LabeledContent("APNs ID", value: receipt).textSelection(.enabled)
+                    }
+                }
+                if let registrationError = localStatus.registrationError {
+                    Label(registrationError, systemImage: "exclamationmark.triangle")
+                        .font(.caption)
+                        .foregroundStyle(Theme.caution)
+                }
                 if authorization == .denied {
                     Button("Open iOS Notification Settings", systemImage: "gear") {
                         openSystemSettings()
@@ -51,6 +71,8 @@ struct NotificationSettingsView: View {
             Section {
                 Toggle("Needs You alerts", isOn: $alertsEnabled)
                     .onChange(of: alertsEnabled) { _, _ in syncPreferences() }
+                Toggle("Chat messages", isOn: $messagesEnabled)
+                    .onChange(of: messagesEnabled) { _, _ in syncPreferences() }
                 Toggle("Approval quick actions", isOn: $approvalsEnabled)
                     .onChange(of: approvalsEnabled) { _, _ in syncPreferences() }
                 Toggle("Verified outcome alerts", isOn: $outcomesEnabled)
@@ -60,7 +82,7 @@ struct NotificationSettingsView: View {
             } header: {
                 Text("What can interrupt you")
             } footer: {
-                Text("Working agents do not send alerts. Needs You and approvals are actionable; verified outcomes tell you when a tracked goal actually finished.")
+                Text("Needs You and approval alerts offer actions. Message alerts open the conversation without showing chat text.")
             }
 
             Section {
@@ -88,7 +110,7 @@ struct NotificationSettingsView: View {
         .background(canvas)
         .navigationTitle("Notifications")
         .navigationBarTitleDisplayMode(.inline)
-        .task { await refresh() }
+        .task(id: scenePhase) { if scenePhase == .active { await refresh() } }
     }
 
     private var statusRow: some View {
@@ -111,7 +133,14 @@ struct NotificationSettingsView: View {
     }
 
     private var statusTitle: String {
+        if authorization == .notDetermined { return "Allow notifications to receive alerts" }
         if authorization == .denied { return "iOS notifications are off" }
+        if registration?.sendingEnabled == false { return "Push is disabled on the hub" }
+        if localStatus.registrationError != nil { return "APNs registration failed" }
+        if let error = localStatus.syncError { return error }
+        if !localStatus.hasDeviceToken { return "Waiting for an APNs device token" }
+        if let environment = registration?.environment, environment != localStatus.environment { return "APNs environment mismatch" }
+        if registration?.delivery?.result == "error" || registration?.delivery?.result == "gone" { return "The server could not deliver the last push" }
         if registration?.renew == true { return "OpenAGI needs to renew this phone" }
         if registration?.registered == true && registration?.alerts == true { return "OpenAGI notifications are connected" }
         if registration?.registered == true { return "Phone registered, alerts disabled" }
@@ -120,10 +149,22 @@ struct NotificationSettingsView: View {
 
     private var statusDetail: String {
         if authorization == .denied { return "Allow notifications in iOS Settings, then return here and refresh registration." }
+        if registration?.sendingEnabled == false { return "Check the hub’s push configuration before refreshing registration." }
+        if localStatus.registrationError != nil { return "Check the app’s Push Notifications capability and signing profile, then refresh registration." }
+        if localStatus.syncError != nil { return "Check your connection, then refresh registration." }
+        if !localStatus.hasDeviceToken { return "iOS has not returned a token. Refresh registration on a signed device build." }
         guard let registration else { return "The server has not confirmed a push registration for this phone." }
+        if let environment = registration.environment, environment != localStatus.environment {
+            return "This phone is using \(localStatus.environment), but the server has \(environment). Refresh registration."
+        }
+        if let delivery = registration.delivery, let error = delivery.error {
+            return "The last \(delivery.type ?? "push") attempt failed: \(error). Refresh registration or check the relay’s APNs configuration."
+        }
+        if !registration.registered { return "The hub has no registration for this phone. Refresh registration to reconnect." }
         if registration.renew { return "The server rejected the current push channel. Refresh registration to create a replacement." }
         let parts = [
             registration.questions ? "Needs You" : nil,
+            registration.messages == true ? "messages" : nil,
             registration.approvals ? "approvals" : nil,
             registration.outcomes ? "verified outcomes" : nil,
             registration.activities && !registration.noLiveActivity ? "Live Activity" : "alerts only"
@@ -131,14 +172,20 @@ struct NotificationSettingsView: View {
         return parts.isEmpty ? "No interrupting channels are enabled." : "Connected: " + parts.joined(separator: " · ")
     }
 
+    private var needsAttention: Bool {
+        authorization == .denied || registration?.sendingEnabled == false || registration?.renew == true || localStatus.registrationError != nil ||
+        localStatus.syncError != nil || registration?.delivery?.error != nil ||
+        (registration?.environment.map { $0 != localStatus.environment } ?? false)
+    }
+
     private var statusSymbol: String {
-        if authorization == .denied || registration?.renew == true { return "exclamationmark.triangle.fill" }
+        if needsAttention { return "exclamationmark.triangle.fill" }
         if registration?.registered == true && registration?.alerts == true { return "checkmark.circle.fill" }
         return "bell.badge"
     }
 
     private var statusColor: Color {
-        if authorization == .denied || registration?.renew == true { return Theme.caution }
+        if needsAttention { return Theme.caution }
         if registration?.registered == true && registration?.alerts == true { return Theme.live }
         return Theme.muted
     }
@@ -146,6 +193,7 @@ struct NotificationSettingsView: View {
     private func refresh() async {
         let settings = await UNUserNotificationCenter.current().notificationSettings()
         authorization = settings.authorizationStatus
+        localStatus = PushRegistrar.localStatus()
         do {
             registration = try await model.client.pushRegistrationStatus()
             error = nil

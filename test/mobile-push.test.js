@@ -8,6 +8,8 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { EventEmitter } from "node:events";
+import { InMemoryAgentStore } from "../src/agent-store.js";
+import { observeSharedThreads } from "../src/shared-conversations.js";
 import { MobilePush, PUSH_TIMING, alertOptions, buildActivity, buildAlert } from "../src/mobile-push.js";
 import { MobilePushStore } from "../src/mobile-push-store.js";
 import { openPushEnvelope } from "../src/mobile-push-envelope.js";
@@ -21,7 +23,7 @@ const NODE = "mobile:phone-1";
 const thread = (key, group, extra = {}) => ({ key, title: `T ${key}`, watch: { group, since: null, waitingOn: null, ...extra } });
 const question = (id, extra = {}) => ({ id, status: "open", title: `Q ${id}`, body: "", options: ["yes", "no"], threadKey: "codex:a", ...extra });
 
-function harness(t, { threads = [], questions = [] } = {}) {
+function harness(t, { threads = [], questions = [], chatStore = null } = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "openagi-push-"));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   const key = crypto.randomBytes(32).toString("base64url");
@@ -50,7 +52,7 @@ function harness(t, { threads = [], questions = [] } = {}) {
     return { ok: status < 300, status, json: async () => r };
   };
   const events = new EventEmitter();
-  const push = new MobilePush({ store, supervisor, events, relayUrl: "https://relay.test/", fetch, now: () => now, timers, log: (line) => logs.push(line) });
+  const push = new MobilePush({ store, supervisor, events, chatStore, relayUrl: "https://relay.test/", fetch, now: () => now, timers, log: (line) => logs.push(line) });
   push.start();
 
   return {
@@ -812,4 +814,121 @@ test("a phone registered with default settings gets one private alert per new qu
   h.state.questions.push(question("fq2"));
   await h.push.flush();
   assert.deepEqual(h.sent.filter((s) => s.type === "alert").map((a) => a.collapseId), ["fq1", "fq2"]);
+});
+
+test("a long native approval ID fits the APNs header without changing the answer target", async t => {
+  const id = "native-codex:" + "x".repeat(80);
+  const h = harness(t, { questions: [question(id), question("next")] });
+  await h.push.flush();
+  assert.match(h.sent[0].collapseId, /^[a-f0-9]{64}$/);
+  assert.equal(h.open(h.sent[0]).questionId, id);
+  assert.equal(h.sent[1].collapseId, "next");
+});
+
+test("private permission prompts keep only generic choices, and a non-decision cannot consume the alert", async t => {
+  const q = question("permission", { kind: "agent-card", needsYou: false,
+    options: ["Allow", "Allow & Full Access", "Always allow", "Deny"], body: "private command" });
+  const h = harness(t, { questions: [q] });
+  h.store.put(NODE, { ...h.store.get(NODE), previews: "private", approvals: true });
+  await h.push.flush();
+  assert.equal(h.sent.length, 0);
+  q.needsYou = true;
+  h.events.emit("coding-approval", { op: "raised" });
+  await h.advance(3000);
+  const alert = h.open(h.sent[0]);
+  assert.deepEqual(alert.options, ["Allow", "Deny"]);
+  assert.doesNotMatch(JSON.stringify(alert), /private command|Full Access|codex:a/);
+  assert.deepEqual(h.store.get(NODE).notified, ["permission"]);
+});
+
+test("stored replies notify the right conversation, excluding failures, retries and unpaired phones", async t => {
+  const chatStore = new InMemoryAgentStore();
+  const h = harness(t, { chatStore });
+  t.after(observeSharedThreads(chatStore, data => h.events.emit("conversation.updated", data)));
+  const conversation = crypto.randomUUID();
+  const session = "devices:agent:" + conversation;
+  h.store.put(NODE, { ...h.store.get(NODE), messages: true });
+  chatStore.appendMessage(session, { role: "assistant", content: "error", metadata: { status: "failed" } });
+  await h.advance(3000);
+  assert.equal(h.sent.length, 0);
+  const reply = chatStore.appendMessage(session, { role: "assistant", content: "done" }).messages.at(-1);
+  h.setReply(() => ({ ok: false, __status: 502, error: "DeviceTokenNotForTopic" }));
+  await h.advance(3000);
+  assert.equal(h.store.status(NODE).delivery.error, "DeviceTokenNotForTopic");
+  h.setReply(() => ({ ok: true }));
+  await h.advance(30000);
+  assert.equal(h.sent.length, 2);
+  assert.ok(h.open(h.sent[1]).questionId.startsWith("message:agent:" + conversation + ":"));
+  assert.ok(!h.sent[1].collapseId.includes(conversation));
+  assert.equal(h.sent[0].collapseId, h.sent[1].collapseId);
+  h.events.emit("conversation.updated", { thread: "agent", conversationId: conversation, messageId: reply.id });
+  await h.advance(3000);
+  assert.equal(h.sent.length, 2);
+  chatStore.appendMessage(session, { role: "assistant", content: "finished" });
+  h.push.forget(NODE);
+  h.store.remove(NODE);
+  await h.advance(3000);
+  assert.equal(h.sent.length, 2);
+});
+
+test("new Supervisor messages coalesce privately and never echo user turns or duplicate decisions", async t => {
+  const messages = [];
+  const h = harness(t, { chatStore: { getSession: () => ({ messages }) } });
+  const append = async row => {
+    messages.push({ content: "private project", ...row });
+    h.events.emit("conversation.updated", { thread: "supervisor", conversationId: "main", messageId: row.id });
+  };
+  const phone = h.store.get(NODE);
+  h.store.put(NODE, { ...phone, messages: true, questions: false });
+  await append({ role: "user", id: "echo" });
+  await append({ role: "assistant", id: "decision", metadata: { decisionCards: [{}] } });
+  await h.advance(3000);
+  assert.equal(h.sent.length, 0);
+  await append({ role: "assistant", id: "reply1" });
+  await append({ role: "assistant", id: "reply2" });
+  await h.advance(3000);
+  assert.equal(h.sent.length, 1);
+  const alert = h.open(h.sent[0]);
+  assert.match(alert.questionId, /^message:/);
+  assert.match(alert.body, /message is waiting/);
+  assert.doesNotMatch(JSON.stringify(alert), /private project/);
+  assert.deepEqual(alert.options, []);
+  assert.equal(h.store.status(NODE).delivery.apnsId, "apns-1");
+  h.store.put(NODE, { ...phone, messages: false });
+  await append({ role: "assistant", id: "muted" });
+  await h.advance(3000);
+  assert.equal(h.sent.length, 1);
+});
+
+test("APNs rejection survives invalid token removal but stores no token or envelope", async t => {
+  const h = harness(t, { questions: [question("approval")] });
+  h.setReply(() => ({ ok: false, gone: true, error: "BadDeviceToken" }));
+  await h.push.flush();
+  const store = new MobilePushStore({ dir: h.dir });
+  assert.equal(store.get(NODE), null);
+  assert.equal(store.status(NODE).delivery.error, "BadDeviceToken");
+  const saved = fs.readFileSync(path.join(h.dir, "push.json"), "utf8");
+  assert.ok(!saved.includes(h.key) && !saved.includes("p1.pass-one"));
+  const reposted = store.put(NODE, { pass: "p1.pass-one", key: h.key, env: "sandbox" });
+  assert.equal(reposted.renew, true, "foreground sync must not revive a refused token");
+  assert.equal(store.status(NODE).delivery.error, "BadDeviceToken");
+  assert.equal(store.put(NODE, { pass: "p1.new", key: h.key, env: "sandbox" }).renew, false);
+  assert.equal(store.status(NODE).delivery, undefined);
+  store.remove(NODE);
+  assert.deepEqual(store.status(NODE), { registered: false });
+});
+
+test("a Live Activity success cannot hide a rejected alert; refresh after a restart retries a waiting chat", async t => {
+  const h = harness(t, { threads: [thread("codex:x", "working")] });
+  h.store.put(NODE, { ...h.store.get(NODE), messages: true });
+  h.store.queueMessage("message:supervisor:main:123");
+  h.setReply(body => body.type === "alert" ? { __status: 502, error: "ExpiredProviderToken" } : { ok: true });
+  await h.push.flush();
+  assert.equal(h.store.status(NODE).delivery.error, "ExpiredProviderToken");
+  const restarted = h.restart(h.now);
+  h.setReply(() => ({ ok: true }));
+  await restarted.push.flush();
+  assert.equal(restarted.store.get(NODE).pendingMessage, null);
+  assert.equal(restarted.store.status(NODE).delivery.result, "ok");
+  assert.equal(h.sent.filter(s => s.type === "alert").length, 2);
 });

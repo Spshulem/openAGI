@@ -86,7 +86,7 @@ test("a paired phone can read delivery status without receiving secrets", async 
   const phone = await pair();
   const missing = await phone.call("/mobile/push/status");
   assert.equal(missing.status, 200);
-  assert.deepEqual(await missing.json(), { registered: false });
+  assert.deepEqual(await missing.json(), { registered: false, sendingEnabled: true });
 
   await phone.call("/mobile/push", { method: "POST", body: REGISTRATION });
   const status = await phone.call("/mobile/push/status");
@@ -95,6 +95,9 @@ test("a paired phone can read delivery status without receiving secrets", async 
   assert.deepEqual(body, {
     registered: true,
     updatedAt: body.updatedAt,
+    environment: REGISTRATION.env,
+    sendingEnabled: true,
+    messages: false,
     alerts: true,
     questions: true,
     approvals: false,
@@ -164,6 +167,7 @@ test("bad bodies are refused with 400 and nothing is stored", async (t) => {
     { ...REGISTRATION, activities: "no" },
     { ...REGISTRATION, alerts: 1 },
     { ...REGISTRATION, questions: "no" },
+    { ...REGISTRATION, messages: "no" },
     [],
     "not json"
   ];
@@ -212,6 +216,27 @@ test("revoking the phone, by itself or by the owner, removes its registration", 
   });
   assert.equal(ownerRevoke.status, 200);
   assert.deepEqual(records(), []);
+});
+
+test("a stored reply reaches only the opted-in phone and exposes its relay receipt", async t => {
+  const { runtime, pair, relayed } = await boot(t);
+  const phone = await pair();
+  const other = await pair();
+  for (const device of [phone, other]) {
+    const registered = await device.call("/mobile/push", { method: "POST",
+      body: { ...REGISTRATION, activities: false, messages: device === phone } });
+    assert.equal(registered.status, 200);
+  }
+  runtime.agentHost.store.appendMessage("devices:supervisor:main", { role: "assistant", content: "private reply" });
+  for (let i = 0; i < 50 && !relayed.length; i++) await new Promise(resolve => setTimeout(resolve, 100));
+  assert.equal(relayed.length, 1);
+  const alert = JSON.parse(openPushEnvelope(KEY, "alert", relayed[0].sealed));
+  assert.match(alert.questionId, /^message:supervisor:main:/);
+  assert.doesNotMatch(JSON.stringify(alert), /private reply/);
+  const status = await (await phone.call("/mobile/push/status")).json();
+  assert.equal(status.messages, true);
+  assert.equal(status.delivery.apnsId, "a");
+  assert.equal((await (await other.call("/mobile/push/status")).json()).delivery, undefined);
 });
 
 test("a registration with an active fleet starts a sealed Live Activity at the relay", async (t) => {

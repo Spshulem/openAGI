@@ -1,4 +1,5 @@
 import crypto from "node:crypto";
+import { sharedSessionId } from "./shared-conversations.js";
 import { sealPushEnvelope } from "./mobile-push-envelope.js";
 
 // Lock-screen Live Activity and "needs you" alerts for paired iPhones, sent
@@ -26,7 +27,7 @@ export const PUSH_TIMING = Object.freeze({
 
 // The pending-action pair covers queued approvals; a chat card is announced
 // to nobody, so PendingActionStore.watch reports it instead.
-const EVENTS = ["fleet", "outreach", "outreach-resolved", "pending-action", "pending-action-resolved"];
+const EVENTS = ["fleet", "outreach", "outreach-resolved", "pending-action", "pending-action-resolved", "coding-approval"];
 // Attention first; a blocked session must not disappear from the overview.
 const GROUPS = ["you", "blocked", "working", "waiting"];
 const ROWS_MAX = 3;
@@ -167,11 +168,17 @@ export function buildOutcomeAlert(item, { previews = "private" } = {}) {
 }
 export const PRIVATE_APPROVAL = "An action is waiting for your approval. Open OpenAGI to review it.";
 
-/// previews "private" (the default) sends no card text, options or thread:
-/// a lock screen, or glasses mirroring phone notifications, shows only that
-/// the Supervisor needs the owner. The id still opens the exact item.
-export function buildAlert(question, { previews = "private" } = {}) {
-  if (previews !== "full") return { questionId: question.id, ...PRIVATE_ALERT, options: [], threadKey: null, canReply: false, private: true };
+/// Private previews omit card text, custom options and thread context.
+/// The id still opens the exact item.
+export function buildAlert(question, { previews = "private", approvals = false } = {}) {
+  if (previews !== "full") {
+    // Only fixed permission vocabulary, never arbitrary labels or broader
+    // grants. The phone confirms the exact choice against the live card.
+    const options = approvals && ["agent-card", "prompt", "approval", "permission"].includes(question.kind)
+      && Array.isArray(question.options)
+      ? alertOptions(question.options.filter(option => typeof option === "string" && /^(allow|allow once|approve|deny)$/i.test(option))) : [];
+    return { questionId: question.id, ...PRIVATE_ALERT, options, threadKey: null, canReply: false, private: true };
+  }
   const title = typeof question?.title === "string" ? question.title.trim() : "";
   const body = typeof question?.body === "string" ? question.body.trim() : "";
   return {
@@ -215,6 +222,7 @@ export class MobilePush {
     supervisor = null,
     pendingActions = null,
     events = null,
+    chatStore = null,
     relayUrl = PUSH_RELAY_DEFAULT,
     fetch = globalThis.fetch,
     // The supervisor's clock when it has one (tests pin it), else the wall clock.
@@ -240,6 +248,20 @@ export class MobilePush {
     this.generations = new Map();
     this.reported = new Set();
     this.listener = () => this.changed();
+    // Only newly appended shared replies, not copied conversations,
+    // queue revisions, owner echoes or a second alert for a decision.
+    this.messageListener = event => {
+      if (!event?.messageId || !event.conversationId || !chatStore) return;
+      try {
+        const session = sharedSessionId(event.thread, event.conversationId);
+        const row = chatStore.getSession(session)?.messages?.at(-1);
+        if (row?.id !== event.messageId || row.role !== "assistant" || !row.content?.trim()
+            || row.metadata?.status === "failed" || row.metadata?.copied || row.metadata?.proactive
+            || row.metadata?.decisionCards?.length || row.metadata?.pendingApprovals?.length) return;
+        const digest = crypto.createHash("sha256").update(session).update(row.id).digest("hex").slice(0, 24);
+        if (this.store.queueMessage(`message:${event.thread}:${event.conversationId}:${digest}`)) this.changed();
+      } catch { this.report("could not read the new chat message"); }
+    };
     this.subscribed = false;
     this.unwatch = null;
     this.stopped = false;
@@ -254,6 +276,8 @@ export class MobilePush {
     if (!this.unwatch && typeof this.pendingActions?.watch === "function") this.unwatch = this.pendingActions.watch(this.listener);
     if (this.subscribed || !this.events?.on) return;
     for (const name of EVENTS) this.events.on(name, this.listener);
+    this.events.on("conversation.updated", this.messageListener);
+    if (this.store.list().some(r => r.pendingMessage)) this.changed();
     this.subscribed = true;
   }
 
@@ -263,6 +287,7 @@ export class MobilePush {
     this.unwatch = null;
     if (this.subscribed) {
       for (const name of EVENTS) this.events.off?.(name, this.listener);
+      this.events.off?.("conversation.updated", this.messageListener);
       this.subscribed = false;
     }
     this.clearTimer("debounceTimer");
@@ -374,7 +399,7 @@ export class MobilePush {
     }
     if (state?.questionsAuthoritative === false) fleet = false;
     const approvals = this.readApprovals();
-    if (!fleet && !approvals) return;
+    if (!fleet && !approvals && !registrations.some(r => r.pendingMessage)) return;
 
     const now = this.now();
     const activity = buildActivity(state, new Date(now));
@@ -400,7 +425,19 @@ export class MobilePush {
       }
       const asks = await this.sendApprovals(registration, approvals, isCurrent);
       if (asks.backlog) wakeBy(now + ALERT_BACKLOG_MS);
-      if (asks.stop || !fleet) continue;
+      if (asks.stop) continue;
+      const message = this.store.get(registration.nodeId)?.pendingMessage;
+      if (message && registration.messages && registration.alerts) {
+        const plain = { questionId: message, title: "OpenAGI", body: "A message is waiting for you.",
+          options: [], threadKey: null, canReply: false };
+        const result = await this.send(registration, { type: "alert",
+          sealed: sealPushEnvelope(registration.key, "alert", plain), collapseId: "message:" + message.split(":").at(-1) });
+        if (!isCurrent()) continue;
+        if (result === "error") wakeBy(now + RETRY_MS);
+        else if (result === "ok") this.store.sentMessage(registration.nodeId, message);
+        if (result === "gone" || result === "renew") continue;
+      }
+      if (!fleet) continue;
       const alerts = await this.sendAlerts(registration, questions, isCurrent);
       if (alerts.backlog) wakeBy(now + ALERT_BACKLOG_MS);
       if (alerts.stop) continue;
@@ -428,11 +465,11 @@ export class MobilePush {
     }
     // A question back from the owner's Later (snoozedAt) simply reappears: the
     // owner saw it before choosing Later, so it never alerts.
-    const unsent = [...new Map(questions.filter((q) => !notified.includes(q.id) && !q.snoozedAt).map((q) => [q.id, q])).values()];
+    const unsent = [...new Map(questions.filter((q) => !notified.includes(q.id) && q.needsYou !== false && !q.snoozedAt).map((q) => [q.id, q])).values()];
     const fresh = unsent.slice(0, ALERTS_PER_PASS);
     let sent = 0;
     for (const question of fresh) {
-      const result = await this.send(registration, { type: "alert", sealed: this.sealAlert(registration.key, question, registration.previews), collapseId: question.id });
+      const result = await this.send(registration, { type: "alert", sealed: this.sealAlert(registration.key, question, registration.previews, registration.approvals), collapseId: question.id });
       if (!isCurrent()) return { stop: true, backlog: false };
       if (result === "gone" || result === "renew") return { stop: true, backlog: false };
       // Retry unsent questions even if no new fleet event arrives.
@@ -731,8 +768,8 @@ export class MobilePush {
     return this.send(registration, { type, sealed, ...extra });
   }
 
-  sealAlert(key, question, previews = "private") {
-    const plain = buildAlert(question, { previews });
+  sealAlert(key, question, previews = "private", approvals = false) {
+    const plain = buildAlert(question, { previews, approvals });
     const sealed = sealPushEnvelope(key, "alert", plain);
     // Title and body are capped; only many long options can overflow. The
     // alert still says the supervisor needs the owner, and a tap opens it.
@@ -745,6 +782,18 @@ export class MobilePush {
 
   // "ok" | "gone" | "renew" | "error". Never throws, never logs a body.
   async send(registration, body) {
+    // One overlong or non-header-safe ID would otherwise be rejected on
+    // every retry, indefinitely blocking the rest of that alert batch.
+    if (body.collapseId && !/^[\x21-\x7e]{1,64}$/.test(body.collapseId)) {
+      body = { ...body, collapseId: crypto.createHash("sha256").update(body.collapseId).digest("hex") };
+    }
+    const record = (result, error = null, apnsId = null) => {
+      try {
+        this.store.recordDelivery?.(registration.nodeId, registration.pass, {
+          type: body.type, collapseId: body.collapseId, result, error, apnsId
+        });
+      } catch { this.report("could not save the push receipt"); }
+    };
     let response;
     try {
       response = await this.fetch(`${this.relayUrl}/v1/send`, {
@@ -754,27 +803,30 @@ export class MobilePush {
         signal: AbortSignal.timeout(SEND_TIMEOUT_MS)
       });
     } catch (error) {
+      record("error", "relay_unreachable");
       this.report(`relay unreachable: ${error?.message ?? error}`);
       return "error";
     }
     let json = null;
     try { json = await response.json(); } catch { /* not JSON */ }
     if (json?.gone === true) {
+      record("gone", json.error || "gone", json.apnsId);
       // Only the device token going means the phone is gone. A gone Live
       // Activity channel or start token leaves its alerts working.
       if (body.type === "alert") {
-        this.dropGone(registration);
+        this.dropGone(registration, json.error);
         return "gone";
       }
       this.alertsOnly(registration);
       return "error";
     }
     if (response.ok && json?.ok === true) {
+      record("ok", null, json.apnsId);
       this.reported.clear();
       return "ok";
     }
-    // The pass was registered without a push-to-start token: alerts only.
     if (response.status === 400 && RENEW_ERRORS.has(json?.error)) {
+      record("renew", json.error, json.apnsId);
       this.live.delete(registration.nodeId);
       try { this.store.markRenew(registration.nodeId, registration.pass); } catch (error) {
         this.report(`could not record a pass to renew: ${error?.message ?? error}`);
@@ -782,11 +834,14 @@ export class MobilePush {
       this.report(`relay refused ${registration.nodeId}'s pass (${json.error}); waiting for the phone to renew it`);
       return "renew";
     }
+    // The pass was registered without a push-to-start token: alerts only.
     if (response.status === 400 && json?.error === "no_live_activity") {
+      record("error", json.error, json.apnsId);
       this.alertsOnly(registration);
       return "error";
     }
-    const code = typeof json?.error === "string" ? json.error.slice(0, 80) : `HTTP ${response.status}`;
+    const code = typeof json?.error === "string" && /^[A-Za-z0-9_]{1,50}$/.test(json.error) ? json.error : `HTTP ${response.status}`;
+    record("error", code, json?.apnsId);
     this.report(`relay refused ${body.type}: ${code}`);
     return "error";
   }
@@ -800,7 +855,7 @@ export class MobilePush {
 
   // Only the pass the send used: a phone that re-registered meanwhile keeps
   // its new registration.
-  dropGone({ nodeId, pass }) {
+  dropGone({ nodeId, pass, env }, reason) {
     if (this.live.get(nodeId)?.pass === pass) this.live.delete(nodeId);
     let removed = false;
     try {
@@ -808,7 +863,10 @@ export class MobilePush {
     } catch (error) {
       this.report(`could not remove a gone registration: ${error?.message ?? error}`);
     }
-    if (removed) this.log(`[openagi] mobile push: ${nodeId}'s push registration is gone at APNs; removed it`);
+    if (removed) {
+      const code = ["BadDeviceToken", "Unregistered", "apns_410"].includes(reason) ? reason : "gone";
+      this.log(`[openagi] mobile push: APNs rejected alert (${env}, ${code}); removed registration`);
+    }
   }
 
   scheduleWake(at) {

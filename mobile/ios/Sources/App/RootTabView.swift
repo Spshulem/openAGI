@@ -157,6 +157,13 @@ struct RootTabView: View {
                 Task { try? await model.client.fleetCatchUpSeen(catchUp.seenToken) }
             }
         }
+        .onChange(of: PushRouter.shared.pendingChat, initial: true) { _, chat in
+            guard let chat else { return }
+            PushRouter.shared.pendingChat = nil
+            model.conversations.select(thread: chat.thread, id: chat.conversationID)
+            model.requestedChatThread = chat.thread
+            model.selectedTab = .chat
+        }
         .onChange(of: PushRouter.shared.wantsSupervisor, initial: true) { _, wants in
             guard wants else { return }
             if let qid = PushRouter.shared.pendingQuestionID {

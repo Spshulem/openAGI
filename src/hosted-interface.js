@@ -1002,9 +1002,10 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
   // Registrations are stored even with sending off, so turning it on later
   // needs no re-pairing.
   const mobilePushStore = new MobilePushStore({ dir: options.nodesDir ?? path.join(dataDir, "nodes") });
-  const mobilePush = (runtime.fleetSupervisor || runtime.pendingActions) && process.env.OPENAGI_PUSH !== "0"
+  const mobilePush = (runtime.fleetSupervisor || runtime.pendingActions || runtime.agentHost?.store || channels?.agentHost?.store) && process.env.OPENAGI_PUSH !== "0"
     ? new MobilePush({
         store: mobilePushStore,
+        chatStore: runtime.agentHost?.store ?? channels?.agentHost?.store,
         supervisor: runtime.fleetSupervisor ?? null,
         pendingActions: runtime.pendingActions ?? null,
         events: runtime.events,
@@ -3041,7 +3042,7 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
         if (requestEnrollment?.platform !== MOBILE_PLATFORM || !nodeScopedAuth) {
           return sendJson(res, 403, { error: "push status is for paired phones" });
         }
-        return sendJson(res, 200, mobilePushStore.status(requestNodeId));
+        return sendJson(res, 200, { ...mobilePushStore.status(requestNodeId), sendingEnabled: Boolean(mobilePush) });
       }
       if (method === "GET" && pathname === "/mobile/capabilities") {
         res.setHeader("Cache-Control", "no-store");
