@@ -567,7 +567,31 @@ export function listCodingFleetThreads(
       : null;
 
     const liveApproval = isRunning ? (pendingApprovalsByChat.get(chat.chatId) ?? null) : null;
-    const pendingPermission = liveApproval
+    const rawApprovalQuestions = liveApproval?.kind === "question" && Array.isArray(liveApproval?.questions)
+      ? liveApproval.questions.filter((q) => q && typeof q === "object" && (q.question || q.header))
+      : [];
+    const pendingCard = rawApprovalQuestions.length > 0
+      ? {
+          app: "coding",
+          cardId: liveApproval.approvalId,
+          requestId: liveApproval.approvalId,
+          at: liveApproval.createdAt ?? null,
+          count: rawApprovalQuestions.length,
+          items: rawApprovalQuestions.map((q, idx) => ({
+            index: idx,
+            itemId: `${liveApproval.approvalId}:${String(q.id || idx)}`,
+            header: q.header ?? null,
+            question: String(q.question || q.header || "Question").trim(),
+            options: Array.isArray(q.options)
+              ? q.options.map((opt) => (typeof opt === "string" ? opt : opt?.label ?? opt?.value ?? "")).filter(Boolean)
+              : [],
+            multiSelect: Boolean(q.multiSelect),
+            freeText: true,
+            at: liveApproval.createdAt ?? null
+          }))
+        }
+      : null;
+    const pendingPermission = !pendingCard && liveApproval
       ? {
           id: liveApproval.approvalId,
           kind: liveApproval.kind ?? "command",
@@ -592,7 +616,7 @@ export function listCodingFleetThreads(
       repo,
       branch,
       cwd,
-      agentStatus: isRunning ? "running" : error ? "error" : "idle",
+      agentStatus: pendingCard ? "waiting" : isRunning ? "running" : error ? "error" : "idle",
       ...(error ? { error } : {}),
       live: !chat.archivedAt,
       archived: Boolean(chat.archivedAt),
@@ -615,7 +639,9 @@ export function listCodingFleetThreads(
         cwd,
         model: chat.executionBinding?.model ?? chat.model ?? null,
         codingModeId: chat.executionBinding?.modeId ?? chat.metadata?.modeId ?? null,
-        ...(pendingPermission ? { blockedOnOwner: true, pendingPermission } : {}),
+        ...(pendingCard
+          ? { blockedOnOwner: true, pendingCard }
+          : (pendingPermission ? { blockedOnOwner: true, pendingPermission } : {})),
         nativeSessionId: chat.executionBinding?.nativeSessionId ?? null,
         resumeCommand: chat.executionBinding?.resumeCommand ?? null,
         hostNodeId: chat.executionBinding?.hostNodeId ?? chat.hostNodeId ?? "local",
