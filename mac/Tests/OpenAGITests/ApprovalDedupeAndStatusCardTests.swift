@@ -331,4 +331,68 @@ final class ApprovalDedupeAndStatusCardTests: XCTestCase {
     )
     XCTAssertEqual(stalledStage, .idle)
   }
+
+  func testFleetQuestionAndCardDecodeApprovalAndSignInFields() throws {
+    let qJSON = Data("""
+    {
+      "id": "native-codex:apr_123",
+      "kind": "native-command-handoff",
+      "title": "Codex command approval",
+      "body": "Run check",
+      "options": [],
+      "meta": { "approvalId": "apr_123", "revision": 3 }
+    }
+    """.utf8)
+    let q = try JSONDecoder().decode(FleetQuestion.self, from: qJSON)
+    XCTAssertEqual(q.approvalId, "apr_123")
+    XCTAssertEqual(q.approvalRevision, 3)
+
+    let cardJSON = Data("""
+    {
+      "id": "fq_yt",
+      "needsYou": true,
+      "resources": [
+        { "kind": "link", "label": "Open YouTube Studio", "url": "https://studio.youtube.com" }
+      ],
+      "signIn": {
+        "url": "https://studio.youtube.com",
+        "ssoCode": "ABCD-EFGH",
+        "email": "spencer@buildbetter.ai",
+        "host": "Chrome on your Mac",
+        "label": "Open YouTube Studio"
+      }
+    }
+    """.utf8)
+    let card = try JSONDecoder().decode(FleetCardBrief.self, from: cardJSON)
+    XCTAssertEqual(card.resources.count, 1)
+    XCTAssertEqual(card.signIn?.url, "https://studio.youtube.com")
+    XCTAssertEqual(card.signIn?.ssoCode, "ABCD-EFGH")
+    XCTAssertEqual(card.signIn?.label, "Open YouTube Studio")
+  }
+
+  @MainActor
+  func testInspectorLabelDedupeDismissFilterAndSignInTarget() {
+    XCTAssertEqual(
+      SupervisorThreadInspectorView.deduplicatedLabels(["state=blocked", "agent=codex", "state=waiting"]),
+      ["state=blocked", "agent=codex"]
+    )
+    XCTAssertEqual(
+      SupervisorThreadInspectorView.deduplicatedLabels(["state=waiting", "agent=codex"]),
+      ["state=waiting", "agent=codex"]
+    )
+    XCTAssertTrue(SupervisorThreadInspectorView.isDismissOption("Dismiss"))
+    XCTAssertTrue(SupervisorThreadInspectorView.isDismissOption(" dismiss "))
+    XCTAssertFalse(SupervisorThreadInspectorView.isDismissOption("Later"))
+
+    let qJSON = Data("""
+    { "id": "fq_1", "kind": "agent-ask", "title": "Sign in", "options": ["Sign in now"] }
+    """.utf8)
+    let q = try! JSONDecoder().decode(FleetQuestion.self, from: qJSON)
+    let target = SupervisorThreadInspectorView.signInTarget(for: q, card: nil)
+    XCTAssertNotNil(target)
+    XCTAssertNil(target?.url)
+
+    let serverErrorData = Data(#"{"error":"Custom answers are not available."}"#.utf8)
+    XCTAssertEqual(FleetConsumer.serverError(serverErrorData), "Custom answers are not available.")
+  }
 }

@@ -530,7 +530,7 @@ final class FleetConsumer: ObservableObject {
         report(question, Self.serverError(data) ?? "The supervisor couldn't take that answer.", isError: true)
       case 503:
         rollbackOptimisticallyActed(questionId: id, snapshot: rollback)
-        report(question, "Supervisor isn't available.", isError: true)
+        report(question, Self.serverError(data) ?? "Supervisor isn't available.", isError: true)
       case 401:
         rollbackOptimisticallyActed(questionId: id, snapshot: rollback)
         report(question, "Daemon sign-in failed.", isError: true)
@@ -816,7 +816,7 @@ final class FleetConsumer: ObservableObject {
         report(question, Self.serverError(data) ?? "The supervisor couldn't take that answer.", isError: true)
       case 503:
         rollbackOptimisticallyActed(questionId: id, snapshot: rollback)
-        report(question, "Supervisor isn't available.", isError: true)
+        report(question, Self.serverError(data) ?? "Supervisor isn't available.", isError: true)
       case 401:
         rollbackOptimisticallyActed(questionId: id, snapshot: rollback)
         report(question, "Daemon sign-in failed.", isError: true)
@@ -2664,7 +2664,55 @@ final class FleetConsumer: ObservableObject {
     }
   }
 
-  private static func serverError(_ data: Data) -> String? {
+  /// Approves or denies a live Codex command approval directly from the Needs You drawer.
+  func resolveCodingApproval(
+    question: FleetQuestion,
+    approvalId: String,
+    decision: String,
+    expectedRevision: Int?
+  ) async {
+    let qid = question.id
+    guard !inFlight.contains(qid) else { return }
+    inFlight.insert(qid)
+    inFlightOption[qid] = decision
+    defer {
+      inFlight.remove(qid)
+      inFlightOption[qid] = nil
+    }
+    notes[qid] = nil
+
+    var allowed = CharacterSet.alphanumerics
+    allowed.insert(charactersIn: "-_.")
+    let encodedId = approvalId.addingPercentEncoding(withAllowedCharacters: allowed) ?? approvalId
+    var req = request(path: "/coding/api/approvals/\(encodedId)/resolve", method: "POST", timeout: 60)
+    var payload: [String: Any] = ["decision": decision]
+    if let expectedRevision {
+      payload["expectedRevision"] = expectedRevision
+    }
+    req.httpBody = try? JSONSerialization.data(withJSONObject: payload)
+
+    do {
+      let (data, response) = try await self.send(req)
+      let code = (response as? HTTPURLResponse)?.statusCode ?? 0
+      switch code {
+      case 200..<300:
+        await refresh()
+        let isDeny = decision.lowercased() == "deny"
+        report(question, isDeny ? "Command denied." : "Command approved.", isError: false)
+      case 404, 409:
+        await refresh()
+        report(question, Self.serverError(data) ?? "Approval already resolved or updated.", isError: false)
+      case 401:
+        report(question, "Daemon sign-in failed.", isError: true)
+      default:
+        report(question, Self.serverError(data) ?? "Couldn't resolve command approval (HTTP \(code)).", isError: true)
+      }
+    } catch {
+      report(question, "Couldn't reach the supervisor to resolve command approval.", isError: true)
+    }
+  }
+
+  static func serverError(_ data: Data) -> String? {
     guard let message = (try? JSONDecoder().decode(FleetErrorBody.self, from: data))?.error?
       .trimmingCharacters(in: .whitespacesAndNewlines), !message.isEmpty else { return nil }
     return String(message.prefix(300))
