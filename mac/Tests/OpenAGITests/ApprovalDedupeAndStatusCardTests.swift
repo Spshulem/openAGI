@@ -395,4 +395,49 @@ final class ApprovalDedupeAndStatusCardTests: XCTestCase {
     let serverErrorData = Data(#"{"error":"Custom answers are not available."}"#.utf8)
     XCTAssertEqual(FleetConsumer.serverError(serverErrorData), "Custom answers are not available.")
   }
+
+  func testStructuredQuestionStepperLogicAndCardDecoding() throws {
+    let itemJSON = Data("""
+    {
+      "itemId": "perm_1:0",
+      "index": 1,
+      "label": "Sequencing",
+      "question": "How would you like to sequence this?",
+      "choices": ["(Recommended) Build Pillar 1 + 2 first", "Build all 3 pillars now"],
+      "freeText": true,
+      "multiSelect": true
+    }
+    """.utf8)
+    let item = try JSONDecoder().decode(FleetQuestionItem.self, from: itemJSON)
+    XCTAssertTrue(item.multiSelect)
+    XCTAssertTrue(SupervisorQuestionStepperLogic.isRecommendedOption("(Recommended) Build Pillar 1 + 2 first", item: item))
+    XCTAssertFalse(SupervisorQuestionStepperLogic.isRecommendedOption("Build all 3 pillars now", item: item))
+    XCTAssertEqual(
+      SupervisorQuestionStepperLogic.displayOptionText("(Recommended) Build Pillar 1 + 2 first"),
+      "Build Pillar 1 + 2 first"
+    )
+
+    let singleAgentCard = FleetCardBrief(id: "c1", kind: "agent-card", questionItems: [item])
+    XCTAssertTrue(singleAgentCard.hasStructuredQuestionItems)
+    XCTAssertFalse(singleAgentCard.hasQuestionItems)
+
+    let singleAgentAsk = FleetCardBrief(id: "c2", kind: "agent-ask", questionItems: [item])
+    XCTAssertFalse(singleAgentAsk.hasStructuredQuestionItems)
+
+    let item2 = FleetQuestionItem(itemId: "perm_1:1", index: 2, question: "Auto-route alerts?", choices: ["Yes", "No"])
+    let nextIdx = SupervisorQuestionStepperLogic.nextIndex(
+      after: 0,
+      items: [item, item2],
+      answers: [item.itemId: "Build all 3 pillars now"],
+      skipped: []
+    )
+    XCTAssertEqual(nextIdx, 1)
+
+    let pairs = SupervisorQuestionStepperLogic.buildSummaryPairs(
+      items: [item, item2],
+      answers: [item.itemId: "Build all 3 pillars now", item2.itemId: "Yes"]
+    )
+    XCTAssertEqual(pairs.count, 2)
+    XCTAssertEqual(pairs[0].answer, "Build all 3 pillars now")
+  }
 }

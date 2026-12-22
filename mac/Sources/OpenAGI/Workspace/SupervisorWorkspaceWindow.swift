@@ -8608,6 +8608,16 @@ struct SupervisorWorkspaceView: View {
         SupervisorQueueTray(supervisor: supervisor)
       }
 
+      if let summary = fleet.recentlyAnsweredSummaries.first {
+        SupervisorAnsweredQuestionsSummaryCard(summary: summary, appearance: appearance) {
+          fleet.dismissAnsweredSummary(summary.id)
+        }
+      }
+
+      if !fleet.activeStructuredQuestionCards.isEmpty {
+        SupervisorQuestionStepperDock(fleet: fleet, appearance: appearance)
+      }
+
       chatPulseBar
 
       if let target = composerReplyTarget {
