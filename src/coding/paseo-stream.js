@@ -75,11 +75,47 @@ export function buildPaseoPermissionResponse(perm, { decision, answer } = {}) {
           const m = /^(?:Q(?:uestion)?\s*)?(\d+)\s*[.):-]\s*(.+)$/i.exec(l);
           if (m) byNum.set(Number(m[1]), m[2].trim());
         }
+        if (byNum.size < 2 && lines.length === 1) {
+          const re = /(?:^|[\s;,])(?:Q(?:uestion)?\s*)?(\d+)\s*[.):-]\s*/gi;
+          const matches = [];
+          let m;
+          while ((m = re.exec(answerText)) !== null) {
+            matches.push({ num: Number(m[1]), end: m.index + m[0].length, start: m.index });
+          }
+          if (matches.length >= 2) {
+            for (let i = 0; i < matches.length; i += 1) {
+              const cur = matches[i];
+              const nextStart = i + 1 < matches.length ? matches[i + 1].start : answerText.length;
+              const val = answerText.slice(cur.end, nextStart).replace(/^[\s;,-]+|[\s;,-]+$/g, "").trim();
+              if (val) byNum.set(cur.num, val);
+            }
+          }
+        }
+        const semiSegments = byNum.size === 0 && lines.length === 1
+          ? answerText.split(/\s*;\s*/).map((s) => s.trim()).filter(Boolean)
+          : [];
         const useLinePosition = byNum.size === 0 && lines.length === questions.length;
+        const useSemiPosition = byNum.size === 0 && semiSegments.length === questions.length;
+        const useUniversalRecommended = byNum.size === 0
+          && !useLinePosition
+          && !useSemiPosition
+          && /^(?:yes(?:\s+to\s+all)?|all\s+(?:yes|recommended|defaults?|good)|(?:go\s+with|use|pick)\s+(?:all\s+)?(?:the\s+)?recommended|recommended(?:\s+for\s+all)?|approve\s+all|proceed\s+with\s+recommended)\b/i.test(answerText);
+        const pickRecommended = (q) => {
+          const opts = Array.isArray(q?.options) ? q.options : [];
+          for (const opt of opts) {
+            const label = String(typeof opt === "string" ? opt : (opt?.label ?? "")).trim();
+            if (label && /\(recommended\)|\brecommended\b/i.test(label)) return label;
+          }
+          const first = String(typeof opts[0] === "string" ? opts[0] : (opts[0]?.label ?? "")).trim();
+          return first || answerText;
+        };
         for (let idx = 0; idx < questions.length; idx += 1) {
           const q = questions[idx];
           const key = String(q?.header || `Question ${idx + 1}`);
-          const specific = byNum.get(idx + 1) ?? (useLinePosition ? lines[idx] : null);
+          const specific = byNum.get(idx + 1)
+            ?? (useLinePosition ? lines[idx] : null)
+            ?? (useSemiPosition ? semiSegments[idx] : null)
+            ?? (useUniversalRecommended ? pickRecommended(q) : null);
           if (!specific) {
             const err = new Error(
               `This prompt has ${questions.length} questions; reply with numbered answers (1: ..., 2: ...) so every question is answered.`

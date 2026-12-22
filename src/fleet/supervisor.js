@@ -19,7 +19,7 @@ import { SelfFixHub } from "./remote.js";
 import { resolveDataDir } from "../data-dir.js";
 import { readNodeConfig } from "../cli-client.js";
 import { readOrCreateIdentity } from "../node-registry.js";
-import { appendSharedThreadMessages } from "../shared-conversations.js";
+import { appendSharedThreadMessages, normalizeDecisionCards } from "../shared-conversations.js";
 import { isSelfThread, isSupervisorOwnPrompt, isWatchOnlyThread, CARD_EXCLUSIONS, DEFAULTS, MODES, SUPERVISOR_PREFIX, THREAD_KINDS, UI_APPS, clampTail, deliveryOutcome, withDeliveryOutcome, clampTailLines, clampText, clampTextLines, linkUiHosts, openChatFor, parsePaseoThreadKey, parseWorkbenchThreadKey, parsePrRef, prUrlForRef, redactSecrets, requiresRecordingProof, resolveFleetConfig, runCommand, shortHash, uiTargetFor, prRefKey, UNCERTAIN_DELIVERY_RE, SETTLED_PR_ASK_MAX_AGE_MS, STALE_AGENT_ASK_MAX_AGE_MS, stripCharterHeader } from "./contracts.js";
 import { WATCH_GROUPS, classifyThread, deliberateStop, liveWatch, mergeThreads, prReadiness, threadHealth, watchOf } from "./classify.js";
 import { dependencyResolvedByLine, diagnoseAgentBlocker, estimateExpectedCheckIn, replyClearedDependencyWithoutRelapse } from "./watchdog.js";
@@ -174,6 +174,122 @@ function autoTrackRequest(text) {
   const value = String(text ?? "").replace(/\s+/g, " ").trim();
   if (!value || AUTO_TRACK_STATUS_ONLY_RE.test(value)) return false;
   return AUTO_TRACK_OWNER_REQUEST_RE.test(value);
+}
+
+const ROUTINE_WORKSTART_AFFIRMATIVE_RE = /^(?:yes(?:\s*,\s*(?:start|go|proceed|continue|run|do|kick\s+off)\b.*)?|start(?:\s+them|\s+it|\s+now)?|proceed|continue|go\s+ahead)$/i;
+const ROUTINE_WORKSTART_NEGATIVE_RE = /^(?:no\b|later\b|wait\b|hold\b|keep\b.*\boff\b|skip\b|cancel\b|pause\b)/i;
+const ROUTINE_WORKSTART_TEXT_RE = /\b(?:start|begin|kick\s+off|proceed|continue|run\s+(?:the\s+)?tests?|move\s+forward|keep\s+going)\b/i;
+const ROUTINE_WORKSTART_RED_LINE_RE = /\b(?:merge|prod(?:uction)?|deploy|publish|release|app\s+store|testflight|delete|drop\s+table|truncate|send\s+(?:email|message|outreach)|charge|billing|spend|paid\s+plan|enable\s+for\s+(?:everyone|all\s+users|customers)|turn\s+(?:it\s+)?on\s+in\s+prod)\b/i;
+
+/**
+ * Matches routine "should I start / proceed with in-scope work?" asks that
+ * should auto-continue when the owner already directed the work, while
+ * strictly blocking every Hard Red Line.
+ */
+export function matchRoutineWorkStartAsk(question, { thread = null, activeGoal = null, hasActiveWatch = false } = {}) {
+  if (!question || question.kind !== "agent-ask") return null;
+  if (question.mergeAsk || question.risky) return null;
+  if (question.meta?.wall || question.meta?.ownerBlocker === "true" || question.meta?.ownerGate) return null;
+  if (Array.isArray(question.meta?.items) && question.meta.items.length > 1) return null;
+  const key = String(question.threadKey ?? thread?.key ?? "");
+  if (!key.startsWith("paseo:") && !key.startsWith("coding:")) return null;
+  if (!activeGoal && !hasActiveWatch) return null;
+  const options = (Array.isArray(question.options) ? question.options : [])
+    .map((o) => String(o ?? "").trim())
+    .filter(Boolean);
+  if (options.length < 2) return null;
+  const affirmative = options.find((o) => ROUTINE_WORKSTART_AFFIRMATIVE_RE.test(o));
+  const negative = options.find((o) => o !== affirmative && ROUTINE_WORKSTART_NEGATIVE_RE.test(o));
+  if (!affirmative || !negative) return null;
+  const titleAndBody = [question.title, question.body].filter(Boolean).join(" ").trim();
+  if (!ROUTINE_WORKSTART_TEXT_RE.test(titleAndBody)) return null;
+  const combinedCheck = [titleAndBody, ...options].join(" ");
+  if (ROUTINE_WORKSTART_RED_LINE_RE.test(combinedCheck)) return null;
+  return { affirmative, negative };
+}
+
+/**
+ * Builds interactive decisionCards for proactive Supervisor chat notices so
+ * mobile and desktop clients render one-tap buttons instead of bare
+ * "Reply 'yes, start them'" text.
+ */
+export function buildProactiveDecisionCards({ openQ = null, thread = null, label = "Workstream", pendingCard = null, pendingPermission = null } = {}) {
+  const cleanLabel = cleanSessionLabel(label || thread?.title || thread?.workspace || "Workstream", "Workstream", 72);
+  const targetThreadKey = openQ?.threadKey || thread?.key || null;
+  const isGenericWord = (text) => /^(?:yes|no|allow|deny|approve|reject|skip|retry|ok|okay)$/i.test(text);
+  const formatReply = (opt) => (isGenericWord(opt) ? `${cleanLabel}: ${opt}` : opt);
+  const optionStyle = (opt, idx) => {
+    if (/^(?:deny|reject|cancel|no\b)/i.test(opt)) return "secondary";
+    if (/delete|destroy|drop|reset/i.test(opt)) return "destructive";
+    return idx === 0 ? "primary" : "secondary";
+  };
+
+  if (openQ) {
+    const opts = (Array.isArray(openQ.options) ? openQ.options : [])
+      .map((o) => String(o ?? "").trim())
+      .filter((o) => o && !/^(?:dismiss|got\s+it)$/i.test(o))
+      .slice(0, 5);
+    if (opts.length > 0) {
+      return normalizeDecisionCards([{
+        id: `q-${shortHash(String(openQ.id || openQ.dedupeKey || openQ.title || cleanLabel))}`,
+        title: clampText(redactSecrets(String(openQ.title || cleanLabel)), 120),
+        summary: openQ.body ? clampText(redactSecrets(String(openQ.body)), 320) : undefined,
+        kind: "choice",
+        ...(targetThreadKey ? { targetThreadKey } : {}),
+        options: opts.map((opt, idx) => ({
+          label: clampText(opt, 60),
+          reply: clampText(formatReply(opt), 240),
+          style: optionStyle(opt, idx)
+        }))
+      }]);
+    }
+  }
+
+  if (pendingPermission && typeof pendingPermission === "object") {
+    const actions = (Array.isArray(pendingPermission.actions) ? pendingPermission.actions : [])
+      .map((a) => String(a?.label ?? "").trim())
+      .filter(Boolean)
+      .slice(0, 5);
+    const opts = actions.length > 0 ? actions : ["Allow", "Deny"];
+    const permTitle = clampText(redactSecrets(String(pendingPermission.title || pendingPermission.name || `${cleanLabel} needs approval`)), 120);
+    const permDetail = pendingPermission.command || pendingPermission.description || "";
+    return normalizeDecisionCards([{
+      id: `perm-${shortHash(String(pendingPermission.id || permTitle))}`,
+      title: permTitle,
+      ...(permDetail ? { summary: clampText(redactSecrets(String(permDetail)), 320) } : {}),
+      kind: "approval",
+      ...(targetThreadKey ? { targetThreadKey } : {}),
+      options: opts.map((opt, idx) => ({
+        label: clampText(opt, 60),
+        reply: clampText(formatReply(opt), 240),
+        style: optionStyle(opt, idx)
+      }))
+    }]);
+  }
+
+  const cardItems = Array.isArray(pendingCard?.items) ? pendingCard.items.filter(Boolean) : [];
+  if (cardItems.length === 1) {
+    const item = cardItems[0];
+    const opts = (Array.isArray(item?.options) ? item.options : [])
+      .map((o) => String(typeof o === "string" ? o : (o?.label ?? "")).trim())
+      .filter(Boolean)
+      .slice(0, 5);
+    if (opts.length > 0) {
+      return normalizeDecisionCards([{
+        id: `pc-${shortHash(String(pendingCard.cardId || pendingCard.requestId || item.itemId || item.question || cleanLabel))}`,
+        title: clampText(redactSecrets(String(item.question || item.header || cleanLabel)), 120),
+        kind: "choice",
+        ...(targetThreadKey ? { targetThreadKey } : {}),
+        options: opts.map((opt, idx) => ({
+          label: clampText(opt, 60),
+          reply: clampText(formatReply(opt), 240),
+          style: optionStyle(opt, idx)
+        }))
+      }]);
+    }
+  }
+
+  return [];
 }
 
 // The intake compares every tracked request with every Active Work goal, so
@@ -9489,6 +9605,7 @@ Command preview: ${card.command ?? "(not supplied)"}`,
       : (typeof metadata?.replyToText === "string" && metadata.replyToText.trim()
           ? clampText(redactSecrets(metadata.replyToText.trim()), 160)
           : null);
+    const resolvedDecisionCards = normalizeDecisionCards(metadata?.decisionCards);
     const buildSharedPayload = (textBody, reviewedFlag) => {
       const proactiveMeta = proactive
         ? {
@@ -9508,6 +9625,7 @@ Command preview: ${card.command ?? "(not supplied)"}`,
         text: textBody,
         at: nowIso,
         ...(resolvedMedia ? { media: resolvedMedia } : {}),
+        ...(resolvedDecisionCards.length ? { decisionCards: resolvedDecisionCards } : {}),
         ...(resolvedReplyToMessageId ? { replyToMessageId: resolvedReplyToMessageId } : {}),
         ...(resolvedThreadRootId ? { threadRootId: resolvedThreadRootId } : {}),
         ...(resolvedReplyToText ? { replyToText: resolvedReplyToText } : {}),
@@ -9542,6 +9660,7 @@ Command preview: ${card.command ?? "(not supplied)"}`,
         threadRootId: resolvedThreadRootId,
         replyToText: resolvedReplyToText,
         proactive: proactive !== false,
+        ...(resolvedDecisionCards.length ? { decisionCards: resolvedDecisionCards } : {}),
         metadata: rewriteSourceText ? { ...cleanMetadata, rawContext: rewriteSourceText } : cleanMetadata
       });
       if (dedupeKey) this.store.recordSupervisorChatNotice(dedupeKey, cleanContent);
@@ -9852,6 +9971,7 @@ Command preview: ${card.command ?? "(not supplied)"}`,
           openQ,
           rawDetail: fullDetail
         });
+        const ftwDecisionCards = buildProactiveDecisionCards({ openQ, thread, label });
         const postRes = await this.postSupervisorChatUpdate(humanText, {
           dedupeKey: `ftw:${thread.key}:${shortHash(detail)}`,
           minGapMs: 10 * MIN,
@@ -9864,6 +9984,7 @@ Command preview: ${card.command ?? "(not supplied)"}`,
             outcome: outcomeKind,
             goalId: activeGoal?.id ?? null,
             ...(openQ?.id ? { questionId: openQ.id } : {}),
+            ...(ftwDecisionCards.length ? { decisionCards: ftwDecisionCards } : {}),
             rawContext
           }
         });
@@ -10007,6 +10128,17 @@ Command preview: ${card.command ?? "(not supplied)"}`,
 
       if (decision.action === "report_question_card") {
         try {
+          const watchLabel = cleanSessionLabel(
+            project?.name || watch.projectName || thread?.title || thread?.workspace || "Workstream",
+            "Workstream",
+            72
+          );
+          const watchDecisionCards = buildProactiveDecisionCards({
+            thread,
+            label: watchLabel,
+            pendingCard: thread?.meta?.pendingCard ?? null,
+            pendingPermission: thread?.meta?.pendingPermission ?? null
+          });
           const postRes = await this.postSupervisorChatUpdate(decision.message, {
             dedupeKey: `handoff-watch-card:${watch.id}:${decision.cardSig}`,
             minGapMs: 5 * 60_000,
@@ -10017,7 +10149,8 @@ Command preview: ${card.command ?? "(not supplied)"}`,
               kind: "handoff-watch-question-card",
               threadKey: targetKey,
               cardSig: decision.cardSig,
-              project: watch.projectName ?? project?.name ?? null
+              project: watch.projectName ?? project?.name ?? null,
+              ...(watchDecisionCards.length ? { decisionCards: watchDecisionCards } : {})
             }
           });
           if (postRes?.deferred !== true) {
@@ -19233,6 +19366,44 @@ Command preview: ${card.command ?? "(not supplied)"}`,
         const uiKey = route === "computer-use" ? uiTargetFor(targetThread)?.targetKey ?? null : null;
         if ((deferUi && route === "computer-use") || (uiKey && typedInto.has(uiKey))) continue;
         const openGoal = this.activeWork.findActiveGoalForThread(openQ.threadKey, openPrRef);
+        const hasActiveWatch = Boolean(this.handoffWatches?.listActive?.().some((w) => w.threadKey === openQ.threadKey));
+        this._autoWorkStartAttempted ??= new Set();
+        const workStartKey = `${openQ.threadKey}:${openQ.dedupeKey || openQ.id}`;
+        const workStartMatch = !this._autoWorkStartAttempted.has(workStartKey)
+          ? matchRoutineWorkStartAsk(openQ, { thread: targetThread, activeGoal: openGoal, hasActiveWatch })
+          : null;
+        if (workStartMatch) {
+          this._autoWorkStartAttempted.add(workStartKey);
+          const actor = { by: "supervisor-rule", via: "routine-work-start" };
+          const replyMsg = `${workStartMatch.affirmative} — go ahead with the in-scope work and report back when done (still stop before any merge, production deploy, external send, or spend).`;
+          const sent = await this.deliverToAsker(openQ, workStartMatch.affirmative, replyMsg, {
+            startedAt: started,
+            ownerChoice: workStartMatch.affirmative,
+            actor
+          });
+          if (sent?.delivery?.status === "sent" || sent?.delivery?.status === "queued") {
+            sends += 1;
+            attempted.add(targetThread.key);
+            autoAnsweredThreads.add(targetThread.key);
+            this._lastTickAutoResolved.push(clampText(`Auto-continued work start: ${openQ.title}`, 110));
+            if (uiKey) typedInto.add(uiKey);
+            store.answerQuestion(openQ.id, workStartMatch.affirmative, actor);
+            this.resolveOutreach(openQ, workStartMatch.affirmative, "acted");
+            store.recordAction({
+              kind: "nudge",
+              playbook: "routine-work-start",
+              threadKey: targetThread.key,
+              route: sent.delivery.route ?? route,
+              status: sent.delivery.status,
+              reason: "auto-continued in-scope work start",
+              questionId: openQ.id,
+              answeredBy: actor.by,
+              answeredVia: actor.via,
+              at
+            });
+            continue;
+          }
+        }
         existingPrecEvaluated += 1;
         this.precReevalTriedAt.set(openQ.id, started);
         const precMatch = await this.precedentMemory.evaluateCandidate(

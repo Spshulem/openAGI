@@ -3248,6 +3248,7 @@ export class FleetStore {
       threadRootId: typeof notice.threadRootId === "string" ? notice.threadRootId : null,
       replyToText: typeof notice.replyToText === "string" ? notice.replyToText : null,
       proactive: notice.proactive !== false,
+      ...(Array.isArray(notice.decisionCards) && notice.decisionCards.length > 0 ? { decisionCards: notice.decisionCards } : {}),
       metadata: isObject(notice.metadata) ? notice.metadata : {}
     };
     this.state.pendingChatNotices = [...list, entry].slice(-30);
