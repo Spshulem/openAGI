@@ -316,7 +316,7 @@ export function renderAdvancedWizard({ proposedToken, existingEnv = {}, existing
       <label>ANTHROPIC_API_KEY${saved("ANTHROPIC_API_KEY")}</label>
       <input type="password" name="ANTHROPIC_API_KEY" placeholder="sk-ant-…" autocomplete="off">
       <label style="margin-top:8px;">Model</label>
-      <input type="text" name="ANTHROPIC_MODEL" value="${val("ANTHROPIC_MODEL", "claude-sonnet-5-5")}">
+      <input type="text" name="ANTHROPIC_MODEL" value="${val("ANTHROPIC_MODEL", "claude-opus-5-6")}">
       <label style="margin-top:8px;">Messages-compatible base URL</label>
       <input type="url" name="ANTHROPIC_BASE_URL" value="${val("ANTHROPIC_BASE_URL", "https://api.anthropic.com/v1")}">
 

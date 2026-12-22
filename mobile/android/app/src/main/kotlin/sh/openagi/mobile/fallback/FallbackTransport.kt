@@ -13,7 +13,7 @@ import okhttp3.RequestBody.Companion.toRequestBody
 
 enum class FallbackProvider(val title: String, val defaultModel: String) {
     LOCAL("Gemini Nano", "gemini-nano"), OPENAI("OpenAI", "gpt-5-mini"),
-    ANTHROPIC("Claude", "claude-sonnet-4-6"), OPENROUTER("OpenRouter", "openai/gpt-5-mini"),
+    ANTHROPIC("Claude", "claude-opus-5-6"), OPENROUTER("OpenRouter", "openai/gpt-5-mini"),
     GEMINI("Gemini", "gemini-2.5-flash"),
 }
 

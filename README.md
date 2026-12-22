@@ -479,6 +479,10 @@ Additional defenses:
 
 See `.env.example`. All keys read from `.env` and `~/.openagi/.env` (override the location with `OPENAGI_DATA_DIR`).
 
+### Automatic coding sessions
+
+Leave the model unset (on Mac, **Automatic by task**) for Supervisor to route new coding sessions. Visual work, including UI, web pages, screenshots, image attachments and creative work, prefers Claude Opus 5.6. Mobile, iOS, logic, backend and infrastructure work prefers Codex GPT-6.3 Astra. Visual work wins when both apply. A session model or inherited fork selection takes precedence. Availability and quota still apply; Word of Model can rank other work from cached evidence.
+
 ### Model tiering
 
 You set **one base model** for everything (`OPENAI_MODEL` / `ANTHROPIC_MODEL`). You do **not** need a top model for every internal job — the small, frequent background work (proactive observation, scrutiny judging, memory condensing, session mining, daily recaps) runs fine on a cheaper `mini`/`nano` model, which is where most of the spend hides. Tiering is **opt-in**: until you set a tier, every task stays on the base model.
@@ -491,7 +495,7 @@ The Supervisor checks whether stalled work should continue before sending a nudg
 
 | Variable | What it does |
 |---|---|
-| `OPENAI_MODEL` / `ANTHROPIC_MODEL` | Base model — handles chat + autopilot (real reasoning). Default `gpt-5` / `claude-sonnet-4-6`. |
+| `OPENAI_MODEL` / `ANTHROPIC_MODEL` | Base model — handles chat + autopilot (real reasoning). Default `gpt-5` / `claude-opus-5-6`. |
 | `OPENAI_MODEL_MINI` / `ANTHROPIC_MODEL_MINI` | Mini tier — memory condensing, session mining, daily recap. e.g. `gpt-5-mini`. |
 | `OPENAI_MODEL_NANO` / `ANTHROPIC_MODEL_NANO` | Nano tier — proactive observer, scrutiny judges (short, very frequent). e.g. `gpt-5-nano`. |
 | `OPENAI_MODEL_TASK_<JOB>` | Pin one job to an exact model (wins over its tier). Jobs: `OBSERVER`, `SCRUTINY`, `CONDENSE`, `MINE`, `PLAN`, `CHAT`, `AUTOPILOT`. |

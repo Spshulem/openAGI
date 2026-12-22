@@ -10,7 +10,7 @@ It does not wrap the web dashboard.
 | **#general** | Shared Supervisor chat with live replies and Stop. While a turn is active, Queue saves the next message on the Hub. Edit, remove, send now, or run a queued message in parallel. "Ask the Supervisor" keeps the selected card attached to the message. | `GET /conversations/supervisor/messages`, `POST /message` (SSE), `/conversations/supervisor/queue`, `POST /conversations/supervisor/interrupt` |
 | **#needs-you** | Decision cards and open questions. Destructive or admin-bypass choices ask you to confirm first. You can also reply or dismiss. | `POST /fleet/api/cards/{id}/act`, `POST /fleet/api/questions/{id}` |
 | **Agent chat** | Shows the session transcript and has a composer. On an owner connection it also has the per-session model and reasoning-effort picker. | `GET /fleet/api/threads/{key}`, `POST /fleet/api/send`, `GET/POST /fleet/api/threads/{key}/settings` |
-| **Model picker** | Supervisor model: `gpt-6.2-sol`, `claude-sonnet-5-5` or `claude-opus-5-5`. Reasoning effort (default **medium**) applies to new agent sessions. | `GET/POST /settings/models`, `POST /fleet/api/sessions/start` |
+| **Model picker** | Supervisor model: `gpt-6.3-astra`, `gpt-6.2-sol`, `claude-opus-5-6`, `claude-sonnet-5-5` or `claude-opus-5-5`. Reasoning effort (default **medium**) applies to new agent sessions. | `GET/POST /settings/models`, `POST /fleet/api/sessions/start` |
 | **Live updates** | The `/events` stream refreshes panes immediately. A 10 s poll is the fallback. | `GET /events` |
 
 ## Install or upgrade

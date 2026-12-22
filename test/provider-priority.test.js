@@ -95,27 +95,21 @@ test("one order everywhere: proxy-health, paseo failover and new-chat resolution
   const api = { providers: {} };
   const flagship = applyPreferencePatch(null, { smartModelRouting: false });
   const cfg = await resolvePaseoAgentConfig(api, "/tmp", { preferences: flagship, prompt: "x", exhaustedProviders: ["codex"] });
-  assert.equal(cfg.provider, "claude/claude-opus-5-5");
+  assert.equal(cfg.provider, "claude/claude-opus-5-6");
   const cfg2 = await resolvePaseoAgentConfig(api, "/tmp", { preferences: dflt, prompt: "x" });
   assert.equal(cfg2.provider, "codex/gpt-6.3-astra");
   assert.equal(pickPriorityEntry(dflt, { unavailable: ["codex", "claude", "antigravity"] }).provider, "codex");
 
-  // A live Claude catalog may no longer advertise the configured Opus alias.
-  // An explicit request for that alias must resolve to the provider's
-  // supported model instead of sending a known-bad route.
+  // An explicit Opus pin must never silently fall back to Sonnet.
   const claudeCatalogApi = {
     providers: {
       waitForReady: async () => ({ entries: [{ provider: "claude", status: "ready", models: [{ id: "claude-sonnet-5-5" }] }] })
     },
     agents: { list: async () => ({ entries: [] }) }
   };
-  const supported = await resolvePaseoAgentConfig(claudeCatalogApi, "/tmp", {
-    provider: "claude",
-    model: "claude-opus-5-5",
-    preferences: dflt,
-    prompt: "x"
-  });
-  assert.equal(supported.provider, "claude/claude-sonnet-5-5");
+  await assert.rejects(() => resolvePaseoAgentConfig(claudeCatalogApi, "/tmp", {
+    provider: "claude", model: "claude-opus-5-5", preferences: dflt, prompt: "x"
+  }), /unavailable/);
 
   // Paseo failover from codex: alternates ordered by priority (claude before antigravity).
   const agent = { id: "ag1", status: "error", cwd: "/tmp/w", title: "t", provider: "codex", model: "gpt-6.3-astra", labels: {} };
@@ -176,7 +170,7 @@ test("native chats switch back to the higher-priority provider after recovery an
   const stillOut = planSwitchBack({ preferences: dflt, currentProvider: "claude", unavailable: ["codex"], switchedAtMs: now - 60 * 60_000, now });
   assert.equal(stillOut.target, null);
   const back = planSwitchBack({ preferences: dflt, currentProvider: "antigravity", unavailable: ["codex"], switchedAtMs: now - 60 * 60_000, now });
-  assert.deepEqual(back.target, { provider: "claude", model: "claude-opus-5-5" });
+  assert.deepEqual(back.target, { provider: "claude", model: "claude-opus-5-6" });
 
   const chat = {
     chatId: "c1", provider: "claude", model: "claude-opus-5-5", executionState: "direct_owned",

@@ -301,8 +301,10 @@ private let supervisorStarters: [StarterPrompt] = [
 
 enum MacLaunchModelCatalog {
   static let defaultModels: [MacModelOption] = [
+    MacModelOption(id: "gpt-6.3-astra", label: "GPT-6.3 Astra"),
     MacModelOption(id: "gpt-6.2-sol", label: "GPT-6.2 Sol"),
     MacModelOption(id: "gpt-6.1-sol", label: "GPT-6.1 Sol"),
+    MacModelOption(id: "claude-opus-5-6", label: "Claude Opus 5.6"),
     MacModelOption(id: "claude-sonnet-5-5", label: "Claude Sonnet 5.5"),
     MacModelOption(id: "claude-opus-5-5", label: "Claude Opus 5.5")
   ]
@@ -479,17 +481,6 @@ struct SupervisorWorkspaceView: View {
       activeModelId: supervisor.activeModelId,
       currentSelection: newSessionModel
     )
-  }
-
-  private func synchronizeNewSessionModel() {
-    guard newSessionModel.isEmpty else { return }
-    if let active = supervisor.activeModelId,
-       supervisor.activeProvider == "openai",
-       quickLaunchModelOptions.contains(where: { $0.id.caseInsensitiveCompare(active) == .orderedSame }) {
-      newSessionModel = active
-    } else if let preferred = MacLaunchModelCatalog.preferredModel(from: quickLaunchModelOptions) {
-      newSessionModel = preferred.id
-    }
   }
 
   /// The load balancer is the source of truth for models that can actually run
@@ -1229,7 +1220,6 @@ struct SupervisorWorkspaceView: View {
       await infraStore.refreshNodes()
       await infraStore.refreshCron()
       await infraStore.refreshLoadBalancer(force: true)
-      synchronizeNewSessionModel()
       AppDelegate.updateDockBadge(count: waitingTotal)
     }
     .preferredColorScheme(appearance.resolvedColorScheme)
@@ -2557,6 +2547,7 @@ struct SupervisorWorkspaceView: View {
 
       HStack(spacing: 10) {
         Picker("Model", selection: $newSessionModel) {
+          Text("Automatic by task").tag("")
           ForEach(quickLaunchModelOptions) { option in
             Text(option.label).tag(option.id)
           }
@@ -2643,7 +2634,6 @@ struct SupervisorWorkspaceView: View {
     .background(WorkspaceTheme.surface)
     .task {
       await infraStore.refreshLoadBalancer(force: true)
-      synchronizeNewSessionModel()
     }
   }
 
@@ -4859,6 +4849,7 @@ struct SupervisorWorkspaceView: View {
 
           HStack(spacing: WorkspaceTheme.Spacing.x3) {
             Picker("Model", selection: $newSessionModel) {
+              Text("Automatic by task").tag("")
               ForEach(quickLaunchModelOptions) { option in
                 Text(option.label).tag(option.id)
               }

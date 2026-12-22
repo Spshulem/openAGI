@@ -11,7 +11,7 @@ public class ViewModelTests
     [Fact]
     public void ModelCatalogMatchesMacDefaults()
     {
-        Assert.Equal(["gpt-6.2-sol", "claude-sonnet-5-5", "claude-opus-5-5"], ModelCatalog.Curated.Select(m => m.Id));
+        Assert.Equal(["gpt-6.3-astra", "gpt-6.2-sol", "claude-opus-5-6", "claude-sonnet-5-5", "claude-opus-5-5"], ModelCatalog.Curated.Select(m => m.Id));
         Assert.Equal("medium", ModelCatalog.DefaultEffort);
         Assert.Equal("xhigh", ModelCatalog.NormalizeEffort("Extra High"));
         Assert.Equal("medium", ModelCatalog.NormalizeEffort("normal"));

@@ -912,11 +912,11 @@ export function registerFleetTools(registry, supervisor, options = {}) {
         defaultProvider: { type: "string", enum: ["claude", "codex", "antigravity", "auto"] },
         defaultPermissionMode: { type: "string", enum: ["bypass", "auto", "ask"], description: "Default permission mode for newly started Paseo sessions ('bypass' = bypassPermissions / full-access)" },
         defaultEffort: { type: "string", enum: ["low", "medium", "high", "xhigh", "max"], description: "Default reasoning effort for newly started Paseo sessions (defaults to 'high' so sessions never silently drop to 'medium')" },
-        defaultModel: { type: "string", maxLength: 120, description: "Default model id (e.g. 'claude-opus-5-5', 'gpt-6.3-astra')" },
+        defaultModel: { type: "string", maxLength: 120, description: "Default model id (e.g. 'claude-opus-5-6', 'gpt-6.3-astra')" },
         providerPriority: {
           type: ["array", "null"],
           maxItems: 3,
-          description: "Ordered provider fallback list, first = preferred (default codex gpt-6.3-astra, claude claude-opus-5-5, antigravity gemini-4-neon). New chats use the first provider that is not out of quota; failover walks down the list; chats switch back up once a higher provider recovers. null resets to the default.",
+          description: "Ordered provider fallback list, first = preferred (default codex gpt-6.3-astra, claude claude-opus-5-6, antigravity gemini-4-neon). New chats use the first provider that is not out of quota; failover walks down the list; chats switch back up once a higher provider recovers. null resets to the default.",
           items: {
             type: "object",
             properties: {
@@ -1060,7 +1060,7 @@ export function registerFleetTools(registry, supervisor, options = {}) {
         location: { type: "string", enum: ["openagi", "paseo", "auto"], description: "Optional runtime location override ('openagi' = OpenAGI native agent, 'paseo' = Paseo session, 'auto' = follow preferences.defaultAgentLocation, which defaults to 'openagi')." },
         title: { type: "string", maxLength: 120 },
         provider: { type: "string", maxLength: 80, description: "Optional provider ('claude', 'codex', 'antigravity', or 'provider/model'; defaults to owner preference 'claude')" },
-        model: { type: "string", maxLength: 120, description: "Optional model name or alias (defaults to 'claude-opus-5-5' for Claude, 'gpt-6.3-astra' for Codex)" },
+        model: { type: "string", maxLength: 120, description: "Optional model name or alias (defaults to 'claude-opus-5-6' for Claude, 'gpt-6.3-astra' for Codex)" },
         effort: { type: "string", enum: ["minimal", "low", "medium", "high", "xhigh", "max"], description: "Optional reasoning/thinking effort level" },
         modeId: { type: "string", maxLength: 60, description: "Optional permission mode override (e.g. 'accept-edits' for OpenAGI native, or 'bypassPermissions' / 'full-access' for Paseo)" },
         forceNew: { type: "boolean", description: "Bypass contextual session reuse and force creating a brand-new coding chat (use when starting separate parallel work or when the owner explicitly requests a fresh or specific-provider session)." },

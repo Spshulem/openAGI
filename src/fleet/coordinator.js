@@ -37,7 +37,7 @@ import { canonicalizeProjectName, extractProjectFromCwd, isJunkProjectName, norm
 import { pickHealthyProviderAndModel, probeProxyAvailableProviders } from "./proxy-health.js";
 import { readExhaustedLoadBalancerProviders } from "./lb-status.js";
 import { pickPriorityEntry, priorityModelFor, priorityModelMap, rankProvidersForSelection } from "./provider-priority.js";
-import { getCachedWordOfModelSnapshot, inferTaskType, rankCandidatesWithWordOfModel } from "./word-of-model.js";
+import { getCachedWordOfModelSnapshot, inferTaskType, rankCandidatesWithWordOfModel, taskProvider } from "./word-of-model.js";
 import { frontierCatalogModels, latestCatalogModel } from "../model-upgrades.js";
 
 const OPAQUE_ID_RE = /^(?:paseo chat|wks_[0-9a-f]+|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{6,}|[0-9a-f]{12,64}|(?=[0-9a-f]*\d)[0-9a-f]{4,11})$/i;
@@ -1443,6 +1443,12 @@ export function resolveSmartModelForTask({
   if (cleanExplicit) return cleanExplicit;
 
   const prov = String(provider ?? "").trim().toLowerCase() || "claude";
+  // Only the requested family may use this policy. Provider pins and
+  // unavailable providers are resolved by the caller before ranking.
+  if (prov === taskProvider(prompt, title)) {
+    const target = DEFAULT_PASEO_MODELS[prov];
+    if (!availableModels?.length || availableModels.some((m) => (m?.id ?? m) === target)) return target;
+  }
   const prefModel = typeof preferences?.defaultModels?.[prov] === "string" && preferences.defaultModels[prov].trim()
     ? clampText(preferences.defaultModels[prov].trim(), 120)
     : null;
@@ -1454,7 +1460,7 @@ export function resolveSmartModelForTask({
     || explicitEffort === "max"
     || isComplexTaskPrompt(prompt, title);
 
-  const baseline = isComplexTier
+  const baseline = isComplexTier || prov === "claude"
     ? flagshipModel
     : (ROUTINE_PASEO_MODELS[prov] ?? flagshipModel);
 
@@ -1667,9 +1673,7 @@ export async function resolvePaseoAgentConfig(api, cwd, {
   exhaustedProviders = []
 } = {}) {
   const effectiveEffort = resolveEffectiveSessionEffort({ effort, prompt, title, preferences, ownerRules });
-  const explicitEffortNorm = normalizeEffortId(effort);
-  const explicitHighEffort = explicitEffortNorm === "xhigh" || explicitEffortNorm === "max";
-  const rawProv = typeof provider === "string" ? provider.trim() : "";
+  const rawProv = typeof provider === "string" && provider.trim().toLowerCase() !== "auto" ? provider.trim() : "";
   const rawModel = typeof model === "string" ? model.trim() : "";
   const KNOWN_PROVIDERS = new Set(["codex", "claude", "antigravity", "opencode", "gemini", "cursor"]);
   // New chats start on the first provider in `providerPriority` that is not out of quota.
@@ -1698,7 +1702,9 @@ export async function resolvePaseoAgentConfig(api, cwd, {
   const modelFamily = modelQuery && /claude|opus|sonnet|haiku/i.test(modelQuery) ? "claude"
     : modelQuery && /gpt|sol|astra|codex/i.test(modelQuery) ? "codex"
       : modelQuery && /gemini/i.test(modelQuery) ? "antigravity" : null;
-  const selectionFamily = explicitFamily ?? modelFamily;
+  const taskFamily = !modelQuery ? taskProvider(prompt, title) : null;
+  const selectionFamily = explicitFamily ?? modelFamily
+    ?? (taskFamily && !exhaustedProviders.includes(taskFamily) ? taskFamily : null);
 
   let snap = null;
   if (typeof api?.providers?.waitForReady === "function") {
@@ -1724,6 +1730,16 @@ export async function resolvePaseoAgentConfig(api, cwd, {
           ...entries.filter((e) => ![primaryDefault, secondaryDefault].includes(String(e.provider ?? "").toLowerCase()))
         ];
 
+    // Versioned Opus requests must not fuzzy-match a different release.
+    const pinnedOpus = modelQuery?.match(/^(?:claude[- ]?)?opus[- ]?5[.-]([56])$/i);
+    if (pinnedOpus) {
+      const exact = 'claude-opus-5-' + pinnedOpus[1];
+      const family = entries.find((e) => e.provider === (selectionFamily ?? "claude"));
+      if (!family || (family.models?.length && !family.models.some((m) => m.id === exact && m.isSelectable !== false))) {
+        throw new Error('Requested model ' + exact + ' is unavailable on this host.');
+      }
+      modelQuery = exact;
+    }
     let matchedModel = null;
     if (modelQuery) {
       const qLower = modelQuery.toLowerCase();
@@ -1732,11 +1748,12 @@ export async function resolvePaseoAgentConfig(api, cwd, {
       let bestScore = 0;
 
       for (const entry of orderedEntries) {
+        if (pinnedOpus && entry.provider !== selectionFamily) continue;
         const famMatchBonus = explicitFamily && String(entry.provider ?? "").toLowerCase() === explicitFamily ? 2 : 0;
         for (const m of entry.models ?? []) {
           const mid = String(m?.id ?? "").trim();
           const mlabel = String(m?.label ?? "").trim();
-          if (!mid) continue;
+          if (!mid || m.isSelectable === false || (pinnedOpus && mid !== modelQuery)) continue;
           const midLower = mid.toLowerCase();
           const labelLower = mlabel.toLowerCase();
           if (midLower === qLower || labelLower === qLower) {
@@ -1746,8 +1763,8 @@ export async function resolvePaseoAgentConfig(api, cwd, {
           }
           const hayTokens = tokenizeMatchQuery(`${mid} ${mlabel} ${entry.provider ?? ""}`);
           if (qTokens.length > 0 && qTokens.every((t) => hayTokens.includes(t) || midLower.includes(t) || labelLower.includes(t))) {
-            // Prefer newer semantic generations (e.g. opus 5.5 over opus 4.7 when user says "opus")
-            const genBonus = /5[-.]5/.test(midLower) ? 8 : /-[5-9]\b/.test(midLower) ? 5 : /-4[-.]7/.test(midLower) ? -10 : 0;
+            // An unversioned Opus query prefers the current release.
+            const genBonus = /opus-5[-.]6/.test(midLower) ? 10 : /5[-.]5/.test(midLower) ? 8 : /-[5-9]\b/.test(midLower) ? 5 : /-4[-.]7/.test(midLower) ? -10 : 0;
             const score = 50 + qTokens.length + famMatchBonus + genBonus;
             if (score > bestScore) {
               bestScore = score;
@@ -1836,20 +1853,13 @@ export async function resolvePaseoAgentConfig(api, cwd, {
       : /gpt|sol|astra|codex/i.test(modelQuery) ? "codex"
         : /gemini/i.test(modelQuery) ? (["gemini", "antigravity"].includes(prefDefaultProvider) ? prefDefaultProvider : "antigravity")
           : null;
-  const fallbackFamily = explicitFamily
+  const fallbackFamily = selectionFamily
     || fallbackModelFamily
     || (KNOWN_PROVIDERS.has(prefDefaultProvider) ? prefDefaultProvider : "claude");
-  const smartFallbackRoutine = !modelQuery
-    && preferences?.smartModelRouting === true
-    && !explicitHighEffort
-    && !isComplexTaskPrompt(prompt, title)
-    ? (ROUTINE_PASEO_MODELS[fallbackFamily] ?? null)
-    : null;
-  const defaultFallbackModel = modelQuery
-    || smartFallbackRoutine
-    || prefDefaultModels?.[fallbackFamily]
-    || BUILTIN_DEFAULT_MODELS[fallbackFamily]
-    || null;
+  const defaultFallbackModel = resolveSmartModelForTask({
+    provider: fallbackFamily, explicitModel: modelQuery, prompt, title, effort,
+    preferences: { ...preferences, defaultModels: prefDefaultModels, smartModelRouting: preferences?.smartModelRouting === true }
+  }) ?? BUILTIN_DEFAULT_MODELS[fallbackFamily];
   const fallbackSpec = defaultFallbackModel ? `${fallbackFamily}/${defaultFallbackModel}` : (rawProv || fallbackFamily);
   const thinkingOptionId = normalizeEffortId(effectiveEffort);
   const resolvedModeId = resolveDefaultPaseoModeId(
@@ -2622,7 +2632,7 @@ function inferProviderFromModelName(rawModel) {
   return null;
 }
 
-function resolveNativeAgentSettings({
+export function resolveNativeAgentSettings({
   exhaustedProviders = [],
   provider = null,
   model = null,
@@ -2652,8 +2662,10 @@ function resolveNativeAgentSettings({
   }
   const prefProv = normalizeNativeProvider(pickPriorityEntry(preferences, { unavailable: exhaustedProviders })?.provider);
   const modelInferredProv = explicitModel ? inferProviderFromModelName(explicitModel) : null;
+  const taskFamily = !explicitModel ? taskProvider(prompt, title) : null;
   const resolvedProvider = explicitProv
     ?? modelInferredProv
+    ?? (taskFamily && !exhaustedProviders.includes(taskFamily) ? taskFamily : null)
     ?? (prefProv && NATIVE_PROVIDERS.has(prefProv) ? prefProv : "claude");
 
   const resolvedModel = resolveSmartModelForTask({
@@ -3083,6 +3095,7 @@ export async function startNativeCodingSession(supervisor, {
   }
 
   const normalizedImages = normalizePaseoImages(images);
+  const routingPrompt = normalizedImages.length ? "Visual QA\n" + cleanPrompt : cleanPrompt;
   const cleanTitle = typeof title === "string" && title.trim() ? clampText(title.trim(), 100) : null;
   const forkCtx = fork === true
     ? await buildForkContextHandoff(supervisor, cleanFromKey, { maxTurns: forkContextTurns, factory, codingStore })
@@ -3289,7 +3302,7 @@ export async function startNativeCodingSession(supervisor, {
       model: effectiveModel,
       effort: effectiveEffort,
       modeId,
-      prompt: cleanPrompt,
+      prompt: routingPrompt,
       title: cleanTitle ?? "",
       preferences: ownerPreferences,
       ownerRules,
@@ -3298,9 +3311,9 @@ export async function startNativeCodingSession(supervisor, {
       store: supervisor?.store ?? null
     });
 
-    const rawProvInput = typeof provider === "string" ? provider.trim() : "";
+    const rawProvInput = typeof effectiveProvider === "string" ? effectiveProvider.trim() : "";
     const hasInlineModel = rawProvInput.includes("/") && Boolean(rawProvInput.slice(rawProvInput.indexOf("/") + 1).trim());
-    const hasExplicitModel = Boolean((typeof model === "string" && model.trim()) || hasInlineModel);
+    const hasExplicitModel = Boolean((typeof effectiveModel === "string" && effectiveModel.trim()) || hasInlineModel);
     const hasExplicitProviderOrModel = Boolean(
       (rawProvInput && rawProvInput.toLowerCase() !== "auto")
       || hasExplicitModel
@@ -3338,12 +3351,14 @@ export async function startNativeCodingSession(supervisor, {
           const catalogProvider = agentSettings.provider === "codex" ? "openai" : agentSettings.provider === "claude" ? "anthropic" : null;
           const frontier = catalogProvider ? frontierCatalogModels(catalogProvider, liveProviderModels) : [];
           const liveDefault = catalogProvider ? latestCatalogModel(catalogProvider, frontier) : null;
-          let liveModel = liveDefault;
-          if (activeSnapshot?.models && Object.keys(activeSnapshot.models).length > 0 && ownerPreferences?.wordOfModelEnabled !== false) {
+          const policyMatch = taskProvider(routingPrompt, cleanTitle) === agentSettings.provider
+            && liveProviderModels.some((m) => (m?.id ?? m) === agentSettings.model);
+          let liveModel = policyMatch ? agentSettings.model : liveDefault;
+          if (!policyMatch && activeSnapshot?.models && Object.keys(activeSnapshot.models).length > 0 && ownerPreferences?.wordOfModelEnabled !== false) {
             liveModel = resolveSmartModelForTask({
               provider: agentSettings.provider,
               explicitModel: null,
-              prompt: cleanPrompt,
+              prompt: routingPrompt,
               title: cleanTitle ?? "",
               effort,
               preferences: ownerPreferences,
@@ -3688,6 +3703,7 @@ async function startPaseoSessionDirect(supervisor, {
     throw new Error("Prompt must be 1-4000 characters.");
   }
   const normalizedImages = normalizePaseoImages(images);
+  const routingPrompt = normalizedImages.length ? "Visual QA\n" + cleanPrompt : cleanPrompt;
   const cleanTitle = typeof title === "string" && title.trim() ? clampText(title.trim(), 100) : null;
 
   const cleanFromKey = typeof fromThreadKey === "string" && fromThreadKey.trim() ? fromThreadKey.trim() : null;
@@ -4051,7 +4067,7 @@ async function startPaseoSessionDirect(supervisor, {
           provider: effectiveProvider,
           model: effectiveModel,
           effort: effectiveEffort,
-          prompt: cleanPrompt,
+          prompt: routingPrompt,
           title: cleanTitle ?? "",
           modeId,
           preferences: ownerPreferences,

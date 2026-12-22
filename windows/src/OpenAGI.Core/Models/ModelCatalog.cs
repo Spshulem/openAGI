@@ -16,7 +16,9 @@ public static class ModelCatalog
 
     public static readonly IReadOnlyList<ModelOption> Curated =
     [
+        new("gpt-6.3-astra", "GPT-6.3 Astra", OpenAIPreference, "openaiModel"),
         new("gpt-6.2-sol", "GPT-6.2 Sol", OpenAIPreference, "openaiModel"),
+        new("claude-opus-5-6", "Claude Opus 5.6", AnthropicPreference, "anthropicModel"),
         new("claude-sonnet-5-5", "Claude Sonnet 5.5", AnthropicPreference, "anthropicModel"),
         new("claude-opus-5-5", "Claude Opus 5.5", AnthropicPreference, "anthropicModel"),
     ];

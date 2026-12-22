@@ -11519,12 +11519,14 @@ Command preview: ${card.command ?? "(not supplied)"}`,
       ? [
           { id: "gemini-4-neon", label: "Gemini 4 Neon" },
           { id: "gemini-4-neon-xhigh", label: "Gemini 4 Neon (xhigh)" },
+          { id: "claude-opus-5-6", label: "Claude Opus 5.6" },
           { id: "claude-opus-5-5", label: "Claude Opus 5.5" },
           { id: "claude-sonnet-5-5", label: "Claude Sonnet 5.5" },
           { id: "gpt-6.2-sol", label: "GPT-6.2 Sol" }
         ]
       : isClaude
         ? [
+            { id: "claude-opus-5-6", label: "Claude Opus 5.6" },
             { id: "claude-sonnet-5-5", label: "Claude Sonnet 5.5" },
             { id: "claude-opus-5-5", label: "Claude Opus 5.5" }
           ]

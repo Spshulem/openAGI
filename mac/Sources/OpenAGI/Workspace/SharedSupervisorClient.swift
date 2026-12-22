@@ -1668,6 +1668,7 @@ struct MacModelOption: Identifiable, Equatable, Sendable {
   let label: String
 
   static let curatedOpenAI: [MacModelOption] = [
+    MacModelOption(id: "gpt-6.3-astra", label: "GPT-6.3 Astra"),
     MacModelOption(id: "gpt-6.2-sol", label: "GPT-6.2 Sol"),
     MacModelOption(id: "gpt-6.1-sol", label: "GPT-6.1 Sol"),
     MacModelOption(id: "gpt-6-luna", label: "GPT-6 Luna"),
@@ -1675,6 +1676,7 @@ struct MacModelOption: Identifiable, Equatable, Sendable {
   ]
 
   static let curatedClaude: [MacModelOption] = [
+    MacModelOption(id: "claude-opus-5-6", label: "Claude Opus 5.6"),
     MacModelOption(id: "claude-sonnet-5-5", label: "Claude Sonnet 5.5"),
     MacModelOption(id: "claude-opus-5-5", label: "Claude Opus 5.5")
   ]

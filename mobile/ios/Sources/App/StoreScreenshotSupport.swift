@@ -249,10 +249,10 @@ final class StoreScreenshotProtocol: URLProtocol, @unchecked Sendable {
     private static func modelSettingsPayload() -> [String: Any] {
         if isFleetMode {
             let active: [String: Any] = ["provider": "openai", "model": "gpt-6.2-sol"]
-            let anthropic: [String: Any] = ["configured": true, "model": "claude-sonnet-5-5"]
+            let anthropic: [String: Any] = ["configured": true, "model": "claude-opus-5-6"]
             let openai: [String: Any] = ["configured": true, "model": "gpt-6.2-sol"]
             let chatgpt: [String: Any] = ["signedIn": true, "email": "alex@northstar.dev"]
-            let claudeCli: [String: Any] = ["available": true, "model": "claude-sonnet-5-5"]
+            let claudeCli: [String: Any] = ["available": true, "model": "claude-opus-5-6"]
             let codexCli: [String: Any] = ["available": true, "model": "gpt-6.2-sol"]
             let onDevice: [String: Any] = ["available": true, "connected": true]
             let providers: [String: Any] = [
@@ -820,7 +820,7 @@ final class StoreScreenshotProtocol: URLProtocol, @unchecked Sendable {
         ]
         let claudePool: [String: Any] = [
             "id": "claude", "label": "Claude", "activeAccounts": 2, "totalAccounts": 2,
-            "availableModels": 4, "models": ["claude-sonnet-5-5", "claude-opus-5-5"],
+            "availableModels": 4, "models": ["claude-opus-5-6", "claude-opus-5-5"],
             "status": "healthy", "accounts": [claudeAcc1, claudeAcc2]
         ]
 
@@ -867,7 +867,7 @@ final class StoreScreenshotProtocol: URLProtocol, @unchecked Sendable {
 
         return [
             "ok": true, "checkedAt": now, "proxyBaseUrl": "http://127.0.0.1:8317",
-            "smartModelRouting": true, "subagentModel": "claude-sonnet-5-5",
+            "smartModelRouting": true, "subagentModel": "claude-opus-5-6",
             "activeProcesses": procs,
             "providers": [claudePool, codexPool, localPool],
             "topConsumers": [consumer1, consumer2]
@@ -941,7 +941,7 @@ final class StoreScreenshotProtocol: URLProtocol, @unchecked Sendable {
             "executionState": "linked_live",
             "executionBinding": ["mode": "linked", "runner": "claude", "hostNodeId": "studio-mac"],
             "provenance": emptyList, "prRefs": ["northstar/atlas-api#289"], "branch": "perf/streaming-cache",
-            "provider": "claude", "model": "claude-sonnet-5-5", "status": "running",
+            "provider": "claude", "model": "claude-opus-5-6", "status": "running",
             "eventCount": 28, "lastSeq": 28,
             "lastMessagePreview": "p95 streaming latency dropped 42% (34ms). Waiting on load-bench CI.",
             "updatedAt": now

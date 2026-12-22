@@ -48,7 +48,7 @@ export const DEFAULT_FALLBACK_MODELS = Object.freeze(defaultPriorityModels());
 // The provider order itself comes from the `providerPriority` preference.
 const UNCHECKED_FALLBACK_CANDIDATES = Object.freeze({
   codex: ["gpt-6.3-astra", "gpt-6.2-sol", "gpt-6.1-sol", "gpt-6.2-astra", "gpt-6.1-terra"],
-  claude: ["claude-opus-5-5", "claude-sonnet-5-5"],
+  claude: ["claude-opus-5-6", "claude-opus-5-5", "claude-sonnet-5-5"],
   antigravity: ["gemini-4-neon", "gemini-4-carbon-high"]
 });
 
@@ -280,6 +280,7 @@ function baseRankModelForProvider(provider, modelId) {
     return 200;
   }
   if (provider === "claude") {
+    if (/opus-5[-.]6/.test(m)) return 520;
     if (/opus-5-5|opus-5\.5/.test(m)) return 500;
     if (/sonnet-5-5|sonnet-5\.5/.test(m)) return 460;
     if (/opus/.test(m)) return 420;
