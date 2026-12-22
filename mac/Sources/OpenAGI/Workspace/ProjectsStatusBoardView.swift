@@ -382,6 +382,39 @@ enum ProjectsBoardBuilder {
   /// - `.movingForward`: ONLY when agents are running, CI checks are running, Supervisor is auto-recovering, or active agent work is in flight (or explicit Hub `.movingForward`).
   /// - `.idle` ("Quiet"): no active agents, no open questions, no owner blockers, and not marked done (even if stale open PRs or tracked backlog work exist).
   /// - `.done`: when `approvedDone == true` (or Hub explicitly marks done with no open items and `approvedDoneExplicit != false`).
+  static func isGenericBlockerReason(_ text: String) -> Bool {
+    let lower = text.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    guard !lower.isEmpty else { return true }
+    let exactGeneric: Set<String> = [
+      "agent asks: decision",
+      "agent asks: approval",
+      "agent asks: permission",
+      "agent asks: structured question",
+      "agent asks: question card",
+      "blocked on a permission prompt",
+      "needs human",
+      "needs-human",
+      "blocked",
+      "decision"
+    ]
+    if exactGeneric.contains(lower) { return true }
+    if lower.hasPrefix("blocked: agent asks:") { return true }
+    if lower.hasPrefix("agent asks: ") && lower.count <= 32 { return true }
+    return false
+  }
+
+  static func isIdleOrStalledReason(_ text: String?) -> Bool {
+    guard let lower = text?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(), !lower.isEmpty else {
+      return false
+    }
+    return lower.hasPrefix("idle ")
+      || lower.hasPrefix("idle(")
+      || lower.hasPrefix("idle—")
+      || lower.hasPrefix("idle —")
+      || lower.hasPrefix("stalled ")
+      || lower.hasPrefix("stalled:")
+  }
+
   static func deriveStage(
     hubStage: String?,
     approvedDone: Bool,
@@ -396,7 +429,8 @@ enum ProjectsBoardBuilder {
     running: Int,
     waitingCI: Int,
     hasOpenPRs: Bool,
-    activeWorkCount: Int
+    activeWorkCount: Int,
+    explicitReason: String? = nil
   ) -> ProjectBoardStage {
     if needsYou > 0 || orphanedNeedsHuman > 0 || openQuestionsCount > 0 {
       return .waitingOnYou
@@ -404,7 +438,13 @@ enum ProjectsBoardBuilder {
     if blockedCount > 0 {
       return .waitingOnYou
     }
-    if running > 0 || waitingCI > 0 || autoRecoveringCount > 0 || agentWorkCount > 0 {
+    if running > 0 || waitingCI > 0 || autoRecoveringCount > 0 {
+      return .movingForward
+    }
+    if isIdleOrStalledReason(explicitReason) {
+      return .idle
+    }
+    if agentWorkCount > 0 {
       return .movingForward
     }
     if approvedDone {
@@ -413,7 +453,7 @@ enum ProjectsBoardBuilder {
     if let explicit = ProjectBoardStage.fromHubStage(hubStage) {
       switch explicit {
       case .movingForward:
-        return .movingForward
+        return isIdleOrStalledReason(explicitReason) ? .idle : .movingForward
       case .done:
         return approvedDoneExplicit == false ? .idle : .done
       case .idle:
@@ -473,6 +513,7 @@ enum ProjectsBoardBuilder {
       guard let text = cleanedExplicit else { return false }
       if isLegacyQuietDirectionReason(text) { return false }
       if isGenericHubCountReason(text) { return false }
+      if isGenericBlockerReason(text) { return false }
       if stage == .movingForward && text.lowercased().hasPrefix("quiet") { return false }
       return true
     }()
@@ -493,7 +534,16 @@ enum ProjectsBoardBuilder {
       return firstQ.title
     }
     if let firstOwnerBlock = blockedItems.first(where: { !$0.isAutoRecovering }) {
-      let detail = cleaned(firstOwnerBlock.blockerDetail) ?? cleaned(firstOwnerBlock.reason) ?? firstOwnerBlock.title
+      let candidateDetail = cleaned(firstOwnerBlock.blockerDetail)
+      let candidateReason = cleaned(firstOwnerBlock.reason)
+      let detail: String
+      if let d = candidateDetail, !isGenericBlockerReason(d) {
+        detail = d
+      } else if let r = candidateReason, !isGenericBlockerReason(r) {
+        detail = r
+      } else {
+        detail = firstOwnerBlock.title
+      }
       return "Blocked: \(detail)"
     }
     if runningCount > 0 {
@@ -951,7 +1001,8 @@ enum ProjectsBoardBuilder {
         running: effectiveRunning,
         waitingCI: waitingCICount,
         hasOpenPRs: !openPRs.isEmpty,
-        activeWorkCount: max(proj.counts.activeWork, proj.activeWork.count)
+        activeWorkCount: max(proj.counts.activeWork, proj.activeWork.count),
+        explicitReason: proj.stageReason
       )
 
       let firstActiveGoal: String? = proj.activeWork.compactMap { cleaned($0.goal) }.first
@@ -2275,6 +2326,22 @@ struct ProjectDetailInspectorView: View {
     return item.openQuestions.filter { !liveIds.contains($0.id) }
   }
 
+  /// Open owner requests linked to this project (by normalized project name or matching threadKey).
+  private var linkedOpenRequests: [FleetOwnerRequest] {
+    let targetKey = ProjectsBoardBuilder.normalizeKey(item.name)
+    let threadKeys = Set(item.threads.map(\.key))
+    return (fleet.ownerRequests?.requests ?? []).filter { req in
+      guard !req.isDone else { return false }
+      if let proj = req.project, ProjectsBoardBuilder.normalizeKey(proj) == targetKey {
+        return true
+      }
+      if let tk = req.threadKey, threadKeys.contains(tk) {
+        return true
+      }
+      return false
+    }
+  }
+
   var body: some View {
     let stageColor = item.stage.color(for: appearance)
 
@@ -2523,6 +2590,65 @@ struct ProjectDetailInspectorView: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .background(appearance.surface, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
                 .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(appearance.caution.opacity(0.28), lineWidth: 0.5))
+              }
+            }
+          }
+
+          // 1b. Open Requests for this Project
+          let openReqs = linkedOpenRequests
+          if !openReqs.isEmpty {
+            inspectorSectionHeader(
+              title: "Open Requests (\(openReqs.count))",
+              icon: "checklist",
+              tint: appearance.accent
+            )
+            VStack(alignment: .leading, spacing: 6) {
+              ForEach(openReqs.prefix(12)) { req in
+                let isWaiting = req.normalizedStage == "waiting_on_you"
+                let isRetrying = (req.status ?? "").lowercased() == "retrying" || (req.status ?? "").lowercased() == "unblocking"
+                let badgeColor: Color = isWaiting ? appearance.caution : (isRetrying ? appearance.alert : appearance.accent)
+                let badgeLabel = isWaiting ? "Needs You" : (isRetrying ? "Retrying" : "In Progress")
+                VStack(alignment: .leading, spacing: 4) {
+                  HStack(alignment: .top, spacing: 6) {
+                    Text(badgeLabel)
+                      .font(.system(size: 9.5, weight: .semibold))
+                      .foregroundStyle(badgeColor)
+                      .padding(.horizontal, 6)
+                      .padding(.vertical, 2)
+                      .background(badgeColor.opacity(0.14), in: Capsule())
+                      .fixedSize(horizontal: true, vertical: false)
+                    Text(req.summary)
+                      .font(.system(size: 11.5, weight: .medium))
+                      .foregroundStyle(appearance.ink)
+                      .lineLimit(2)
+                      .fixedSize(horizontal: false, vertical: true)
+                    Spacer(minLength: 0)
+                  }
+                  HStack(spacing: 8) {
+                    if let reason = req.statusReason, !reason.isEmpty {
+                      Text(reason)
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(appearance.muted)
+                        .lineLimit(1)
+                    }
+                    Spacer(minLength: 0)
+                    if let pr = req.shortPrRef {
+                      Text(pr)
+                        .font(.system(size: 10, weight: .medium, design: .monospaced))
+                        .foregroundStyle(appearance.accent)
+                    }
+                    if let tk = req.threadKey, !tk.isEmpty {
+                      Button("Open Chat") { onOpenThread(tk) }
+                        .buttonStyle(.borderless)
+                        .font(.system(size: 10.5, weight: .medium))
+                        .foregroundStyle(appearance.accent)
+                    }
+                  }
+                }
+                .padding(8)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(appearance.surface, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(appearance.edge, lineWidth: 0.5))
               }
             }
           }

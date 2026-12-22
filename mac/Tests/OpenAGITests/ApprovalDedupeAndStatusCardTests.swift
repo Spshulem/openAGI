@@ -253,4 +253,82 @@ final class ApprovalDedupeAndStatusCardTests: XCTestCase {
       SupervisorChatDecisionResolver.activeDecisionCards(in: msgs, pendingApprovals: []).isEmpty
     )
   }
+
+  func testProjectsBoardGenericBlockerReasonAndStageSynthesis() {
+    XCTAssertTrue(ProjectsBoardBuilder.isGenericBlockerReason("agent asks: decision"))
+    XCTAssertTrue(ProjectsBoardBuilder.isGenericBlockerReason("Blocked: agent asks: approval"))
+    XCTAssertTrue(ProjectsBoardBuilder.isGenericBlockerReason("agent asks: permission"))
+    XCTAssertTrue(ProjectsBoardBuilder.isGenericBlockerReason("  "))
+    XCTAssertFalse(ProjectsBoardBuilder.isGenericBlockerReason("Approve pricing tier rollout"))
+    XCTAssertFalse(ProjectsBoardBuilder.isGenericBlockerReason("Confirm DNS cutover for docs.buildbetter.ai"))
+
+    let blocker = FleetPortfolioBlockedItem(
+      id: "blk-1",
+      threadKey: "paseo:srv_1.abc",
+      title: "Docs redesign awaiting hero copy choice",
+      reason: "agent asks: decision",
+      blockerDetail: "agent asks: decision"
+    )
+    let synthesized = ProjectsBoardBuilder.synthesizeStageReason(
+      explicitReason: "Blocked: agent asks: decision",
+      stage: .waitingOnYou,
+      isPinned: true,
+      approvedDone: false,
+      openQuestions: [],
+      blockedItems: [blocker],
+      waitingCiItems: [],
+      openPRs: [],
+      activeWork: [],
+      threads: [],
+      runningCount: 0,
+      waitingCICount: 0,
+      blockedCount: 1,
+      headline: nil
+    )
+    XCTAssertEqual(synthesized, "Blocked: Docs redesign awaiting hero copy choice")
+  }
+
+  func testProjectsBoardIdleAndStalledReasonsDoNotShowMovingForward() {
+    XCTAssertTrue(ProjectsBoardBuilder.isIdleOrStalledReason("Idle (23h) — 1 open PR, 0 running"))
+    XCTAssertTrue(ProjectsBoardBuilder.isIdleOrStalledReason("Stalled 9.2h: PULL framework status check"))
+    XCTAssertFalse(ProjectsBoardBuilder.isIdleOrStalledReason("Running CI checks on PR #409"))
+
+    let idleStage = ProjectsBoardBuilder.deriveStage(
+      hubStage: "moving_forward",
+      approvedDone: false,
+      approvedDoneExplicit: nil,
+      isPinned: true,
+      needsYou: 0,
+      orphanedNeedsHuman: 0,
+      openQuestionsCount: 0,
+      blockedCount: 0,
+      autoRecoveringCount: 0,
+      agentWorkCount: 1,
+      running: 0,
+      waitingCI: 0,
+      hasOpenPRs: true,
+      activeWorkCount: 1,
+      explicitReason: "Idle (23h) — 1 open PR, 0 running"
+    )
+    XCTAssertEqual(idleStage, .idle)
+
+    let stalledStage = ProjectsBoardBuilder.deriveStage(
+      hubStage: "moving_forward",
+      approvedDone: false,
+      approvedDoneExplicit: nil,
+      isPinned: true,
+      needsYou: 0,
+      orphanedNeedsHuman: 0,
+      openQuestionsCount: 0,
+      blockedCount: 0,
+      autoRecoveringCount: 0,
+      agentWorkCount: 1,
+      running: 0,
+      waitingCI: 0,
+      hasOpenPRs: false,
+      activeWorkCount: 1,
+      explicitReason: "Stalled 9.2h: PULL framework status check (read-only)"
+    )
+    XCTAssertEqual(stalledStage, .idle)
+  }
 }
