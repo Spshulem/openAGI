@@ -173,16 +173,19 @@ struct WorkspaceBlockingPill: View {
   let summary: String
 
   var body: some View {
-    HStack(spacing: 4) {
+    HStack(alignment: .top, spacing: 5) {
       Image(systemName: "exclamationmark.triangle.fill")
         .font(.system(size: 9, weight: .semibold))
+        .padding(.top, 2)
       Text(summary)
         .font(.caption2.weight(.semibold))
-        .lineLimit(1)
+        .lineLimit(2)
+        .multilineTextAlignment(.leading)
+        .fixedSize(horizontal: false, vertical: true)
     }
     .padding(.horizontal, 8)
-    .padding(.vertical, 3)
-    .background(WorkspaceTheme.caution.opacity(0.14), in: Capsule())
+    .padding(.vertical, 4)
+    .background(WorkspaceTheme.caution.opacity(0.14), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
     .foregroundStyle(WorkspaceTheme.caution)
   }
 }
@@ -298,13 +301,50 @@ struct SupervisorThreadInspectorView: View {
       ?? resolvedActivity?.actor
   }
 
+  static func isDismissOption(_ text: String) -> Bool {
+    text.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "dismiss"
+  }
+
+  static func deduplicatedLabels(_ labels: [String]) -> [String] {
+    let lowerSet = Set(labels.map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() })
+    let hasBlocked = lowerSet.contains("state=blocked") || lowerSet.contains("state:blocked")
+    return labels.filter { raw in
+      let lower = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+      if hasBlocked && (lower == "state=waiting" || lower == "state:waiting") {
+        return false
+      }
+      return true
+    }
+  }
+
+  static func signInTarget(for q: FleetQuestion, card: FleetCardBrief?) -> FleetCardSignIn? {
+    if let explicit = card?.signIn {
+      return explicit
+    }
+    let keywords = ["sign in", "sign-in", "sso", "play console", "youtube studio", "app store connect", "login"]
+    if let res = card?.resources.first(where: { r in
+      let hay = "\(r.label ?? "") \(r.url ?? "")".lowercased()
+      return keywords.contains { hay.contains($0) }
+    }) {
+      return FleetCardSignIn(url: res.url, ssoCode: nil, email: nil, host: nil, label: res.label ?? "Open sign-in page")
+    }
+    let hasSignInOption = q.options.contains { opt in
+      let lower = opt.lowercased()
+      return lower.contains("sign in") || lower.contains("sign-in") || lower.contains("log in")
+    }
+    if hasSignInOption {
+      return FleetCardSignIn(url: nil, ssoCode: nil, email: nil, host: nil, label: "Open owning chat to sign in")
+    }
+    return nil
+  }
+
   private var rawLabels: [String] {
     var combined: [String] = []
     if let q = resolvedQuestion { combined.append(contentsOf: q.labels) }
     if let t = resolvedThread { combined.append(contentsOf: t.labels) }
     if let tk = resolvedTask?.tags { combined.append(contentsOf: tk) }
     if let ev = resolvedActivity { combined.append(contentsOf: ev.labels) }
-    return combined
+    return Self.deduplicatedLabels(combined)
   }
 
   private var openChat: FleetOpenChat? {
@@ -533,6 +573,9 @@ struct SupervisorThreadInspectorView: View {
             .foregroundStyle(WorkspaceTheme.muted)
         }
 
+        if let target = Self.signInTarget(for: q, card: card) {
+          guidedSignInBar(q, target: target, busy: fleet.inFlight.contains(q.id))
+        }
         actionStrip
         if let note = fleet.notes[q.id] {
           FleetNoteRow(note: note) { fleet.clearNote(q.id) }
@@ -863,12 +906,113 @@ struct SupervisorThreadInspectorView: View {
   }
 
   @ViewBuilder
+  private func guidedSignInBar(_ q: FleetQuestion, target: FleetCardSignIn, busy: Bool) -> some View {
+    VStack(alignment: .leading, spacing: 6) {
+      HStack(spacing: 6) {
+        Image(systemName: "person.badge.key.fill")
+          .font(.caption.weight(.semibold))
+          .foregroundStyle(WorkspaceTheme.live)
+        Text(target.label ?? "Sign in required")
+          .font(.caption.weight(.semibold))
+          .foregroundStyle(WorkspaceTheme.ink)
+        Spacer(minLength: 4)
+        if let code = target.ssoCode, !code.isEmpty {
+          Button {
+            NSPasteboard.general.clearContents()
+            NSPasteboard.general.setString(code, forType: .string)
+          } label: {
+            Label(code, systemImage: "doc.on.doc")
+              .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
+          }
+          .buttonStyle(.borderless)
+          .foregroundStyle(WorkspaceTheme.live)
+          .help("Copy SSO device code")
+        }
+      }
+      let details = [
+        target.email.map { "Account: \($0)" },
+        target.host.map { "Where: \($0)" }
+      ].compactMap { $0 }.joined(separator: " · ")
+      if !details.isEmpty {
+        Text(details)
+          .font(.caption2)
+          .foregroundStyle(WorkspaceTheme.muted)
+      }
+      HStack(spacing: 8) {
+        if let urlStr = target.url, let url = URL(string: urlStr), url.scheme?.lowercased() == "https" {
+          WorkspaceActionButton(prominent: true, small: true) {
+            if let code = target.ssoCode, !code.isEmpty {
+              NSPasteboard.general.clearContents()
+              NSPasteboard.general.setString(code, forType: .string)
+            }
+            NSWorkspace.shared.open(url)
+          } label: {
+            Label(target.label ?? "Open Sign-in Page", systemImage: "arrow.up.right.square")
+          }
+        } else if let tk = directThreadKey, let onOpenFullChat {
+          WorkspaceActionButton(prominent: true, small: true) {
+            onOpenFullChat(tk)
+          } label: {
+            Label("Open Chat to Sign In", systemImage: "arrow.up.left.and.arrow.down.right")
+          }
+        }
+        WorkspaceActionButton(small: true) {
+          Task { await fleet.submitCustomAnswer(q, text: "I've signed in — please verify and continue.") }
+        } label: {
+          Text("I've Signed In — Resume")
+        }
+        .disabled(busy)
+      }
+    }
+    .padding(10)
+    .frame(maxWidth: .infinity, alignment: .leading)
+    .workspaceCardSurface(cornerRadius: 10)
+  }
+
+  @ViewBuilder
   private var actionStrip: some View {
     if let q = resolvedQuestion {
       let card = fleet.cardBriefs[q.id]
       // A merge of this PR running from any card holds this card's buttons.
       let busy = fleet.inFlight.contains(q.id) || fleet.stillSending.contains(q.id) || card?.mergeAttempt?.isPending == true
       VStack(alignment: .leading, spacing: 8) {
+        if q.kind == "native-command-handoff", let approvalId = q.approvalId {
+          HStack(spacing: 8) {
+            WorkspaceActionButton(prominent: true, small: true) {
+              Task {
+                await fleet.resolveCodingApproval(
+                  question: q,
+                  approvalId: approvalId,
+                  decision: "approve",
+                  expectedRevision: q.approvalRevision
+                )
+              }
+            } label: {
+              Label("Approve Command", systemImage: "checkmark.shield.fill")
+            }
+            .disabled(busy)
+            WorkspaceActionButton(small: true) {
+              Task {
+                await fleet.resolveCodingApproval(
+                  question: q,
+                  approvalId: approvalId,
+                  decision: "deny",
+                  expectedRevision: q.approvalRevision
+                )
+              }
+            } label: {
+              Text("Deny")
+            }
+            .disabled(busy)
+            if let tk = directThreadKey, let onOpenFullChat {
+              WorkspaceActionButton(small: true) {
+                onOpenFullChat(tk)
+              } label: {
+                Text("Open Full Chat")
+              }
+            }
+          }
+        }
         if let key = mergeKey {
           liveMergeControl(q, key: key)
             .disabled(busy || isPreviewingAdminMerge)
@@ -991,7 +1135,11 @@ struct SupervisorThreadInspectorView: View {
       }
     } else if let decision = q.decisionPresentation(card: fleet.cardBriefs[q.id]) {
       // One button per option, the recommended one prominent.
-      let buttons = decision.buttons.filter { mergeKey == nil || (!$0.adminBypass && Self.mergeOp(option: $0.value, card: fleet.cardBriefs[q.id]) == nil) }
+      let buttons = decision.buttons.filter {
+        !Self.isDismissOption($0.label)
+          && !Self.isDismissOption($0.value)
+          && (mergeKey == nil || (!$0.adminBypass && Self.mergeOp(option: $0.value, card: fleet.cardBriefs[q.id]) == nil))
+      }
       NeedsYouDecisionButtons(buttons: buttons, inFlightOption: fleet.inFlightOption[q.id]) { button in
         if button.needsCustomInput {
           inlineAnswerDraft = NeedsYouInlineAnswerDraft.forButton(button, headline: q.decisionHeadline ?? q.title)
@@ -1010,9 +1158,10 @@ struct SupervisorThreadInspectorView: View {
   private func legacyOptionButtons(_ q: FleetQuestion, busy: Bool) -> some View {
     let cardActions = fleet.cardBriefs[q.id]?.allActions ?? []
     let options = q.tappableOptions.filter { option in
-      mergeKey == nil || (Self.mergeOp(option: option, card: fleet.cardBriefs[q.id]) == nil
-        && !option.localizedCaseInsensitiveContains("admin merge")
-        && !option.localizedCaseInsensitiveContains("merge (admin)"))
+      !Self.isDismissOption(option)
+        && (mergeKey == nil || (Self.mergeOp(option: option, card: fleet.cardBriefs[q.id]) == nil
+          && !option.localizedCaseInsensitiveContains("admin merge")
+          && !option.localizedCaseInsensitiveContains("merge (admin)")))
     }
     ForEach(Array(options.prefix(4).enumerated()), id: \.offset) { idx, opt in
       let label = q.label(for: opt)

@@ -323,6 +323,8 @@ struct FleetQuestion: Decodable, Equatable, Identifiable {
   let actorLabel: String?
   let subchannel: String?
   let labels: [String]
+  var approvalId: String? = nil
+  var approvalRevision: Int? = nil
 
   enum CodingKeys: String, CodingKey {
     case id, kind, title, body, options, threadKey, threadKeys, prRef, reviewReason, reviewCategory, pinned, createdAt, needsYou, decisionHeadline, decisionFact, decisionSource, decisionAction, remainingItemIds, decisionItems
@@ -330,7 +332,7 @@ struct FleetQuestion: Decodable, Equatable, Identifiable {
     case blockingCount, blockingSummary, actorLabel, subchannel, labels
   }
 
-  private enum MetaKeys: String, CodingKey { case plan, clarification }
+  private enum MetaKeys: String, CodingKey { case plan, clarification, approvalId, revision }
   private enum ClarificationKeys: String, CodingKey { case answer }
 
   /// Why the supervisor's review kept it, or the close the owner overrode
@@ -429,9 +431,13 @@ extension FleetQuestion {
       } else {
         clarificationAnswer = nil
       }
+      approvalId = try? mc.decodeIfPresent(String.self, forKey: .approvalId)
+      approvalRevision = try? mc.decodeIfPresent(Int.self, forKey: .revision)
     } else {
       plan = nil
       clarificationAnswer = nil
+      approvalId = nil
+      approvalRevision = nil
     }
     blockingCount = (try? c.decodeIfPresent(Int.self, forKey: .blockingCount)) ?? 0
     blockingSummary = try? c.decodeIfPresent(String.self, forKey: .blockingSummary)
@@ -777,6 +783,21 @@ extension FleetState {
 /// One hub decision card (src/fleet/cards.js buildSupervisorCard), only the
 /// parts the Needs You detail adds to its question: the goal / where it
 /// stands / decision brief, the recommendation, and the PR state.
+struct FleetCardResource: Decodable, Equatable {
+  let kind: String?
+  let label: String?
+  let url: String?
+  let threadKey: String?
+}
+
+struct FleetCardSignIn: Decodable, Equatable {
+  let url: String?
+  let ssoCode: String?
+  let email: String?
+  let host: String?
+  let label: String?
+}
+
 struct FleetCardBrief: Decodable, Equatable {
   let id: String
   let questionId: String?
@@ -818,6 +839,8 @@ struct FleetCardBrief: Decodable, Equatable {
   /// The Merge / Admin Merge of this card's PR, from any card naming it:
   /// running, merged, or halted with the exact reason. Nil when none is recent.
   var mergeAttempt: FleetMergeAttempt? = nil
+  var resources: [FleetCardResource] = []
+  var signIn: FleetCardSignIn? = nil
 
   /// The question this card is about.
   var questionKey: String { questionId ?? id }
@@ -842,6 +865,7 @@ struct FleetCardBrief: Decodable, Equatable {
     case id, questionId, needsYou, kind, headline, summary, brief, recommendation, prRef, prUrl, ciState, adminMergeEligible, mergeCandidate, adminMergeCandidate, mergeState, headSha
     case decisionView, primaryAction, secondaryAction, extraActions, suggestedReplies
     case questionItems, questionItemsSummary, mergeAttempt, originalMessage, originalMessageTruncated
+    case resources, signIn
   }
   private enum BriefKeys: String, CodingKey { case context, currentState, whatChanged, decision, details, verified, blocked }
 
@@ -854,7 +878,8 @@ struct FleetCardBrief: Decodable, Equatable {
        decisionView: FleetDecisionView? = nil, primaryAction: FleetCardAction? = nil, secondaryAction: FleetCardAction? = nil,
        extraActions: [FleetCardAction] = [], suggestedReplies: [String] = [],
        questionItems: [FleetQuestionItem] = [], questionItemsSummary: FleetQuestionItemsSummary? = nil,
-       mergeAttempt: FleetMergeAttempt? = nil) {
+       mergeAttempt: FleetMergeAttempt? = nil,
+       resources: [FleetCardResource] = [], signIn: FleetCardSignIn? = nil) {
     self.id = id
     self.questionId = questionId
     self.needsYou = needsYou
@@ -881,6 +906,8 @@ struct FleetCardBrief: Decodable, Equatable {
     self.questionItems = questionItems
     self.questionItemsSummary = questionItemsSummary
     self.mergeAttempt = mergeAttempt
+    self.resources = resources
+    self.signIn = signIn
   }
 
   init(from decoder: Decoder) throws {
@@ -931,6 +958,8 @@ struct FleetCardBrief: Decodable, Equatable {
     originalMessage = try? c.decodeIfPresent(String.self, forKey: .originalMessage)
     originalMessageTruncated = (try? c.decode(Bool.self, forKey: .originalMessageTruncated)) ?? false
     mergeAttempt = try? c.decodeIfPresent(FleetMergeAttempt.self, forKey: .mergeAttempt)
+    resources = ((try? c.decodeIfPresent([Lossy<FleetCardResource>].self, forKey: .resources)) ?? []).compactMap(\.value)
+    signIn = try? c.decodeIfPresent(FleetCardSignIn.self, forKey: .signIn)
   }
 }
 

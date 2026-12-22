@@ -330,16 +330,8 @@ struct NeedsYouDecisionSections: View {
         }
       }
       section("Decision") { decision }
-      section("Recommendation") { recommendation }
-      if (!isCompact || expandedDecision) && !view.unknowns.isEmpty {
-        section("Not stated") {
-          ForEach(Array(view.unknowns.enumerated()), id: \.offset) { _, item in
-            Text(FleetDecisionPresentation.displayText(item))
-              .font(smallFont)
-              .foregroundStyle(WorkspaceTheme.muted)
-              .fixedSize(horizontal: false, vertical: true)
-          }
-        }
+      if shouldShowRecommendation {
+        section("Recommendation") { recommendation }
       }
       if expandedDecision {
         if let body = cleanedFullBody {
@@ -520,12 +512,21 @@ struct NeedsYouDecisionSections: View {
         Text("\(presentation.questionItemCount) separate questions, each answered on its own.")
           .font(smallFont)
           .foregroundStyle(WorkspaceTheme.muted)
-      } else if d.options.isEmpty {
-        Text("Options: Not stated")
-          .font(smallFont.italic())
-          .foregroundStyle(WorkspaceTheme.muted)
       }
     }
+  }
+
+  private var shouldShowRecommendation: Bool {
+    let r = view.recommendation
+    let label = r.label ?? r.option
+    if r.unknown || (label == nil && r.why == nil) { return false }
+    if label == nil,
+       let why = r.why,
+       let question = view.decision.question,
+       FleetDecisionPresentation.normalized(why) == FleetDecisionPresentation.normalized(question) {
+      return false
+    }
+    return true
   }
 
   private func isRecommended(_ option: FleetDecisionView.Option) -> Bool {
