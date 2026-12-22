@@ -47,7 +47,7 @@ const MULTI_CONFIRM_REPLY_RE = new RegExp(
 const SCHEDULED_OR_SYSTEM_PREFIX_RE = /^(?:\[(?:scheduled|cron|proactive|system)\b|morning portfolio brief\b|midday portfolio brief\b|evening portfolio brief\b|daily 11-category\b|daily portfolio\b|weekly portfolio\b|give me a concise live portfolio status brief\b|audit all pinned and active projects\b)/i;
 const NON_OWNER_RELAY_RE = /^(?:UPDATE\s+FROM\s+SPENCER:|STATUS\s+NOTE:|You\s+are\s+working\s+in\s+isolated\s+worktree\b|You\s+are\s+building\b|Merge\s+command:|Open\s+PR\s+using\b|\[OpenAGI\b|Previous\s+conversation\s*\(reference\s+only|DECISION\s+CONTEXT\b|Answers\s+to\s+your\s+questions:\s*Loopit)/i;
 const SYNTHETIC_ENVELOPE_NOISE_RE = /(?:<paseo-message\b|<\/agent-response>|<chat-history-summary>|<command-name>|<local-command-|<cross-session-message\b)/i;
-export const SYNTHETIC_AGENT_DISPATCH_NOISE_RE = /^(?:\[Request\s+interrupted\s+by\s+user\b|\[Image:\s*(?:original\s+\d+x\d+|source:\s*\/)|UPDATE\s+FROM\s+SPENCER:|STATUS\s+NOTE:|You\s+are\s+(?:working|building|finishing|implementing|reviewing|fixing|auditing|testing|helping)\b|You\s+are\s+the\s+PR\s+sweep\s+orchestrator\b|Merge\s+command:|Open\s+PR\s+using\b|\[OpenAGI\b|Previous\s+conversation\s*\(reference\s+only|DECISION\s+CONTEXT\b|Paseo\s+change\s+request\s+update\s+for\b|Another\s+Claude\s+session\s+sent\s+a\s+message:|\[BuildBot\d+\s+verifier\b|Base\s+directory\s+for\s+this\s+skill:|First\s+read\s+(?:these\s+files\s+carefully|\/home\/dev\/)|Read\s+the\s+file\s+\/|Reply\s+with\s+the\s+(?:single\s+)?word\s+|Run\s+(?:`?\/home\/dev\/bin\/bb-|only\s+your\s+\/)|Verify\s+`?pwd`?,\s+`?git\s+branch\b|Check\s+(?:\/tmp\/|CI\s+result\s+for\s+.*\(background\s+task\b)|Orchestrator:|From\s+the\s+orchestrator\b|Coordinator:|Release\s+coordinator\s*\([0-9a-f-]{6,}\):|IMPORTANT\s*(?:from\s+coordinator|[—–-]\s*Codex\b)|Coordination\s+only:|Follow-up\s+from\s+agent\s+[0-9a-f-]{6,}\b|From\s+W\d+\s+agent\b|W\d+(?:\/W\d+)*\b(?:\s+(?:agent|report|role|staging|share|channel|empty-reply|check|fix|pr)\b|[:—–-]|\s*\([^)]+\):)|Agent\s+[0-9a-f-]{8,}\b|Could\s+not\s+observe\s+child\s+agent\b|The\s+following\s+is\s+the\s+Codex\s+agent\s+history\b|Owner\s+(?:\(Spencer\)\s*)?(?:request|directive|update|clarification|question|decision|note|message|instruction)\b|Read[- ]only(?:\s+(?:check|status\s+check|investigation|audit|visual\s+QA|verification|recovery|staging\s+QA)|;)|Safe\s+private\s+recovery\s+task\b|Spencer\s+(?:approved|asked|confirmed|said|requested|wants|directed)\b|Continue\s+(?:Spencer['’]s|the\s+interrupted)\b|New\s+(?:verification\/merge|desktop-app|follow-up)\s+(?:task|issue)\b|Goal\s*\(from\s+Spencer,\s*owner\b|Answers\s+to\s+your\s+questions:|Ack\.|FIX\s+IN\s+#\d+|Fix:\s*PR\s+#\d+,\s*https:\/\/|Fix-main\s+#\d+|Fix\s+\d+\/\d+\b|Fix\s+the\s+(?:1\s+remaining|final)\s+Codex\s+P\d+\b|#\d+\s+(?:\([^)]+\),?\s*rebased|ready:|updated\s+with\b|is\s+ready\b)|BoB\s+list\s+payload:\s*PR\s+#\d+|The\s+no-queue\s+fallback\s+PR\s+is\s+ready|Almost\s+there\s+[—–-]\s*PR\s+#\d+\s+just\s+merged\b|Resetting\s+finished\s+cleanly\s+to\s+|Send\s+#\d+\s+when\s+its\s+certificate|Push\s+to\s+`?origin\s+|merge\s+(?:the\s+)?post-#\d+(?:\s+origin\/main\b)?|Review\s+path:\s*<|Update\/add\s+tests\s+in\s+packages\/|Yes,\s+this\s+session\s+cut\s+staging\/|#\s+Workflow\s+authoring\s+reference\b|amp_[0-9a-f]{12,}$|[a-z0-9._-]+@[A-Za-z0-9._-]+\s+[^\n]*[%$#]\s+)/i;
+export const SYNTHETIC_AGENT_DISPATCH_NOISE_RE = /^(?:\[Request\s+interrupted\s+by\s+user\b|\[Image:\s*(?:original\s+\d+x\d+|source:\s*\/)|UPDATE\s+FROM\s+SPENCER:|STATUS\s+NOTE:|You\s+are\s+(?:working|building|finishing|implementing|reviewing|fixing|auditing|testing|helping)\b|You\s+are\s+the\s+PR\s+sweep\s+orchestrator\b|Merge\s+command:|Open\s+PR\s+using\b|\[OpenAGI\b|Previous\s+conversation\s*\(reference\s+only|DECISION\s+CONTEXT\b|Paseo\s+change\s+request\s+update\s+for\b|Another\s+Claude\s+session\s+sent\s+a\s+message:|\[BuildBot\d+\s+verifier\b|Base\s+directory\s+for\s+this\s+skill:|First\s+read\s+(?:these\s+files\s+carefully|\/home\/dev\/)|Read\s+the\s+file\s+\/|Reply\s+with\s+the\s+(?:single\s+)?word\s+|Run\s+(?:`?\/home\/dev\/bin\/bb-|only\s+your\s+\/)|Verify\s+`?pwd`?,\s+`?git\s+branch\b|Check\s+(?:\/tmp\/|CI\s+result\s+for\s+.*\(background\s+task\b)|Orchestrator:|From\s+the\s+orchestrator\b|Coordinator:|Release\s+coordinator\s*\([0-9a-f-]{6,}\):|IMPORTANT\s*(?:from\s+coordinator|[—–-]\s*Codex\b)|Coordination\s+only:|Follow-up\s+from\s+agent\s+[0-9a-f-]{6,}\b|From\s+W\d+\s+agent\b|W\d+(?:\/W\d+)*\b(?:\s+(?:agent|report|role|staging|share|channel|empty-reply|check|fix|pr)\b|[:—–-]|\s*\([^)]+\):)|Agent\s+[0-9a-f-]{8,}\b|Could\s+not\s+observe\s+child\s+agent\b|The\s+following\s+is\s+the\s+Codex\s+agent\s+history\b|Owner\s+(?:\(Spencer\)\s*)?(?:request|directive|update|clarification|question|decision|note|message|instruction)\b|Read[- ]only(?:\s+(?:check|status\s+check|investigation|audit|visual\s+QA|verification|recovery|staging\s+QA)|;)|Safe\s+private\s+recovery\s+task\b|Spencer\s+(?:approved|asked|confirmed|said|requested|wants|directed)\b|Continue\s+(?:Spencer['’]s|the\s+interrupted)\b|New\s+(?:verification\/merge|desktop-app|follow-up)\s+(?:task|issue)\b|Goal\s*\(from\s+Spencer,\s*owner\b|Answers\s+to\s+your\s+questions:|ANSWER:\s+|Use\s+the\s+[A-Za-z0-9_.-]+\s+MCP\s+|create\s+a\s+fresh\s+branch\s+`?[^\s`]+`?\s+off\s+origin\/main\b|Ack\.|FIX\s+IN\s+#\d+|Fix:\s*PR\s+#\d+,\s*https:\/\/|Fix-main\s+#\d+|Fix\s+\d+\/\d+\b|Fix\s+the\s+(?:1\s+remaining|final)\s+Codex\s+P\d+\b|#\d+\s+(?:\([^)]+\),?\s*rebased|ready:|updated\s+with\b|is\s+ready\b)|BoB\s+list\s+payload:\s*PR\s+#\d+|The\s+no-queue\s+fallback\s+PR\s+is\s+ready|Almost\s+there\s+[—–-]\s*PR\s+#\d+\s+just\s+merged\b|Resetting\s+finished\s+cleanly\s+to\s+|Send\s+#\d+\s+when\s+its\s+certificate|Push\s+to\s+`?origin\s+|merge\s+(?:the\s+)?post-#\d+(?:\s+origin\/main\b)?|Review\s+path:\s*<|Update\/add\s+tests\s+in\s+packages\/|Yes,\s+this\s+session\s+cut\s+staging\/|#\s+Workflow\s+authoring\s+reference\b|amp_[0-9a-f]{12,}$|[a-z0-9._-]+@[A-Za-z0-9._-]+\s+[^\n]*[%$#]\s+)/i;
 
 export function isSyntheticAgentDispatchNoise(text) {
   const s = String(text ?? "").trim();
@@ -78,6 +78,7 @@ const FAILED_HANDOFF_RE = /\b(?:couldn'?t\s+complete|could\s+not\s+complete|not\
 // and negated phrases ("nothing waiting on you", "can't confirm whether", "don't reply 'yes 77'").
 const REPLY_NEEDS_OWNER_BLOCKING_RE = /\b(?:(?<!(?:not|nothing|no\s+longer|isn'?t|aren'?t|neither)\s+)waiting\s+on\s+you|needs?\s+your\s+(?:approval|decision|input|confirmation|review|sign[- ]?off|answer|choice|ok|okay|call|go[- ]?ahead)|awaiting\s+your|(?:please\s+|can\s+you\s+|need\s+you\s+to\s+)confirm\s+whether|\bconfirm\s+whether\s+you\b|which\s+option|please\s+confirm|approval\s+(?:needed|required)|let\s+me\s+know\s+(?:which|whether)|(?<!(?:don'?t|do\s+not|no\s+need\s+to)\s+)(?:say|reply(?:\s+with)?|type)\s+['"`]?(?:yes|approve)\s+\d{2,4}['"`]?)\b/i;
 const REPLY_POLITE_OFFER_RE = /\b(?:let\s+me\s+know\s+if\s+you(?:'d|\s+would)?\s+(?:like|want|prefer)|feel\s+free\s+to|if\s+you(?:'d|\s+would)?\s+(?:like|want)\s+me\s+to|happy\s+to\s+\w+\s+if\s+you\s+want)\b/i;
+const REPLY_NO_ACTION_NEEDED_RE = /\b(?:no\s+action\s+(?:needed|required)\s+from\s+you|nothing\s+(?:needed|required)\s+from\s+you|no\s+input\s+needed\s+from\s+you)\b/i;
 const REPLY_CONFIRM_CODE_RE = /(?<!(?:don'?t|do\s+not|no\s+need\s+to)\s+)\b(?:(?:say|reply(?:\s+with)?|type)\s+['"`]?(?:yes|approve|ok)\s+(\d{2,4})['"`]?|(?:yes|approve|confirm)\s+(\d{2,4}))\b/gi;
 const OWNER_CONFIRM_MSG_RE = /^(?:(?:yes|y|ok|okay|k|yep|yup|sure|approve|approved|go\s+ahead|do\s+it|ship\s+it|proceed|send\s+it|sounds\s+good|confirmed?)(?:\s+\d{1,6})?(?:(?:\s*(?:,|;|\band\b|&)\s*)(?:(?:yes|y|ok|okay|approve|approved|skip)\s+)?\d{1,6})*)[.!?]*$/i;
 const OWNER_AFFIRM_WORD_RE = /\b(?:yes|y|ok|okay|k|yep|yup|sure|approve|approved|go\s+ahead|do\s+it|ship\s+it|proceed|send(?:\s+it)?|confirmed?)\b/i;
@@ -256,23 +257,59 @@ function stripReplyingToPrefix(text) {
   };
 }
 
+const REQUEST_DICTATION_TYPOS = [
+  [/\bseperate\b/gi, "separate"],
+  [/\bamplitdue\b/gi, "Amplitude"],
+  [/\bmdoel\b/gi, "model"],
+  [/\bmachien\b/gi, "machine"]
+];
+
 function summarizeRequest(text) {
   const { text: withoutQuote, replyTopic } = stripReplyingToPrefix(text);
   const lines = withoutQuote
     .split(/\r?\n/)
     .map((line) => line.replace(/^\s*(?:[-*•]+|\d+[.)])\s*/, "").trim())
     .filter(Boolean);
-  const first = lines[0] || (replyTopic ? `Follow-up on: ${replyTopic}` : withoutQuote);
-  return clampText(redactSecrets(first.replace(/\s+/g, " ")), 110);
+  let first = (lines[0] || (replyTopic ? `Follow-up on: ${replyTopic}` : withoutQuote))
+    .replace(/\*\*([^*\n]+)\*\*/g, "$1")
+    .replace(/\*{2,}/g, "")
+    .replace(/`([^`\n]+)`/g, "$1")
+    .replace(/\s+/g, " ")
+    .trim();
+  for (const [re, replacement] of REQUEST_DICTATION_TYPOS) {
+    first = first.replace(re, replacement);
+  }
+  const stripped = first
+    .replace(/^(?:(?:so|okay|ok|hey|well|and|also|um|uh|like|please|just|actually|basically),?\s+)+/i, "")
+    .replace(/^(?:can|could|would)\s+you\s+(?:please\s+)?/i, "")
+    .replace(/^(?:i\s+want\s+you\s+to|i\s+need\s+you\s+to|let['’]?s|lets)\s+/i, "")
+    .trim();
+  if (stripped.length >= 12) {
+    first = stripped;
+  }
+  if (first && /^[a-z]/.test(first) && !/^\/[a-z]/i.test(first)) {
+    first = first[0].toUpperCase() + first.slice(1);
+  }
+  return clampText(redactSecrets(first), 110);
 }
 
 function summarizeReply(text) {
   const clean = String(text ?? "")
     .split(/\r?\n/)
     .map((l) => l.trim())
+    .filter((l) => l && !/^(?:-{3,}|\*{3,}|_{3,})$/.test(l))
+    .map((l) => l
+      .replace(/^(?:---|\*\*\*)\s*/, "")
+      .replace(/\*\*([^*\n]+)\*\*/g, "$1")
+      .replace(/\*{2,}/g, "")
+      .replace(/`([^`\n]+)`/g, "$1")
+      .trim())
     .filter(Boolean)
     .slice(0, 3)
-    .join(" — ");
+    .join(" — ")
+    .replace(/(?:\s*—\s*){2,}/g, " — ")
+    .replace(/^(?:—\s*)+|(?:\s*—)+$/g, "")
+    .trim();
   return clean ? clampText(redactSecrets(clean), 280) : null;
 }
 
@@ -1380,6 +1417,7 @@ function replyActuallyNeedsOwner(replyText) {
   const segments = withoutQuotes.split(/(?<=[.!?\n])\s+/);
   for (const seg of segments) {
     if (!seg.trim()) continue;
+    if (REPLY_NO_ACTION_NEEDED_RE.test(seg) && extractConfirmationCodes(seg).size === 0) continue;
     if (REPLY_POLITE_OFFER_RE.test(seg) && !REPLY_NEEDS_OWNER_BLOCKING_RE.test(seg)) continue;
     if (REPLY_NEEDS_OWNER_BLOCKING_RE.test(seg)) return true;
   }
