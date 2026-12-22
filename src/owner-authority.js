@@ -589,7 +589,7 @@ const OWNER_BUG_REPORT_RE = new RegExp(
     String.raw`\b(?:isn['’]?t|is\s+not|aren['’]?t|are\s+not|doesn['’]?t|does\s+not|didn['’]?t|did\s+not|won['’]?t|will\s+not|never)\s+(?:work(?:ing)?|send(?:ing)?|sent|load(?:ing)?|save(?:d|ing)?|update(?:d|ing)?|confirm(?:ed)?|count(?:ing)?|finish(?:ed)?|appear(?:ed)?|open(?:ing)?|sync(?:ing)?|respond(?:ing)?|render(?:ing)?|show(?:ing)?|clear(?:ed|ing)?)\b`,
     String.raw`\b(?:should(?:'ve|’ve|\s+have)|was\s+supposed\s+to|supposed\s+to)\s+(?:have\s+)?(?:sent|send|confirmed?|worked?|saved?|updated?|cleared?|closed?|opened?|loaded?|shown|rendered|disappeared?|finished?|routed?)\b`,
     String.raw`\b(?:is|are|looks?|feels?)\s+(?:completely\s+|totally\s+|really\s+|super\s+|still\s+)?(?:broken|buggy|glitchy|haphazard|a\s+mess|garbled|unreadable|clipped|cut\s+off|overlapp(?:ing|ed)|squeezed|unresponsive)\b`,
-    String.raw`\b(?:gave\s+me\s+(?:an?\s+|this\s+)?error|threw\s+an?\s+error|shows?\s+(?:an?\s+|raw\s+)?error|blank\s+screen|white\s+screen)\b`
+    String.raw`\b(?:(?:gave|gives?)\s+me\s+(?:an?\s+|this\s+|that\s+)?error|(?:threw|throws?|throwing)\s+(?:an?\s+|this\s+|that\s+)?error|shows?\s+(?:an?\s+|this\s+|that\s+|raw\s+)?error|blank\s+screen|white\s+screen)\b`
   ].join("|") + ")",
   "i"
 );

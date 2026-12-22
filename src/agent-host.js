@@ -22,7 +22,7 @@ import { isThreadKey } from "./fleet/contracts.js";
 import { isOwnerRule, supervisorOwnerGuidance } from "./owner-guidance.js";
 import { scrubSecretsFromText } from "./fleet/secret-handoff.js";
 import { extractDispatchedAgents } from "./dispatched-agents.js";
-import { normalizeDecisionCards, normalizeVisualMedia } from "./shared-conversations.js";
+import { normalizeDecisionCards, normalizeVisualMedia, synthesizeDecisionCardsFromProactiveText } from "./shared-conversations.js";
 import { matchOwnerMessageToRequestThread, splitMainAndThreadDetail } from "./fleet/thread-routing.js";
 
 const MARKDOWN_IMAGE_RE = /!\[([^\]]*)\]\(([^\s)]+)\)/g;
@@ -1275,7 +1275,12 @@ export class AgentHost {
     const confirmReceipts = confirmation
       ? (Array.isArray(confirmation.results) ? confirmation.results : [confirmation])
       : [];
-    const turnDecisionCards = extractTurnDecisionCards(modelResult.toolCalls, confirmReceipts);
+    const rawTurnDecisionCards = extractTurnDecisionCards(modelResult.toolCalls, confirmReceipts);
+    const turnDecisionCards = rawTurnDecisionCards.length > 0
+      ? rawTurnDecisionCards
+      : (metadata.thread === "supervisor"
+          ? synthesizeDecisionCardsFromProactiveText(persistedReplyText, { messageId: requestId ?? null })
+          : []);
 
     const outcomeRecord = ephemeral || !implicitCapture || !meaningfulAutopilotWork ? null : this.runtime.outcomes?.record({
       kind: input.origin === "autopilot" ? "autopilot-fire" : input.origin === "cron" ? "cron-fire" : "agent-reply",
@@ -1329,8 +1334,6 @@ export class AgentHost {
             ...(turnState ? { ownerTurn: { untrusted: turnState.untrusted === true } } : {}),
             ...pendingApprovalsMetadata(modelResult.toolCalls, this.runtime.pendingActions, sessionId),
             ...(dispatchedAgents.length ? { dispatchedAgents } : {}),
-      ...(turnVisualMedia.length ? { media: turnVisualMedia } : {}),
-      ...(turnDecisionCards.length ? { decisionCards: turnDecisionCards } : {}),
             ...(turnVisualMedia.length ? { media: turnVisualMedia } : {}),
             ...(turnDecisionCards.length ? { decisionCards: turnDecisionCards } : {}),
             toolCalls: (modelResult.toolCalls ?? []).map((call) => {

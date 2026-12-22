@@ -173,6 +173,94 @@ function normalizeComparisonSide(raw, fallbackLabel) {
   return { label, points };
 }
 
+function shortCardHash(value) {
+  return createHash("sha256").update(String(value ?? "")).digest("hex").slice(0, 12);
+}
+
+function clampCardText(raw, max) {
+  const cleaned = String(raw ?? "").replace(/\s+/g, " ").trim();
+  if (!cleaned || !max || cleaned.length <= max) return cleaned;
+  return `${cleaned.slice(0, Math.max(0, max - 1)).trimEnd()}…`;
+}
+
+/**
+ * Formats proactive Supervisor messages into readable paragraphs instead of
+ * one unbroken wall of text, and strips third-person self-referential lines
+ * telling the owner to "loop him/her/them in".
+ */
+export function formatProactiveStructure(textBody) {
+  let out = String(textBody ?? "").replace(/\r\n?/g, "\n").trim();
+  if (!out) return out;
+  // Strip hallucinated third-person self-referential sentences ("Since it's Spencer's call, you may want to loop him in.").
+  out = out.replace(/[ \t]*Since it['’]s [A-Z][a-z]+(?: [A-Z][a-z]+)?['’]s call,\s*you may want to loop (?:him|her|them) in\.?/gi, "");
+  // Separate leading bold headline from inline prose on the same line.
+  out = out.replace(/^(\*\*[^*\n]{4,140}\*\*)[ \t]+(?=\S)/, "$1\n\n");
+  // Break inline **Decision:** / **Next:** / **How to answer:** onto their own paragraphs.
+  out = out.replace(/([^\n])[ \t]+(\*\*(?:Decision|Next|How to answer):\*\*)/gi, "$1\n\n$2");
+  return out.replace(/[ \t]+\n/g, "\n").replace(/\n{3,}/g, "\n\n").trim();
+}
+
+/**
+ * Fallback synthesizer for proactive and interactive Supervisor messages that
+ * ask the owner to pick between numbered choices (1./2./3.) or quoted options
+ * after "How to answer:" without already carrying structured decisionCards.
+ */
+export function synthesizeDecisionCardsFromProactiveText(textBody, { messageId = null, targetThreadKey = null } = {}) {
+  const raw = formatProactiveStructure(textBody);
+  if (!raw || !/\bhow\s+to\s+answer\s*:/i.test(raw)) return [];
+  const boldHead = /^\s*\*\*([^*\n]{3,120}?)\*\*/.exec(raw);
+  const lineHead = /^\s*\*{0,2}([^\n*]{3,120}?)\*{0,2}(?:\n|$)/.exec(raw);
+  const title = clampCardText((boldHead?.[1] ?? lineHead?.[1] ?? "Choose an option").trim(), 120);
+  const options = [];
+
+  // 1) Numbered list items: "1. Option A\n2. Option B\n3. Option C"
+  const numberedMatches = [...raw.matchAll(/(?:^|\n)\s*(\d+)\.\s+([^\n]{2,100})/g)];
+  if (numberedMatches.length >= 2 && numberedMatches.length <= 5) {
+    for (let i = 0; i < numberedMatches.length; i += 1) {
+      const num = numberedMatches[i][1];
+      const text = numberedMatches[i][2].replace(/\*{1,2}/g, "").trim();
+      if (!text) continue;
+      options.push({
+        label: clampCardText(`${num}. ${text}`, 60),
+        reply: num,
+        style: i === 0 ? "primary" : "secondary"
+      });
+    }
+  }
+
+  // 2) Quoted reply options inside the "**How to answer:**" line (double, curly, single, or backtick quotes).
+  if (options.length < 2) {
+    options.length = 0;
+    const howLine = /(?:\*{0,2})how\s+to\s+answer\s*:(?:\*{0,2})([^\n]+)/i.exec(raw)?.[1] ?? "";
+    const quoted = [];
+    const quoteRe = /"([^"\n]{1,60})"|“([^”\n]{1,60})”|`([^`\n]{1,60})`|(?<![A-Za-z0-9])'([^'\n]{1,60})'(?![A-Za-z0-9])/g;
+    let m;
+    while ((m = quoteRe.exec(howLine)) !== null) {
+      const val = (m[1] ?? m[2] ?? m[3] ?? m[4] ?? "").trim();
+      if (val && !quoted.includes(val)) quoted.push(val);
+      if (quoted.length >= 5) break;
+    }
+    if (quoted.length >= 2) {
+      for (let i = 0; i < quoted.length; i += 1) {
+        options.push({
+          label: clampCardText(quoted[i], 60),
+          reply: quoted[i],
+          style: i === 0 ? "primary" : "secondary"
+        });
+      }
+    }
+  }
+
+  if (options.length < 2) return [];
+  return normalizeDecisionCards([{
+    id: `syn-${shortCardHash(`${messageId ?? ""}:${title}`)}`,
+    title,
+    kind: "choice",
+    ...(targetThreadKey ? { targetThreadKey } : {}),
+    options
+  }]);
+}
+
 export function normalizeDecisionCards(raw) {
   if (!Array.isArray(raw) || raw.length === 0) return [];
   const out = [];
