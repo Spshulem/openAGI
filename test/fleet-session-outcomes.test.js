@@ -235,3 +235,70 @@ test("open real agent-ask suppresses duplicate owner-step emission and resolves 
   assert.equal(sup.store.question(staleOutcome.id).status, "resolved");
   assert.ok(activeAsk.id);
 });
+
+test("Product Theory card uses concise title, humanizes tables, extracts owner decision, and never emits blank Answer question", () => {
+  const ptKey = "paseo:srv_YPz-2GSDPtzJ.e5974878-6dbf-4b91-abf5-fb6d2898aeb8";
+  const ptReport = [
+    "Current state as of Dec 22:",
+    "| Film | Script | Footage/render | Current blocker |",
+    "| --- | --- | --- | --- |",
+    "| The Line | Draft direction exists | Not rendered | Needs Spencer's script lock |",
+    "| Cheat Code | Draft outline ready | Not rendered | Needs Spencer's lock |",
+    "",
+    "The next owner decision is to lock The Line and Cheat Code, and separately approve the Aman footage/source path."
+  ].join("\n");
+  const card = buildSupervisorCard({
+    dedupeKey: "completed:" + ptKey,
+    kind: "owner-step",
+    threadKey: ptKey,
+    title: "Product Theory — The Line + Cheat Code",
+    body: ptReport,
+    options: ["Answer question"],
+    meta: { ownerBlocker: "true" },
+    status: "open",
+    id: "fq_pt_outcome"
+  }, {
+    threadsByKey: new Map([[ptKey, {
+      key: ptKey,
+      title: "Product Theory — The Line + Cheat Code",
+      agentStatus: "waiting",
+      kind: "paseo",
+      lastAgentText: ptReport,
+      lastAgentAt: new Date(now - 60_000).toISOString(),
+      meta: { requiresAttention: true, attentionReason: "finished" }
+    }]]),
+    activeGoalResolver: () => ({
+      goal: "Own Spencer Shulem's new Product Theory short film and separate second script. This is an intentional fresh session because the migrated session was stale."
+    })
+  });
+  assert.equal(card.headline, "Product Theory — The Line + Cheat Code");
+  assert.doesNotMatch(card.summary, /Film\s*·\s*Script\s*·\s*Footage\/render/i);
+  assert.match(card.summary, /The Line:/);
+  assert.match(card.brief.decision, /lock The Line and Cheat Code/i);
+  assert.deepEqual(card.options, ["Approve & proceed", "Hold / give feedback"]);
+  assert.doesNotMatch(card.recommendation, /Reply to the session with your decision\./i);
+
+  // Ambiguous owner-step with no concrete question/decision must NOT emit "Answer question".
+  const vagueCard = buildSupervisorCard({
+    dedupeKey: "completed:" + ptKey + ":vague",
+    kind: "owner-step",
+    threadKey: ptKey,
+    title: "Product Theory — status note",
+    body: "Draft notes are updated in the workspace.",
+    options: ["Answer question"],
+    meta: { ownerBlocker: "true" },
+    status: "open",
+    id: "fq_pt_vague"
+  }, {
+    threadsByKey: new Map([[ptKey, {
+      key: ptKey,
+      title: "Product Theory — status note",
+      agentStatus: "waiting",
+      kind: "paseo",
+      lastAgentText: "Draft notes are updated in the workspace.",
+      lastAgentAt: new Date(now - 60_000).toISOString()
+    }]])
+  });
+  assert.deepEqual(vagueCard.options, []);
+  assert.equal(vagueCard.primaryAction.op, "open_chat");
+});

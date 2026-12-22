@@ -3520,13 +3520,31 @@ private struct ProjectInlineDecisionCardView: View {
         return trimmed
     }
 
+    private static func significantWords(_ text: String) -> Set<String> {
+        let stop: Set<String> = ["the", "and", "for", "with", "that", "this", "from", "are", "was", "not", "you", "your", "will", "can", "have", "has", "been", "only", "into", "also", "then", "than", "but", "all", "its", "or", "in", "on", "to", "of", "is", "be", "at", "by", "as", "an", "if"]
+        let tokens = text.lowercased().components(separatedBy: CharacterSet.alphanumerics.inverted)
+        return Set(tokens.filter { $0.count >= 3 && !stop.contains($0) })
+    }
+
     private static func isDuplicate(_ candidate: String, of existing: [String]) -> Bool {
         let norm = candidate.lowercased().replacingOccurrences(of: "blocked on:", with: "").trimmingCharacters(in: .whitespacesAndNewlines)
         guard !norm.isEmpty else { return true }
+        let candPrefix = String(norm.prefix(60))
+        let candWords = significantWords(norm)
         for other in existing {
             let otherNorm = other.lowercased().replacingOccurrences(of: "blocked on:", with: "").trimmingCharacters(in: .whitespacesAndNewlines)
             if norm == otherNorm || otherNorm.contains(norm) || norm.contains(otherNorm) {
                 return true
+            }
+            if candPrefix.count >= 40, otherNorm.hasPrefix(candPrefix) {
+                return true
+            }
+            if candWords.count >= 6 {
+                let otherWords = significantWords(otherNorm)
+                let overlap = candWords.intersection(otherWords).count
+                if Double(overlap) / Double(candWords.count) >= 0.70 {
+                    return true
+                }
             }
         }
         return false
@@ -3606,6 +3624,15 @@ private struct ProjectInlineDecisionCardView: View {
             return nil
         }()
 
+        let decisionTextRaw: String? = {
+            for raw in [card.brief?.decision, card.decisionView?.decision.question] {
+                if let clean = Self.clean(raw), !Self.boilerplateCardFacts.contains(clean.lowercased()) {
+                    return clean
+                }
+            }
+            return nil
+        }()
+
         let whyText: String? = {
             let candidates: [String?] = [
                 card.summary,
@@ -3615,10 +3642,11 @@ private struct ProjectInlineDecisionCardView: View {
                 card.decisionFact,
                 portfolioDecision?.body
             ]
+            let decisionSeen = decisionTextRaw.map { seenTexts + [$0] } ?? seenTexts
             for raw in candidates {
                 if let clean = Self.clean(raw),
                    !Self.boilerplateCardFacts.contains(clean.lowercased()),
-                   !Self.isDuplicate(clean, of: seenTexts) {
+                   !Self.isDuplicate(clean, of: decisionSeen) {
                     seenTexts.append(clean)
                     return clean
                 }
@@ -3627,16 +3655,16 @@ private struct ProjectInlineDecisionCardView: View {
         }()
 
         let decisionText: String? = {
-            for raw in [card.brief?.decision, card.decisionView?.decision.question] {
-                if let clean = Self.clean(raw),
-                   !Self.boilerplateCardFacts.contains(clean.lowercased()),
-                   !Self.isDuplicate(clean, of: seenTexts) {
-                    seenTexts.append(clean)
-                    return clean
-                }
+            if let clean = decisionTextRaw, !Self.isDuplicate(clean, of: seenTexts) {
+                seenTexts.append(clean)
+                return clean
             }
             return nil
         }()
+
+        let additionalOpenQuestions = card.questionItems.count >= 2
+            ? Array(card.questionItems.dropFirst())
+            : []
 
         let decisionViewRecommendation: String? = {
             guard let rec = card.decisionView?.recommendation, !rec.unknown else { return nil }
@@ -3759,6 +3787,15 @@ private struct ProjectInlineDecisionCardView: View {
             }
             if let decisionText {
                 decisionField(label: "Decision", text: decisionText, tone: Theme.muted)
+            }
+            if !additionalOpenQuestions.isEmpty {
+                ForEach(Array(additionalOpenQuestions.enumerated()), id: \.offset) { idx, item in
+                    decisionField(
+                        label: "Also open (Q\(idx + 2) of \(additionalOpenQuestions.count + 1))",
+                        text: item.question,
+                        tone: Theme.muted
+                    )
+                }
             }
             if let recommendationText {
                 decisionField(label: "Recommended", text: recommendationText, tone: accentPalette.color)

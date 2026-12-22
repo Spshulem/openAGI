@@ -11,6 +11,48 @@ const sweep = /\bsweep\s+g\d+\b/i;
 const waiting = /^(?:blocked|waiting|needs-human|infra-blocked|stalled|local-verify|stopped)(?:[-_ ]|$)/i;
 const PR_GATE_REASON_RE = /\b(?:full run|ci red|ci running|merge conflicts?|branch behind|review required|verification[- ]certificate|missing check|no ci on head)\b/i;
 const SIGN_IN_CODE_WAIT_RE = /\b(?:aws|sso|sign[- ]?in\s+code|fresh\s+code|at\s+your\s+mac|approve\s+as|load\s+a\s+fresh\s+code|generate\s+a\s+(?:new|fresh|fourth|\w+)\s+(?:code|sign[- ]?in))\b/i;
+const CHARTER_PREAMBLE_RE = /^(?:own|you are|this is an intentional|continue owning|act as)\b/i;
+const OWNER_DECISION_LINE_RE = /\b(?:next owner decision|owner decision is|ready for (?:\w+['’]s )?(?:review|script\/board lock|lock|approval|sign[- ]?off)|still needs? [^.!?\n]{3,140}\b(?:approval|decision|confirmation|sign[- ]?off))\b/i;
+const APPROVAL_DECISION_RE = /\b(?:lock|approve|confirm|go ahead|sign[- ]?off)\b/i;
+
+function cleanMarkdownTables(raw) {
+  const lines = String(raw ?? "").split(/\r?\n/);
+  const out = [];
+  for (let i = 0; i < lines.length; i += 1) {
+    const trimmed = lines[i].trim();
+    // Skip table separator rows (|---|---|).
+    if (/^\|?[\s:]*-{2,}[\s:|-]*\|?$/.test(trimmed)) continue;
+    // Detect pipe-delimited table rows.
+    if (/^\|.*\|$/.test(trimmed)) {
+      const cells = trimmed.slice(1, -1).split("|").map((c) => c.trim()).filter(Boolean);
+      if (!cells.length) continue;
+      // Skip header row immediately followed by a separator row.
+      const nextTrimmed = (lines[i + 1] ?? "").trim();
+      if (/^\|?[\s:]*-{2,}[\s:|-]*\|?$/.test(nextTrimmed)) continue;
+      // Convert data rows cleanly to "Key: value · value".
+      if (cells.length >= 2) {
+        out.push(`${cells[0]}: ${cells.slice(1).join(" · ")}`);
+      } else {
+        out.push(cells[0]);
+      }
+      continue;
+    }
+    out.push(lines[i]);
+  }
+  return out.join("\n").replace(/\n{3,}/g, "\n\n").trim();
+}
+
+function chooseHeadline(goal, title) {
+  const cleanGoal = String(goal?.goal ?? "").replace(/\s+/g, " ").trim();
+  const cleanTitle = String(title ?? "").replace(/\s+/g, " ").trim();
+  const isConciseGoal = cleanGoal.length > 0
+    && cleanGoal.length <= 90
+    && !CHARTER_PREAMBLE_RE.test(cleanGoal)
+    && !/\.\s+[A-Z]/.test(cleanGoal);
+  const opaqueTitle = !cleanTitle || /^(?:paseo chat|session update|untitled|new chat)$/i.test(cleanTitle);
+  const chosen = (isConciseGoal || opaqueTitle) ? (cleanGoal || cleanTitle) : (cleanTitle || cleanGoal);
+  return clampText(redactSecrets(chosen || "Session update"), 140);
+}
 
 function stripLeadingFragment(raw) {
   const s = String(raw ?? "").trim();
@@ -74,17 +116,18 @@ export function sessionOutcome(question, { thread, row, pr, goal, classified, ve
   const source = thread ?? row;
   const title = String(source?.title || question.contextSnapshot?.threadTitle || question.title || "")
     .replace(/^finished:\s*|:?\s+finished[.!]?$/gi, "").trim();
-  const headline = clampText(redactSecrets(goal?.goal || title || "Session update"), 140);
+  const headline = chooseHeadline(goal, title);
   const rawText = redactSecrets(String(latestTurn(source) || latestTurn(row) || question.originalMessage || question.body || ""))
     .replace(/<oai-mem-citation>[\s\S]*?<\/oai-mem-citation>/gi, "").replace(/\*\*/g, "").trim();
-  const text = stripLeadingFragment(rawText);
+  const text = cleanMarkdownTables(stripLeadingFragment(rawText));
   const states = [classified?.state, thread?.agentStatus, thread?.state, row?.agentStatus, row?.state, goal?.state];
   if (states.includes("running") || Date.parse(source?.lastUserAt) > Date.parse(source?.lastAgentAt)) return null;
 
   const step = deviceStep(text);
   const section = blockedOnSection(text);
   const lines = text.split(/(?<=[.!?])\s+|\n+/).map(s => s.trim()).filter(Boolean);
-  const ask = classified?.ask?.text || section?.owner?.at(-1)?.text || lines.findLast(line => asksOwner(line));
+  const explicitDecisionLine = lines.findLast(line => OWNER_DECISION_LINE_RE.test(line));
+  const ask = classified?.ask?.text || section?.owner?.at(-1)?.text || lines.findLast(line => asksOwner(line)) || explicitDecisionLine;
   const owner = Boolean(step || ask || verified || source?.meta?.blockedOnOwner || states.includes("needs-human") || states.includes("blocked_on_owner"));
   const blocked = owner || states.some(state => waiting.test(state)) || section?.items?.length
     || /\b(?:still blocked|blocked (?:on|by)|blocked:|waiting (?:on|for))\s/i.test(text);
@@ -93,7 +136,9 @@ export function sessionOutcome(question, { thread, row, pr, goal, classified, ve
   const verdict = prVerdict(pr);
   const detail = lines.filter(line => !receipt.test(line) && !/^\s*(?:sweep g\d+.*finished|no action needed)[.!]*$/i.test(line));
   const blocker = detail.findLast(line => /\b(?:blocked|waiting|missing|not (?:in|listed|visible)|cannot|can't|won't|unable|expired|without (?:production|prod) access)\b/i.test(line));
-  const result = clampSentences(detail.filter(line => line !== ask && !deviceStep(line)).join(" "), 300);
+  // Keep summary (context/status) distinct from the extracted ask/decision line when other context exists.
+  const contextLines = detail.filter(line => line !== ask && !deviceStep(line));
+  const result = clampSentences((contextLines.length ? contextLines : detail.filter(line => !deviceStep(line))).join(" "), 300);
   if (blocked) {
     const ciPassing = ["SUCCESS"].includes(pr?.ci?.state ?? pr?.ciState);
     const rawReason = String(classified?.reason ?? "").trim();
@@ -101,18 +146,26 @@ export function sessionOutcome(question, { thread, row, pr, goal, classified, ve
       ? rawReason
       : null;
     const isSignInCodeWait = owner && !step && SIGN_IN_CODE_WAIT_RE.test(text);
+    const hasConcreteAsk = Boolean(ask || step);
+    const isApprovalDecision = Boolean(owner && !step && !isSignInCodeWait && ask && APPROVAL_DECISION_RE.test(ask) && !/\?\s*$/.test(ask));
     const decision = step || ask || blocker || usableReason || source?.reason || result || "Check the session for the outstanding step.";
     const fact = clampSentences(blocker || (isSignInCodeWait ? "Needs a fresh sign-in code when you're at your Mac." : null) || decision, 260);
+    const cleanAskClause = ask
+      ? clampSentences(ask.replace(/^(?:the\s+)?next\s+owner\s+decision\s+is\s+(?:to\s+)?/i, "").replace(/[.?!]+$/, ""), 180)
+      : null;
     const recommendation = step
       || (isSignInCodeWait ? "Tell the agent when you're at your Mac so it can generate a fresh sign-in code." : null)
-      || (owner ? (ask ? `Reply to answer: ${clampSentences(ask, 180)}` : "Open the thread to respond with what the agent needs.") : "Check progress in the session.");
+      || (isApprovalDecision && cleanAskClause ? `${cleanAskClause[0].toUpperCase()}${cleanAskClause.slice(1)}, or reply with changes.` : null)
+      || (owner ? (hasConcreteAsk && cleanAskClause ? `Reply to answer: ${cleanAskClause}` : "Open the thread for full context and reply if anything needs your input.") : "Check progress in the session.");
     const options = step ? [DEVICE_RETRY]
       : isSignInCodeWait ? ["I'm at my Mac — send fresh code", "Wait until later"]
-      : owner ? ["Answer question"]
+      : isApprovalDecision ? ["Approve & proceed", "Hold / give feedback"]
+      : (owner && hasConcreteAsk) ? ["Answer question"]
       : [];
     const primary = step ? { op: "answer", label: DEVICE_RETRY, value: DEVICE_RETRY }
       : isSignInCodeWait ? { op: "answer", label: "I'm at my Mac — send fresh code", value: "I'm at my Mac — send fresh code" }
-      : { op: "open_chat", label: owner ? "Reply in chat" : "Open Chat", value: "open thread" };
+      : isApprovalDecision ? { op: "answer", label: "Approve & proceed", value: "Approve & proceed" }
+      : { op: "open_chat", label: (owner && hasConcreteAsk) ? "Reply in chat" : "Open Chat", value: "open thread" };
     return { kind: owner ? "blocker" : "waiting", headline, owner, device: Boolean(step),
       summary: clampSentences([result, verdict].filter(Boolean).join(" · ") || decision, 360),
       fact, decision: clampSentences(decision, 320), recommendation,

@@ -341,8 +341,8 @@ export function parseAgentSuppliedContext(text) {
     .map((entry) => {
       const parts = /^(.{1,80}?)(?:\s+(?:—|–|-|→|=>)|\s*:)\s+(.+)$/.exec(entry);
       return parts
-        ? { label: prose(parts[1], 80), consequence: prose(parts[2], 400) }
-        : { label: prose(entry, 80), consequence: null };
+        ? { label: prose(parts[1], 140), consequence: prose(parts[2], 400) }
+        : { label: prose(entry, 240), consequence: null };
     })
     .filter((opt) => opt.label);
   const result = {
@@ -1227,7 +1227,7 @@ export function buildDecisionContext({
       const text = String(opt).replace(/^\d+[.)]\s*/, "");
       const parts = /^(.{1,80}?)\s+(?:—|–|:|→)\s+(.+)$/.exec(text);
       const label = humanOption(parts ? parts[1] : text);
-      return { label: prose(label, 80), consequence: parts ? prose(parts[2], 220) : (supplied?.options?.find((o) => o.label.toLowerCase() === label.toLowerCase())?.consequence ?? optionConsequence(label, consequenceCtx)) };
+      return { label: prose(label, 160), consequence: parts ? prose(parts[2], 220) : (supplied?.options?.find((o) => o.label.toLowerCase() === label.toLowerCase())?.consequence ?? optionConsequence(label, consequenceCtx)) };
     });
   }
   options = options.filter((o) => o.label);
