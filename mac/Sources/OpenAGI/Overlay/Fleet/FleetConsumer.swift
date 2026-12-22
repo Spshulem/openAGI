@@ -150,7 +150,11 @@ final class FleetConsumer: ObservableObject {
   private var runningRecheck: Task<Void, Never>?
   private static let stillSendingWait: TimeInterval = 300
   static let actedTombstoneTTL: TimeInterval = 90
+  private static let dismissedStepperDefaultsKey = "openagi.fleet.dismissedStepperKeys"
+  private static let maxDismissedStepperKeys = 200
   private var recentlyActedQuestionIds: [String: Date] = [:]
+  private var recentlyAnsweredStepperItemsByQuestion: [String: [String: Date]] = [:]
+  @Published private(set) var dismissedStepperKeys: Set<String> = []
   /// The scan the opened row's detail was last read for.
   private var lastDetailTick: String?
   private var activeDetailReads: Set<String> = []
@@ -211,6 +215,10 @@ final class FleetConsumer: ObservableObject {
     self.fetchState = fetchState
     self.itemDraftStore = FleetQuestionItemDraftStore(defaults: itemDraftDefaults)
     self.maxCachedDetails = max(1, maxCachedDetails)
+    if NSClassFromString("XCTestCase") == nil,
+       let saved = UserDefaults.standard.stringArray(forKey: Self.dismissedStepperDefaultsKey) {
+      self.dismissedStepperKeys = Set(saved.suffix(Self.maxDismissedStepperKeys))
+    }
   }
 
   /// Snapshot captured before optimistic removal so genuine non-404/409 errors can roll back cleanly.
@@ -2187,10 +2195,60 @@ final class FleetConsumer: ObservableObject {
     return FleetQuestionItemsLogic.request(items: card.questionItems, drafts: itemDrafts[question.id] ?? [:], only: only)
   }
 
-  /// Open `needsYou` questions with structured Q&A items for the docked stepper above the composer.
+  func recentlyAnsweredStepperItems(for questionId: String, now: Date = Date()) -> Set<String> {
+    guard let map = recentlyAnsweredStepperItemsByQuestion[questionId] else { return [] }
+    let active = map.filter { now.timeIntervalSince($0.value) <= Self.actedTombstoneTTL }
+    if active.count != map.count {
+      recentlyAnsweredStepperItemsByQuestion[questionId] = active.isEmpty ? nil : active
+    }
+    return Set(active.keys)
+  }
+
+  private func recordAnsweredStepperItems(_ itemIds: [String], questionId: String, now: Date = Date()) {
+    guard !itemIds.isEmpty else { return }
+    var map = recentlyAnsweredStepperItemsByQuestion[questionId] ?? [:]
+    for id in itemIds where !id.isEmpty {
+      map[id] = now
+    }
+    recentlyAnsweredStepperItemsByQuestion[questionId] = map
+  }
+
+  func hideStepperCard(questionId: String, cardId: String? = nil) {
+    dismissedStepperKeys.insert(questionId)
+    if let cardId, !cardId.isEmpty {
+      dismissedStepperKeys.insert(cardId)
+    }
+    if dismissedStepperKeys.count > Self.maxDismissedStepperKeys {
+      dismissedStepperKeys = Set(dismissedStepperKeys.suffix(Self.maxDismissedStepperKeys))
+    }
+    if NSClassFromString("XCTestCase") == nil {
+      UserDefaults.standard.set(Array(dismissedStepperKeys), forKey: Self.dismissedStepperDefaultsKey)
+    }
+  }
+
+  /// Immediately hides and tombstones a stepper card, then sends `dismiss` to the hub.
+  func dismissStructuredQuestionCard(_ question: FleetQuestion, card: FleetCardBrief) async {
+    hideStepperCard(questionId: question.id, cardId: card.id)
+    markOptimisticallyActed(questionId: question.id)
+    await dismiss(question)
+  }
+
+  /// Open `needsYou` questions with editable structured Q&A items for the docked stepper above the composer.
   var activeStructuredQuestionCards: [(question: FleetQuestion, card: FleetCardBrief)] {
-    questions.compactMap { q in
-      guard q.needsYou, let card = cardBriefs[q.id], card.hasStructuredQuestionItems else { return nil }
+    let acted = activeActedQuestionIDs
+    return questions.compactMap { q in
+      guard q.needsYou,
+            !acted.contains(q.id),
+            !dismissedStepperKeys.contains(q.id),
+            let card = cardBriefs[q.id],
+            !acted.contains(card.id),
+            !dismissedStepperKeys.contains(card.id),
+            card.hasStructuredQuestionItems else { return nil }
+      let open = SupervisorQuestionStepperLogic.openItems(
+        from: card.questionItems,
+        recentlyAnswered: recentlyAnsweredStepperItems(for: q.id)
+      )
+      guard !open.isEmpty else { return nil }
       return (question: q, card: card)
     }
   }
@@ -2229,6 +2287,9 @@ final class FleetConsumer: ObservableObject {
     skipped: Set<String>
   ) async {
     if card.questionItems.count >= 2 {
+      let submittedItemIds = answers.compactMap { key, val -> String? in
+        val.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : key
+      }
       for (itemId, text) in answers {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         if !trimmed.isEmpty {
@@ -2241,6 +2302,17 @@ final class FleetConsumer: ObservableObject {
       await sendItemAnswers(question)
       if itemNotes[question.id]?.isError != true {
         recordAnsweredSummary(question: question, card: card, answers: answers)
+        recordAnsweredStepperItems(submittedItemIds, questionId: question.id)
+        let currentItems = cardBriefs[question.id]?.questionItems ?? card.questionItems
+        let remaining = SupervisorQuestionStepperLogic.openItems(
+          from: currentItems,
+          recentlyAnswered: recentlyAnsweredStepperItems(for: question.id)
+        )
+        let onlySkippedRemain = !remaining.isEmpty && remaining.allSatisfy { skipped.contains($0.itemId) }
+        if remaining.isEmpty || onlySkippedRemain {
+          markOptimisticallyActed(questionId: question.id)
+          hideStepperCard(questionId: question.id, cardId: card.id)
+        }
       }
     } else if let only = card.questionItems.first,
               let chosen = answers[only.itemId]?.trimmingCharacters(in: .whitespacesAndNewlines),
@@ -2252,7 +2324,12 @@ final class FleetConsumer: ObservableObject {
       }
       if notes[question.id]?.isError != true {
         recordAnsweredSummary(question: question, card: card, answers: [only.itemId: chosen])
+        recordAnsweredStepperItems([only.itemId], questionId: question.id)
+        markOptimisticallyActed(questionId: question.id)
+        hideStepperCard(questionId: question.id, cardId: card.id)
       }
+    } else if let only = card.questionItems.first, skipped.contains(only.itemId) {
+      await dismissStructuredQuestionCard(question, card: card)
     }
   }
 

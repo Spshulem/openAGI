@@ -323,6 +323,10 @@ final class QuestionWalkthroughModel {
             drafts[item.itemId] = nil
             store.save(nil, questionID: questionID, itemID: item.itemId)
         }
+        if current?.state.isSent == true, let nextOpen = updated.firstIndex(where: { $0.state.isOpen }) {
+            pageIndex = nextOpen
+            store.savePage(nextOpen, questionID: questionID)
+        }
     }
 
     var payload: QuestionItemsPayload { QuestionItemsPayload.build(items: items, drafts: drafts) }
@@ -1169,6 +1173,7 @@ struct SupervisorQuestionStepperDock: View {
     let onDismiss: () -> Void
     let onSubmitted: (AnsweredQuestionsSummary) -> Void
     let onOpenDetails: (() -> Void)?
+    let onDismissCard: (() -> Void)?
 
     @State private var model: QuestionWalkthroughModel
     @State private var customText = ""
@@ -1180,12 +1185,14 @@ struct SupervisorQuestionStepperDock: View {
         store: QuestionItemsDraftStore? = nil,
         onDismiss: @escaping () -> Void,
         onSubmitted: @escaping (AnsweredQuestionsSummary) -> Void,
-        onOpenDetails: (() -> Void)? = nil
+        onOpenDetails: (() -> Void)? = nil,
+        onDismissCard: (() -> Void)? = nil
     ) {
         self.card = card
         self.onDismiss = onDismiss
         self.onSubmitted = onSubmitted
         self.onOpenDetails = onOpenDetails
+        self.onDismissCard = onDismissCard
         _model = State(initialValue: QuestionWalkthroughModel(card: card, store: store ?? .shared))
     }
 
@@ -1261,6 +1268,16 @@ struct SupervisorQuestionStepperDock: View {
                     }
                     .buttonStyle(.plain)
                     .accessibilityLabel("Collapse questions")
+                    if let onDismissCard {
+                        Button(action: onDismissCard) {
+                            Image(systemName: "xmark")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(Theme.muted)
+                                .frame(width: 26, height: 26)
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("Dismiss card")
+                    }
                 }
 
                 if let cardTitleText {
@@ -1421,6 +1438,9 @@ struct SupervisorQuestionStepperDock: View {
                                     resultHandler.handle(result)
                                     if !pairs.isEmpty {
                                         onSubmitted(AnsweredQuestionsSummary(id: card.id, pairs: pairs))
+                                    }
+                                    if !model.items.contains(where: { $0.state.isOpen }) {
+                                        onDismiss()
                                     }
                                 }
                             }

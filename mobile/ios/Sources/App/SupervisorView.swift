@@ -2588,6 +2588,12 @@ struct SupervisorView: View {
                     },
                     onOpenDetails: {
                         navPath.append(NeedsYouRoute(cardID: stepperCard.id))
+                    },
+                    onDismissCard: {
+                        dismissedStepperCardIDs.insert(stepperCard.id)
+                        Task {
+                            await act(stepperCard, action: SupervisorCardAction(op: "dismiss", label: "Dismiss", value: "dismiss"))
+                        }
                     }
                 )
                 .id(stepperCard.id)
