@@ -30,6 +30,19 @@ const HUB_MEDIA_PATH_RE = /^\/api\/media\/med_[a-f0-9]{16,32}$/;
 const REMOTE_IMAGE_URL_RE = /^https?:\/\/[^\s)]+\.(?:png|jpe?g|webp|gif)(?:[?#][^\s)]*)?$/i;
 const SESSION_PIVOT_TOOLS = new Set(["fleet_send_message", "fleet_start_session", "fleet_dispatch_goal", "reply_to_coding_agent"]);
 
+export function resolveRepliedAssistantMessage(priorHistory, validatedReplyToMessageId, parentMsg = null) {
+  if (!validatedReplyToMessageId) return null;
+  const active = Array.isArray(priorHistory)
+    ? priorHistory.findLast((m) => (
+        m?.role === "assistant"
+        && typeof m?.content === "string"
+        && (m?.id === validatedReplyToMessageId || m?.metadata?.messageId === validatedReplyToMessageId)
+      )) ?? null
+    : null;
+  if (active) return active;
+  return parentMsg?.role === "assistant" && typeof parentMsg?.content === "string" ? parentMsg : null;
+}
+
 function mimeFromFormat(format) {
   const clean = String(format ?? "").trim().toLowerCase();
   if (clean === "png") return "image/png";
@@ -444,7 +457,7 @@ export class AgentHost {
     if ((validatedReplyToMessageId || validatedThreadRootId) && !ephemeral) {
       allHistoryForThread = loadSessionHistoryAll();
       const targetId = validatedReplyToMessageId ?? validatedThreadRootId;
-      parentMsg = allHistoryForThread.find((m) => m?.id === targetId) ?? null;
+      parentMsg = allHistoryForThread.find((m) => m?.id === targetId || m?.metadata?.messageId === targetId) ?? null;
     }
     const parentThreadRootId = validMessageId(parentMsg?.metadata?.threadRootId);
     let resolvedThreadRootId = parentThreadRootId ?? validatedThreadRootId ?? validMessageId(parentMsg?.id) ?? validatedReplyToMessageId ?? null;
@@ -895,13 +908,7 @@ export class AgentHost {
       : priorHistory.findIndex((m, index) => index > lastModelCheckinIndex && isOwnTurn(m));
     const modelCheckinPending = lastModelCheckinIndex !== -1
       && (ownTurnAfterCheckin === -1 || !priorHistory.some((m, index) => index > ownTurnAfterCheckin && isOwnReply(m)));
-    const repliedToAssistantMsg = validatedReplyToMessageId
-      ? priorHistory.findLast((m) => (
-          m?.role === "assistant"
-          && typeof m?.content === "string"
-          && (m?.id === validatedReplyToMessageId || m?.metadata?.messageId === validatedReplyToMessageId)
-        )) ?? null
-      : null;
+    const repliedToAssistantMsg = resolveRepliedAssistantMessage(priorHistory, validatedReplyToMessageId, parentMsg);
     const tailProactiveAsksQuestion = Boolean(
       isProactiveSupervisorMessage(tailMsg)
       && (/\?/.test(tailText) || /\b(?:decision\s+now|options:|option\s*1|should\s+i|may\s+i|do\s+you\s+want|approve|merge)\b|how\s+to\s+answer\s*:|needs\s+your\s+(?:pick|call|input|decision)|reply\s+["'“]?(?:1|yes)\b/i.test(tailText))
