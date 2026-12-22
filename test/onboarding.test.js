@@ -9,7 +9,7 @@ import { createDefaultRuntime, createHostedInterface } from "../src/index.js";
 test("fresh wizard generates a token and uses defaults", () => {
   const html = renderWizard({ existingEnv: {} });
   assert.match(html, /auto-generated a strong one/);
-  assert.match(html, /value="claude-sonnet-5-5"/);
+  assert.match(html, /value="claude-opus-5-6"/);
   assert.match(html, /value="gpt-6.2-sol"/);
   assert.ok(!html.includes("✓ saved"), "no saved markers on a fresh install");
 });

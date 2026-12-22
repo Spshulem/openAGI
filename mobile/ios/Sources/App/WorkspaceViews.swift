@@ -236,7 +236,7 @@ struct ModelSettingsView: View {
 
                 keySection(title: "Claude", configured: settings.providers.anthropic.configured,
                            key: $anthropicKey, modelName: $anthropicModel,
-                           modelPlaceholder: settings.providers.anthropic.model ?? "claude-sonnet-5-5",
+                           modelPlaceholder: settings.providers.anthropic.model ?? "claude-opus-5-6",
                            keyField: "anthropicKey", modelField: "anthropicModel",
                            help: "Create a key at console.anthropic.com.")
 
@@ -267,7 +267,7 @@ struct ModelSettingsView: View {
                    (settings.providers.claudeCli?.available == true || settings.providers.codexCli?.available == true) {
                     Section {
                         if let claudeCli = settings.providers.claudeCli, claudeCli.available {
-                            LabeledContent("Claude Account", value: claudeCli.model ?? "claude-sonnet-5-5")
+                            LabeledContent("Claude Account", value: claudeCli.model ?? "claude-opus-5-6")
                             Button("Use Claude Account (Pass-Through)") {
                                 Task { await save(ModelSettingsUpdate(preference: "claude-cli")) }
                             }

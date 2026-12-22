@@ -28,9 +28,22 @@ export const WORD_OF_MODEL_TASK_TYPES = Object.freeze([
   "implement_feature"
 ]);
 
+// Owner policy runs before evidence ranking. A visual deliverable wins
+// over the implementation platform ("iOS screenshot QA", "Android UI").
+const VISUAL_TASK = /\b(?:ui|ux|swiftui|visual(?:s|ly)?|design(?:s|er|ing)?|redesign\w*|web(?:sites?|pages?)?(?!\s+(?:api|server|service)s?\b)|landing[- ]pages?|screenshots?|images?|videos?|creative|mockups?|figma|css|layouts?|typography|animations?|graphics?|frontend|front-end|user interface)\b/i;
+const ENGINEERING_TASK = /\b(?:ios|android|mobile|swift|kotlin|logic|back[- ]?end|infra(?:structure)?|devops|ci\/cd|apis?|databases?|servers?|deployments?)\b/i;
+
+export function taskProvider(prompt, title) {
+  const text = [title, prompt].filter(Boolean).join("\n");
+  if (VISUAL_TASK.test(text)) return "claude";
+  if (ENGINEERING_TASK.test(text)) return "codex";
+  return null;
+}
+
 const DEFAULT_TRACKED_MODELS = Object.freeze([
   "anthropic/claude-opus-5-6",
   "anthropic/claude-sonnet-5-6",
+  "openai/gpt-6.3-astra",
   "anthropic/claude-opus-5-5",
   "anthropic/claude-sonnet-5-5",
   "openai/gpt-6.2-sol",

@@ -154,7 +154,7 @@ final class LaunchReadinessOnboardingTests: XCTestCase {
       activeModelId: nil,
       currentSelection: "gpt-6.2-sol"
     )
-    XCTAssertEqual(fallback.map(\.id), ["gpt-6.2-sol", "gpt-6.1-sol", "claude-opus-5-6", "claude-sonnet-5-6", "claude-sonnet-5-5", "claude-opus-5-5"])
+    XCTAssertEqual(fallback.map(\.id), ["gpt-6.3-astra", "gpt-6.2-sol", "gpt-6.1-sol", "claude-opus-5-6", "claude-sonnet-5-6", "claude-sonnet-5-5", "claude-opus-5-5"])
 
     // Live discovered models from session settings & load balancer populate dynamically.
     let liveSettings = FleetSessionSettings(

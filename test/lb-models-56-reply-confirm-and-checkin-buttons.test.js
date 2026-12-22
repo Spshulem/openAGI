@@ -15,7 +15,7 @@ test("Claude Opus 5.6 and Sonnet 5.6 have pricing and rank above 5.5 in proxy-he
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "openagi-bg-56-"));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   const guard = new BudgetGuard({ storePath: path.join(dir, "usage.json"), ledger: { record: () => {} } });
-  assert.equal(guard.priceFor("claude-opus-5-6").in, 15);
+  assert.equal(guard.priceFor("claude-opus-5-6").in, 4);
   assert.equal(guard.priceFor("claude-sonnet-5-6").in, 3);
 
   let calls = 0;

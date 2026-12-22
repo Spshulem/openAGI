@@ -43,13 +43,15 @@ export function cliModelCatalog(provider, { env = process.env, homeDir = os.home
   };
   if (provider === "claude-cli") {
     // Claude Code resolves these documented aliases on the signed-in account.
-    // Exact cloud model IDs are not a Claude Code account catalog.
+    // Also offer the verified exact Opus releases for session settings.
     if (includeOpenAGIPin) add(env.CLAUDE_CLI_MODEL?.trim());
+    add("claude-opus-5-6", "Claude Opus 5.6");
+    add("claude-opus-5-5", "Claude Opus 5.5");
     add("default", "Claude Code default");
     add("sonnet", "Sonnet");
     add("opus", "Opus");
     add("haiku", "Haiku");
-    return { models: [...models.values()], defaultModel: "default" };
+    return { models: [...models.values()], defaultModel: "claude-opus-5-6" };
   }
   if (provider !== "codex-cli") return { models: [], defaultModel: null };
   const dir = env.CODEX_HOME?.trim() || path.join(homeDir, ".codex");

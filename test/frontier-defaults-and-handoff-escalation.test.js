@@ -10,12 +10,12 @@ import { FleetSupervisor } from "../src/fleet/supervisor.js";
 
 test("frontier model defaults and default reasoning effort are current", () => {
   assert.equal(DEFAULT_OPENAI_MODEL, "gpt-6.2-sol");
-  assert.equal(DEFAULT_ANTHROPIC_MODEL, "claude-sonnet-5-5");
-  assert.equal(DEFAULT_ANTHROPIC_OPUS_MODEL, "claude-opus-5-5");
+  assert.equal(DEFAULT_ANTHROPIC_MODEL, "claude-opus-5-6");
+  assert.equal(DEFAULT_ANTHROPIC_OPUS_MODEL, "claude-opus-5-6");
   assert.equal(DEFAULT_REASONING_EFFORT, "medium");
 
   const anth = new AnthropicProvider({ apiKey: "test-key" });
-  assert.equal(anth.model, "claude-sonnet-5-5");
+  assert.equal(anth.model, "claude-opus-5-6");
   const openai = new OpenAIResponsesProvider({ apiKey: "test-key" });
   assert.equal(openai.model, "gpt-6.2-sol");
 });

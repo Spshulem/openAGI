@@ -311,8 +311,8 @@ function baseRankModelForProvider(provider, modelId) {
     return 200;
   }
   if (provider === "claude") {
-    if (/opus-5-6|opus-5\.6/.test(m)) return 540;
-    if (/sonnet-5-6|sonnet-5\.6/.test(m)) return 510;
+    if (/opus-5[-.]6/.test(m)) return 540;
+    if (/sonnet-5[-.]6/.test(m)) return 510;
     if (/opus-5-5|opus-5\.5/.test(m)) return 500;
     if (/sonnet-5-5|sonnet-5\.5/.test(m)) return 460;
     if (/opus/.test(m)) return 420;

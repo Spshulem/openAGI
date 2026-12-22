@@ -11,7 +11,7 @@ export const PRIORITY_PROVIDERS = Object.freeze(["claude", "codex", "antigravity
 
 export const DEFAULT_PROVIDER_PRIORITY = Object.freeze([
   Object.freeze({ provider: "codex", model: "gpt-6.3-astra" }),
-  Object.freeze({ provider: "claude", model: "claude-opus-5-5" }),
+  Object.freeze({ provider: "claude", model: "claude-opus-5-6" }),
   Object.freeze({ provider: "antigravity", model: "gemini-4-neon" })
 ]);
 
@@ -40,11 +40,18 @@ export function defaultPriorityModels() {
   return Object.fromEntries(DEFAULT_PROVIDER_PRIORITY.map((entry) => [entry.provider, entry.model]));
 }
 
+// Only migrate saved defaults. A model on a specific session is a pin.
+export function migrateClaudeDefault(model) {
+  return /^(?:anthropic\/|claude\/)?(?:claude[- ]?)?opus[- ]?5[.-]5$/i.test(model)
+    ? "claude-opus-5-6"
+    : model;
+}
+
 function cleanModel(provider, value, fallback) {
   const model = typeof value === "string" ? value.trim().slice(0, MODEL_MAX_CHARS) : "";
   // Deprecated Claude 4.7 is never kept as a configured model.
   if (!model || (provider === "claude" && /4[-.]7/.test(model))) return fallback;
-  return model;
+  return provider === "claude" ? migrateClaudeDefault(model) : model;
 }
 
 // Validates an ordered list of {provider, model} (strings such as "codex" or

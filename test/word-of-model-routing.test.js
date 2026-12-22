@@ -44,10 +44,10 @@ test("inferTaskType maps prompts and titles to exact Word of Model TaskType enum
 
 test("canonicalizeModelId normalizes bare models, provider aliases, and canonical lab prefixes", () => {
   assert.equal(canonicalizeModelId("claude-sonnet-5-5"), "anthropic/claude-sonnet-5-5");
-  assert.equal(canonicalizeModelId("claude-opus-5-5"), "anthropic/claude-opus-5-5");
+  assert.equal(canonicalizeModelId("claude-opus-5-6"), "anthropic/claude-opus-5-6");
   assert.equal(canonicalizeModelId("gpt-6.2-sol"), "openai/gpt-6.2-sol");
   assert.equal(canonicalizeModelId("gemini-4-carbon-high"), "google/gemini-4-carbon-high");
-  assert.equal(canonicalizeModelId("claude/claude-opus-5-5"), "anthropic/claude-opus-5-5");
+  assert.equal(canonicalizeModelId("claude/claude-opus-5-6"), "anthropic/claude-opus-5-6");
   assert.equal(canonicalizeModelId("codex/gpt-6.1-sol"), "openai/gpt-6.1-sol");
   assert.equal(canonicalizeModelId("antigravity/gemini-4-carbon-high"), "google/gemini-4-carbon-high");
   assert.equal(canonicalizeModelId("moonshotai/kimi-k3.1-pro"), "moonshotai/kimi-k3.1-pro");
@@ -88,7 +88,7 @@ test("refreshWordOfModelCache parses SSE and JSON MCP responses, enforces report
         results: [
           {
             benchmark: "terminal-bench",
-            model: "anthropic/claude-opus-5-5",
+            model: "anthropic/claude-opus-5-6",
             harness: "claude-code",
             effort: "max",
             score: 68.5,
@@ -131,7 +131,7 @@ test("refreshWordOfModelCache parses SSE and JSON MCP responses, enforces report
     if (name === "get_model_reviews") {
       // CRITICAL: every review call MUST specify reporters: "invited"
       assert.equal(args.reporters, "invited");
-      const isOpus = args.model === "anthropic/claude-opus-5-5";
+      const isOpus = args.model === "anthropic/claude-opus-5-6";
       const reviewPayload = {
         contract: 2,
         catalog_version: "2026-12-07.1",
@@ -184,7 +184,7 @@ test("refreshWordOfModelCache parses SSE and JSON MCP responses, enforces report
   const snapshot = await refreshWordOfModelCache({
     dataDir,
     fetchImpl: mockFetch,
-    models: ["claude-opus-5-5", "claude-sonnet-5-5"],
+    models: ["claude-opus-5-6", "claude-sonnet-5-5"],
     harnesses: ["claude-code"],
     forceRefresh: true,
     now
@@ -194,7 +194,7 @@ test("refreshWordOfModelCache parses SSE and JSON MCP responses, enforces report
   assert.equal(snapshot.fetchedAt, now);
   assert.equal(snapshot.catalogVersion, "2026-12-07.1");
 
-  const opus = snapshot.models["anthropic/claude-opus-5-5"];
+  const opus = snapshot.models["anthropic/claude-opus-5-6"];
   assert.ok(opus);
   assert.equal(opus.benchmarks.length, 1);
   assert.equal(opus.benchmarks[0].score, 68.5);
@@ -230,7 +230,7 @@ test("refreshWordOfModelCache parses SSE and JSON MCP responses, enforces report
   clearWordOfModelCache();
   const reloaded = getCachedWordOfModelSnapshot(dataDir);
   assert.ok(reloaded);
-  assert.equal(reloaded.models["anthropic/claude-opus-5-5"].benchmarks[0].score, 68.5);
+  assert.equal(reloaded.models["anthropic/claude-opus-5-6"].benchmarks[0].score, 68.5);
 
   // Fail-open on network error / timeout: never throws, keeps existing cached snapshot
   const failingFetch = async (_url, init) => {
@@ -265,7 +265,7 @@ test("rankCandidatesWithWordOfModel and resolveSmartModelForTask score accuratel
     source: WORD_OF_MODEL_MCP_URL,
     fetchedAt: Date.now(),
     models: {
-      "anthropic/claude-opus-5-5": {
+      "anthropic/claude-opus-5-6": {
         benchmarks: [{ benchmark: "terminal-bench", score: 62, harness: "claude-code", resultDate: "2026-11-10" }],
         reviewsByTask: {
           all: { reviews: 10, reporters: 5, invitedGroups: 3, overall: 3.9, behaviors: {}, traitRates: {} }
@@ -328,7 +328,7 @@ test("rankCandidatesWithWordOfModel and resolveSmartModelForTask score accuratel
 
   // 1. Complex task picks higher-scoring verified model exceeding minMargin
   const complexRanking = rankCandidatesWithWordOfModel({
-    candidates: ["claude-opus-5-5", "claude-fable-5-2"],
+    candidates: ["claude-opus-5-6", "claude-fable-5-2"],
     provider: "claude",
     taskType: "refactor",
     harness: "claude-code",
@@ -343,7 +343,7 @@ test("rankCandidatesWithWordOfModel and resolveSmartModelForTask score accuratel
       provider: "claude",
       prompt: "Root-cause architecture refactor of scheduler",
       preferences: smartPrefs,
-      availableModels: ["claude-opus-5-5", "claude-fable-5-2", "claude-sonnet-5-5"],
+      availableModels: ["claude-opus-5-6", "claude-fable-5-2", "claude-sonnet-5-5"],
       wordOfModelSnapshot: snapshot
     }),
     "claude-fable-5-2"
@@ -364,13 +364,15 @@ test("rankCandidatesWithWordOfModel and resolveSmartModelForTask score accuratel
     "gpt-6.1-sol"
   );
 
+  // A custom Sonnet baseline retains the routine cost guardrail.
+  const routinePrefs = { ...smartPrefs, defaultModels: { ...smartPrefs.defaultModels, claude: "claude-sonnet-5-5" } };
   // 3. Routine guardrail: clean routine model does NOT jump to flagship Opus
   assert.equal(
     resolveSmartModelForTask({
       provider: "claude",
       prompt: "Fix typo in button label",
-      preferences: smartPrefs,
-      availableModels: ["claude-sonnet-5-5", "claude-opus-5-5"],
+      preferences: routinePrefs,
+      availableModels: ["claude-sonnet-5-5", "claude-opus-5-6"],
       wordOfModelSnapshot: snapshot
     }),
     "claude-sonnet-5-5"
@@ -381,8 +383,8 @@ test("rankCandidatesWithWordOfModel and resolveSmartModelForTask score accuratel
     resolveSmartModelForTask({
       provider: "claude",
       prompt: "Fix typo in button label",
-      preferences: smartPrefs,
-      availableModels: ["claude-sonnet-5-5", "claude-sonnet-5-6", "claude-opus-5-5"],
+      preferences: routinePrefs,
+      availableModels: ["claude-sonnet-5-5", "claude-sonnet-5-6", "claude-opus-5-6"],
       wordOfModelSnapshot: snapshot
     }),
     "claude-sonnet-5-6"
@@ -399,7 +401,7 @@ test("rankCandidatesWithWordOfModel and resolveSmartModelForTask score accuratel
           all: { reviews: 10, reporters: 4, invitedGroups: 2, overall: 3.5, behaviors: {}, traitRates: { false_done_claim: 0.35 } }
         }
       },
-      "anthropic/claude-opus-5-5": {
+      "anthropic/claude-opus-5-6": {
         benchmarks: [{ benchmark: "terminal-bench", score: 66, harness: "claude-code", resultDate: "2026-11-10" }],
         reviewsByTask: {
           all: { reviews: 10, reporters: 4, invitedGroups: 2, overall: 4.5, behaviors: {}, traitRates: { false_done_claim: 0.0 } }
@@ -411,11 +413,11 @@ test("rankCandidatesWithWordOfModel and resolveSmartModelForTask score accuratel
     resolveSmartModelForTask({
       provider: "claude",
       prompt: "Fix typo in button label",
-      preferences: smartPrefs,
-      availableModels: ["claude-sonnet-5-5", "claude-opus-5-5"],
+      preferences: routinePrefs,
+      availableModels: ["claude-sonnet-5-5", "claude-opus-5-6"],
       wordOfModelSnapshot: regressedRoutineSnapshot
     }),
-    "claude-opus-5-5"
+    "claude-opus-5-6"
   );
 
   // 6. Low-sample reviews (reviews < 3 or invitedGroups < 2) are strictly ignored
@@ -424,24 +426,24 @@ test("rankCandidatesWithWordOfModel and resolveSmartModelForTask score accuratel
   assert.equal(lowSampleScore.score, null);
   assert.equal(lowSampleScore.reviewOverall, null);
   const lowSampleRank = rankCandidatesWithWordOfModel({
-    candidates: ["claude-opus-5-5", "claude-low-sample"],
+    candidates: ["claude-opus-5-6", "claude-low-sample"],
     provider: "claude",
     snapshot
   });
-  assert.equal(lowSampleRank.best, "claude-opus-5-5");
+  assert.equal(lowSampleRank.best, "claude-opus-5-6");
   assert.equal(lowSampleRank.usedEvidence, false);
 
   // 7. Explicit model selection ALWAYS wins
   assert.equal(
     resolveSmartModelForTask({
       provider: "claude",
-      explicitModel: "claude-opus-5-5",
+      explicitModel: "claude-opus-5-6",
       prompt: "Root-cause architecture refactor",
       preferences: smartPrefs,
-      availableModels: ["claude-opus-5-5", "claude-fable-5-2"],
+      availableModels: ["claude-opus-5-6", "claude-fable-5-2"],
       wordOfModelSnapshot: snapshot
     }),
-    "claude-opus-5-5"
+    "claude-opus-5-6"
   );
 
   // 8. Preferences & OPENAGI_WORD_OF_MODEL=0 disable Word of Model routing
@@ -459,10 +461,10 @@ test("rankCandidatesWithWordOfModel and resolveSmartModelForTask score accuratel
       provider: "claude",
       prompt: "Root-cause architecture refactor",
       preferences: disabledWomPrefs,
-      availableModels: ["claude-opus-5-5", "claude-fable-5-2"],
+      availableModels: ["claude-opus-5-6", "claude-fable-5-2"],
       wordOfModelSnapshot: snapshot
     }),
-    "claude-opus-5-5"
+    "claude-opus-5-6"
   );
 });
 
@@ -479,7 +481,7 @@ test("resolvePaseoAgentConfig and FleetSupervisor.maybeRefreshWordOfModel wire W
     version: 1,
     fetchedAt: Date.now(),
     models: {
-      "anthropic/claude-opus-5-5": {
+      "anthropic/claude-opus-5-6": {
         benchmarks: [{ benchmark: "terminal-bench", score: 62, harness: "claude-code", resultDate: "2026-11-10" }],
         reviewsByTask: { all: { reviews: 8, reporters: 4, invitedGroups: 2, overall: 3.9, behaviors: {}, traitRates: {} } }
       },
@@ -498,7 +500,7 @@ test("resolvePaseoAgentConfig and FleetSupervisor.maybeRefreshWordOfModel wire W
             status: "ready",
             modes: [{ id: "bypassPermissions" }],
             models: [
-              { id: "claude-opus-5-5", label: "Opus 5.5", thinkingOptions: [{ id: "high" }, { id: "xhigh" }] },
+              { id: "claude-opus-5-6", label: "Opus 5.6", thinkingOptions: [{ id: "high" }, { id: "xhigh" }] },
               { id: "claude-fable-5-2", label: "Fable 5.2", thinkingOptions: [{ id: "high" }, { id: "xhigh" }] },
               { id: "claude-sonnet-5-5", label: "Sonnet 5.5", thinkingOptions: [{ id: "medium" }, { id: "high" }] }
             ]
@@ -539,7 +541,7 @@ test("resolvePaseoAgentConfig and FleetSupervisor.maybeRefreshWordOfModel wire W
               id: req.id,
               result: {
                 structuredContent: req.params.name === "get_benchmark_results"
-                  ? { catalog_version: "2026-12-07.1", results: [{ benchmark: "terminal-bench", model: "anthropic/claude-opus-5-5", harness: "claude-code", score: 67.5, result_date: "2026-11-12" }] }
+                  ? { catalog_version: "2026-12-07.1", results: [{ benchmark: "terminal-bench", model: "anthropic/claude-opus-5-6", harness: "claude-code", score: 67.5, result_date: "2026-11-12" }] }
                   : { summary: { reviews: 5, reporters: 3, invited_groups: 2, overall: 4.5, behaviors: {}, trait_rates: {} } }
               }
             });
@@ -557,5 +559,5 @@ test("resolvePaseoAgentConfig and FleetSupervisor.maybeRefreshWordOfModel wire W
   assert.equal(supLive.maybeRefreshWordOfModel(t0 + 60_000), false);
   // Persisted snapshot is readable synchronously
   const persisted = getCachedWordOfModelSnapshot(dataDir);
-  assert.equal(persisted?.models?.["anthropic/claude-opus-5-5"]?.benchmarks?.[0]?.score, 67.5);
+  assert.equal(persisted?.models?.["anthropic/claude-opus-5-6"]?.benchmarks?.[0]?.score, 67.5);
 });

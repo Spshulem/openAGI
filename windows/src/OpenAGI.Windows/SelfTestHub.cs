@@ -80,7 +80,7 @@ internal sealed class SelfTestHub : HttpMessageHandler
             ("GET", "/fleet/api/hierarchy") => ("""{"projects":[{"name":"openAGI","pinned":true,"themes":[]}]}""", "application/json"),
             ("GET", "/settings/models") => ("""{"preference":"openai","active":{"provider":"openai","model":"gpt-6.2-sol"}}""", "application/json"),
             ("GET", var p) when p.StartsWith("/fleet/api/threads/", StringComparison.Ordinal) && p.EndsWith("/settings", StringComparison.Ordinal) =>
-                ("""{"settings":{"targetFingerprint":"fp","current":{"model":"gpt-6.2-sol","reasoningEffort":"medium"},"supported":{"model":[{"id":"gpt-6.2-sol"},{"id":"claude-opus-5-5"}],"reasoningEffort":[{"id":"low"},{"id":"medium"},{"id":"high"}]}}}""", "application/json"),
+                ("""{"settings":{"targetFingerprint":"fp","current":{"model":"gpt-6.2-sol","reasoningEffort":"medium"},"supported":{"model":[{"id":"gpt-6.2-sol"},{"id":"claude-opus-5-6"}],"reasoningEffort":[{"id":"low"},{"id":"medium"},{"id":"high"}]}}}""", "application/json"),
             ("GET", var p) when p.StartsWith("/fleet/api/threads/", StringComparison.Ordinal) => ("""
                 {"thread":{"key":"paseo:local.win","conversation":{"messages":[
                   {"id":"a1","role":"user","text":"Scaffold the WinUI 3 client."},

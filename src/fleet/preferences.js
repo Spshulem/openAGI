@@ -14,6 +14,7 @@ import {
   PASEO_FAILOVER_OWNERS,
   defaultPriorityModels,
   defaultProviderPriority,
+  migrateClaudeDefault,
   normalizeProviderPriority,
   promoteProvider
 } from "./provider-priority.js";
@@ -29,7 +30,7 @@ export const PASEO_EFFORT_LEVELS = Object.freeze(["low", "medium", "high", "xhig
 // the default model per provider (see provider-priority.js).
 export const DEFAULT_PASEO_MODELS = Object.freeze(defaultPriorityModels());
 export const ROUTINE_PASEO_MODELS = Object.freeze({
-  claude: "claude-sonnet-5-5",
+  claude: DEFAULT_PASEO_MODELS.claude,
   codex: "gpt-6.3-astra",
   antigravity: "gemini-4-neon"
 });
@@ -478,9 +479,9 @@ export function normalizePreferences(raw) {
   if (isObject(raw.defaultModels)) {
     for (const key of Object.keys(DEFAULT_PASEO_MODELS)) {
       const val = typeof raw.defaultModels[key] === "string" ? raw.defaultModels[key].trim() : "";
-      // Never retain deprecated 4.7 as a saved Claude default when 5.5 is the standard.
+      // Never retain deprecated 4.7 as a saved Claude default when 5.6 is the standard.
       if (val && !(key === "claude" && /4[-.]7/.test(val))) {
-        defaultModels[key] = clampText(val, 120);
+        defaultModels[key] = clampText(key === "claude" ? migrateClaudeDefault(val) : val, 120);
       }
     }
   }

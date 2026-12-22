@@ -116,13 +116,13 @@ function makeNativeHarness() {
 
 test("preferences.js exports ROUTINE_PASEO_MODELS and validates smartModelRouting & maxNudgesPerThreadPerDay", () => {
   assert.deepEqual(ROUTINE_PASEO_MODELS, {
-    claude: "claude-sonnet-5-5",
+    claude: "claude-opus-5-6",
     codex: "gpt-6.3-astra",
     antigravity: "gemini-4-neon"
   });
   assert.equal(Object.isFrozen(ROUTINE_PASEO_MODELS), true);
   assert.deepEqual(DEFAULT_PASEO_MODELS, {
-    claude: "claude-opus-5-5",
+    claude: "claude-opus-5-6",
     codex: "gpt-6.3-astra",
     antigravity: "gemini-4-neon"
   });
@@ -175,7 +175,7 @@ test("resolveSmartModelForTask, resolveEffectiveSessionEffort, resolvePaseoAgent
   // Direct resolveSmartModelForTask
   assert.equal(
     resolveSmartModelForTask({ provider: "claude", prompt: "Fix button padding in CSS", preferences: smartPrefs }),
-    "claude-sonnet-5-5"
+    "claude-opus-5-6"
   );
   assert.equal(
     resolveSmartModelForTask({ provider: "codex", prompt: "Update README badge link", preferences: smartPrefs }),
@@ -187,7 +187,7 @@ test("resolveSmartModelForTask, resolveEffectiveSessionEffort, resolvePaseoAgent
   );
   assert.equal(
     resolveSmartModelForTask({ provider: "claude", prompt: "Root-cause architecture refactor of auth", preferences: smartPrefs }),
-    "claude-opus-5-5"
+    "claude-opus-5-6"
   );
   assert.equal(
     resolveSmartModelForTask({ provider: "codex", prompt: "Deep dive race condition investigation", preferences: smartPrefs }),
@@ -197,16 +197,16 @@ test("resolveSmartModelForTask, resolveEffectiveSessionEffort, resolvePaseoAgent
   assert.equal(
     resolveSmartModelForTask({
       provider: "claude",
-      explicitModel: "claude-opus-5-5",
+      explicitModel: "claude-opus-5-6",
       prompt: "Fix typo",
       preferences: smartPrefs
     }),
-    "claude-opus-5-5"
+    "claude-opus-5-6"
   );
   // Disabled smartModelRouting returns flagship model
   assert.equal(
     resolveSmartModelForTask({ provider: "claude", prompt: "Fix typo", preferences: disabledPrefs }),
-    "claude-opus-5-5"
+    "claude-opus-5-6"
   );
   assert.equal(
     resolveSmartModelForTask({ provider: "codex", prompt: "Fix typo", preferences: disabledPrefs }),
@@ -229,7 +229,7 @@ test("resolveSmartModelForTask, resolveEffectiveSessionEffort, resolvePaseoAgent
             status: "ready",
             modes: [{ id: "bypassPermissions" }],
             models: [
-              { id: "claude-opus-5-5", label: "Opus 5.5", thinkingOptions: [{ id: "medium" }, { id: "high" }, { id: "xhigh" }] },
+              { id: "claude-opus-5-6", label: "Opus 5.6", thinkingOptions: [{ id: "medium" }, { id: "high" }, { id: "xhigh" }] },
               { id: "claude-sonnet-5-5", label: "Sonnet 5.5", thinkingOptions: [{ id: "medium" }, { id: "high" }, { id: "xhigh" }] }
             ]
           },
@@ -254,7 +254,7 @@ test("resolveSmartModelForTask, resolveEffectiveSessionEffort, resolvePaseoAgent
     prompt: "Update footer copyright year",
     preferences: smartPrefs
   });
-  assert.equal(paseoRoutineClaude.model, "claude-sonnet-5-5");
+  assert.equal(paseoRoutineClaude.model, "claude-opus-5-6");
   assert.equal(paseoRoutineClaude.thinkingOptionId, "medium");
 
   const paseoRoutineCodex = await resolvePaseoAgentConfig(mockPaseoApi, "/home/dev/openAGI", {
@@ -270,15 +270,15 @@ test("resolveSmartModelForTask, resolveEffectiveSessionEffort, resolvePaseoAgent
     prompt: "Root-cause architecture refactor of fleet coordinator",
     preferences: smartPrefs
   });
-  assert.equal(paseoComplexClaude.model, "claude-opus-5-5");
+  assert.equal(paseoComplexClaude.model, "claude-opus-5-6");
   assert.equal(paseoComplexClaude.thinkingOptionId, "xhigh");
 
   const paseoExplicitOverride = await resolvePaseoAgentConfig(mockPaseoApi, "/home/dev/openAGI", {
-    model: "claude-opus-5-5",
+    model: "claude-opus-5-6",
     prompt: "Fix typo",
     preferences: smartPrefs
   });
-  assert.equal(paseoExplicitOverride.model, "claude-opus-5-5");
+  assert.equal(paseoExplicitOverride.model, "claude-opus-5-6");
 
   // Discovery-down fallback also honors smartModelRouting
   const failedApi = {
@@ -306,7 +306,7 @@ test("resolveSmartModelForTask, resolveEffectiveSessionEffort, resolvePaseoAgent
     prompt: "Change Save button label to Apply",
     forceNew: true
   });
-  assert.equal(nativeRoutineClaude.model, "claude-sonnet-5-5");
+  assert.equal(nativeRoutineClaude.model, "claude-opus-5-6");
   assert.equal(nativeRoutineClaude.effort, "medium");
 
   const nativeRoutineCodex = await startNativeCodingSession(h.supervisor, {
@@ -326,18 +326,18 @@ test("resolveSmartModelForTask, resolveEffectiveSessionEffort, resolvePaseoAgent
     prompt: "Root-cause architecture refactor of token refresh deadlock",
     forceNew: true
   });
-  assert.equal(nativeComplexClaude.model, "claude-opus-5-5");
+  assert.equal(nativeComplexClaude.model, "claude-opus-5-6");
   assert.equal(nativeComplexClaude.effort, "xhigh");
 
   const nativeExplicitModel = await startNativeCodingSession(h.supervisor, {
     cwd: h.repoDir,
     provider: "claude",
-    model: "claude-opus-5-5",
+    model: "claude-opus-5-6",
     title: "Explicit flagship tweak",
     prompt: "Fix typo in README",
     forceNew: true
   });
-  assert.equal(nativeExplicitModel.model, "claude-opus-5-5");
+  assert.equal(nativeExplicitModel.model, "claude-opus-5-6");
 
   await h.supervisor.updatePreferences({ smartModelRouting: false }, { by: "owner" });
   const nativeSmartOff = await startNativeCodingSession(h.supervisor, {
@@ -347,7 +347,7 @@ test("resolveSmartModelForTask, resolveEffectiveSessionEffort, resolvePaseoAgent
     prompt: "Fix typo in README",
     forceNew: true
   });
-  assert.equal(nativeSmartOff.model, "claude-opus-5-5");
+  assert.equal(nativeSmartOff.model, "claude-opus-5-6");
   assert.equal(nativeSmartOff.effort, "high");
 });
 

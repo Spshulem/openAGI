@@ -450,6 +450,7 @@ test("load-balancer health does not wait for slow top-consumer attribution", asy
     env: { PATH: "" },
     homeDir,
     fetchImpl: async () => ({ ok: true, status: 200, json: async () => ({ data: [{ id: "gpt-6.3-astra" }] }) }),
+    listProcesses: async () => [], // Exclude host-wide ps latency from the attribution budget.
     topConsumersBudgetMs: 5,
     topConsumersLoader: async () => {
       await new Promise((resolve) => setTimeout(resolve, 100));
