@@ -151,3 +151,87 @@ test("a newly blocked session cannot be archived by a stale completion button", 
   assert.equal(outcome.status, "blocked");
   assert.equal(sup.store.question(q.id).status, "open");
 });
+
+test("Kudos #12588 outcome strips chopped fragments, ignores stale gate reason, and offers concrete AWS/Mac actions", () => {
+  const kudosKey = "paseo:srv_YPz-2GSDPtzJ.07148c71-23db-42c4-8b8a-03e7a596bbbc";
+  const kudosPr = "buildbetter-app/buildbetter#12588";
+  const chopped = "…in as Mélanie without production access. Each sign-in code only lasts a few minutes, so I won't generate a fourth until you're at your Mac. When you are, tell me and I'll load a fresh code into the AWS tab for you to approve as `sshulem`.";
+  const card = buildSupervisorCard({
+    dedupeKey: "completed:" + kudosKey,
+    kind: "owner-step",
+    threadKey: kudosKey,
+    prRef: kudosPr,
+    title: "Kudos integration questions & call reply",
+    body: chopped,
+    options: ["Answer question"],
+    meta: { ownerBlocker: "true" },
+    status: "open",
+    id: "fq_kudos_outcome"
+  }, {
+    threadsByKey: new Map([[kudosKey, {
+      key: kudosKey,
+      title: "Kudos integration questions & call reply",
+      agentStatus: "waiting",
+      kind: "paseo",
+      lastAgentText: chopped,
+      lastAgentAt: new Date(now - 60_000).toISOString(),
+      meta: { requiresAttention: true, attentionReason: "finished" }
+    }]]),
+    prsByRef: new Map([[kudosPr, { ref: kudosPr, state: "OPEN", ci: { state: "SUCCESS" } }]])
+  });
+  assert.equal(card.kind, "blocker");
+  assert.doesNotMatch(card.summary, /^\.\.\.in as|^…in as/i);
+  assert.doesNotMatch(card.summary, /load a\.{3}$|load a…$/i);
+  assert.doesNotMatch(card.decisionFact, /BuildBot3 full run missing/i);
+  assert.doesNotMatch(card.recommendation, /Reply to the session with your decision\./i);
+  assert.deepEqual(card.options, ["I'm at my Mac — send fresh code", "Wait until later"]);
+});
+
+test("open real agent-ask suppresses duplicate owner-step emission and resolves stale owner-step", async t => {
+  const { sup } = fixture(t);
+  const kudosKey = "paseo:srv.kudos";
+  const staleOutcome = sup.store.upsertQuestion({
+    dedupeKey: "completed:" + kudosKey,
+    kind: "owner-step",
+    threadKey: kudosKey,
+    title: "Kudos integration questions & call reply",
+    body: "Each sign-in code expired."
+  });
+  const thread = {
+    ...session,
+    key: kudosKey,
+    title: "Kudos integration questions & call reply",
+    agentStatus: "waiting",
+    lastAgentText: "Each sign-in code expired; tell me when you're at your Mac so I can load a fresh AWS code."
+  };
+  const activeAsk = sup.store.upsertQuestion({
+    dedupeKey: "ask:" + kudosKey + ":latest",
+    kind: "agent-ask",
+    threadKey: kudosKey,
+    title: "Kudos AWS sign-in?",
+    body: "Tell me when you're at your Mac.",
+    options: ["At my Mac", "Wait"]
+  });
+  const items = [{ thread, classified: { state: "needs-human", reason: "agent asked" } }];
+  const byKey = new Map([[kudosKey, thread]]);
+  sup.lastThreads = byKey;
+  await sup.act([], { items, byKey, mode: "observe", config: sup.config, started: now, skipReview: true });
+  assert.equal(sup.store.openQuestions().filter((q) => q.threadKey === kudosKey && q.kind === "owner-step" && q.id !== staleOutcome.id).length, 0);
+  // Upserting the real decision via act() also keeps no duplicate owner-step.
+  await sup.act([{
+    threadKey: kudosKey,
+    action: "ask-user",
+    playbook: null,
+    question: {
+      kind: "agent-ask",
+      dedupeKey: "ask:" + kudosKey + ":fresh",
+      threadKey: kudosKey,
+      title: "Kudos AWS sign-in?",
+      body: "Tell me when you're at your Mac.",
+      options: ["At my Mac", "Wait"],
+      agentAskedAt: new Date(now).toISOString()
+    }
+  }], { items: [], byKey, mode: "observe", config: sup.config, started: now, skipReview: true });
+  assert.equal(sup.store.question(staleOutcome.id).status, "resolved");
+  assert.ok(activeAsk.id);
+});

@@ -3501,6 +3501,8 @@ function evaluateWorkflowCompletion(
         localOnlyScope,
         reportOnlyScope,
         prMerged: pr?.state === "MERGED",
+        prState: pr?.state ?? null,
+        latestText: effectiveText,
         reason: passiveContinuousIteration.reason || "passive flat-metrics report without an iteration artifact"
       }),
       goalIncomplete: true
@@ -4510,6 +4512,8 @@ function evaluateWorkflowCompletion(
       localOnlyScope,
       reportOnlyScope,
       prMerged: pr?.state === "MERGED",
+      prState: pr?.state ?? null,
+      latestText: effectiveText,
       reason: `${permittedOpenMilestones.length} in-scope milestone(s) still open (${permittedOpenMilestones.slice(0, 2).map((m) => m.label).join(", ")})`
     });
   }
@@ -4717,6 +4721,8 @@ function evaluateWorkflowCompletion(
       maxContinuations,
       localOnlyScope,
       prMerged: pr?.state === "MERGED",
+      prState: pr?.state ?? null,
+      latestText: effectiveText,
       reason: "completed an intermediate sub-step without verifying overall goal completion"
     });
   }
@@ -4809,6 +4815,8 @@ function evaluateWorkflowCompletion(
         localOnlyScope,
         reportOnlyScope,
         prMerged: pr?.state === "MERGED",
+        prState: pr?.state ?? null,
+        latestText: effectiveText,
         reason: `unfinished work reported in latest status: ${cleanLine(nonGlobalSentences[0], 140)}`
       });
     }
@@ -4823,7 +4831,9 @@ function evaluateWorkflowCompletion(
   };
 }
 
-function makeContinuationOrEscalate(contract, { currentStage, nextStage, openMilestones, extraCheckTexts = [], maxContinuations, reason, localOnlyScope = false, reportOnlyScope = false, prMerged = false }) {
+const CONDITIONAL_FUTURE_DEPLOY_RE = /\b(?:comes?\s+after|once\s+(?:[\w\s]{0,40}\s+)?(?:approves?|approved|merged|deployed)|after\s+(?:[\w\s]{0,40}\s+)?(?:approves?|approved|merged|review)|when\s+(?:[\w\s]{0,40}\s+)?(?:approves?|approved|merged))\b/i;
+
+function makeContinuationOrEscalate(contract, { currentStage, nextStage, openMilestones, extraCheckTexts = [], maxContinuations, reason, localOnlyScope = false, reportOnlyScope = false, prMerged = false, prState = null, latestText = "" }) {
   if (reportOnlyScope) {
     return {
       verdict: "waiting",
@@ -4833,6 +4843,7 @@ function makeContinuationOrEscalate(contract, { currentStage, nextStage, openMil
       reason: `${nextStage} held under owner's read-only / report-only scope`
     };
   }
+  const deferDeployForOpenPr = prState === "OPEN" && !ASKS_OR_AWAITS_DEPLOY_RE.test(String(latestText ?? ""));
   // Evaluate ALL Hard Red Lines against the proposed stage/action and every open
   // milestone (NOT the overall goal title, which may legitimately name a later
   // owner-gated step like "Deploy to prod and QA" while the proposed step is QA).
@@ -4883,11 +4894,13 @@ function makeContinuationOrEscalate(contract, { currentStage, nextStage, openMil
         blockingRedLine = { blocked: true, id: "prod_deploy_or_release", label: "Public store submission requires owner sign-off" };
         break;
       }
-      if ((flags?.prodDeploy || hasAnyAffirmativeMilestoneMatch(msText, PROD_DEPLOY_MILESTONE_RE, WORKFLOW_PROHIBITED_PREFIX_RE)) && !contract.prodDeployAuthorized) {
+      const isDeferredDeployText = (deferDeployForOpenPr && !ASKS_OR_AWAITS_DEPLOY_RE.test(msText))
+        || (CONDITIONAL_FUTURE_DEPLOY_RE.test(msText) && !ASKS_OR_AWAITS_DEPLOY_RE.test(msText));
+      if (!isDeferredDeployText && (flags?.prodDeploy || hasAnyAffirmativeMilestoneMatch(msText, PROD_DEPLOY_MILESTONE_RE, WORKFLOW_PROHIBITED_PREFIX_RE)) && !contract.prodDeployAuthorized) {
         blockingRedLine = { blocked: true, id: "prod_deploy_or_release", label: "Production deployment requires explicit production approval" };
         break;
       }
-      if ((flags?.deploy || hasAnyAffirmativeMilestoneMatch(msText, DEPLOY_MILESTONE_RE, WORKFLOW_PROHIBITED_PREFIX_RE)) && !contract.deployAuthorized) {
+      if (!isDeferredDeployText && (flags?.deploy || hasAnyAffirmativeMilestoneMatch(msText, DEPLOY_MILESTONE_RE, WORKFLOW_PROHIBITED_PREFIX_RE)) && !contract.deployAuthorized) {
         blockingRedLine = { blocked: true, id: "deploy_approval", label: "Deployment requires owner approval" };
         break;
       }
@@ -4900,12 +4913,12 @@ function makeContinuationOrEscalate(contract, { currentStage, nextStage, openMil
           break;
         }
       }
-      if (!allowProdDeploy && flags?.redLineProd) {
+      if (!allowProdDeploy && flags?.redLineProd && !(isDeferredDeployText && flags.redLineProd.id === "prod_deploy_or_release")) {
         blockingRedLine = { blocked: true, ...flags.redLineProd };
         break;
       }
       const msCheck = findUnapprovedRedLine(msText, { allowProdDeploy });
-      if (msCheck && !(prMerged && msCheck.id === "pr_merge")) {
+      if (msCheck && !(prMerged && msCheck.id === "pr_merge") && !(isDeferredDeployText && (msCheck.id === "deploy_approval" || msCheck.id === "prod_deploy_or_release"))) {
         blockingRedLine = msCheck;
         break;
       }

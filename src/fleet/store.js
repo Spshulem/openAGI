@@ -1369,13 +1369,41 @@ export class FleetStore {
       // scanAskedAt: only a scan asking it sets this (a reopen does not).
       // Asking again does not push its expiry back (liveSinceMs).
       Object.assign(existing, { lastAskedAt: iso(now), scanAskedAt: iso(now) });
-      if (!existing.askContext && (!existing.agentAskedAt || existing.agentAskedAt === origin.agentAskedAt)) {
-        existing.askContext = origin.askContext;
-        existing.agentAskedAt ??= origin.agentAskedAt;
-      }
-      if (!existing.originalMessage && origin.originalMessage && existing.agentAskedAt === origin.agentAskedAt) {
-        existing.originalMessage = origin.originalMessage;
-        existing.originalMessageTruncated = origin.originalMessageTruncated;
+      const existingAgentMs = toMs(existing.agentAskedAt, null);
+      const originAgentMs = toMs(origin.agentAskedAt, null);
+      const askContentChanged = existing.title !== fields.title || existing.body !== fields.body;
+      const isGoalGateKey = String(key).startsWith("goal-gate:") || Boolean(fields.meta?.goalContractId);
+      const newerAgentTurn = Number.isFinite(originAgentMs)
+        && (!Number.isFinite(existingAgentMs) || originAgentMs > existingAgentMs)
+        && (askContentChanged || isGoalGateKey);
+      let refreshedTurn = false;
+      if (newerAgentTurn) {
+        existing.agentAskedAt = origin.agentAskedAt;
+        if (origin.askContext) existing.askContext = origin.askContext;
+        if (origin.originalMessage) {
+          existing.originalMessage = origin.originalMessage;
+          existing.originalMessageTruncated = origin.originalMessageTruncated;
+        } else {
+          delete existing.originalMessage;
+          delete existing.originalMessageTruncated;
+        }
+        // Clear stale review cache so the card reflects the newer agent turn immediately.
+        existing.reviewedAt = null;
+        existing.reviewFingerprint = null;
+        existing.reviewReason = null;
+        existing.reviewCategory = null;
+        existing.reviewStreak = 0;
+        existing.reviewBrief = cleanReviewBrief ?? null;
+        refreshedTurn = true;
+      } else {
+        if (!existing.askContext && (!existing.agentAskedAt || existing.agentAskedAt === origin.agentAskedAt)) {
+          existing.askContext = origin.askContext;
+          existing.agentAskedAt ??= origin.agentAskedAt;
+        }
+        if (!existing.originalMessage && origin.originalMessage && existing.agentAskedAt === origin.agentAskedAt) {
+          existing.originalMessage = origin.originalMessage;
+          existing.originalMessageTruncated = origin.originalMessageTruncated;
+        }
       }
       if (cleanContext) existing.contextSnapshot = mergeContext(existing.contextSnapshot, cleanContext, fields.prRef);
       // Asked again at a new head: the ask stands at that head.
@@ -1392,10 +1420,10 @@ export class FleetStore {
         };
       }
       const changed = Object.keys(fields).some((name) => JSON.stringify(existing[name]) !== JSON.stringify(fields[name]));
-      const needsBriefFill = Boolean(cleanReviewBrief && (!existing.reviewBrief ||
+      const needsBriefFill = Boolean(!refreshedTurn && cleanReviewBrief && (!existing.reviewBrief ||
         (kind === "work-blocker" && JSON.stringify(cleanReviewBrief) !== JSON.stringify(existing.reviewBrief))));
       if (kind === "work-blocker") fields.askContext = origin.askContext;
-      if (changed || needsBriefFill) {
+      if (changed || needsBriefFill || refreshedTurn) {
         Object.assign(existing, fields, ...(needsBriefFill ? [{ reviewBrief: cleanReviewBrief }] : []), { updatedAt: iso(now) });
         this._save();
       }

@@ -1046,3 +1046,47 @@ test("Later's time: 4 h by default, an ISO time or hours when given, never past 
   assert.equal(isQuestionSnoozed({ status: "open" }, T0), false);
   assert.equal(isQuestionSnoozed({ status: "open", snoozedUntil: "garbage" }, T0), false);
 });
+
+test("upsertQuestion refreshes askContext, originalMessage, and clears stale review cache on a strictly newer agent turn", (t) => {
+  const now = clock(Date.parse("2026-12-22T18:20:00.000Z"));
+  const store = new FleetStore({ dir: tempDir(t), now });
+  const key = "goal-gate:paseo:srv.kudos:execute_goal:abc";
+  const first = store.upsertQuestion({
+    dedupeKey: key,
+    kind: "agent-ask",
+    threadKey: "paseo:srv.kudos",
+    prRef: "buildbetter-app/buildbetter#12588",
+    title: "Kudos workspace: approve AWS sign-in?",
+    body: "Approve code HTLM-GKDJ?",
+    askContext: "Old turn: approve code HTLM-GKDJ now.",
+    originalMessage: "Old turn: approve code HTLM-GKDJ now.",
+    agentAskedAt: "2026-12-22T18:12:55.151Z",
+    reviewBrief: { context: "Old context", whatChanged: "Old change", decision: "Old decision" }
+  });
+  store.recordReview(first.id, {
+    fingerprint: "old-fp",
+    reason: "Still waiting on HTLM-GKDJ",
+    category: "live",
+    brief: { context: "Old context", whatChanged: "Old change", decision: "Old decision" }
+  });
+  now.advance(10 * 60_000);
+  const refreshed = store.upsertQuestion({
+    dedupeKey: key,
+    kind: "agent-ask",
+    threadKey: "paseo:srv.kudos",
+    prRef: "buildbetter-app/buildbetter#12588",
+    title: "Kudos workspace: generate fresh AWS code at Mac?",
+    body: "Third AWS code expired. Tell me when you're at your Mac.",
+    askContext: "Third AWS code expired. When you are at your Mac, tell me and I will load a fresh code.",
+    originalMessage: "PR #12588 passed checks. The third AWS code expired; tell me when you're at your Mac.",
+    agentAskedAt: "2026-12-22T18:22:10.150Z"
+  });
+  assert.equal(refreshed.id, first.id);
+  const stored = store.question(first.id);
+  assert.equal(stored.agentAskedAt, "2026-12-22T18:22:10.150Z");
+  assert.match(stored.askContext, /third AWS code expired/i);
+  assert.match(stored.originalMessage, /PR #12588 passed checks/i);
+  assert.equal(stored.reviewedAt, null);
+  assert.equal(stored.reviewFingerprint, null);
+  assert.equal(stored.reviewBrief, null);
+});

@@ -514,9 +514,51 @@ struct FleetThreadSummary: Equatable {
   }
 
   /// The end of a long message, where the agent's latest words are.
+  /// Snaps forward to a sentence or word boundary inside the leading window
+  /// so excerpts never start mid-word or mid-clause.
   static func tail(_ text: String, _ max: Int) -> String {
-    guard text.count > max else { return text }
-    return "\u{2026}" + String(text.suffix(max - 1))
+    guard max > 1, text.count > max else {
+      return text.count > max ? String(text.suffix(Swift.max(0, max))) : text
+    }
+    let sliceLen = max - 1
+    let startIdx = text.index(text.endIndex, offsetBy: -sliceLen)
+    let slice = String(text[startIdx...])
+    let alreadyClean: Bool = {
+      if startIdx > text.startIndex {
+        let prev = text[text.index(before: startIdx)]
+        if prev == "\n" { return true }
+        if text.distance(from: text.startIndex, to: startIdx) >= 2 {
+          let prevTwo = String(text[text.index(startIdx, offsetBy: -2)..<startIdx])
+          if prevTwo.range(of: #"[.!?]\s"#, options: .regularExpression) != nil,
+             let first = slice.first, first.isUppercase || first.isNumber {
+            return true
+          }
+        }
+      }
+      return false
+    }()
+    var body = slice
+    if !alreadyClean {
+      let sentScan = Int(Double(slice.count) * 0.55)
+      let wordScan = Int(Double(slice.count) * 0.35)
+      if sentScan > 0 {
+        let sentEnd = slice.index(slice.startIndex, offsetBy: sentScan)
+        let sentHead = String(slice[..<sentEnd])
+        if let sentRange = sentHead.range(of: #"[.!?]\s+(?=[A-Z0-9*"'`(])"#, options: .regularExpression) {
+          let trimmed = String(slice[sentRange.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
+          if !trimmed.isEmpty { body = trimmed }
+        } else if wordScan > 0,
+                  startIdx > text.startIndex,
+                  let prev = text[text.index(before: startIdx)] as Character?,
+                  let first = slice.first,
+                  !prev.isWhitespace, !first.isWhitespace,
+                  let wsRange = String(slice[..<slice.index(slice.startIndex, offsetBy: wordScan)]).range(of: #"\s+"#, options: .regularExpression) {
+          let trimmed = String(slice[wsRange.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
+          if !trimmed.isEmpty { body = trimmed }
+        }
+      }
+    }
+    return "\u{2026}" + body.trimmingCharacters(in: .whitespaces)
   }
 }
 

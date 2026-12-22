@@ -163,6 +163,11 @@ final class FleetThreadDetailTests: XCTestCase {
                    "Next: ask you. agent asked")
     XCTAssertNil(FleetThreadSummary.nextLine(FleetDecision(action: nil), now: now))
     XCTAssertEqual(FleetThreadSummary.tail("abcdef", 4), "\u{2026}def")
+    let kudos = "I'll merge once those are clean. Kudos workspace: I can't sign in as Mélanie without production access. Each sign-in code only lasts a few minutes."
+    let snapped = FleetThreadSummary.tail(kudos, 90)
+    XCTAssertTrue(snapped.hasPrefix("\u{2026}"))
+    XCTAssertTrue(snapped.hasPrefix("\u{2026}Each sign-in code") || snapped.hasPrefix("\u{2026}Kudos workspace"), "got: \(snapped)")
+    XCTAssertLessThanOrEqual(snapped.count, 90)
   }
 
   // MARK: - Push now and Mute

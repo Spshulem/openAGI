@@ -394,3 +394,33 @@ test("ownerInvoke allows explicit imperative Supervisor directives (look into / 
   assert.equal(r5.result?.status, "awaiting_owner_confirmation");
   assert.equal(executed, 3);
 });
+
+test("OPEN PR with future conditional deploy wording does not trigger deploy_approval goal-gate", () => {
+  const goalRes = evaluateGoalCompletion(
+    {
+      threadKey: "paseo:srv.kudos",
+      title: "Kudos integration questions & call reply",
+      goal: "Fix Zoom import error and check Kudos workspace",
+      workflowKind: "ship_and_qa",
+      requiresShipping: true,
+      requiresPr: true,
+      requiresDeploy: false,
+      deployAuthorized: false,
+      prRef: "buildbetter-app/buildbetter#12588"
+    },
+    {
+      lastAgentText: "The Zoom import fix is now PR #12588, with its required check passing. Oneleet's scan is still running. Turning it on for Kudos comes after Zoom approves and this fix is deployed and retested in staging.",
+      lastAgentAt: new Date(NOW - 60_000).toISOString()
+    },
+    {
+      pr: {
+        ref: "buildbetter-app/buildbetter#12588",
+        state: "OPEN",
+        ci: { state: "SUCCESS" }
+      },
+      now: NOW
+    }
+  );
+  assert.notEqual(goalRes.verdict, "blocked_on_owner");
+  assert.doesNotMatch(String(goalRes.blockedReason ?? ""), /Deployment requires owner approval/i);
+});

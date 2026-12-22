@@ -9,6 +9,40 @@ export const DEVICE_MESSAGE = "I completed the device step. Check the device con
 const receipt = /^(?:(?:everything|task|session|work|sweep|turn|all)\s+)?(?:done|finished|complete[d]?|got it|ok|success)(?: successfully| cleanly)?[.!;,\s]*(?:(?:no (?:further )?action|nothing)(?: is)? (?:needed|required|waits on you)[.!\s]*)?$/i;
 const sweep = /\bsweep\s+g\d+\b/i;
 const waiting = /^(?:blocked|waiting|needs-human|infra-blocked|stalled|local-verify|stopped)(?:[-_ ]|$)/i;
+const PR_GATE_REASON_RE = /\b(?:full run|ci red|ci running|merge conflicts?|branch behind|review required|verification[- ]certificate|missing check|no ci on head)\b/i;
+const SIGN_IN_CODE_WAIT_RE = /\b(?:aws|sso|sign[- ]?in\s+code|fresh\s+code|at\s+your\s+mac|approve\s+as|load\s+a\s+fresh\s+code|generate\s+a\s+(?:new|fresh|fourth|\w+)\s+(?:code|sign[- ]?in))\b/i;
+
+function stripLeadingFragment(raw) {
+  const s = String(raw ?? "").trim();
+  if (!/^(?:\u2026|\.{3})/.test(s)) return s;
+  const body = s.replace(/^(?:\u2026|\.{3})\s*/, "");
+  // If the leading fragment starts mid-word or lowercase, advance to the next
+  // sentence or paragraph boundary when one exists.
+  const para = body.indexOf("\n\n");
+  if (para >= 0 && para + 2 < body.length) return body.slice(para + 2).trim();
+  const sent = /[.!?]\s+(?=[A-Z0-9*"'`(])/.exec(body);
+  if (sent && sent.index + sent[0].length < body.length) {
+    return body.slice(sent.index + sent[0].length).trim();
+  }
+  return body.trim();
+}
+
+function clampSentences(raw, max) {
+  const cleaned = String(raw ?? "").replace(/\s+/g, " ").trim();
+  if (!cleaned || !max || cleaned.length <= max) return cleaned;
+  const slice = cleaned.slice(0, max - 1);
+  const minSentencePos = Math.floor(max * 0.4);
+  let bestEnd = -1;
+  const endRe = /[.!?](?=\s|$)/g;
+  let m;
+  while ((m = endRe.exec(slice)) !== null) {
+    if (m.index + 1 >= minSentencePos) bestEnd = m.index + 1;
+  }
+  if (bestEnd > 0) return slice.slice(0, bestEnd).trim();
+  const lastSpace = slice.lastIndexOf(" ");
+  const cut = lastSpace >= Math.floor(max * 0.5) ? slice.slice(0, lastSpace) : slice;
+  return `${cut.replace(/[,;:\-–—\s]+$/, "")}…`;
+}
 
 export function latestTurn(source) {
   const newerPreview = Date.parse(source?.lastAgentFullAt) < Date.parse(source?.lastAgentAt);
@@ -41,8 +75,9 @@ export function sessionOutcome(question, { thread, row, pr, goal, classified, ve
   const title = String(source?.title || question.contextSnapshot?.threadTitle || question.title || "")
     .replace(/^finished:\s*|:?\s+finished[.!]?$/gi, "").trim();
   const headline = clampText(redactSecrets(goal?.goal || title || "Session update"), 140);
-  const text = redactSecrets(String(latestTurn(source) || latestTurn(row) || question.originalMessage || question.body || ""))
+  const rawText = redactSecrets(String(latestTurn(source) || latestTurn(row) || question.originalMessage || question.body || ""))
     .replace(/<oai-mem-citation>[\s\S]*?<\/oai-mem-citation>/gi, "").replace(/\*\*/g, "").trim();
+  const text = stripLeadingFragment(rawText);
   const states = [classified?.state, thread?.agentStatus, thread?.state, row?.agentStatus, row?.state, goal?.state];
   if (states.includes("running") || Date.parse(source?.lastUserAt) > Date.parse(source?.lastAgentAt)) return null;
 
@@ -57,17 +92,32 @@ export function sessionOutcome(question, { thread, row, pr, goal, classified, ve
   const ref = parsePrRef(candidate) ? candidate : null;
   const verdict = prVerdict(pr);
   const detail = lines.filter(line => !receipt.test(line) && !/^\s*(?:sweep g\d+.*finished|no action needed)[.!]*$/i.test(line));
-  const blocker = detail.findLast(line => /\b(?:blocked|waiting|missing|not (?:in|listed|visible)|cannot|unable)\b/i.test(line));
-  const result = clampText(detail.filter(line => line !== ask && !deviceStep(line)).join(" "), 180);
+  const blocker = detail.findLast(line => /\b(?:blocked|waiting|missing|not (?:in|listed|visible)|cannot|can't|won't|unable|expired|without (?:production|prod) access)\b/i.test(line));
+  const result = clampSentences(detail.filter(line => line !== ask && !deviceStep(line)).join(" "), 300);
   if (blocked) {
-    const decision = step || ask || blocker || classified?.reason || source?.reason || result || "Check the session for the outstanding step.";
-    const fact = clampText(blocker || decision, 240);
+    const ciPassing = ["SUCCESS"].includes(pr?.ci?.state ?? pr?.ciState);
+    const rawReason = String(classified?.reason ?? "").trim();
+    const usableReason = rawReason && !(PR_GATE_REASON_RE.test(rawReason) && (ask || blocker || detail.length > 0 || (ciPassing && /missing|red|fail/i.test(rawReason))))
+      ? rawReason
+      : null;
+    const isSignInCodeWait = owner && !step && SIGN_IN_CODE_WAIT_RE.test(text);
+    const decision = step || ask || blocker || usableReason || source?.reason || result || "Check the session for the outstanding step.";
+    const fact = clampSentences(blocker || (isSignInCodeWait ? "Needs a fresh sign-in code when you're at your Mac." : null) || decision, 260);
+    const recommendation = step
+      || (isSignInCodeWait ? "Tell the agent when you're at your Mac so it can generate a fresh sign-in code." : null)
+      || (owner ? (ask ? `Reply to answer: ${clampSentences(ask, 180)}` : "Open the thread to respond with what the agent needs.") : "Check progress in the session.");
+    const options = step ? [DEVICE_RETRY]
+      : isSignInCodeWait ? ["I'm at my Mac — send fresh code", "Wait until later"]
+      : owner ? ["Answer question"]
+      : [];
+    const primary = step ? { op: "answer", label: DEVICE_RETRY, value: DEVICE_RETRY }
+      : isSignInCodeWait ? { op: "answer", label: "I'm at my Mac — send fresh code", value: "I'm at my Mac — send fresh code" }
+      : { op: "open_chat", label: owner ? "Reply in chat" : "Open Chat", value: "open thread" };
     return { kind: owner ? "blocker" : "waiting", headline, owner, device: Boolean(step),
-      summary: clampText([result, verdict].filter(Boolean).join(" · ") || decision, 320),
-      fact, decision: clampText(decision, 320), recommendation: step || (owner ? "Reply to the session with your decision." : "Check progress in the session."),
-      options: step ? [DEVICE_RETRY] : owner ? ["Answer question"] : [],
-      primary: step ? { op: "answer", label: DEVICE_RETRY, value: DEVICE_RETRY }
-        : { op: "open_chat", label: owner ? "Reply in chat" : "Open Chat", value: "open thread" } };
+      summary: clampSentences([result, verdict].filter(Boolean).join(" · ") || decision, 360),
+      fact, decision: clampSentences(decision, 320), recommendation,
+      options,
+      primary };
   }
 
   // An acknowledgement by itself is not an outcome. A PR with a verified

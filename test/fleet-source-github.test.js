@@ -772,3 +772,35 @@ test("a full read carries who opened the pull request and whether that is the ac
   // A deleted account has no author, and an older response has neither field.
   assert.deepEqual([read({ author: null }).author, read({}).authoredByViewer], [null, null]);
 });
+
+test("BuildBetter PR #12588 resolves BuildBot3 full run via verification-certificate / certificate aliases over SKIPPED duplicates", async () => {
+  const response = capturedResponse();
+  const prNode = response.data.r0.p6878;
+  prNode.number = 12588;
+  response.data.r0.p12588 = prNode;
+  delete response.data.r0.p6878;
+  prNode.commits.nodes[0].commit.statusCheckRollup = {
+    state: "SUCCESS",
+    contexts: {
+      nodes: [
+        { __typename: "CheckRun", name: "certificate", status: "COMPLETED", conclusion: "SKIPPED", startedAt: "2026-12-22T18:20:16Z", completedAt: "2026-12-22T18:20:25Z" },
+        { __typename: "CheckRun", name: "certificate", status: "COMPLETED", conclusion: "SUCCESS", startedAt: "2026-12-22T18:20:21Z", completedAt: "2026-12-22T18:20:40Z" },
+        { __typename: "StatusContext", context: "verification-certificate", state: "SUCCESS", createdAt: "2026-12-22T18:20:41Z" }
+      ]
+    }
+  };
+  const { run } = fakeRun(() => ok(response));
+  const pr = (await fetchPrStates([`${BBAPP}#12588`], config(), { run })).get(`${BBAPP}#12588`);
+  assert.deepEqual(pr.gates, [{ name: "BuildBot3 full verification", label: "BuildBot3 full run", how: "bb-verify --full --pr", state: "SUCCESS" }]);
+  // Even if a duplicate SKIPPED certificate finishes later, SUCCESS still wins.
+  prNode.commits.nodes[0].commit.statusCheckRollup.contexts.nodes = [
+    { __typename: "CheckRun", name: "certificate", status: "COMPLETED", conclusion: "SUCCESS", startedAt: "2026-12-22T18:20:21Z", completedAt: "2026-12-22T18:20:40Z" },
+    { __typename: "CheckRun", name: "certificate", status: "COMPLETED", conclusion: "SKIPPED", startedAt: "2026-12-22T18:21:00Z", completedAt: "2026-12-22T18:21:05Z" }
+  ];
+  const laterSkipped = (await fetchPrStates([`${BBAPP}#12588`], config(), { run: fakeRun(() => ok(response)).run })).get(`${BBAPP}#12588`);
+  assert.equal(laterSkipped.gates[0].state, "SUCCESS");
+  // Query keeps g0 for the primary name and adds g0_1/g0_2 for aliases.
+  const q = buildPrQuery([{ repo: BBAPP, number: 12588 }], config());
+  assert.match(q, /g0_1: context\(name:"verification-certificate"\)/);
+  assert.match(q, /g0_2: checkRuns\(last:1,filterBy:\{checkName:"certificate"\}\)/);
+});
