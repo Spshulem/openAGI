@@ -3166,7 +3166,7 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
         const limit = rawLimit === null ? undefined : /^\d{1,3}$/.test(rawLimit) ? Number(rawLimit) : NaN;
         try {
           const historyActor = requestNodeId ? `node:${requestNodeId}` : "owner";
-          return sendJson(res, 200, sharedThreadHistory(store, sharedHistoryThread(pathname), { before: url.searchParams.get("before") || undefined, limit, conversationId: url.searchParams.get("conversationId") ?? "main", liveTurns,
+          return sendJson(res, 200, sharedThreadHistory(store, sharedHistoryThread(pathname), { before: url.searchParams.get("before") || undefined, limit, conversationId: url.searchParams.get("conversationId") ?? "main", threadRootId: url.searchParams.get("threadRootId") || undefined, liveTurns,
             pendingActions: runtime.pendingActions,
             queue: { snapshot: (sessionId) => conversationQueue.snapshot(sessionId, historyActor) } }));
         } catch (error) {
@@ -3701,7 +3701,7 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
           }
         } catch (error) { return sendJson(res, 400, { error: "invalid_images", message: error.message }); }
         if (requestNodeId) {
-          const allowed = new Set(["text", "from", "sessionId", "thread", "conversationId", "attachments", "focusedCardId", "focusedThreadKey", "requestId", "replyToMessageId", "threadRootId"]);
+          const allowed = new Set(["text", "from", "sessionId", "thread", "conversationId", "attachments", "focusedCardId", "focusedThreadKey", "requestId", "replyToMessageId", "threadRootId", "inThreadOnly"]);
           if (!body || typeof body !== "object" || Array.isArray(body)
               || Object.keys(body).some((key) => !allowed.has(key))) {
             return sendJson(res, 400, { error: "node message contains unsupported fields" });
@@ -3717,6 +3717,9 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
           }
           if (body.threadRootId !== undefined && (typeof body.threadRootId !== "string" || !/^[\w-]{1,200}$/.test(body.threadRootId))) {
             return sendJson(res, 400, { error: "threadRootId must be a valid message id" });
+          }
+          if (body.inThreadOnly !== undefined && typeof body.inThreadOnly !== "boolean") {
+            return sendJson(res, 400, { error: "inThreadOnly must be a boolean" });
           }
           // The client's own name for this turn: sending it again (after a
           // dropped stream) attaches to or replays the turn, never reruns it.
@@ -3783,11 +3786,13 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
             const safeThreadRootId = typeof body.threadRootId === "string" && /^[\w-]{1,200}$/.test(body.threadRootId)
               ? body.threadRootId
               : undefined;
+            const safeInThreadOnly = body.inThreadOnly === true;
             const ownerBody = { ...body };
             delete ownerBody.requestId;
             delete ownerBody.focusedThreadKey;
             delete ownerBody.replyToMessageId;
             delete ownerBody.threadRootId;
+            delete ownerBody.inThreadOnly;
             body = {
               ...ownerBody,
               sessionId: sharedSessionId(body.thread, body.conversationId ?? "main"),
@@ -3797,6 +3802,7 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
                 ...(safeFocusedThreadKey ? { focusedThreadKey: safeFocusedThreadKey } : {}),
                 ...(safeReplyToMessageId ? { replyToMessageId: safeReplyToMessageId } : {}),
                 ...(safeThreadRootId ? { threadRootId: safeThreadRootId } : {}),
+                ...(safeInThreadOnly ? { inThreadOnly: true } : {}),
                 ...(ownerTurnId ? { requestId: ownerTurnId } : {})
               }
             };
@@ -6570,6 +6576,7 @@ function bindSharedThreadMessage(body, requestNodeId, sourceName) {
   const threadRootId = typeof body.threadRootId === "string" && /^[\w-]{1,200}$/.test(body.threadRootId)
     ? body.threadRootId
     : undefined;
+  const inThreadOnly = body.inThreadOnly === true;
   return {
     text: body.text,
     ...(body.attachments?.length ? { attachments: body.attachments } : {}),
@@ -6583,6 +6590,7 @@ function bindSharedThreadMessage(body, requestNodeId, sourceName) {
       ...(focusedThreadKey ? { focusedThreadKey } : {}),
       ...(replyToMessageId ? { replyToMessageId } : {}),
       ...(threadRootId ? { threadRootId } : {}),
+      ...(inThreadOnly ? { inThreadOnly: true } : {}),
       ...(typeof body.requestId === "string" ? { requestId: body.requestId } : {})
     }
   };

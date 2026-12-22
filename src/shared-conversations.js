@@ -352,16 +352,127 @@ export function createSharedConversation(store, { thread, sourceId } = {}) {
 // show "Used fleet status, web search" under it). Never tool arguments, tool
 // results or other private metadata. Oldest-first; `before` pages
 // toward older messages and `nextBefore` is the cursor for the next page.
-export function sharedThreadHistory(store, thread, { before, limit, conversationId = "main", liveTurns = null, queue = null, pendingActions = null } = {}) {
+function resolveCanonicalThreadRoots(messages) {
+  const byId = new Map();
+  for (const m of messages) {
+    if (m && typeof m.id === "string") byId.set(m.id, m);
+  }
+  const cleanId = (v) => (typeof v === "string" && MESSAGE_ID.test(v.trim()) ? v.trim() : null);
+  const rootById = new Map();
+  const rootByRequestId = new Map();
+
+  const resolveRoot = (m) => {
+    if (!m || typeof m.id !== "string") return null;
+    if (rootById.has(m.id)) return rootById.get(m.id);
+    const initial = cleanId(m.metadata?.threadRootId) ?? cleanId(m.metadata?.replyToMessageId);
+    if (!initial && m.role !== "user") {
+      const reqId = typeof m.metadata?.requestId === "string" ? m.metadata.requestId.trim() : "";
+      if (reqId && rootByRequestId.has(reqId)) {
+        const mapped = rootByRequestId.get(reqId);
+        rootById.set(m.id, mapped);
+        return mapped;
+      }
+    }
+    if (!initial) {
+      rootById.set(m.id, m.id);
+      return m.id;
+    }
+    let cursor = initial;
+    const visited = new Set([m.id]);
+    while (byId.has(cursor) && !visited.has(cursor)) {
+      visited.add(cursor);
+      const cached = rootById.get(cursor);
+      if (cached && cached !== cursor) {
+        cursor = cached;
+        continue;
+      }
+      const parent = byId.get(cursor);
+      const grandRoot = cleanId(parent.metadata?.threadRootId);
+      if (grandRoot && grandRoot !== cursor) {
+        cursor = grandRoot;
+        continue;
+      }
+      const grandParent = cleanId(parent.metadata?.replyToMessageId);
+      if (grandParent && grandParent !== cursor) {
+        cursor = grandParent;
+        continue;
+      }
+      if (parent.role !== "user") {
+        const parentReqId = typeof parent.metadata?.requestId === "string" ? parent.metadata.requestId.trim() : "";
+        const mappedRoot = parentReqId ? rootByRequestId.get(parentReqId) : null;
+        if (mappedRoot && mappedRoot !== cursor) {
+          cursor = mappedRoot;
+          continue;
+        }
+      }
+      break;
+    }
+    rootById.set(m.id, cursor);
+    return cursor;
+  };
+
+  // Pass 1: user messages record requestId -> rootId for threaded user turns.
+  for (const m of messages) {
+    if (m?.role !== "user") continue;
+    const root = resolveRoot(m);
+    const reqId = typeof m.metadata?.requestId === "string" ? m.metadata.requestId.trim() : "";
+    if (root && root !== m.id && reqId) {
+      rootByRequestId.set(reqId, root);
+    }
+  }
+  // Pass 2: resolve every message and build per-root rollup stats.
+  const rollups = new Map();
+  for (const m of messages) {
+    if (!m || typeof m.id !== "string") continue;
+    const root = resolveRoot(m);
+    if (!root || root === m.id) continue;
+    const prev = rollups.get(root) ?? { replyCount: 0, lastReplyAt: null, lastReplyPreview: null, hasDetail: false };
+    prev.replyCount += 1;
+    if (typeof m.createdAt === "string" && m.createdAt.trim()) {
+      prev.lastReplyAt = m.createdAt.trim();
+    }
+    if (typeof m.content === "string" && m.content.trim()) {
+      prev.lastReplyPreview = m.content.trim().replace(/\s+/g, " ").slice(0, 120);
+    }
+    if (m.metadata?.threadDetail === true) {
+      prev.hasDetail = true;
+    }
+    rollups.set(root, prev);
+  }
+  return { rootById, rollups };
+}
+
+export function sharedThreadHistory(store, thread, { before, limit, conversationId = "main", threadRootId = null, liveTurns = null, queue = null, pendingActions = null } = {}) {
   if (!store?.getSession) throw fail("history_unavailable", 503, "Main history is not configured.");
   const sessionId = visibleSessionID(store, thread, conversationId);
-  const size = limit === undefined || limit === null ? 50 : limit;
+  const size = limit === undefined || limit === null ? (threadRootId ? 100 : 50) : limit;
   if (!Number.isSafeInteger(size) || size < 1 || size > 100) throw fail("invalid_history", 400, "limit must be 1 to 100.");
   if (before !== undefined && before !== null && (typeof before !== "string" || !MESSAGE_ID.test(before)))
     throw fail("invalid_history", 400, "before must be a message id.");
+  if (threadRootId !== undefined && threadRootId !== null && (typeof threadRootId !== "string" || !MESSAGE_ID.test(threadRootId)))
+    throw fail("invalid_history", 400, "threadRootId must be a valid message id.");
   const isVisible = m => ["user", "assistant"].includes(m?.role) && typeof m.content === "string" && typeof m.id === "string";
   const session = store.getSession(sessionId);
   let visible = session.messages.filter(isVisible);
+  if (threadRootId) {
+    if (session.metadata?.historyArchived === true && typeof store.archivedMessages === "function") {
+      const active = new Set(visible.map(m => m.id));
+      const archived = store.archivedMessages(sessionId).filter(m => isVisible(m) && !active.has(m.id));
+      visible = [...archived, ...visible];
+    }
+    const { rootById, rollups } = resolveCanonicalThreadRoots(visible);
+    const canonicalRoot = rootById.get(threadRootId) ?? threadRootId;
+    const threadVisible = visible.filter(m => m.id === canonicalRoot || m.id === threadRootId || rootById.get(m.id) === canonicalRoot);
+    let end = before ? threadVisible.findIndex(m => m.id === before) : threadVisible.length;
+    if (end < 0) throw fail("unknown_message", 404, "That message is no longer in this thread's history.");
+    const start = Math.max(0, end - size);
+    return {
+      thread,
+      threadRootId: canonicalRoot,
+      messages: threadVisible.slice(start, end).map((m) => projectMessage(m, { pendingActions, threadMeta: rollups.get(m.id) ?? null })),
+      nextBefore: start > 0 ? threadVisible[start].id : null
+    };
+  }
   let end = before ? visible.findIndex(m => m.id === before) : visible.length;
   // Older turns rotate into the store's archive; read it only when this page
   // reaches past the active tail, then page through it the same way.
@@ -373,9 +484,10 @@ export function sharedThreadHistory(store, thread, { before, limit, conversation
   }
   if (end < 0) throw fail("unknown_message", 404, "That message is no longer in this thread's history.");
   const start = Math.max(0, end - size);
+  const { rollups } = resolveCanonicalThreadRoots(visible);
   return {
     thread,
-    messages: visible.slice(start, end).map((m) => projectMessage(m, { pendingActions })),
+    messages: visible.slice(start, end).map((m) => projectMessage(m, { pendingActions, threadMeta: rollups.get(m.id) ?? null })),
     nextBefore: start > 0 ? visible[start].id : null,
     // Turns still running here with no client attached (the phone that sent
     // one was backgrounded or lost its stream): "still working", not gone.
@@ -461,7 +573,16 @@ export function appendSharedThreadMessages(
     const replyToText = typeof item.replyToText === "string" && item.replyToText.trim()
       ? item.replyToText.trim().replace(/\s+/g, " ").slice(0, 160)
       : null;
-    normalized.push({ id, role, text, at, sourceName: itemSourceName, sourceNodeId: itemSourceNodeId, proactive, proactiveMeta, portfolioBrief, dispatchedAgents, media, decisionCards, replyToMessageId, threadRootId, replyToText });
+    const inThreadOnly = item.inThreadOnly === true;
+    const threadDetail = role === "assistant" && item.threadDetail === true;
+    const autoLinkedThread = item.autoLinkedThread === true;
+    const threadTitle = typeof item.threadTitle === "string" && item.threadTitle.trim()
+      ? item.threadTitle.trim().slice(0, 120)
+      : null;
+    const threadRequestId = typeof item.threadRequestId === "string" && item.threadRequestId.trim()
+      ? item.threadRequestId.trim().slice(0, 120)
+      : null;
+    normalized.push({ id, role, text, at, sourceName: itemSourceName, sourceNodeId: itemSourceNodeId, proactive, proactiveMeta, portfolioBrief, dispatchedAgents, media, decisionCards, replyToMessageId, threadRootId, replyToText, inThreadOnly, threadDetail, autoLinkedThread, threadTitle, threadRequestId });
   }
   const existingSession = store.getSession(sessionId);
   const existingIds = new Set((existingSession?.messages ?? []).map((m) => m?.id).filter(Boolean));
@@ -488,6 +609,11 @@ export function appendSharedThreadMessages(
         ...(entry.replyToMessageId ? { replyToMessageId: entry.replyToMessageId } : {}),
         ...(entry.threadRootId ? { threadRootId: entry.threadRootId } : {}),
         ...(entry.replyToText ? { replyToText: entry.replyToText } : {}),
+        ...(entry.inThreadOnly ? { inThreadOnly: true } : {}),
+        ...(entry.threadDetail ? { threadDetail: true } : {}),
+        ...(entry.autoLinkedThread ? { autoLinkedThread: true } : {}),
+        ...(entry.threadTitle ? { threadTitle: entry.threadTitle } : {}),
+        ...(entry.threadRequestId ? { threadRequestId: entry.threadRequestId } : {}),
         ...(entry.role === "user" && typeof entry.sourceName === "string" && entry.sourceName.trim()
           ? { sourceName: entry.sourceName.trim().slice(0, 80) }
           : {}),
@@ -505,7 +631,7 @@ export function appendSharedThreadMessages(
   return { ok: true, thread, conversationId, appended };
 }
 
-function projectMessage(m, { pendingActions = null } = {}) {
+function projectMessage(m, { pendingActions = null, threadMeta = null } = {}) {
   const user = m.role === "user";
   const media = !user && Array.isArray(m.metadata?.media) && m.metadata.media.length
     ? normalizeVisualMedia(m.metadata.media)
@@ -533,6 +659,19 @@ function projectMessage(m, { pendingActions = null } = {}) {
       ? { threadRootId: m.metadata.threadRootId.trim() } : {}),
     ...(typeof m.metadata?.replyToText === "string" && m.metadata.replyToText.trim()
       ? { replyToText: m.metadata.replyToText.trim().slice(0, 160) } : {}),
+    ...(m.metadata?.inThreadOnly === true ? { inThreadOnly: true } : {}),
+    ...(m.metadata?.threadDetail === true ? { threadDetail: true } : {}),
+    ...(m.metadata?.autoLinkedThread === true ? { autoLinkedThread: true } : {}),
+    ...(typeof m.metadata?.threadTitle === "string" && m.metadata.threadTitle.trim()
+      ? { threadTitle: m.metadata.threadTitle.trim().slice(0, 120) } : {}),
+    ...(typeof m.metadata?.threadRequestId === "string" && m.metadata.threadRequestId.trim()
+      ? { threadRequestId: m.metadata.threadRequestId.trim().slice(0, 120) } : {}),
+    ...(threadMeta && threadMeta.replyCount > 0 ? {
+      threadReplyCount: threadMeta.replyCount,
+      ...(threadMeta.lastReplyAt ? { threadLastReplyAt: threadMeta.lastReplyAt } : {}),
+      ...(threadMeta.lastReplyPreview ? { threadLastReplyPreview: threadMeta.lastReplyPreview } : {}),
+      ...(threadMeta.hasDetail ? { threadHasDetail: true } : {})
+    } : {}),
     ...(!user && m.metadata?.status === "failed" ? {
       status: "failed",
       ...(typeof m.metadata?.code === "string" && m.metadata.code.trim() ? { errorCode: m.metadata.code.trim() } : {})

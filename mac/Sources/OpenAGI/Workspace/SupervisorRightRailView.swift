@@ -257,6 +257,8 @@ struct SupervisorRightRailView: View {
   let onClose: () -> Void
   let onJumpToMessage: (String) -> Void
   let onOpenThread: (String) -> Void
+  var onOpenRequestThread: ((FleetOwnerRequest) -> Void)? = nil
+  var onReplyToRequest: ((FleetOwnerRequest, String) -> Void)? = nil
   let onOpenProjectChannel: (String) -> Void
   let onOpenProjectsBoard: (String?) -> Void
   let onMessageSupervisorAboutProject: (String, String) -> Void
@@ -741,6 +743,8 @@ struct SupervisorRightRailView: View {
                     fleet: fleet,
                     onJumpToMessage: onJumpToMessage,
                     onOpenThread: onOpenThread,
+                    onOpenRequestThread: onOpenRequestThread.map { handler in { handler(req) } },
+                    onReplyToRequest: onReplyToRequest.map { handler in { text in handler(req, text) } },
                     onSendToSupervisor: onSendToSupervisor,
                     onOpenQuestion: onOpenQuestion
                   )
@@ -867,6 +871,8 @@ private struct OwnerRequestRowCard: View {
 
   let onJumpToMessage: (String) -> Void
   let onOpenThread: (String) -> Void
+  var onOpenRequestThread: (() -> Void)? = nil
+  var onReplyToRequest: ((String) -> Void)? = nil
   let onSendToSupervisor: (String) -> Void
   let onOpenQuestion: ((String) -> Void)?
   var chatDecisionCards: [SyncedDecisionCard] = []
@@ -1376,6 +1382,25 @@ private struct OwnerRequestRowCard: View {
 
   private var utilityLinksRow: some View {
     HStack(spacing: 5) {
+      if let onOpenRequestThread, req.effectiveThreadRootId != nil {
+        Button {
+          onOpenRequestThread()
+        } label: {
+          HStack(spacing: 3) {
+            Image(systemName: "bubble.left.and.bubble.right")
+              .font(.system(size: 9, weight: .semibold))
+            Text(req.resolvedTurnCount > 1 ? "Thread (\(req.resolvedTurnCount))" : "Thread")
+              .font(.system(size: 10, weight: .semibold))
+          }
+          .foregroundStyle(appearance.accent)
+          .padding(.horizontal, 6)
+          .padding(.vertical, 3)
+          .background(appearance.accentSoft, in: RoundedRectangle(cornerRadius: 5, style: .continuous))
+          .fixedSize(horizontal: true, vertical: false)
+        }
+        .buttonStyle(.plain)
+        .help("Open focused thread for this request")
+      }
       if let msgId = req.messageId, !msgId.isEmpty {
         Button {
           onJumpToMessage(msgId)
@@ -1568,9 +1593,13 @@ private struct OwnerRequestRowCard: View {
   private func submitInlineReply() {
     let replyText = replyDraft.trimmingCharacters(in: .whitespacesAndNewlines)
     guard !replyText.isEmpty else { return }
-    let projectTag = (req.project?.isEmpty == false) ? req.project! : "General"
-    let message = "Regarding my earlier request (\"\(req.summary)\" on #\(projectTag)): \(replyText)"
-    onSendToSupervisor(message)
+    if let onReplyToRequest {
+      onReplyToRequest(replyText)
+    } else {
+      let projectTag = (req.project?.isEmpty == false) ? req.project! : "General"
+      let message = "Regarding my earlier request (\"\(req.summary)\" on #\(projectTag)): \(replyText)"
+      onSendToSupervisor(message)
+    }
     replyDraft = ""
     withAnimation(.easeOut(duration: 0.14)) {
       showReplyBox = false

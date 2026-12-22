@@ -217,6 +217,8 @@ public actor DaemonClient {
     // unsupported field; the message then goes without it (the thread is
     // only context, never a target), once per client.
     private var focusedThreadUnsupported = false
+    private var replyThreadingUnsupported = false
+    private var inThreadOnlyUnsupported = false
     // A main older than turn recovery rejects `requestId` (400, before the
     // turn runs). Remembered until relaunch; such a main cannot replay or
     // attach to a turn, so the chat falls back to "check before resending".
@@ -408,6 +410,9 @@ public actor DaemonClient {
                                      from: String? = nil, sessionId: String? = nil, attachments: [ChatAttachment] = [],
                                      conversationId: String = "main", focusedCardId: String? = nil,
                                      focusedThreadKey: String? = nil,
+                                     replyToMessageId: String? = nil,
+                                     threadRootId: String? = nil,
+                                     inThreadOnly: Bool = false,
                                      requestId: String? = nil) async throws -> AsyncThrowingStream<ChatEvent, Error> {
         // Check before uploading pixels. Older mains can reject a large body
         // before returning a useful error; that is not a dropped agent turn.
@@ -431,36 +436,39 @@ public actor DaemonClient {
             } else if let focusedThreadKey, !focusedThreadKey.isEmpty, !focusedThreadUnsupported, !focusedCardUnsupported {
                 threaded["focusedThreadKey"] = focusedThreadKey
             }
-            do {
-                do {
-                    bytes = try await openMessageStream(body: threaded)
-                } catch is FocusedThreadRejected {
-                    focusedThreadUnsupported = true
-                    threaded.removeValue(forKey: "focusedThreadKey")
-                    bytes = try await openMessageStream(body: threaded)
-                }
-            } catch is FocusedCardRejected {
-                focusedCardUnsupported = true
-                var fallbackThreaded = body
-                fallbackThreaded["thread"] = thread.rawValue
-                do {
-                    bytes = try await openMessageStream(body: fallbackThreaded)
-                } catch is SharedThreadsRejected {
-                    guard conversationId == "main" else { throw DaemonError.notFound }
-                    sharedThreadsUnsupported = true
-                    bytes = try await openMessageStream(body: body)
-                }
-            } catch is SharedThreadsRejected {
-                // A named chat must never fall back into the default chat.
-                guard conversationId == "main" else { throw DaemonError.notFound }
-                // An older main's node-scoped `/message` allows only text,
-                // from, and sessionId, and 400s anything else during
-                // validation -- before the turn runs -- so resending
-                // without `thread` cannot double-send. Remembered for this
-                // client (one per pairing) until relaunch.
-                sharedThreadsUnsupported = true
-                bytes = try await openMessageStream(body: body)
+            if !replyThreadingUnsupported {
+                if let replyToMessageId, !replyToMessageId.isEmpty { threaded["replyToMessageId"] = replyToMessageId }
+                if let threadRootId, !threadRootId.isEmpty { threaded["threadRootId"] = threadRootId }
             }
+            if inThreadOnly, !inThreadOnlyUnsupported {
+                threaded["inThreadOnly"] = true
+            }
+            func openWithFallbacks(_ initial: [String: Any]) async throws -> URLSession.AsyncBytes {
+                var current = initial
+                while true {
+                    do {
+                        return try await openMessageStream(body: current)
+                    } catch is InThreadOnlyRejected {
+                        inThreadOnlyUnsupported = true
+                        current.removeValue(forKey: "inThreadOnly")
+                    } catch is ReplyThreadingRejected {
+                        replyThreadingUnsupported = true
+                        current.removeValue(forKey: "replyToMessageId")
+                        current.removeValue(forKey: "threadRootId")
+                    } catch is FocusedThreadRejected {
+                        focusedThreadUnsupported = true
+                        current.removeValue(forKey: "focusedThreadKey")
+                    } catch is FocusedCardRejected {
+                        focusedCardUnsupported = true
+                        current.removeValue(forKey: "focusedCardId")
+                    } catch is SharedThreadsRejected {
+                        guard conversationId == "main" else { throw DaemonError.notFound }
+                        sharedThreadsUnsupported = true
+                        return try await openMessageStream(body: body)
+                    }
+                }
+            }
+            bytes = try await openWithFallbacks(threaded)
         } else {
             bytes = try await openMessageStream(body: body)
         }
@@ -487,6 +495,8 @@ public actor DaemonClient {
     private struct TurnIdRejected: Error {}
     private struct FocusedCardRejected: Error {}
     private struct FocusedThreadRejected: Error {}
+    private struct ReplyThreadingRejected: Error {}
+    private struct InThreadOnlyRejected: Error {}
 
     private struct MessageCapabilities: Decodable {
         let imageAttachments: Bool
@@ -609,6 +619,8 @@ public actor DaemonClient {
                 if text.contains("unsupported fields") {
                     // Newest field first: blaming the attachments here would
                     // tell an image-capable main that it cannot take images.
+                    if body["inThreadOnly"] != nil { throw InThreadOnlyRejected() }
+                    if body["replyToMessageId"] != nil || body["threadRootId"] != nil { throw ReplyThreadingRejected() }
                     if body["focusedThreadKey"] != nil { throw FocusedThreadRejected() }
                     if body["requestId"] != nil { throw TurnIdRejected() }
                     if body["attachments"] != nil { throw DaemonError.imagesUnsupported }
@@ -635,6 +647,18 @@ public actor DaemonClient {
         var items = [URLQueryItem(name: "limit", value: String(min(max(limit, 1), 100)))]
         if conversationId != "main" { items.append(URLQueryItem(name: "conversationId", value: conversationId)) }
         if let before { items.append(URLQueryItem(name: "before", value: before)) }
+        let request = try authorizedRequest(path: "/conversations/\(thread.rawValue)/messages", method: "GET", queryItems: items)
+        let (data, _) = try await perform(request)
+        return try Self.decodeJSON(ConversationPage.self, from: data)
+    }
+
+    /// Loads every message belonging to one persistent thread (`threadRootId`), including archived turns.
+    public func conversationThreadMessages(thread: ConversationThread, threadRootId: String, limit: Int = 100, conversationId: String = "main") async throws -> ConversationPage {
+        var items = [
+            URLQueryItem(name: "threadRootId", value: threadRootId),
+            URLQueryItem(name: "limit", value: String(min(max(limit, 1), 100)))
+        ]
+        if conversationId != "main" { items.append(URLQueryItem(name: "conversationId", value: conversationId)) }
         let request = try authorizedRequest(path: "/conversations/\(thread.rawValue)/messages", method: "GET", queryItems: items)
         let (data, _) = try await perform(request)
         return try Self.decodeJSON(ConversationPage.self, from: data)
@@ -762,6 +786,8 @@ public actor DaemonClient {
 
     public func enqueueMessage(thread: ConversationThread, text: String, attachments: [ChatAttachment] = [],
                                focusedCardId: String? = nil, focusedThreadKey: String? = nil,
+                               replyToMessageId: String? = nil, threadRootId: String? = nil,
+                               inThreadOnly: Bool = false,
                                requestId: String, conversationId: String = "main",
                                next: Bool = false) async throws -> (HubQueueSnapshot?, TurnInterruptOutcome?) {
         var body: [String: Any] = ["text": text, "requestId": requestId, "parallel": false]
@@ -772,16 +798,32 @@ public actor DaemonClient {
         }
         if let focusedCardId, !focusedCardId.isEmpty { body["focusedCardId"] = focusedCardId }
         else if let focusedThreadKey, !focusedThreadKey.isEmpty, !focusedThreadUnsupported { body["focusedThreadKey"] = focusedThreadKey }
+        if !replyThreadingUnsupported {
+            if let replyToMessageId, !replyToMessageId.isEmpty { body["replyToMessageId"] = replyToMessageId }
+            if let threadRootId, !threadRootId.isEmpty { body["threadRootId"] = threadRootId }
+        }
+        if inThreadOnly, !inThreadOnlyUnsupported { body["inThreadOnly"] = true }
         if conversationId != "main" { body["conversationId"] = conversationId }
-        let data: Data
-        do {
-            data = try await queueCall("/conversations/\(thread.rawValue)/queue", method: "POST", body: body)
-        } catch let refused as HubQueueRefused where body["focusedThreadKey"] != nil
-                    && "\(refused.code) \(refused.message ?? "")".contains("unsupported fields") {
-            // Refused during validation, before anything was queued.
-            focusedThreadUnsupported = true
-            body.removeValue(forKey: "focusedThreadKey")
-            data = try await queueCall("/conversations/\(thread.rawValue)/queue", method: "POST", body: body)
+        var data: Data
+        while true {
+            do {
+                data = try await queueCall("/conversations/\(thread.rawValue)/queue", method: "POST", body: body)
+                break
+            } catch let refused as HubQueueRefused where "\(refused.code) \(refused.message ?? "")".contains("unsupported fields") {
+                if body["inThreadOnly"] != nil {
+                    inThreadOnlyUnsupported = true
+                    body.removeValue(forKey: "inThreadOnly")
+                } else if body["replyToMessageId"] != nil || body["threadRootId"] != nil {
+                    replyThreadingUnsupported = true
+                    body.removeValue(forKey: "replyToMessageId")
+                    body.removeValue(forKey: "threadRootId")
+                } else if body["focusedThreadKey"] != nil {
+                    focusedThreadUnsupported = true
+                    body.removeValue(forKey: "focusedThreadKey")
+                } else {
+                    throw refused
+                }
+            }
         }
         let envelope = try? ProtocolDecoder.json.decode(QueueEnvelope.self, from: data)
         return (envelope?.queue, envelope?.sendNow.map { TurnInterruptOutcome.fromServer(status: $0.status, tool: $0.tool) })

@@ -1386,6 +1386,7 @@ public struct FleetOwnerRequest: Codable, Sendable, Equatable, Identifiable {
     public var turnCount: Int?
     public var latestSummary: String?
     public var rootMessageId: String?
+    public var threadRootId: String?
     public var mergedIds: [String]?
     public var closedBy: String?
     public var turns: [FleetOwnerRequestTurn]?
@@ -1414,6 +1415,7 @@ public struct FleetOwnerRequest: Codable, Sendable, Equatable, Identifiable {
         turnCount: Int? = nil,
         latestSummary: String? = nil,
         rootMessageId: String? = nil,
+        threadRootId: String? = nil,
         mergedIds: [String]? = nil,
         closedBy: String? = nil,
         turns: [FleetOwnerRequestTurn]? = nil
@@ -1441,6 +1443,7 @@ public struct FleetOwnerRequest: Codable, Sendable, Equatable, Identifiable {
         self.turnCount = turnCount
         self.latestSummary = latestSummary
         self.rootMessageId = rootMessageId
+        self.threadRootId = threadRootId
         self.mergedIds = mergedIds
         self.closedBy = closedBy
         self.turns = turns
@@ -1450,12 +1453,12 @@ public struct FleetOwnerRequest: Codable, Sendable, Equatable, Identifiable {
         case id, messageId, requestId, summary, project, stage, status, statusReason
         case lastReply, threadKey, threadTitle, questionId, prRef, prUrl, handoffConfirmed
         case createdAt, updatedAt, suggestedActions, readyToVerify
-        case theme, turnCount, latestSummary, rootMessageId, mergedIds, closedBy, turns
+        case theme, turnCount, latestSummary, rootMessageId, threadRootId, mergedIds, closedBy, turns
     }
 
     private enum AliasKeys: String, CodingKey {
         case title, text, prompt, reason, stageReason, prURL, replyText, reply, actions
-        case turn_count, latest_summary, root_message_id, merged_ids, closed_by
+        case turn_count, latest_summary, root_message_id, thread_root_id, merged_ids, closed_by
     }
 
     public init(from decoder: Decoder) throws {
@@ -1538,6 +1541,10 @@ public struct FleetOwnerRequest: Codable, Sendable, Equatable, Identifiable {
         let altRoot = FleetPortfolioLinkHelper.clean(alias?.lenient(String.self, .root_message_id))
         rootMessageId = rawRoot ?? altRoot
 
+        let rawThreadRoot = FleetPortfolioLinkHelper.clean(c.lenient(String.self, .threadRootId))
+        let altThreadRoot = FleetPortfolioLinkHelper.clean(alias?.lenient(String.self, .thread_root_id))
+        threadRootId = rawThreadRoot ?? altThreadRoot ?? rootMessageId ?? messageId
+
         if c.contains(.mergedIds), (try? c.decodeNil(forKey: .mergedIds)) != true {
             mergedIds = c.lenientList(String.self, .mergedIds).compactMap { FleetPortfolioLinkHelper.clean($0) }
         } else if let alias, alias.contains(.merged_ids), (try? alias.decodeNil(forKey: .merged_ids)) != true {
@@ -1555,6 +1562,15 @@ public struct FleetOwnerRequest: Codable, Sendable, Equatable, Identifiable {
         } else {
             turns = nil
         }
+    }
+
+    public var effectiveThreadRootId: String? {
+        for raw in [threadRootId, rootMessageId, messageId] {
+            if let cleaned = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !cleaned.isEmpty {
+                return cleaned
+            }
+        }
+        return nil
     }
 
     public var resolvedTurnCount: Int {

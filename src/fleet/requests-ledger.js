@@ -1855,8 +1855,12 @@ function findConsolidationTarget(itemB, livingThreads, overrideMap) {
     // Independent asks from one source turn can never absorb one another.
     if (itemA.rootMessageId && itemA.rootMessageId === itemB.rootMessageId) continue;
     const bReplyTo = itemB._entry.replyToMessageId;
+    const bThreadRoot = itemB._entry.threadRootId;
     const exactReply = hasSourceMessage(itemA, bReplyTo);
-    const sourceSiblings = exactReply ? livingThreads.filter(item => hasSourceMessage(item, bReplyTo)) : [];
+    const exactThreadRoot = Boolean(bThreadRoot && hasSourceMessage(itemA, bThreadRoot));
+    const exactLink = exactReply || exactThreadRoot;
+    const linkId = exactReply ? bReplyTo : (exactThreadRoot ? bThreadRoot : null);
+    const sourceSiblings = exactLink ? livingThreads.filter(item => hasSourceMessage(item, linkId)) : [];
     const targetsAnotherSibling = sourceSiblings.length > 1 && !(
       (itemB.project !== "General" && itemB.project === itemA.project && sourceSiblings.filter(item => item.project === itemA.project).length === 1)
       || (itemB.threadKey && itemB.threadKey === itemA.threadKey && sourceSiblings.filter(item => item.threadKey === itemA.threadKey).length === 1)
@@ -1873,7 +1877,7 @@ function findConsolidationTarget(itemB, livingThreads, overrideMap) {
 
     // Never fold into a thread manually closed before B arrived
     if (isManuallyClosedBefore(itemA, bMs, overrideMap)) continue;
-    if (exactReply) return itemA;
+    if (exactLink) return itemA;
 
     const aRefMs = toMs(itemA.updatedAt) ?? toMs(itemA.createdAt);
     const gapMs = bMs !== null && aRefMs !== null ? bMs - aRefMs : null;
@@ -2113,6 +2117,7 @@ export function buildOwnerRequestsLedger({
       messageId: msgId,
       sourceMessageId: msgId,
       replyToMessageId: msg.metadata?.replyToMessageId ?? msg.replyToMessageId ?? null,
+      threadRootId: msg.metadata?.threadRootId ?? msg.threadRootId ?? null,
       createdAt: tsIso ?? new Date(nowMs).toISOString(),
       updatedAt: confirmationReplyAt ?? confirmationAt ?? replyAt ?? tsIso ?? new Date(nowMs).toISOString(),
       text: cleaned,
@@ -2642,6 +2647,7 @@ export function buildOwnerRequestsLedger({
       ...(checkSource ? { recoveredFromSource: true } : {}),
       ...(item.deliveryThreads?.length ? { deliveryThreads: item.deliveryThreads } : {}),
       rootMessageId: item.rootMessageId,
+      threadRootId: item.rootMessageId ?? item.messageId ?? null,
       messageId: item.messageId,
       createdAt: item.createdAt,
       updatedAt: item.updatedAt,
@@ -2949,6 +2955,39 @@ export class RequestsLedgerStore {
 
   getOverrides() {
     return this._read().overrides;
+  }
+
+  listRecentCaptured(maxAgeDays = 14, now = Date.now()) {
+    const doc = this._read();
+    const cutoffMs = (typeof now === "number" ? now : Date.now()) - Math.max(1, Number(maxAgeDays) || 14) * DAY_MS;
+    const out = [];
+    for (const row of Object.values(doc.captured ?? {})) {
+      if (!row || typeof row !== "object" || row.ownerDirective) continue;
+      const override = doc.overrides?.[row.id];
+      const stage = override?.status
+        ? (["done", "dismissed"].includes(override.status) ? "done" : override.status)
+        : (row.stage ?? row.status ?? "moving_forward");
+      const ts = toMs(override?.updatedAt ?? row.updatedAt ?? row.createdAt);
+      if (stage === "done" && ts !== null && ts < cutoffMs) continue;
+      out.push({
+        id: row.id,
+        rootMessageId: row.rootMessageId ?? row.messageId ?? null,
+        messageId: row.messageId ?? null,
+        summary: row.summary ?? "",
+        latestSummary: row.latestSummary ?? null,
+        project: row.project ?? "General",
+        theme: row.theme ?? null,
+        prRef: row.prRef ?? null,
+        threadKey: row.threadKey ?? null,
+        threadTitle: row.threadTitle ?? null,
+        questionId: row.questionId ?? null,
+        stage,
+        status: override?.status ?? row.status ?? stage,
+        updatedAt: override?.updatedAt ?? row.updatedAt ?? row.createdAt ?? null,
+        createdAt: row.createdAt ?? null
+      });
+    }
+    return out;
   }
 
   reconcile(options = {}) {

@@ -8,6 +8,17 @@ import Foundation
 public struct SavedChatEntry: Codable, Sendable, Equatable {
     public var id: UUID
     public var threadRootId: String?
+    public var replyToMessageId: String?
+    public var replyToText: String?
+    public var inThreadOnly: Bool?
+    public var threadDetail: Bool?
+    public var autoLinkedThread: Bool?
+    public var threadTitle: String?
+    public var threadRequestId: String?
+    public var threadReplyCount: Int?
+    public var threadLastReplyAt: String?
+    public var threadLastReplyPreview: String?
+    public var threadHasDetail: Bool?
     public var serverID: String?
     public var role: String
     public var at: Date
@@ -41,13 +52,29 @@ public struct SavedChatEntry: Codable, Sendable, Equatable {
     // Structured inline decision cards attached to an assistant reply. Optional: older caches decode.
     public var decisionCards: [DecisionCardItem]?
 
-    public init(id: UUID, threadRootId: String? = nil, serverID: String? = nil, role: String, at: Date, text: String, failed: Bool = false, retrySafe: Bool? = nil,
+    public init(id: UUID, threadRootId: String? = nil, replyToMessageId: String? = nil, replyToText: String? = nil,
+                inThreadOnly: Bool? = nil, threadDetail: Bool? = nil, autoLinkedThread: Bool? = nil,
+                threadTitle: String? = nil, threadRequestId: String? = nil,
+                threadReplyCount: Int? = nil, threadLastReplyAt: String? = nil,
+                threadLastReplyPreview: String? = nil, threadHasDetail: Bool? = nil,
+                serverID: String? = nil, role: String, at: Date, text: String, failed: Bool = false, retrySafe: Bool? = nil,
                 errorCode: String? = nil, sourceNodeId: String? = nil, sourceName: String? = nil, attachments: [ChatAttachment]? = nil,
                 requestID: String? = nil, detached: Bool? = nil, autoRetry: Bool? = nil, newRequestOnRetry: Bool? = nil,
                 deliveryUnknown: Bool? = nil, receiptCheck: Bool? = nil, tools: [SavedChatTool]? = nil,
                 dispatchedAgents: [DispatchedAgentRef]? = nil, media: [InlineVisualItem]? = nil,
                 decisionCards: [DecisionCardItem]? = nil) {
         self.threadRootId = threadRootId
+        self.replyToMessageId = replyToMessageId
+        self.replyToText = replyToText
+        self.inThreadOnly = inThreadOnly
+        self.threadDetail = threadDetail
+        self.autoLinkedThread = autoLinkedThread
+        self.threadTitle = threadTitle
+        self.threadRequestId = threadRequestId
+        self.threadReplyCount = threadReplyCount
+        self.threadLastReplyAt = threadLastReplyAt
+        self.threadLastReplyPreview = threadLastReplyPreview
+        self.threadHasDetail = threadHasDetail
         self.id = id
         self.serverID = serverID
         self.role = role
@@ -112,10 +139,14 @@ public struct SavedQueuedMessage: Codable, Sendable, Equatable {
     public var sendNext: Bool?
     // A coding thread the message is about (no card). Optional, as above.
     public var focusedThreadKey: String?
+    public var replyToMessageId: String?
+    public var threadRootId: String?
+    public var inThreadOnly: Bool?
 
     public init(requestID: String, text: String, attachments: [ChatAttachment], focusedCardID: String?,
                 pendingUpload: Bool, uploadAttempted: Bool, error: String? = nil, sendNext: Bool? = nil,
-                focusedThreadKey: String? = nil) {
+                focusedThreadKey: String? = nil, replyToMessageId: String? = nil,
+                threadRootId: String? = nil, inThreadOnly: Bool? = nil) {
         self.requestID = requestID
         self.text = text
         self.attachments = attachments
@@ -125,6 +156,9 @@ public struct SavedQueuedMessage: Codable, Sendable, Equatable {
         self.error = error
         self.sendNext = sendNext
         self.focusedThreadKey = focusedThreadKey
+        self.replyToMessageId = replyToMessageId
+        self.threadRootId = threadRootId
+        self.inThreadOnly = inThreadOnly
     }
 }
 
