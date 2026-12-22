@@ -440,4 +440,90 @@ final class ApprovalDedupeAndStatusCardTests: XCTestCase {
     XCTAssertEqual(pairs.count, 2)
     XCTAssertEqual(pairs[0].answer, "Build all 3 pillars now")
   }
+
+  func testStructuredQuestionStepperEffectiveChoicesAndContext() throws {
+    let deploy = FleetQuestionItem(
+      itemId: "q1",
+      index: 1,
+      question: "Deploy #5, removing the 24 copies from the live guide?"
+    )
+    let merge = FleetQuestionItem(
+      itemId: "q2",
+      index: 2,
+      question: "Merge PR #4?"
+    )
+    let who = FleetQuestionItem(
+      itemId: "q3",
+      index: 3,
+      question: "Who should review #4?"
+    )
+    let explicit = FleetQuestionItem(
+      itemId: "q4",
+      index: 4,
+      question: "Deploy #5?",
+      choices: ["Staging only", "Production"]
+    )
+
+    XCTAssertEqual(SupervisorQuestionStepperLogic.effectiveChoices(for: deploy), ["Yes", "No"])
+    XCTAssertEqual(SupervisorQuestionStepperLogic.effectiveChoices(for: merge), ["Yes", "No"])
+    XCTAssertEqual(SupervisorQuestionStepperLogic.effectiveChoices(for: who), [])
+    XCTAssertEqual(SupervisorQuestionStepperLogic.effectiveChoices(for: explicit), ["Staging only", "Production"])
+
+    let question = try JSONDecoder().decode(FleetQuestion.self, from: Data("""
+    {
+      "id": "fq_sv",
+      "title": "Strictly Vacations updates",
+      "body": "Fallback body text for the PR.",
+      "project": "Strictly Vacations"
+    }
+    """.utf8))
+    let cardWithItemCtx = FleetCardBrief(
+      id: "c_sv",
+      kind: "agent-ask",
+      headline: "Strictly Vacations updates",
+      summary: "Summary text",
+      whatChanged: "Removed 24 duplicate entries and CI passed.",
+      questionItems: [FleetQuestionItem(itemId: "q1", index: 1, question: "Deploy #5?", context: "Item-level context here.")]
+    )
+    XCTAssertEqual(
+      SupervisorQuestionStepperLogic.contextSummary(item: cardWithItemCtx.questionItems[0], card: cardWithItemCtx, question: question),
+      "Item-level context here."
+    )
+
+    let cardWithFallback = FleetCardBrief(
+      id: "c_sv2",
+      kind: "agent-ask",
+      headline: "Strictly Vacations updates",
+      summary: "Summary text",
+      whatChanged: "Removed 24 duplicate entries and CI passed.",
+      questionItems: [deploy, merge]
+    )
+    XCTAssertEqual(
+      SupervisorQuestionStepperLogic.contextSummary(item: merge, card: cardWithFallback, question: question),
+      "Removed 24 duplicate entries and CI passed."
+    )
+
+    let dupCard = FleetCardBrief(
+      id: "c_dup",
+      kind: "agent-ask",
+      headline: "Merge PR #4?",
+      summary: "Merge PR #4?",
+      whatChanged: "Merge PR #4?",
+      questionItems: [merge]
+    )
+    let dupQuestion = try JSONDecoder().decode(FleetQuestion.self, from: Data("""
+    {
+      "id": "fq_dup",
+      "title": "Merge PR #4?",
+      "body": "Merge PR #4?"
+    }
+    """.utf8))
+    XCTAssertNil(SupervisorQuestionStepperLogic.contextSummary(item: merge, card: dupCard, question: dupQuestion))
+    XCTAssertNil(SupervisorQuestionStepperLogic.cardTitle(card: dupCard, question: dupQuestion, item: merge))
+
+    let completedCard = FleetCardBrief(id: "c_done", kind: "completed", questionItems: [deploy, merge])
+    let fyiCard = FleetCardBrief(id: "c_fyi", kind: "fyi", questionItems: [deploy, merge])
+    XCTAssertFalse(completedCard.hasStructuredQuestionItems)
+    XCTAssertFalse(fyiCard.hasStructuredQuestionItems)
+  }
 }

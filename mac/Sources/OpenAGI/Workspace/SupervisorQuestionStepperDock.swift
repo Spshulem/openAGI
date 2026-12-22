@@ -58,6 +58,103 @@ enum SupervisorQuestionStepperLogic {
     return nil
   }
 
+  private static let yesNoStarters: Set<String> = [
+    "should", "shall", "is", "are", "do", "does", "did", "can", "could", "may", "will", "would", "must", "has", "have",
+    "deploy", "merge", "publish", "ship", "release", "send", "push", "delete", "remove", "drop", "create", "add",
+    "run", "start", "stop", "approve", "close", "open", "update", "retry", "restart", "keep", "use", "enable", "disable",
+    "switch", "allow", "proceed", "continue", "confirm", "submit", "apply", "install", "upgrade", "migrate", "revert",
+    "rollback", "post", "share", "trigger", "rerun", "re-run", "rebuild", "archive", "unblock", "pin", "unpin", "reset", "clear"
+  ]
+
+  private static let boilerplateContextPhrases: [String] = [
+    "needs your decision",
+    "waiting for your input",
+    "answer them one at a time",
+    "separate questions need your answers"
+  ]
+
+  static func effectiveChoices(for item: FleetQuestionItem) -> [String] {
+    if !item.choices.isEmpty { return item.choices }
+    let trimmed = item.question.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard trimmed.hasSuffix("?") else { return [] }
+    let lower = trimmed.lowercased()
+    if lower.contains(" or ") || lower.contains(", or ") { return [] }
+    let afterLabel: String
+    if let colonRange = lower.range(of: ": ") {
+      afterLabel = String(lower[colonRange.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
+    } else {
+      afterLabel = lower
+    }
+    guard let firstWord = afterLabel.split(whereSeparator: { !$0.isLetter && $0 != "-" }).first else {
+      return []
+    }
+    return yesNoStarters.contains(String(firstWord)) ? ["Yes", "No"] : []
+  }
+
+  private static func normalizedKey(_ text: String) -> String {
+    text.lowercased()
+      .components(separatedBy: CharacterSet.alphanumerics.inverted)
+      .filter { !$0.isEmpty }
+      .joined(separator: " ")
+  }
+
+  private static func clampAtBoundary(_ text: String, maxLength: Int) -> String {
+    guard text.count > maxLength else { return text }
+    let prefix = String(text.prefix(maxLength))
+    if let sentenceEnd = prefix.lastIndex(where: { $0 == "." || $0 == "!" || $0 == "?" }),
+       prefix.distance(from: prefix.startIndex, to: sentenceEnd) >= maxLength / 2 {
+      return String(prefix[...sentenceEnd]).trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+    if let space = prefix.lastIndex(of: " "),
+       prefix.distance(from: prefix.startIndex, to: space) >= maxLength / 2 {
+      return String(prefix[..<space]).trimmingCharacters(in: .whitespacesAndNewlines) + "…"
+    }
+    return prefix.trimmingCharacters(in: .whitespacesAndNewlines) + "…"
+  }
+
+  static func cardTitle(card: FleetCardBrief, question: FleetQuestion, item: FleetQuestionItem) -> String? {
+    let raw = (card.headline ?? question.title).trimmingCharacters(in: .whitespacesAndNewlines)
+    let cleaned = FleetDecisionPresentation.displayText(raw).trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !cleaned.isEmpty else { return nil }
+    let titleKey = normalizedKey(cleaned)
+    let qKey = normalizedKey(item.question)
+    guard !titleKey.isEmpty else { return nil }
+    if titleKey == qKey || (!qKey.isEmpty && (titleKey.contains(qKey) || qKey.contains(titleKey))) {
+      return nil
+    }
+    return clampAtBoundary(cleaned, maxLength: 100)
+  }
+
+  static func contextSummary(item: FleetQuestionItem, card: FleetCardBrief, question: FleetQuestion) -> String? {
+    let candidates: [String?] = [
+      item.context,
+      card.whatChanged,
+      card.currentState,
+      card.context,
+      card.summary,
+      card.decisionView?.status.blocked.first,
+      card.decisionView?.status.done.first,
+      question.body
+    ]
+    let qKey = normalizedKey(item.question)
+    let titleKey = cardTitle(card: card, question: question, item: item).map(normalizedKey) ?? ""
+    for raw in candidates {
+      guard let raw else { continue }
+      let cleaned = FleetDecisionPresentation.displayText(raw).trimmingCharacters(in: .whitespacesAndNewlines)
+      guard cleaned.count >= 12 else { continue }
+      let key = normalizedKey(cleaned)
+      guard !key.isEmpty else { continue }
+      let lower = cleaned.lowercased()
+      if boilerplateContextPhrases.contains(where: { lower.contains($0) }) { continue }
+      if key == qKey || (!titleKey.isEmpty && key == titleKey) { continue }
+      if !qKey.isEmpty && qKey.count >= 16 && (key == qKey || key.hasPrefix(qKey) && key.count <= qKey.count + 10) {
+        continue
+      }
+      return clampAtBoundary(cleaned, maxLength: 240)
+    }
+    return nil
+  }
+
   static func buildSummaryPairs(
     items: [FleetQuestionItem],
     answers: [String: String]
@@ -84,6 +181,7 @@ struct SupervisorQuestionStepperDock: View {
   @State private var hiddenCardIds: Set<String> = []
   @State private var isCollapsed = false
   @State private var isSubmitting = false
+  @State private var showMoreContext = false
 
   private var visibleEntries: [(question: FleetQuestion, card: FleetCardBrief)] {
     fleet.activeStructuredQuestionCards.filter { !hiddenCardIds.contains($0.question.id) }
@@ -102,6 +200,19 @@ struct SupervisorQuestionStepperDock: View {
       let clampedQIdx = min(max(questionIndex, 0), max(0, items.count - 1))
       let item = items[clampedQIdx]
       let sourceBadge = sourceLabel(for: question)
+      let choices = SupervisorQuestionStepperLogic.effectiveChoices(for: item)
+      let cardTitleText = SupervisorQuestionStepperLogic.cardTitle(card: card, question: question, item: item)
+      let contextText = SupervisorQuestionStepperLogic.contextSummary(item: item, card: card, question: question)
+      let recommendationText: String? = {
+        guard item.recommendedChoice == nil,
+              let rec = item.recommendation?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !rec.isEmpty else { return nil }
+        return rec
+      }()
+      let unblocksText: String? = {
+        guard let u = item.unblocks?.trimmingCharacters(in: .whitespacesAndNewlines), !u.isEmpty else { return nil }
+        return u
+      }()
       let answers = draftAnswers[question.id] ?? [:]
       let skipped = skippedByCard[question.id] ?? []
       let currentAnswer = answers[item.itemId] ?? ""
@@ -110,30 +221,63 @@ struct SupervisorQuestionStepperDock: View {
       let canSubmit = !answers.values.filter { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }.isEmpty
 
       VStack(alignment: .leading, spacing: isCollapsed ? 0 : 8) {
-        // Header bar
-        HStack(spacing: 8) {
-          Image(systemName: "questionmark.circle")
-            .font(.system(size: 13, weight: .semibold))
-            .foregroundStyle(appearance.accent)
-          Text(FleetDecisionPresentation.displayText(item.question))
-            .font(.system(size: 12.5, weight: .semibold))
-            .foregroundStyle(appearance.ink)
-            .lineLimit(isCollapsed ? 1 : 3)
-            .fixedSize(horizontal: false, vertical: true)
-          Spacer(minLength: 6)
-
+        // Meta strip: source badge, optional PR badge, distinct card title, Q pager, collapse, dismiss
+        HStack(spacing: 6) {
           Text(sourceBadge)
-            .font(.system(size: 10, weight: .medium))
+            .font(.system(size: 10, weight: .semibold))
             .foregroundStyle(appearance.muted)
             .padding(.horizontal, 6)
             .padding(.vertical, 2)
             .background(appearance.surfaceActive, in: Capsule())
             .lineLimit(1)
 
+          if let prRef = card.prRef?.trimmingCharacters(in: .whitespacesAndNewlines), !prRef.isEmpty {
+            let prLabel = prRef.split(separator: "#").last.map { "PR #\($0)" } ?? prRef
+            if let rawUrl = card.prUrl,
+               let url = URL(string: rawUrl),
+               let scheme = url.scheme?.lowercased(),
+               scheme == "http" || scheme == "https" {
+              Button {
+                NSWorkspace.shared.open(url)
+              } label: {
+                HStack(spacing: 2) {
+                  Text(prLabel)
+                  Image(systemName: "arrow.up.right").font(.system(size: 8.5, weight: .semibold))
+                }
+                .font(.system(size: 10, weight: .semibold))
+                .foregroundStyle(appearance.accent)
+                .padding(.horizontal, 6)
+                .padding(.vertical, 2)
+                .background(appearance.accentSoft, in: Capsule())
+              }
+              .buttonStyle(.plain)
+              .help("Open \(prRef) in browser")
+            } else {
+              Text(prLabel)
+                .font(.system(size: 10, weight: .medium))
+                .foregroundStyle(appearance.muted)
+                .padding(.horizontal, 6)
+                .padding(.vertical, 2)
+                .background(appearance.surfaceActive, in: Capsule())
+                .lineLimit(1)
+            }
+          }
+
+          if let cardTitleText {
+            Text(cardTitleText)
+              .font(.system(size: 10.5, weight: .medium))
+              .foregroundStyle(appearance.muted)
+              .lineLimit(1)
+              .truncationMode(.tail)
+          }
+
+          Spacer(minLength: 4)
+
           if items.count > 1 {
             HStack(spacing: 4) {
               Button {
                 questionIndex = max(0, clampedQIdx - 1)
+                showMoreContext = false
               } label: {
                 Image(systemName: "arrow.left").font(.system(size: 10, weight: .semibold))
               }
@@ -141,12 +285,13 @@ struct SupervisorQuestionStepperDock: View {
               .disabled(clampedQIdx == 0)
               .foregroundStyle(clampedQIdx == 0 ? appearance.muted.opacity(0.4) : appearance.inkSecondary)
 
-              Text("\(clampedQIdx + 1)/\(items.count)")
-                .font(.system(size: 11, weight: .semibold, design: .monospaced))
+              Text("Q \(clampedQIdx + 1)/\(items.count)")
+                .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
                 .foregroundStyle(appearance.muted)
 
               Button {
                 questionIndex = min(items.count - 1, clampedQIdx + 1)
+                showMoreContext = false
               } label: {
                 Image(systemName: "arrow.right").font(.system(size: 10, weight: .semibold))
               }
@@ -179,10 +324,68 @@ struct SupervisorQuestionStepperDock: View {
           .help("Hide question dock (stays open in Needs You)")
         }
 
+        // Main question headline
+        HStack(alignment: .top, spacing: 7) {
+          Image(systemName: "questionmark.circle")
+            .font(.system(size: 13, weight: .semibold))
+            .foregroundStyle(appearance.accent)
+            .padding(.top, 1)
+          VStack(alignment: .leading, spacing: 2) {
+            if let lbl = item.label?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !lbl.isEmpty,
+               lbl.lowercased() != "main decision" {
+              Text(lbl)
+                .font(.system(size: 10, weight: .semibold))
+                .foregroundStyle(appearance.muted)
+                .textCase(.uppercase)
+            }
+            Text(FleetDecisionPresentation.displayText(item.question))
+              .font(.system(size: 12.5, weight: .semibold))
+              .foregroundStyle(appearance.ink)
+              .lineLimit(isCollapsed ? 1 : 3)
+              .fixedSize(horizontal: false, vertical: true)
+          }
+        }
+
         if !isCollapsed {
+          // Context, recommendation & unblocks
+          if contextText != nil || recommendationText != nil || unblocksText != nil {
+            VStack(alignment: .leading, spacing: 3) {
+              if let contextText {
+                let extraDetails = card.details?.trimmingCharacters(in: .whitespacesAndNewlines)
+                Text(showMoreContext && extraDetails != nil && !extraDetails!.isEmpty ? "\(contextText)\n\n\(FleetDecisionPresentation.displayText(extraDetails!))" : contextText)
+                  .font(.system(size: 11.5))
+                  .foregroundStyle(appearance.inkSecondary)
+                  .lineLimit(showMoreContext ? nil : 3)
+                  .fixedSize(horizontal: false, vertical: true)
+                if contextText.count > 140 || (extraDetails != nil && !extraDetails!.isEmpty) {
+                  Button(showMoreContext ? "Less" : "More") {
+                    withAnimation(.easeInOut(duration: 0.12)) { showMoreContext.toggle() }
+                  }
+                  .buttonStyle(.plain)
+                  .font(.system(size: 10.5, weight: .semibold))
+                  .foregroundStyle(appearance.accent)
+                }
+              }
+              if let recommendationText {
+                Text("Recommended: \(recommendationText)")
+                  .font(.system(size: 11, weight: .medium))
+                  .foregroundStyle(appearance.accent)
+                  .fixedSize(horizontal: false, vertical: true)
+              }
+              if let unblocksText {
+                Text("Unblocks: \(unblocksText)")
+                  .font(.system(size: 10.5))
+                  .foregroundStyle(appearance.muted)
+                  .fixedSize(horizontal: false, vertical: true)
+              }
+            }
+            .padding(.leading, 20)
+          }
+
           // Numbered selectable option rows
           VStack(alignment: .leading, spacing: 4) {
-            ForEach(Array(item.choices.enumerated()), id: \.offset) { optIdx, choice in
+            ForEach(Array(choices.enumerated()), id: \.offset) { optIdx, choice in
               let selected = FleetDecisionPresentation.identity(currentAnswer) == FleetDecisionPresentation.identity(choice)
               let isRec = SupervisorQuestionStepperLogic.isRecommendedOption(choice, item: item)
               let displayText = SupervisorQuestionStepperLogic.displayOptionText(choice)
@@ -241,7 +444,7 @@ struct SupervisorQuestionStepperDock: View {
                 }
               )
               HStack(spacing: 8) {
-                Text("\(item.choices.count + 1)")
+                Text("\(choices.count + 1)")
                   .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
                   .foregroundStyle(appearance.muted)
                   .frame(width: 18, height: 18)
@@ -263,8 +466,9 @@ struct SupervisorQuestionStepperDock: View {
               Button {
                 cardIndex = (clampedCardIdx + 1) % entries.count
                 questionIndex = 0
+                showMoreContext = false
               } label: {
-                Text("\(clampedCardIdx + 1) of \(entries.count) waiting")
+                Text("Card \(clampedCardIdx + 1)/\(entries.count) · Next ↻")
                   .font(.system(size: 10.5, weight: .medium))
                   .foregroundStyle(appearance.muted)
                   .padding(.horizontal, 7)
@@ -272,10 +476,10 @@ struct SupervisorQuestionStepperDock: View {
                   .background(appearance.surfaceActive, in: Capsule())
               }
               .buttonStyle(.plain)
+              .help("Switch to the next waiting Needs You card")
             }
 
-            if question.answerIn == "agent app",
-               let chat = question.openChat ?? question.chats.first,
+            if let chat = question.openChat ?? question.chats.first,
                let title = FleetChatOpener.buttonTitle(chat) {
               Button {
                 fleet.openChat(chat)

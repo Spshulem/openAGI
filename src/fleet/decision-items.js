@@ -17,6 +17,8 @@ export const GROUP_OPTION_RE = /^\s*(?:answer\s+(?:all|every|each)(?:\s+(?:the|o
 const ITEM_START_RE = /^\s*(?:[-*•]\s*)?(\d{1,2})[.)]\s+(.*)$/;
 const LABEL_RE = /^\*\*([^*]{2,80}?)\s*:?\s*\*\*\s*:?\s*(.*)$|^([A-Z][^:?.!]{1,60}):\s+(.*)$/;
 const YES_NO_RE = /^(?:should|shall|is|are|do|does|did|can|could|may|will|would|must|has|have)\b/i;
+const IMPERATIVE_YES_NO_RE = /^(?:deploy|merge|publish|ship|release|send|push|delete|remove|drop|create|add|run|start|stop|approve|close|open|update|retry|restart|keep|use|enable|disable|switch|allow|proceed|continue|confirm|submit|apply|install|upgrade|migrate|revert|rollback|post|share|trigger|re-?run|rebuild|archive|unblock|pin|unpin|reset|clear)\b/i;
+const LEAD_IN_BOILERPLATE_RE = /^(?:nothing\s+has\s+merged\s+yet\.?|original\s+questions?(?:,\s*unchanged)?:?|questions?:?|decisions?\s+needed:?|please\s+answer:?|to\s+proceed:?)$/i;
 const RECOMMEND_RE = /\b(?:recommend(?:s|ed|ation)?|suggests?|prefers?|leans?\s+(?:toward|to))\b/i;
 const UNBLOCKS_RE = /\b(?:unblocks?|blocks?|blocker\s+for|blocking|needed\s+(?:for|before)|required\s+(?:for|before)|so\s+(?:that\s+)?[^.?!]{3,60}\s+can|until\s+(?:this|then)|before\s+[^.?!]{3,60}\s+can)\b/i;
 
@@ -38,9 +40,10 @@ function stableId(index, label, question) {
   return `q${index}-${crypto.createHash("sha1").update(basis).digest("hex").slice(0, 8)}`;
 }
 
-// "restart it, or move it to another model" -> two choices; a yes/no
-// question -> Yes / No; anything else is answered in words.
-function inferChoices(question) {
+// "restart it, or move it to another model" -> two choices; a yes/no or
+// imperative action question ("Merge PR #4?", "Deploy #5...?") -> Yes / No;
+// anything else is answered in words.
+export function inferChoices(question) {
   const all = sentences(question);
   const asks = all.filter((s) => /\?\s*$/.test(s));
   // The asking sentence; an item phrased as a plain instruction ("restart
@@ -74,7 +77,10 @@ function inferChoices(question) {
     }
     if (a && b && a.toLowerCase() !== b.toLowerCase() && b.split(/\s+/).length <= 8) return [sentenceCase(a), sentenceCase(b)];
   }
-  if (asks.length && asks.every((s) => YES_NO_RE.test(s.replace(/^.*?:\s*/, "")) && !/,?\s+or\s+/i.test(s))) return ["Yes", "No"];
+  if (asks.length && asks.every((s) => {
+    const stripped = s.replace(/^.*?:\s*/, "").trim();
+    return (YES_NO_RE.test(stripped) || IMPERATIVE_YES_NO_RE.test(stripped)) && !/,?\s+or\s+/i.test(stripped);
+  })) return ["Yes", "No"];
   return [];
 }
 
@@ -108,27 +114,50 @@ export function extractQuestionItems(text) {
   const lines = source.split("\n");
   const lists = [];
   let current = null;
-  for (const line of lines) {
+  for (let lineIdx = 0; lineIdx < lines.length; lineIdx++) {
+    const line = lines[lineIdx];
     const m = ITEM_START_RE.exec(line);
     if (m) {
       const n = Number(m[1]);
-      if (!current || n !== current.at(-1).index + 1) {
+      if (!current || n !== current.items.at(-1).index + 1) {
         if (n !== 1) { current = null; continue; }
-        current = [];
+        current = { startLine: lineIdx, items: [] };
         lists.push(current);
       }
-      current.push({ index: n, body: m[2] });
+      current.items.push({ index: n, body: m[2] });
     } else if (current && line.trim() && !/^\s*#{1,6}\s/.test(line) && !/^[A-Z][A-Za-z ]{2,40}:\s*$/.test(line.trim())) {
       // A wrapped or indented continuation of the current item.
-      if (/^\s+\S/.test(line) || !/^[A-Z][^.]{0,40}:\s/.test(line.trim())) current.at(-1).body += ` ${line.trim()}`;
+      if (/^\s+\S/.test(line) || !/^[A-Z][^.]{0,40}:\s/.test(line.trim())) current.items.at(-1).body += ` ${line.trim()}`;
       else current = null;
     } else if (current && !line.trim()) {
       // A blank line may sit between items; a following non-item ends it.
     }
   }
-  const asking = lists.filter((list) => list.length >= 2 && list.filter((it) => /\?/.test(it.body)).length >= 2);
-  const list = asking.at(-1);
-  if (!list) return [];
+  const asking = lists.filter((entry) => entry.items.length >= 2 && entry.items.filter((it) => /\?/.test(it.body)).length >= 2);
+  const picked = asking.at(-1);
+  if (!picked) return [];
+  const list = picked.items;
+  // Extract concise lead-in context from lines immediately before the list
+  // when they carry real prose (not boilerplate headers).
+  const leadInLines = [];
+  for (let i = picked.startLine - 1; i >= 0 && leadInLines.length < 3; i--) {
+    const trimmed = lines[i].trim();
+    if (!trimmed) {
+      if (leadInLines.length > 0) break;
+      continue;
+    }
+    if (/^\s*#{1,6}\s/.test(trimmed)) break;
+    // Strip trailing boilerplate sentence fragments on a combined line
+    // like "Nothing has merged yet. Original questions, unchanged:".
+    const nonBoilerplate = sentences(trimmed)
+      .filter((s) => !LEAD_IN_BOILERPLATE_RE.test(s.trim()))
+      .join(" ")
+      .trim();
+    if (!nonBoilerplate || LEAD_IN_BOILERPLATE_RE.test(nonBoilerplate)) continue;
+    leadInLines.unshift(nonBoilerplate);
+  }
+  const rawLeadIn = clean(leadInLines.join(" "), 220);
+  const leadInContext = rawLeadIn.length >= 20 ? rawLeadIn : null;
   // More than the walkthrough can show: the list is marked truncated so
   // answering the shown questions never closes the ask.
   const truncated = list.length > MAX_QUESTION_ITEMS;
@@ -145,7 +174,9 @@ export function extractQuestionItems(text) {
     const question = clean(questionParts.length ? questionParts.join(" ") : rest, 400);
     const recommendation = clean(parts.find((s) => RECOMMEND_RE.test(s) && !/\?\s*$/.test(s)) ?? "", 240) || null;
     const unblocks = clean(parts.find((s) => UNBLOCKS_RE.test(s) && !/\?\s*$/.test(s) && s !== recommendation) ?? "", 240) || null;
-    const context = clean(parts.filter((s) => !/\?/.test(s) && s !== recommendation && s !== unblocks).join(" "), 300) || null;
+    const ownContext = clean(parts.filter((s) => !/\?/.test(s) && s !== recommendation && s !== unblocks).join(" "), 300) || null;
+    const qPrefix = question.toLowerCase().slice(0, 30);
+    const context = ownContext || (leadInContext && (!qPrefix || !leadInContext.toLowerCase().includes(qPrefix)) ? leadInContext : null);
     return {
       itemId: stableId(it.index, label, question),
       index: it.index,

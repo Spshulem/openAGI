@@ -1064,6 +1064,100 @@ struct AnsweredQuestionsSummary: Equatable, Identifiable {
     let pairs: [AnsweredQuestionPair]
 }
 
+enum SupervisorQuestionStepperPresentation {
+    private static let yesNoStarters: Set<String> = [
+        "should", "shall", "is", "are", "do", "does", "did", "can", "could", "may", "will", "would", "must", "has", "have",
+        "deploy", "merge", "publish", "ship", "release", "send", "push", "delete", "remove", "drop", "create", "add",
+        "run", "start", "stop", "approve", "close", "open", "update", "retry", "restart", "keep", "use", "enable", "disable",
+        "switch", "allow", "proceed", "continue", "confirm", "submit", "apply", "install", "upgrade", "migrate", "revert",
+        "rollback", "post", "share", "trigger", "rerun", "re-run", "rebuild", "archive", "unblock", "pin", "unpin", "reset", "clear"
+    ]
+
+    private static let boilerplateContextPhrases: [String] = [
+        "needs your decision",
+        "waiting for your input",
+        "answer them one at a time",
+        "separate questions need your answers"
+    ]
+
+    static func effectiveChoices(for item: SupervisorQuestionItem) -> [String] {
+        if !item.choices.isEmpty { return item.choices }
+        let trimmed = item.question.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.hasSuffix("?") else { return [] }
+        let lower = trimmed.lowercased()
+        if lower.contains(" or ") || lower.contains(", or ") { return [] }
+        let afterLabel: String
+        if let colonRange = lower.range(of: ": ") {
+            afterLabel = String(lower[colonRange.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
+        } else {
+            afterLabel = lower
+        }
+        guard let firstWord = afterLabel.split(whereSeparator: { !$0.isLetter && $0 != "-" }).first else {
+            return []
+        }
+        return yesNoStarters.contains(String(firstWord)) ? ["Yes", "No"] : []
+    }
+
+    private static func normalizedKey(_ text: String) -> String {
+        text.lowercased()
+            .components(separatedBy: CharacterSet.alphanumerics.inverted)
+            .filter { !$0.isEmpty }
+            .joined(separator: " ")
+    }
+
+    private static func clamp(_ text: String, maxLength: Int) -> String {
+        guard text.count > maxLength else { return text }
+        let prefix = String(text.prefix(maxLength))
+        if let end = prefix.lastIndex(where: { $0 == "." || $0 == "!" || $0 == "?" }),
+           prefix.distance(from: prefix.startIndex, to: end) >= maxLength / 2 {
+            return String(prefix[...end]).trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        if let space = prefix.lastIndex(of: " "),
+           prefix.distance(from: prefix.startIndex, to: space) >= maxLength / 2 {
+            return String(prefix[..<space]).trimmingCharacters(in: .whitespacesAndNewlines) + "…"
+        }
+        return prefix.trimmingCharacters(in: .whitespacesAndNewlines) + "…"
+    }
+
+    static func cardTitle(card: SupervisorCard, item: SupervisorQuestionItem) -> String? {
+        let cleaned = card.headline.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleaned.isEmpty else { return nil }
+        let titleKey = normalizedKey(cleaned)
+        let qKey = normalizedKey(item.question)
+        guard !titleKey.isEmpty else { return nil }
+        if titleKey == qKey || (!qKey.isEmpty && (titleKey.contains(qKey) || qKey.contains(titleKey))) {
+            return nil
+        }
+        return clamp(cleaned, maxLength: 90)
+    }
+
+    static func dockContext(item: SupervisorQuestionItem, card: SupervisorCard) -> String? {
+        let candidates: [String?] = [
+            item.context,
+            card.brief?.whatChanged,
+            card.brief?.currentState,
+            card.brief?.context,
+            card.summary,
+            card.agentSummary
+        ]
+        let qKey = normalizedKey(item.question)
+        let titleKey = cardTitle(card: card, item: item).map(normalizedKey) ?? ""
+        for raw in candidates {
+            guard let cleaned = raw?.trimmingCharacters(in: .whitespacesAndNewlines), cleaned.count >= 12 else { continue }
+            let key = normalizedKey(cleaned)
+            guard !key.isEmpty else { continue }
+            let lower = cleaned.lowercased()
+            if boilerplateContextPhrases.contains(where: { lower.contains($0) }) { continue }
+            if key == qKey || (!titleKey.isEmpty && key == titleKey) { continue }
+            if !qKey.isEmpty && qKey.count >= 16 && (key == qKey || key.hasPrefix(qKey) && key.count <= qKey.count + 10) {
+                continue
+            }
+            return clamp(cleaned, maxLength: 220)
+        }
+        return nil
+    }
+}
+
 /// Docked above the iOS Supervisor composer whenever an open card has
 /// structured `questionItems`. Lets the owner step through every question with
 /// numbered tap rows, inline "Other" text, Skip, and Continue/Send without ever
@@ -1074,6 +1168,7 @@ struct SupervisorQuestionStepperDock: View {
     let card: SupervisorCard
     let onDismiss: () -> Void
     let onSubmitted: (AnsweredQuestionsSummary) -> Void
+    let onOpenDetails: (() -> Void)?
 
     @State private var model: QuestionWalkthroughModel
     @State private var customText = ""
@@ -1084,11 +1179,13 @@ struct SupervisorQuestionStepperDock: View {
         card: SupervisorCard,
         store: QuestionItemsDraftStore? = nil,
         onDismiss: @escaping () -> Void,
-        onSubmitted: @escaping (AnsweredQuestionsSummary) -> Void
+        onSubmitted: @escaping (AnsweredQuestionsSummary) -> Void,
+        onOpenDetails: (() -> Void)? = nil
     ) {
         self.card = card
         self.onDismiss = onDismiss
         self.onSubmitted = onSubmitted
+        self.onOpenDetails = onOpenDetails
         _model = State(initialValue: QuestionWalkthroughModel(card: card, store: store ?? .shared))
     }
 
@@ -1108,10 +1205,73 @@ struct SupervisorQuestionStepperDock: View {
     var body: some View {
         if let item = model.current {
             let draft = model.draft(for: item.itemId)
+            let choices = SupervisorQuestionStepperPresentation.effectiveChoices(for: item)
+            let cardTitleText = SupervisorQuestionStepperPresentation.cardTitle(card: card, item: item)
+            let contextText = SupervisorQuestionStepperPresentation.dockContext(item: item, card: card)
             let isLast = !model.canGoNext
             let payload = model.payload
             VStack(alignment: .leading, spacing: 8) {
-                // Header: ? question + ← 1/N → + collapse
+                // Metadata strip: #project, PR badge, Q pager, collapse
+                HStack(spacing: 6) {
+                    if let proj = card.project?.trimmingCharacters(in: .whitespacesAndNewlines), !proj.isEmpty {
+                        Text("#\(proj)")
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(Theme.muted)
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 2)
+                            .background(Theme.ink.opacity(0.07), in: Capsule())
+                            .lineLimit(1)
+                    }
+                    if let prRef = card.prRef?.trimmingCharacters(in: .whitespacesAndNewlines), !prRef.isEmpty {
+                        let prLabel = prRef.split(separator: "#").last.map { "PR #\($0)" } ?? prRef
+                        Text(prLabel)
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(Theme.live)
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 2)
+                            .background(Theme.live.opacity(0.12), in: Capsule())
+                            .lineLimit(1)
+                    }
+                    Spacer(minLength: 4)
+                    if model.items.count > 1 {
+                        HStack(spacing: 4) {
+                            Button { model.back(); syncOtherField() } label: {
+                                Image(systemName: "arrow.left").font(.caption.weight(.semibold))
+                                    .frame(width: 26, height: 26)
+                            }
+                            .disabled(!model.canGoBack)
+                            Text("Q \(model.pageIndex + 1)/\(model.items.count)")
+                                .font(.caption2.weight(.semibold))
+                                .monospacedDigit()
+                                .foregroundStyle(Theme.muted)
+                            Button { model.next(); syncOtherField() } label: {
+                                Image(systemName: "arrow.right").font(.caption.weight(.semibold))
+                                    .frame(width: 26, height: 26)
+                            }
+                            .disabled(!model.canGoNext)
+                        }
+                        .buttonStyle(.plain)
+                        .foregroundStyle(Theme.muted)
+                    }
+                    Button(action: onDismiss) {
+                        Image(systemName: "chevron.down")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(Theme.muted)
+                            .frame(width: 26, height: 26)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Collapse questions")
+                }
+
+                if let cardTitleText {
+                    Text(cardTitleText)
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(Theme.muted)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                }
+
+                // Header: ? question
                 HStack(alignment: .top, spacing: 8) {
                     Image(systemName: "questionmark.circle")
                         .font(.subheadline.weight(.semibold))
@@ -1123,39 +1283,37 @@ struct SupervisorQuestionStepperDock: View {
                         .foregroundStyle(Theme.ink)
                         .fixedSize(horizontal: false, vertical: true)
                         .frame(maxWidth: .infinity, alignment: .leading)
-                    if model.items.count > 1 {
-                        HStack(spacing: 4) {
-                            Button { model.back(); syncOtherField() } label: {
-                                Image(systemName: "arrow.left").font(.caption.weight(.semibold))
-                                    .frame(width: 28, height: 28)
-                            }
-                            .disabled(!model.canGoBack)
-                            Text("\(model.pageIndex + 1)/\(model.items.count)")
-                                .font(.caption.weight(.semibold))
-                                .monospacedDigit()
+                }
+
+                // Context, recommendation & unblocks
+                if contextText != nil || item.recommendation != nil || item.unblocks != nil {
+                    VStack(alignment: .leading, spacing: 3) {
+                        if let contextText {
+                            Text(contextText)
+                                .font(.caption)
                                 .foregroundStyle(Theme.muted)
-                            Button { model.next(); syncOtherField() } label: {
-                                Image(systemName: "arrow.right").font(.caption.weight(.semibold))
-                                    .frame(width: 28, height: 28)
-                            }
-                            .disabled(!model.canGoNext)
+                                .lineLimit(3)
+                                .fixedSize(horizontal: false, vertical: true)
                         }
-                        .buttonStyle(.plain)
-                        .foregroundStyle(Theme.muted)
+                        if let rec = item.recommendation?.trimmingCharacters(in: .whitespacesAndNewlines), !rec.isEmpty {
+                            Text("Recommended: \(rec)")
+                                .font(.caption.weight(.medium))
+                                .foregroundStyle(Theme.live)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                        if let unblocks = item.unblocks?.trimmingCharacters(in: .whitespacesAndNewlines), !unblocks.isEmpty {
+                            Text("Unblocks: \(unblocks)")
+                                .font(.caption2)
+                                .foregroundStyle(Theme.muted)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
                     }
-                    Button(action: onDismiss) {
-                        Image(systemName: "chevron.down")
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(Theme.muted)
-                            .frame(width: 28, height: 28)
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel("Collapse questions")
+                    .padding(.leading, 24)
                 }
 
                 // Numbered selectable rows
                 VStack(spacing: 5) {
-                    ForEach(Array(item.choices.enumerated()), id: \.offset) { idx, choice in
+                    ForEach(Array(choices.enumerated()), id: \.offset) { idx, choice in
                         let selected = draft?.answer == choice
                         let recommended = QuestionItemsText.isRecommended(choice, by: item.recommendation)
                             || choice.localizedCaseInsensitiveContains("(recommended)")
@@ -1201,7 +1359,7 @@ struct SupervisorQuestionStepperDock: View {
                     }
 
                     if item.freeText {
-                        let otherIdx = item.choices.count + 1
+                        let otherIdx = choices.count + 1
                         HStack(spacing: 8) {
                             Text("\(otherIdx)")
                                 .font(.caption.weight(.bold))
@@ -1234,6 +1392,13 @@ struct SupervisorQuestionStepperDock: View {
                 }
 
                 HStack(spacing: 8) {
+                    if let onOpenDetails {
+                        Button("Details", action: onOpenDetails)
+                            .font(.footnote.weight(.medium))
+                            .foregroundStyle(Theme.live)
+                            .padding(.horizontal, 4)
+                            .frame(minHeight: 34)
+                    }
                     Spacer()
                     Button("Skip") {
                         model.skipCurrent()
@@ -1299,7 +1464,8 @@ struct SupervisorQuestionStepperDock: View {
             editingOther = false
             return
         }
-        if item.choices.contains(answer) {
+        let choices = SupervisorQuestionStepperPresentation.effectiveChoices(for: item)
+        if choices.contains(answer) {
             customText = ""
             editingOther = false
         } else {

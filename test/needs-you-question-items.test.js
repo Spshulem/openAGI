@@ -605,3 +605,41 @@ test("review (#403): ordinary action alternatives are not rewritten as units", (
   const [day] = extractQuestionItems("1. Should we deploy on Monday or postpone until Friday?\n2. Should we add Redis?");
   assert.deepEqual(day.choices, ["Deploy on Monday", "Postpone until Friday"]);
 });
+
+test("imperative yes/no questions get Yes/No choices and inherit non-boilerplate lead-in context", () => {
+  const ask = [
+    "Strictly Vacations PR #4 and #5 both passed checks and preview looks clean.",
+    "1. Deploy #5, removing the 24 copies from the live guide?",
+    "2. Merge PR #4?"
+  ].join("\n");
+  const items = extractQuestionItems(ask);
+  assert.equal(items.length, 2);
+  assert.deepEqual(items[0].choices, ["Yes", "No"]);
+  assert.deepEqual(items[1].choices, ["Yes", "No"]);
+  assert.match(items[0].context, /Strictly Vacations PR #4 and #5/);
+  assert.match(items[1].context, /Strictly Vacations PR #4 and #5/);
+
+  // Boilerplate header lines are never copied into item context.
+  const boilerplateOnly = [
+    "Nothing has merged yet. Original questions, unchanged:",
+    "1. Deploy #5?",
+    "2. Merge PR #4?"
+  ].join("\n");
+  const bpItems = extractQuestionItems(boilerplateOnly);
+  assert.equal(bpItems[0].context, null);
+  assert.equal(bpItems[1].context, null);
+});
+
+test("buildSupervisorCard backfills Yes/No choices onto legacy savedDefs with empty choices", () => {
+  const card = buildSupervisorCard(groupedQuestion({
+    title: "Strictly Vacations: deploy and merge decisions",
+    meta: {
+      questionItemDefs: [
+        { itemId: "q1-deploy", index: 1, label: null, question: "Deploy #5, removing the 24 copies from the live guide?", context: null, choices: [], freeText: true, recommendation: null, unblocks: null },
+        { itemId: "q2-merge", index: 2, label: null, question: "Merge PR #4?", context: null, choices: [], freeText: true, recommendation: null, unblocks: null }
+      ]
+    }
+  }), { now: NOW });
+  assert.deepEqual(card.questionItems[0].choices, ["Yes", "No"]);
+  assert.deepEqual(card.questionItems[1].choices, ["Yes", "No"]);
+});
