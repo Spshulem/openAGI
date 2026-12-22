@@ -13,3 +13,11 @@ The Simulator captures don't establish physical-device keyboard clearance, large
 ## Notification presentation
 
 [Expanded approval](approval.png) — on the same isolated simulator, the QA harness requested system permission for the unpaired app. XCTest tapped Allow, backgrounded the app, and long-pressed the banner injected by `simctl push` using [the inert payload](../../../mobile/fixtures/approval-smoke.apns). Both Approve and Deny existed in SpringBoard. Neither button was tapped. This verifies the app’s registered category, not production APNs delivery or notification service extension decryption.
+
+## Tap-through verification
+
+XCTest subsequently passed both `testInboxPrimaryHasItsOwnRowAndDeckOpensDecision` and `testAccessibilityTextSizeKeepsRowsAndDecisionReadable` on the same simulator without the direct-navigation arguments. The first test measures the primary button and checks that tapping the deck opens the decision and scrolling reveals Open Agent Chat. The second opens the decision from the list at the largest accessibility text size.
+
+[Decision opened from the deck](decision-small.png) · [Largest accessibility text](ax-small.png)
+
+The decision regression opened the thread, checked each option appeared once, typed a reply into the initially empty field, closed it without sending and verified the detailed, sparse and older decisions. [Reply and keyboard](reply-small.png) · [Dismiss confirmation](dismiss-small.png)
