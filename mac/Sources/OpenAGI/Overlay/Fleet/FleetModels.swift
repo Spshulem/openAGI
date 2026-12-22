@@ -851,6 +851,12 @@ struct FleetCardBrief: Decodable, Equatable {
   /// Two or more questions: the card is answered question by question.
   var hasQuestionItems: Bool { questionItems.count >= 2 }
 
+  /// Structured Q&A cards eligible for the docked stepper above the composer:
+  /// any `agent-card` with 1+ structured questions, or any 2+ multi-question card.
+  var hasStructuredQuestionItems: Bool {
+    !questionItems.isEmpty && (kind == "agent-card" || questionItems.count >= 2)
+  }
+
   /// Kinds that only report: a completed or FYI card never shows the
   /// question walkthrough, even if it lists questions.
   static let updateKinds: Set<String> = ["completed", "fyi", "update", "info"]
@@ -1086,16 +1092,17 @@ struct FleetQuestionItem: Decodable, Equatable, Identifiable {
   var context: String? = nil
   var choices: [String] = []
   var freeText: Bool = true
+  var multiSelect: Bool = false
   var recommendation: String? = nil
   var unblocks: String? = nil
   var state = FleetQuestionItemState()
 
   var id: String { itemId }
 
-  enum CodingKeys: String, CodingKey { case itemId, index, label, question, context, choices, freeText, recommendation, unblocks, state }
+  enum CodingKeys: String, CodingKey { case itemId, index, label, question, context, choices, freeText, multiSelect, recommendation, unblocks, state }
 
   init(itemId: String, index: Int = 0, label: String? = nil, question: String, context: String? = nil,
-       choices: [String] = [], freeText: Bool = true, recommendation: String? = nil, unblocks: String? = nil,
+       choices: [String] = [], freeText: Bool = true, multiSelect: Bool = false, recommendation: String? = nil, unblocks: String? = nil,
        state: FleetQuestionItemState = FleetQuestionItemState()) {
     self.itemId = itemId
     self.index = index
@@ -1104,6 +1111,7 @@ struct FleetQuestionItem: Decodable, Equatable, Identifiable {
     self.context = context
     self.choices = choices
     self.freeText = freeText
+    self.multiSelect = multiSelect
     self.recommendation = recommendation
     self.unblocks = unblocks
     self.state = state
@@ -1130,6 +1138,7 @@ struct FleetQuestionItem: Decodable, Equatable, Identifiable {
       .filter { !$0.isEmpty && seen.insert($0).inserted }
     // With no choices the only way to answer is typing.
     freeText = (((try? c.decodeIfPresent(Bool.self, forKey: .freeText)) ?? nil) ?? true) || choices.isEmpty
+    multiSelect = ((try? c.decodeIfPresent(Bool.self, forKey: .multiSelect)) ?? nil) ?? false
     recommendation = Self.text(c, .recommendation)
     unblocks = Self.text(c, .unblocks)
     state = ((try? c.decodeIfPresent(FleetQuestionItemState.self, forKey: .state)) ?? nil) ?? FleetQuestionItemState()
@@ -1158,6 +1167,19 @@ struct FleetQuestionItem: Decodable, Equatable, Identifiable {
 }
 
 /// Counts over a card's questions, as the hub sent them.
+struct AnsweredQuestionPair: Equatable {
+  let question: String
+  let answer: String
+}
+
+struct AnsweredQuestionSummary: Identifiable, Equatable {
+  let id: String
+  let questionId: String
+  let sourceLabel: String
+  let answeredAt: Date
+  let pairs: [AnsweredQuestionPair]
+}
+
 struct FleetQuestionItemsSummary: Decodable, Equatable {
   var total = 0
   var unanswered = 0
