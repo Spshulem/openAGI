@@ -1,0 +1,11 @@
+# Supervisor inbox and chat verification
+
+Follow-up to #754. Synthetic checkout fixture, iPhone 17 Pro simulator on BuildBot1 (iOS 27.2). Before: d82d6873 with the long action fixture and the test-only Fleet load enabled. After: 1cb10f72 with the notification work in progress. Temporary launch flags selected the destinations directly; these are layout captures, not evidence of gesture routing.
+
+| Surface | Before | After |
+| --- | --- | --- |
+| Inbox | [Narrow approval, 15 badge](before-inbox.png) | [Two lines, separate Open Chat and Dismiss, 12 badge](after-inbox.png) |
+| Chat | [Clipped goal and status, 12 chip vs 15 badge](before-deck.png) | [Readable goal and View decision, both 12](after-deck.png) |
+| Thread | — | [Needs you, PR link, decision context](after-detail.png) |
+
+The Simulator captures don't establish physical-device keyboard clearance, large text on Duo, live error recovery, or owner acceptance.
