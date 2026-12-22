@@ -4416,9 +4416,25 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
         // Only an explicit catalog refresh launches capability probes. Routine
         // status polling and key saves must not start CLIs or contact vendors.
         const discover = method === "GET" && url.searchParams.get("catalog") === "1";
+        const withTimeout = (promise, fallback, ms = 4_500) => {
+          let timer;
+          return Promise.race([
+            Promise.resolve(promise).catch(() => fallback),
+            new Promise((resolve) => {
+              timer = setTimeout(() => resolve(fallback), ms);
+              timer.unref?.();
+            })
+          ]).finally(() => clearTimeout(timer));
+        };
+        const emptyCli = {
+          claudeCli: { available: false, installed: false, signedIn: false, models: [], model: process.env.CLAUDE_CLI_MODEL?.trim() || "default" },
+          codexCli: { available: false, installed: false, signedIn: false, models: [], model: process.env.CODEX_CLI_MODEL?.trim() || "auto" }
+        };
         const [cli, openai, anthropic, agy] = await Promise.all([
-          setupCliStatus(), discover && providerCatalog("openai"), discover && providerCatalog("anthropic"),
-          discover && localModels("agy")
+          withTimeout(setupCliStatus(), emptyCli),
+          discover && withTimeout(providerCatalog("openai"), { source: "api", models: [], issue: "unavailable" }),
+          discover && withTimeout(providerCatalog("anthropic"), { source: "api", models: [], issue: "unavailable" }),
+          discover && withTimeout(localModels("agy"), [])
         ]);
         if (discover) {
           Object.assign(settings.providers.openai, openai);
@@ -4427,7 +4443,7 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
           await Promise.all(["claude", "codex"].map(async kind => {
             const status = cli[kind + "Cli"];
             if (!status.available) return;
-            const live = await localModels(kind, { subscription: true });
+            const live = await withTimeout(localModels(kind, { subscription: true }), []);
             if (live.length) {
               const defaults = status.models.filter(m => ["auto", "default"].includes(m.id));
               status.models = [...new Map([...defaults, ...live].map(m => [m.id, m])).values()];

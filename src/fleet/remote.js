@@ -21,6 +21,7 @@ import { rankCombinedSearchResults, searchFleet } from './search.js';
 import { INLINE_TEXT_MAX, MAX_HANDOFF_FILES, filesFingerprint, isLongTextRef, longTextFileName, longTextPointer, uploadInChunks } from './handoff-blobs.js';
 import { ageFreshness, markCardEvidence, prEvidence } from './freshness.js';
 import { foldTerminalOutcome, mergeCardBlocked, terminalEntry } from './terminal-prs.js';
+import { scheduledPortfolioCadence } from './brief.js';
 import { appendSharedThreadMessages } from '../shared-conversations.js';
 
 // How an answer's actor crosses the link to the fleet computer. The owner's
@@ -63,6 +64,13 @@ export function createFleetCapability(supervisor) {
     async invoke(operation, payload, { expiresAt = null } = {}) {
       if (operation !== 'request' || !payload || !isFleetCapabilityRequest(payload.method, payload.path)) {
         throw new Error('Unsupported fleet request');
+      }
+      // An acknowledgement belongs to the authenticated capability envelope,
+      // never to query parameters supplied to the public state route.
+      if (payload.method === 'GET' && payload.path === '/fleet/api/state' && Array.isArray(payload.briefReceipts)) {
+        const ids = payload.briefReceipts.slice(-30);
+        supervisor.runtime?.cron?.confirmBriefDelivery?.(ids);
+        supervisor.store?.removeConfirmedBriefs?.(ids);
       }
       const deadlineAt = Date.parse(expiresAt ?? '');
       const url = new URL(payload.path, 'http://localhost');
@@ -705,7 +713,12 @@ export class RemoteFleetSupervisor {
       let activeNodeId = this.nodeId;
       let result;
       try {
-        result = await this.runtime.nodeCapabilities.dispatch(this.nodeId, 'fleet-supervisor', 'request', payload, { timeoutMs: effectiveTimeoutMs });
+        // Keep receipts off the failover payload. Only the selected worker
+        // can own a brief mirrored from its pending notices.
+        const receipts = method === 'GET' && path === '/fleet/api/state'
+          ? this.deliveredChatNoticeIds.filter(id => id.startsWith('brief:')).slice(-30).map(id => id.slice(6)) : [];
+        result = await this.runtime.nodeCapabilities.dispatch(this.nodeId, 'fleet-supervisor', 'request',
+          receipts.length ? { ...payload, briefReceipts: receipts } : payload, { timeoutMs: effectiveTimeoutMs });
       } catch (primaryErr) {
         const primaryMsg = String(primaryErr?.message ?? '');
         const primaryOffline = /selected node is not connected|no poll in|not connected/i.test(primaryMsg);
@@ -778,7 +791,7 @@ export class RemoteFleetSupervisor {
           if (this.lastOwnerAckAtMs > curAck) this.state.lastOwnerAckAt = new Date(this.lastOwnerAckAtMs).toISOString();
         }
         this.mirrorQuestions();
-        this.mirrorPendingChatNotices(result.state.pendingChatNotices);
+        this.mirrorPendingChatNotices(result.state.pendingChatNotices, activeNodeId);
         this.mirrorActiveWork(result.activeWork ?? result.response?.body?.activeWork ?? null);
         this.emitIfChanged();
       }
@@ -1255,7 +1268,7 @@ export class RemoteFleetSupervisor {
     }
     const fetchFresh = () => {
       if (!this._lbRefreshPromise || forceRefresh) {
-        const p = this.request('GET', '/fleet/api/load-balancer', { refresh: forceRefresh })
+        const p = this.request('GET', '/fleet/api/load-balancer', { refresh: forceRefresh }, { timeoutMs: 25_000 })
           .then((body) => {
             if (!Array.isArray(body?.providers) && !Array.isArray(body?.accounts)) throw new Error('Invalid fleet load balancer response');
             if (this._lbRefreshPromise === p) {
@@ -2686,20 +2699,68 @@ export class RemoteFleetSupervisor {
       }
     }
   }
-  mirrorPendingChatNotices(notices) {
+  // The owner reads the main's shared Supervisor thread (including the
+  // phone's morning-brief route). Scheduled reports are not proactive asks.
+  postScheduledBrief(text, { messageId, metadata, media, at = new Date().toISOString() }) {
+    const store = this.runtime.agentHost?.store;
+    const result = appendSharedThreadMessages(store, 'supervisor', {
+      messages: [{ id: messageId, role: 'assistant', text: redactSecrets(text), at, portfolioBrief: metadata, media }]
+    });
+    const sessionId = 'devices:supervisor:main';
+    const saved = row => row.id === messageId && row.role === 'assistant'
+      && row.metadata?.kind === 'portfolio_brief' && row.metadata.scheduledJobId === metadata.scheduledJobId;
+    const session = store.getSession(sessionId);
+    if (!session.messages.some(saved) && !store.archivedMessages?.(sessionId)?.some(saved)) {
+      return { posted: false, reason: 'brief-not-persisted' };
+    }
+    if (result.appended.length) this.runtime.events?.emit?.('conversation.updated', { sessionId, at, metadata });
+    return { posted: true, deliveredLocal: true, messageId };
+  }
+
+  mirrorPendingChatNotices(notices, sourceNodeId = this.nodeId) {
     if (!Array.isArray(notices) || !notices.length) return;
     const sessionStore = this.runtime?.agentHost?.store;
     if (!sessionStore || typeof sessionStore.appendMessage !== 'function') return;
     const cutoffMs = Date.now() - 24 * 60 * 60 * 1000;
     for (const notice of notices) {
       if (!notice || typeof notice.id !== 'string' || !notice.id || typeof notice.text !== 'string' || !notice.text) continue;
-      if (this.deliveredChatNoticeIds.includes(notice.id) || this.deliveringChatNoticeIds.has(notice.id)) continue;
+      // Older hubs marked a proactive notice handled even when suppressed.
+      // Never use that bit as evidence that a scheduled brief was persisted.
+      const receiptId = notice.kind === 'portfolio_brief' ? 'brief:' + notice.id : notice.id;
+      if (this.deliveredChatNoticeIds.includes(receiptId) || this.deliveringChatNoticeIds.has(notice.id)) continue;
       const noticeAtMs = Date.parse(String(notice.at ?? ''));
       if (Number.isFinite(noticeAtMs) && noticeAtMs < cutoffMs) continue;
       this.deliveringChatNoticeIds.add(notice.id);
       const task = (async () => {
         const atIso = typeof notice.at === 'string' ? notice.at : new Date().toISOString();
         const kind = typeof notice.kind === 'string' ? notice.kind : 'proactive_supervisor';
+        if (kind === 'portfolio_brief') {
+          const meta = notice.metadata;
+          const job = { id: meta?.scheduledJobId, name: meta?.scheduledJobName, input: { project: meta?.project } };
+          if (sourceNodeId !== this.nodeId || !/^msg_brief_[a-f0-9]{16}$/.test(notice.id)
+              || !scheduledPortfolioCadence(job) || notice.proactive !== false) return;
+          const metadata = { kind, scheduledJobId: job.id, scheduledJobName: job.name,
+            stoppedAtProviderFailure: Boolean(meta.stoppedAtProviderFailure) };
+          const receipt = this.postScheduledBrief(notice.text, { messageId: notice.id, metadata, at: atIso, media: meta.media });
+          if (!receipt.posted) return;
+          // Retry a failed inbox write independently of the idempotent chat append.
+          const outreach = this.runtime.outreach;
+          const existing = outreach.list().find(item => item.sourceRef?.messageId === notice.id);
+          if (existing) {
+            // A previous synchronous snapshot failure can leave the item in
+            // memory. Retry that write before confirming it to the worker.
+            outreach.snapshot();
+          } else {
+            const item = outreach.append({ type: 'scheduled-run',
+              sourceRef: { kind: 'cron', id: job.id, nodeId: this.nodeId, messageId: notice.id },
+              title: job.name || 'Portfolio Brief', summary: redactSecrets(notice.text).slice(0, 2000), actions: ['dismiss'] });
+            if (!item?.id) return;
+          }
+          outreach.flushHeldWrites?.();
+          if (outreach.lastWriteError) return;
+          this.markChatNoticeDelivered(receiptId);
+          return;
+        }
         const basePayload = {
           id: notice.id,
           role: 'assistant',

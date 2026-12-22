@@ -93,14 +93,13 @@ test("a single-question card keeps its own answer actions and has no walkthrough
   assert.deepEqual(card.options, ["deploy", "hold"]);
 });
 
-test("a completed acknowledgment is an update, not an owner ask", () => {
+test("a completed acknowledgment without a result does not resurface a historical ask", () => {
   const card = buildSupervisorCard({
     id: "fq_done", kind: "completed", status: "open", threadKey: "paseo:s.done",
     title: "Release notes: finished", options: ["Got it"], askContext: ASK,
     contextSnapshot: { recentMessages: [{ role: "assistant", text: ASK }] }
   }, { now: NOW });
-  assert.equal(card.askType, "fyi");
-  assert.equal(card.questionItems, undefined);
+  assert.equal(card, null);
 });
 
 test("only plain answers are composed: group answers are dropped, skipped questions named, no approval implied", () => {

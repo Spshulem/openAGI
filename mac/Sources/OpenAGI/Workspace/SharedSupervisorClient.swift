@@ -1677,6 +1677,7 @@ struct MacModelOption: Identifiable, Equatable, Sendable {
 
   static let curatedClaude: [MacModelOption] = [
     MacModelOption(id: "claude-opus-5-6", label: "Claude Opus 5.6"),
+    MacModelOption(id: "claude-sonnet-5-6", label: "Claude Sonnet 5.6"),
     MacModelOption(id: "claude-sonnet-5-5", label: "Claude Sonnet 5.5"),
     MacModelOption(id: "claude-opus-5-5", label: "Claude Opus 5.5")
   ]

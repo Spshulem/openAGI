@@ -6366,7 +6366,16 @@ private struct ThreadDetailSheet: View {
         VStack(alignment: .leading, spacing: 8) {
             FlowLayout(spacing: 8) {
                 if isCompletionOrError {
-                    DeckPillButton(title: questionBusy ? "Working…" : "Done", filled: true, enabled: !questionBusy) {
+                    if let card, card.kind == "completed", let url = card.needsYouPullRequestURL {
+                        Link("Open PR", destination: url).buttonStyle(.borderedProminent)
+                    }
+                    if let action = card?.primaryAction, action.op == "archive_session" {
+                        DeckPillButton(title: action.label, filled: false, enabled: !questionBusy) {
+                            confirmArchiveSheetAction = action
+                        }
+                    }
+                    let clearLabel = card?.kind == "completed" ? "Dismiss update" : "Done"
+                    DeckPillButton(title: questionBusy ? "Working…" : clearLabel, filled: false, enabled: !questionBusy) {
                         onDismiss()
                         dismiss()
                     }

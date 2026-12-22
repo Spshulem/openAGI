@@ -36,7 +36,8 @@ import { StorageManager } from "./storage.js";
 import { FleetStore, answerActorForInitiator, clearedShown, formatSnoozeEnd, isQuestionSnoozed, questionLinksOf, snoozeUntilFor } from "./store.js";
 import { SuggestionManager, createDiagnoseModels, diagnoseDue, runDiagnosis } from "./suggestions.js";
 import { localDay } from "./diagnose.js";
-import { buildCatchUpSummary, summaryCards, buildOwnerDecision, buildSupervisorDeck, computeBlockingImpact, deriveActorLabel, deriveBoardLabels, deriveCardProject, deriveSubchannel, extractExplicitQuestionPrRef, extractExplicitQuestionPrRefs, hasConflictingNamedRepoPr, isReviewerWork, needsOwnerDecision, noticeHoldScope, ownerInterruptionTier, prOnlyInRecoveryContext, resolveCanonicalCardProject } from "./cards.js";
+import { DEVICE_MESSAGE, DEVICE_RETRY, deviceStep, latestTurn, sessionOutcome } from "./session-outcomes.js";
+import { questionHasVerifiedOwnerBlocker, buildCatchUpSummary, summaryCards, buildOwnerDecision, buildSupervisorDeck, computeBlockingImpact, deriveActorLabel, deriveBoardLabels, deriveCardProject, deriveSubchannel, extractExplicitQuestionPrRef, extractExplicitQuestionPrRefs, hasConflictingNamedRepoPr, isReviewerWork, needsOwnerDecision, noticeHoldScope, ownerInterruptionTier, prOnlyInRecoveryContext, resolveCanonicalCardProject } from "./cards.js";
 import { ADMIN_MERGE_WAIVER, executeAdminMerge, executeOrdinaryCardMerge, executeSafePrMerge, preflightAdminMerge } from "./intent-resolver.js";
 import { MergeAttempts, mergeAttemptKey } from "./merge-attempts.js";
 import { HANDOFF_RETRY_MS, HandoffQueue, handoffStaleReason } from "./handoff-queue.js";
@@ -290,6 +291,62 @@ export function buildProactiveDecisionCards({ openQ = null, thread = null, label
   }
 
   return [];
+}
+
+/**
+ * Fallback synthesizer for proactive Supervisor messages that ask the owner
+ * to pick between numbered choices (1./2./3.) or quoted options after
+ * "How to answer:" without already carrying structured decisionCards.
+ */
+export function synthesizeDecisionCardsFromProactiveText(textBody, { messageId = null, targetThreadKey = null } = {}) {
+  const raw = String(textBody ?? "").trim();
+  if (!raw || !/\bhow\s+to\s+answer\s*:/i.test(raw)) return [];
+  const headlineMatch = /^\s*\*{0,2}([^\n*]{3,120}?)\*{0,2}(?:\n|$)/.exec(raw);
+  const title = clampText(redactSecrets((headlineMatch?.[1] ?? "Choose an option").trim()), 120);
+  const options = [];
+
+  // 1) Numbered list items: "1. Option A\n2. Option B\n3. Option C"
+  const numberedMatches = [...raw.matchAll(/(?:^|\n)\s*(\d+)\.\s+([^\n]{2,100})/g)];
+  if (numberedMatches.length >= 2 && numberedMatches.length <= 5) {
+    for (let i = 0; i < numberedMatches.length; i += 1) {
+      const num = numberedMatches[i][1];
+      const text = numberedMatches[i][2].replace(/\*{1,2}/g, "").trim();
+      if (!text) continue;
+      options.push({
+        label: clampText(`${num}. ${text}`, 60),
+        reply: num,
+        style: i === 0 ? "primary" : "secondary"
+      });
+    }
+  }
+
+  // 2) Quoted reply options inside the "How to answer:" line
+  if (options.length < 2) {
+    options.length = 0;
+    const howLine = /how\s+to\s+answer\s*:([^\n]+)/i.exec(raw)?.[1] ?? "";
+    const quoted = [...howLine.matchAll(/["“]([^"”]{1,60})["”]/g)]
+      .map((m) => m[1].trim())
+      .filter((s, idx, arr) => s && arr.indexOf(s) === idx)
+      .slice(0, 5);
+    if (quoted.length >= 2) {
+      for (let i = 0; i < quoted.length; i += 1) {
+        options.push({
+          label: clampText(quoted[i], 60),
+          reply: quoted[i],
+          style: i === 0 ? "primary" : "secondary"
+        });
+      }
+    }
+  }
+
+  if (options.length < 2) return [];
+  return normalizeDecisionCards([{
+    id: `syn-${shortHash(`${messageId ?? ""}:${title}`)}`,
+    title,
+    kind: "choice",
+    ...(targetThreadKey ? { targetThreadKey } : {}),
+    options
+  }]);
 }
 
 // The intake compares every tracked request with every Active Work goal, so
@@ -1501,7 +1558,7 @@ const MUTE_HOURS_DEFAULT = 24;
 // The asks the owner may answer in their own words: one thread's own
 // question, a stuck thread, a ready-to-merge ask. Not a card only the app
 // takes, a permission prompt, or a group.
-const REPLY_KINDS = new Set(["agent-ask", "stuck", "ready", "completed", "session-error"]);
+const REPLY_KINDS = new Set(["owner-step", "agent-ask", "stuck", "ready", "completed", "session-error"]);
 export const REPLY_MAX = 2000;
 
 // questionView's risky flag: a release, deploy, delete or merge ask.
@@ -4918,7 +4975,16 @@ Command preview: ${card.command ?? "(not supplied)"}`,
         return { ...question, inApp: false, risky: riskyQuestion(question), canReply: canReplyTo(question) };
       }
     };
-    const questions = open.map(viewOf);
+    const questions = open.filter(q => {
+      if (q.kind !== "completed" || q.pinned || this.answering.has(q.id)) return true;
+      const thread = this.lastThreads.get(q.threadKey) ?? this.knownThreads.get(q.threadKey);
+      const row = rows.get(q.threadKey);
+      const pr = this.lastPrs.get(q.prRef) ?? (row?.pr?.ref === q.prRef ? row.pr : q.contextSnapshot?.pr);
+      if (sessionOutcome(q, { thread, row, pr, verified: questionHasVerifiedOwnerBlocker(q, { kind: q.kind }) })) return true;
+      store.resolveQuestion(q.id, "No current session result or owner action");
+      this.resolveOutreach(q, "resolved", "dismissed");
+      return false;
+    }).map(viewOf);
     const actions = store.actions(50);
     let activityEvents = [];
     try { activityEvents = this.buildActivityEvents({ open, actions, rows, fixes: store.fixes() }); }
@@ -5016,7 +5082,21 @@ Command preview: ${card.command ?? "(not supplied)"}`,
       const deckBuilt = Boolean(deck && deck.activeSummary);
       const byQuestion = new Map((deck?.cards ?? []).filter((card) => card?.questionId).map((card) => [card.questionId, card.needsYou !== false]));
       const projectByQuestion = new Map((deck?.cards ?? []).filter((card) => card?.questionId && card?.project).map((card) => [card.questionId, card.project]));
-      baseState.questions = baseState.questions.map((question) => {
+      // Mac renders question options, other clients render card actions.
+      const visibleCards = new Map(deck.cards.map(c => [c.questionId, c]));
+      baseState.questions = baseState.questions.filter(q => !deckBuilt || !["completed", "owner-step"].includes(q.kind)
+        || visibleCards.has(q.id)).map((question) => {
+        const projected = visibleCards.get(question.id);
+        if (projected && ["completed", "owner-step"].includes(question.kind)) {
+          // Question-only clients need the instruction as well as the status.
+          const step = projected.kind === "blocker" && projected.brief?.decision;
+          const body = step && !projected.summary.includes(step) ? projected.summary + "\n" + step : projected.summary;
+          question = { ...question, title: projected.headline, body, kind: projected.kind,
+            decisionHeadline: projected.decisionHeadline, decisionFact: projected.decisionFact,
+            decisionAction: projected.primaryAction, options: projected.options, canReply: projected.canReply,
+            prRef: projected.prRef, prUrl: projected.prUrl,
+            ...(projected.collapsedQuestionIds ? { threadKey: null, threadKeys: [], openChat: null, chats: [], askContext: null, decisionSource: null } : {}) };
+        }
         const cardProject = projectByQuestion.get(question.id);
         const nextProject = cardProject && cardProject !== question.project ? cardProject : question.project;
         let nextNeedsYou = question.needsYou !== false;
@@ -5552,9 +5632,17 @@ Command preview: ${card.command ?? "(not supplied)"}`,
     return this.deliverToAsker(question, "dismiss", "dismiss", { ownerChoice: "dismiss" }).catch(() => null);
   }
 
-  dismissQuestion(id, { skipPaseoNotify = false } = {}) {
+  dismissQuestion(id, { skipPaseoNotify = false, member = false } = {}) {
     const question = this.store.question(id);
     if (!question || question.status !== "open") return null;
+    if (!member && question.kind === "completed") {
+      const digest = this.getState().cards.find(c => c.id === id && c.sweepResult && c.collapsedQuestionIds);
+      for (const other of digest?.collapsedQuestionIds ?? []) {
+        if (other !== id && this.store.question(other)?.kind === "completed") {
+          this.dismissQuestion(other, { member: true });
+        }
+      }
+    }
     try {
       this.activeWork?.recordOwnerAck?.({ threadKey: question.threadKey ?? null, prRef: question.prRef ?? null });
     } catch { /* non-fatal */ }
@@ -6840,6 +6928,15 @@ Command preview: ${card.command ?? "(not supplied)"}`,
     // Only on an ask carrying several questions: a native prompt's own
     // "Approve all" button on a single-question card stays a normal answer.
     if (GROUP_OPTION_RE.test(String(answer ?? "")) && isMultiQuestionAsk(question)) return null;
+    // Revalidate before sending through the normal single-session reply path.
+    if (answer === DEVICE_RETRY && ["completed", "owner-step"].includes(question.kind)) {
+      const thread = this.lastThreads.get(question.threadKey) ?? this.knownThreads.get(question.threadKey);
+      const step = sessionOutcome(question, { thread, row: this.knownRows.get(question.threadKey) });
+      if (!step?.device || !question.threadKey || question.threadKeys?.length > 1) {
+        return { question, delivery: { status: "blocked", detail: "This device step changed. Refresh the session." } };
+      }
+      return this.replyQuestion(id, DEVICE_MESSAGE, { deadlineAt, actor });
+    }
     const lowerAnswer = String(answer ?? "").trim().toLowerCase();
     const isWorkBlockerFix = question.kind === "work-blocker" && lowerAnswer === "ask supervisor to fix";
     if (isWorkBlockerFix) {
@@ -9605,7 +9702,15 @@ Command preview: ${card.command ?? "(not supplied)"}`,
       : (typeof metadata?.replyToText === "string" && metadata.replyToText.trim()
           ? clampText(redactSecrets(metadata.replyToText.trim()), 160)
           : null);
-    const resolvedDecisionCards = normalizeDecisionCards(metadata?.decisionCards);
+    const resolvedDecisionCards = (() => {
+      const explicit = normalizeDecisionCards(metadata?.decisionCards);
+      if (explicit.length > 0) return explicit;
+      if (!proactive) return [];
+      return synthesizeDecisionCardsFromProactiveText(cleanContent, {
+        messageId: stableMsgId,
+        targetThreadKey: metadata?.threadKey ?? null
+      });
+    })();
     const buildSharedPayload = (textBody, reviewedFlag) => {
       const proactiveMeta = proactive
         ? {
@@ -9645,7 +9750,9 @@ Command preview: ${card.command ?? "(not supplied)"}`,
     const cleanMetadata = metadata && typeof metadata === "object"
       ? Object.fromEntries(Object.entries(metadata).filter(([k]) => k !== "rawContext"))
       : {};
-    if (workerOnlyPaired && metadata?.kind === "follow_through_verification") {
+    const scheduledBrief = !proactive && metadata?.kind === "portfolio_brief" && metadata.cadence;
+    if ((workerOnlyPaired && metadata?.kind === "follow_through_verification")
+        || (scheduledBrief && nodeConfig?.remote && !remoteRequired)) {
       const noticeId = stableMsgId || `msg_ftw_${shortHash(`${dedupeKey || cleanContent}:${nowMs}`)}`;
       this.store.enqueuePendingChatNotice({
         id: noticeId,
@@ -9675,6 +9782,7 @@ Command preview: ${card.command ?? "(not supplied)"}`,
         conversationId: "main",
         messages: [payload]
       });
+      if (scheduledBrief && !appendedRes.appended.some(row => row.id === stableMsgId)) return false;
       if ((appendedRes?.appended?.length ?? 0) > 0) {
         this.runtime?.events?.emit?.("conversation.updated", {
           sessionId: "devices:supervisor:main",
@@ -9811,13 +9919,16 @@ Command preview: ${card.command ?? "(not supplied)"}`,
             if (deliveredRemote && typeof res?.json === "function") {
               try {
                 const body = await res.json();
+                if (scheduledBrief) deliveredRemote = body?.appended?.some?.(row => row.id === stableMsgId) === true;
                 if (body?.suppressed === true) {
                   suppressedRemote = true;
                   deferredRemote = Boolean(body?.deferred === true || body?.reason === "hub_cooldown");
                   alreadyPostedRemote = body?.alreadyPosted === true;
                   remoteReason = typeof body?.reason === "string" ? body.reason : null;
                 }
-              } catch { /* non-JSON ok response */ }
+              } catch { if (scheduledBrief) deliveredRemote = false; }
+            } else if (scheduledBrief) {
+              deliveredRemote = false;
             }
           } finally {
             clearTimeout(timer);
@@ -10785,6 +10896,19 @@ Command preview: ${card.command ?? "(not supplied)"}`,
     const messageId = `msg_sup_delta_${deltaSig}`;
     const dedupeKey = `delta:${deltaSig}`;
 
+    const checkinDecisionCards = shown.flatMap((item) => {
+      const q = item?.question ?? (item?.delta?.questionId ? this.store.question(item.delta.questionId) : null);
+      if (q) {
+        return buildProactiveDecisionCards({
+          openQ: q,
+          label: cleanSessionLabel(q.contextSnapshot?.threadTitle || q.title || "Decision", "Decision", 72)
+        });
+      }
+      return synthesizeDecisionCardsFromProactiveText((item?.lines ?? []).join("\n"), {
+        messageId: messageId,
+        targetThreadKey: item?.delta?.threadKey ?? null
+      });
+    }).slice(0, 6);
     const res = await this.postSupervisorChatUpdate(lines.join("\n"), {
       dedupeKey,
       messageId,
@@ -10799,7 +10923,8 @@ Command preview: ${card.command ?? "(not supplied)"}`,
         decisionKeys: shownKeys,
         decisionTokens: shownDeltas.map((d) => `${d.decisionKey}:${d.materialHash || ""}`),
         decisionKinds: this.checkinDecisionKinds(shownDeltas),
-        composedBy: shown.some((item) => item.composedBy === "agent") ? "agent" : "template"
+        composedBy: shown.some((item) => item.composedBy === "agent") ? "agent" : "template",
+        ...(checkinDecisionCards.length ? { decisionCards: checkinDecisionCards } : {})
       }
     });
     // Surfaced means the owner's copy has it: posted now (confirmed by the
@@ -11519,6 +11644,8 @@ Command preview: ${card.command ?? "(not supplied)"}`,
       ? [
           { id: "gemini-4-neon", label: "Gemini 4 Neon" },
           { id: "gemini-4-neon-xhigh", label: "Gemini 4 Neon (xhigh)" },
+          { id: "claude-opus-5-6", label: "Claude Opus 5.6" },
+          { id: "claude-sonnet-5-6", label: "Claude Sonnet 5.6" },
           { id: "claude-opus-5-5", label: "Claude Opus 5.5" },
           { id: "claude-sonnet-5-5", label: "Claude Sonnet 5.5" },
           { id: "gpt-6.2-sol", label: "GPT-6.2 Sol" }
@@ -11526,6 +11653,7 @@ Command preview: ${card.command ?? "(not supplied)"}`,
       : isClaude
         ? [
             { id: "claude-opus-5-6", label: "Claude Opus 5.6" },
+            { id: "claude-sonnet-5-6", label: "Claude Sonnet 5.6" },
             { id: "claude-sonnet-5-5", label: "Claude Sonnet 5.5" },
             { id: "claude-opus-5-5", label: "Claude Opus 5.5" }
           ]
@@ -14857,6 +14985,10 @@ Command preview: ${card.command ?? "(not supplied)"}`,
       return { ok: Boolean(dismissed), kind: "defer", status: "dismissed", message: "Dismissed notification.", question: dismissed, delivery: null };
     }
 
+    if (effectiveOp === "open_pr" && card?.primaryAction?.op === "open_pr") {
+      return { ok: true, kind: "open_pr", status: "open_pr", url: card.primaryAction.value };
+    }
+
     if (effectiveOp === "open_chat") {
       return {
         ok: true,
@@ -14868,6 +15000,9 @@ Command preview: ${card.command ?? "(not supplied)"}`,
     }
 
     if (effectiveOp === "archive_session" || (effectiveOp === "answer" && String(effectiveValue ?? "").toLowerCase() === "archive")) {
+      if (question.kind === "completed" && (card?.kind !== "completed" || !card.threadKey || card.collapsedQuestionIds)) {
+        return { ok: false, kind: "archive_session", status: "blocked", detail: "This session changed. Refresh it before archiving." };
+      }
       if (confirmed !== true) {
         return {
           ok: false,
@@ -18118,6 +18253,21 @@ Command preview: ${card.command ?? "(not supplied)"}`,
         }
       }
 
+      // A physical step is not an agent-executable continuation. Do this
+      // before the active-goal and finished-attention filters.
+      const latestReply = latestTurn(thread);
+      if (!isErr && deviceStep(latestReply) && !(Date.parse(thread.lastUserAt) > Date.parse(thread.lastAgentAt))) {
+        const stamp = thread.lastAgentAt || thread.lastActivityAt || "latest";
+        const ref = thread.prRefs?.[0] ?? null;
+        asks.push({ threadKey: thread.key, action: "ask-user", playbook: null, question: {
+          kind: "owner-step", dedupeKey: "owner-step:" + thread.key + ":" + stamp,
+          threadKey: thread.key, prRef: ref, title: this.decisionGoal(thread.key, ref)?.goal || thread.title || "Device verification",
+          body: clampTailLines(redactSecrets(latestReply), 900), options: [DEVICE_RETRY], meta: { ownerBlocker: "true" }
+        } });
+        askedThreadKeys.add(thread.key);
+        continue;
+      }
+
       // Suppress premature "finished / Got it" completion receipts while an ActiveWork
       // goal for this session is still unverified, and resume if permittedNudges === "resume_owner".
       if (!isErr && activeGoal && !activeGoal.outcomeVerified) {
@@ -18393,14 +18543,27 @@ Command preview: ${card.command ?? "(not supplied)"}`,
         if (/^CANARY_OK\b/i.test(trimmedBody) || /\b(?:routing\s+canary|response\s+smoke\s+test)\b/i.test(titleStr)) continue;
         const unresolvedDiskFailure = /(?:^|\n)\s*(?:[-*•]\s*)?(?:\*\*)?(?:failure|error|blocked\s+on)\s*:?\*?\*?\s*[^\n]*(?:ENOSPC|no\s+space\s+left\s+on\s+device)/i.test(trimmedBody)
           || /\b(?:hit|failed\s+with|failing\s+with|blocked\s+(?:on|by))\s+[`'"]?(?:ENOSPC|no\s+space\s+left\s+on\s+device)\b/i.test(trimmedBody);
-        const activeInfraBlocker = /\b(?:remains?\s+blocked\s+(?:only\s+)?on|still\s+blocked\s+on)\b/i.test(trimmedBody);
-        if (unresolvedDiskFailure || activeInfraBlocker) continue;
+        if (unresolvedDiskFailure) continue;
+      }
+      if (!isErr) {
+        const fields = { kind: "completed", threadKey: thread.key, prRef: threadPrRef, body: bodySource, title: thread.title };
+        const result = sessionOutcome(fields, { thread, classified, pr: threadPr,
+          goal: this.decisionGoal(thread.key, threadPrRef), verified: questionHasVerifiedOwnerBlocker(fields, { kind: "completed" }) });
+        if (!result || result.kind === "waiting") continue;
+        asks.push({ threadKey: thread.key, action: "ask-user", playbook: null, question: {
+          ...fields, kind: result.owner ? "owner-step" : "completed",
+          dedupeKey: "completed:" + thread.key + ":" + (stampIso || "latest"),
+          title: result.headline, body: clampTailLines(redactSecrets(bodySource), 900),
+          options: result.options, ...(result.owner ? { meta: { ownerBlocker: "true" } } : {})
+        } });
+        askedThreadKeys.add(thread.key);
+        continue;
       }
       const label = clampText(redactSecrets(thread.title || thread.workspace || thread.key), 72);
       const isSwitchableErr = isErr && (String(thread.key ?? "").startsWith("paseo:") || String(thread.key ?? "").startsWith("coding:"));
       const errOptions = isSwitchableErr
         ? ["Switch model", "Try another provider", "Retry", "Got it"]
-        : (isErr ? ["Retry", "Got it"] : ["Got it"]);
+        : ["Retry", "Got it"];
       const autoRecoveryAttempts = isErr
         ? Number(store.ledgerFor(thread.key)?.attemptsWithoutProgress ?? 0)
         : 0;
@@ -18422,7 +18585,7 @@ Command preview: ${card.command ?? "(not supplied)"}`,
           dedupeKey: `${qKind}:${thread.key}:${stampIso || "latest"}`,
           threadKey: thread.key,
           prRef: threadPrRef,
-          title: isErr ? `${label}: session hit an error` : `${label}: finished`,
+          title: label + ": session hit an error",
           body: clampTailLines(redactSecrets(bodySource), 900),
           options: errOptions,
           ...(isErr ? {
@@ -18702,7 +18865,7 @@ Command preview: ${card.command ?? "(not supplied)"}`,
     if (this.mode === "auto" && asks.length > 0) {
       this._deliveryAutoRecoverCooldown ??= new Map();
       const recoveredDeliverIndexes = new Set();
-      const OWNER_DECISION_KINDS = new Set(["agent-ask", "agent-card", "work-blocker", "ready"]);
+      const OWNER_DECISION_KINDS = new Set(["owner-step", "agent-ask", "agent-card", "work-blocker", "ready"]);
       const openOwnerAskThreadKeys = new Set();
       for (const q of store.openQuestions()) {
         if (OWNER_DECISION_KINDS.has(q?.kind) && q.needsYou !== false) {
@@ -18809,7 +18972,7 @@ Command preview: ${card.command ?? "(not supplied)"}`,
       // A send failure says whether any member's send may have landed, from
       // each chat's own ledger: the question's prose is shortened when it is
       // stored, and a member's reason can fall outside it.
-      const fields = grouped.kind === "deliver" ? withDeliveryCertainty(grouped, store) : grouped;
+      let fields = grouped.kind === "deliver" ? withDeliveryCertainty(grouped, store) : grouped;
       if (this.questionDirective(fields, "act")) {
         // Keep the evidence behind a directive on its natural dedupe key so
         // stale cleanup does not manufacture a new ask on explicit reopen.
@@ -18827,6 +18990,11 @@ Command preview: ${card.command ?? "(not supplied)"}`,
       if (fields.kind === "agent-ask" && prUnknown.has(fields.threadKey) && store.resolvedOnly(fields.dedupeKey)) continue;
       // The head it is asked at: a move past it settles the ask (settledAsk).
       const askThread = fields.threadKey ? (byKey.get(fields.threadKey) ?? this.knownThreads.get(fields.threadKey) ?? null) : null;
+      if (fields.kind === "agent-ask" && !fields.mergeAsk && !fields.meta?.ownerGate
+          && deviceStep(latestTurn(askThread) || fields.body || "")) {
+        fields = { ...fields, kind: "owner-step", title: askThread?.title || fields.title,
+          options: [DEVICE_RETRY], meta: { ...fields.meta, ownerBlocker: "true" } };
+      }
       const askPrRef = fields.prRef ?? askThread?.prRefs?.[0] ?? null;
       const matchesAskPr = (candidate) => Boolean(candidate && (!askPrRef || !candidate.ref || candidate.ref === askPrRef));
       const itemPr = items.find((item) => (askPrRef && item?.pr?.ref === askPrRef) || (!askPrRef && fields.threadKey && item?.thread?.key === fields.threadKey))?.pr ?? null;

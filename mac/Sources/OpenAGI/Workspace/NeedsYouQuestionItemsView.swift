@@ -380,19 +380,45 @@ struct NeedsYouQuestionWalkthrough: View {
 
   @ViewBuilder
   private func choiceButtons(_ item: FleetQuestionItem, pending: String?) -> some View {
-    ForEach(item.choices, id: \.self) { choice in
-      let selected = pending.map { FleetDecisionPresentation.identity($0) == FleetDecisionPresentation.identity(choice) } ?? false
-      VStack(alignment: .leading, spacing: 2) {
-        WorkspaceActionButton(prominent: selected, small: true) {
+    VStack(alignment: .leading, spacing: 4) {
+      ForEach(Array(item.choices.enumerated()), id: \.offset) { optIdx, choice in
+        let selected = pending.map { FleetDecisionPresentation.identity($0) == FleetDecisionPresentation.identity(choice) } ?? false
+        let isRec = SupervisorQuestionStepperLogic.isRecommendedOption(choice, item: item)
+        let displayText = SupervisorQuestionStepperLogic.displayOptionText(choice)
+        Button {
           // A pick is a draft: nothing is sent until Send.
           fleet.setItemAnswer(selected ? nil : choice, questionId: qid, itemId: item.itemId)
         } label: {
-          Label(choice, systemImage: selected ? "checkmark.circle.fill" : "circle")
-            .fixedSize()
+          HStack(alignment: .top, spacing: 8) {
+            Text("\(optIdx + 1)")
+              .font(.system(size: 10, weight: .semibold, design: .monospaced))
+              .foregroundStyle(selected ? .white : WorkspaceTheme.muted)
+              .frame(width: 18, height: 18)
+              .background(selected ? WorkspaceTheme.live : WorkspaceTheme.surfaceFill, in: RoundedRectangle(cornerRadius: 4, style: .continuous))
+            HStack(spacing: 6) {
+              if isRec { NeedsYouRecommendedTag() }
+              Text(displayText)
+                .font(smallFont.weight(selected ? .semibold : .regular))
+                .foregroundStyle(WorkspaceTheme.ink)
+                .multilineTextAlignment(.leading)
+                .fixedSize(horizontal: false, vertical: true)
+            }
+            Spacer(minLength: 4)
+            if selected {
+              Image(systemName: "checkmark")
+                .font(.system(size: 10.5, weight: .bold))
+                .foregroundStyle(WorkspaceTheme.live)
+            }
+          }
+          .padding(.horizontal, 8)
+          .padding(.vertical, 5)
+          .frame(maxWidth: .infinity, alignment: .leading)
+          .background(selected ? WorkspaceTheme.live.opacity(0.14) : WorkspaceTheme.surface.opacity(0.6), in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+          .overlay(RoundedRectangle(cornerRadius: 7, style: .continuous).strokeBorder(selected ? WorkspaceTheme.live.opacity(0.55) : WorkspaceTheme.edge, lineWidth: 0.6))
+          .contentShape(Rectangle())
         }
+        .buttonStyle(.plain)
         .accessibilityAddTraits(selected ? .isSelected : [])
-        // Only a recommendation that names this exact choice tags it.
-        if item.recommendedChoice == choice { NeedsYouRecommendedTag() }
       }
     }
   }

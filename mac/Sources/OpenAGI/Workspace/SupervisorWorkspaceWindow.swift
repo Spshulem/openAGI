@@ -305,6 +305,7 @@ enum MacLaunchModelCatalog {
     MacModelOption(id: "gpt-6.2-sol", label: "GPT-6.2 Sol"),
     MacModelOption(id: "gpt-6.1-sol", label: "GPT-6.1 Sol"),
     MacModelOption(id: "claude-opus-5-6", label: "Claude Opus 5.6"),
+    MacModelOption(id: "claude-sonnet-5-6", label: "Claude Sonnet 5.6"),
     MacModelOption(id: "claude-sonnet-5-5", label: "Claude Sonnet 5.5"),
     MacModelOption(id: "claude-opus-5-5", label: "Claude Opus 5.5")
   ]
@@ -8599,6 +8600,16 @@ struct SupervisorWorkspaceView: View {
 
       if !supervisor.queuedMessages.isEmpty || !supervisor.hubParallelRunning.isEmpty {
         SupervisorQueueTray(supervisor: supervisor)
+      }
+
+      if let summary = fleet.recentlyAnsweredSummaries.first {
+        SupervisorAnsweredQuestionsSummaryCard(summary: summary, appearance: appearance) {
+          fleet.dismissAnsweredSummary(summary.id)
+        }
+      }
+
+      if !fleet.activeStructuredQuestionCards.isEmpty {
+        SupervisorQuestionStepperDock(fleet: fleet, appearance: appearance)
       }
 
       chatPulseBar

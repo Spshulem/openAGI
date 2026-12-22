@@ -8,6 +8,7 @@ import { CreditLedger } from "./credit-ledger.js";
 // priceFor's longest-prefix match doesn't bill a nano call at flagship rates.
 const DEFAULT_PRICES = {
   "claude-opus-5-6": { in: 4, out: 20, cacheRead: 0.2, cacheWrite: 5 },
+  "claude-sonnet-5-6": { in: 3, out: 15, cacheRead: 0.3, cacheWrite: 3.75 },
   "claude-opus-5-5": { in: 15, out: 75, cacheRead: 1.5, cacheWrite: 18.75 },
   "claude-opus-5": { in: 15, out: 75, cacheRead: 1.5, cacheWrite: 18.75 },
   "claude-sonnet-5-5": { in: 3, out: 15, cacheRead: 0.3, cacheWrite: 3.75 },

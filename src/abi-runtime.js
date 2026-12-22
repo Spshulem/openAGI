@@ -1813,6 +1813,7 @@ export class AbiRuntime {
 
   async deliverScheduledResult(job, result) {
     const input = job.input ?? {};
+    const cadence = scheduledPortfolioCadence(job);
     if (this.channels && input.channel && input.target) {
       try {
         const sent = await this.channels.deliver({
@@ -1822,8 +1823,9 @@ export class AbiRuntime {
         });
         // "local" and "cron" have no outbound transport and say so. Do not
         // report those as delivered.
-        if (sent?.delivered === false) result.deliveryError = sent.reason ?? `channel ${input.channel} has no outbound transport`;
-        else result.delivered = { channel: input.channel, target: input.target };
+        if (sent?.delivered === false || (cadence && ["local", "cron"].includes(input.channel))) {
+          result.deliveryError = sent?.reason ?? `channel ${input.channel} has no outbound transport`;
+        } else result.delivered = { channel: input.channel, target: input.target };
       } catch (error) {
         result.deliveryError = error.message;
       }
@@ -1842,7 +1844,7 @@ export class AbiRuntime {
     const fleet = this.fleet ?? this.fleetSupervisor;
     const trimmedReply = String(result?.reply ?? "").trim();
     const alreadyInSupervisorChat = (() => {
-      if (scheduledPortfolioCadence(job) || input.sessionId !== "devices:supervisor:main" || !trimmedReply) return false;
+      if (cadence || input.sessionId !== "devices:supervisor:main" || !trimmedReply) return false;
       try {
         const sess = this.agentHost?.store?.getSession?.("devices:supervisor:main");
         const recent = Array.isArray(sess?.messages) ? sess.messages.slice(-4) : [];
@@ -1853,9 +1855,12 @@ export class AbiRuntime {
         return false;
       }
     })();
+    // A main with remote Fleet owns the chat store, but not the worker's
+    // postSupervisorChatUpdate method. Never send a main's brief back to it.
+    const post = cadence && fleet?.isRemote ? fleet.postScheduledBrief : fleet?.postSupervisorChatUpdate;
     if (
-      (!result.delivered || scheduledPortfolioCadence(job))
-      && typeof fleet?.postSupervisorChatUpdate === "function"
+      (!result.delivered || cadence)
+      && typeof post === "function"
       && trimmedReply
       && (input.sessionId === "devices:supervisor:main" || Boolean(input.project) || isPortfolioBriefJob(job))
     ) {
@@ -1868,7 +1873,8 @@ export class AbiRuntime {
         const replyMedia = Array.isArray(result?.media) && result.media.length > 0
           ? result.media
           : (Array.isArray(result?.metadata?.media) && result.metadata.media.length > 0 ? result.metadata.media : null);
-        await fleet.postSupervisorChatUpdate(`${heading}\n${String(result.reply).trim().slice(0, maxChars)}`, {
+        const receipt = await post.call(fleet, `${heading}\n${trimmedReply.slice(0, maxChars)}`, {
+          ...(cadence ? { messageId: createId("msg_brief") } : {}),
           alreadyPersistedLocally: alreadyInSupervisorChat,
           dedupeKey: `cron:${job.id}:${Math.floor(Date.now() / 60_000)}`,
           minGapMs: 60_000,
@@ -1877,6 +1883,7 @@ export class AbiRuntime {
           ...(replyMedia ? { media: replyMedia } : {}),
           metadata: {
             kind: isBrief ? "portfolio_brief" : "scheduled_routine",
+            ...(cadence ? { cadence } : {}),
             ...(result.stoppedAtProviderFailure ? { stoppedAtProviderFailure: result.stoppedAtProviderFailure } : {}),
             scheduledJobId: job.id,
             scheduledJobName: job.name ?? null,
@@ -1884,7 +1891,20 @@ export class AbiRuntime {
             ...(replyMedia ? { media: replyMedia } : {})
           }
         });
-      } catch { /* best-effort */ }
+        if (cadence && !result.delivered) {
+          if (receipt?.queuedForHub) {
+            result.pendingBriefId = receipt.messageId;
+            result.deliveryError = "Waiting for the main to confirm the brief";
+          } else if (receipt?.posted && (receipt.remoteRequired ? receipt.deliveredRemote : receipt.deliveredLocal)) {
+            result.delivered = { channel: "supervisor", target: "devices:supervisor:main" };
+            delete result.deliveryError;
+          } else {
+            result.deliveryError = receipt?.reason || "Supervisor brief delivery unconfirmed";
+          }
+        }
+      } catch {
+        if (cadence && !result.delivered) result.deliveryError = "Supervisor brief delivery failed";
+      }
     }
   }
 

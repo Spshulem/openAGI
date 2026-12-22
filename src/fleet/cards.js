@@ -3,6 +3,7 @@
 // from the fleet supervisor's state. Existing FleetState fields remain intact
 // so Android, push extensions, and older clients stay 100% compatible.
 
+import { applyOutcome, groupSweepResults, sessionOutcome } from "./session-outcomes.js";
 import { followupChoice, hasFollowupChoice } from "./terminal-prs.js";
 import { clampTailLines, clampText, clampTextLines, parsePaseoThreadKey, parsePrRef, prUrlForRef, redactSecrets } from "./contracts.js";
 import { buildDecisionView, alignActionsWithDecisionView, cleanSuggestedReplies, cleanDecisionProse, isInputSeekingActionLabel, buildInputPromptForAction, buildInputPlaceholderForAction } from "./decision-view.js";
@@ -422,7 +423,7 @@ function ownerDecisionFact(question, { kind = null, hasVerifiedOwnerBlocker = fa
   return "The agent is waiting for your answer before it can continue.";
 }
 
-function questionHasVerifiedOwnerBlocker(question, { kind = null } = {}) {
+export function questionHasVerifiedOwnerBlocker(question, { kind = null } = {}) {
   if (isInternalCheckpoint(question)) return false;
   if (
     question?.meta?.ownerBlocker === true
@@ -772,7 +773,7 @@ export function isQuestionLiveForDeck(question, row, prefs, { pr = null } = {}) 
     && (!prRef || !effectivePr.ref || String(effectivePr.ref).trim().toLowerCase() === String(prRef).trim().toLowerCase())
     ? effectivePr
     : null;
-  if (settledPr) {
+  if (settledPr && !["completed", "owner-step"].includes(question.kind)) {
     const isPrBoundMergeOrError = question.kind === "ready"
       || question.kind === "session-error"
       || question.mergeAsk
@@ -1184,9 +1185,7 @@ function buildRecommendation(question, row, prRef, prefs, prMeta = null, thread 
     }
     return `Recommend: Merge ${prShort} after a quick diff check — CI is green${gatePass} with 0 open review threads.`;
   }
-  if (question.kind === "completed") {
-    return "Session finished — inspect the result or Dismiss.";
-  }
+
   if (question.kind === "session-error") {
     return "Session hit an unrecovered error — reply with recovery instructions, switch provider, or Dismiss.";
   }
@@ -1372,7 +1371,7 @@ function buildDecisionBrief(question, row, { kind, headline = "", sessionTitle =
       ? `Have the session rebase ${prMeta?.ref ?? "this PR"} onto base and re-verify, or reply with guidance.`
       : `Have the session fix failing checks on ${prMeta?.ref ?? "this PR"}, or reply with specific instructions.`;
   } else if (kind === "completed") {
-    fallbackDecision = "Session finished. Tap View Chat to read the result or reply, or Dismiss to clear this notification.";
+    fallbackDecision = "Review the session result.";
   } else if (question.kind === "suggestion" && question.meta?.plan?.nextAction) {
     fallbackDecision = clampTextLines(cleanBriefProse(question.meta.plan.nextAction), 800);
   } else if (fullChoicesBlock) {
@@ -1880,7 +1879,7 @@ export function buildSupervisorCard(
   if (remainingChoice) {
     question = { ...question, mergeAsk: false, title: `Choose the next step: ${remainingChoice.replace(/^.*?next step:\s*/i, "")}`, body: `${candidatePrRef} is ${prState.toLowerCase()}. The next step still needs a choice.`, options: question.options?.filter(opt => !/\bmerge\b/i.test(String(opt))) };
   }
-  const hideSettledPr = Boolean(prState && SETTLED_PR.has(prState) && question.kind !== "ready" && !question.mergeAsk);
+  const hideSettledPr = Boolean(prState && SETTLED_PR.has(prState) && !["ready", "completed", "owner-step"].includes(question.kind) && !question.mergeAsk);
   const prRef = hideSettledPr ? null : candidatePrRef;
   const parsedPr = parsePrRef(prRef);
 
@@ -2044,6 +2043,11 @@ export function buildSupervisorCard(
   const activeGoal = !conflict && typeof activeGoalResolver === "function"
     ? activeGoalResolver(primaryKey, prRef)
     : null;
+  const isOutcome = ["completed", "owner-step"].includes(question.kind);
+  const outcome = isOutcome ? sessionOutcome(question, { thread, row, pr: livePr ?? rowPr ?? snapPr,
+    goal: activeGoal, verified: questionHasVerifiedOwnerBlocker({ ...question, askContext: null, card: null,
+      body: thread?.lastAgentText || row?.lastAgentText || question.body }, { kind: question.kind }) }) : null;
+  if (isOutcome && !outcome) return null;
   let recommendation = buildRecommendation(question, row, prRef, prefs, prMeta, thread);
   const brief = buildDecisionBrief(question, row, { kind, headline, sessionTitle, prMeta, agentSummary, recentMessages, activeGoal, thread });
   let suggestedReplies = buildSuggestedReplies(question, { kind, canReply, recommendation });
@@ -2276,7 +2280,7 @@ export function buildSupervisorCard(
   const checksStillRunning = kind === "merge_ready" && ["PENDING", "IN_PROGRESS", "QUEUED"].includes(ciState)
     && !ownerDecision.ownerBlocker && !hasFollowupChoice(question);
 
-  return {
+  const card = {
     id: question.id,
     questionId: question.id,
     // A snapshot can request live inspection, never authorize a waiver.
@@ -2354,6 +2358,7 @@ export function buildSupervisorCard(
     blockingCount: blockingImpact.blockingCount,
     blockingSummary: blockingImpact.blockingSummary
   };
+  return outcome ? applyOutcome(card, outcome) : card;
 }
 
 export function buildActiveSummary(snapshot, liveCards = []) {
@@ -3044,7 +3049,7 @@ export function buildSupervisorDeck(
         && !q.meta?.ownerGate && !q.meta?.wall && !hasFollowupChoice(q)) return false;
       const row = q.threadKey ? rowsByKey.get(q.threadKey) : null;
       const thread = q.threadKey ? threadsByKey.get(q.threadKey) : null;
-      if (isClosedOrContradictoryDecision(q, thread ?? row)) return false;
+      if (!["completed", "owner-step"].includes(q.kind) && isClosedOrContradictoryDecision(q, thread ?? row)) return false;
       const fallbackRepo = row?.repo ?? thread?.repo ?? q.contextSnapshot?.repo ?? parsePrRef(q.prRef ?? row?.pr?.ref)?.repo ?? null;
       const explicitRef = extractExplicitQuestionPrRef(q, fallbackRepo, { knownRepos: deckKnownRepos, knownPrRefs: deckKnownPrRefs });
       const lookupRef = explicitRef ?? q.prRef ?? row?.pr?.ref ?? null;
@@ -3056,7 +3061,7 @@ export function buildSupervisorDeck(
     .flatMap((q) => {
       try {
         const primaryKey = q.threadKey ?? q.threadKeys?.[0] ?? null;
-        return [buildSupervisorCard(q, {
+        const card = buildSupervisorCard(q, {
           rowsByKey,
           threadsByKey,
           prsByKey,
@@ -3069,7 +3074,8 @@ export function buildSupervisorDeck(
           projectAliases,
           orgOverride: orgOverrideForThread(primaryKey),
           now
-        })];
+        });
+        return card ? [card] : [];
       } catch (error) {
         if (!onCardError) throw error;
         onCardError(q, error);
@@ -3336,7 +3342,7 @@ export function buildSupervisorDeck(
     ...card,
     project: resolveFinalProject(card)
   }));
-  const allCards = [...dedupedAllQuestionCards, ...prefCards].map(({ rank: _rank, ...card }) => ({
+  const allCards = [...groupSweepResults(dedupedAllQuestionCards), ...prefCards].map(({ rank: _rank, ...card }) => ({
     ...card,
     project: resolveFinalProject(card)
   }));

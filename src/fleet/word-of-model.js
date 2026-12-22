@@ -42,6 +42,7 @@ export function taskProvider(prompt, title) {
 
 const DEFAULT_TRACKED_MODELS = Object.freeze([
   "anthropic/claude-opus-5-6",
+  "anthropic/claude-sonnet-5-6",
   "openai/gpt-6.3-astra",
   "anthropic/claude-opus-5-5",
   "anthropic/claude-sonnet-5-5",

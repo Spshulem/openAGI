@@ -1,0 +1,153 @@
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import test from "node:test";
+import { FleetSupervisor } from "../src/fleet/supervisor.js";
+import { buildSupervisorCard, buildSupervisorDeck } from "../src/fleet/cards.js";
+import { isFinishedNoticeCard } from "../src/fleet/coordinator.js";
+import { createFleetRoute } from "../src/fleet/routes.js";
+
+const now = Date.parse("2026-12-21T10:00:00Z");
+const key = "paseo:srv.device";
+const goal = "Queue messages and interrupt active turns";
+const report = "Portal sign-in is complete. Staging candidate 31bd4c2 passed. The release cut failed. Blocked: Fold phone is missing from the Mac device list. Please re-enable Wireless debugging on the Fold.";
+const notice = (name, body, title = "Check links: finished") => ({
+  dedupeKey: "completed:" + name, kind: "completed", threadKey: name,
+  title, body, options: ["Got it"], status: "open"
+});
+const session = { key, title: goal, agentStatus: "waiting", kind: "paseo", lastAgentText: report,
+  lastAgentAt: new Date(now - 1000).toISOString(), meta: { requiresAttention: true, attentionReason: "finished" } };
+
+function fixture(t) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "session-outcome-"));
+  const sent = [];
+  const sup = new FleetSupervisor({ dataDir: dir, enableWatcher: false, forceMode: "observe",
+    deps: { now: () => now, executor: { deliver: async input => { sent.push(input); return { status: "sent" }; } } } });
+  t.after(() => { sup.stop(); fs.rmSync(dir, { recursive: true, force: true }); });
+  const route = createFleetRoute({ supervisor: sup });
+  const post = (endpoint, body) => route("POST", endpoint, new URL("http://localhost" + endpoint), async () => body);
+  return { sup, sent, post };
+}
+
+test("a live device blocker replaces stale completion copy in both payloads and retries only its session", async t => {
+  for (const surface of ["questions", "cards"]) {
+    const { sup, sent, post } = fixture(t);
+    const q = sup.store.upsertQuestion(notice(key, "Sign in to the requested portals."));
+    sup.lastThreads.set(key, session);
+    sup.lastThreads.set("paseo:srv.other", { ...session, key: "paseo:srv.other" });
+    const { questions, cards } = sup.getState();
+    const card = cards.find(c => c.id === q.id);
+    assert.equal(card.kind, "blocker");
+    assert.equal(card.needsYou, true);
+    assert.equal(card.headline, goal);
+    assert.equal(questions[0].decisionHeadline, goal);
+    assert.deepEqual(questions[0].options, ["Done, retry"]);
+    assert.match(questions[0].body, /Developer options.*Wireless debugging/);
+    assert.match(card.recommendation, /Fold.*Wireless debugging/i);
+    assert.match(card.summary, /31bd4c2.*cut failed/);
+    assert.doesNotMatch(JSON.stringify(card), /Session finished|Got it/i);
+    assert.equal(sent.length, 0);
+    const res = surface === "questions"
+      ? await post("/fleet/api/questions/" + q.id, { answer: "Done, retry" })
+      : await post("/fleet/api/cards/" + q.id + "/act", { op: card.primaryAction.op, value: card.primaryAction.value });
+    assert.equal(res.status, 200);
+    assert.deepEqual(sent.map(s => s.thread.key), [key]);
+    assert.match(sent[0].message, /retry the blocked verification/i);
+    assert.doesNotMatch(sent[0].message, /portal|31bd4c2/i);
+  }
+});
+
+test("stale device retry does not send after a new turn", async t => {
+  const { sup, sent } = fixture(t);
+  const q = sup.store.upsertQuestion(notice(key, report));
+  sup.lastThreads.set(key, { ...session, agentStatus: "running", lastAgentText: "I am checking the connection." });
+  const result = await sup.answerQuestion(q.id, "Done, retry");
+  assert.equal(result.delivery.status, "blocked");
+  assert.equal(sent.length, 0);
+});
+
+test("waiting and actual owner questions outrank completion and use the bound goal", () => {
+  for (const [agentStatus, lastAgentText, kind] of [
+    ["waiting", "Waiting for CI to finish.", "waiting"],
+    ["idle", "Which region should I use?", "blocker"]
+  ]) {
+    const card = buildSupervisorCard({ ...notice(key, "Done."), id: "notice" }, {
+      threadsByKey: new Map([[key, { ...session, agentStatus, lastAgentText }]]),
+      activeGoalResolver: () => ({ goal: "Verify message delivery" })
+    });
+    assert.equal(card.kind, kind);
+    assert.equal(isFinishedNoticeCard(card), false);
+    assert.equal(card.needsYou, kind === "blocker");
+    assert.equal(card.decisionHeadline, "Verify message delivery");
+    assert.doesNotMatch(card.recommendation, /finished/i);
+  }
+});
+
+test("empty receipts close silently but shipped results keep their PR, CI and archive action", t => {
+  const { sup, sent } = fixture(t);
+  const empty = sup.store.upsertQuestion(notice(key, "Done."));
+  const ref = "acme/mobile#42";
+  sup.lastPrs.set(ref, { ref, state: "MERGED", ci: { state: "SUCCESS" } });
+  sup.store.upsertQuestion({ ...notice("paseo:srv.ship", "Shipped the offline queue in PR #42."), prRef: ref });
+  const state = sup.getState();
+  assert.equal(sup.store.question(empty.id).status, "resolved");
+  assert.equal(state.cards.length, 1);
+  const [card] = state.cards;
+  assert.equal(card.needsYou, false);
+  assert.match(card.summary, /offline queue.*merged.*CI passed/);
+  assert.equal(card.primaryAction.value, "https://github.com/acme/mobile/pull/42");
+  assert.equal(card.primaryAction.label, "Open PR");
+  assert.deepEqual(card.options, []);
+  assert.equal(sent.length, 0);
+  for (const thread of [null, "codex:no-archive"]) {
+    assert.equal(buildSupervisorDeck({ questions: [notice(thread, "Updated the documentation.")] }).cards.length, 0);
+  }
+});
+
+test("sweep results collapse before delivery; archiving the digest leaves owner blockers open", t => {
+  const { sup, sent } = fixture(t);
+  const members = [];
+  for (let n = 1; n <= 10; n++) {
+    const ref = "acme/mobile#" + n;
+    sup.lastPrs.set(ref, { ref, state: "OPEN", ci: { state: n === 2 ? "FAILURE" : "SUCCESS" } });
+    members.push(sup.store.upsertQuestion({ ...notice("paseo:srv.s" + n, "Reviewed the patch.", "Sweep g" + n + ": finished"), prRef: ref }));
+  }
+  const blocker = sup.store.upsertQuestion(notice(key, report, "Sweep g11: finished"));
+  const state = sup.getState();
+  assert.equal(state.cards.length, 2);
+  assert.equal(state.questions.length, 2);
+  const digest = state.cards.find(c => c.sweepResult);
+  assert.equal(digest.collapsedQuestionIds.length, 10);
+  assert.equal(digest.summary.match(/^- \[acme\/mobile#\d+\]/gm)?.length, 10, "one linked list item per verdict");
+  assert.match(digest.summary, /mobile#2.*CI failed/);
+  assert.match(digest.summary, /mobile#10.*CI passed/);
+  assert.equal(digest.threadKey, null);
+  sup.dismissQuestion(digest.id);
+  assert.ok(members.every(q => sup.store.question(q.id).status !== "open"));
+  assert.equal(sup.store.question(blocker.id).status, "open");
+  assert.equal(sent.length, 0);
+});
+
+test("a scan records the physical step instead of a completion and never stores empty receipts", async t => {
+  const { sup, sent } = fixture(t);
+  const idle = { ...session, key: "paseo:srv.empty", agentStatus: "idle", lastAgentText: "Done." };
+  const items = [session, idle].map(thread => ({ thread, classified: { state: "idle-no-pr" } }));
+  const byKey = new Map(items.map(({ thread }) => [thread.key, thread]));
+  sup.lastThreads = byKey;
+  await sup.act([], { items, byKey, mode: "observe", config: sup.config, started: now, skipReview: true });
+  const open = sup.store.openQuestions();
+  assert.deepEqual(open.map(q => [q.threadKey, q.kind, q.options]), [[key, "owner-step", ["Done, retry"]]]);
+  assert.equal(sent.length, 0);
+});
+
+test("a newly blocked session cannot be archived by a stale completion button", async t => {
+  const { sup } = fixture(t);
+  const q = sup.store.upsertQuestion(notice(key, "Verified offline queue delivery."));
+  assert.equal(sup.getState().cards[0].primaryAction.op, "archive_session");
+  sup.lastThreads.set(key, session);
+  sup.archiveThread = async () => assert.fail("must not archive");
+  const outcome = await sup.actCard(q.id, { op: "archive_session", confirmed: true });
+  assert.equal(outcome.status, "blocked");
+  assert.equal(sup.store.question(q.id).status, "open");
+});

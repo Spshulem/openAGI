@@ -21,6 +21,7 @@ final class FleetConsumer: ObservableObject {
   @Published private(set) var migratedRecents: [String] = []
   /// The hub's decision brief for each open question, by question id.
   @Published private(set) var cardBriefs: [String: FleetCardBrief] = [:]
+  @Published var recentlyAnsweredSummaries: [AnsweredQuestionSummary] = []
   @Published private(set) var activityEvents: [FleetActivityEvent] = []
   @Published private(set) var nextTickAt: String? = nil
   /// Watching groups the owner opened that start collapsed (Quiet).
@@ -550,7 +551,7 @@ final class FleetConsumer: ObservableObject {
   }
 
   /// Executes a card action (`merge`, `merge_and_deploy`, `dismiss`, `answer`, or custom hub op).
-  func actOnCard(_ question: FleetQuestion, op: String, value: String? = nil) async {
+  func actOnCard(_ question: FleetQuestion, op: String, value: String? = nil, confirmedArchive: Bool = false) async {
     let normalized = op.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
     if normalized == "merge" || normalized == "merge_and_deploy" {
       await mergeCard(question, op: normalized, optionKey: value ?? normalized)
@@ -577,6 +578,7 @@ final class FleetConsumer: ObservableObject {
     let rollback = markOptimisticallyActed(questionId: id)
     var req = request(path: Self.cardActPath(cardId), method: "POST", timeout: 150)
     var payload: [String: Any] = ["op": normalized]
+    if normalized == "archive_session" && confirmedArchive { payload["confirmed"] = true }
     if let value, !value.isEmpty { payload["value"] = value }
     req.httpBody = try? JSONSerialization.data(withJSONObject: payload)
     do {
@@ -2183,6 +2185,75 @@ final class FleetConsumer: ObservableObject {
   func pendingItemsRequest(for question: FleetQuestion, only: Set<String>? = nil) -> FleetAnswerItemsRequest {
     guard let card = cardBriefs[question.id], card.hasQuestionItems else { return FleetAnswerItemsRequest() }
     return FleetQuestionItemsLogic.request(items: card.questionItems, drafts: itemDrafts[question.id] ?? [:], only: only)
+  }
+
+  /// Open `needsYou` questions with structured Q&A items for the docked stepper above the composer.
+  var activeStructuredQuestionCards: [(question: FleetQuestion, card: FleetCardBrief)] {
+    questions.compactMap { q in
+      guard q.needsYou, let card = cardBriefs[q.id], card.hasStructuredQuestionItems else { return nil }
+      return (question: q, card: card)
+    }
+  }
+
+  func dismissAnsweredSummary(_ id: String) {
+    recentlyAnsweredSummaries.removeAll { $0.id == id }
+  }
+
+  func recordAnsweredSummary(question: FleetQuestion, card: FleetCardBrief, answers: [String: String]) {
+    let pairs = card.questionItems.compactMap { item -> AnsweredQuestionPair? in
+      guard let ans = answers[item.itemId]?.trimmingCharacters(in: .whitespacesAndNewlines), !ans.isEmpty else {
+        return nil
+      }
+      return AnsweredQuestionPair(question: item.question, answer: ans)
+    }
+    guard !pairs.isEmpty else { return }
+    let sourceLabel = question.chatLabel ?? question.project.map { "#\($0)" } ?? question.title
+    let summary = AnsweredQuestionSummary(
+      id: "\(question.id)-\(Int(Date().timeIntervalSince1970 * 1000))",
+      questionId: question.id,
+      sourceLabel: sourceLabel,
+      answeredAt: Date(),
+      pairs: pairs
+    )
+    recentlyAnsweredSummaries.insert(summary, at: 0)
+    if recentlyAnsweredSummaries.count > 5 {
+      recentlyAnsweredSummaries = Array(recentlyAnsweredSummaries.prefix(5))
+    }
+  }
+
+  /// Submits answers from the docked question stepper for both 1-question and multi-question cards.
+  func submitStructuredQuestionCard(
+    question: FleetQuestion,
+    card: FleetCardBrief,
+    answers: [String: String],
+    skipped: Set<String>
+  ) async {
+    if card.questionItems.count >= 2 {
+      for (itemId, text) in answers {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmed.isEmpty {
+          setItemAnswer(trimmed, questionId: question.id, itemId: itemId)
+        }
+      }
+      for itemId in skipped where (answers[itemId]?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true) {
+        skipItem(questionId: question.id, itemId: itemId)
+      }
+      await sendItemAnswers(question)
+      if itemNotes[question.id]?.isError != true {
+        recordAnsweredSummary(question: question, card: card, answers: answers)
+      }
+    } else if let only = card.questionItems.first,
+              let chosen = answers[only.itemId]?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !chosen.isEmpty {
+      if question.tappableOptions.contains(chosen) {
+        await answer(question, option: chosen)
+      } else {
+        await submitCustomAnswer(question, text: chosen)
+      }
+      if notes[question.id]?.isError != true {
+        recordAnsweredSummary(question: question, card: card, answers: [only.itemId: chosen])
+      }
+    }
   }
 
   /// POST /fleet/api/cards/:id/act { op: "answer_items", items, skip }: the
