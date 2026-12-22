@@ -655,7 +655,14 @@ export class ToolRegistry {
     // the ordinary intent rules below (isSupervisorActionableDirective,
     // intentCovers, the decisions check), which is how every reply to a
     // check-in was judged before check-ins were model-written.
-    const assentToModelCheckin = turn.modelCheckinPending === true && isBareAssent(turn.intent ?? "");
+    const directThreadReplyToSend = Boolean(
+      turn.repliedToAssistant === true
+      && !hardRedLine
+      && !isAutonomyPreferenceMutation
+      && ["fleet_send_message", "reply_to_coding_agent"].includes(tool.name)
+      && isConversationalAssentOrChoice(turn.intent ?? "", prevAssistant)
+    );
+    const assentToModelCheckin = turn.modelCheckinPending === true && !directThreadReplyToSend && isBareAssent(turn.intent ?? "");
     const readOnlyStatusCheckAllowed = Boolean(
       categoryAutoApprove
       && categoryId === "session_messaging"

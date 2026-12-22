@@ -8,7 +8,9 @@ import { createHash } from "node:crypto";
 import { defaultPriorityModels, priorityModelFor, priorityOrder } from "./provider-priority.js";
 
 const PROXY_HEALTH_TTL_MS = 20_000;
-const PROXY_HEALTH_TIMEOUT_MS = 1_500;
+const PROXY_HEALTH_TIMEOUT_MS = 6_000;
+const PROXY_STALE_FALLBACK_MAX_MS = 5 * 60_000;
+const PROXY_RETRY_DELAY_MS = 150;
 const MODEL_FAILURE_WINDOW_MS = 10 * 60_000;
 const MODEL_FAILURE_MAX_EVENTS = 50;
 const MODEL_FAILURE_MAX_KEYS = 200;
@@ -48,7 +50,7 @@ export const DEFAULT_FALLBACK_MODELS = Object.freeze(defaultPriorityModels());
 // The provider order itself comes from the `providerPriority` preference.
 const UNCHECKED_FALLBACK_CANDIDATES = Object.freeze({
   codex: ["gpt-6.3-astra", "gpt-6.2-sol", "gpt-6.1-sol", "gpt-6.2-astra", "gpt-6.1-terra"],
-  claude: ["claude-opus-5-5", "claude-sonnet-5-5"],
+  claude: ["claude-opus-5-6", "claude-sonnet-5-6", "claude-opus-5-5", "claude-sonnet-5-5"],
   antigravity: ["gemini-4-neon", "gemini-4-carbon-high"]
 });
 
@@ -196,74 +198,103 @@ export async function probeProxyAvailableProviders({
   }
 
   const cacheKey = proxyCacheKey(env);
+  const previousEntry = cacheByProxy.get(cacheKey) ?? null;
   if (forceRefresh) cacheByProxy.delete(cacheKey);
   const cached = cacheByProxy.get(cacheKey);
   if (cached && now >= cached.at && (now - cached.at) < PROXY_HEALTH_TTL_MS) {
     return cached.value;
   }
 
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), Math.max(200, Number(timeoutMs) || PROXY_HEALTH_TIMEOUT_MS));
-  timer.unref?.();
-
-  try {
-    const headers = { Accept: "application/json" };
-    if (cfg.apiKey) headers.Authorization = `Bearer ${cfg.apiKey}`;
-    const res = await fetchImpl(`${cfg.baseUrl}/v1/models`, {
-      method: "GET",
-      redirect: "error",
-      headers,
-      signal: controller.signal
-    });
-    if (!res?.ok) {
+  const fetchOnce = async () => {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), Math.max(200, Number(timeoutMs) || PROXY_HEALTH_TIMEOUT_MS));
+    timer.unref?.();
+    try {
+      const headers = { Accept: "application/json" };
+      if (cfg.apiKey) headers.Authorization = `Bearer ${cfg.apiKey}`;
+      const res = await fetchImpl(`${cfg.baseUrl}/v1/models`, {
+        method: "GET",
+        redirect: "error",
+        headers,
+        signal: controller.signal
+      });
+      if (!res?.ok) {
+        return {
+          ok: false,
+          httpStatus: res?.status ?? 0,
+          value: {
+            checked: false,
+            catalogIssue: [401, 403].includes(res?.status) ? "authorization" : "unavailable",
+            baseUrl: cfg.baseUrl,
+            availableModels: [],
+            availableProviders: new Set(),
+            providerModels: {}
+          }
+        };
+      }
+      const body = await res.json();
+      if (!Array.isArray(body?.data) && !Array.isArray(body?.models)) throw new Error("Missing model list");
+      const rawList = Array.isArray(body?.data) ? body.data : (Array.isArray(body?.models) ? body.models : []);
+      const availableModels = [];
+      const availableProviders = new Set();
+      const providerModels = {};
+      for (const item of rawList) {
+        const id = (typeof item === "string" ? item : typeof item?.id === "string" ? item.id : "").trim();
+        if (!id) continue;
+        availableModels.push(id);
+        const fam = inferProviderFamilyFromModel(id, item?.owned_by ?? item?.provider);
+        if (fam) {
+          availableProviders.add(fam);
+          providerModels[fam] ??= [];
+          if (!providerModels[fam].includes(id)) providerModels[fam].push(id);
+        }
+      }
+      if (rawList.length && !availableModels.length) throw new Error("Invalid model list");
       return {
+        ok: true,
+        value: {
+          checked: true,
+          baseUrl: cfg.baseUrl,
+          availableModels,
+          availableProviders,
+          providerModels
+        }
+      };
+    } finally {
+      clearTimeout(timer);
+    }
+  };
+
+  let lastResult = null;
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    try {
+      const outcome = await fetchOnce();
+      if (outcome.ok) {
+        cacheByProxy.set(cacheKey, { at: now, value: outcome.value });
+        return outcome.value;
+      }
+      // Do not retry explicit HTTP errors (401/403 auth, 503 unavailable, etc.).
+      return outcome.value;
+    } catch {
+      lastResult = {
         checked: false,
-        catalogIssue: [401, 403].includes(res?.status) ? "authorization" : "unavailable",
+        catalogIssue: "unavailable",
         baseUrl: cfg.baseUrl,
         availableModels: [],
         availableProviders: new Set(),
         providerModels: {}
       };
-    }
-    const body = await res.json();
-    if (!Array.isArray(body?.data) && !Array.isArray(body?.models)) throw new Error("Missing model list");
-    const rawList = Array.isArray(body?.data) ? body.data : (Array.isArray(body?.models) ? body.models : []);
-    const availableModels = [];
-    const availableProviders = new Set();
-    const providerModels = {};
-    for (const item of rawList) {
-      const id = (typeof item === "string" ? item : typeof item?.id === "string" ? item.id : "").trim();
-      if (!id) continue;
-      availableModels.push(id);
-      const fam = inferProviderFamilyFromModel(id, item?.owned_by ?? item?.provider);
-      if (fam) {
-        availableProviders.add(fam);
-        providerModels[fam] ??= [];
-        if (!providerModels[fam].includes(id)) providerModels[fam].push(id);
+      if (attempt === 0) {
+        await new Promise((resolve) => {
+          setTimeout(resolve, PROXY_RETRY_DELAY_MS);
+        });
       }
     }
-    if (rawList.length && !availableModels.length) throw new Error("Invalid model list");
-    const value = {
-      checked: true,
-      baseUrl: cfg.baseUrl,
-      availableModels,
-      availableProviders,
-      providerModels
-    };
-    cacheByProxy.set(cacheKey, { at: now, value });
-    return value;
-  } catch {
-    return {
-      checked: false,
-      catalogIssue: "unavailable",
-      baseUrl: cfg.baseUrl,
-      availableModels: [],
-      availableProviders: new Set(),
-      providerModels: {}
-    };
-  } finally {
-    clearTimeout(timer);
   }
+  if (!forceRefresh && previousEntry?.value?.checked && now >= previousEntry.at && (now - previousEntry.at) < PROXY_STALE_FALLBACK_MAX_MS) {
+    return previousEntry.value;
+  }
+  return lastResult;
 }
 
 function baseRankModelForProvider(provider, modelId) {
@@ -280,6 +311,8 @@ function baseRankModelForProvider(provider, modelId) {
     return 200;
   }
   if (provider === "claude") {
+    if (/opus-5-6|opus-5\.6/.test(m)) return 540;
+    if (/sonnet-5-6|sonnet-5\.6/.test(m)) return 510;
     if (/opus-5-5|opus-5\.5/.test(m)) return 500;
     if (/sonnet-5-5|sonnet-5\.5/.test(m)) return 460;
     if (/opus/.test(m)) return 420;

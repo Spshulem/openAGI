@@ -303,6 +303,8 @@ enum MacLaunchModelCatalog {
   static let defaultModels: [MacModelOption] = [
     MacModelOption(id: "gpt-6.2-sol", label: "GPT-6.2 Sol"),
     MacModelOption(id: "gpt-6.1-sol", label: "GPT-6.1 Sol"),
+    MacModelOption(id: "claude-opus-5-6", label: "Claude Opus 5.6"),
+    MacModelOption(id: "claude-sonnet-5-6", label: "Claude Sonnet 5.6"),
     MacModelOption(id: "claude-sonnet-5-5", label: "Claude Sonnet 5.5"),
     MacModelOption(id: "claude-opus-5-5", label: "Claude Opus 5.5")
   ]

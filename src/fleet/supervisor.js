@@ -292,6 +292,62 @@ export function buildProactiveDecisionCards({ openQ = null, thread = null, label
   return [];
 }
 
+/**
+ * Fallback synthesizer for proactive Supervisor messages that ask the owner
+ * to pick between numbered choices (1./2./3.) or quoted options after
+ * "How to answer:" without already carrying structured decisionCards.
+ */
+export function synthesizeDecisionCardsFromProactiveText(textBody, { messageId = null, targetThreadKey = null } = {}) {
+  const raw = String(textBody ?? "").trim();
+  if (!raw || !/\bhow\s+to\s+answer\s*:/i.test(raw)) return [];
+  const headlineMatch = /^\s*\*{0,2}([^\n*]{3,120}?)\*{0,2}(?:\n|$)/.exec(raw);
+  const title = clampText(redactSecrets((headlineMatch?.[1] ?? "Choose an option").trim()), 120);
+  const options = [];
+
+  // 1) Numbered list items: "1. Option A\n2. Option B\n3. Option C"
+  const numberedMatches = [...raw.matchAll(/(?:^|\n)\s*(\d+)\.\s+([^\n]{2,100})/g)];
+  if (numberedMatches.length >= 2 && numberedMatches.length <= 5) {
+    for (let i = 0; i < numberedMatches.length; i += 1) {
+      const num = numberedMatches[i][1];
+      const text = numberedMatches[i][2].replace(/\*{1,2}/g, "").trim();
+      if (!text) continue;
+      options.push({
+        label: clampText(`${num}. ${text}`, 60),
+        reply: num,
+        style: i === 0 ? "primary" : "secondary"
+      });
+    }
+  }
+
+  // 2) Quoted reply options inside the "How to answer:" line
+  if (options.length < 2) {
+    options.length = 0;
+    const howLine = /how\s+to\s+answer\s*:([^\n]+)/i.exec(raw)?.[1] ?? "";
+    const quoted = [...howLine.matchAll(/["“]([^"”]{1,60})["”]/g)]
+      .map((m) => m[1].trim())
+      .filter((s, idx, arr) => s && arr.indexOf(s) === idx)
+      .slice(0, 5);
+    if (quoted.length >= 2) {
+      for (let i = 0; i < quoted.length; i += 1) {
+        options.push({
+          label: clampText(quoted[i], 60),
+          reply: quoted[i],
+          style: i === 0 ? "primary" : "secondary"
+        });
+      }
+    }
+  }
+
+  if (options.length < 2) return [];
+  return normalizeDecisionCards([{
+    id: `syn-${shortHash(`${messageId ?? ""}:${title}`)}`,
+    title,
+    kind: "choice",
+    ...(targetThreadKey ? { targetThreadKey } : {}),
+    options
+  }]);
+}
+
 // The intake compares every tracked request with every Active Work goal, so
 // each distinct text is split into words once. The sets are only read.
 const REQUEST_WORDS_MEMO = new BoundedMemo({ maxEntries: 20_000, maxChars: 4_000_000 });
@@ -9605,7 +9661,15 @@ Command preview: ${card.command ?? "(not supplied)"}`,
       : (typeof metadata?.replyToText === "string" && metadata.replyToText.trim()
           ? clampText(redactSecrets(metadata.replyToText.trim()), 160)
           : null);
-    const resolvedDecisionCards = normalizeDecisionCards(metadata?.decisionCards);
+    const resolvedDecisionCards = (() => {
+      const explicit = normalizeDecisionCards(metadata?.decisionCards);
+      if (explicit.length > 0) return explicit;
+      if (!proactive) return [];
+      return synthesizeDecisionCardsFromProactiveText(cleanContent, {
+        messageId: stableMsgId,
+        targetThreadKey: metadata?.threadKey ?? null
+      });
+    })();
     const buildSharedPayload = (textBody, reviewedFlag) => {
       const proactiveMeta = proactive
         ? {
@@ -10785,6 +10849,19 @@ Command preview: ${card.command ?? "(not supplied)"}`,
     const messageId = `msg_sup_delta_${deltaSig}`;
     const dedupeKey = `delta:${deltaSig}`;
 
+    const checkinDecisionCards = shown.flatMap((item) => {
+      const q = item?.question ?? (item?.delta?.questionId ? this.store.question(item.delta.questionId) : null);
+      if (q) {
+        return buildProactiveDecisionCards({
+          openQ: q,
+          label: cleanSessionLabel(q.contextSnapshot?.threadTitle || q.title || "Decision", "Decision", 72)
+        });
+      }
+      return synthesizeDecisionCardsFromProactiveText((item?.lines ?? []).join("\n"), {
+        messageId: messageId,
+        targetThreadKey: item?.delta?.threadKey ?? null
+      });
+    }).slice(0, 6);
     const res = await this.postSupervisorChatUpdate(lines.join("\n"), {
       dedupeKey,
       messageId,
@@ -10799,7 +10876,8 @@ Command preview: ${card.command ?? "(not supplied)"}`,
         decisionKeys: shownKeys,
         decisionTokens: shownDeltas.map((d) => `${d.decisionKey}:${d.materialHash || ""}`),
         decisionKinds: this.checkinDecisionKinds(shownDeltas),
-        composedBy: shown.some((item) => item.composedBy === "agent") ? "agent" : "template"
+        composedBy: shown.some((item) => item.composedBy === "agent") ? "agent" : "template",
+        ...(checkinDecisionCards.length ? { decisionCards: checkinDecisionCards } : {})
       }
     });
     // Surfaced means the owner's copy has it: posted now (confirmed by the
@@ -11519,12 +11597,16 @@ Command preview: ${card.command ?? "(not supplied)"}`,
       ? [
           { id: "gemini-4-neon", label: "Gemini 4 Neon" },
           { id: "gemini-4-neon-xhigh", label: "Gemini 4 Neon (xhigh)" },
+          { id: "claude-opus-5-6", label: "Claude Opus 5.6" },
+          { id: "claude-sonnet-5-6", label: "Claude Sonnet 5.6" },
           { id: "claude-opus-5-5", label: "Claude Opus 5.5" },
           { id: "claude-sonnet-5-5", label: "Claude Sonnet 5.5" },
           { id: "gpt-6.2-sol", label: "GPT-6.2 Sol" }
         ]
       : isClaude
         ? [
+            { id: "claude-opus-5-6", label: "Claude Opus 5.6" },
+            { id: "claude-sonnet-5-6", label: "Claude Sonnet 5.6" },
             { id: "claude-sonnet-5-5", label: "Claude Sonnet 5.5" },
             { id: "claude-opus-5-5", label: "Claude Opus 5.5" }
           ]
