@@ -2,6 +2,7 @@
 // interface's shared authentication/Origin gate. Never touches res: returns
 // { status, body }, or null for paths it does not own.
 
+import { THREAD_FILE_HTTP_STATUS } from "./thread-files.js";
 import { randomBytes } from "node:crypto";
 import { MODES, THREAD_KEY_PATTERN, clampText, redactSecrets, withDeliveryOutcome } from "./contracts.js";
 import { AGENT_LOCATIONS } from "./preferences.js";
@@ -2342,6 +2343,14 @@ export function createFleetRoute({ supervisor, pendingActions, dataDir, actAnswe
             ...(result?.status ? { code: result.status } : {}),
             settings: result?.settings ?? null
           });
+        }
+        if (parts[2] === "file") {
+          if (method !== "GET") return fail(405, "Use GET.");
+          if (typeof supervisor.readThreadFile !== "function") return fail(503, "Opening chat files is not available.");
+          const result = await supervisor.readThreadFile(threadKey, url?.searchParams?.get("path") ?? "");
+          if (result?.ok) return ok(result);
+          return fail(THREAD_FILE_HTTP_STATUS[result?.status] ?? 400, result?.detail ?? "That file could not be read.",
+            { code: result?.status ?? "invalid", ...(result?.size ? { size: result.size } : {}) });
         }
         if (parts[2] === "transcript") {
           if (method !== "GET") return fail(405, "Use GET.");

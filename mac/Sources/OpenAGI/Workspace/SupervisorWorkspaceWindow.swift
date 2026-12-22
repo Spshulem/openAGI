@@ -406,6 +406,8 @@ struct SupervisorWorkspaceView: View {
   @AppStorage("workspace.recentSessionKeys") private var recentSessionKeysRaw = ""
   @AppStorage("workspace.sidebarGroupMode") private var sidebarGroupModeRaw = "status"
   @AppStorage("workspace.showEmptyProjects") private var showEmptyProjects = false
+  @AppStorage(ChatLinkOpenMode.storageKey) private var chatLinkOpenModeRaw = ChatLinkOpenMode.defaultBrowser.rawValue
+  @ObservedObject private var chatLinkOpener = ChatLinkOpener.shared
   @ObservedObject private var fleet = FleetConsumer.shared
   @ObservedObject private var approvals = PendingApprovalConsumer.shared
   @ObservedObject private var codingClient = CodingWorkspaceClient.shared
@@ -1224,6 +1226,11 @@ struct SupervisorWorkspaceView: View {
       await infraStore.refreshLoadBalancer(force: true)
       AppDelegate.updateDockBadge(count: waitingTotal)
     }
+    // Chat links: bare paths and remote reports open (or explain why not)
+    // instead of macOS's "can't be opened. -50" alert.
+    .chatLinkHandling(.none)
+    .overlay(alignment: .bottom) { ChatLinkNoticeView() }
+    .animation(.easeOut(duration: 0.18), value: chatLinkOpener.notice)
     .preferredColorScheme(appearance.resolvedColorScheme)
     .onChange(of: appearance.surfaceScheme) { _, _ in
       hostWindow?.backgroundColor = appearance.canvasNSColor
@@ -3747,6 +3754,21 @@ struct SupervisorWorkspaceView: View {
 
       Divider()
 
+      Menu("Open Web Links In") {
+        ForEach(ChatLinkOpenMode.allCases) { mode in
+          Button {
+            chatLinkOpenModeRaw = mode.rawValue
+          } label: {
+            if (ChatLinkOpenMode(rawValue: chatLinkOpenModeRaw) ?? .defaultBrowser) == mode {
+              Label(mode.title, systemImage: "checkmark")
+            } else {
+              Text(mode.title)
+            }
+          }
+        }
+      }
+
+
       if let currentMode = fleet.status?.mode, !currentMode.isEmpty {
         let chatAutoApprove = fleet.status?.autoApprove ?? true
         let isSplitAuto = currentMode == "auto" && !chatAutoApprove
@@ -5745,6 +5767,11 @@ struct SupervisorWorkspaceView: View {
         .background(appearance.canvas)
       }
     }
+    .chatLinkHandling(ChatLinkContext(
+      threadKey: threadKey,
+      cwd: thread?.cwd ?? brief?.cwd,
+      hostLabel: displayHostLabel(thread?.host ?? brief?.host)
+    ))
     .task(id: threadKey) {
       _ = await fleet.loadSessionSettings(threadKey)
     }

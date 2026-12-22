@@ -1959,6 +1959,24 @@ final class FleetConsumer: ObservableObject {
     }
   }
 
+  // MARK: - Files linked in a chat (GET /fleet/api/threads/:key/file)
+
+  /// One file a chat linked, read on the computer that runs that chat.
+  func fetchThreadFile(_ key: String, path: String) async -> FleetThreadFileResult {
+    let trimmed = key.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !trimmed.isEmpty, !path.isEmpty else { return .failure("invalid", "That link has no file path.") }
+    var allowed = CharacterSet.urlQueryAllowed
+    allowed.remove(charactersIn: "&+=#?")
+    let encoded = path.addingPercentEncoding(withAllowedCharacters: allowed) ?? path
+    let req = request(path: Self.threadPath(trimmed) + "/file?path=" + encoded, method: "GET", timeout: 75)
+    do {
+      let (data, response) = try await URLSession.shared.data(for: req)
+      return FleetThreadFileResult.decode(data, statusCode: (response as? HTTPURLResponse)?.statusCode ?? 0)
+    } catch {
+      return .failure("unavailable", "Couldn't reach the hub to get \((path as NSString).lastPathComponent).")
+    }
+  }
+
   func clearSessionSettingsNote(_ key: String) {
     sessionSettingsNotes[key] = nil
   }
