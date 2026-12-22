@@ -1128,7 +1128,37 @@ function cleanOwnerPermissionReply(raw, ownerChoice = null) {
     .trim();
 }
 
-function buildQuestionPermissionAnswers(perm, replyText, ownerChoice = null) {
+const UNIVERSAL_RECOMMENDED_REPLY_RE = /^(?:yes(?:\s+to\s+all)?|all\s+(?:yes|recommended|defaults?|good)|(?:go\s+with|use|pick)\s+(?:all\s+)?(?:the\s+)?recommended|recommended(?:\s+for\s+all)?|approve\s+all|proceed\s+with\s+recommended)\b/i;
+
+function pickRecommendedQuestionOption(q, fallback) {
+  const options = Array.isArray(q?.options) ? q.options : [];
+  for (const opt of options) {
+    const label = String(typeof opt === "string" ? opt : (opt?.label ?? "")).trim();
+    if (label && /\(recommended\)|\brecommended\b/i.test(label)) return label;
+  }
+  const firstLabel = String(typeof options[0] === "string" ? options[0] : (options[0]?.label ?? "")).trim();
+  return firstLabel || fallback;
+}
+
+function parseInlineNumberedAnswers(text) {
+  const byNumber = new Map();
+  const re = /(?:^|[\s;,])(?:Q(?:uestion)?\s*)?(\d+)\s*[.):-]\s*/gi;
+  const matches = [];
+  let m;
+  while ((m = re.exec(text)) !== null) {
+    matches.push({ num: Number(m[1]), end: m.index + m[0].length, start: m.index });
+  }
+  if (matches.length < 2) return byNumber;
+  for (let i = 0; i < matches.length; i += 1) {
+    const cur = matches[i];
+    const nextStart = i + 1 < matches.length ? matches[i + 1].start : text.length;
+    const val = text.slice(cur.end, nextStart).replace(/^[\s;,-]+|[\s;,-]+$/g, "").trim();
+    if (val) byNumber.set(cur.num, val);
+  }
+  return byNumber;
+}
+
+export function buildQuestionPermissionAnswers(perm, replyText, ownerChoice = null) {
   const clean = cleanOwnerPermissionReply(replyText, ownerChoice);
   const questions = Array.isArray(perm?.input?.questions) ? perm.input.questions : [];
   if (questions.length === 0) {
@@ -1143,12 +1173,30 @@ function buildQuestionPermissionAnswers(perm, replyText, ownerChoice = null) {
     .map((line) => /^(?:Q(?:uestion)?\s*)?(\d+)[.):-]\s*(.+)$/i.exec(line))
     .filter(Boolean);
   const byNumber = new Map(numbered.map((m) => [Number(m[1]), m[2].trim()]));
+  if (byNumber.size < 2 && rawLines.length === 1) {
+    const inlineMap = parseInlineNumberedAnswers(clean);
+    if (inlineMap.size >= 2) {
+      byNumber.clear();
+      for (const [k, v] of inlineMap) byNumber.set(k, v);
+    }
+  }
+  const semiSegments = byNumber.size === 0 && rawLines.length === 1
+    ? clean.split(/\s*;\s*/).map((s) => s.trim()).filter(Boolean)
+    : [];
   const useLinePosition = byNumber.size === 0 && rawLines.length === questions.length;
+  const useSemiPosition = byNumber.size === 0 && semiSegments.length === questions.length;
+  const useUniversalRecommended = byNumber.size === 0
+    && !useLinePosition
+    && !useSemiPosition
+    && UNIVERSAL_RECOMMENDED_REPLY_RE.test(clean);
   const answers = {};
   for (let idx = 0; idx < questions.length; idx += 1) {
     const q = questions[idx];
     const key = String(q?.header || `Question ${idx + 1}`);
-    const specific = byNumber.get(idx + 1) ?? (useLinePosition ? rawLines[idx] : null);
+    const specific = byNumber.get(idx + 1)
+      ?? (useLinePosition ? rawLines[idx] : null)
+      ?? (useSemiPosition ? semiSegments[idx] : null)
+      ?? (useUniversalRecommended ? pickRecommendedQuestionOption(q, clean) : null);
     if (!specific) {
       return {
         error: `This prompt has ${questions.length} questions; reply with numbered answers (1: ..., 2: ...) so every question is answered`

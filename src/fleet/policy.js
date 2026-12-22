@@ -718,7 +718,11 @@ const MERGE_WORDS = /\bmerg/i;
 const NOT_MERGE_ASK = new RegExp([
   String.raw`\bmerg\w*[\s-]+(?:conflicts?|base|commits?)\b`,
   String.raw`\bmerg\w*\s+(?:in\s+)?(?:the\s+)?(?:latest\s+)?(?:origin\/|upstream\/)?(?:main|master|develop|upstream|base(?:\s+branch)?)\b`,
-  String.raw`\bmerg\w*\s+[^.?!\n]{0,40}?\binto\s+(?:this|the|my|our|your|its)?\s*(?:feature\s+|PR\s+)?branch\b`
+  String.raw`\bmerg\w*\s+[^.?!\n]{0,40}?\binto\s+(?:this|the|my|our|your|its)?\s*(?:feature\s+|PR\s+)?branch\b`,
+  String.raw`\bnothing\s+(?:is|has\s+been)\s+merged\b`,
+  String.raw`\bno\s+(?:prs?|pull\s+requests?|changes?|code)\s+(?:is|are|has\s+been|have\s+been)\s+merged\b`,
+  String.raw`\b(?:is|are|was|were|still|remains?)\s+(?:not\s+(?:yet\s+)?merged|unmerged)\b`,
+  String.raw`\b(?:hasn't|haven't|has\s+not|have\s+not)\s+(?:been\s+)?merged\b`
 ].join("|"), "gi");
 
 // An ask for the owner's go to merge the PR, not any mention of merging
