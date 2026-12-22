@@ -234,17 +234,38 @@ export function synthesizeDecisionCardsFromProactiveText(textBody, { messageId =
     const howLine = /(?:\*{0,2})how\s+to\s+answer\s*:(?:\*{0,2})([^\n]+)/i.exec(raw)?.[1] ?? "";
     const quoted = [];
     const quoteRe = /"([^"\n]{1,60})"|“([^”\n]{1,60})”|`([^`\n]{1,60})`|(?<![A-Za-z0-9])'([^'\n]{1,60})'(?![A-Za-z0-9])/g;
+    const rawMatches = [];
     let m;
     while ((m = quoteRe.exec(howLine)) !== null) {
       const val = (m[1] ?? m[2] ?? m[3] ?? m[4] ?? "").trim();
-      if (val && !quoted.includes(val)) quoted.push(val);
+      if (!val || quoted.includes(val)) continue;
+      quoted.push(val);
+      rawMatches.push({ val, end: quoteRe.lastIndex });
       if (quoted.length >= 5) break;
     }
     if (quoted.length >= 2) {
-      for (let i = 0; i < quoted.length; i += 1) {
+      for (let i = 0; i < rawMatches.length; i += 1) {
+        const { val, end } = rawMatches[i];
+        let label = clampCardText(val, 60);
+        if (/^[1-5a-e]$/i.test(val)) {
+          const nextStart = i + 1 < rawMatches.length ? howLine.indexOf(rawMatches[i + 1].val, end) : howLine.length;
+          const tailSlice = howLine.slice(end, nextStart > end ? nextStart : howLine.length);
+          const cleanedTail = tailSlice
+            .replace(/^\s*[,;:.]?\s*/, "")
+            .replace(/\s*(?:,\s*or|\bor|;|\.)\s*["“'`]?\s*$/i, "")
+            .replace(/\s*\.\s*.*$/, "")
+            .replace(/^(?:to|if\s+you['’]d\s+rather|if\s+you\s+want\s+to|if\s+you\s+prefer\s+to|for)\s+/i, "")
+            .replace(/\*{1,2}/g, "")
+            .replace(/\s+/g, " ")
+            .trim();
+          if (cleanedTail.length >= 4) {
+            const desc = cleanedTail[0].toUpperCase() + cleanedTail.slice(1);
+            label = clampCardText(`${val}. ${desc}`, 60);
+          }
+        }
         options.push({
-          label: clampCardText(quoted[i], 60),
-          reply: quoted[i],
+          label,
+          reply: val,
           style: i === 0 ? "primary" : "secondary"
         });
       }

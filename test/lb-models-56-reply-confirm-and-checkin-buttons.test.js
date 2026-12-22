@@ -9,6 +9,7 @@ import { synthesizeDecisionCardsFromProactiveText } from "../src/fleet/superviso
 import { __stripDanglingTruncateTestOnly } from "../src/fleet/human-update.js";
 import { assistantProposedActionOrQuestion, isConversationalAssentOrChoice } from "../src/owner-authority.js";
 import { ToolRegistry } from "../src/tool-registry.js";
+import { resolveRepliedAssistantMessage } from "../src/agent-host.js";
 
 test("Claude Opus 5.6 and Sonnet 5.6 have pricing and rank above 5.5 in proxy-health", async (t) => {
   clearProxyHealthCache();
@@ -143,4 +144,30 @@ test("direct thread-reply pick '1' to proactive pick card skips yes-NN double co
   assert.equal(res.ok, true);
   assert.equal(res.awaiting_confirmation, undefined);
   assert.equal(sent, 1);
+});
+
+test("resolveRepliedAssistantMessage falls back to archived assistant parentMsg and ignores non-assistant parents", () => {
+  const archivedPick = {
+    id: "msg_dec21",
+    role: "assistant",
+    content: "**Staging deploy of #12134 — blocked, needs your pick**\n**How to answer:** Reply \"1\" to merge, or \"2\" to hold."
+  };
+  assert.equal(resolveRepliedAssistantMessage([], "msg_dec21", archivedPick), archivedPick);
+  assert.equal(resolveRepliedAssistantMessage([], "msg_dec21", { id: "msg_dec21", role: "user", content: "1" }), null);
+  const activeNewer = { id: "msg_dec21", role: "assistant", content: "active copy" };
+  assert.equal(resolveRepliedAssistantMessage([activeNewer], "msg_dec21", archivedPick), activeNewer);
+  assert.equal(resolveRepliedAssistantMessage([activeNewer], null, archivedPick), null);
+});
+
+test("synthesizeDecisionCardsFromProactiveText enriches bare numeric quoted replies with inline descriptions", () => {
+  const prompt = [
+    "**Staging deploy of #12134 — blocked, needs your pick** Main's verification is failing, which is what's holding up the deploy. One failure is a test I added in #12134: it still expects the button label \"Add server\", but #11293 renamed it to \"Add and test\". Fix-main PR #12482 only updates that expected label.",
+    "**How to answer:** Reply \"1\" to have it merged once checks are green (recommended), or \"2\" if you'd rather merge it yourself."
+  ].join("\n");
+  const cards = synthesizeDecisionCardsFromProactiveText(prompt, { messageId: "msg_12134" });
+  assert.equal(cards.length, 1);
+  assert.equal(cards[0].options.length, 2);
+  assert.deepEqual(cards[0].options.map((o) => o.reply), ["1", "2"]);
+  assert.match(cards[0].options[0].label, /^1\. Have it merged once checks are green/);
+  assert.match(cards[0].options[1].label, /^2\. Merge it yourself$/);
 });
