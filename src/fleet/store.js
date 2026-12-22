@@ -1274,12 +1274,34 @@ export class FleetStore {
     // while the ask stays open.
     const origin = { askContext: clampTail(redactSecrets(askContext), ASK_CONTEXT_MAX) || null, agentAskedAt: agentAskedAt ?? null };
     if (originalMessage) Object.assign(origin, decisionSource({ threadKey, threadKeys, originalMessage }));
+    const cleanBriefField = (raw, max) => {
+      if (!raw) return null;
+      const cleaned = redactSecrets(String(raw))
+        .replace(/\*\*([^*\n]+)\*\*/g, "$1")
+        .replace(/\*{2,}/g, "")
+        .replace(/\s+/g, " ")
+        .trim();
+      if (!cleaned) return null;
+      if (cleaned.length <= max) return cleaned;
+      const slice = cleaned.slice(0, max - 1);
+      const minSentencePos = Math.floor(max * 0.45);
+      let bestEnd = -1;
+      const endRe = /[.!?](?=\s|$)/g;
+      let m;
+      while ((m = endRe.exec(slice)) !== null) {
+        if (m.index + 1 >= minSentencePos) bestEnd = m.index + 1;
+      }
+      if (bestEnd > 0) return slice.slice(0, bestEnd).trim();
+      const lastSpace = slice.lastIndexOf(" ");
+      const cut = lastSpace >= Math.floor(max * 0.5) ? slice.slice(0, lastSpace) : slice;
+      return `${cut.replace(/[,;:\-–—\s]+$/, "")}…`;
+    };
     const cleanReviewBrief = isObject(reviewBrief)
       ? {
-          context: reviewBrief.context ? clampText(redactSecrets(reviewBrief.context), 240) : null,
-          whatChanged: reviewBrief.whatChanged ? clampText(redactSecrets(reviewBrief.whatChanged), 500) : null,
-          decision: reviewBrief.decision ? clampText(redactSecrets(reviewBrief.decision), 260) : null,
-          recommendation: reviewBrief.recommendation ? clampText(redactSecrets(reviewBrief.recommendation), 200) : null,
+          context: cleanBriefField(reviewBrief.context, 240),
+          whatChanged: cleanBriefField(reviewBrief.whatChanged, 500),
+          decision: cleanBriefField(reviewBrief.decision, 260),
+          recommendation: cleanBriefField(reviewBrief.recommendation, 420),
           suggestedReplies: Array.isArray(reviewBrief.suggestedReplies)
             ? reviewBrief.suggestedReplies.map((r) => clampText(redactSecrets(r), 80)).filter(Boolean).slice(0, 4)
             : [],

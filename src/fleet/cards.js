@@ -856,12 +856,23 @@ function stripAttachmentMarkdown(text) {
     .trim();
 }
 
+function stripStrayMarkdown(text) {
+  return String(text ?? "")
+    .replace(/\*\*([^*\n]+)\*\*/g, "$1")
+    .replace(/\*{2,}/g, "")
+    .replace(/`([^`\n]+)`/g, "$1")
+    .replace(/[ \t]{2,}/g, " ")
+    .trim();
+}
+
 function cleanBriefProse(text) {
-  return stripAttachmentMarkdown(text)
-    .replace(/```[\s\S]*?```/g, " ")
-    .replace(/(?:^|\n)##+\s+Words in this PR[\s\S]*?(?=\n##+\s|\s*$)/gi, "\n")
-    .replace(/(?:^|\n)\s*\|[^\n]*\|(?=\s*(?:\n|$))/g, " ")
-    .replace(/(?:^|\n)\s*---+\s*(?=\n|$)/g, "\n")
+  return stripStrayMarkdown(
+    stripAttachmentMarkdown(text)
+      .replace(/```[\s\S]*?```/g, " ")
+      .replace(/(?:^|\n)##+\s+Words in this PR[\s\S]*?(?=\n##+\s|\s*$)/gi, "\n")
+      .replace(/(?:^|\n)\s*\|[^\n]*\|(?=\s*(?:\n|$))/g, " ")
+      .replace(/(?:^|\n)\s*---+\s*(?=\n|$)/g, "\n")
+  )
     .replace(/[ \t]{2,}/g, " ")
     .replace(/\n{3,}/g, "\n\n")
     .trim();
@@ -1025,10 +1036,17 @@ function activeReviewBrief(question) {
   const rb = question?.reviewBrief;
   if (!rb || typeof rb !== "object") return null;
   if (!(question?.reviewedAt || rb.deterministic === true)) return null;
-  if (typeof rb.recommendation === "string" && /inspect the error details or retry in paseo\.?/i.test(rb.recommendation)) {
-    return { ...rb, recommendation: "Retry the session or inspect the error details in chat." };
-  }
-  return rb;
+  const cleanField = (val) => (typeof val === "string" ? stripStrayMarkdown(val) : val);
+  const rec = typeof rb.recommendation === "string" && /inspect the error details or retry in paseo\.?/i.test(rb.recommendation)
+    ? "Retry the session or inspect the error details in chat."
+    : cleanField(rb.recommendation);
+  return {
+    ...rb,
+    ...(typeof rb.context === "string" ? { context: cleanField(rb.context) } : {}),
+    ...(typeof rb.whatChanged === "string" ? { whatChanged: cleanField(rb.whatChanged) } : {}),
+    ...(typeof rb.decision === "string" ? { decision: cleanField(rb.decision) } : {}),
+    ...(typeof rec === "string" ? { recommendation: rec } : {})
+  };
 }
 
 const TRIVIAL_CONTINUATION_USER_MSG_RE = /^(?:\[openagi supervisor\]|continue\b|resume(?:\s+working)?\.?$|yes\.?$|no\.?$|ok(?:ay)?\.?$|go ahead\.?$|proceed\.?$|status\??$|what(?:'s| is) the status\??$|done\.?$|got it\.?$|allow\.?$)/i;

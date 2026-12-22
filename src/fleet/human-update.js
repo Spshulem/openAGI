@@ -54,32 +54,80 @@ export function stripTableAndPlumbing(raw) {
     keptLines.push(cleanedLine);
   }
 
-  return keptLines
-    .join(" ")
+  let joined = "";
+  for (let i = 0; i < keptLines.length; i += 1) {
+    const line = keptLines[i];
+    if (i === 0) {
+      joined = line;
+      continue;
+    }
+    const isBulletOrLinkLine = /^(?:[-*•]\s+|\d+[.)]\s+|preview\b|screenshots?\b)/i.test(line)
+      || /\[[^\]]+\]\(https?:\/\/[^)\s]+\)/i.test(line)
+      || /^https?:\/\//i.test(line);
+    joined += isBulletOrLinkLine ? `\n${line}` : ` ${line}`;
+  }
+
+  return joined
     .replace(/\s*—\s*—\s*/g, " — ")
     .replace(/(?:^|\s)---\s+/g, " ")
     .replace(/\s+\|\s*$/g, "")
-    .replace(/\s+([.,;!?])/g, "$1")
-    .replace(/\s{2,}/g, " ")
+    .replace(/[ \t]+([.,;!?])/g, "$1")
+    .replace(/[ \t]{2,}/g, " ")
     .trim();
 }
 
 /**
  * Truncate prose cleanly at a sentence ending when possible, otherwise at a
- * word boundary with an ellipsis (never cutting mid-word).
+ * word boundary with an ellipsis (never cutting mid-word or inside a Markdown
+ * link / bare URL). Preserves explicit newlines when bullets or links exist.
  */
 export function truncateAtSentence(raw, maxChars = 340) {
   const limit = Math.max(40, Number(maxChars) || 340);
-  const text = String(raw ?? "").replace(/\s+/g, " ").trim();
+  const text = String(raw ?? "")
+    .replace(/\r\n/g, "\n")
+    .split("\n")
+    .map((line) => line.replace(/[ \t]+/g, " ").trim())
+    .filter(Boolean)
+    .join("\n")
+    .trim();
   if (!text || text.length <= limit) return text;
 
-  const slice = text.slice(0, limit);
-  const minSentencePos = Math.floor(limit * 0.45);
+  const linkSpanAt = (index) => {
+    const linkRe = /\[[^\]]*\]\(https?:\/\/[^)\s]*\)|https?:\/\/\S+/gi;
+    let match;
+    while ((match = linkRe.exec(text)) !== null) {
+      const start = match.index;
+      const end = start + match[0].length;
+      if (start < index && index < end) return { start, end };
+    }
+    return null;
+  };
+
+  // Prefer keeping a link/URL intact if it straddles `limit` and ends reasonably close.
+  const straddling = linkSpanAt(limit);
+  let effectiveLimit = limit;
+  if (straddling) {
+    if (straddling.end <= limit + 140) {
+      effectiveLimit = straddling.end;
+      if (effectiveLimit >= text.length) return text;
+    } else {
+      const beforeLink = text.slice(0, straddling.start).replace(/[,;:\-–—\s]+$/, "").trim();
+      if (beforeLink) return `${beforeLink}…`;
+    }
+  }
+
+  const slice = text.slice(0, effectiveLimit);
+  // If we preserved a full link right up to effectiveLimit, return it cleanly without chopping.
+  if (straddling && effectiveLimit === straddling.end) {
+    return `${slice.replace(/[,;:\-–—\s]+$/, "")}${effectiveLimit < text.length ? "…" : ""}`;
+  }
+
+  const minSentencePos = Math.floor(effectiveLimit * 0.45);
   let bestEnd = -1;
   const endRe = /[.!?](?=\s|$)/g;
   let m;
   while ((m = endRe.exec(slice)) !== null) {
-    if (m.index + 1 >= minSentencePos) {
+    if (m.index + 1 >= minSentencePos && !linkSpanAt(m.index + 1)) {
       bestEnd = m.index + 1;
     }
   }
@@ -87,11 +135,14 @@ export function truncateAtSentence(raw, maxChars = 340) {
     return slice.slice(0, bestEnd).trim();
   }
 
-  const wordBudget = limit - 1;
+  const wordBudget = effectiveLimit - 1;
   const wordSlice = text.slice(0, wordBudget);
-  const lastSpace = wordSlice.lastIndexOf(" ");
-  const cut = lastSpace >= Math.floor(wordBudget * 0.5) ? wordSlice.slice(0, lastSpace) : wordSlice;
-  return `${cut.replace(/[,;:\-–—\s]+$/, "")}…`;
+  const lastSpace = Math.max(wordSlice.lastIndexOf(" "), wordSlice.lastIndexOf("\n"));
+  let cutIndex = lastSpace >= Math.floor(wordBudget * 0.5) ? lastSpace : wordBudget;
+  const cutStraddle = linkSpanAt(cutIndex);
+  if (cutStraddle) cutIndex = cutStraddle.start;
+  const cut = text.slice(0, cutIndex).replace(/[,;:\-–—\s]+$/, "");
+  return `${cut}…`;
 }
 
 /**
@@ -148,7 +199,8 @@ export function formatHumanFollowUpUpdate({
     headline = `**${cleanLabel} — done**`;
   }
 
-  let body = truncateAtSentence(cleanedDetail || "Finished its latest turn.", 340);
+  const hasLinks = /\[[^\]]+\]\(https?:\/\/[^)\s]+\)|https?:\/\/\S+/i.test(cleanedDetail);
+  let body = truncateAtSentence(cleanedDetail || "Finished its latest turn.", hasLinks ? 650 : 340);
   if (cleanPr && !mentionsPr && !headline.includes(cleanPr)) {
     body = `${body} (PR: ${cleanPr})`;
   }
