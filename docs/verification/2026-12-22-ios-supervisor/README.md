@@ -9,3 +9,7 @@ Follow-up to #754. Synthetic checkout fixture, iPhone 17 Pro simulator on BuildB
 | Thread | — | [Needs you, PR link, decision context](after-detail.png) |
 
 The Simulator captures don't establish physical-device keyboard clearance, large text on Duo, live error recovery, or owner acceptance.
+
+## Notification presentation
+
+[Expanded approval](approval.png) — on the same isolated simulator, the QA harness requested system permission for the unpaired app. XCTest tapped Allow, backgrounded the app, and long-pressed the banner injected by `simctl push` using [the inert payload](../../../mobile/fixtures/approval-smoke.apns). Both Approve and Deny existed in SpringBoard. Neither button was tapped. This verifies the app’s registered category, not production APNs delivery or notification service extension decryption.
