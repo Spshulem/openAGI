@@ -71,6 +71,13 @@ test("text helpers clamp, redact, and parse refs", () => {
   assert.equal(clampText("a   b\n c", 100), "a b c");
   assert.equal(clampText("abcdefghij", 5), "abcd…");
   assert.equal(clampTail("long preamble. Want me to merge?", 18), "…Want me to merge?");
+  // Tail snaps forward to sentence or word boundary instead of mid-word fragments.
+  const kudosTail = "I'll merge once those are clean. **Kudos workspace:** I can't sign in as Mélanie without production access. Each sign-in code only lasts a few minutes, so I won't generate a fourth until you're at your Mac.";
+  const clamped = clampTail(kudosTail, 150);
+  assert.equal(clamped.startsWith("…"), true);
+  assert.doesNotMatch(clamped, /^…(?:a fourth|t and|in as)\b/i);
+  assert.match(clamped, /^…(?:\*\*Kudos workspace:\*\*|Each sign-in code)/);
+  assert.ok(clamped.length <= 150);
   assert.equal(isPidAlive(process.pid), true);
   assert.equal(isPidAlive(0), false);
   const redacted = redactSecrets("key sk-ant-abcdefghijklmnop and CODEX_LB_API_KEY=supersecret and https://ping.buzzkit.dev/abc123/x");

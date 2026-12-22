@@ -1105,11 +1105,44 @@ const SECRET_PATTERNS = [
   [/("csrfToken"\s*:\s*")[^"]+/g, "$1[redacted]"]
 ];
 
+function snapTailStart(text, rawStart, { multiline = false } = {}) {
+  const slice = text.slice(rawStart);
+  if (rawStart <= 0 || !slice) return slice;
+  // Already starts cleanly at a paragraph/line/sentence boundary.
+  if (rawStart >= 1 && text[rawStart - 1] === "\n") return slice;
+  if (rawStart >= 2 && /[.!?]\s/.test(text.slice(rawStart - 2, rawStart)) && /^[A-Z0-9*"'`(]/.test(slice)) return slice;
+  const maxScan = Math.floor(slice.length * 0.35);
+  const head = slice.slice(0, maxScan);
+  if (multiline) {
+    const para = head.indexOf("\n\n");
+    if (para >= 0 && para + 2 < slice.length) return slice.slice(para + 2).trimStart();
+    const nl = head.indexOf("\n");
+    if (nl >= 0 && nl + 1 < slice.length) return slice.slice(nl + 1).trimStart();
+  }
+  const sent = /[.!?]\s+(?=[A-Z0-9*"'`(])/.exec(head);
+  if (sent) {
+    const nextStart = sent.index + sent[0].length;
+    if (nextStart < slice.length) return slice.slice(nextStart).trimStart();
+  }
+  // If we landed mid-word, advance past the partial leading word.
+  const midWord = rawStart > 0 && !/\s/.test(text[rawStart - 1]) && !/\s/.test(slice[0]);
+  if (midWord) {
+    const ws = /\s+/.exec(head);
+    if (ws) {
+      const nextStart = ws.index + ws[0].length;
+      if (nextStart < slice.length) return slice.slice(nextStart).trimStart();
+    }
+  }
+  return slice.trimStart();
+}
+
 // Keeps the END of a message: agents put their question or wait notice last.
+// Snaps forward to a sentence or word boundary when the cut lands mid-fragment.
 export function clampTail(value, max) {
   const text = String(value ?? "").replace(/\s+/g, " ").trim();
   if (!max || text.length <= max) return text;
-  return `…${text.slice(text.length - Math.max(0, max - 1)).trimStart()}`;
+  const rawStart = text.length - Math.max(0, max - 1);
+  return `…${snapTailStart(text, rawStart, { multiline: false })}`;
 }
 
 // clampText with the lines kept: spaces collapse, newlines (and one blank
@@ -1123,11 +1156,13 @@ export function clampTextLines(value, max) {
 
 // clampTail with the lines kept: spaces collapse, newlines (and one blank
 // line between blocks) stay, so lists and sections can still be read.
+// Prefers a paragraph, line, sentence, or word boundary near the start.
 export function clampTailLines(value, max) {
   const text = String(value ?? "").replace(/\r\n?/g, "\n").replace(/[^\S\n]+/g, " ")
     .replace(/ ?\n ?/g, "\n").replace(/\n{3,}/g, "\n\n").trim();
   if (!max || text.length <= max) return text;
-  return `…${text.slice(text.length - Math.max(0, max - 1)).trimStart()}`;
+  const rawStart = text.length - Math.max(0, max - 1);
+  return `…${snapTailStart(text, rawStart, { multiline: true })}`;
 }
 
 export function isPidAlive(pid) {

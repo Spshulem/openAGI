@@ -18606,6 +18606,10 @@ Command preview: ${card.command ?? "(not supplied)"}`,
         if (unresolvedDiskFailure) continue;
       }
       if (!isErr) {
+        const hasActiveDecision = askedThreadKeys.has(thread.key)
+          || asks.some((a) => a.threadKey === thread.key && !["completed", "owner-step"].includes(a.question?.kind))
+          || store.openQuestions().some((q) => q.threadKey === thread.key && !["completed", "owner-step"].includes(q.kind));
+        if (hasActiveDecision) continue;
         const fields = { kind: "completed", threadKey: thread.key, prRef: threadPrRef, body: bodySource, title: thread.title };
         const result = sessionOutcome(fields, { thread, classified, pr: threadPr,
           goal: this.decisionGoal(thread.key, threadPrRef), verified: questionHasVerifiedOwnerBlocker(fields, { kind: "completed" }) });
@@ -19125,6 +19129,16 @@ Command preview: ${card.command ?? "(not supplied)"}`,
       const question = store.upsertQuestion({ ...fields, originalMessage,
         meta: project ? { ...fields.meta, projectPriority: project.priority } : fields.meta, askedHead: askPr?.headOid ?? (fields.prRef ? prs.get(fields.prRef)?.headOid ?? null : null) ?? fields.askedHead ?? null, contextSnapshot });
       asked.add(question.dedupeKey);
+      if (!question.suppressed && question.status === "open" && fields.threadKey
+          && ["agent-ask", "agent-card", "prompt", "ready", "work-blocker"].includes(fields.kind)) {
+        for (const stale of store.openQuestions()) {
+          if (stale.id !== question.id && stale.threadKey === fields.threadKey
+              && ["completed", "owner-step"].includes(stale.kind)) {
+            store.resolveQuestion(stale.id, "superseded by active decision");
+            this.resolveOutreach(stale, "resolved", "dismissed");
+          }
+        }
+      }
       // The owner (or an earlier automatic slice) already answered or dismissed this one; stay quiet.
       if (question.suppressed) continue;
       if (isReviewerWork(question)) {

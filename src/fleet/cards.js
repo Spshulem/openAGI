@@ -19,6 +19,7 @@ import {
 } from "./decision-context.js";
 import { buildProgressivePreferenceCards, isSuppressedByQuietCadence, normalizePreferences, SAFE_SLICES } from "./preferences.js";
 import {
+  ASKS_OR_AWAITS_DEPLOY_RE,
   isAlreadyDeployedAndVerified,
   contradictsDeployMerge,
   isDeployApprovalGoalGate,
@@ -810,6 +811,7 @@ export function isQuestionLiveForDeck(question, row, prefs, { pr = null } = {}) 
       if (contradictsDeployMerge(question, effectivePr)) return false;
       const replyText = row?.lastAgentFull || row?.lastAgentText || question.askContext || "";
       if (isAlreadyDeployedAndVerified(replyText)) return false;
+      if (prState === "OPEN" && !ASKS_OR_AWAITS_DEPLOY_RE.test(replyText) && !ASKS_OR_AWAITS_DEPLOY_RE.test(String(question.body ?? ""))) return false;
       if (prState === "CLOSED") return false;
       if (prState === "MERGED" && isNonDeployPrTitle(prTitle)) return false;
       if (prState !== "OPEN" && isExternallyMergedCompleteWithoutDeployAsk(replyText)) return false;

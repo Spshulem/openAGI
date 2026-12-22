@@ -34,7 +34,12 @@ export const DEFAULT_UI_PATH_PREFIXES = Object.freeze({
 // hosted PR verification is paused; its gate is the BuildBot3 full run, which
 // posts this commit status.
 export const DEFAULT_REQUIRED_CHECKS = Object.freeze({
-  "buildbetter-app/buildbetter": Object.freeze([Object.freeze({ name: "BuildBot3 full verification", label: "BuildBot3 full run", how: "bb-verify --full --pr" })])
+  "buildbetter-app/buildbetter": Object.freeze([Object.freeze({
+    name: "BuildBot3 full verification",
+    label: "BuildBot3 full run",
+    how: "bb-verify --full --pr",
+    aliases: Object.freeze(["verification-certificate", "certificate"])
+  })])
 });
 
 // A green PR may target another open PR rather than the repository's
@@ -70,13 +75,30 @@ const FIRST_GATE_SUITES = 20;
 const MORE_GATE_SUITES = 40;
 const MAX_GATE_SUITES = 100;
 
+function gateNamesFor(check) {
+  const aliases = Array.isArray(check?.aliases) ? check.aliases : [];
+  return [check.name, ...aliases].filter(Boolean);
+}
+
+function gateAlias(i, j) {
+  return j === 0 ? `g${i}` : `g${i}_${j}`;
+}
+
 function gateRunSelection(required) {
-  return required.map(({ name }, i) => `g${i}: checkRuns(last:1,filterBy:{checkName:${JSON.stringify(name)}}){nodes{__typename name status conclusion startedAt completedAt}}`).join(" ");
+  return required.flatMap((check, i) =>
+    gateNamesFor(check).map((name, j) =>
+      `${gateAlias(i, j)}: checkRuns(last:1,filterBy:{checkName:${JSON.stringify(name)}}){nodes{__typename name status conclusion startedAt completedAt}}`
+    )
+  ).join(" ");
 }
 
 function gateSelection(required) {
   if (!required.length) return "";
-  const statuses = required.map(({ name }, i) => `g${i}: context(name:${JSON.stringify(name)}){__typename context state createdAt}`).join(" ");
+  const statuses = required.flatMap((check, i) =>
+    gateNamesFor(check).map((name, j) =>
+      `${gateAlias(i, j)}: context(name:${JSON.stringify(name)}){__typename context state createdAt}`
+    )
+  ).join(" ");
   return ` gateCommit: commits(last:1){nodes{commit{oid status{${statuses}} checkSuites(first:${FIRST_GATE_SUITES}){pageInfo{hasNextPage endCursor} nodes{${gateRunSelection(required)}}}}}}`;
 }
 
@@ -269,6 +291,19 @@ function lookupRepoConfigEntry(map, repo) {
   return undefined;
 }
 
+function isInertGateCheck(node) {
+  const state = checkState(node);
+  return state === "SKIPPED" || state === "NEUTRAL";
+}
+
+function newerGateCheck(best, next) {
+  if (!best) return next;
+  if (isInertGateCheck(best) !== isInertGateCheck(next)) {
+    return isInertGateCheck(next) ? best : next;
+  }
+  return newerCheck(best, next);
+}
+
 export function requiredChecksFor(repo, config) {
   const cleanRepo = String(repo ?? "").trim();
   const repoLower = cleanRepo.toLowerCase();
@@ -278,23 +313,52 @@ export function requiredChecksFor(repo, config) {
     ? []
     : (DEFAULT_REQUIRED_CHECKS[cleanRepo] ?? DEFAULT_REQUIRED_CHECKS[repoLower] ?? []);
   const list = configured ?? fallback;
-  return list.map((check) => typeof check === "string" ? { name: check, label: check } : { name: check?.name, label: check?.label || check?.name, how: check?.how })
-    .filter((check) => check.name);
+  return list.map((check) => {
+    if (typeof check === "string") return { name: check, label: check };
+    const name = check?.name;
+    const aliases = Array.isArray(check?.aliases)
+      ? [...new Set(check.aliases.map((a) => String(a ?? "").trim()).filter((a) => a && a !== name))]
+      : [];
+    return {
+      name,
+      label: check?.label || name,
+      ...(check?.how !== undefined ? { how: check.how } : {}),
+      ...(aliases.length ? { aliases } : {})
+    };
+  }).filter((check) => check.name);
 }
 
 // The repo's required checks on the exact head: [{name, label, how?, state}].
 // how, when set, is the command that produces the check. gateCommit holds
-// the by-name lookups (gateSelection); the newest of those and the rollup's
-// entry wins.
+// the by-name lookups (gateSelection); aliases (e.g. BuildBetter's
+// verification-certificate / certificate) match the same logical gate.
+// Substantive states beat SKIPPED/NEUTRAL duplicates on the same head.
 function gatesFor(commit, headOid, required, gateCommit) {
   if (!required.length) return [];
-  const latest = latestChecks(commit, headOid);
+  const rollupNodes = (commit?.statusCheckRollup && (!headOid || !commit.oid || commit.oid === headOid))
+    ? (commit.statusCheckRollup.contexts?.nodes ?? [])
+    : [];
   const direct = gateCommit && (!headOid || gateCommit.oid === headOid) ? gateCommit : null;
-  return required.map(({ name, label, how }, i) => {
-    const found = [latest?.get(name), direct?.status?.[`g${i}`],
-      ...(direct?.checkSuites?.nodes ?? []).flatMap((suite) => suite?.[`g${i}`]?.nodes ?? [])]
-      .filter((node) => node && (node.name ?? node.context) === name);
-    const node = found.reduce(newerCheck, null);
+  return required.map((check, i) => {
+    const { name, label, how } = check;
+    const names = gateNamesFor(check);
+    const nameSet = new Set(names);
+    const found = [];
+    for (const node of rollupNodes) {
+      if (node && nameSet.has(node.name ?? node.context)) found.push(node);
+    }
+    for (let j = 0; j < names.length; j += 1) {
+      const alias = gateAlias(i, j);
+      const fromStatus = direct?.status?.[alias];
+      if (fromStatus) found.push(fromStatus);
+      for (const suite of direct?.checkSuites?.nodes ?? []) {
+        for (const node of suite?.[alias]?.nodes ?? []) {
+          if (node) found.push(node);
+        }
+      }
+    }
+    const filtered = found.filter((node) => node && nameSet.has(node.name ?? node.context));
+    const node = filtered.reduce(newerGateCheck, null);
     const state = checkState(node);
     // A suite page that failed to load: not found is unknown, not missing.
     const unread = state === null && direct?.suitesUnread === true;
