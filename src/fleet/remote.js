@@ -360,6 +360,7 @@ function queuedFeedback(entry) {
 }
 
 export class RemoteFleetSupervisor {
+  isRemote = true;
   constructor({ runtime, nodeId, intervalMs = 30000, dataDir = null, sendRetryDelaysMs = SEND_RETRY_DELAYS_MS }) {
     this.runtime = runtime;
     this.nodeId = nodeId;
