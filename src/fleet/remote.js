@@ -1255,7 +1255,7 @@ export class RemoteFleetSupervisor {
     }
     const fetchFresh = () => {
       if (!this._lbRefreshPromise || forceRefresh) {
-        const p = this.request('GET', '/fleet/api/load-balancer', { refresh: forceRefresh })
+        const p = this.request('GET', '/fleet/api/load-balancer', { refresh: forceRefresh }, { timeoutMs: 25_000 })
           .then((body) => {
             if (!Array.isArray(body?.providers) && !Array.isArray(body?.accounts)) throw new Error('Invalid fleet load balancer response');
             if (this._lbRefreshPromise === p) {

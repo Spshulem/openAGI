@@ -141,8 +141,19 @@ export function truncateAtSentence(raw, maxChars = 340) {
   let cutIndex = lastSpace >= Math.floor(wordBudget * 0.5) ? lastSpace : wordBudget;
   const cutStraddle = linkSpanAt(cutIndex);
   if (cutStraddle) cutIndex = cutStraddle.start;
-  const cut = text.slice(0, cutIndex).replace(/[,;:\-–—\s]+$/, "");
-  return `${cut}…`;
+  const cutRaw = text.slice(0, cutIndex)
+    .replace(/[,;:\-–—\s]+$/, "")
+    // Strip dangling bold/italic/code markers or orphan numbered list openers (e.g. "**1.")
+    .replace(/\s*(?:\*{1,2}|_{1,2}|`)\s*(?:\d+\.?)?$/, "")
+    .replace(/[,;:\-–—\s]+$/, "");
+  const boldCount = (cutRaw.match(/\*\*/g) ?? []).length;
+  const cut = boldCount % 2 === 1 ? cutRaw.replace(/\*\*$/, "").trimEnd() : cutRaw;
+  const finalCut = cut.replace(/\*\*([^*]*)$/, "$1").trimEnd();
+  return `${finalCut || cutRaw}…`;
+}
+
+export function __stripDanglingTruncateTestOnly(text, maxChars) {
+  return truncateAtSentence(text, maxChars);
 }
 
 /**

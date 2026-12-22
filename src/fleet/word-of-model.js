@@ -29,6 +29,8 @@ export const WORD_OF_MODEL_TASK_TYPES = Object.freeze([
 ]);
 
 const DEFAULT_TRACKED_MODELS = Object.freeze([
+  "anthropic/claude-opus-5-6",
+  "anthropic/claude-sonnet-5-6",
   "anthropic/claude-opus-5-5",
   "anthropic/claude-sonnet-5-5",
   "openai/gpt-6.2-sol",

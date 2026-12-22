@@ -166,7 +166,24 @@ public enum LiveModelCatalog {
             return variant.isEmpty ? "GPT-\(version)" : "GPT-\(version) \(variant)"
         }
         if first == "claude" {
-            return (["Claude"] + parts.dropFirst().map { $0.capitalized }).joined(separator: " ")
+            let rest = Array(parts.dropFirst())
+            var out: [String] = ["Claude"]
+            var idx = 0
+            while idx < rest.count {
+                let token = rest[idx]
+                if !token.isEmpty, token.allSatisfy({ $0.isNumber }) {
+                    var nums = [token]
+                    while idx + 1 < rest.count, !rest[idx + 1].isEmpty, rest[idx + 1].allSatisfy({ $0.isNumber }), rest[idx + 1].count <= 2 {
+                        idx += 1
+                        nums.append(rest[idx])
+                    }
+                    out.append(nums.joined(separator: "."))
+                } else {
+                    out.append(token.capitalized)
+                }
+                idx += 1
+            }
+            return out.joined(separator: " ")
         }
         if first == "gemini" {
             return (["Gemini"] + parts.dropFirst().map { $0.capitalized }).joined(separator: " ")
