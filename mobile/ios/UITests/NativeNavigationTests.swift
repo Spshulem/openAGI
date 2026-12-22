@@ -363,7 +363,7 @@ final class NativeNavigationTests: XCTestCase {
             XCTAssertFalse(element(app, id).exists)
         }
         XCTAssertFalse(queue.exists || effortMenu.exists || modelMenu.exists)
-        let sheet = app.navigationBars["Chat settings"]
+        let sheet = app.navigationBars["Select model"]
         let selector = app.buttons["supervisor-chat-model"].firstMatch
         func openSettings() {
             XCTAssertTrue(selector.waitForExistence(timeout: 5))
@@ -406,8 +406,8 @@ final class NativeNavigationTests: XCTestCase {
             XCTAssertFalse(selector.frame.intersects(element(app, "chat-dictation").frame))
             XCTAssertTrue(selector.isHittable)
             if app.frame.width >= 370 {
-                XCTAssertEqual(element(app, "chat-composer").frame.midY, attach.frame.midY, accuracy: 2,
-                               "The editor fits beside its controls without a settings row")
+                XCTAssertLessThanOrEqual(element(app, "chat-composer").frame.maxY, attach.frame.minY + 4,
+                                       "The editor spans full width above the toolbar row")
             }
             XCTAssertEqual(review.frame.midY, agents.frame.midY, accuracy: 2, "Review and counts share a row")
             XCTAssertGreaterThan(history.frame.height, min(90, app.frame.height * 0.23), "The transcript remains readable")
