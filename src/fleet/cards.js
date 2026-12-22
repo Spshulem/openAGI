@@ -982,8 +982,23 @@ function buildActionsForQuestion(question, row, prRef, prMeta = null) {
   const first = realOptions[0] ?? null;
   const second = realOptions[1] ?? null;
   const hasOpenThread = options.some((opt) => String(opt).toLowerCase() === "open thread");
-  const makeAnswerAction = (opt, destructiveRe) => {
-    const label = humanOptionLabel(opt);
+  const makeAnswerAction = (opt, destructiveRe, idx = -1) => {
+    let label = humanOptionLabel(opt);
+    if (question.kind === "agent-card" && Array.isArray(question.meta?.labels) && question.meta.labels.length > 0) {
+      const optStr = String(opt ?? "").trim();
+      const numPrefix = /^(\d+[.)]\s+)/.exec(optStr)?.[1] ?? "";
+      const optCore = optStr.slice(numPrefix.length).replace(/…$/, "").trim().toLowerCase();
+      const matchedFull = (idx >= 0 && idx < question.meta.labels.length && String(question.meta.labels[idx] ?? "").trim().toLowerCase().startsWith(optCore.slice(0, 12)))
+        ? String(question.meta.labels[idx]).trim()
+        : question.meta.labels.map((l) => String(l ?? "").trim()).find((l) => optCore.length >= 6 && l.toLowerCase().startsWith(optCore));
+      if (matchedFull) {
+        const parenIdx = matchedFull.indexOf(" (");
+        const concise = (parenIdx >= 10 && matchedFull.endsWith(")"))
+          ? matchedFull.slice(0, parenIdx).trim()
+          : matchedFull;
+        label = numPrefix && !/^\d+[.)]\s/.test(concise) ? `${numPrefix}${concise}` : concise;
+      }
+    }
     const requiresInput = isInputSeekingActionLabel(opt) || isInputSeekingActionLabel(label);
     return {
       op: "answer",
@@ -1002,21 +1017,22 @@ function buildActionsForQuestion(question, row, prRef, prMeta = null) {
     };
   };
   const primaryAction = first
-    ? makeAnswerAction(first, /^(?:delete|destroy|wipe|close pr|stop)$/i)
+    ? makeAnswerAction(first, /^(?:delete|destroy|wipe|close pr|stop)$/i, 0)
     : hasOpenThread
       ? { op: "open_chat", label: "Open chat", value: "open thread", destructive: false }
       : { ...DISMISS_ACTION };
 
   const secondaryAction = second && !["later", "dismiss"].includes(second.toLowerCase())
-    ? makeAnswerAction(second, /^(?:delete|destroy|wipe)$/i)
+    ? makeAnswerAction(second, /^(?:delete|destroy|wipe)$/i, 1)
     : { ...LATER_ACTION };
 
   const isModelRecoveryCard = ["limit", "infra", "stuck", "deliver"].includes(question.kind)
     && realOptions.some((opt) => /^(?:Switch model|Try another provider|Switch model & retry)$/i.test(String(opt)));
   const extraActions = realOptions
     .slice(2, isModelRecoveryCard ? 6 : 4)
-    .filter((opt) => !["later", "dismiss"].includes(opt.toLowerCase()))
-    .map((opt) => makeAnswerAction(opt, /^(?:delete|destroy|wipe|stop)$/i));
+    .map((opt, sliceIdx) => ({ opt, idx: sliceIdx + 2 }))
+    .filter(({ opt }) => !["later", "dismiss"].includes(opt.toLowerCase()))
+    .map(({ opt, idx }) => makeAnswerAction(opt, /^(?:delete|destroy|wipe|stop)$/i, idx));
   const mentionsFixCi = [primaryAction, secondaryAction, ...extraActions]
     .some((a) => a && (a.op === "fix_ci" || /\bfix\s*ci\b/i.test(String(a.label ?? ""))));
   if ((ciState === "FAILURE" || ciState === "ERROR") && prRef && (question.threadKey || row?.key) && !mentionsFixCi && question.kind !== "prompt") {
@@ -1153,6 +1169,23 @@ function buildCurrentStateSummary(question, row, { kind, prMeta = null, thread =
   return `Paused at a decision checkpoint${prLabel ? ` (${prLabel})` : ""} — waiting for your call before continuing.`;
 }
 
+function clampSentenceText(raw, max) {
+  const cleaned = String(raw ?? "").replace(/\s+/g, " ").trim();
+  if (!cleaned || !max || cleaned.length <= max) return cleaned;
+  const slice = cleaned.slice(0, max - 1);
+  const minSentencePos = Math.floor(max * 0.4);
+  let bestEnd = -1;
+  const endRe = /[.!?](?=\s|$)/g;
+  let m;
+  while ((m = endRe.exec(slice)) !== null) {
+    if (m.index + 1 >= minSentencePos) bestEnd = m.index + 1;
+  }
+  if (bestEnd > 0) return slice.slice(0, bestEnd).trim();
+  const lastSpace = slice.lastIndexOf(" ");
+  const cut = lastSpace >= Math.floor(max * 0.5) ? slice.slice(0, lastSpace) : slice;
+  return `${cut.replace(/[,;:\-–—\s]+$/, "")}…`;
+}
+
 function buildRecommendation(question, row, prRef, prefs, prMeta = null, thread = null) {
   const ci = prMeta?.ciState ?? row?.pr?.ci?.state ?? null;
   const mergeDirty = prMeta?.mergeState === "DIRTY" || row?.pr?.mergeState === "DIRTY";
@@ -1172,7 +1205,7 @@ function buildRecommendation(question, row, prRef, prefs, prMeta = null, thread 
   }
   const rb = activeReviewBrief(question);
   if (rb?.recommendation) {
-    const cleanRec = clampText(redactSecrets(rb.recommendation), 220);
+    const cleanRec = clampSentenceText(redactSecrets(rb.recommendation), 420);
     if (cleanRec && !/^reply right below\b/i.test(cleanRec) && !/^tap view chat\b/i.test(cleanRec)) {
       return cleanRec;
     }
@@ -1207,9 +1240,18 @@ function buildRecommendation(question, row, prRef, prefs, prMeta = null, thread 
     return "Recommend: Allow if this local step matches the workspace goal above, or Deny with instructions.";
   }
   const bodyText = String(question?.card || question?.body || "");
-  const explicitRecLine = /(?:^|\n)\s*(?:[-*•]|\d+[.)])?\s*\*{0,2}([^*\n]{3,90}?)\s*\(recommended\)\*{0,2}/i.exec(bodyText)?.[1]?.trim();
-  if (explicitRecLine) {
-    return `Recommend: ${clampText(redactSecrets(explicitRecLine), 180)}.`;
+  const labelSources = [
+    ...(Array.isArray(question?.meta?.labels) ? question.meta.labels.map((l) => String(l ?? "")) : []),
+    ...(Array.isArray(question?.meta?.items?.[0]?.options) ? question.meta.items[0].options.map((o) => String(typeof o === "string" ? o : (o?.label ?? ""))) : [])
+  ];
+  const recSources = [...labelSources, ...bodyText.split(/\n+/)];
+  for (const line of recSources) {
+    const match = /^\s*(?:[-*•]|\d+[.)])?\s*\*{0,2}([^*(\n]{3,110}?)\s*\(recommended(?:[;:,]\s*([^)\n]{1,180}))?\)\*{0,2}/i.exec(line);
+    if (match?.[1]?.trim()) {
+      const optName = match[1].trim().replace(/[.:\s]+$/, "");
+      const optWhy = match[2]?.trim().replace(/[.:\s]+$/, "");
+      return `Recommend: ${clampSentenceText(redactSecrets(optWhy ? `${optName} — ${optWhy}` : optName), 300)}.`;
+    }
   }
   const realOptions = (Array.isArray(question?.options) ? question.options : [])
     .map((o) => String(o ?? "").trim())
@@ -1221,7 +1263,7 @@ function buildRecommendation(question, row, prRef, prefs, prMeta = null, thread 
     const rawReason = typeof row?.reason === "string"
       ? row.reason.replace(/^(?:agent asks:|stuck:|blocked on|stopped on|agent blocked:)\s*/i, "").trim()
       : "";
-    if (rawReason && !/^(?:needs? owner decision|waiting on you|decision needed|approval|decision)$/i.test(rawReason)) {
+    if (rawReason && !/^(?:needs? owner decision|waiting on you|decision needed|approval|decision|question card|structured question|permission prompt|permission card|owner decision|agent asked|needs? your call)$/i.test(rawReason)) {
       return clampText(redactSecrets(rawReason), 120);
     }
     const sourceText = cleanBriefProse(String(question?.body || question?.askContext || ""));
@@ -1265,7 +1307,8 @@ function buildRecommendation(question, row, prRef, prefs, prMeta = null, thread 
       return `Recommend: "${primaryLabel}" ${why}${altClause}.`;
     }
     if (concreteBlockerSnippet) {
-      return `Recommend: "${primaryLabel}" to resolve ${concreteBlockerSnippet}${altLabel ? `, or choose "${altLabel}" to hold` : ""}.`;
+      const isHoldAlt = altLabel && /\b(?:hold|wait|later|defer|pause|skip|no|decline|keep|stop|cancel)\b/i.test(altLabel);
+      return `Recommend: "${primaryLabel}" to resolve ${concreteBlockerSnippet}${altLabel ? (isHoldAlt ? `, or choose "${altLabel}" to hold` : `, or choose "${altLabel}" instead`) : ""}.`;
     }
     if (altLabel) {
       return `Recommend: "${primaryLabel}" to move forward now, or "${altLabel}" to take the alternative path.`;
@@ -1343,7 +1386,7 @@ function buildDecisionBrief(question, row, { kind, headline = "", sessionTitle =
     fallbackWhatChanged = [header, cleanAgent].filter(Boolean).join("\n\n");
   } else if (agentSummary) {
     fallbackWhatChanged = clampTailLines(cleanBriefProse(agentSummary), 520);
-  } else if (question.body && !isMechanicalReadyBody(question.body)) {
+  } else if (question.body && !isMechanicalReadyBody(question.body) && question.kind !== "agent-card") {
     fallbackWhatChanged = clampTextLines(cleanBriefProse(question.body), 480);
   }
   if (permPrefix) {
@@ -1361,6 +1404,18 @@ function buildDecisionBrief(question, row, { kind, headline = "", sessionTitle =
         ...activeDecisionItem.options.map((opt, idx) => (/^\d+[.)]\s/.test(String(opt)) ? String(opt) : `${idx + 1}. ${opt}`))
       ].filter(Boolean).join("\n")
     : null;
+  const isStructuredAgentCard = question.kind === "agent-card" && Boolean(fullChoicesBlock);
+
+  if (isStructuredAgentCard && !prMeta?.bodySummary && !agentSummary) {
+    const latestReply = Array.isArray(recentMessages)
+      ? [...recentMessages].reverse().find((m) => m?.role !== "user" && String(m?.text ?? "").trim())?.text ?? null
+      : null;
+    if (latestReply) {
+      fallbackWhatChanged = clampTailLines(cleanBriefProse(latestReply), 520);
+    } else {
+      fallbackWhatChanged = null;
+    }
+  }
 
   let fallbackDecision = null;
   if (kind === "merge_ready") {
@@ -1377,7 +1432,7 @@ function buildDecisionBrief(question, row, { kind, headline = "", sessionTitle =
   } else if (question.kind === "suggestion" && question.meta?.plan?.nextAction) {
     fallbackDecision = clampTextLines(cleanBriefProse(question.meta.plan.nextAction), 800);
   } else if (fullChoicesBlock) {
-    fallbackDecision = clampTextLines(cleanBriefProse(fullChoicesBlock), 1100);
+    fallbackDecision = clampTextLines(cleanBriefProse(fullChoicesBlock), 1400);
   } else if (question.card) {
     fallbackDecision = clampTextLines(cleanBriefProse(question.card), 900);
   } else if (question.body && !isMechanicalReadyBody(question.body)) {

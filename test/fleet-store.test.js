@@ -1090,3 +1090,11 @@ test("upsertQuestion refreshes askContext, originalMessage, and clears stale rev
   assert.equal(stored.reviewFingerprint, null);
   assert.equal(stored.reviewBrief, null);
 });
+
+test("recordReview preserves full recommendations up to 420 chars on sentence boundaries", (t) => {
+  const store = new FleetStore({ dir: tempDir(t), now: clock() });
+  const q = store.upsertQuestion({ dedupeKey: "ask:zs", kind: "agent-ask", threadKey: "paseo:zs", title: "ZeroShot?", options: ["Name a reviewer"] });
+  const longRec = "Name a reviewer and give server log access. The review is what gets the longer limit and the cache to you, because nothing ships until #12127 merges. The logs decide whether more is needed on the server side, and I wouldn't change the server without them.";
+  store.recordReview(q.id, { fingerprint: "fp1", reason: "waiting", category: "live", recommendation: longRec });
+  assert.equal(store.question(q.id).reviewBrief.recommendation, longRec);
+});

@@ -7,6 +7,8 @@ import path from "node:path";
 import { FileBackedAgentStore } from "../src/agent-store.js";
 import { PendingActionStore } from "../src/pending-actions.js";
 import { sharedSessionId, sharedThreadHistory } from "../src/shared-conversations.js";
+import { buildSupervisorCard } from "../src/fleet/cards.js";
+import { buildDecisionContext } from "../src/fleet/decision-context.js";
 
 test("sharedThreadHistory reconciles approval decisionCards against live pendingActions state", (t) => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "openagi-live-dc-"));
@@ -145,4 +147,105 @@ test("sharedThreadHistory reconciles approval decisionCards against live pending
   assert.equal(cards[3].resolvedStatus, "failed");
   assert.equal(cards[3].options, undefined);
   assert.deepEqual(cards[3].badges, [{ label: `Code ${cFail}`, tone: "neutral" }, { label: "Failed", tone: "danger" }]);
+});
+
+test("Slack Marketplace #12446 agent-card restores clean button labels, extracts (recommended; ...), avoids robot slop, and stops duplicating body", () => {
+  const threadKey = "paseo:srv_YPz-2GSDPtzJ.140f03c3-0be2-4276-a59e-41a1dc12fb44";
+  const body = "Which supported replacement should I use for the Marketplace Review app? Live evidence shows only Staging and Production contexts. 1. Use Staging as the replacement (recommended; prepare the scoped code/config change and stop before external writes unless separately authorized) 2. Restore and use Testing (merge/deploy path; Testing is not currently live) 3. Hold for a different replacement decision";
+  const question = {
+    id: "fq_slack_12446",
+    kind: "agent-card",
+    threadKey,
+    prRef: "buildbetter-app/buildbetter#12446",
+    title: "buildbetter #12446: Which supported replacement should I use? (2 open)",
+    body,
+    options: [
+      "1. Use Staging as the replacement…",
+      "2. Restore and use Testing (merge/deplo…",
+      "3. Hold for a different replacement…",
+      "Dismiss"
+    ],
+    status: "open",
+    answerIn: "here",
+    meta: {
+      app: "paseo",
+      cardId: "perm-1",
+      itemId: "perm-1:0",
+      labels: [
+        "Use Staging as the replacement (recommended; prepare the scoped code/config change and stop before external writes unless separately authorized)",
+        "Restore and use Testing (merge/deploy path; Testing is not currently live)",
+        "Hold for a different replacement decision"
+      ],
+      items: [
+        {
+          itemId: "perm-1:0",
+          question: "Which supported replacement should I use for the Marketplace Review app?",
+          options: [
+            "Use Staging as the replacement (recommended; prepare the scoped code/config change and stop before external writes unless separately authorized)",
+            "Restore and use Testing (merge/deploy path; Testing is not currently live)",
+            "Hold for a different replacement decision"
+          ]
+        },
+        {
+          itemId: "perm-1:1",
+          question: "May I modify the Staging Review-app code/config path after you select Staging?",
+          options: ["Yes, prepare the Staging code/config change", "No, only report the blocker"]
+        }
+      ]
+    }
+  };
+  const card = buildSupervisorCard(question, {
+    rowsByKey: new Map([[threadKey, { key: threadKey, reason: "agent asks: question card" }]]),
+    threadsByKey: new Map([[threadKey, { key: threadKey, title: "Fix Slack marketplace submission", agentStatus: "waiting" }]])
+  });
+  // Multi-question agent-card routes through Review 2 questions walkthrough without duplicating body or slop.
+  assert.equal(card.primaryAction.op, "review_items");
+  assert.equal(card.primaryAction.label, "Review 2 questions");
+  assert.match(card.recommendation, /Use Staging as the replacement/);
+  assert.doesNotMatch(card.recommendation, /question card|to hold\b|merge\/deplo/i);
+  assert.notEqual(card.brief.whatChanged, body);
+
+  // Single-question agent-card restores clean unclipped button labels from meta.labels.
+  const singleCard = buildSupervisorCard({
+    ...question,
+    id: "fq_slack_12446_single",
+    meta: { ...question.meta, items: [question.meta.items[0]] }
+  }, {
+    rowsByKey: new Map([[threadKey, { key: threadKey, reason: "agent asks: question card" }]]),
+    threadsByKey: new Map([[threadKey, { key: threadKey, title: "Fix Slack marketplace submission", agentStatus: "waiting" }]])
+  });
+  assert.equal(singleCard.primaryAction.label, "1. Use Staging as the replacement");
+  assert.equal(singleCard.secondaryAction.label, "2. Restore and use Testing");
+  assert.equal(singleCard.extraActions[0].label, "3. Hold for a different replacement decision");
+  assert.match(singleCard.recommendation, /Use Staging as the replacement/);
+  assert.doesNotMatch(singleCard.recommendation, /question card|to hold\b|merge\/deplo/i);
+  assert.notEqual(singleCard.brief.whatChanged, body);
+});
+
+test("ZeroShot standalone bullet options (>80 chars) and recommendation (>220 chars) are not chopped mid-sentence", () => {
+  const longRec = "Name a reviewer and give server log access. The review is what gets the longer limit and the cache to you, because nothing ships until #12127 merges. The logs decide whether more is needed on the server side, and I wouldn't change the server without them.";
+  const ctx = buildDecisionContext({
+    question: {
+      id: "fq_zs",
+      kind: "agent-ask",
+      title: "ZeroShot workspace: logs, build, and reviewers",
+      body: "How do you want to close the evidence gap on the Insights timeout?",
+      options: ["Name a reviewer", "Grant server log access"],
+      reviewBrief: { recommendation: longRec }
+    },
+    recentMessages: [{
+      role: "assistant",
+      text: [
+        "DECISION CONTEXT",
+        "Decision: How do you want to close the evidence gap on the Insights timeout?",
+        "Options:",
+        "- Give server log access, either by someone running the production-operator log query for the 21:00Z window",
+        "- Tell me which build your Mac runs, or approve a read-only look at its upload table",
+        `Recommendation: ${longRec}`
+      ].join("\n")
+    }]
+  });
+  assert.match(ctx.options[0].label, /production-operator log query for the 21:00Z window/);
+  assert.match(ctx.options[1].label, /approve a read-only look at its upload table/);
+  assert.equal(ctx.recommendation, longRec);
 });

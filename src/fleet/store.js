@@ -1070,6 +1070,29 @@ function markKey(mark) {
   return JSON.stringify(Object.keys(mark).sort().map((key) => [key, mark[key]]));
 }
 
+function cleanBriefField(raw, max) {
+  if (!raw) return null;
+  const cleaned = redactSecrets(String(raw))
+    .replace(/\*\*([^*\n]+)\*\*/g, "$1")
+    .replace(/\*{2,}/g, "")
+    .replace(/\s+/g, " ")
+    .trim();
+  if (!cleaned) return null;
+  if (cleaned.length <= max) return cleaned;
+  const slice = cleaned.slice(0, max - 1);
+  const minSentencePos = Math.floor(max * 0.45);
+  let bestEnd = -1;
+  const endRe = /[.!?](?=\s|$)/g;
+  let m;
+  while ((m = endRe.exec(slice)) !== null) {
+    if (m.index + 1 >= minSentencePos) bestEnd = m.index + 1;
+  }
+  if (bestEnd > 0) return slice.slice(0, bestEnd).trim();
+  const lastSpace = slice.lastIndexOf(" ");
+  const cut = lastSpace >= Math.floor(max * 0.5) ? slice.slice(0, lastSpace) : slice;
+  return `${cut.replace(/[,;:\-–—\s]+$/, "")}…`;
+}
+
 function normalizeOptions(options, max = OPTIONS_MAX) {
   const out = [];
   for (const option of Array.isArray(options) ? options : []) {
@@ -1274,28 +1297,6 @@ export class FleetStore {
     // while the ask stays open.
     const origin = { askContext: clampTail(redactSecrets(askContext), ASK_CONTEXT_MAX) || null, agentAskedAt: agentAskedAt ?? null };
     if (originalMessage) Object.assign(origin, decisionSource({ threadKey, threadKeys, originalMessage }));
-    const cleanBriefField = (raw, max) => {
-      if (!raw) return null;
-      const cleaned = redactSecrets(String(raw))
-        .replace(/\*\*([^*\n]+)\*\*/g, "$1")
-        .replace(/\*{2,}/g, "")
-        .replace(/\s+/g, " ")
-        .trim();
-      if (!cleaned) return null;
-      if (cleaned.length <= max) return cleaned;
-      const slice = cleaned.slice(0, max - 1);
-      const minSentencePos = Math.floor(max * 0.45);
-      let bestEnd = -1;
-      const endRe = /[.!?](?=\s|$)/g;
-      let m;
-      while ((m = endRe.exec(slice)) !== null) {
-        if (m.index + 1 >= minSentencePos) bestEnd = m.index + 1;
-      }
-      if (bestEnd > 0) return slice.slice(0, bestEnd).trim();
-      const lastSpace = slice.lastIndexOf(" ");
-      const cut = lastSpace >= Math.floor(max * 0.5) ? slice.slice(0, lastSpace) : slice;
-      return `${cut.replace(/[,;:\-–—\s]+$/, "")}…`;
-    };
     const cleanReviewBrief = isObject(reviewBrief)
       ? {
           context: cleanBriefField(reviewBrief.context, 240),
@@ -1729,7 +1730,7 @@ export class FleetStore {
           context: brief?.context ? clampText(redactSecrets(brief.context), 600) : (question.reviewBrief?.context ?? null),
           whatChanged: brief?.whatChanged ? clampText(redactSecrets(brief.whatChanged), 500) : (question.reviewBrief?.whatChanged ?? null),
           decision: brief?.decision ? clampText(redactSecrets(brief.decision), 260) : (question.reviewBrief?.decision ?? null),
-          recommendation: recommendation ? clampText(redactSecrets(recommendation), 200) : (question.reviewBrief?.recommendation ?? null),
+          recommendation: recommendation ? cleanBriefField(recommendation, 420) : (question.reviewBrief?.recommendation ?? null),
           suggestedReplies: Array.isArray(suggestedReplies) && suggestedReplies.length
             ? suggestedReplies.slice(0, 4).map((item) => clampText(redactSecrets(item), 120)).filter(Boolean)
             : (question.reviewBrief?.suggestedReplies ?? [])
