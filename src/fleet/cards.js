@@ -2204,7 +2204,8 @@ export function buildSupervisorCard(
     const { items, summary } = withItemState(main ? [main, ...parsedItems] : parsedItems, question.meta?.itemAnswers ?? {}, { totalQuestions: totalQuestions ? totalQuestions + (main ? 1 : 0) : null });
     redactStringsInPlace(items);
     questionItems = { items, summary };
-    if (items.length >= 2) {
+    const isAppOnlyCard = question.answerIn === "agent app" || (question.kind === "agent-card" && question.answerIn !== "here");
+    if (items.length >= 2 && !isAppOnlyCard) {
       const review = { op: "review_items", label: `Review ${summary.open || summary.total} question${(summary.open || summary.total) === 1 ? "" : "s"}`, value: question.id, destructive: false };
       const later = { ...LATER_ACTION };
       aligned = { primaryAction: review, secondaryAction: later, extraActions: [] };

@@ -251,6 +251,7 @@ test("cards.js populates questionItems directly from structured agent-card meta.
   const twoItem = {
     ...oneItem,
     id: "fq_card_2",
+    answerIn: "here",
     meta: {
       app: "paseo",
       cardId: "perm_2",
