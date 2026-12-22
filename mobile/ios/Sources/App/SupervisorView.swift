@@ -147,6 +147,8 @@ struct SupervisorView: View {
     @State private var reviewItemsStart: QuestionWalkthroughStart?
     @State private var reviewDraftsVersion = 0
     @State private var deckAnswerRequest: NeedsYouAnswerComposerRequest?
+    @State private var dismissedStepperCardIDs: Set<String> = []
+    @State private var answeredQuestionsSummary: AnsweredQuestionsSummary?
     @State private var activeSheet: SupervisorSheet?
     @State private var budgetStatus: BudgetStatus?
     @State private var budgetBusy = false
@@ -2075,28 +2077,38 @@ struct SupervisorView: View {
 
     private var chatSettingsSheet: some View {
         NavigationStack {
-            Form {
-                Section("Supervisor") {
-                    Menu {
-                        modelMenuItems
-                    } label: {
-                        LabeledContent("Model", value: modelActiveLabel)
-                    }
-                    .disabled(isSwitchingModel)
-                    .accessibilityIdentifier("supervisor-quick-model-pill")
+            List {
+                // Antigravity-style direct 1-tap model list (no nested Menu tap)
+                Section {
+                    modelListItems
+                }
+                .accessibilityIdentifier("supervisor-quick-model-pill")
 
+                // Dedicated Effort card matching Antigravity's Select model sheet
+                Section {
                     Menu {
                         reasoningEffortMenuItems
                     } label: {
-                        LabeledContent("Reasoning", value: reasoningEffortActiveLabel)
+                        HStack {
+                            Text("Effort")
+                                .font(.body.weight(.semibold))
+                                .foregroundStyle(Theme.ink)
+                            Spacer()
+                            Text(reasoningEffortActiveLabel)
+                                .font(.body)
+                                .foregroundStyle(Theme.muted)
+                            Image(systemName: "chevron.right")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(Theme.muted)
+                        }
+                        .contentShape(.rect)
                     }
                     .disabled(isSwitchingModel || model.isUpdatingSupervisorReasoningEffort)
+                    .accessibilityLabel("Effort")
+                    .accessibilityValue(reasoningEffortActiveLabel)
                     .accessibilityIdentifier("supervisor-quick-effort-menu")
-
-                    NavigationLink("Model & Keys") {
-                        ModelSettingsView()
-                    }
-                    .accessibilityIdentifier("chat-model")
+                } footer: {
+                    Text("Higher effort thinks longer before answering.")
                 }
 
                 Section("While a reply is running") {
@@ -2122,11 +2134,20 @@ struct SupervisorView: View {
                         .accessibilityIdentifier("supervisor-dispatch-" + option.rawValue)
                     }
                 }
+
+                Section {
+                    NavigationLink("Model & Keys") {
+                        ModelSettingsView()
+                    }
+                    .accessibilityIdentifier("chat-model")
+                }
+
                 if let toast = toastBanner, toast.isError {
                     Text(toast.text).foregroundStyle(Theme.alert)
                 }
             }
-            .navigationTitle("Chat settings")
+            .listStyle(.insetGrouped)
+            .navigationTitle("Select model")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) { Button("Done") { activeSheet = nil } }
@@ -2142,6 +2163,116 @@ struct SupervisorView: View {
                 loadBalancerStatus = await pool
             }
         }
+    }
+
+    @ViewBuilder
+    private var modelListItems: some View {
+        Button {
+            Task { await selectModelPreference(preference: "auto") }
+        } label: {
+            modelPickerRow("Automatic (hub routing)", symbol: "sparkles", selected: modelSettings?.preference == "auto")
+        }
+        .disabled(isSwitchingModel)
+
+        if let cli = (chatCatalog ?? modelSettings)?.providers.claudeCli, cli.available {
+            ForEach(cli.choices(defaultID: "default", defaultLabel: "Claude Code default")) { choice in
+                Button {
+                    Task { await selectModelPreference(preference: "claude-cli", claudeCliModel: choice.id) }
+                } label: {
+                    modelPickerRow(
+                        choice.label ?? LiveModelCatalog.label(for: choice.id),
+                        symbol: "sun.max.fill",
+                        selected: modelSettings?.active.provider == "claude-cli" && (cli.model ?? "default") == choice.id
+                    )
+                }
+                .disabled(isSwitchingModel)
+            }
+        }
+
+        if let cli = (chatCatalog ?? modelSettings)?.providers.codexCli, cli.available {
+            ForEach(cli.choices(defaultID: "auto", defaultLabel: "Codex default")) { choice in
+                Button {
+                    Task { await selectModelPreference(preference: "codex-cli", codexCliModel: choice.id) }
+                } label: {
+                    modelPickerRow(
+                        choice.label ?? LiveModelCatalog.label(for: choice.id),
+                        symbol: "cpu",
+                        selected: modelSettings?.active.provider == "codex-cli" && (cli.model ?? "auto") == choice.id
+                    )
+                }
+                .disabled(isSwitchingModel)
+            }
+        }
+
+        if modelSettings?.providers.chatgpt?.signedIn == true {
+            Button {
+                Task { await selectModelPreference(preference: "chatgpt") }
+            } label: {
+                modelPickerRow("ChatGPT Plan", symbol: "bolt.fill", selected: modelSettings?.active.provider == "chatgpt")
+            }
+            .disabled(isSwitchingModel)
+        }
+
+        liveModelPickerRows(pool: "claude", symbol: "sun.max.fill")
+        liveModelPickerRows(pool: "codex", symbol: "cpu")
+
+        if let local = chatCatalog?.providers.antigravityCli, local.available {
+            ForEach(local.models) { choice in
+                modelPickerRow(choice.label ?? choice.id, symbol: "sparkles", badge: "Fleet", selected: false)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func liveModelPickerRows(pool: String, symbol: String) -> some View {
+        let account = pool == "codex" ? chatCatalog?.providers.openai : chatCatalog?.providers.anthropic
+        let models = LiveModelCatalog.choices(account, in: loadBalancerStatus, pool: pool)
+        ForEach(models, id: \.self) { modelID in
+            if let update = LiveModelCatalog.settingsUpdate(for: modelID, pool: pool, source: account?.source) {
+                Button {
+                    Task {
+                        await selectModelPreference(
+                            preference: update.preference ?? "auto",
+                            modelSource: update.modelSource,
+                            anthropicModel: update.anthropicModel,
+                            openaiModel: update.openaiModel
+                        )
+                    }
+                } label: {
+                    modelPickerRow(
+                        LiveModelCatalog.label(for: modelID),
+                        symbol: symbol,
+                        selected: LiveModelCatalog.isSelected(modelSettings, model: modelID, pool: pool)
+                    )
+                }
+                .disabled(isSwitchingModel)
+            }
+        }
+    }
+
+    private func modelPickerRow(_ label: String, symbol: String, badge: String? = nil, selected: Bool) -> some View {
+        HStack(spacing: 10) {
+            Image(systemName: symbol)
+                .font(.subheadline.weight(.medium))
+                .foregroundStyle(selected ? Theme.live : Theme.muted)
+                .frame(width: 20)
+                .accessibilityHidden(true)
+            Text(label)
+                .font(.body.weight(selected ? .semibold : .regular))
+                .foregroundStyle(Theme.ink)
+            Spacer()
+            if let badge {
+                Text(badge)
+                    .font(.caption)
+                    .foregroundStyle(Theme.muted)
+            }
+            if selected {
+                Image(systemName: "checkmark")
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(Theme.live)
+            }
+        }
+        .contentShape(.rect)
     }
 
     @ViewBuilder
@@ -2373,17 +2504,42 @@ struct SupervisorView: View {
 
     // MARK: - Pinned Decision Card Deck Above Composer
 
+    private var activeStepperCard: SupervisorCard? {
+        displayedCards.first { card in
+            !card.questionItems.isEmpty
+                && !dismissedStepperCardIDs.contains(card.id)
+                && card.questionItems.contains { $0.state.isOpen }
+        }
+    }
+
     @ViewBuilder
     private func deckAccessory(composerFocused: Bool, pulse: SupervisorChatPulseBar?) -> some View {
-        let collapsed = !composerFocused && !isDeckExpanded && currentCard != nil
+        let stepperCard = activeStepperCard
+        let collapsed = !composerFocused && !isDeckExpanded && currentCard != nil && stepperCard == nil
         VStack(spacing: 3) {
             if showingQuickTaskBar && !composerFocused {
                 quickTaskComposerBar
                     .padding(.horizontal, 12)
             }
-            // While typing the deck folds away; the recipient line below
-            // still says what the message is about.
-            if let card = currentCard, !composerFocused {
+            if let summary = answeredQuestionsSummary, !composerFocused {
+                SupervisorAnsweredQuestionsSummaryCard(summary: summary) {
+                    answeredQuestionsSummary = nil
+                }
+                .padding(.horizontal, 10)
+            }
+            if let stepperCard, !composerFocused {
+                SupervisorQuestionStepperDock(
+                    card: stepperCard,
+                    onDismiss: {
+                        dismissedStepperCardIDs.insert(stepperCard.id)
+                    },
+                    onSubmitted: { summary in
+                        answeredQuestionsSummary = summary
+                    }
+                )
+                .id(stepperCard.id)
+                .padding(.horizontal, 10)
+            } else if let card = currentCard, !composerFocused {
                 if isDeckExpanded {
                     SupervisorCardDeckView(
                         cards: displayedCards,

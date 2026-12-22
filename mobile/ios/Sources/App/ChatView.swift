@@ -970,7 +970,8 @@ struct ChatConversationView: View {
             }
             sendButton.buttonStyle(.plain).frame(width: 44, height: 44)
         }
-        .padding(.horizontal, 4).padding(.vertical, 2)
+        .padding(.horizontal, modelButton != nil ? 6 : 4)
+        .padding(.vertical, modelButton != nil ? 4 : 2)
         Group {
             if #available(iOS 26, *) {
                 pill.glassEffect(.regular, in: shape)
@@ -1272,8 +1273,9 @@ struct ChatConversationView: View {
             .lineLimit(1...(dynamicTypeSize.isAccessibilitySize ? 3 : 5))
             .submitLabel(.send)
             .onSubmit { sendDraft() }
-            .padding(.horizontal, 6)
-            .padding(.vertical, composerAccessory == nil ? 10 : 6)
+            .padding(.horizontal, modelButton != nil ? 10 : 6)
+            .padding(.top, modelButton != nil ? 8 : (composerAccessory == nil ? 10 : 6))
+            .padding(.bottom, modelButton != nil ? 2 : (composerAccessory == nil ? 10 : 6))
             .frame(minWidth: 0, maxWidth: .infinity, minHeight: 44)
             .accessibilityLabel(placeholder)
             .accessibilityIdentifier("chat-composer")

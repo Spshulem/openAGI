@@ -1050,3 +1050,309 @@ struct QuestionChoiceButton: View {
         .accessibilityAddTraits(selected ? .isSelected : [])
     }
 }
+
+// MARK: - Docked Question Stepper & Answered Summary (Antigravity-style)
+
+struct AnsweredQuestionPair: Equatable, Identifiable {
+    let id: String
+    let question: String
+    let answer: String
+}
+
+struct AnsweredQuestionsSummary: Equatable, Identifiable {
+    let id: String
+    let pairs: [AnsweredQuestionPair]
+}
+
+/// Docked above the iOS Supervisor composer whenever an open card has
+/// structured `questionItems`. Lets the owner step through every question with
+/// numbered tap rows, inline "Other" text, Skip, and Continue/Send without ever
+/// hitting a multi-question text error.
+struct SupervisorQuestionStepperDock: View {
+    @Environment(AppModel.self) private var appModel
+    @Environment(\.questionItemsResultHandler) private var resultHandler
+    let card: SupervisorCard
+    let onDismiss: () -> Void
+    let onSubmitted: (AnsweredQuestionsSummary) -> Void
+
+    @State private var model: QuestionWalkthroughModel
+    @State private var customText = ""
+    @State private var editingOther = false
+    @FocusState private var otherFocused: Bool
+
+    init(
+        card: SupervisorCard,
+        store: QuestionItemsDraftStore? = nil,
+        onDismiss: @escaping () -> Void,
+        onSubmitted: @escaping (AnsweredQuestionsSummary) -> Void
+    ) {
+        self.card = card
+        self.onDismiss = onDismiss
+        self.onSubmitted = onSubmitted
+        _model = State(initialValue: QuestionWalkthroughModel(card: card, store: store ?? .shared))
+    }
+
+    private var sender: QuestionWalkthroughModel.Sender {
+        let client = appModel.client
+        let cardID = model.cardID
+        return { answers, skip in
+            try await client.fleetAnswerCardItems(
+                id: cardID,
+                answers: answers,
+                skip: skip,
+                idempotencyKey: SupervisorDeviceAction.newID(prefix: "ios")
+            )
+        }
+    }
+
+    var body: some View {
+        if let item = model.current {
+            let draft = model.draft(for: item.itemId)
+            let isLast = !model.canGoNext
+            let payload = model.payload
+            VStack(alignment: .leading, spacing: 8) {
+                // Header: ? question + ← 1/N → + collapse
+                HStack(alignment: .top, spacing: 8) {
+                    Image(systemName: "questionmark.circle")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(Theme.live)
+                        .padding(.top, 2)
+                        .accessibilityHidden(true)
+                    Text(item.question)
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(Theme.ink)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    if model.items.count > 1 {
+                        HStack(spacing: 4) {
+                            Button { model.back(); syncOtherField() } label: {
+                                Image(systemName: "arrow.left").font(.caption.weight(.semibold))
+                                    .frame(width: 28, height: 28)
+                            }
+                            .disabled(!model.canGoBack)
+                            Text("\(model.pageIndex + 1)/\(model.items.count)")
+                                .font(.caption.weight(.semibold))
+                                .monospacedDigit()
+                                .foregroundStyle(Theme.muted)
+                            Button { model.next(); syncOtherField() } label: {
+                                Image(systemName: "arrow.right").font(.caption.weight(.semibold))
+                                    .frame(width: 28, height: 28)
+                            }
+                            .disabled(!model.canGoNext)
+                        }
+                        .buttonStyle(.plain)
+                        .foregroundStyle(Theme.muted)
+                    }
+                    Button(action: onDismiss) {
+                        Image(systemName: "chevron.down")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(Theme.muted)
+                            .frame(width: 28, height: 28)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Collapse questions")
+                }
+
+                // Numbered selectable rows
+                VStack(spacing: 5) {
+                    ForEach(Array(item.choices.enumerated()), id: \.offset) { idx, choice in
+                        let selected = draft?.answer == choice
+                        let recommended = QuestionItemsText.isRecommended(choice, by: item.recommendation)
+                            || choice.localizedCaseInsensitiveContains("(recommended)")
+                        Button {
+                            editingOther = false
+                            otherFocused = false
+                            customText = ""
+                            model.select(choice, for: item.itemId)
+                        } label: {
+                            HStack(spacing: 8) {
+                                Text("\(idx + 1)")
+                                    .font(.caption.weight(.bold))
+                                    .monospacedDigit()
+                                    .foregroundStyle(selected ? Color.white : Theme.muted)
+                                    .frame(width: 20, height: 20)
+                                    .background(selected ? Theme.live : Theme.ink.opacity(0.08), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                                Text(choice)
+                                    .font(.footnote.weight(selected ? .semibold : .regular))
+                                    .foregroundStyle(Theme.ink)
+                                    .multilineTextAlignment(.leading)
+                                    .fixedSize(horizontal: false, vertical: true)
+                                Spacer(minLength: 4)
+                                if recommended {
+                                    Text("Recommended")
+                                        .font(.caption2.weight(.semibold))
+                                        .foregroundStyle(Theme.live)
+                                        .padding(.horizontal, 6)
+                                        .padding(.vertical, 2)
+                                        .background(Theme.live.opacity(0.12), in: Capsule())
+                                }
+                            }
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 7)
+                            .frame(maxWidth: .infinity, minHeight: 38, alignment: .leading)
+                            .background(selected ? Theme.live.opacity(0.12) : Theme.ink.opacity(0.03), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                    .strokeBorder(selected ? Theme.live.opacity(0.6) : Theme.edge.opacity(0.5), lineWidth: 1)
+                            )
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(model.sending || item.state.isSent)
+                    }
+
+                    if item.freeText {
+                        let otherIdx = item.choices.count + 1
+                        HStack(spacing: 8) {
+                            Text("\(otherIdx)")
+                                .font(.caption.weight(.bold))
+                                .monospacedDigit()
+                                .foregroundStyle(editingOther ? Color.white : Theme.muted)
+                                .frame(width: 20, height: 20)
+                                .background(editingOther ? Theme.live : Theme.ink.opacity(0.08), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                            TextField("Other (write your answer)", text: $customText)
+                                .font(.footnote)
+                                .textFieldStyle(.plain)
+                                .focused($otherFocused)
+                                .onChange(of: customText) { _, val in
+                                    editingOther = !val.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                                    model.setText(val, for: item.itemId)
+                                }
+                        }
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 7)
+                        .frame(maxWidth: .infinity, minHeight: 38, alignment: .leading)
+                        .background(editingOther ? Theme.live.opacity(0.10) : Theme.ink.opacity(0.03), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                .strokeBorder(editingOther ? Theme.live.opacity(0.6) : Theme.edge.opacity(0.5), lineWidth: 1)
+                        )
+                    }
+                }
+
+                if let note = model.note {
+                    NoteText(note: note)
+                }
+
+                HStack(spacing: 8) {
+                    Spacer()
+                    Button("Skip") {
+                        model.skipCurrent()
+                        if model.canGoNext { model.next(); syncOtherField() }
+                    }
+                    .font(.footnote.weight(.semibold))
+                    .foregroundStyle(Theme.muted)
+                    .disabled(model.sending || item.state.isSent)
+                    .padding(.horizontal, 10)
+                    .frame(minHeight: 34)
+
+                    if isLast {
+                        Button {
+                            Task {
+                                let pairs = model.items.compactMap { q -> AnsweredQuestionPair? in
+                                    guard let ans = model.draft(for: q.itemId)?.sendableAnswer else { return nil }
+                                    return AnsweredQuestionPair(id: q.itemId, question: q.question, answer: ans)
+                                }
+                                if let result = await model.send(using: sender) {
+                                    resultHandler.handle(result)
+                                    if !pairs.isEmpty {
+                                        onSubmitted(AnsweredQuestionsSummary(id: card.id, pairs: pairs))
+                                    }
+                                }
+                            }
+                        } label: {
+                            Text(model.sending ? "Sending…" : "Send")
+                                .font(.footnote.weight(.semibold))
+                                .padding(.horizontal, 14)
+                                .frame(minHeight: 34)
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .tint(Theme.live)
+                        .disabled(payload.isEmpty || model.sending)
+                    } else {
+                        Button {
+                            model.next()
+                            syncOtherField()
+                        } label: {
+                            Text("Continue")
+                                .font(.footnote.weight(.semibold))
+                                .padding(.horizontal, 14)
+                                .frame(minHeight: 34)
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .tint(Theme.live)
+                        .disabled(model.sending)
+                    }
+                }
+            }
+            .padding(12)
+            .background(Theme.surface, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).strokeBorder(Theme.edge, lineWidth: Theme.hairlineWidth))
+            .accessibilityIdentifier("supervisor-question-stepper-dock")
+            .onAppear { syncOtherField() }
+            .onChange(of: card.questionItems) { _, fresh in model.reconcile(fresh) }
+        }
+    }
+
+    private func syncOtherField() {
+        guard let item = model.current, let answer = model.draft(for: item.itemId)?.answer else {
+            customText = ""
+            editingOther = false
+            return
+        }
+        if item.choices.contains(answer) {
+            customText = ""
+            editingOther = false
+        } else {
+            customText = answer
+            editingOther = !answer.isEmpty
+        }
+    }
+}
+
+struct SupervisorAnsweredQuestionsSummaryCard: View {
+    let summary: AnsweredQuestionsSummary
+    let onDismiss: () -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 6) {
+                Image(systemName: "questionmark.square")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(Theme.muted)
+                Text("\(summary.pairs.count) question\(summary.pairs.count == 1 ? "" : "s")")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(Theme.muted)
+                Spacer()
+                Text("Working")
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(Theme.live)
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 2)
+                    .background(Theme.live.opacity(0.12), in: Capsule())
+                Button(action: onDismiss) {
+                    Image(systemName: "xmark")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(Theme.muted)
+                        .frame(width: 24, height: 24)
+                }
+                .buttonStyle(.plain)
+            }
+            ForEach(summary.pairs) { pair in
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(pair.question)
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(Theme.ink)
+                        .lineLimit(2)
+                    Text(pair.answer)
+                        .font(.caption)
+                        .foregroundStyle(Theme.muted)
+                        .lineLimit(2)
+                }
+            }
+        }
+        .padding(10)
+        .background(Theme.surface, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(Theme.edge, lineWidth: Theme.hairlineWidth))
+        .accessibilityIdentifier("supervisor-answered-questions-summary")
+    }
+}
