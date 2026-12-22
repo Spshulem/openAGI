@@ -10,7 +10,7 @@ import { buildDecisionView, alignActionsWithDecisionView, cleanSuggestedReplies,
 import { extractProjectFromCwd, isJunkProjectName, normalizeProjectAlias } from "./project-normalize.js";
 
 export { isInputSeekingActionLabel, buildInputPromptForAction, buildInputPlaceholderForAction };
-import { questionItemsFor, withItemState, mainDecisionItem, GROUP_OPTION_RE } from "./decision-items.js";
+import { inferChoices, questionItemsFor, withItemState, mainDecisionItem, GROUP_OPTION_RE } from "./decision-items.js";
 import { asksToMergePr } from "./policy.js";
 import { classifyErrorText } from "./errors.js";
 import {
@@ -2246,9 +2246,14 @@ export function buildSupervisorCard(
           })
       : null;
   // Questions saved with the ask (once answering started) win over a
-  // re-parse of excerpts that may no longer hold the whole list.
+  // re-parse of excerpts that may no longer hold the whole list. Backfill
+  // inferred Yes/No choices onto legacy saved defs that stored choices: [].
   const savedDefs = Array.isArray(question.meta?.questionItemDefs) && question.meta.questionItemDefs.length >= 2
-    ? question.meta.questionItemDefs
+    ? question.meta.questionItemDefs.map((it) => (
+        Array.isArray(it?.choices) && it.choices.length > 0
+          ? it
+          : { ...it, choices: inferChoices(it?.question ?? "") }
+      ))
     : null;
   const parsedItems = structuredAgentCardItems && structuredAgentCardItems.length >= 1
     ? structuredAgentCardItems

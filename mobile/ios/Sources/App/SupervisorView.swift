@@ -2585,6 +2585,9 @@ struct SupervisorView: View {
                     },
                     onSubmitted: { summary in
                         answeredQuestionsSummary = summary
+                    },
+                    onOpenDetails: {
+                        navPath.append(NeedsYouRoute(cardID: stepperCard.id))
                     }
                 )
                 .id(stepperCard.id)

@@ -852,9 +852,11 @@ struct FleetCardBrief: Decodable, Equatable {
   var hasQuestionItems: Bool { questionItems.count >= 2 }
 
   /// Structured Q&A cards eligible for the docked stepper above the composer:
-  /// any `agent-card` with 1+ structured questions, or any 2+ multi-question card.
+  /// any non-update `agent-card` with 1+ structured questions, or any 2+ multi-question card.
   var hasStructuredQuestionItems: Bool {
-    !questionItems.isEmpty && (kind == "agent-card" || questionItems.count >= 2)
+    !questionItems.isEmpty
+      && !Self.updateKinds.contains((kind ?? "").lowercased())
+      && (kind == "agent-card" || questionItems.count >= 2)
   }
 
   /// Kinds that only report: a completed or FYI card never shows the
