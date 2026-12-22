@@ -87,7 +87,7 @@ function seed(store) {
   const stuck = store.upsertQuestion({ dedupeKey: "stuck:codex:a3:merge-ready:abc", kind: "stuck", threadKey: "codex:a3", title: "#9625 stuck. CI red: verification-certificate. Help?", body: "Agent answered the nudge; nothing new since.", options: ["keep going", "stop"] });
   const deliver = store.upsertQuestion({ dedupeKey: "deliver:group", kind: "deliver", threadKeys: ["codex:a4", "codex:a5"], title: "3 stopped. Nudges can't get through. Nudge them?", body: "Sends keep failing.", options: ["nudge", "later"], meta: { deliveryUncertain: "false" } });
   const failover = store.upsertQuestion({ dedupeKey: "failover-blocked:codex:a6:0", kind: "stuck", threadKey: "codex:a6", title: "Chat: provider failover held", body: "It needs a continuation; the Supervisor will not create one.", options: ["keep going", "stop"], meta: { failoverHeld: "ambiguous lookup" } });
-  const done = store.upsertQuestion({ dedupeKey: "completed:codex:a7", kind: "completed", threadKey: "codex:a7", title: "Finished: docs refresh", body: "Done; nothing waits on you.", options: ["Got it"] });
+  const done = store.upsertQuestion({ dedupeKey: "completed:paseo:srv.a7", kind: "completed", threadKey: "paseo:srv.a7", title: "Finished: docs refresh", body: "Published the refreshed API reference.", options: ["Got it"] });
   // A scan's snapshot (no scan here: the seeded chats do not exist, and a
   // scan would settle their questions as "left the scan").
   store.recordSnapshot({ at: new Date(NOW).toISOString(), counts: { threads: 0, needsYou: 0 }, threads: [] });
@@ -268,7 +268,7 @@ test("a card held while its agent supplies context is not counted, on the questi
 test("clearing finished notices never dismisses a decision held while its agent supplies context", async (t) => {
   const { supervisor } = fixture(t);
   const ask = supervisor.store.upsertQuestion({ dedupeKey: "ask:codex:h2:1", kind: "agent-ask", threadKey: "codex:h2", title: "Approve the staging deploy?", body: "Should I deploy to staging?", options: ["approve", "hold"] });
-  const done = supervisor.store.upsertQuestion({ dedupeKey: "completed:codex:h3", kind: "completed", threadKey: "codex:h3", title: "Finished: docs refresh", body: "Done; nothing waits on you.", options: ["Got it"] });
+  const done = supervisor.store.upsertQuestion({ dedupeKey: "completed:paseo:srv.h3", kind: "completed", threadKey: "paseo:srv.h3", title: "Finished: docs refresh", body: "Published the refreshed API reference.", options: ["Got it"] });
   const stored = supervisor.store.state.questions.find((item) => item.id === ask.id);
   stored.contextRequest = { at: new Date(NOW - 60_000).toISOString(), sent: true, attempts: 1 };
   supervisor.store.recordSnapshot({ at: new Date(NOW).toISOString(), counts: { needsYou: 0 }, threads: [] });

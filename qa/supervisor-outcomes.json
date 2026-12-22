@@ -1,0 +1,126 @@
+{
+  "enabled": true,
+  "questions": [
+    {
+      "id": "fq_280753fd2d574922",
+      "title": "Durable queued messages and midstream interrupt",
+      "body": "Portal sign-in is complete. Staging candidate 31bd4c2 passed. The release cut for #412 failed. Blocked: Fold phone is missing from the Mac device list. · CI passed",
+      "kind": "blocker",
+      "options": [
+        "Done, retry"
+      ],
+      "prRef": "acme/mobile#412",
+      "needsYou": true,
+      "decisionHeadline": "Durable queued messages and midstream interrupt",
+      "decisionFact": "Blocked: Fold phone is missing from the Mac device list.",
+      "threadKey": "paseo:srv.fixture0",
+      "canReply": true
+    },
+    {
+      "id": "fq_35b10d7844294561",
+      "title": "Sweep results · 3 sessions",
+      "body": "- [acme/mobile#501](https://github.com/acme/mobile/pull/501) — tests passed. Ready for review · CI passed\n- [acme/mobile#502](https://github.com/acme/mobile/pull/502) — failed the pagination test · CI failed\n- [acme/mobile#503](https://github.com/acme/mobile/pull/503) — merged after review · merged · CI passed",
+      "kind": "completed",
+      "options": [],
+      "prRef": null,
+      "needsYou": false,
+      "decisionHeadline": "Sweep results · 3 sessions",
+      "decisionFact": null,
+      "threadKey": null,
+      "canReply": false
+    },
+    {
+      "id": "fq_9bdd6514e9614480",
+      "title": "Checkout receipt",
+      "body": "Shipped the checkout receipt fix in PR #504. All tests passed. · acme/mobile#504 · merged · CI passed",
+      "kind": "completed",
+      "options": [],
+      "prRef": "acme/mobile#504",
+      "needsYou": false,
+      "decisionHeadline": "Checkout receipt",
+      "decisionFact": "Shipped the checkout receipt fix in PR #504. All tests passed. · acme/mobile#504 · merged · CI passed",
+      "threadKey": "paseo:srv.fixture4",
+      "canReply": true
+    }
+  ],
+  "cards": [
+    {
+      "id": "fq_280753fd2d574922",
+      "questionId": "fq_280753fd2d574922",
+      "headline": "Durable queued messages and midstream interrupt",
+      "summary": "Portal sign-in is complete. Staging candidate 31bd4c2 passed. The release cut for #412 failed. Blocked: Fold phone is missing from the Mac device list. · CI passed",
+      "kind": "blocker",
+      "recommendation": "On the Fold, open Developer options and turn Wireless debugging on. Then tap Done, retry.",
+      "brief": {
+        "context": "Durable queued messages and midstream interrupt",
+        "currentState": "Portal sign-in is complete. Staging candidate 31bd4c2 passed. The release cut for #412 failed. Blocked: Fold phone is missing from the Mac device list. · CI passed",
+        "decision": "On the Fold, open Developer options and turn Wireless debugging on. Then tap Done, retry."
+      },
+      "decisionView": null,
+      "prRef": "acme/mobile#412",
+      "prUrl": "https://github.com/acme/mobile/pull/412",
+      "ciState": "SUCCESS",
+      "needsYou": true,
+      "primaryAction": {
+        "op": "answer",
+        "label": "Done, retry",
+        "value": "Done, retry"
+      },
+      "extraActions": []
+    },
+    {
+      "id": "fq_35b10d7844294561",
+      "questionId": "fq_35b10d7844294561",
+      "headline": "Sweep results · 3 sessions",
+      "summary": "- [acme/mobile#501](https://github.com/acme/mobile/pull/501) — tests passed. Ready for review · CI passed\n- [acme/mobile#502](https://github.com/acme/mobile/pull/502) — failed the pagination test · CI failed\n- [acme/mobile#503](https://github.com/acme/mobile/pull/503) — merged after review · merged · CI passed",
+      "kind": "completed",
+      "recommendation": "Review the results, then archive the summary.",
+      "brief": {
+        "currentState": "- [acme/mobile#501](https://github.com/acme/mobile/pull/501) — tests passed. Ready for review · CI passed\n- [acme/mobile#502](https://github.com/acme/mobile/pull/502) — failed the pagination test · CI failed\n- [acme/mobile#503](https://github.com/acme/mobile/pull/503) — merged after review · merged · CI passed",
+        "decision": "No owner action required."
+      },
+      "decisionView": null,
+      "prRef": null,
+      "prUrl": null,
+      "ciState": null,
+      "needsYou": false,
+      "primaryAction": {
+        "op": "dismiss",
+        "label": "Archive summary",
+        "value": "dismiss"
+      },
+      "extraActions": []
+    },
+    {
+      "id": "fq_9bdd6514e9614480",
+      "questionId": "fq_9bdd6514e9614480",
+      "headline": "Checkout receipt",
+      "summary": "Shipped the checkout receipt fix in PR #504. All tests passed. · acme/mobile#504 · merged · CI passed",
+      "kind": "completed",
+      "recommendation": "Open the pull request to review the result.",
+      "brief": {
+        "context": "Checkout receipt",
+        "currentState": "Shipped the checkout receipt fix in PR #504. All tests passed. · acme/mobile#504 · merged · CI passed",
+        "decision": "No owner action required."
+      },
+      "decisionView": null,
+      "prRef": "acme/mobile#504",
+      "prUrl": "https://github.com/acme/mobile/pull/504",
+      "ciState": "SUCCESS",
+      "needsYou": false,
+      "primaryAction": {
+        "op": "open_pr",
+        "label": "Open PR",
+        "value": "https://github.com/acme/mobile/pull/504"
+      },
+      "extraActions": [
+        {
+          "op": "archive_session",
+          "label": "Archive Chat…",
+          "value": "archive_session",
+          "destructive": true
+        }
+      ]
+    }
+  ]
+}

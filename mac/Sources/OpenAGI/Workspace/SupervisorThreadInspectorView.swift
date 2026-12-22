@@ -207,6 +207,7 @@ struct SupervisorThreadInspectorView: View {
   @State private var draftText = ""
   @State private var attachedImages: [WorkspaceImageAttachment] = []
   @State private var queuedReplies: [QueuedSupervisorMessage] = []
+  @State private var archiveQuestion: FleetQuestion?
   @State private var isSending = false
   @State private var replyFeedback: FleetNote? = nil
   @State private var showAttachMenu = false
@@ -487,7 +488,13 @@ struct SupervisorThreadInspectorView: View {
         let fallbackPRURL = resolvedFallbackPRURL(card: card)
         let sanitizedBody = Self.sanitizeTranscriptText(q.body)
         let sanitizedContext = q.displayAskContext.map(Self.sanitizeTranscriptText)
-        if let decision {
+        if card?.kind == "completed" {
+          WorkspaceMarkdownContent(
+            blocks: WorkspaceMarkdownParser.parse(card?.summary ?? sanitizedBody),
+            bodyFont: WorkspaceTheme.Typography.secondary, textColor: WorkspaceTheme.ink
+          )
+          .textSelection(.enabled)
+        } else if let decision {
           // Goal, Status, Decision, Recommendation, then the buttons.
           NeedsYouDecisionSections(
             presentation: decision,
@@ -613,10 +620,10 @@ struct SupervisorThreadInspectorView: View {
               .foregroundStyle(WorkspaceTheme.muted)
               .fixedSize(horizontal: false, vertical: true)
           }
-        } else {
+        } else if card?.kind != "completed" {
           NeedsYouSections(digest: digest, kinds: [.evidence])
         }
-        if let url = GitHubPRLink.url(
+        if card?.kind != "completed", let url = GitHubPRLink.url(
           fromRef: card?.prRef ?? q.prRef ?? resolvedThread?.prRef ?? resolvedDetail?.pr?.ref,
           fallbackRepo: fallbackRepo,
           explicitURL: fallbackPRURL
@@ -971,7 +978,32 @@ struct SupervisorThreadInspectorView: View {
 
   @ViewBuilder
   private var actionStrip: some View {
-    if let q = resolvedQuestion {
+    if let q = resolvedQuestion, let card = fleet.cardBriefs[q.id], card.kind == "completed" {
+      HStack {
+        if let url = GitHubPRLink.url(fromRef: card.prRef ?? q.prRef, explicitURL: card.prUrl) {
+          Link("Open PR ↗", destination: url)
+        } else if card.primaryAction?.op == "archive_session" {
+          Button("Archive Chat…") { archiveQuestion = q }
+            .disabled(fleet.inFlight.contains(q.id))
+            .confirmationDialog("Archive this chat in Paseo?", isPresented: Binding(
+              get: { archiveQuestion?.id == q.id }, set: { if !$0 { archiveQuestion = nil } }
+            ), presenting: archiveQuestion) { target in
+              Button("Archive Chat", role: .destructive) {
+                Task { await fleet.actOnCard(target, op: "archive_session", confirmedArchive: true) }
+              }
+              Button("Cancel", role: .cancel) {}
+            } message: { target in
+              Text("This hides “\(target.title)” from active coding sessions.")
+            }
+        }
+        WorkspaceActionButton(small: true) {
+          Task { await fleet.dismiss(q) }
+        } label: {
+          Text(card.primaryAction?.op == "dismiss" ? card.primaryAction?.label ?? "Archive summary" : "Dismiss update")
+        }
+        .disabled(fleet.inFlight.contains(q.id))
+      }
+    } else if let q = resolvedQuestion {
       let card = fleet.cardBriefs[q.id]
       // A merge of this PR running from any card holds this card's buttons.
       let busy = fleet.inFlight.contains(q.id) || fleet.stillSending.contains(q.id) || card?.mergeAttempt?.isPending == true

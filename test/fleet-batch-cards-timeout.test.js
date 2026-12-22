@@ -32,9 +32,9 @@ function makeLocalSupervisor(t, dir) {
 test("fleet_batch_cards delegates uniform pinnedTargets (dismiss/defer/merge) to one batchActCards RPC instead of N serial actCard RPCs", async (t) => {
   const dir = tmpDir(t, "openagi-batch-single-rpc-");
   const computer = makeLocalSupervisor(t, path.join(dir, "computer"));
-  const q1 = computer.store.upsertQuestion({ dedupeKey: "completed:c1", kind: "completed", threadKey: "paseo:srv.a1", title: "Finished task 1", body: "Done.", options: ["Got it"] });
-  const q2 = computer.store.upsertQuestion({ dedupeKey: "completed:c2", kind: "completed", threadKey: "paseo:srv.a2", title: "Finished task 2", body: "Done.", options: ["Got it"] });
-  const q3 = computer.store.upsertQuestion({ dedupeKey: "completed:c3", kind: "completed", threadKey: "paseo:srv.a3", title: "Finished task 3", body: "Done.", options: ["Got it"] });
+  const q1 = computer.store.upsertQuestion({ dedupeKey: "completed:c1", kind: "completed", threadKey: "paseo:srv.a1", title: "Finished task 1", body: "Added receipt links and verified the checkout tests.", options: ["Got it"] });
+  const q2 = computer.store.upsertQuestion({ dedupeKey: "completed:c2", kind: "completed", threadKey: "paseo:srv.a2", title: "Finished task 2", body: "Added receipt links and verified the checkout tests.", options: ["Got it"] });
+  const q3 = computer.store.upsertQuestion({ dedupeKey: "completed:c3", kind: "completed", threadKey: "paseo:srv.a3", title: "Finished task 3", body: "Added receipt links and verified the checkout tests.", options: ["Got it"] });
   const realDecision = computer.store.upsertQuestion({ dedupeKey: "ask:real", kind: "agent-ask", threadKey: "paseo:srv.a4", title: "Approve production deploy?", body: "Deploy now?", options: ["Approve", "Hold"] });
 
   const cap = createFleetCapability(computer);
@@ -63,7 +63,7 @@ test("fleet_batch_cards delegates uniform pinnedTargets (dismiss/defer/merge) to
   assert.equal(action.args.pinnedTargets.length, 3);
 
   // A new finished notice arriving AFTER approval prep must remain untouched because cardIds are pinned.
-  const lateNotice = computer.store.upsertQuestion({ dedupeKey: "completed:late", kind: "completed", threadKey: "paseo:srv.a5", title: "Late finished notice", body: "Done.", options: ["Got it"] });
+  const lateNotice = computer.store.upsertQuestion({ dedupeKey: "completed:late", kind: "completed", threadKey: "paseo:srv.a5", title: "Late finished notice", body: "Added receipt links and verified the checkout tests.", options: ["Got it"] });
 
   // Between approval and run, q2 turns into a genuine owner blocker on the fleet computer:
   // passing filter: "finished" alongside cardIds ensures the fleet computer refuses to clear it.
@@ -106,7 +106,7 @@ test("RemoteFleetSupervisor uses 30s timeout for metadata ops and 90s for delive
     enabled: true,
     running: true,
     questions: [
-      { id: "q1", kind: "completed", status: "open", title: "Done 1", body: "Done.", options: ["Got it"] },
+      { id: "q1", kind: "completed", status: "open", title: "Done 1", body: "Added receipt links and verified the checkout tests.", options: ["Got it"] },
       { id: "q2", kind: "ci_failed", status: "open", title: "CI failed #1", body: "Red.", prRef: "org/repo#1", options: ["Fix CI", "later"] }
     ],
     actions: [],
@@ -394,7 +394,7 @@ test("RemoteFleetSupervisor forwards perCardTimeoutMs through /cards/batch and p
 
   // 1) perCardTimeoutMs is forwarded through POST /fleet/api/cards/batch and enforced by the remote coordinator.
   const computer = makeLocalSupervisor(t, path.join(dir, "computer"));
-  const q1 = computer.store.upsertQuestion({ dedupeKey: "completed:slow1", kind: "completed", threadKey: "paseo:srv.s1", title: "Slow card 1", body: "Done.", options: ["Got it"] });
+  const q1 = computer.store.upsertQuestion({ dedupeKey: "completed:slow1", kind: "completed", threadKey: "paseo:srv.s1", title: "Slow card 1", body: "Added receipt links and verified the checkout tests.", options: ["Got it"] });
   const origActCard = computer.actCard.bind(computer);
   computer.actCard = async (id, input) => {
     await new Promise((r) => setTimeout(r, 120));

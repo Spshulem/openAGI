@@ -154,11 +154,11 @@ test("Needs You hides no-action completions but keeps a verified owner blocker",
     options: ["Got it"], threadKey: "paseo:srv.blocked"
   };
   const deck = buildSupervisorDeck({ questions: [finished, blocked], actions: [], snapshot: { threads: [] } });
-  assert.equal(deck.cards.find((card) => card.id === "q_finished").needsYou, false);
+  assert.equal(deck.cards.find((card) => card.id === "q_finished"), undefined);
   const visible = deck.cards.filter((card) => card.needsYou !== false);
   assert.deepEqual(visible.map((card) => card.id), ["q_blocked"]);
   assert.equal(visible[0].kind, "blocker");
-  assert.equal(visible[0].decisionHeadline, "Authorize the production release");
+  assert.equal(visible[0].decisionHeadline, "Publisher setup");
   assert.match(visible[0].decisionFact, /drafted the listings/);
 });
 

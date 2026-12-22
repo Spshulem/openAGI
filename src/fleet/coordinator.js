@@ -4267,7 +4267,7 @@ export function normalizeBatchCardsInput({
 // agent fixes it, and the merge decision is back once green; dismissing it
 // here would keep that renewed decision suppressed.
 export function isFinishedNoticeCard(card) {
-  return Boolean(card?.id) && card.needsYou === false && card.kind !== "preference" && card.kind !== "ci_failed"
+  return Boolean(card?.id) && card.needsYou === false && card.kind !== "waiting" && card.kind !== "preference" && card.kind !== "ci_failed"
     && card.kind !== "merge_ready" && card.contextStatus !== "requested";
 }
 
