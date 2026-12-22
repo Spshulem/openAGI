@@ -7477,7 +7477,28 @@ Command preview: ${card.command ?? "(not supplied)"}`,
     // handoff; the same attempt (queued, unconfirmed) keeps one identity.
     const attempt = Math.max(0, ...composed.answered.map((itemId) => Number(saved?.[itemId]?.attempts) || 0));
     const handoffKey = `items:${question.id}:${shortHash(composed.text)}:${attempt}`;
-    const sent = await this.sendOwnerMessage(targetKey, composed.text, { deadlineAt, idempotencyKey: handoffKey, questionId: question.id, questionAnswer: composed.text, questionItemIds: composed.answered, actor });
+    const approvalId = question.kind === "agent-card" && String(targetKey).startsWith("coding:")
+      ? (question.meta?.requestId ?? question.meta?.cardId ?? null)
+      : null;
+    let sent;
+    if (approvalId) {
+      const answersMap = {};
+      for (const it of answers) {
+        const rawKey = String(it.itemId ?? "");
+        const qKey = rawKey.includes(":") ? rawKey.split(":").slice(1).join(":") : rawKey;
+        answersMap[qKey || rawKey] = it.answer.trim();
+      }
+      const targetThread = this.lastThreads?.get?.(targetKey) ?? this.knownThreads?.get?.(targetKey) ?? { key: targetKey };
+      const delivery = await this._deliverCodingThread({
+        thread: targetThread,
+        text: composed.text,
+        expectedPermissionId: approvalId,
+        answerPayload: answersMap
+      });
+      sent = { delivery };
+    } else {
+      sent = await this.sendOwnerMessage(targetKey, composed.text, { deadlineAt, idempotencyKey: handoffKey, questionId: question.id, questionAnswer: composed.text, questionItemIds: composed.answered, actor });
+    }
     const delivery = sent?.delivery ?? null;
     // "sent" with a background turn still starting (delivery.done), or
     // accepted but unconfirmed: not delivered yet, and never resent.
@@ -8203,7 +8224,7 @@ Command preview: ${card.command ?? "(not supplied)"}`,
     return res;
   }
 
-  async _deliverCodingThread({ thread, text, queue = false, ownerChoice = null, expectedPermissionId = null } = {}) {
+  async _deliverCodingThread({ thread, text, queue = false, ownerChoice = null, expectedPermissionId = null, answerPayload = null } = {}) {
     const hold = this.ownerDirective(thread, "act");
     if (hold) return { status: "blocked", detail: directiveReason(hold.kind) };
     const rawKey = String(thread?.key ?? "").trim();
@@ -8230,7 +8251,11 @@ Command preview: ${card.command ?? "(not supplied)"}`,
           }
         }
         try {
-          await approvalStore.resolve(expectedPermissionId, { decision, decidedBy: "owner" });
+          await approvalStore.resolve(expectedPermissionId, {
+            decision,
+            ...(answerPayload != null ? { answer: answerPayload } : {}),
+            decidedBy: "owner"
+          });
           return {
             status: "sent",
             route: "coding-approval",
@@ -19415,7 +19440,14 @@ Command preview: ${card.command ?? "(not supplied)"}`,
               kind: "agent_question_card",
               questionId: question.id,
               threadKey: question.threadKey ?? null,
-              cardId: question.meta?.cardId ?? null
+              cardId: question.meta?.cardId ?? null,
+              questionCard: {
+                questionId: question.id,
+                threadKey: question.threadKey ?? null,
+                app: question.meta?.app ?? null,
+                label,
+                items: cardItems
+              }
             }
           });
         } catch { /* chat notice is best-effort and never breaks the tick */ }

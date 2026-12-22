@@ -187,7 +187,7 @@ function emptySummary() {
     prRefs: [], textTurns: 0, phase: null, model: null,
     lastAgentText: "", lastAgentAt: null, lastUserText: "", lastUserAt: null, turnStartedAt: null, lastSupervisorAt: null,
     lastTurnAt: null, abortedAt: null, apiError: null, retryError: null, workflowLimit: null, firstUserText: null,
-    toolDescriptions: new Map(), tasks: new Map()
+    toolDescriptions: new Map(), tasks: new Map(), pendingAskQuestions: new Map()
   };
 }
 
@@ -220,9 +220,13 @@ export function workflowLimitOf(text, at) {
 
 function onUser(summary, row) {
   const content = row.message?.content;
-  const toolResult = Array.isArray(content) ? content.find((block) => block?.type === "tool_result") : null;
-  if (toolResult) {
+  const toolResults = Array.isArray(content) ? content.filter((block) => block?.type === "tool_result") : [];
+  if (toolResults.length > 0) {
     summary.phase = "in-progress";
+    for (const tr of toolResults) {
+      if (tr?.tool_use_id) summary.pendingAskQuestions.delete(String(tr.tool_use_id));
+    }
+    const toolResult = toolResults[0];
     const taskId = row.toolUseResult?.backgroundTaskId;
     if (taskId) {
       summary.tasks.set(String(taskId), {
@@ -257,6 +261,7 @@ function onUser(summary, row) {
     summary.lastUserText = text;
     summary.lastUserAt = toIso(row.timestamp);
     summary.workflowLimit = null;
+    summary.pendingAskQuestions.clear();
   } else if (text.startsWith(SUPERVISOR_PREFIX) || ((NON_OWNER_TURNS.has(row.turnOrigin) || row.promptSource === "system" || NON_OWNER_ORIGINS.has(row.origin?.kind)) && text.includes(SUPERVISOR_PREFIX))) {
     summary.lastSupervisorAt = toIso(row.timestamp);
     summary.workflowLimit = null;
@@ -283,6 +288,42 @@ function onAssistant(summary, row) {
     usesTool = true;
     if (AGENT_LAUNCH_TOOLS.has(block.name)) summary.workflowLimit = null;
     if (block.id) summary.toolDescriptions.set(block.id, clampText(block.input?.description ?? block.name ?? "", 120));
+    if (/AskUserQuestion$/i.test(String(block.name ?? ""))) {
+      const rawQuestions = Array.isArray(block.input?.questions) ? block.input.questions : [];
+      const items = rawQuestions.length > 0
+        ? rawQuestions
+            .filter((q) => q && typeof q === "object" && String(q.question ?? q.title ?? "").trim())
+            .map((q, idx) => ({
+              index: idx,
+              itemId: `${block.id || "ask"}:${String(q.id ?? idx)}`,
+              header: typeof q.header === "string" && q.header.trim() ? q.header.trim() : null,
+              question: String(q.question ?? q.title).trim(),
+              options: Array.isArray(q.options)
+                ? q.options.map((opt) => (typeof opt === "string" ? opt : opt?.label ?? opt?.value ?? "")).filter(Boolean)
+                : [],
+              multiSelect: Boolean(q.multiSelect ?? q.is_multi_select),
+              freeText: q.freeText !== false,
+              at: toIso(row.timestamp)
+            }))
+        : (String(block.input?.question ?? "").trim()
+            ? [{
+                index: 0,
+                itemId: String(block.id || "ask"),
+                header: typeof block.input?.header === "string" ? block.input.header : null,
+                question: String(block.input.question).trim(),
+                options: Array.isArray(block.input?.options)
+                  ? block.input.options.map((opt) => (typeof opt === "string" ? opt : opt?.label ?? opt?.value ?? "")).filter(Boolean)
+                  : [],
+                multiSelect: Boolean(block.input?.multiSelect),
+                freeText: true,
+                at: toIso(row.timestamp)
+              }]
+            : []);
+      if (items.length > 0) {
+        const key = String(block.id || `claude-ask-${summary.pendingAskQuestions.size}`);
+        summary.pendingAskQuestions.set(key, { id: key, at: toIso(row.timestamp), items });
+      }
+    }
     if (STOP_TOOLS.has(block.name)) {
       const taskId = block.input?.task_id ?? block.input?.shell_id ?? block.input?.bash_id;
       if (taskId) summary.tasks.delete(String(taskId));
@@ -422,7 +463,18 @@ function buildThread({ id, file, mtimeMs }, summary, { config, now, peers }) {
   const { limits } = config;
   const peer = peers.get(id) ?? null;
   const openTasks = liveTasks([...summary.tasks.values()], peer);
-  const blockedOnOwner = peerBlockedOnOwner(peer);
+  const openAskEntries = summary.pendingAskQuestions?.size ? [...summary.pendingAskQuestions.values()] : [];
+  const latestAsk = openAskEntries.length > 0 ? openAskEntries[openAskEntries.length - 1] : null;
+  const pendingCard = latestAsk
+    ? {
+        app: "claude",
+        cardId: latestAsk.id,
+        at: latestAsk.at,
+        count: latestAsk.items.length,
+        items: latestAsk.items
+      }
+    : null;
+  const blockedOnOwner = Boolean(pendingCard) || peerBlockedOnOwner(peer);
   const agentStatus = blockedOnOwner
     ? "waiting"
     : agentStatusFor(summary, { recent: now - mtimeMs <= limits.runningWindowMs, peer, openTasks });
@@ -476,6 +528,7 @@ function buildThread({ id, file, mtimeMs }, summary, { config, now, peers }) {
       peerStatus: peer?.status ?? null,
       waitingFor: peer?.waitingFor ?? null,
       blockedOnOwner,
+      ...(pendingCard ? { pendingCard } : {}),
       ...(summary.paseoOwned ? { paseoOwned: true } : {})
     }
   };

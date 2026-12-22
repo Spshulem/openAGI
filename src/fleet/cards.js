@@ -2158,45 +2158,77 @@ export function buildSupervisorCard(
   // unblocks), answered one at a time in a walkthrough. A blanket "Answer all
   // questions" / "Approve recommended choices" is never an answer.
   const itemsEligible = !groupedQuestion && ["agent-ask", "stuck"].includes(String(question.kind ?? ""));
+  const structuredAgentCardItems = !groupedQuestion
+    && question.kind === "agent-card"
+    && Array.isArray(question.meta?.items)
+    && question.meta.items.length >= 1
+      ? question.meta.items
+          .filter((item) => item && typeof item === "object" && String(item.question ?? "").trim())
+          .map((item, idx) => {
+            const choices = Array.isArray(item.options)
+              ? item.options.map((o) => String(typeof o === "string" ? o : (o?.label ?? o?.value ?? "")).trim()).filter(Boolean)
+              : (Array.isArray(item.choices) ? item.choices.map((o) => String(o ?? "").trim()).filter(Boolean) : []);
+            const recommendedChoice = item.recommendedChoice
+              ?? choices.find((c) => /^\s*(?:\(recommended\)|recommended\s*:)/i.test(c) || /\(recommended\)\s*$/i.test(c))
+              ?? null;
+            return {
+              itemId: String(item.itemId ?? `${question.meta?.cardId ?? question.id}:${idx}`),
+              title: String(item.header || item.title || `Question ${idx + 1}`).trim(),
+              question: String(item.question).trim(),
+              choices,
+              freeText: item.freeText !== false,
+              multiSelect: Boolean(item.multiSelect),
+              ...(recommendedChoice ? { recommendedChoice, recommendation: recommendedChoice } : {}),
+              ...(item.context ? { context: String(item.context) } : {}),
+              ...(item.unblocks ? { unblocks: String(item.unblocks) } : {})
+            };
+          })
+      : null;
   // Questions saved with the ask (once answering started) win over a
   // re-parse of excerpts that may no longer hold the whole list.
   const savedDefs = Array.isArray(question.meta?.questionItemDefs) && question.meta.questionItemDefs.length >= 2
     ? question.meta.questionItemDefs
     : null;
-  const parsedItems = savedDefs ?? (itemsEligible
-    ? questionItemsFor((origin && !origin.originalMessageTruncated ? [origin.originalMessage]
-      : transcript.itemTexts)
-      .filter((t) => typeof t === "string" && !isDecisionRecap(t)).map((t) => redactSecrets(t)))
-    : []);
+  const parsedItems = structuredAgentCardItems && structuredAgentCardItems.length >= 1
+    ? structuredAgentCardItems
+    : (savedDefs ?? (itemsEligible
+      ? questionItemsFor((origin && !origin.originalMessageTruncated ? [origin.originalMessage]
+        : transcript.itemTexts)
+        .filter((t) => typeof t === "string" && !isDecisionRecap(t)).map((t) => redactSecrets(t)))
+      : []));
   let questionItems = null;
-  if (itemsEligible && parsedItems.length >= 2) {
-    const main = savedDefs ? null : mainDecisionItem(decisionContext, parsedItems);
-    const totalQuestions = savedDefs ? (question.meta?.questionItemsTotal ?? null) : (parsedItems.truncated ?? null);
+  const hasStructuredCardItems = Boolean(structuredAgentCardItems && structuredAgentCardItems.length >= 1);
+  if (hasStructuredCardItems || (itemsEligible && parsedItems.length >= 2)) {
+    const main = (hasStructuredCardItems || savedDefs) ? null : mainDecisionItem(decisionContext, parsedItems);
+    const totalQuestions = hasStructuredCardItems ? parsedItems.length : (savedDefs ? (question.meta?.questionItemsTotal ?? null) : (parsedItems.truncated ?? null));
     const { items, summary } = withItemState(main ? [main, ...parsedItems] : parsedItems, question.meta?.itemAnswers ?? {}, { totalQuestions: totalQuestions ? totalQuestions + (main ? 1 : 0) : null });
     redactStringsInPlace(items);
     questionItems = { items, summary };
-    const review = { op: "review_items", label: `Review ${summary.open || summary.total} question${(summary.open || summary.total) === 1 ? "" : "s"}`, value: question.id, destructive: false };
-    const later = { ...LATER_ACTION };
-    aligned = { primaryAction: review, secondaryAction: later, extraActions: [] };
-    suggestedReplies = [];
-    decisionView.decision = {
-      question: summary.truncated
-        ? `${summary.totalQuestions} separate questions need your answers; the first ${summary.total} are here. Answer them one at a time, then reply in the chat for the rest.`
-        : `${summary.total} separate questions need your answers${main ? ", starting with the agent's main decision" : ""}. Answer them one at a time; any you skip stay open.`,
-      options: [],
-      unknown: false
-    };
-    // Recommendations belong to each question; a card-level "approve the
-    // recommended choices" is never an option or an answer.
-    const recText = decisionView.recommendation?.why ?? "";
-    const bulk = !recText || GROUP_OPTION_RE.test(recText) || /recommend(?:ed|ations?)\s+(?:choices|options)|where\s+stated|approve\s+(?:all|the)/i.test(recText);
-    decisionView.recommendation = {
-      option: null,
-      label: null,
-      why: bulk ? "Each question shows the agent's recommendation where it gave one. Nothing is approved in bulk." : recText,
-      unknown: false
-    };
-    decisionView.unknowns = (decisionView.unknowns ?? []).filter((u) => !/^(?:Decision|Consequences|Recommendation):/.test(u));
+    const isAppOnlyCard = question.answerIn === "agent app" || (question.kind === "agent-card" && question.answerIn !== "here");
+    if (items.length >= 2 && !isAppOnlyCard) {
+      const review = { op: "review_items", label: `Review ${summary.open || summary.total} question${(summary.open || summary.total) === 1 ? "" : "s"}`, value: question.id, destructive: false };
+      const later = { ...LATER_ACTION };
+      aligned = { primaryAction: review, secondaryAction: later, extraActions: [] };
+      suggestedReplies = [];
+      decisionView.decision = {
+        question: summary.truncated
+          ? `${summary.totalQuestions} separate questions need your answers; the first ${summary.total} are here. Answer them one at a time, then reply in the chat for the rest.`
+          : `${summary.total} separate questions need your answers${main ? ", starting with the agent's main decision" : ""}. Answer them one at a time; any you skip stay open.`,
+        options: [],
+        unknown: false
+      };
+      // Recommendations belong to each question; a card-level "approve the
+      // recommended choices" is never an option or an answer.
+      const recText = decisionView.recommendation?.why ?? "";
+      const bulk = !recText || GROUP_OPTION_RE.test(recText) || /recommend(?:ed|ations?)\s+(?:choices|options)|where\s+stated|approve\s+(?:all|the)/i.test(recText);
+      decisionView.recommendation = {
+        option: null,
+        label: null,
+        why: bulk ? "Each question shows the agent's recommendation where it gave one. Nothing is approved in bulk." : recText,
+        unknown: false
+      };
+      decisionView.unknowns = (decisionView.unknowns ?? []).filter((u) => !/^(?:Decision|Consequences|Recommendation):/.test(u));
+    }
   }
   const rawCardOptions = Array.isArray(question.options)
     ? question.options.filter((o) => !(questionItems && GROUP_OPTION_RE.test(String(o))))

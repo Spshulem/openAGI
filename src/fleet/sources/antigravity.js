@@ -17,7 +17,7 @@ import {
 } from "../contracts.js";
 
 // Step types and statuses (the server's CortexStepType and CortexStepStatus).
-const STEP = Object.freeze({ USER_INPUT: 14, PLANNER_RESPONSE: 15, ERROR_MESSAGE: 17, SYSTEM_MESSAGE: 101 });
+const STEP = Object.freeze({ USER_INPUT: 14, PLANNER_RESPONSE: 15, ERROR_MESSAGE: 17, SYSTEM_MESSAGE: 101, TOOL_CALL: 132 });
 const STEP_WAITING = 9;
 // PENDING, RUNNING, GENERATING, QUEUED: the step is still being worked on.
 const STEP_ACTIVE = new Set([1, 2, 8, 11]);
@@ -123,6 +123,37 @@ export function decodeStep(row) {
     const planner = nested(fields, 20);
     step.text = (asText(first(planner, 8)) || asText(first(planner, 1))).trim();
   } else if (type === STEP.SYSTEM_MESSAGE) step.text = asText(first(nested(fields, 114), 1)).trim();
+  else if (type === STEP.TOOL_CALL && fields.has(140)) {
+    const f140 = nested(fields, 140);
+    const args = f140.get(1) ?? [];
+    for (const rawArg of args) {
+      if (!rawArg || typeof rawArg === "number") continue;
+      const arg = protoFields(rawArg);
+      if (asText(first(arg, 1)) !== "questions") continue;
+      const rawJson = asText(first(arg, 2));
+      if (!rawJson) continue;
+      try {
+        const parsed = JSON.parse(rawJson);
+        if (!Array.isArray(parsed) || parsed.length === 0) continue;
+        const items = parsed
+          .filter((q) => q && typeof q === "object" && typeof q.question === "string" && q.question.trim())
+          .map((q, idx) => ({
+            index: idx,
+            itemId: `ag:${row.idx ?? 0}:${idx}`,
+            header: typeof q.header === "string" && q.header.trim() ? q.header.trim() : null,
+            question: q.question.trim(),
+            options: Array.isArray(q.options) ? q.options.map((opt) => String(opt ?? "").trim()).filter(Boolean) : [],
+            multiSelect: Boolean(q.is_multi_select ?? q.multiSelect),
+            freeText: true,
+            at
+          }));
+        if (items.length > 0) {
+          step.askQuestion = { stepIdx: row.idx ?? null, items };
+        }
+      } catch { /* ignore malformed tool JSON */ }
+      break;
+    }
+  }
   else if (type === STEP.ERROR_MESSAGE) {
     const error = nested(fields, 24, 3);
     const shown = asText(first(error, 1)).trim();
@@ -147,7 +178,7 @@ function isSupervisorMessage(text) {
 export function summarizeSteps(rows) {
   const summary = {
     lastAgentText: "", lastAgentAt: null, lastUserText: "", lastUserAt: null, lastSupervisorAt: null,
-    lastStepAt: null, error: null, waiting: false, active: false
+    lastStepAt: null, error: null, waiting: false, active: false, pendingCard: null
   };
   let moved = false;
   for (const [index, row] of rows.entries()) {
@@ -158,7 +189,18 @@ export function summarizeSteps(rows) {
       summary.active = STEP_ACTIVE.has(step.status);
     }
     // A tool step waiting for the owner's approval comes after the reply that asked for it.
-    if (step.status === STEP_WAITING && !moved) summary.waiting = true;
+    if (step.status === STEP_WAITING && !moved) {
+      summary.waiting = true;
+      if (!summary.pendingCard && step.askQuestion?.items?.length) {
+        summary.pendingCard = {
+          app: "antigravity",
+          cardId: `ag-${step.askQuestion.stepIdx ?? "ask"}`,
+          at: step.at ?? null,
+          count: step.askQuestion.items.length,
+          items: step.askQuestion.items
+        };
+      }
+    }
     if (step.type === STEP.USER_INPUT) {
       if (!summary.lastUserAt && step.text) {
         summary.lastUserText = step.text;
@@ -346,6 +388,7 @@ function buildThread(row, steps, { config, now, serverAlive }) {
       // A tool step waits for the owner's approval in the app (background
       // work is "waiting" too, but on nothing the owner holds).
       blockedOnOwner: agentStatus === "waiting" && steps.waiting,
+      ...(steps.pendingCard ? { pendingCard: steps.pendingCard } : {}),
       runStatus: String(row.status ?? "") || null,
       notFullyIdle: truthy(row.not_fully_idle),
       ...(liveServerStalled(row, steps, lastActivityAt, now, limits) ? { silentStuck: true } : {}),
