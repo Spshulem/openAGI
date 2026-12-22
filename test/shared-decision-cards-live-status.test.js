@@ -6,7 +6,7 @@ import path from "node:path";
 
 import { FileBackedAgentStore } from "../src/agent-store.js";
 import { PendingActionStore } from "../src/pending-actions.js";
-import { sharedSessionId, sharedThreadHistory } from "../src/shared-conversations.js";
+import { formatProactiveStructure, sharedSessionId, sharedThreadHistory, synthesizeDecisionCardsFromProactiveText } from "../src/shared-conversations.js";
 import { buildSupervisorCard } from "../src/fleet/cards.js";
 import { buildDecisionContext } from "../src/fleet/decision-context.js";
 
@@ -248,4 +248,24 @@ test("ZeroShot standalone bullet options (>80 chars) and recommendation (>220 ch
   assert.match(ctx.options[0].label, /production-operator log query for the 21:00Z window/);
   assert.match(ctx.options[1].label, /approve a read-only look at its upload table/);
   assert.equal(ctx.recommendation, longRec);
+});
+
+test("formatProactiveStructure and synthesizeDecisionCardsFromProactiveText turn BuildBetter CLI wall of text into readable paragraphs + clickable options", () => {
+  const wall = `**BuildBetter CLI headless onboarding — read-only check done, one decision needed** Nothing changed: no edits, commits, merges or deploys. The six related PRs are still open and unchanged since Dec 21. **Decision:** Can the user approve Bob's first taxonomy by typing yes in the CLI or in the chat with Bob, instead of clicking Apply in the web app? **How to answer:** Reply "yes, first taxonomy only" to allow it, or "keep Apply" to leave the rule as is. Since it's Spencer's call, you may want to loop him in.`;
+  const formatted = formatProactiveStructure(wall);
+  assert.match(formatted, /\*\*BuildBetter CLI headless onboarding — read-only check done, one decision needed\*\*\n\nNothing changed:/);
+  assert.match(formatted, /\n\n\*\*Decision:\*\*/);
+  assert.match(formatted, /\n\n\*\*How to answer:\*\*/);
+  assert.doesNotMatch(formatted, /loop him in/i);
+
+  const cards = synthesizeDecisionCardsFromProactiveText(wall, { messageId: "msg_cli_1" });
+  assert.equal(cards.length, 1);
+  assert.equal(cards[0].title, "BuildBetter CLI headless onboarding — read-only check done, one decision needed");
+  assert.deepEqual(cards[0].options.map((o) => o.label), ["yes, first taxonomy only", "keep Apply"]);
+  assert.deepEqual(cards[0].options.map((o) => o.reply), ["yes, first taxonomy only", "keep Apply"]);
+
+  // Also works with single quotes and backticks.
+  const singleQuoted = `**Release check**\n\n**How to answer:** Reply 'ship now' or \`hold off\`.`;
+  const singleCards = synthesizeDecisionCardsFromProactiveText(singleQuoted, { messageId: "msg_sq" });
+  assert.deepEqual(singleCards[0].options.map((o) => o.label), ["ship now", "hold off"]);
 });

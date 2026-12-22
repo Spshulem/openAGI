@@ -281,6 +281,8 @@ export async function reviewProactiveUpdateWithAgent({
         "- NEVER paste raw internal IDs (no `paseo:srv_...`, `coding:...`, `fq_...`, `act_...`, `chat_...`, or UUIDs).",
         "- NEVER paste or flatten Markdown tables (`| col | col |`); distill the real takeaway or verdicts into 1-3 crisp plain-English lines.",
         "- NEVER cut off mid-sentence.",
+        `- You are messaging ${owner} DIRECTLY in second person ('you'/'your'). NEVER refer to ${owner} in the third person and NEVER say 'loop ${owner} in' or 'it's ${owner}'s call, you may want to...'.`,
+        "- ALWAYS put a blank line (\\n\\n) after the bold headline, before **Decision:**, and before **How to answer:**. Keep body text crisp (2-4 short sentences or bullets max — never one giant unbroken paragraph).",
         "Structure (keep it tight — ideally 2-6 short lines total):",
         "1. Bold headline naming the workstream + plain outcome (e.g. '**Defense Chronicles (#45) — ready to merge**' or '**Ads checkup — done**').",
         "2. 1-3 plain lines with what actually happened, changed, or is blocked (only facts and PR/CI verdict that matter).",
@@ -303,7 +305,7 @@ export async function reviewProactiveUpdateWithAgent({
           ? "Judge only whether to send this exact decision record. The application will preserve its wording, evidence, options and recommendation."
           : formatPref
           ? `When sending, strictly follow ${ownerPossessive} saved update format preference (use real Markdown line breaks and blank lines between headings, sections, and numbered items — never collapse items into a single line): ${formatPref}`
-          : "When sending, write a crisp, human, context-aware Markdown update using real line breaks and blank lines. Never dump raw internal IDs (`paseo:srv_...`, `fq_...`, UUIDs) or pipe-flattened Markdown tables, and always end with a clear plain-English 'How to answer' line when the owner needs to decide.",
+          : `When sending, write a crisp, human, context-aware Markdown update using real line breaks and blank lines (always put \\n\\n after the bold headline, before **Decision:**, and before **How to answer:**; never one giant unbroken paragraph). Message ${owner} directly in second person — NEVER refer to ${owner} in the third person or say 'loop ${owner} in'. Never dump raw internal IDs (\`paseo:srv_...\`, \`fq_...\`, UUIDs) or pipe-flattened Markdown tables, and always end with a clear plain-English 'How to answer' line when the owner needs to decide.`,
         "Respond with ONLY valid JSON: {\"send\": true|false, \"reason\": \"short explanation\", \"message\": \"final markdown message with real \\n newlines when send is true\"}."
       ].filter(Boolean).join("\n");
 

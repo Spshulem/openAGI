@@ -1420,6 +1420,11 @@ struct WorkspaceCodeBlockView: View {
   }
 }
 
+enum ResolvedMarkdownLink: Equatable {
+  case openExternal(URL)
+  case copyPath(String)
+}
+
 struct WorkspaceMarkdownContent: View, Equatable {
   let blocks: [WorkspaceMarkdownBlock]
   var bodyFont: Font = WorkspaceTheme.Typography.chatBody
@@ -1427,6 +1432,65 @@ struct WorkspaceMarkdownContent: View, Equatable {
 
   static func == (lhs: WorkspaceMarkdownContent, rhs: WorkspaceMarkdownContent) -> Bool {
     lhs.blocks == rhs.blocks && lhs.bodyFont == rhs.bodyFont && lhs.textColor == rhs.textColor
+  }
+
+  private static let allowedExternalSchemes: Set<String> = [
+    "http", "https", "mailto", "conductor", "codex", "paseo", "openagi"
+  ]
+
+  private static let localFileExtensions: Set<String> = [
+    "md", "txt", "json", "jsonl", "js", "mjs", "cjs", "ts", "tsx", "jsx",
+    "swift", "py", "sh", "yaml", "yml", "toml", "patch", "diff", "log",
+    "csv", "html", "css", "sql", "xml", "pdf", "png", "jpg", "jpeg", "webp", "gif"
+  ]
+
+  static func resolveLinkAction(
+    _ url: URL,
+    fileExists: (String) -> Bool = { FileManager.default.fileExists(atPath: $0) }
+  ) -> ResolvedMarkdownLink {
+    let raw = url.absoluteString.trimmingCharacters(in: .whitespacesAndNewlines)
+    let scheme = url.scheme?.lowercased()
+
+    if let scheme, allowedExternalSchemes.contains(scheme) {
+      return .openExternal(url)
+    }
+
+    if scheme == "file" || raw.hasPrefix("/") || raw.hasPrefix("~/") {
+      let rawPath = scheme == "file" ? url.path : raw
+      let expanded = (rawPath as NSString).expandingTildeInPath
+      if fileExists(expanded) {
+        return .openExternal(URL(fileURLWithPath: expanded))
+      }
+      return .copyPath(rawPath)
+    }
+
+    // Scheme-less link: either a bare web domain (github.com/org/repo) or a relative repo path.
+    if scheme == nil, !raw.isEmpty {
+      let lower = raw.lowercased()
+      let pathPart = lower.split(separator: "?", maxSplits: 1).first.map(String.init) ?? lower
+      let ext = (pathPart as NSString).pathExtension
+      let looksLikeFile = !ext.isEmpty && localFileExtensions.contains(ext)
+      let domainPattern = #"^[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}(?:[/:?#].*)?$"#
+      if !looksLikeFile, raw.range(of: domainPattern, options: .regularExpression) != nil,
+         let httpsURL = URL(string: "https://\(raw)") {
+        return .openExternal(httpsURL)
+      }
+      return .copyPath(raw)
+    }
+
+    return .copyPath(raw)
+  }
+
+  private static func handleMarkdownLink(_ url: URL) -> OpenURLAction.Result {
+    switch resolveLinkAction(url) {
+    case let .openExternal(target):
+      NSWorkspace.shared.open(target)
+      return .handled
+    case let .copyPath(path):
+      NSPasteboard.general.clearContents()
+      NSPasteboard.general.setString(path, forType: .string)
+      return .handled
+    }
   }
 
   var body: some View {
@@ -1444,6 +1508,7 @@ struct WorkspaceMarkdownContent: View, Equatable {
     .lineSpacing(4.5)
     .lineLimit(nil)
     .textSelection(.enabled)
+    .environment(\.openURL, OpenURLAction { Self.handleMarkdownLink($0) })
   }
 
   @ViewBuilder

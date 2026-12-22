@@ -323,3 +323,9 @@ test("natural delegated action phrases authorize supervisor follow-ups while pas
     assert.equal(isSupervisorActionableDirective(text), false, `expected passive/blocked: ${text}`);
   }
 });
+
+test("present-tense 'gives me this error' bug report is recognized as an actionable directive", () => {
+  const report = "When I try and open up these links in OpenAGI, it just gives me this error. I don't mind it opening up web browser or just an in app browser. I don't know if we have that.";
+  assert.equal(isSupervisorActionableDirective(report), true);
+  assert.equal(isSupervisorActionableDirective("Export throws an error on Safari."), true);
+});

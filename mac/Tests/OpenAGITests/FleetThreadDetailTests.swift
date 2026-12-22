@@ -170,6 +170,35 @@ final class FleetThreadDetailTests: XCTestCase {
     XCTAssertLessThanOrEqual(snapped.count, 90)
   }
 
+  func testMarkdownLinkResolutionHandlesWebDomainsAndMissingLocalPaths() {
+    let httpsURL = URL(string: "https://github.com/Spshulem/openAGI/pull/780")!
+    XCTAssertEqual(WorkspaceMarkdownContent.resolveLinkAction(httpsURL), .openExternal(httpsURL))
+
+    let bareDomain = URL(string: "github.com/Spshulem/openAGI")!
+    XCTAssertEqual(
+      WorkspaceMarkdownContent.resolveLinkAction(bareDomain),
+      .openExternal(URL(string: "https://github.com/Spshulem/openAGI")!)
+    )
+
+    let remotePath = URL(string: "/home/dev/paseo/report.md")!
+    XCTAssertEqual(
+      WorkspaceMarkdownContent.resolveLinkAction(remotePath, fileExists: { _ in false }),
+      .copyPath("/home/dev/paseo/report.md")
+    )
+
+    let relativePath = URL(string: "reports/seo-reset/2026-12-22/README.md")!
+    XCTAssertEqual(
+      WorkspaceMarkdownContent.resolveLinkAction(relativePath, fileExists: { _ in false }),
+      .copyPath("reports/seo-reset/2026-12-22/README.md")
+    )
+
+    let existingLocal = URL(fileURLWithPath: "/tmp/local-test.md")
+    XCTAssertEqual(
+      WorkspaceMarkdownContent.resolveLinkAction(existingLocal, fileExists: { $0 == "/tmp/local-test.md" }),
+      .openExternal(existingLocal)
+    )
+  }
+
   // MARK: - Push now and Mute
 
   func testPushOutcomes() throws {
