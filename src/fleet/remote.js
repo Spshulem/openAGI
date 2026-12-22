@@ -360,6 +360,7 @@ function queuedFeedback(entry) {
 }
 
 export class RemoteFleetSupervisor {
+  isRemote = true;
   constructor({ runtime, nodeId, intervalMs = 30000, dataDir = null, sendRetryDelaysMs = SEND_RETRY_DELAYS_MS }) {
     this.runtime = runtime;
     this.nodeId = nodeId;
@@ -1049,6 +1050,18 @@ export class RemoteFleetSupervisor {
       res = await this.request('POST', `/fleet/api/questions/${id}`, { reply, ...relay.body }, relay.options);
     } catch (error) {
       return this.answerNotTaken(id, reply, error, 'reply');
+    }
+    this.answerNotes.delete(id);
+    this.noteOwnerAck();
+    return res?.delivery ? { ...res, delivery: withDeliveryOutcome(res.delivery) } : res;
+  }
+  async answerWithCustomText(id, customAnswer, { actor = RELAY_OWNER } = {}) {
+    const relay = relayAnswerActor(actor);
+    let res;
+    try {
+      res = await this.request('POST', `/fleet/api/questions/${id}`, { customAnswer, ...relay.body }, relay.options);
+    } catch (error) {
+      return this.answerNotTaken(id, customAnswer, error, 'reply');
     }
     this.answerNotes.delete(id);
     this.noteOwnerAck();

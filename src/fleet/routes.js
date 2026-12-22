@@ -513,7 +513,7 @@ export function createFleetRoute({ supervisor, pendingActions, dataDir, actAnswe
           state: state()
         });
       }
-      if (typeof supervisor.answerWithCustomText === "function") {
+      if (!supervisor.isRemote && typeof supervisor.answerWithCustomText === "function") {
         const result = await supervisor.answerWithCustomText(id, reply, sendOptions);
         if (!result) return fail(409, "Question already closed.");
         return ok({
