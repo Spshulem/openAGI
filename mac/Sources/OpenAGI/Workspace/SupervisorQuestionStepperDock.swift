@@ -155,6 +155,44 @@ enum SupervisorQuestionStepperLogic {
     return nil
   }
 
+  static func openItems(from items: [FleetQuestionItem], recentlyAnswered: Set<String> = []) -> [FleetQuestionItem] {
+    items.filter { FleetQuestionItemsLogic.isEditable($0) && !recentlyAnswered.contains($0.itemId) }
+  }
+
+  static func expandedContext(context: String, details: String?) -> String {
+    let cleanContext = FleetDecisionPresentation.displayText(context).trimmingCharacters(in: .whitespacesAndNewlines)
+    var seenKeys: [String] = []
+    var paragraphs: [String] = []
+
+    func appendIfDistinct(_ raw: String) {
+      let trimmed = FleetDecisionPresentation.displayText(raw).trimmingCharacters(in: .whitespacesAndNewlines)
+      guard !trimmed.isEmpty else { return }
+      let key = normalizedKey(trimmed)
+      guard !key.isEmpty else { return }
+      if seenKeys.contains(where: { existing in
+        existing == key
+          || (existing.count >= 24 && key.count >= 24 && (existing.contains(key) || key.contains(existing)))
+      }) {
+        return
+      }
+      seenKeys.append(key)
+      paragraphs.append(trimmed)
+    }
+
+    appendIfDistinct(cleanContext)
+    if let details {
+      for chunk in details.replacingOccurrences(of: "\r\n", with: "\n").components(separatedBy: "\n\n") {
+        let lines = chunk.components(separatedBy: "\n").map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
+        if lines.count > 1 && lines.allSatisfy({ $0.count >= 40 }) {
+          for line in lines { appendIfDistinct(line) }
+        } else {
+          appendIfDistinct(lines.joined(separator: " "))
+        }
+      }
+    }
+    return paragraphs.joined(separator: "\n\n")
+  }
+
   static func buildSummaryPairs(
     items: [FleetQuestionItem],
     answers: [String: String]
@@ -178,13 +216,12 @@ struct SupervisorQuestionStepperDock: View {
   @State private var draftAnswers: [String: [String: String]] = [:]
   @State private var otherTexts: [String: [String: String]] = [:]
   @State private var skippedByCard: [String: Set<String>] = [:]
-  @State private var hiddenCardIds: Set<String> = []
   @State private var isCollapsed = false
   @State private var isSubmitting = false
   @State private var showMoreContext = false
 
   private var visibleEntries: [(question: FleetQuestion, card: FleetCardBrief)] {
-    fleet.activeStructuredQuestionCards.filter { !hiddenCardIds.contains($0.question.id) }
+    fleet.activeStructuredQuestionCards
   }
 
   var body: some View {
@@ -196,7 +233,11 @@ struct SupervisorQuestionStepperDock: View {
       let entry = entries[clampedCardIdx]
       let question = entry.question
       let card = entry.card
-      let items = card.questionItems
+      let items = SupervisorQuestionStepperLogic.openItems(
+        from: card.questionItems,
+        recentlyAnswered: fleet.recentlyAnsweredStepperItems(for: question.id)
+      )
+      if !items.isEmpty {
       let clampedQIdx = min(max(questionIndex, 0), max(0, items.count - 1))
       let item = items[clampedQIdx]
       let sourceBadge = sourceLabel(for: question)
@@ -313,15 +354,20 @@ struct SupervisorQuestionStepperDock: View {
           .help(isCollapsed ? "Expand question" : "Collapse question")
 
           Button {
-            hiddenCardIds.insert(question.id)
+            Task {
+              await fleet.dismissStructuredQuestionCard(question, card: card)
+              questionIndex = 0
+              showMoreContext = false
+            }
           } label: {
             Image(systemName: "xmark")
-              .font(.system(size: 10, weight: .semibold))
+              .font(.system(size: 10.5, weight: .semibold))
               .foregroundStyle(appearance.muted)
-              .frame(width: 18, height: 18)
+              .frame(width: 22, height: 22)
+              .contentShape(Rectangle())
           }
           .buttonStyle(.plain)
-          .help("Hide question dock (stays open in Needs You)")
+          .help("Dismiss this card")
         }
 
         // Main question headline
@@ -352,13 +398,14 @@ struct SupervisorQuestionStepperDock: View {
           if contextText != nil || recommendationText != nil || unblocksText != nil {
             VStack(alignment: .leading, spacing: 3) {
               if let contextText {
-                let extraDetails = card.details?.trimmingCharacters(in: .whitespacesAndNewlines)
-                Text(showMoreContext && extraDetails != nil && !extraDetails!.isEmpty ? "\(contextText)\n\n\(FleetDecisionPresentation.displayText(extraDetails!))" : contextText)
+                let expandedText = SupervisorQuestionStepperLogic.expandedContext(context: contextText, details: card.details)
+                let hasExtra = expandedText != contextText
+                Text(showMoreContext ? expandedText : contextText)
                   .font(.system(size: 11.5))
                   .foregroundStyle(appearance.inkSecondary)
                   .lineLimit(showMoreContext ? nil : 3)
                   .fixedSize(horizontal: false, vertical: true)
-                if contextText.count > 140 || (extraDetails != nil && !extraDetails!.isEmpty) {
+                if contextText.count > 140 || hasExtra {
                   Button(showMoreContext ? "Less" : "More") {
                     withAnimation(.easeInOut(duration: 0.12)) { showMoreContext.toggle() }
                   }
@@ -460,6 +507,14 @@ struct SupervisorQuestionStepperDock: View {
             }
           }
 
+          if let note = fleet.itemNotes[question.id] ?? fleet.notes[question.id] {
+            Text(note.text)
+              .font(.system(size: 11, weight: note.isError ? .medium : .regular))
+              .foregroundStyle(note.isError ? Color.red.opacity(0.9) : appearance.muted)
+              .fixedSize(horizontal: false, vertical: true)
+              .padding(.leading, 20)
+          }
+
           // Footer row
           HStack(spacing: 8) {
             if entries.count > 1 {
@@ -543,6 +598,7 @@ struct SupervisorQuestionStepperDock: View {
         RoundedRectangle(cornerRadius: 12, style: .continuous)
           .strokeBorder(appearance.edgeStrong, lineWidth: 0.75)
       )
+      }
     }
   }
 

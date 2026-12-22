@@ -525,5 +525,27 @@ final class ApprovalDedupeAndStatusCardTests: XCTestCase {
     let fyiCard = FleetCardBrief(id: "c_fyi", kind: "fyi", questionItems: [deploy, merge])
     XCTAssertFalse(completedCard.hasStructuredQuestionItems)
     XCTAssertFalse(fyiCard.hasStructuredQuestionItems)
+
+    // openItems filters out queued, delivered, and recentlyAnswered items
+    let queued = FleetQuestionItem(itemId: "q_queued", index: 1, question: "Queued?", state: .init(status: .queued))
+    let delivered = FleetQuestionItem(itemId: "q_del", index: 2, question: "Delivered?", state: .init(status: .delivered))
+    let openFailed = FleetQuestionItem(itemId: "q_fail", index: 3, question: "Failed?", state: .init(status: .failed))
+    let openSkipped = FleetQuestionItem(itemId: "q_skip", index: 4, question: "Skipped?", state: .init(status: .skipped))
+    let openUnanswered = FleetQuestionItem(itemId: "q_open", index: 5, question: "Open?", state: .init(status: .unanswered))
+    let filtered = SupervisorQuestionStepperLogic.openItems(
+      from: [queued, delivered, openFailed, openSkipped, openUnanswered],
+      recentlyAnswered: ["q_open"]
+    )
+    XCTAssertEqual(filtered.map(\.itemId), ["q_fail", "q_skip"])
+
+    // expandedContext deduplicates repeated identical paragraphs
+    let dupParagraph = "Until you decide, it stays as is. If anyone restores the original, they should first confirm the installed file still matches the fingerprint the session recorded, so a later edit isn't overwritten."
+    let expanded = SupervisorQuestionStepperLogic.expandedContext(
+      context: dupParagraph,
+      details: "\(dupParagraph)\n\nI'm still waiting for staging to deploy a4d0a4b so deep dives can be tested."
+    )
+    let occurrences = expanded.components(separatedBy: "Until you decide, it stays as is.").count - 1
+    XCTAssertEqual(occurrences, 1)
+    XCTAssertTrue(expanded.contains("staging to deploy a4d0a4b"))
   }
 }
