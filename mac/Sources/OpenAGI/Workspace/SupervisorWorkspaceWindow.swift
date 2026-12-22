@@ -4259,27 +4259,54 @@ struct SupervisorWorkspaceView: View {
         WorkspaceRowGroup {
           ForEach(Array(waitingProjectsWithoutQuestions.enumerated()), id: \.element.id) { idx, proj in
             if idx > 0 { WorkspaceHairline() }
-            HStack(alignment: .center, spacing: WorkspaceTheme.Spacing.x3) {
-              Circle()
-                .fill(WorkspaceTheme.caution)
-                .frame(width: 7, height: 7)
-              VStack(alignment: .leading, spacing: 2) {
-                Text("#\(proj.name)")
-                  .font(WorkspaceTheme.Typography.body.weight(.semibold))
-                  .foregroundStyle(WorkspaceTheme.ink)
-                Text(proj.stageReason)
-                  .font(WorkspaceTheme.Typography.secondary)
-                  .foregroundStyle(WorkspaceTheme.muted)
-                  .lineLimit(2)
+            let primaryBlocker = proj.blockedItems.first(where: { !$0.isAutoRecovering }) ?? proj.blockedItems.first
+            let humanReason: String = {
+              let cleanedReason = proj.stageReason.trimmingCharacters(in: .whitespacesAndNewlines)
+              let isGeneric = ProjectsBoardBuilder.isGenericBlockerReason(cleanedReason)
+                || ProjectsBoardBuilder.isGenericBlockerReason(cleanedReason.replacingOccurrences(of: "Blocked: ", with: ""))
+              if !isGeneric && !cleanedReason.isEmpty {
+                return cleanedReason
               }
-              Spacer(minLength: 8)
+              if let blockerTitle = primaryBlocker?.title.trimmingCharacters(in: .whitespacesAndNewlines), !blockerTitle.isEmpty {
+                return "Blocked: \(blockerTitle)"
+              }
+              return proj.headline ?? cleanedReason
+            }()
+            let targetThreadKey = primaryBlocker?.threadKey
+            HStack(alignment: .center, spacing: WorkspaceTheme.Spacing.x3) {
+              Button {
+                if let tk = targetThreadKey, !tk.isEmpty {
+                  nav.selectedChannel = .agentChat(tk)
+                } else {
+                  nav.selectedChannel = .project(proj.name)
+                }
+              } label: {
+                HStack(alignment: .center, spacing: WorkspaceTheme.Spacing.x3) {
+                  Circle()
+                    .fill(WorkspaceTheme.caution)
+                    .frame(width: 7, height: 7)
+                  VStack(alignment: .leading, spacing: 2) {
+                    Text("#\(proj.name)")
+                      .font(WorkspaceTheme.Typography.body.weight(.semibold))
+                      .foregroundStyle(WorkspaceTheme.ink)
+                    Text(humanReason)
+                      .font(WorkspaceTheme.Typography.secondary)
+                      .foregroundStyle(WorkspaceTheme.muted)
+                      .lineLimit(2)
+                      .multilineTextAlignment(.leading)
+                  }
+                  Spacer(minLength: 8)
+                }
+                .contentShape(Rectangle())
+              }
+              .buttonStyle(.plain)
               WorkspaceActionButton(small: true) {
                 nav.selectedChannel = .project(proj.name)
               } label: {
                 Text("Open Project")
               }
               WorkspaceActionButton(prominent: true, small: true) {
-                composerText = "Check on #\(proj.name) (\(proj.stageReason)): "
+                composerText = "Check on #\(proj.name) (\(humanReason)): "
                 nav.selectedChannel = .general
                 Task { @MainActor in
                   composerFocused = true
