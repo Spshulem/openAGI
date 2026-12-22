@@ -287,6 +287,7 @@ function briefCheck(cron, outreach, date, now) {
       if (!run.runId || !run.startedAt || !run.finishedAt || ms(run.finishedAt) < ms(run.startedAt)) return { ...run, status: "delivery_unverified" };
       const delivered = ms(receipt.finishedAt) >= due + BRIEF_GRACE_MS ? "delivered_late" : "delivered";
       if (receipt.transportConfirmed === true) return { ...run, status: delivered, surface: "transport" };
+      if (receipt.pendingBriefId) return { ...run, status: "delivery_unverified" };
       const item = outreachById.get(receipt.outreachId);
       const saved = item?.type === "scheduled-run" && item.sourceRef?.kind === "cron" && item.sourceRef.id === job.id
         && typeof item.summary === "string" && item.summary.trim() && item.status !== "error" && ms(item.createdAt) >= ms(receipt.startedAt);

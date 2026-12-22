@@ -9750,7 +9750,9 @@ Command preview: ${card.command ?? "(not supplied)"}`,
     const cleanMetadata = metadata && typeof metadata === "object"
       ? Object.fromEntries(Object.entries(metadata).filter(([k]) => k !== "rawContext"))
       : {};
-    if (workerOnlyPaired && metadata?.kind === "follow_through_verification") {
+    const scheduledBrief = !proactive && metadata?.kind === "portfolio_brief" && metadata.cadence;
+    if ((workerOnlyPaired && metadata?.kind === "follow_through_verification")
+        || (scheduledBrief && nodeConfig?.remote && !remoteRequired)) {
       const noticeId = stableMsgId || `msg_ftw_${shortHash(`${dedupeKey || cleanContent}:${nowMs}`)}`;
       this.store.enqueuePendingChatNotice({
         id: noticeId,
@@ -9780,6 +9782,7 @@ Command preview: ${card.command ?? "(not supplied)"}`,
         conversationId: "main",
         messages: [payload]
       });
+      if (scheduledBrief && !appendedRes.appended.some(row => row.id === stableMsgId)) return false;
       if ((appendedRes?.appended?.length ?? 0) > 0) {
         this.runtime?.events?.emit?.("conversation.updated", {
           sessionId: "devices:supervisor:main",
@@ -9916,13 +9919,16 @@ Command preview: ${card.command ?? "(not supplied)"}`,
             if (deliveredRemote && typeof res?.json === "function") {
               try {
                 const body = await res.json();
+                if (scheduledBrief) deliveredRemote = body?.appended?.some?.(row => row.id === stableMsgId) === true;
                 if (body?.suppressed === true) {
                   suppressedRemote = true;
                   deferredRemote = Boolean(body?.deferred === true || body?.reason === "hub_cooldown");
                   alreadyPostedRemote = body?.alreadyPosted === true;
                   remoteReason = typeof body?.reason === "string" ? body.reason : null;
                 }
-              } catch { /* non-JSON ok response */ }
+              } catch { if (scheduledBrief) deliveredRemote = false; }
+            } else if (scheduledBrief) {
+              deliveredRemote = false;
             }
           } finally {
             clearTimeout(timer);
