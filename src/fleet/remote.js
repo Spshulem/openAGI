@@ -209,6 +209,11 @@ export function createFleetCapability(supervisor) {
 }
 
 const REQUEST_TIMEOUT_MS = 120000;
+// The fleet computer's load balancer read probes every pool account and can
+// take over a minute under load (17s cold on an idle BuildBot3). A shorter
+// relay deadline turns a healthy pool into "Load balancer unavailable".
+// Stays below the Mac app's 90s request deadline so the hub answers first.
+export const REMOTE_LOAD_BALANCER_TIMEOUT_MS = 85_000;
 // A request that types into an app waits for the whole UI delivery (a Codex
 // one runs 1-3 min): uiDeliveryTimeoutMs, then uiCleanupMs for clearing on
 // failure and putting the owner's app back, which the driver never runs
@@ -1268,7 +1273,7 @@ export class RemoteFleetSupervisor {
     }
     const fetchFresh = () => {
       if (!this._lbRefreshPromise || forceRefresh) {
-        const p = this.request('GET', '/fleet/api/load-balancer', { refresh: forceRefresh }, { timeoutMs: 25_000 })
+        const p = this.request('GET', '/fleet/api/load-balancer', { refresh: forceRefresh }, { timeoutMs: REMOTE_LOAD_BALANCER_TIMEOUT_MS })
           .then((body) => {
             if (!Array.isArray(body?.providers) && !Array.isArray(body?.accounts)) throw new Error('Invalid fleet load balancer response');
             if (this._lbRefreshPromise === p) {

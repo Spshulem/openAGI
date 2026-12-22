@@ -9,7 +9,7 @@ import {
   collectLoadBalancerStatus
 } from "../src/fleet/lb-status.js";
 import { createFleetRoute } from "../src/fleet/routes.js";
-import { RemoteFleetSupervisor } from "../src/fleet/remote.js";
+import { REMOTE_LOAD_BALANCER_TIMEOUT_MS, RemoteFleetSupervisor } from "../src/fleet/remote.js";
 import { isMainDataRoute } from "../src/main-data-router.js";
 import { isMobileRouteAllowed } from "../src/mobile-node.js";
 
@@ -630,4 +630,20 @@ test("createFleetCapability and createFleetRoute forward GET /fleet/api/load-bal
   assert.equal(mainRes.status, 200);
   assert.equal(seenForceRefresh, true);
   assert.deepEqual(mainRes.body.activeProcesses, { claude: 2, codex: 3, antigravity: 1 });
+});
+
+test("the main gives the fleet computer's load balancer read longer than a cold catalog scan", async () => {
+  const supervisor = new RemoteFleetSupervisor({ nodeId: "selected", runtime: {} });
+  const seen = [];
+  supervisor.request = async (method, path, body, opts) => {
+    seen.push({ path, refresh: body?.refresh, timeoutMs: opts?.timeoutMs });
+    return { providers: [{ id: "claude", accounts: [] }] };
+  };
+  await supervisor.loadBalancer({ forceRefresh: true });
+  await supervisor.loadBalancer({ forceRefresh: false });
+  assert.equal(REMOTE_LOAD_BALANCER_TIMEOUT_MS, 85_000);
+  // 25s made a healthy pool (17s cold, about 74s under load) read as unavailable.
+  // The Mac app waits 90s, so the hub must answer before that.
+  assert.ok(REMOTE_LOAD_BALANCER_TIMEOUT_MS >= 75_000 && REMOTE_LOAD_BALANCER_TIMEOUT_MS < 90_000);
+  assert.deepEqual(seen, [{ path: "/fleet/api/load-balancer", refresh: true, timeoutMs: REMOTE_LOAD_BALANCER_TIMEOUT_MS }]);
 });
