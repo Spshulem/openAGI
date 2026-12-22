@@ -370,7 +370,7 @@ function ownerActionHeadline(question, { kind = null } = {}) {
     .trim();
   const isProjectOrPrScoped = kind !== "completed" && (/:/.test(specificCandidate) || /#\d+\b/.test(specificCandidate));
   if (specificCandidate && isProjectOrPrScoped && !GENERIC_QUESTION_TITLE_RE.test(specificCandidate)) {
-    return clampText(specificCandidate, 120);
+    return clampText(specificCandidate, 200);
   }
 
   const signIn = /\b(?:browser\s+)?sign[ -]?ins?\b|\blog(?:ged)?[ -]?in\b|\bportals?\b/i.test(source);
@@ -396,7 +396,7 @@ function ownerActionHeadline(question, { kind = null } = {}) {
     .replace(/\s*\(\d+\s+open\)\s*$/i, "")
     .replace(/^(?:question\s+\d+|needs? your (?:call|decision))[: -]*/i, "")
     .trim();
-  return clampText(stripped || "Review this decision", 120);
+  return clampText(stripped || "Review this decision", 200);
 }
 
 function ownerDecisionFact(question, { kind = null, hasVerifiedOwnerBlocker = false } = {}) {
@@ -886,7 +886,9 @@ const DISMISS_ACTION = Object.freeze({ op: "dismiss", label: "Dismiss", value: "
 
 function buildActionsForQuestion(question, row, prRef, prMeta = null) {
   if (question.kind === "work-blocker") return {
-    primaryAction: { ...LATER_ACTION }, secondaryAction: { ...DISMISS_ACTION }, extraActions: []
+    primaryAction: { op: "answer", label: "Ask Supervisor to fix", value: "Ask Supervisor to fix", destructive: false },
+    secondaryAction: { ...LATER_ACTION },
+    extraActions: []
   };
   const options = Array.isArray(question.options) ? question.options.filter(Boolean) : [];
   const ciState = prMeta?.ciState ?? row?.pr?.ci?.state ?? null;
@@ -1305,8 +1307,10 @@ function buildDecisionBrief(question, row, { kind, headline = "", sessionTitle =
   const rb = activeReviewBrief(question);
   const substantiveUserGoal = extractSubstantiveGoalMessage(recentMessages);
   const prUserStory = extractUserStoryFromPrBody(prMeta?.rawBody ?? prMeta?.bodySummary);
+  const rawDoneCriteria = activeGoal?.doneCriteria ? cleanBriefProse(activeGoal.doneCriteria) : "";
+  const isGenericDoneCriteria = /^(?:Complete all in-scope work and verification until ready for owner review\/sign-off\.?|Direct outcome evidence and owner-visible follow-up verified against the exact request scope\.?)$/i.test(rawDoneCriteria.trim());
   const goalStory = activeGoal?.goal && !isDecisionBoilerplate(activeGoal.goal)
-    ? `${clampText(cleanBriefProse(activeGoal.goal), 200)}${activeGoal.doneCriteria ? ` (Done when: ${clampText(cleanBriefProse(activeGoal.doneCriteria), 140)})` : ""}`
+    ? `${clampText(cleanBriefProse(activeGoal.goal), 500)}${rawDoneCriteria && !isGenericDoneCriteria ? ` (Done when: ${clampText(rawDoneCriteria, 180)})` : ""}`
     : null;
   const combinedGoalAndStory = [goalStory, prUserStory].filter(Boolean).join(" — ") || null;
   const cleanRbContext = rb?.context && !TRIVIAL_CONTINUATION_USER_MSG_RE.test(String(rb.context).replace(/^You asked:\s*["']?|["']$/gi, "").trim())
@@ -1588,22 +1592,32 @@ function buildSummary(question, row, { headline = "", prMeta = null, agentSummar
 
 const SIGN_IN_ASK_RE = /\b(?:sign[- ]?in|log[- ]?in|sso|credentials?|2fa|re-?auth(?:enticat\w*)?)\b/i;
 
-function extractSignInMeta(question, row) {
+export function extractSignInMeta(question, row) {
   const blob = [question?.title, question?.body, question?.askContext, row?.lastAgentFull, row?.lastAgentText]
     .filter((v) => typeof v === "string" && v.trim())
     .join("\n");
-  if (!blob || !SIGN_IN_ASK_RE.test(blob)) return null;
+  if (!blob || (!SIGN_IN_ASK_RE.test(blob) && !/\b(?:youtube\s+studio|studio\s+access|app\s+store\s+connect)\b/i.test(blob))) return null;
   const urlMatch = /https:\/\/[^\s)>\]"'`]+/i.exec(blob);
   const ssoCodeMatch = /\b([A-Z]{4}-[A-Z]{4})\b/.exec(blob);
   const emailMatch = /\b([a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,})\b/i.exec(blob);
   const isPlayConsole = /\bplay\s+console|google\s+play|closed[- ]test\s+(?:submission|upload)\b/i.test(blob);
   const isAwsSso = /\baws\s+sso|buildbetterprodoperator|awsapps\.com\b/i.test(blob);
-  const url = urlMatch ? urlMatch[0].replace(/[.,;!?]+$/, "") : (isPlayConsole ? "https://play.google.com/console" : null);
+  const isYouTubeStudio = /\byoutube\s+studio|studio\.youtube\.com|studio\s+access|@buildbetterai\b/i.test(blob);
+  const isAppStoreConnect = /\bapp\s+store\s+connect|appstoreconnect\.apple\.com\b/i.test(blob);
+  const defaultUrl = isPlayConsole
+    ? "https://play.google.com/console"
+    : (isYouTubeStudio ? "https://studio.youtube.com" : (isAppStoreConnect ? "https://appstoreconnect.apple.com" : null));
+  const url = urlMatch ? urlMatch[0].replace(/[.,;!?]+$/, "") : defaultUrl;
   const ssoCode = ssoCodeMatch ? ssoCodeMatch[1] : null;
   const email = emailMatch ? emailMatch[1] : null;
   const host = /\bbuildbot\s*3\b/i.test(blob) ? "buildbot3" : (/\bchrome\b/i.test(blob) ? "Chrome on your Mac" : (/\bsafari\b/i.test(blob) ? "Safari on your Mac" : null));
-  if (!url && !ssoCode && !email && !host && !isPlayConsole && !isAwsSso) return null;
-  return { url, ssoCode, email, host, isPlayConsole, isAwsSso };
+  if (!url && !ssoCode && !email && !host && !isPlayConsole && !isAwsSso && !isYouTubeStudio && !isAppStoreConnect) return null;
+  const label = isPlayConsole
+    ? "Open Google Play Console"
+    : (isAwsSso
+        ? `Open AWS SSO${ssoCode ? ` (${ssoCode})` : ""}`
+        : (isYouTubeStudio ? "Open YouTube Studio" : (isAppStoreConnect ? "Open App Store Connect" : "Open sign-in page")));
+  return { url, ssoCode, email, host, isPlayConsole, isAwsSso, isYouTubeStudio, isAppStoreConnect, label };
 }
 
 function buildSignInActionHint(question, row) {
@@ -1730,9 +1744,9 @@ function buildResources(question, row, prRef, { openChat = null, sessionTitle = 
   if (signIn?.url && !resources.some((r) => r.url === signIn.url)) {
     resources.push({
       kind: "link",
-      label: signIn.isPlayConsole
+      label: signIn.label || (signIn.isPlayConsole
         ? "Open Google Play Console"
-        : (signIn.isAwsSso ? `Open AWS SSO${signIn.ssoCode ? ` (${signIn.ssoCode})` : ""}` : "Open sign-in page"),
+        : (signIn.isAwsSso ? `Open AWS SSO${signIn.ssoCode ? ` (${signIn.ssoCode})` : ""}` : "Open sign-in page")),
       url: signIn.url,
       threadKey: null
     });
@@ -2289,6 +2303,17 @@ export function buildSupervisorCard(
     extraActions: aligned.extraActions,
     timeline: buildTimeline(question, row, actions, prMeta),
     resources: buildResources(question, row, prRef, { openChat, sessionTitle, prUrlOverride: prUrl }),
+    signIn: (() => {
+      const meta = extractSignInMeta(question, row);
+      if (!meta) return null;
+      return {
+        url: meta.url ?? null,
+        ssoCode: meta.ssoCode ?? null,
+        email: meta.email ?? null,
+        host: meta.host ?? null,
+        label: meta.label ?? "Open sign-in page"
+      };
+    })(),
     openChat,
     project,
     actorLabel,

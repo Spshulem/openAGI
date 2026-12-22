@@ -1054,6 +1054,18 @@ export class RemoteFleetSupervisor {
     this.noteOwnerAck();
     return res?.delivery ? { ...res, delivery: withDeliveryOutcome(res.delivery) } : res;
   }
+  async answerWithCustomText(id, customAnswer, { actor = RELAY_OWNER } = {}) {
+    const relay = relayAnswerActor(actor);
+    let res;
+    try {
+      res = await this.request('POST', `/fleet/api/questions/${id}`, { customAnswer, ...relay.body }, relay.options);
+    } catch (error) {
+      return this.answerNotTaken(id, customAnswer, error, 'reply');
+    }
+    this.answerNotes.delete(id);
+    this.noteOwnerAck();
+    return res?.delivery ? { ...res, delivery: withDeliveryOutcome(res.delivery) } : res;
+  }
   async reopenReviewed(id) { return (await this.request('POST', `/fleet/api/questions/${id}`, { reopen: true })).question; }
   async sendProposed(id) { return this.request('POST', `/fleet/api/actions/${id}/send`); }
   // The owner's message to one thread. A request the computer never received

@@ -1698,7 +1698,7 @@ export class FleetStore {
     const streak = fingerprint && fingerprint === question.reviewFingerprint ? (question.reviewStreak ?? 0) + 1 : 0;
     const nextBrief = (brief && typeof brief === "object") || recommendation || (Array.isArray(suggestedReplies) && suggestedReplies.length)
       ? {
-          context: brief?.context ? clampText(redactSecrets(brief.context), 240) : (question.reviewBrief?.context ?? null),
+          context: brief?.context ? clampText(redactSecrets(brief.context), 600) : (question.reviewBrief?.context ?? null),
           whatChanged: brief?.whatChanged ? clampText(redactSecrets(brief.whatChanged), 500) : (question.reviewBrief?.whatChanged ?? null),
           decision: brief?.decision ? clampText(redactSecrets(brief.decision), 260) : (question.reviewBrief?.decision ?? null),
           recommendation: recommendation ? clampText(redactSecrets(recommendation), 200) : (question.reviewBrief?.recommendation ?? null),

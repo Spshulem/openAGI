@@ -6725,6 +6725,22 @@ Command preview: ${card.command ?? "(not supplied)"}`,
     // "Approve all" button on a single-question card stays a normal answer.
     if (GROUP_OPTION_RE.test(String(answer ?? "")) && isMultiQuestionAsk(question)) return null;
     const lowerAnswer = String(answer ?? "").trim().toLowerCase();
+    const isWorkBlockerFix = question.kind === "work-blocker" && lowerAnswer === "ask supervisor to fix";
+    if (isWorkBlockerFix) {
+      const promptText = `Owner requested help resolving this blocker: ${question.title}. ${question.askContext || question.body || "Investigate the blocker, verify what is missing, and propose the concrete next step."}`;
+      if (question.threadKey) {
+        const res = await this.answerWithCustomText(id, promptText, { deadlineAt, actor });
+        if (res) return { question: res.question ?? this.store.question(id), delivery: res.delivery ?? null };
+      }
+      const answered = this.store.answerQuestion(id, answer, actor);
+      this.resolveOutreach(question, "reply", "acted");
+      this.recordOwnerActivity();
+      this.emitFleet("question-answered");
+      return {
+        question: answered ?? this.store.question(id),
+        delivery: { status: "sent", route: null, detail: "Marked for Supervisor follow-up." }
+      };
+    }
     const isSessionErrorRetry = question.kind === "session-error"
       && Boolean(question.threadKey)
       && (lowerAnswer === "retry" || answer === "Retry session" || answer === SESSION_ERROR_RETRY_PROMPT);
@@ -13173,16 +13189,19 @@ Command preview: ${card.command ?? "(not supplied)"}`,
       if (sessionLive && existingSessionDecision) continue;
       if (questions.some(q => q.dedupeKey === key && q.status === "snoozed")) continue;
       if (item.dismissedBlocker === key || questions.some(q => q.dedupeKey === key && ["dismissed", "answered"].includes(q.status))) continue;
+      const decisionText = next || "Identify the next owner.";
+      const recommendationText = next && next.trim().toLowerCase() === decisionText.trim().toLowerCase() ? null : next;
       this.store.upsertQuestion({
         dedupeKey: key, kind: "work-blocker", playbook: "active-work",
-        title: clampText(item.theme || item.goal, 100) + (item.blocker ? " · blocked" : " · verify outcome"),
+        threadKey: threadKey ?? null,
+        title: clampText(item.theme || item.goal, 140) + (item.blocker ? " · blocked" : " · verify outcome"),
         body,
         askContext: next,
-        options: ["Later", "Dismiss"],
+        options: ["Ask Supervisor to fix", "Later"],
         meta: { workId: item.id, project: item.project, priority: "P1", ownerBlocker: "true" },
         contextSnapshot: { workspace: item.project, repo: item.repo, threadTitle: item.theme },
         reviewBrief: { deterministic: true, context: item.goal, whatChanged: body,
-          decision: next || "Identify the next owner.", recommendation: next }
+          decision: decisionText, recommendation: recommendationText }
       });
     }
     for (const q of questions) {
@@ -19846,6 +19865,7 @@ Command preview: ${card.command ?? "(not supplied)"}`,
     // decided again this tick without asking. An agent's own ask and a
     // ready PR stand until settled (settledAsk), whatever the state reads.
     for (const question of store.openQuestions()) {
+      if (question.kind === "work-blocker") continue; // Lifetime follows the tracked goal (syncWorkBlockers).
       if (asked.has(question.dedupeKey)) continue;
       if (
         String(question.dedupeKey ?? "").startsWith("nudge-cap:")

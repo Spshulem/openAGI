@@ -16,6 +16,27 @@ import { checkLinuxSandbox, sandboxReadiness } from "./codex-sandbox.js";
 
 export { StreamingSecretRedactor };
 
+export function isSafeReadOnlyCommand(rawCmd) {
+  let cmd = String(rawCmd ?? "").trim();
+  if (!cmd) return false;
+  // Unwrap at most one shell -lc wrapper (single or double quotes).
+  const wrapper = /^(?:\/bin\/)?(?:ba)?sh\s+-lc\s+(?:'([^']*)'|"([^"]*)")$/.exec(cmd);
+  if (wrapper) {
+    cmd = String(wrapper[1] ?? wrapper[2] ?? "").trim();
+  }
+  if (!cmd) return false;
+  // Reject any shell chaining, redirection, substitution, or multiline input.
+  if (/&&|\|\||[;|><`$]|\r|\n/.test(cmd)) return false;
+  if (/^gh\s+api\s+user(?:\s+--jq\s+(?:'[^']+'|"[^"]+"|[A-Za-z0-9._-]+))?$/.test(cmd)) return true;
+  if (/^gh\s+auth\s+status$/.test(cmd)) return true;
+  if (/^git\s+status(?:\s+--short|\s+-s|\s+--porcelain)?$/.test(cmd)) return true;
+  if (/^git\s+branch\s+--show-current$/.test(cmd)) return true;
+  if (/^git\s+rev-parse(?:\s+--[a-z-]+|\s+HEAD|\s+origin\/[A-Za-z0-9._/-]+)+$/.test(cmd)) return true;
+  if (/^(?:pwd|whoami)$/.test(cmd)) return true;
+  if (/^which\s+[A-Za-z0-9._-]+$/.test(cmd)) return true;
+  return false;
+}
+
 export const DIRECT_CHILD_ENV_ALLOWLIST = Object.freeze([
   "PATH",
   "HOME",
@@ -614,6 +635,16 @@ export class CodexDirectDriver {
             const rawCmd = Array.isArray(msg.params?.command)
               ? msg.params.command.join(" ")
               : (msg.params?.command ?? msg.params?.parsedCmd ?? null);
+            if ((isV2CommandApproval || msg.method === "execCommandApproval") && isSafeReadOnlyCommand(rawCmd)) {
+              transport.send({
+                jsonrpc: "2.0",
+                id: msg.id,
+                result: isV2CommandApproval
+                  ? { decision: "accept" }
+                  : { approved: true, decision: "approve" }
+              });
+              return;
+            }
             const rawFilePath = msg.params?.filePath
               ?? msg.params?.grantRoot
               ?? (Array.isArray(msg.params?.changes) ? msg.params.changes[0]?.path : null)
