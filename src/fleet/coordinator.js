@@ -1460,9 +1460,17 @@ export function resolveSmartModelForTask({
     || explicitEffort === "max"
     || isComplexTaskPrompt(prompt, title);
 
-  const baseline = isComplexTier || prov === "claude"
+  const requestedBaseline = isComplexTier || prov === "claude"
     ? flagshipModel
     : (ROUTINE_PASEO_MODELS[prov] ?? flagshipModel);
+
+  // An old host can advertise only 5.5. Do not inject a newer model
+  // into its candidates just because it is now the install default.
+  const filteredAvailable = (Array.isArray(availableModels) ? availableModels : [])
+    .map((m) => (typeof m === "string" ? m.trim() : String(m?.id ?? "").trim()))
+    .filter((m) => m && !isNonCodingCandidateModel(m));
+  const baseline = filteredAvailable.length && !filteredAvailable.includes(requestedBaseline)
+    ? filteredAvailable[0] : requestedBaseline;
 
   const envDisabled = ["0", "false", "off", "no"].includes(String(process.env.OPENAGI_WORD_OF_MODEL ?? "").trim().toLowerCase());
   const wordOfModelEnabled = typeof preferences?.wordOfModelEnabled === "boolean"
@@ -1478,9 +1486,6 @@ export function resolveSmartModelForTask({
     return baseline;
   }
 
-  const filteredAvailable = availableModels
-    .map((m) => (typeof m === "string" ? m.trim() : String(m?.id ?? "").trim()))
-    .filter((m) => m && !isNonCodingCandidateModel(m));
   const candidates = [baseline, ...filteredAvailable.filter((m) => m.toLowerCase() !== baseline.toLowerCase())];
   if (candidates.length <= 1) return baseline;
 
@@ -1813,7 +1818,7 @@ export async function resolvePaseoAgentConfig(api, cwd, {
           title,
           effort,
           preferences: paseoRoutingPrefs,
-          availableModels: availableModelIds.length > 1 ? availableModelIds : null,
+          availableModels: availableModelIds,
           wordOfModelSnapshot,
           dataDir,
           store
@@ -3346,7 +3351,7 @@ export async function startNativeCodingSession(supervisor, {
         const liveProviderModels = proxyHealth?.checked
           ? (proxyHealth.providerModels?.[agentSettings.provider] ?? null)
           : null;
-        if (Array.isArray(liveProviderModels) && liveProviderModels.length > 1) {
+        if (Array.isArray(liveProviderModels) && liveProviderModels.length > 0) {
           const activeSnapshot = wordOfModelSnapshot ?? (wordOfModelDataDir ? getCachedWordOfModelSnapshot(wordOfModelDataDir) : null);
           const catalogProvider = agentSettings.provider === "codex" ? "openai" : agentSettings.provider === "claude" ? "anthropic" : null;
           const frontier = catalogProvider ? frontierCatalogModels(catalogProvider, liveProviderModels) : [];

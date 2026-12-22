@@ -23,6 +23,10 @@ test("installation and load balancer prefer Opus 5.6 and preserve 5.5", () => {
   const catalog = cliModelCatalog("claude-cli", { env: {} });
   assert.equal(catalog.defaultModel, opus);
   assert.ok(catalog.models.some(m => m.id === old));
+  const stale = resolveNativeAgentSettings({
+    prompt: "Review a landing page", preferences, availableModels: [old]
+  });
+  assert.equal(stale.model, old);
   for (const ids of [[old, opus], [old]]) {
     const pick = pickHealthyProviderAndModel({
       failedProvider: "codex", failedModel: astra, preferences,

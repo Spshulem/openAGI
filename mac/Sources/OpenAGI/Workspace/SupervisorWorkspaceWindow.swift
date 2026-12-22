@@ -2609,6 +2609,7 @@ struct SupervisorWorkspaceView: View {
             newSessionNote = FleetNote(text: res.message, isError: !res.ok)
             if res.ok {
               newSessionTitle = ""
+              newSessionModel = ""
               newSessionPrompt = ""
               showQuickNewAgentSheet = false
               if let tk = res.threadKey {
@@ -4944,6 +4945,7 @@ struct SupervisorWorkspaceView: View {
                 newSessionNote = FleetNote(text: res.message, isError: !res.ok)
                 if res.ok {
                   newSessionTitle = ""
+                  newSessionModel = ""
                   newSessionPrompt = ""
                   newSessionImages = []
                   showNewSessionCreator = false
