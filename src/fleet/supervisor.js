@@ -9669,7 +9669,7 @@ Command preview: ${card.command ?? "(not supplied)"}`,
       ? clampTailLines(redactSecrets(threadDetail.trim()), 16000)
       : null;
     const autoSplit = !inThreadOnly && proactive && !explicitDetail
-      ? splitMainAndThreadDetail(rawClamped, { autoSplitProactive: true, maxMainChars: 480 })
+      ? splitMainAndThreadDetail(rawClamped, { autoSplitProactive: false })
       : { mainText: rawClamped, detailText: null };
     let cleanContent = autoSplit.mainText || rawClamped;
     const resolvedDetailText = explicitDetail ?? autoSplit.detailText;
