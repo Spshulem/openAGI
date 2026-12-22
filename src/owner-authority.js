@@ -54,7 +54,7 @@ export function authorityRecord(principal) {
 const CLAUSE_START = String.raw`(?:^|[.;!?\n]\s*|,\s*|\b(?:and|then|so|ok|okay|yes|yeah|yep|hey)\s+)`;
 const CAN_WE_LEAD = String.raw`(?<!\b(?:not|don['’]?t|do\s+not|never|no|if|whether|why|what|when|where|how|who|which|or|than|ask(?:ing)?|wonder(?:ing)?)\s+)\b(?:can|could)\s+we\b`;
 const CAN_YOU_LEAD = String.raw`(?<!\b(?:why|what(?:\s+else)?|when|where|how(?:\s+(?:many|much))?|who|which(?:\s+(?:[\w-]+\s+){0,2}?(?:ones?|items?|sessions?|chats?|threads?|prs?|pull\s+requests?|cards?|tasks?|jobs?|bugs?|issues?|files?|repos?))?|if|whether|not|don['’]?t|do\s+not|never)\s+)\b(?:can|could|would|will)\s+you\b`;
-const LEAD = String.raw`(?:^|[.,;:!?\n]|\b(?:and|then|please|pls|now|also|just|ok|okay|sure|yes|yeah|yep|so|let['’]?s|lets|go ahead and|help me|(?:want|need|like|love) you to)\b|${CAN_YOU_LEAD}|${CAN_WE_LEAD}|${CLAUSE_START}(?:we|i) need (?:to|us to)\b(?![^.!?\n]*\?))\s*(?:(?:please|pls|just|now|also|go)\s+)*`;
+const LEAD = String.raw`(?:^|[.,;:!?\n]|\b(?:and|then|please|pls|now|also|just|ok|okay|sure|yes|yeah|yep|so|let['’]?s|lets|go ahead and|help me|(?:want|need|like|love) you to)\b|${CAN_YOU_LEAD}|${CAN_WE_LEAD}|${CLAUSE_START}(?:we|i) need (?:to|us to)\b(?![^.!?\n]*\?))\s*(?:(?:please|pls|just|now|also|go|like|kind\s+of|kinda|basically|actually|really)\s+)*`;
 
 const ARTICLES = String.raw`(?:(?:a|an|the|my|another|new|up)\s+)*`;
 const CODING_AGENT = String.raw`(?:codex|claude code|cursor|coding (?:agents?|sessions?|runs?|tasks?))`;
@@ -296,7 +296,8 @@ const SUPERVISOR_DIRECTIVE_RE = new RegExp(
   `${LEAD}(?:` + [
     String.raw`(?:ask|tell|have|get|make|let)\s+(?!(?:me|us|you|yourself|if|whether|what|how|why|when|where|which|who)\b)\S`,
     String.raw`(?:send|attach|forward|pass(?:\s+along)?|route|dispatch|ping|nudge|message|reply|respond|answer)\b(?!\s+(?:me|us)\b)`,
-    String.raw`(?:run|execute|diagnose|investigate|figure\s+out|co+rdinate|cordinate|sync|orchestrate|work\s+(?:on|through)|fix|repair|patch|build|implement|debug|refactor|rebase|ship|merge|admin[- ]?merge|deploy|start|create|spin\s+up|launch|kick\s+off|approve|keep\s+approving|allow|confirm|defer|dismiss|clear|clean\s+up|triage|archive|resolve|recheck|check\s+on|check\s+(?:in\s+with|with)|look\s+(?:into|at(?=\s*:))|give\s+me\s+(?:before\s+(?:and|\/)\s+after\s+)?screenshots?|take\s+(?:a\s+)?screenshots?|capture\s+(?:a\s+)?screenshots?|audit|skip|veto|retry|try\s+again|stop|mute|unmute|pause|unpause|snooze|remove|drop|close\s+(?:out|stale|finished|completed|those|these|them|it)|take\s+[\w\s-]{1,40}?\s+off|mark\s+[\w\s-]{1,40}?\s+(?:done|complete|finished)|change|update|set|switch|make\s+sure|follow\s+up|push\s+[\w\s-]{1,40}?\s+(?:through|forward)|finish|submit|resubmit|re-submit|save|remember|resume|verify|publish|release|unblock|handle|take\s+care\s+of)\b`,
+    String.raw`(?:run|execute|diagnose|investigate|figure\s+out|co+rdinate|cordinate|sync|orchestrate|work\s+(?:on|through)|fix|repair|patch|build|implement|debug|refactor|rebase|ship|merge|admin[- ]?merge|deploy|start|create|spin\s+up|launch|kick\s+off|approve|keep\s+approving|allow|confirm|defer|dismiss|clear|clean\s*up|deduplicate|dedupe|consolidate|prune|delete|sort|redirect|reorganize|attribute|triage|archive|resolve|recheck|check\s+on|check\s+(?:in\s+with|with)|look\s+(?:into|at(?=\s*:))|give\s+me\s+(?:before\s+(?:and|\/)\s+after\s+)?screenshots?|take\s+(?:a\s+)?screenshots?|capture\s+(?:a\s+)?screenshots?|audit|skip|veto|retry|try\s+again|stop|mute|unmute|pause|unpause|snooze|remove|drop|close\s+(?:out|stale|finished|completed|those|these|them|it)|take\s+[\w\s-]{1,40}?\s+off|mark\s+[\w\s-]{1,40}?\s+(?:done|complete|finished)|change|update|set|switch|make\s+sure|follow\s+up|push\s+[\w\s-]{1,40}?\s+(?:through|forward)|finish|submit|resubmit|re-submit|save|remember|resume|verify|publish|release|unblock|handle|take\s+care\s+of)\b`,
+    String.raw`(?:do|run|pull|make|build|put\s+together|generate|create|write)\s+(?:(?:like|kind\s+of|kinda)\s+)*(?:a|an|the)\s+(?:[\w-]+\s+){0,2}?(?:performance|seo|attribution|analytics|comparison|status|audit|review|check|report)\b`,
     String.raw`(?:do\s+(?:what|whatever|everything|all|as\s+much\s+as)\s+you\s+can)\b`,
     String.raw`(?:across\s+the\s+finish\s+line)\b`,
     String.raw`(?:i\s+thought\s+i\s+(?:told|asked)\s+you|i\s+already\s+(?:told|asked)\s+you|didn['’]?t\s+i\s+(?:tell|ask)\s+you|i['’]?m\s+still\s+waiting\s+(?:for|on)|still\s+waiting\s+(?:for|on)|we\s+can\s+(?:take|remove|drop|close|mark|skip|stop))\b`,
@@ -637,6 +638,19 @@ export function isReadOnlyDiagnosticSend(message) {
   return true;
 }
 
+const DECLARATIVE_OWNER_POLICY_DIRECTIVE_RE =
+  /\b(?:should\s+not|shouldn['’]?t|must\s+not|mustn['’]?t)\s+be\s+(?:on|in)\s+(?:our|the|my)\b|\b(?:i\s+)?only\s+want\b[^.!?\n]{0,80}\b(?:on|in|there|shown|kept|included|listed)\b|\b(?:we\s+)?(?:shouldn['’]?t|should\s+not)\s+have\s+any\s+(?:duplicate|duplicates)\b/i;
+
+function isDeclarativeOwnerPolicyDirective(intent) {
+  const unquoted = stripQuotedText(String(intent ?? "")).trim();
+  if (!unquoted) return false;
+  const cleaned = unquoted.replace(DELEGATION_RED_LINE_CARVEOUT_RE, " ");
+  if (DELEGATION_GLOBAL_VETO_RE.test(cleaned)) return false;
+  if (DIRECT_ANSWER_LEADING_REFUSAL_RE.test(unquoted)) return false;
+  if (DIRECT_ANSWER_PASSIVE_QUERY_RE.test(unquoted)) return false;
+  return DECLARATIVE_OWNER_POLICY_DIRECTIVE_RE.test(unquoted);
+}
+
 export function isSupervisorActionableDirective(intent, options = {}) {
   const value = String(intent ?? "").trim();
   if (!value) return false;
@@ -644,6 +658,7 @@ export function isSupervisorActionableDirective(intent, options = {}) {
   if (isConversationalAssentOrChoice(value, options.previousAssistantText)) return true;
   if (isDirectOwnerAnswerToQuestion(value, options.previousAssistantText)) return true;
   if (isOwnerBugOrDefectReport(value)) return true;
+  if (isDeclarativeOwnerPolicyDirective(value)) return true;
   if (FOLLOW_THROUGH_DIRECTIVE_RE.test(stripQuotedText(value))) return true;
   const prev = stripQuotedText(String(options.previousAssistantText ?? "")).trim();
   if (prev && SEND_VERIFICATION_QUERY_RE.test(value) && PRIOR_HANDOFF_CLAIM_RE.test(prev)) {

@@ -3828,7 +3828,7 @@ test("a card on a running thread raises one question; 'open thread' relays nothi
   assert.equal(first.dedupeKey, "card:conductor:s1:toolu_card:0");
   assert.deepEqual(first.options, ["open thread"]);
   assert.deepEqual(first.meta.labels, ["Chat-analysis worker (Recommended)", "Sales worker + inbox module", "Work-queue only"]);
-  assert.match(first.body, /Also open: Bob's day$/);
+  assert.match(first.body, /Also open: Bob's day: What should Bob's end-of-day message cover\? 1\. Did \+ doing next \(Recommended\) 2\. Only what he did 3\. Only what's next$/);
   // A label is not an answer the supervisor can give yet.
   assert.equal(await supervisor.answerQuestion(first.id, "Chat-analysis worker (Recommended)"), null);
   const opened = await supervisor.answerQuestion(first.id, "open thread");

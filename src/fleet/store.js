@@ -617,9 +617,34 @@ function isObject(value) {
 function questionMeta(meta) {
   if (!isObject(meta)) return null;
   const out = {};
-  for (const [key, value] of Object.entries(meta).slice(0, 12)) {
+  for (const [key, value] of Object.entries(meta).slice(0, 20)) {
+    if (key === "items") continue;
     if (typeof value === "string") out[key] = value.slice(0, 120);
     else if (Array.isArray(value)) out[key] = value.filter((item) => typeof item === "string").slice(0, 20).map((item) => item.slice(0, 200));
+  }
+  if (Array.isArray(meta.items)) {
+    const cleanItems = meta.items
+      .filter((item) => isObject(item))
+      .slice(0, 10)
+      .map((item) => ({
+        itemId: clampText(String(item.itemId ?? ""), 120),
+        question: clampText(redactSecrets(String(item.question ?? "")), 300),
+        options: Array.isArray(item.options)
+          ? item.options.filter((opt) => typeof opt === "string").slice(0, 12).map((opt) => clampText(redactSecrets(opt), 240))
+          : [],
+        multiSelect: item.multiSelect === true,
+        freeText: item.freeText !== false,
+        ...(isObject(item.source) ? {
+          source: {
+            ...(typeof item.source.app === "string" ? { app: clampText(item.source.app, 40) } : {}),
+            ...(typeof item.source.cardId === "string" ? { cardId: clampText(item.source.cardId, 120) } : {}),
+            ...(typeof item.source.itemId === "string" ? { itemId: clampText(item.source.itemId, 120) } : {}),
+            ...(typeof item.source.threadKey === "string" ? { threadKey: clampText(item.source.threadKey, 160) } : {})
+          }
+        } : {})
+      }))
+      .filter((item) => item.question);
+    if (cleanItems.length) out.items = cleanItems;
   }
   if (isObject(meta.plan) && REMEDIES.includes(meta.plan.remedy)) {
     out.plan = suggestionPlan({ remedy: meta.plan.remedy,
@@ -1295,7 +1320,7 @@ export class FleetStore {
       // A card item's body is its whole question and its choices.
       // Grouped delivery-failure summaries stay compact (220 chars max) so
       // long per-member error lists never bloat the stored summary prose.
-      body: clampText(redactSecrets(body), kind === "agent-card" ? this.limits.cardBodyMax : (kind === "deliver" ? Math.min(this.limits.bodyMax, 220) : this.limits.bodyMax)),
+      body: clampText(redactSecrets(body), kind === "agent-card" ? Math.max(this.limits.cardBodyMax, 1800) : (kind === "deliver" ? Math.min(this.limits.bodyMax, 220) : this.limits.bodyMax)),
       options: normalizeOptions(options, kind === "agent-card" ? 5 : OPTIONS_MAX),
       playbook: playbook ?? null,
       kind: kind ?? null,

@@ -1404,7 +1404,7 @@ test("a question card raises one owner question, labels in the body, only 'open 
   // Keyed by the oldest open item, never its place in the card.
   assert.equal(q.dedupeKey, "card:conductor:s1:toolu_card:0");
   assert.deepEqual(q.options, ["open thread"]);
-  assert.equal(q.body, "Where should the end-of-day count be built? 1. Chat-analysis worker (Recommended) 2. Sales worker + inbox module 3. Work-queue only Or your own answer. Also open: Bob's day");
+  assert.equal(q.body, "Where should the end-of-day count be built? 1. Chat-analysis worker (Recommended) 2. Sales worker + inbox module 3. Work-queue only Or your own answer. Also open: Bob's day: What should Bob's end-of-day message cover? 1. Did + doing next (Recommended) 2. Only what he did 3. Only what's next");
   assert.deepEqual(q.meta.labels, ["Chat-analysis worker (Recommended)", "Sales worker + inbox module", "Work-queue only"]);
   assert.deepEqual(q.meta.itemIds, ["toolu_card:0", "toolu_card:1"]);
   assert.equal(q.meta.freeText, "1");
