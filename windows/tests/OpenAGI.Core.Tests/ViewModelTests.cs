@@ -179,9 +179,11 @@ public class ViewModelTests
         var vm = new AgentChatViewModel(() => null);
         vm.ApplySettings(new SessionSettings("gpt-6.2-sol", null, [], [], "fp"));
         Assert.Equal("medium", vm.SelectedEffort);
-        Assert.Equal(3, vm.ModelOptions.Count);
+        Assert.Equal(ModelCatalog.Curated.Select(m => m.Id), vm.ModelOptions);
+        Assert.Contains("claude-opus-5-5", vm.ModelOptions);
+        Assert.Contains("claude-opus-5-6", vm.ModelOptions);
         Assert.True(vm.SettingsAvailable);
-        vm.SelectedModel = "claude-opus-5-5";
+        vm.SelectedModel = "claude-opus-5-6";
         Assert.True(vm.SettingsDirty);
     }
 }
