@@ -2726,7 +2726,8 @@ export class RemoteFleetSupervisor {
         if (typeof this.runtime?.hubProactiveGuard?.evaluate === 'function') {
           const isRewriteOnly = kind === 'follow_through_verification'
             || kind === 'handoff-watch-result'
-            || kind === 'handoff-watch-question-card';
+            || kind === 'handoff-watch-question-card'
+            || kind === 'agent_question_card';
           const verdict = await this.runtime.hubProactiveGuard.evaluate({
             text: notice.text,
             sourceText: rawContext,

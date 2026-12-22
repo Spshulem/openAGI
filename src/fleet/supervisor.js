@@ -2657,6 +2657,12 @@ export class FleetSupervisor {
   // into an app UI), and only in auto mode. Returns whether to hold it.
   async gateDecisionContext(question, { byKey, budgetLeft = 0, started = this.now() } = {}) {
     const ctx = this.decisionContextFor(question);
+    const isLiveInteractiveCard = question?.kind === "agent-card"
+      || question?.kind === "prompt"
+      || Boolean(question?.meta?.paseoPermissionId);
+    if (isLiveInteractiveCard) {
+      return { hold: false, sent: false, ctx };
+    }
     if (!ctx || ctx.askType !== "decision" || ctx.complete) return { hold: false, sent: false, ctx };
     // Confirmed operator/access/blocker walls should not be hidden from the
     // owner while waiting on context, but if they reference unexplained forms,
@@ -9538,6 +9544,7 @@ Command preview: ${card.command ?? "(not supplied)"}`,
       metadata?.kind === "follow_through_verification"
       || metadata?.kind === "handoff-watch-result"
       || metadata?.kind === "handoff-watch-question-card"
+      || metadata?.kind === "agent_question_card"
     );
     if (budgetPaused) {
       this.usage.model("proactive", { skipped: "budget" });
@@ -19357,6 +19364,43 @@ Command preview: ${card.command ?? "(not supplied)"}`,
       if (reopened) this.reopenOutreach(question);
       if (this.questionDirective(question)) continue;
       try { await this.notifier.notifyQuestion(this.questionForOwner(question)); } catch { /* notification is best-effort */ }
+      if (question.kind === "agent-card" && !isQuestionSnoozed(question, this.now())) {
+        try {
+          const askThread = question.threadKey ? (byKey?.get(question.threadKey) ?? this.knownThreads.get(question.threadKey) ?? null) : null;
+          const label = cleanSessionLabel(
+            askThread?.title || question.contextSnapshot?.threadTitle || question.title || "Session",
+            "Session",
+            64
+          );
+          const cardItems = Array.isArray(question.meta?.items) ? question.meta.items.filter((it) => it?.question) : [];
+          const heading = cardItems.length > 1
+            ? `**${label}** has ${cardItems.length} questions waiting on you:`
+            : `**${label}** needs your pick:`;
+          let detail = "";
+          if (cardItems.length > 0) {
+            detail = cardItems.map((it, idx) => {
+              const prefix = cardItems.length > 1 ? `${idx + 1}. **${it.question}**` : `**${it.question}**`;
+              const opts = Array.isArray(it.options) && it.options.length
+                ? it.options.map((opt, oi) => `   - ${oi + 1}) ${opt}`).join("\n")
+                : "";
+              return [prefix, opts].filter(Boolean).join("\n");
+            }).join("\n\n");
+          } else {
+            detail = String(question.body ?? "").trim();
+          }
+          const chatNotice = [heading, "", detail, "", "Reply with your choice here or tap it in Needs You."].join("\n");
+          await this.postSupervisorChatUpdate(chatNotice, {
+            dedupeKey: `agent-card:${question.id}`,
+            minGapMs: 0,
+            metadata: {
+              kind: "agent_question_card",
+              questionId: question.id,
+              threadKey: question.threadKey ?? null,
+              cardId: question.meta?.cardId ?? null
+            }
+          });
+        } catch { /* chat notice is best-effort and never breaks the tick */ }
+      }
     }
 
     // How long an idle-watcher scan takes to reach its sends: the watcher

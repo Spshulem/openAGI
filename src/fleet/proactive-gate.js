@@ -15,7 +15,8 @@ const FOLLOW_THROUGH_PREFIX_RE = /^\s*\*\*Post-send verification\b/i;
 export const REWRITE_ONLY_KINDS = new Set([
   "follow_through_verification",
   "handoff-watch-result",
-  "handoff-watch-question-card"
+  "handoff-watch-question-card",
+  "agent_question_card"
 ]);
 const CRITICAL_DECISION_KINDS = new Set(["ready", "merge", "risky", "prompt", "infra", "storage", "self-fix", "urgent-project"]);
 const HUB_DEDUPE_TTL_MS = 4 * 60 * 60_000;

@@ -663,13 +663,17 @@ function cardIntent(ctx, card) {
   const head = clampText(namedHeader || item.question, 50);
   const choices = item.options.map((label, i) => `${i + 1}. ${label}`).join("\n");
   const extra = item.multiSelect ? " Pick any." : "";
-  const others = items.filter((other) => other !== item).map((other) => {
-    const label = /^question\s+\d+$/i.test(String(other.header ?? "").trim())
-      ? (other.question || other.header)
-      : (other.header || other.question);
-    return clampText(label, 60);
+  const others = items.filter((other) => other !== item).slice(0, 3).map((other, idx) => {
+    const header = other.header && !/^question\s+\d+$/i.test(String(other.header).trim())
+      ? `${clampText(other.header, 40)}: `
+      : `Question ${idx + 2}: `;
+    const qText = clampText(other.question || other.header || "", 260);
+    const opts = Array.isArray(other.options) && other.options.length
+      ? `\n${other.options.map((opt, optIdx) => `${optIdx + 1}. ${opt}`).join("\n")}`
+      : "";
+    return `${header}${qText}${opts}`;
   });
-  const also = others.length ? `Also open: ${others.join(" | ")}` : "";
+  const also = others.length ? `Also open:\n${others.join("\n\n")}` : "";
   const body = [item.question, choices, item.freeText ? `Or your own answer.${extra}` : extra.trim(), also].filter(Boolean).join("\n");
   const key = `card:${thread.key}:${oldest.itemId}`;
   const count = items.length > 1 ? ` (${items.length} open)` : "";
@@ -685,7 +689,7 @@ function cardIntent(ctx, card) {
         : ["Dismiss", "open thread"])
     : ["open thread"];
   const question = {
-    ...clampQuestion({ title: `${ctx.facts.label}: ${head}${count}`, body: stripTags(redactSecrets(body)), options: inlineOptions, dedupeKey: key, kind: "agent-card" }, { ...limits, bodyMax: Math.max(limits.cardBodyMax ?? 900, 1200) }),
+    ...clampQuestion({ title: `${ctx.facts.label}: ${head}${count}`, body: stripTags(redactSecrets(body)), options: inlineOptions, dedupeKey: key, kind: "agent-card" }, { ...limits, bodyMax: Math.max(limits.cardBodyMax ?? 900, 1800) }),
     // The raw labels, for answering in the app later; never sent to an agent.
     meta: {
       app: card.app, cardId: String(card.cardId), itemId: String(item.itemId), itemIds: items.map((open) => String(open.itemId)),

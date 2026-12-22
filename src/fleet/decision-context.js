@@ -1483,6 +1483,9 @@ export function buildContextRequestMessage(ctx, { ownerName = null } = {}) {
 export function shouldHoldForContext(question, ctx, nowMs = Date.now()) {
   if (!ctx || ctx.askType !== "decision" || ctx.complete) return false;
   if (question?.outreachId || question?.pushedAt || ["asap", "high"].includes(question?.meta?.projectPriority)) return false;
+  if (question?.kind === "agent-card" || question?.kind === "prompt" || question?.meta?.paseoPermissionId) {
+    return false;
+  }
   // Direct owner walls (access/blocker/deploy walls) may trigger non-blocking
   // plain-English context enrichment, but must never be hidden from Needs You.
   const isDirectWall = question?.meta?.wall === "true"
