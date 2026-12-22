@@ -303,7 +303,7 @@ test("owner reviewer policy auto-unblocks pure non-author reviewer asks, never m
   }
 });
 
-test("buildSupervisorCard overrides stale merged branch PR with explicit title PR and marks adminMergeEligible", () => {
+test("buildSupervisorCard overrides stale merged branch PR with explicit title PR and requests live admin inspection", () => {
   assert.equal(
     extractExplicitQuestionPrRef({ title: "acme #10523: choose reviewer and release" }, "org/acme"),
     "org/acme#10523"
@@ -355,12 +355,13 @@ test("buildSupervisorCard overrides stale merged branch PR with explicit title P
   const card = buildSupervisorCard(question, { rowsByKey, prsByKey, prefs: adminPrefs });
   assert.equal(card.prRef, "org/acme#10523");
   assert.equal(card.prUrl, "https://github.com/org/acme/pull/10523");
-  assert.equal(card.adminMergeEligible, true);
+  assert.equal(card.adminMergeCandidate, true);
+  assert.equal(card.adminMergeEligible, false, "a snapshot is not a live preflight");
 
   // Disabled when admin merge policy is off.
   const manualPrefs = normalizePreferences({ allowAdminMergeOnOwnerApproval: false, mergePolicy: "manual_confirm" });
   const manualCard = buildSupervisorCard(question, { rowsByKey, prsByKey, prefs: manualPrefs });
-  assert.equal(manualCard.adminMergeEligible, false);
+  assert.equal(manualCard.adminMergeCandidate, false);
 
   // Disabled when CI is failing.
   const failingPr = { ...livePr10523, ci: { state: "FAILURE", failing: ["test"], pending: [] } };

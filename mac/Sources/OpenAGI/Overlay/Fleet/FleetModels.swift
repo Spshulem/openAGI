@@ -795,8 +795,11 @@ struct FleetCardBrief: Decodable, Equatable {
   let prRef: String?
   let prUrl: String?
   let ciState: String?
-  /// True when the hub confirmed this card is an open, non-draft, non-failing PR
-  /// eligible for safe owner Admin Merge (waiving required approving review only).
+  /// Snapshot flags only request inspection. Never display a waiver from them.
+  var mergeCandidate = false
+  var mergeState: String? = nil
+  var adminMergeCandidate = false
+  var headSha: String? = nil
   var adminMergeEligible: Bool = false
   /// Goal / Status / Decision / Recommendation (src/fleet/decision-view.js).
   /// Nil from a hub before it: the card keeps the older brief rendering.
@@ -836,7 +839,7 @@ struct FleetCardBrief: Decodable, Equatable {
   }
 
   enum CodingKeys: String, CodingKey {
-    case id, questionId, needsYou, kind, headline, summary, brief, recommendation, prRef, prUrl, ciState, adminMergeEligible
+    case id, questionId, needsYou, kind, headline, summary, brief, recommendation, prRef, prUrl, ciState, adminMergeEligible, mergeCandidate, adminMergeCandidate, mergeState, headSha
     case decisionView, primaryAction, secondaryAction, extraActions, suggestedReplies
     case questionItems, questionItemsSummary, mergeAttempt, originalMessage, originalMessageTruncated
   }
@@ -909,6 +912,10 @@ struct FleetCardBrief: Decodable, Equatable {
     prRef = try? c.decodeIfPresent(String.self, forKey: .prRef)
     prUrl = try? c.decodeIfPresent(String.self, forKey: .prUrl)
     ciState = try? c.decodeIfPresent(String.self, forKey: .ciState)
+    headSha = try? c.decodeIfPresent(String.self, forKey: .headSha)
+    mergeState = try? c.decodeIfPresent(String.self, forKey: .mergeState)
+    adminMergeCandidate = (try? c.decodeIfPresent(Bool.self, forKey: .adminMergeCandidate)) ?? false
+    mergeCandidate = (try? c.decodeIfPresent(Bool.self, forKey: .mergeCandidate)) ?? false
     adminMergeEligible = (try? c.decodeIfPresent(Bool.self, forKey: .adminMergeEligible)) ?? false
     decisionView = try? c.decodeIfPresent(FleetDecisionView.self, forKey: .decisionView)
     primaryAction = try? c.decodeIfPresent(FleetCardAction.self, forKey: .primaryAction)
@@ -949,7 +956,20 @@ struct FleetAdminMergeConsent: Codable, Equatable {
   }
 }
 
+struct FleetOrdinaryMergeTarget: Decodable, Equatable {
+  let prRef: String
+  let headSha: String
+  let baseRef: String
+
+  var expected: [String: Any] {
+    ["ordinaryOnly": true, "prRef": prRef, "headSha": headSha, "baseRef": baseRef]
+  }
+}
+
 struct FleetAdminMergeOutcome: Decodable, Equatable {
+  var ordinary: FleetOrdinaryMergeTarget? = nil
+  var adminMergeEligible: Bool? = nil
+  var headSha: String? = nil
   let ok: Bool
   let status: String?
   let prRef: String?
@@ -958,6 +978,15 @@ struct FleetAdminMergeOutcome: Decodable, Equatable {
   var reason: String? = nil
   /// True when this click joined a merge of the same PR already running.
   var joined: Bool? = nil
+
+  /// Ignore results for a different card, or from a server that returned
+  /// an old consent-bearing preview instead of a read-only inspection.
+  func matchesInspection(pr: String?, head: String?) -> Bool {
+    guard let pr, prRef == pr, consent == nil else { return false }
+    if let ordinary, ordinary.prRef != pr || status != "ordinary_ready" { return false }
+    guard let head, !head.isEmpty, let observed = ordinary?.headSha ?? headSha else { return true }
+    return observed.lowercased().hasPrefix(head.lowercased())
+  }
 }
 
 /// One PR's Merge / Admin Merge as the hub tracks it across every card that

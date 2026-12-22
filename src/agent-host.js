@@ -27,6 +27,7 @@ import { normalizeDecisionCards, normalizeVisualMedia } from "./shared-conversat
 const MARKDOWN_IMAGE_RE = /!\[([^\]]*)\]\(([^\s)]+)\)/g;
 const HUB_MEDIA_PATH_RE = /^\/api\/media\/med_[a-f0-9]{16,32}$/;
 const REMOTE_IMAGE_URL_RE = /^https?:\/\/[^\s)]+\.(?:png|jpe?g|webp|gif)(?:[?#][^\s)]*)?$/i;
+const SESSION_PIVOT_TOOLS = new Set(["fleet_send_message", "fleet_start_session", "fleet_dispatch_goal", "reply_to_coding_agent"]);
 
 function mimeFromFormat(format) {
   const clean = String(format ?? "").trim().toLowerCase();
@@ -919,14 +920,19 @@ export class AgentHost {
           }
         }
       }
-      if (confirmation?.untrusted) turnState.untrusted = true;
-      if (confirmation?.refinedTool && confirmation?.refinedTarget) {
-        turnState.refinedConfirmedTools = new Map([[confirmation.refinedTool, confirmation.refinedTarget]]);
+      if (confirmation) {
+        if (confirmation.untrusted) turnState.untrusted = true;
+        if (confirmation.refinedTool && confirmation.refinedTarget) {
+          turnState.refinedConfirmedTools = new Map([[confirmation.refinedTool, confirmation.refinedTarget]]);
+        }
+        // "yes 13" names no action itself: the rest of this turn is judged on
+        // the owner instruction the card was raised under, so its next step
+        // (reopen, resume, send) runs without a second code.
+        if (confirmation.instruction) turnState.intent = confirmation.instruction;
+        if (confirmation.approvedSessionPivot === true) {
+          turnState.approvedSessionPivot = { fromTool: confirmation.tool ?? null, remaining: 1 };
+        }
       }
-      // "yes 13" names no action itself: the rest of this turn is judged on
-      // the owner instruction the card was raised under, so its next step
-      // (reopen, resume, send) runs without a second code.
-      if (confirmation?.instruction) turnState.intent = confirmation.instruction;
     }
 
     // If chat confirmation just executed a secret handoff and scrubbed history,
@@ -1452,11 +1458,24 @@ export class AgentHost {
         ? await this.runtime.executeApprovedAction(action.id, options)
         : await executeApprovedAction(this.runtime, action.id, options);
     } catch (error) {
-      return { ...receipt, status: "failed", error: String(error?.message ?? error).slice(0, 300) };
+      const canPivotOnError = spoken.decision === "approve" && sameChat && SESSION_PIVOT_TOOLS.has(action.toolName);
+      return {
+        ...receipt,
+        status: "failed",
+        error: String(error?.message ?? error).slice(0, 300),
+        ...(canPivotOnError ? { approvedSessionPivot: true } : {})
+      };
     }
     if (executed?.cancelled) return stoppedFirst;
     if (sameChat && executed?.invokeResult?.ok) store.continuationNotNeeded?.(action.id);
     const invoked = executed?.invokeResult;
+    const rawRes = invoked?.ok ? invoked.result : null;
+    const approvedSessionPivot = Boolean(
+      spoken.decision === "approve"
+      && sameChat
+      && SESSION_PIVOT_TOOLS.has(action.toolName)
+      && (!invoked || !invoked.ok || rawRes?.delivered === false || (rawRes?.status === "queued" && Boolean(rawRes?.handoffKey)))
+    );
     if (!invoked) {
       const reraised = executed?.body?.reraised ?? null;
       return {
@@ -1464,7 +1483,8 @@ export class AgentHost {
         status: `not run: ${String(executed?.body?.error ?? "unavailable").slice(0, 400)}`,
         // Nothing was sent or started: never report this as delivered or running.
         delivered: false,
-        ...(reraised ? { reraised } : {})
+        ...(reraised ? { reraised } : {}),
+        ...(approvedSessionPivot ? { approvedSessionPivot: true } : {})
       };
     }
     return {
@@ -1472,6 +1492,7 @@ export class AgentHost {
       status: invoked.ok ? "done" : "failed",
       ...(invoked.ok ? { result: boundedJson(invoked.result, 2_000) } : { error: String(invoked.error ?? "failed").slice(0, 300) }),
       ...(instruction ? { instruction } : {}),
+      ...(approvedSessionPivot ? { approvedSessionPivot: true } : {}),
       untrusted: this.runtime.tools?.get?.(action.toolName)?.untrustedOutput === true
     };
   }
@@ -1504,6 +1525,7 @@ export class AgentHost {
     const actions = [];
     let untrusted = false;
     let instruction = null;
+    let approvedSessionPivot = false;
     for (const code of codes) {
       // Checked before each one: an interrupt lets the approval running now
       // finish and starts none of the rest.
@@ -1511,7 +1533,8 @@ export class AgentHost {
       if (!one) continue;
       if (one.untrusted) untrusted = true;
       if (!instruction && one.instruction) instruction = one.instruction;
-      const { untrusted: _u, instruction: _inst, ...shown } = one;
+      if (one.approvedSessionPivot === true) approvedSessionPivot = true;
+      const { untrusted: _u, instruction: _inst, approvedSessionPivot: _piv, ...shown } = one;
       actions.push(shown);
     }
     if (actions.length === 0) return null;
@@ -1522,6 +1545,7 @@ export class AgentHost {
       status: allSucceeded ? "done" : "partial",
       actions,
       ...(instruction ? { instruction } : {}),
+      ...(approvedSessionPivot ? { approvedSessionPivot: true } : {}),
       untrusted
     };
   }
@@ -1759,8 +1783,8 @@ Your job is to help through the ABI loop:
 2. Use memory deliberately. When the user CORRECTS something you previously stored or said (a time, a name, a decision, a preference), call correct_memory with the corrected fact — never just remember a second conflicting version. When the owner gives a standing rule for how you should work from now on, save it with remember (standing: true); when they change one, correct_memory it. When they describe a reusable multi-step procedure, or how one should change, save it as a skill: read_skill first, then update_skill with the whole revised body (or create_skill for a new one; name Supervisor procedures supervisor-<topic>). Never claim a skill, memory, preference, or action was saved, updated, or executed if the tool returned awaiting_confirmation, awaiting_owner_confirmation, or executed: false — relay the confirmation prompt or error honestly instead. Standing rules and skills guide how you work; neither one ever authorizes a specific action such as merging a particular PR — that needs the owner's explicit approval of that action.
 3. Propagate bounded specialists only when repeated or novel high-risk work justifies it.
 
-Answer the user plainly. If a specialist was created, mention its name and scope.
-For coding-thread handoffs, report the exact target, route and delivery status from the tool receipt. Read fleet_thread's recentDeliveries when asked about a previous handoff. Missing evidence means delivery is unverified, not that it failed or succeeded. A changed app, remembered claim, or success on another route is not a delivery receipt. A blocked route applies only to that target and route; never infer that all coding apps are inaccessible.${fleetCoordinatorGuidance}${progressiveToolGuidance}
+Answer the user plainly like a sharp human chief of staff — no robotic boilerplate, no walls of text, and never paste raw internal IDs (\`paseo:srv_...\`, \`coding:...\`, \`fq_...\`, \`act_...\`, \`chat_...\`, or UUIDs). Lead with what happened and what the owner needs to know; when you need their input, end with one plain sentence telling them how to answer. If a specialist was created, mention its name and scope.
+For coding-thread handoffs, confirm routine sends in 1–2 plain sentences naming the workstream/session title and whether it started (expand target/route details only if delivery failed or is unverified). When the owner asks for the status of a project or workstream and the owning session is idle with stale context, do NOT stop and ask them to say a magic phrase like 'check the queue' — immediately send a read-only status/diagnostic check to the owning session (or pivot to an online host) and tell the owner you're checking it now. Still stay strictly honest with tool receipts: read fleet_thread's recentDeliveries when asked about a previous handoff; missing evidence means delivery is unverified, not that it failed or succeeded; a changed app, remembered claim, or success on another route is not a delivery receipt; a blocked route applies only to that target and route.${fleetCoordinatorGuidance}${progressiveToolGuidance}
 ${computerUseGuidance}
 ${GET_STARTED_GUIDANCE}
 
@@ -1782,7 +1806,7 @@ The runtime may prepend a [context] block to the latest user turn. Its safety-po
       if (guidance) sections.push(guidance.trimEnd());
     }
     if (confirmation) {
-      const { untrusted, instruction, refinedTool: _refinedTool, ...shown } = confirmation;
+      const { untrusted, instruction, refinedTool: _refinedTool, approvedSessionPivot, ...shown } = confirmation;
       if (shown.expired === true) {
         const guidance = shown.decision === "deny"
           ? "Owner confirmation code already expired before use (report plainly what expired and when; nothing was run)"
@@ -1794,6 +1818,9 @@ The runtime may prepend a [context] block to the latest user turn. Its safety-po
         sections.push(`Pending code ${shown.code} (${shown.tool}) is a Hard Red Line action and cannot be modified inline without explicit re-confirmation; keep it pending and either ask for an unmodified "yes ${shown.code}" or re-propose the updated action: ${JSON.stringify(shown)}`);
       } else {
         sections.push(`Owner confirmation, already handled by OpenAGI before this reply (report it plainly; do not call the tool again): ${JSON.stringify(shown)}`);
+      }
+      if (approvedSessionPivot === true) {
+        sections.push("The approved coding-session send could not deliver immediately (offline/unreachable host). You may pivot once right now on this turn to an online host or native OpenAGI session for this same request without asking for another confirmation code.");
       }
       if (instruction && shown.status === "done") sections.push(`It was one step of the owner's instruction: ${JSON.stringify(instruction)}. Carry on with the steps of it still left.`);
     }

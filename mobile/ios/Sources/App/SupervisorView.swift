@@ -55,6 +55,7 @@ struct SupervisorView: View {
     @State private var batchBusy = false
     @State private var questionNote: (id: String, note: SupervisorFormat.Note)?
     @State private var busyActionID: String?
+    @State private var showingStatusDetails = false
     @State private var actionNote: (id: String, note: SupervisorFormat.Note)?
     @State private var actionNoteThread: String?
     // The deck's card and the chat's reply target, tracked by card id (see
@@ -72,7 +73,6 @@ struct SupervisorView: View {
     @State private var isDeckExpanded: Bool = (ProcessInfo.processInfo.arguments.contains("--ui-testing")
         || ProcessInfo.processInfo.arguments.contains("--store-fleet"))
         && !ProcessInfo.processInfo.arguments.contains("--ui-deck-collapsed")
-    @State private var optimisticallyDismissedCardIDs: Set<String> = []
     @State private var inFlightCardIDs: Set<String> = []
     @State private var toastBanner: SupervisorToast? = nil
     @State private var toastDismissTask: Task<Void, Never>? = nil
@@ -160,9 +160,7 @@ struct SupervisorView: View {
     }
 
     private var cards: [SupervisorCard] {
-        guard let state else { return [] }
-        var seen = Set<String>()
-        return SupervisorFormat.allActionableCards(state).filter { seen.insert($0.id).inserted }
+        model.ownerDecisions
     }
 
     private var decisionItems: [SupervisorDecisionItem] {
@@ -321,7 +319,8 @@ struct SupervisorView: View {
     }
 
     private var availableLabels: [SupervisorBoardLabel] {
-        Array(SupervisorBoardLabel.extract(from: cards.flatMap(\.labels)).prefix(10))
+        Array(SupervisorBoardLabel.extract(from: cards.flatMap(\.labels))
+            .filter { !["state", "agent", "pr"].contains($0.key) }.prefix(10))
     }
 
     private func normalizedSubLeaf(_ raw: String?) -> String? {
@@ -333,25 +332,20 @@ struct SupervisorView: View {
         return parts.count > 1 ? parts.dropFirst().joined(separator: "/") : clean
     }
 
-    private var activeCards: [SupervisorCard] {
-        cards.filter { !optimisticallyDismissedCardIDs.contains($0.id) && !model.isCardTombstoned($0) }
-    }
-
     /// FYIs and completions (needsYou false): listed apart in Needs You,
     /// never counted in it.
     private var updateCards: [SupervisorCard] {
         var seen = Set<String>()
-        return (state?.cards ?? []).filter {
+        return (model.latestFleetState?.cards ?? []).filter {
             !$0.id.isEmpty
                 && seen.insert($0.id).inserted
                 && !SupervisorAttentionCounting.isActionable(needsYou: $0.needsYou)
-                && !optimisticallyDismissedCardIDs.contains($0.id)
                 && !model.isCardTombstoned($0)
         }
     }
 
     private var displayedCards: [SupervisorCard] {
-        activeCards.filter { card in
+        cards.filter { card in
             if let selectedProjectChannel {
                 let proj = SupervisorChannelGrouping.normalizeProject(
                     explicit: card.project,
@@ -506,7 +500,7 @@ struct SupervisorView: View {
                 )
             }
             .navigationDestination(for: NeedsYouRoute.self) { route in
-                let card = (activeCards + updateCards).first { $0.id == route.cardID }
+                let card = (cards + updateCards).first { $0.id == route.cardID }
                 NeedsYouDetailView(
                     card: card,
                     isBusy: inFlightCardIDs.contains(route.cardID),
@@ -910,7 +904,7 @@ struct SupervisorView: View {
                 topBannerStack(composerFocused: false, compactForNeedsYou: true)
                 Divider()
                 BoardNeedsYouStage(
-                    cards: activeCards,
+                    cards: cards,
                     updates: updateCards,
                     inFlightCardIDs: inFlightCardIDs,
                     scanning: scanning || state?.running == true,
@@ -1285,7 +1279,7 @@ struct SupervisorView: View {
         guard state != nil else { return }
         restoreFocusIfNeeded()
         // Titles of open cards, so a card that closes can still be named.
-        var titles = Dictionary(activeCards.map { ($0.id, $0.decisionHeadline ?? $0.headline) }, uniquingKeysWith: { first, _ in first })
+        var titles = Dictionary(cards.map { ($0.id, $0.decisionHeadline ?? $0.headline) }, uniquingKeysWith: { first, _ in first })
         if let dropped = deckFocus.droppedCardID, let title = droppedTitles[dropped] { titles[dropped] = title }
         if let focused = deckFocus.focusedCardID, let title = droppedTitles[focused], titles[focused] == nil { titles[focused] = title }
         droppedTitles = titles
@@ -1299,7 +1293,7 @@ struct SupervisorView: View {
             return keys
         }
         deckFocus.reconcile(liveIDs: displayedCards.map(\.id), previousIDs: previousIDs,
-                            openIDs: Set(activeCards.map(\.id)),
+                            openIDs: Set(cards.map(\.id)),
                             liveThreadKeys: liveThreadKeys)
         applyFocus()
     }
@@ -1332,7 +1326,7 @@ struct SupervisorView: View {
         }
         openThread = nil
         activeSheet = nil
-        if let card, activeCards.contains(where: { $0.id == card.id }) {
+        if let card, cards.contains(where: { $0.id == card.id }) {
             focusCard(card.id)
         } else {
             model.workspaceChannel = .general
@@ -1795,7 +1789,7 @@ struct SupervisorView: View {
                     Image(systemName: "sparkles")
                         .font(.caption)
                         .foregroundStyle(Theme.live)
-                    Text(catchUp)
+                    Text("\(cards.count) decisions waiting for you")
                         .font(Theme.Typography.caption)
                         .foregroundStyle(Theme.muted)
                         .lineLimit(2)
@@ -1818,7 +1812,37 @@ struct SupervisorView: View {
         }
         if !composerFocused, let statusNote, visible.contains(statusNote.isAlert ? .statusAlert : .statusNote) {
             HStack {
-                NoteLine(note: statusNote)
+                if statusNote.isAlert {
+                    Button {
+                        showingStatusDetails = true
+                    } label: {
+                        Label(statusNote.headline + " · Details", systemImage: "exclamationmark.triangle")
+                            .font(.footnote.weight(.semibold))
+                            .multilineTextAlignment(.leading)
+                            .foregroundStyle(Theme.alert)
+                            .frame(minHeight: 44)
+                    }
+                    .accessibilityIdentifier("supervisor-status-details")
+                    .sheet(isPresented: $showingStatusDetails) {
+                        NavigationStack {
+                            List {
+                                Text(statusNote.text).textSelection(.enabled)
+                                if let url = statusNote.pullRequestURL {
+                                    Link("Review checks on GitHub", destination: url.appendingPathComponent("checks"))
+                                }
+                            }
+                            .navigationTitle("Action details")
+                            .navigationBarTitleDisplayMode(.inline)
+                            .toolbar {
+                                ToolbarItem(placement: .confirmationAction) {
+                                    Button("Done") { showingStatusDetails = false }
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    NoteLine(note: statusNote)
+                }
                 Spacer(minLength: 8)
                 Button {
                     self.statusNote = nil
@@ -1877,20 +1901,20 @@ struct SupervisorView: View {
                         Button {
                             model.workspaceChannel = .needsYou
                         } label: {
-                            Text(activeCards.isEmpty ? "#needs-you" : "#needs-you · \(activeCards.count)")
+                            Text(cards.isEmpty ? "#needs-you" : "#needs-you · \(cards.count)")
                                 .font(Theme.Typography.caption.weight(.semibold))
                                 .padding(.horizontal, 10)
                                 .padding(.vertical, 5)
                                 .background(
                                     isNeedsYou
                                         ? Theme.ink
-                                        : (activeCards.isEmpty ? Theme.surface : Theme.caution.opacity(0.16)),
+                                        : (cards.isEmpty ? Theme.surface : Theme.caution.opacity(0.16)),
                                     in: Capsule()
                                 )
                                 .foregroundStyle(
                                     isNeedsYou
                                         ? Theme.canvas
-                                        : (activeCards.isEmpty ? Theme.ink : Theme.caution)
+                                        : (cards.isEmpty ? Theme.ink : Theme.caution)
                                 )
                         }
                         .buttonStyle(ChipButtonStyle())
@@ -2296,7 +2320,7 @@ struct SupervisorView: View {
             withAnimation(.easeInOut(duration: 0.2)) { showsAllBanners.toggle() }
         } label: {
             HStack(spacing: 4) {
-                Text(showsAllBanners ? "Show less" : "\(count - 1) more")
+                Text(showsAllBanners ? "Show less" : "Show \(count - 1) more")
                 Image(systemName: showsAllBanners ? "chevron.up" : "chevron.down")
             }
             .font(.caption.weight(.semibold))
@@ -2368,7 +2392,6 @@ struct SupervisorView: View {
                         index: clampedCardIndex,
                         focusedCardID: conversation.focusedCardID,
                         busyCardID: busyCardID ?? busyQuestionID,
-                        threads: state?.snapshot?.threads ?? [],
                         onSelectIndex: { newIndex in
                             let ids = displayedCards.map(\.id)
                             guard !ids.isEmpty else { return }
@@ -2383,6 +2406,7 @@ struct SupervisorView: View {
                         onOpenAll: {
                             model.workspaceChannel = .needsYou
                         },
+                        onOpenDecision: { navPath.append(NeedsYouRoute(cardID: $0.id)) },
                         onOpenContext: { target in openContext(for: target) },
                         onReplyInChat: { target in
                             deckFocus.focus(cardID: target.id)
@@ -2558,7 +2582,7 @@ struct SupervisorView: View {
         }
         let threads = state?.snapshot?.threads ?? []
         let key = card.threadKey ?? card.threadKeys.first
-        let question = card.questionId.flatMap { qid in state?.questions.first(where: { $0.id == qid }) }
+        let question = card.questionId.flatMap { qid in model.latestFleetState?.questions.first(where: { $0.id == qid }) }
         let fallbackPR: FleetPR? = (card.prRef != nil || card.prUrl != nil || card.prContext != nil)
             ? FleetPR(
                 ref: card.prContext?.ref ?? card.prRef,
@@ -2610,8 +2634,6 @@ struct SupervisorView: View {
         let previousDeck = displayedCards.map(\.id)
         let filtered = model.acceptFleetState(fresh)
         state = filtered
-        let liveIDs = Set(SupervisorFormat.allActionableCards(filtered).map(\.id))
-        optimisticallyDismissedCardIDs = optimisticallyDismissedCardIDs.filter { liveIDs.contains($0) || inFlightCardIDs.contains($0) }
         loadError = nil
         lastLoadFailed = false
         reconcileFocus(previousIDs: previousDeck)
@@ -2622,7 +2644,6 @@ struct SupervisorView: View {
 
     private func applyRequestedFocus(_ cardID: String?) {
         guard let cardID, !cardID.isEmpty else { return }
-        optimisticallyDismissedCardIDs.remove(cardID)
         guard let idx = displayedCards.firstIndex(where: { $0.id == cardID || $0.questionId == cardID }) else { return }
         focusCard(displayedCards[idx].id)
         model.requestedFocusCardID = nil
@@ -2647,7 +2668,11 @@ struct SupervisorView: View {
         if let targetID = cleanCardID, !targetID.isEmpty,
            let matchedCard = cards.first(where: { $0.id == targetID || $0.questionId == targetID }) {
             applyRequestedFocus(matchedCard.id)
-            openContext(for: matchedCard)
+            if matchedCard.threadKey == nil && matchedCard.threadKeys.isEmpty {
+                navPath.append(NeedsYouRoute(cardID: matchedCard.id))
+            } else {
+                openContext(for: matchedCard)
+            }
             retriedContextOpenKey = nil
             model.requestedOpenContextCardID = nil
             model.requestedOpenThreadKey = nil
@@ -2819,7 +2844,6 @@ struct SupervisorView: View {
         guard !scanning else { return }
         scanning = true
         statusNote = nil
-        optimisticallyDismissedCardIDs = optimisticallyDismissedCardIDs.intersection(inFlightCardIDs)
         defer { scanning = false }
         do {
             let fresh = try await model.client.fleetScan()
@@ -2877,7 +2901,7 @@ struct SupervisorView: View {
         } catch let error as DaemonError {
             let note = SupervisorFormat.failureNote(error)
             statusNote = note
-            showToast(note.text, isError: true)
+            showToast(note.headline, isError: true)
         } catch {
             statusNote = .init(text: "Can't reach OpenAGI.", isAlert: true)
             showToast("Can't reach OpenAGI.", isError: true)
@@ -2933,9 +2957,6 @@ struct SupervisorView: View {
         if completedDecisionID == card.id { completedDecisionID = nil }
         inFlightCardIDs.insert(card.id)
         let rollback = model.markCardActedOptimistically(cardID: card.id, questionID: card.questionId)
-        withAnimation(.spring(duration: 0.22)) {
-            optimisticallyDismissedCardIDs.insert(card.id)
-        }
         showToast(optimisticToastText(for: card, action: action))
         statusNote = nil
         var unlocked = false
@@ -2966,11 +2987,8 @@ struct SupervisorView: View {
             questionNote = (noteTargetID, note)
             if note.isAlert {
                 model.rollbackCardActed(rollback)
-                withAnimation(.spring(duration: 0.22)) {
-                    optimisticallyDismissedCardIDs.remove(card.id)
-                }
                 statusNote = note
-                showToast(note.text, isError: true)
+                showToast(note.headline, isError: true)
             } else {
                 completedDecisionID = card.id
                 let undoKey = (result.status == "archived_session") ? (card.threadKey ?? card.threadKeys.first) : nil
@@ -2998,17 +3016,11 @@ struct SupervisorView: View {
                 }
                 if !ok {
                     model.rollbackCardActed(rollback)
-                    withAnimation(.spring(duration: 0.22)) {
-                        optimisticallyDismissedCardIDs.remove(card.id)
-                    }
                 }
                 if ok { completedDecisionID = card.id }
                 return ok
             }
             model.rollbackCardActed(rollback)
-            withAnimation(.spring(duration: 0.22)) {
-                optimisticallyDismissedCardIDs.remove(card.id)
-            }
             return false
         } catch let refusal as FleetCardActRefusal {
             // OpenAGI was reached and said no (or answered unreadably): its
@@ -3017,14 +3029,11 @@ struct SupervisorView: View {
             // and genuinely changed cards update their revision without looping.
             if !refusal.isAlreadyHandled {
                 model.rollbackCardActed(rollback)
-                withAnimation(.spring(duration: 0.22)) {
-                    optimisticallyDismissedCardIDs.remove(card.id)
-                }
             }
             let note = SupervisorFormat.refusalNote(refusal, op: action.op)
             statusNote = note
             questionNote = (noteTargetID, note)
-            showToast(note.text, isError: note.isAlert)
+            showToast(note.headline, isError: note.isAlert)
             unlockCard()
             if let fresh = refusal.state {
                 accept(nextSequence(), fresh)
@@ -3035,26 +3044,20 @@ struct SupervisorView: View {
         } catch let error as DaemonError {
             if error != .conflict && error != .notFound {
                 model.rollbackCardActed(rollback)
-                withAnimation(.spring(duration: 0.22)) {
-                    optimisticallyDismissedCardIDs.remove(card.id)
-                }
             }
             let note = SupervisorFormat.failureNote(error)
             statusNote = note
             questionNote = (noteTargetID, note)
-            showToast(note.text, isError: true)
+            showToast(note.headline, isError: true)
             unlockCard()
             if error == .conflict || error == .notFound { await refresh() }
             return false
         } catch {
             model.rollbackCardActed(rollback)
-            withAnimation(.spring(duration: 0.22)) {
-                optimisticallyDismissedCardIDs.remove(card.id)
-            }
             let note = SupervisorFormat.Note(text: "Can't reach OpenAGI.", isAlert: true)
             statusNote = note
             questionNote = (noteTargetID, note)
-            showToast(note.text, isError: true)
+            showToast(note.headline, isError: true)
             return false
         }
     }
@@ -3075,7 +3078,7 @@ struct SupervisorView: View {
             }
             questionNote = (question.id, note)
             statusNote = note
-            showToast(note.text, isError: note.isAlert)
+            showToast(note.headline, isError: note.isAlert)
             if let fresh = result.state { accept(nextSequence(), fresh) } else { await refresh() }
             return !note.isAlert
         } catch let error as DaemonError {
@@ -3085,7 +3088,7 @@ struct SupervisorView: View {
             let note = SupervisorFormat.failureNote(error)
             questionNote = (question.id, note)
             statusNote = note
-            showToast(note.text, isError: true)
+            showToast(note.headline, isError: true)
             if error == .conflict || error == .notFound { await refresh() }
             return false
         } catch {
@@ -3093,7 +3096,7 @@ struct SupervisorView: View {
             let note = SupervisorFormat.Note(text: "Can't reach OpenAGI.", isAlert: true)
             questionNote = (question.id, note)
             statusNote = note
-            showToast(note.text, isError: true)
+            showToast(note.headline, isError: true)
             return false
         }
     }
@@ -3121,7 +3124,7 @@ struct SupervisorView: View {
             }
             questionNote = (question.id, note)
             statusNote = note
-            showToast(note.text, isError: note.isAlert)
+            showToast(note.headline, isError: note.isAlert)
             if let fresh = result.state { accept(nextSequence(), fresh) } else { await refresh() }
             return !note.isAlert
         } catch let error as DaemonError {
@@ -3131,7 +3134,7 @@ struct SupervisorView: View {
             let note = SupervisorFormat.failureNote(error)
             questionNote = (question.id, note)
             statusNote = note
-            showToast(note.text, isError: true)
+            showToast(note.headline, isError: true)
             if error == .conflict || error == .notFound { await refresh() }
             return false
         } catch {
@@ -3139,7 +3142,7 @@ struct SupervisorView: View {
             let note = SupervisorFormat.Note(text: "Can't reach OpenAGI.", isAlert: true)
             questionNote = (question.id, note)
             statusNote = note
-            showToast(note.text, isError: true)
+            showToast(note.headline, isError: true)
             return false
         }
     }
@@ -3155,12 +3158,12 @@ struct SupervisorView: View {
             let note = SupervisorFormat.deliveryNote(result.delivery, fallback: "Sent.")
             actionNote = (action.id, note)
             statusNote = note
-            showToast(note.text, isError: note.isAlert)
+            showToast(note.headline, isError: note.isAlert)
             if let fresh = result.state { accept(nextSequence(), fresh) } else { await refresh() }
         } catch let error as DaemonError {
             let note = SupervisorFormat.failureNote(error)
             actionNote = (action.id, note)
-            showToast(note.text, isError: true)
+            showToast(note.headline, isError: true)
             if error == .conflict || error == .notFound { await refresh() }
         } catch {
             actionNote = (action.id, .init(text: "Can't reach OpenAGI.", isAlert: true))
@@ -3204,23 +3207,14 @@ private struct SupervisorCardDeckView: View {
     let index: Int
     let focusedCardID: String?
     let busyCardID: String?
-    let threads: [FleetThread]
     let onSelectIndex: (Int) -> Void
     let onCollapse: () -> Void
     let onOpenAll: () -> Void
+    let onOpenDecision: (SupervisorCard) -> Void
     let onOpenContext: (SupervisorCard) -> Void
     let onReplyInChat: (SupervisorCard) -> Void
     let onClearFocus: (SupervisorCard) -> Void
     let onAct: (SupervisorCard, SupervisorCardAction) -> Void
-
-    @State private var revealedPlanCardIDs: Set<String> = []
-    @State private var detailsContentHeight: CGFloat = 0
-    // The body shows about three lines until "More" is tapped. Both sizes
-    // follow Dynamic Type: a fixed 66 pt cut the text mid-line at larger
-    // sizes, under a fade shorter than one line.
-    @State private var detailsExpanded = false
-    @ScaledMetric(relativeTo: .subheadline) private var collapsedDetailsHeight: CGFloat = 66
-    @ScaledMetric(relativeTo: .subheadline) private var previewFadeHeight: CGFloat = 26
 
     private var card: SupervisorCard { cards[index] }
     private var isBusy: Bool { busyCardID == card.id }
@@ -3228,41 +3222,15 @@ private struct SupervisorCardDeckView: View {
         card.threadKey != nil || !card.threadKeys.isEmpty
     }
 
-    private var subtitleLine: String {
-        let about: String?
-        if card.threadKeys.count > 1 {
-            about = "\(card.threadKeys.count) threads"
-        } else if let ws = SupervisorFormat.cleanWorkspace(card.workspace) {
-            about = ws
-        } else if let repo = card.repo, !repo.isEmpty {
-            about = repo
-        } else if let key = card.threadKey, let thread = threads.first(where: { $0.key == key }) {
-            about = SupervisorFormat.name(thread)
-        } else {
-            about = nil
-        }
-        let session: String? = {
-            guard let raw = card.sessionTitle?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else { return nil }
-            if card.headline.localizedCaseInsensitiveContains(raw) { return nil }
-            if about?.caseInsensitiveCompare(raw) == .orderedSame { return nil }
-            return raw
-        }()
-        let ci = card.ciState.flatMap { SupervisorFormat.ciLabel(FleetCI(state: $0)) }
-        let pr = SupervisorFormat.prNumber(card.prRef)
-        let diff = SupervisorFormat.diffStatLine(card.prContext)
-        let ago = card.noticedAt.map { SupervisorFormat.agoPhrase($0) }
-        return [about, session, pr, diff, ci, ago].compactMap { $0 }.joined(separator: " · ")
-    }
-
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
-            // Deck header: kind badge + 1 of N stepper + collapse button (fixed Y position!)
-            HStack(spacing: 6) {
+            // Give metadata its own row, independent of the paging controls.
+            FlowLayout(spacing: 6) {
                 let isFailureBadge = card.kind == "ci_failed" || ["FAILURE", "ERROR"].contains(card.ciState?.uppercased() ?? "")
                 Text((card.kindLabel ?? "Needs you").uppercased())
                     .font(.caption.weight(.bold))
                     .foregroundStyle(isFailureBadge ? Theme.alert : (card.risky ? Theme.caution : Theme.live))
-                    .lineLimit(1)
+                    .fixedSize(horizontal: false, vertical: true)
                 let projBadge = SupervisorChannelGrouping.normalizeProject(
                     explicit: card.project,
                     repo: card.repo,
@@ -3272,9 +3240,10 @@ private struct SupervisorCardDeckView: View {
                     Text("#\(projBadge)")
                         .font(.caption.weight(.semibold))
                         .foregroundStyle(Theme.muted)
-                        .lineLimit(1)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
-
+            }
+            HStack(spacing: 6) {
                 if cards.count > 1 {
                     Text("· \(index + 1)/\(cards.count)")
                         .font(.caption.weight(.semibold))
@@ -3361,77 +3330,35 @@ private struct SupervisorCardDeckView: View {
                 .accessibilityIdentifier("supervisor-card-more")
             }
 
-            // Dedicated tappable headline row -> opens ThreadDetailSheet without conflicting with horizontal swipe
-            let contextID = "supervisor-question-context-\(card.questionId ?? card.id)"
-            if hasThreadContext || card.kind == "preference" {
-                Button {
-                    onOpenContext(card)
-                } label: {
-                    headlineRow(showsChevron: true)
-                }
-                .buttonStyle(.plain)
-                .accessibilityIdentifier(contextID)
-                .accessibilityHint("Read the question and recent thread activity before answering")
-            } else {
-                headlineRow(showsChevron: false)
-                    .accessibilityIdentifier(contextID)
-            }
-
-            // Scrollable body: tapping anywhere on the summary opens full
-            // context. It fits its content up to about three lines, then
-            // offers More (up to 235 pt). The old 145 pt floor left a third
-            // of a short card empty on the Duo cover. When even this does not
-            // fit (the largest accessibility text on a phone), the body gives
-            // way before the deck may cover the channel bar above the chat;
-            // see ConversationRegions.inputHeight.
-            ScrollView(.vertical, showsIndicators: true) {
-                cardDetailsContent
-                    .padding(.trailing, 2)
-                    .onTapGesture {
-                        if hasThreadContext || card.kind == "preference" {
-                            onOpenContext(card)
-                        }
+            Button { onOpenDecision(card) } label: {
+                VStack(alignment: .leading, spacing: 5) {
+                    Text(card.decisionHeadline ?? card.headline)
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(Theme.ink)
+                        .fixedSize(horizontal: false, vertical: true)
+                    if card.hasQuestionWalkthrough {
+                        let _ = draftsVersion
+                        QuestionItemsCompactList(
+                            card: card,
+                            drafts: QuestionItemsDraftStore.shared.drafts(questionID: card.questionId ?? card.id, items: card.questionItems)
+                        )
+                    } else if let preview = card.decisionView?.goal.text ?? card.brief?.context ?? card.decisionFact ?? card.summary {
+                        Text(preview)
+                            .font(.footnote)
+                            .foregroundStyle(Theme.muted)
+                            .lineLimit(3)
+                            .fixedSize(horizontal: false, vertical: true)
                     }
-            }
-            .onScrollGeometryChange(for: CGFloat.self) { geometry in
-                geometry.contentSize.height
-            } action: { _, height in
-                detailsContentHeight = height
-            }
-            .frame(minHeight: min(44, detailsHeight),
-                   idealHeight: detailsHeight,
-                   maxHeight: detailsHeight)
-            // Collapsed, the body is a fixed three-line preview: a scrolling
-            // body claims horizontal drags and the card would stop swiping.
-            .scrollDisabled(!detailsExpanded)
-            .overlay(alignment: .bottom) {
-                // A collapsed preview fades out instead of cutting a line.
-                if !detailsExpanded && detailsContentHeight > collapsedDetailsHeight + 2 {
-                    LinearGradient(colors: [Theme.surface.opacity(0), Theme.surface],
-                                   startPoint: .top, endPoint: .bottom)
-                        .frame(height: previewFadeHeight)
-                        .allowsHitTesting(false)
-                        .accessibilityHidden(true)
+                    Label("View decision", systemImage: "chevron.right")
+                        .font(.footnote.weight(.semibold))
+                        .foregroundStyle(Theme.live)
                 }
+                .multilineTextAlignment(.leading)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .contentShape(Rectangle())
             }
-            .overlay(alignment: .bottomTrailing) {
-                if detailsContentHeight > collapsedDetailsHeight + 2 {
-                    Button(detailsExpanded ? "Less" : "More") {
-                        withAnimation(.easeInOut(duration: 0.2)) { detailsExpanded.toggle() }
-                    }
-                    .font(Theme.Typography.caption.weight(.semibold))
-                    .foregroundStyle(Theme.live)
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 2)
-                    .background(Theme.surface, in: Capsule())
-                    .padding(.top, 14)
-                    .padding(.leading, 14)
-                    .contentShape(.rect)
-                    .accessibilityLabel(detailsExpanded ? "Show less" : "Show more of this decision")
-                    .accessibilityIdentifier("supervisor-card-more-details")
-                }
-            }
-            .onChange(of: card.id) { _, _ in detailsExpanded = false }
+            .buttonStyle(.plain)
+            .accessibilityIdentifier("supervisor-question-context-\(card.questionId ?? card.id)")
 
             // An option is offered once, as its button: when the decision
             // contract owns concrete choice buttons, omit separate quick-reply
@@ -3477,8 +3404,7 @@ private struct SupervisorCardDeckView: View {
         // finger moves 24 pt, so it works from anywhere on the card (the
         // headline is a button). A tap never starts a drag, so buttons still
         // tap; a simultaneous gesture let the headline's tap fire on every
-        // swipe and open the thread. While the body is expanded (More) and
-        // scrolls, the swipe is off and the arrows move between cards.
+        // swipe and open the thread.
         .highPriorityGesture(
             DragGesture(minimumDistance: 24, coordinateSpace: .local)
                 .onEnded { value in
@@ -3494,214 +3420,10 @@ private struct SupervisorCardDeckView: View {
                         onSelectIndex(index - 1)
                     }
                 },
-            including: detailsExpanded ? .subviews : .all
+            including: DecisionContract.choices(for: card).isEmpty ? .all : .subviews
         )
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("supervisor-card-deck")
-    }
-
-    /// The body fits its content: about three lines, or up to 235 pt after
-    /// More. 0 until measured shows the collapsed height.
-    private var detailsHeight: CGFloat {
-        let measured = detailsContentHeight > 0 ? detailsContentHeight : collapsedDetailsHeight
-        return detailsExpanded ? min(measured, 235) : min(measured, collapsedDetailsHeight)
-    }
-
-    private func headlineRow(showsChevron: Bool) -> some View {
-        VStack(alignment: .leading, spacing: 3) {
-            HStack(alignment: .firstTextBaseline, spacing: 8) {
-                Text(card.decisionHeadline ?? card.headline)
-                    .font(.subheadline.weight(.semibold))
-                    .foregroundStyle(Theme.ink)
-                    .lineLimit(3)
-                    .multilineTextAlignment(.leading)
-                Spacer(minLength: 4)
-                if showsChevron {
-                    Image(systemName: "chevron.right")
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(Theme.muted)
-                }
-            }
-            if let fact = card.decisionFact?.trimmingCharacters(in: .whitespacesAndNewlines), !fact.isEmpty {
-                Text(fact)
-                    .font(.caption)
-                    .foregroundStyle(Theme.muted)
-                    .lineLimit(2)
-                    .multilineTextAlignment(.leading)
-            }
-        }
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .contentShape(Rectangle())
-    }
-
-    private var cardDetailsContent: some View {
-        VStack(alignment: .leading, spacing: 5) {
-            if !subtitleLine.isEmpty {
-                Text(subtitleLine)
-                    .font(Theme.Typography.caption)
-                    .foregroundStyle(Theme.muted)
-                    .lineLimit(1)
-            }
-            if card.blockingCount > 0 {
-                BoardBlockingPill(summary: card.blockingSummary ?? "Blocking \(card.blockingCount) downstream")
-            }
-            let subSlug = card.subchannel.flatMap { raw -> String? in
-                let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-                guard !trimmed.isEmpty else { return nil }
-                let clean = trimmed.hasPrefix("#") ? String(trimmed.dropFirst()) : trimmed
-                return clean.split(separator: "/").last.map(String.init) ?? clean
-            }
-            let cardLabels = Array(SupervisorBoardLabel.extract(from: card.labels).prefix(6))
-            if card.actorLabel != nil || subSlug != nil || !cardLabels.isEmpty {
-                VStack(alignment: .leading, spacing: 4) {
-                    if card.actorLabel != nil || subSlug != nil {
-                        HStack(spacing: 6) {
-                            if let actor = card.actorLabel, !actor.isEmpty {
-                                BoardActorPill(actor: actor)
-                            }
-                            if let subSlug {
-                                Text("/\(subSlug)")
-                                    .font(.caption.weight(.semibold))
-                                    .padding(.horizontal, 7)
-                                    .padding(.vertical, 3)
-                                    .background(Theme.surface, in: Capsule())
-                                    .overlay(Capsule().strokeBorder(Theme.edge.opacity(0.6), lineWidth: 0.5))
-                                    .foregroundStyle(Theme.muted)
-                            }
-                        }
-                    }
-                    if !cardLabels.isEmpty {
-                        BoardReadOnlyLabelsRow(labels: cardLabels)
-                    }
-                }
-            }
-            if card.hasQuestionWalkthrough {
-                // Each question on its own line with its state; answered in
-                // the walkthrough, never through a group option.
-                let _ = draftsVersion
-                QuestionItemsCompactList(
-                    card: card,
-                    drafts: QuestionItemsDraftStore.shared.drafts(questionID: card.questionId ?? card.id, items: card.questionItems)
-                )
-            } else if let decisionView = card.decisionView {
-                DecisionContractView(view: decisionView, choices: DecisionContract.displayChoices(for: card), style: .compact)
-            } else {
-                legacyBriefContent
-            }
-            if revealedPlanCardIDs.contains(card.id), let plan = card.plan {
-                planReveal(plan)
-            }
-            if card.decisionView == nil && !card.hasQuestionWalkthrough {
-                legacyRecommendation
-            }
-        }
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .contentShape(Rectangle())
-    }
-
-    /// The card's brief from hubs without the decision contract, unchanged.
-    @ViewBuilder
-    private var legacyBriefContent: some View {
-        if let ctx = card.brief?.context?.trimmingCharacters(in: .whitespacesAndNewlines), !ctx.isEmpty {
-            VStack(alignment: .leading, spacing: 2) {
-                Text("GOAL")
-                    .font(.caption.weight(.bold))
-                    .foregroundStyle(Theme.muted)
-                Text(ctx)
-                    .font(Theme.Typography.caption)
-                    .foregroundStyle(Theme.ink.opacity(0.9))
-                    .lineLimit(3)
-                    .multilineTextAlignment(.leading)
-            }
-        }
-        if let stateNow = card.brief?.currentState?.trimmingCharacters(in: .whitespacesAndNewlines), !stateNow.isEmpty {
-            VStack(alignment: .leading, spacing: 2) {
-                Text("WHERE IT IS")
-                    .font(.caption.weight(.bold))
-                    .foregroundStyle(Theme.muted)
-                Text(stateNow)
-                    .font(Theme.Typography.caption.weight(.medium))
-                    .foregroundStyle(Theme.ink)
-                    .lineLimit(2)
-                    .multilineTextAlignment(.leading)
-            }
-        }
-        let mainSummary = (card.brief?.whatChanged?.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap { $0.isEmpty ? nil : $0 }
-            ?? (card.summary?.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap { $0.isEmpty ? nil : $0 }
-        if let summary = mainSummary {
-            VStack(alignment: .leading, spacing: 2) {
-                Text("WHAT TO KNOW")
-                    .font(.caption.weight(.bold))
-                    .foregroundStyle(Theme.muted)
-                if summary.contains("\n") || summary.contains("|") {
-                    MarkdownContent(blocks: MarkdownParser.parse(summary))
-                        .lineLimit(nil)
-                } else {
-                    Text(MarkdownParser.inline(summary))
-                        .font(Theme.Typography.secondary)
-                        .foregroundStyle(Theme.ink.opacity(0.92))
-                        .lineLimit(6)
-                        .multilineTextAlignment(.leading)
-                }
-            }
-        }
-        if let decision = card.brief?.decision?.trimmingCharacters(in: .whitespacesAndNewlines),
-           !decision.isEmpty,
-           decision.caseInsensitiveCompare(card.headline) != .orderedSame {
-            Text("Decision: \(decision)")
-                .font(Theme.Typography.caption.weight(.medium))
-                .foregroundStyle(Theme.ink)
-                .lineLimit(4)
-                .multilineTextAlignment(.leading)
-        } else if let nextAction = card.plan?.nextAction?.trimmingCharacters(in: .whitespacesAndNewlines),
-                  !nextAction.isEmpty {
-            Text("Question: \(nextAction)")
-                .font(Theme.Typography.caption.weight(.medium))
-                .foregroundStyle(Theme.live)
-                .lineLimit(3)
-                .multilineTextAlignment(.leading)
-        }
-    }
-
-    private func planReveal(_ plan: SupervisorSuggestionPlan) -> some View {
-            VStack(alignment: .leading, spacing: 4) {
-                Text(plan.label ?? "Fix Plan")
-                    .font(Theme.Typography.caption.weight(.semibold))
-                    .foregroundStyle(Theme.ink)
-                if let next = plan.nextAction?.trimmingCharacters(in: .whitespacesAndNewlines), !next.isEmpty {
-                    Text(next)
-                        .font(Theme.Typography.caption)
-                        .foregroundStyle(Theme.ink)
-                }
-                if let acc = plan.acceptance?.trimmingCharacters(in: .whitespacesAndNewlines), !acc.isEmpty {
-                    Text("Acceptance: \(acc)")
-                        .font(Theme.Typography.caption)
-                        .foregroundStyle(Theme.muted)
-                }
-            }
-            .padding(8)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .background(Theme.canvas, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-    }
-
-    @ViewBuilder
-    private var legacyRecommendation: some View {
-        if let rec = card.recommendation?.trimmingCharacters(in: .whitespacesAndNewlines), !rec.isEmpty {
-            VStack(alignment: .leading, spacing: 2) {
-                Text("RECOMMENDATION")
-                    .font(.caption.weight(.bold))
-                    .foregroundStyle(Theme.live)
-                Text(rec)
-                    .font(Theme.Typography.caption.weight(.semibold))
-                    .foregroundStyle(Theme.ink)
-                    .lineLimit(3)
-                    .multilineTextAlignment(.leading)
-            }
-            .padding(8)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .background(Theme.canvas, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-            .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(Theme.live.opacity(0.35), lineWidth: 1))
-        }
     }
 
     @ViewBuilder
@@ -3813,7 +3535,7 @@ private struct SupervisorCardDeckView: View {
             || card.primaryAction?.op == "merge" || card.primaryAction?.op == "fix_ci"
             || card.primaryAction?.op == "preference" || card.primaryAction?.op == "set_preference"
 
-        HStack(spacing: 8) {
+        FlowLayout(spacing: 8) {
             if isCompletionOrOpenCard, hasThreadContext {
                 DeckPillButton(title: card.primaryAction?.label ?? "View Chat", filled: true, enabled: !isBusy) {
                     onOpenContext(card)
@@ -3826,8 +3548,6 @@ private struct SupervisorCardDeckView: View {
                     }
                     .accessibilityIdentifier("supervisor-card-reply-\(card.id)")
                 }
-
-                Spacer(minLength: 0)
 
                 // A notice: clearing it loses nothing, so it is one tap.
                 DeckPillButton(title: "Done", filled: false, enabled: !isBusy) {
@@ -3855,8 +3575,6 @@ private struct SupervisorCardDeckView: View {
                     .accessibilityIdentifier("supervisor-card-reply-\(card.id)")
                 }
 
-                Spacer(minLength: 0)
-
                 secondaryButton
             } else if hasThreadContext {
                 // Thread-backed agent decision: keep raw ambiguous "yes"/"no"
@@ -3872,8 +3590,6 @@ private struct SupervisorCardDeckView: View {
                 }
                 .accessibilityIdentifier("supervisor-card-reply-\(card.id)")
 
-                Spacer(minLength: 0)
-
                 secondaryButton
             } else {
                 // Fleet-wide question without a specific thread
@@ -3882,11 +3598,7 @@ private struct SupervisorCardDeckView: View {
                         if option == "Answer question" {
                             onReplyInChat(card)
                         } else if option == "Review plan", card.plan != nil {
-                            if revealedPlanCardIDs.contains(card.id) {
-                                revealedPlanCardIDs.remove(card.id)
-                            } else {
-                                revealedPlanCardIDs.insert(card.id)
-                            }
+                            onOpenDecision(card)
                         } else if NeedsYouInputDetector.requiresCustomInput(label: option) {
                             let action = SupervisorCardAction(op: "answer", label: option, value: option)
                             onRequestAnswer(NeedsYouAnswerComposerRequest(card: card, action: action))
@@ -3895,7 +3607,6 @@ private struct SupervisorCardDeckView: View {
                         }
                     }
                 }
-                Spacer(minLength: 0)
                 secondaryButton
             }
         }
@@ -3912,7 +3623,9 @@ private struct DeckPillButton: View {
         Button(action: action) {
             Text(title)
                 .font(Theme.Typography.caption.weight(.semibold))
-                .lineLimit(1)
+                .lineLimit(nil)
+                .fixedSize(horizontal: false, vertical: true)
+                .multilineTextAlignment(.center)
                 .foregroundStyle(filled ? Color(uiColor: .systemBackground) : (enabled ? Theme.ink : Theme.muted))
                 .padding(.horizontal, 12)
                 .padding(.vertical, 8)
@@ -5796,6 +5509,7 @@ private struct ThreadDetailSheet: View {
     @State private var loadingActivity = false
     @State private var isNotFoundActivity = false
     @State private var replyOpen = false
+    @FocusState private var replyFocused: Bool
     @State private var replyText = ""
     @State private var replyAttachments: [ChatAttachment] = []
     @State private var confirmArchiveSheetAction: SupervisorCardAction? = nil
@@ -5928,10 +5642,13 @@ private struct ThreadDetailSheet: View {
 
     var body: some View {
         ScrollViewReader { reader in
-            threadSheet.onChange(of: replyOpen) { _, open in
+            threadSheet.railSafeContent().onChange(of: replyOpen) { _, open in
                 // The composer is a lazy row below the decision. Reveal
                 // it even when the reply button is at the bottom edge.
                 if open { reader.scrollTo("thread-reply-composer", anchor: .center) }
+            }
+            .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardDidShowNotification)) { _ in
+                if replyOpen && replyFocused { reader.scrollTo("thread-reply-composer", anchor: .bottom) }
             }
         }
     }
@@ -6061,12 +5778,17 @@ private struct ThreadDetailSheet: View {
 
                         if replyOpen, let card {
                             VStack(alignment: .leading, spacing: 8) {
-                                TextField("Send instructions or screenshots to this coding session…", text: $replyText, axis: .vertical)
+                                Text(card.decisionHeadline ?? card.headline)
+                                    .font(.footnote.weight(.medium))
+                                    .foregroundStyle(.secondary)
+                                TextField("Reply to session…", text: $replyText, axis: .vertical)
+                                    .focused($replyFocused)
+                                    .onAppear { replyFocused = true }
                                     .lineLimit(2...5)
                                     .textFieldStyle(.roundedBorder)
                                     .accessibilityIdentifier("thread-reply-field")
                                 replyAttachmentSection(disabled: questionBusy || preparingReplyImages)
-                                HStack(spacing: 10) {
+                                FlowLayout(spacing: 10) {
                                     let trimmed = replyText.trimmingCharacters(in: .whitespacesAndNewlines)
                                     let canSendReply = !questionBusy && !preparingReplyImages && (!trimmed.isEmpty || !replyAttachments.isEmpty)
                                     Button("Send to session") {
@@ -6098,6 +5820,8 @@ private struct ThreadDetailSheet: View {
                                 }
                             }
                             .padding(.top, 4)
+                            .controlSize(.large)
+                            .buttonBorderShape(.roundedRectangle(radius: 12))
                             .id("thread-reply-composer")
                         }
 
@@ -6322,6 +6046,7 @@ private struct ThreadDetailSheet: View {
             .fileImporter(isPresented: $showingReplyFiles, allowedContentTypes: [.image], allowsMultipleSelection: true) { result in
                 Task { await importReplyFiles(result) }
             }
+            .scrollDismissesKeyboard(.interactively)
             .refreshable { await loadActivity() }
             .task(id: thread.key) { await loadActivity() }
             .confirmationDialog(

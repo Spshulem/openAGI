@@ -864,16 +864,12 @@ struct ChatConversationView: View {
         VStack(spacing: composerAccessory == nil ? 8 : 3) {
             if let composerAccessory {
                 let accessory = composerAccessory(composerFocused, supervisorPulse)
-                if pane.height < 460 {
-                    // Only the accessory scrolls. Never move the live editor
-                    // into a different branch when the keyboard opens.
-                    ViewThatFits(in: .vertical) {
-                        accessory
-                        ScrollView { accessory.frame(maxWidth: .infinity) }
-                            .scrollBounceBehavior(.basedOnSize)
-                    }
-                } else {
+                // Long decisions and large text can exhaust a tall pane too.
+                // Keep the editor outside the scrolling accessory.
+                ViewThatFits(in: .vertical) {
                     accessory
+                    ScrollView { accessory.frame(maxWidth: .infinity) }
+                        .scrollBounceBehavior(.basedOnSize)
                 }
             }
             // Idle voice lives in the composer (no extra height on small

@@ -1589,7 +1589,35 @@ export class ActiveWorkManager {
       this._recordAudit({ op: "auto_bind_unassigned_goals", bound });
       this._save();
     }
+    this.pruneUnownedNoise({ now: this.now() });
     return bound;
+  }
+
+  // Non-destructive self-cleaning sweep: archives unowned, unpinned, no-PR,
+  // no-deadline General items older than maxAgeMs so zombie chatter never buries
+  // real project goals. Never touches named projects or owned/pinned items.
+  pruneUnownedNoise({ now = this.now(), maxAgeMs = 48 * 3600_000 } = {}) {
+    const nowMs = typeof now === "number" && Number.isFinite(now) ? now : (parseIsoMs(now) ?? Date.now());
+    const nowIso = new Date(nowMs).toISOString();
+    const prunedIds = [];
+    for (const item of this.state.items) {
+      if (!item || item.status === "archived" || item.state === "done") continue;
+      if (item.pinned === true || item.deadlineAt || item.prRef || item.owner?.threadKey) continue;
+      const proj = String(item.project ?? "").trim().toLowerCase();
+      if (proj && proj !== "general") continue;
+      const stampMs = parseIsoMs(item.updatedAt ?? item.createdAt);
+      if (stampMs === null || nowMs - stampMs < maxAgeMs) continue;
+      item.status = "archived";
+      item.state = "done";
+      item.archivedReason = "auto_pruned_unowned_noise";
+      item.updatedAt = nowIso;
+      prunedIds.push(item.id);
+    }
+    if (prunedIds.length > 0) {
+      this._recordAudit({ op: "auto_prune_unowned_noise", count: prunedIds.length, ids: prunedIds.slice(0, 50) });
+      this._save();
+    }
+    return prunedIds;
   }
 
   reassignSessionOwner(oldKey, newKey, { label = null, host = null, note = null } = {}) {

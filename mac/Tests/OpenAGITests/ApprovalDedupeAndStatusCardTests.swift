@@ -39,6 +39,23 @@ final class ApprovalDedupeAndStatusCardTests: XCTestCase {
     XCTAssertEqual(covered, Set(["36", "81", "16"]))
   }
 
+  func testOpenOwnerCallsOverrideProgressAndStopAtNextSection() {
+    let items = WorkspaceMarkdownSectionGrouper.group([
+      .heading(level: 2, text: "Needs your call"),
+      .heading(level: 3, text: "Demo recording"),
+      .bulletList(["**Status:** preparing", "**Next:** choose a format"]),
+      .heading(level: 2, text: "In progress"),
+      .paragraph("**Launch film**"),
+      .bulletList(["**Done:** edit", "**Owner question:** Publish now?"]),
+      .paragraph("**Export**"),
+      .bulletList(["**Status:** encoding", "**Next:** upload"])
+    ])
+    XCTAssertEqual(items.compactMap { item -> String? in
+      if case let .statusCard(card) = item { return card.badgeLabel }
+      return nil
+    }, ["Needs you", "Needs you", "Active"])
+  }
+
   func testSectionGrouperBuildsStatusCardsForMultiProjectReply() {
     let blocks: [WorkspaceMarkdownBlock] = [
       .paragraph("Four store-submission messages landed. None of the submissions is finished."),
@@ -74,6 +91,28 @@ final class ApprovalDedupeAndStatusCardTests: XCTestCase {
     XCTAssertEqual(dc.title, "Defense Chronicles (Android)")
     XCTAssertEqual(dc.tone, .blocked)
     XCTAssertEqual(dc.badgeLabel, "Blocked")
+  }
+
+  func testSectionGrouperClassifiesPausedAndOnHoldTitlesInsteadOfActive() {
+    let items = WorkspaceMarkdownSectionGrouper.group([
+      .heading(level: 3, text: "Keeping"),
+      .bulletList(["**Sales, Meta:** Workflows short control.", "**Spend:** $270"]),
+      .heading(level: 3, text: "Not promoting yet"),
+      .bulletList(["**Success, Meta:** tracking broken.", "**Verdict:** hold expansion"]),
+      .heading(level: 3, text: "Already ended or paused"),
+      .bulletList(["**LinkedIn, Reddit:** zero delivery.", "**TikTok:** needs login"])
+    ])
+    let cards = items.compactMap { item -> WorkspaceStatusCardSection? in
+      if case let .statusCard(card) = item { return card }
+      return nil
+    }
+    XCTAssertEqual(cards.count, 3)
+    XCTAssertEqual(cards[0].badgeLabel, "Active")
+    XCTAssertEqual(cards[0].tone, .active)
+    XCTAssertEqual(cards[1].badgeLabel, "On hold")
+    XCTAssertEqual(cards[1].tone, .needsReview)
+    XCTAssertEqual(cards[2].badgeLabel, "Paused")
+    XCTAssertEqual(cards[2].tone, .muted)
   }
 
   func testSectionGrouperLeavesSingleSectionAsPlainMarkdown() {

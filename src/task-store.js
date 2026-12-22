@@ -134,6 +134,12 @@ function mergeBoardSourceMeta(existingMeta = null, inputOrPatch = {}, { explicit
   return Object.keys(base).length > 0 ? base : null;
 }
 
+function sanitizeResultSummary(value) {
+  if (typeof value !== "string") return null;
+  const clean = value.trim();
+  return clean ? clean.slice(0, 4000) : null;
+}
+
 export class TaskStore {
   constructor(options = {}) {
     this.runtime = options.runtime ?? null;
@@ -245,7 +251,8 @@ export class TaskStore {
       createdAt: nowIso(),
       updatedAt: nowIso(),
       completedAt: null,
-      completedVia: null
+      completedVia: null,
+      resultSummary: sanitizeResultSummary(input.resultSummary)
     };
     if (!task.title) throw new Error("task requires a title");
     // Story 12: if any dep is unmet (exists + not completed), flip the
@@ -298,6 +305,10 @@ export class TaskStore {
     if ("dependsOn" in patch) {
       next.dependsOn = Array.isArray(patch.dependsOn) ? patch.dependsOn.filter((id) => typeof id === "string") : [];
     }
+    const hasResultSummary = "resultSummary" in patch;
+    if (hasResultSummary) {
+      next.resultSummary = sanitizeResultSummary(patch.resultSummary);
+    }
     // Any status change out of in_progress ends the agent's claim. This is
     // what makes complete_task / move_task actually release the lease
     // instead of leaving a dead reservation behind for a lease-length.
@@ -307,6 +318,7 @@ export class TaskStore {
     // when rebuilding the store from its event log.
     const persistedPatch = { ...patch };
     delete persistedPatch.fleetWait;
+    if (hasResultSummary) persistedPatch.resultSummary = next.resultSummary;
     if (fleetWait || task.fleetWait) {
       next.fleetWait = fleetWait;
       persistedPatch.fleetWait = fleetWait;
@@ -319,18 +331,38 @@ export class TaskStore {
     this.runtime?.events?.emit?.("task-updated", { op: "update", task: next });
     if (task.status === "completed" && next.status !== "completed") this.runtime?.grounded?.onTaskReopened?.(next);
     // Every route to completion (complete(), PATCH /tasks/:id, integrations)
-    // passes through here, so a suggestion's task finishing always grades it.
-    if (task.status !== "completed" && next.status === "completed" && next.sourceMeta?.suggestionId) {
-      this.runtime?.grounded?.onSuggestionTaskCompleted?.(next.sourceMeta.suggestionId);
+    // passes through here, so a suggestion's task finishing always grades it
+    // and report-back tasks deliver their result summary back to their source.
+    if (task.status !== "completed" && next.status === "completed") {
+      if (next.sourceMeta?.suggestionId) {
+        this.runtime?.grounded?.onSuggestionTaskCompleted?.(next.sourceMeta.suggestionId);
+      }
+      this.runtime?.events?.emit?.("task-completed", { task: next });
+      for (const hook of [
+        this.runtime?.onTaskCompleted,
+        this.runtime?.pebblePeri?.onTaskCompleted?.bind(this.runtime.pebblePeri),
+        this.runtime?.textIntake?.onTaskCompleted?.bind(this.runtime.textIntake)
+      ]) {
+        if (typeof hook !== "function") continue;
+        try {
+          const maybePromise = hook(next);
+          if (maybePromise && typeof maybePromise.catch === "function") maybePromise.catch(() => {});
+        } catch { /* best effort */ }
+      }
     }
     return next;
   }
 
-  complete(id, via = "manual", { byAgent = false, signal = null } = {}) {
+  complete(id, via = "manual", { byAgent = false, signal = null, resultSummary = undefined, summary = undefined } = {}) {
     // Grading follows a real transition only: completing an already
     // completed task must not credit the agent with someone else's work.
     const wasCompleted = this.tasks.get(id)?.status === "completed";
-    const next = this.update(id, { status: "completed", completedVia: via });
+    const resolvedSummary = resultSummary !== undefined ? resultSummary : summary;
+    const next = this.update(id, {
+      status: "completed",
+      completedVia: via,
+      ...(resolvedSummary !== undefined ? { resultSummary: resolvedSummary } : {})
+    });
     if (next && !wasCompleted && byAgent) this.runtime?.grounded?.onAgentTaskCompleted?.(next, signal);
     // Story 2: completing a task records an outcome with the lineage
     // back to the proactive-suggestion that proposed it (when present).

@@ -1,3 +1,5 @@
+import AppKit
+import SwiftUI
 import XCTest
 @testable import OpenAGI
 
@@ -19,7 +21,7 @@ final class FleetMergeClickTests: XCTestCase {
     return #"""
     {"enabled":true,
      "questions":[{"id":"fq_m","kind":"ready","title":"Staging QA: only a human approval left","options":["merge","open thread","dismiss"],"prRef":"acme/webapp#42"}],
-     "cards":[{"id":"fq_m","questionId":"fq_m","kind":"merge_ready","prRef":"acme/webapp#42","adminMergeEligible":true,
+     "cards":[{"id":"fq_m","questionId":"fq_m","kind":"merge_ready","prRef":"acme/webapp#42","adminMergeEligible":true,"mergeCandidate":true,
                "primaryAction":{"op":"merge","label":"Merge PR","value":"acme/webapp#42"}\#(attemptField)}]}
     """#
   }
@@ -37,6 +39,33 @@ final class FleetMergeClickTests: XCTestCase {
       send: send,
       fetchState: { _ in throw URLError(.cannotConnectToHost) },
       itemDraftDefaults: defaults)
+  }
+
+  // Same synthetic stale card, with all reads and writes intercepted.
+  func testRenderMergeInspector() throws {
+    guard let dir = ProcessInfo.processInfo.environment["OPENAGI_UI_SNAPSHOT_DIR"], !dir.isEmpty else {
+      throw XCTSkip("Set OPENAGI_UI_SNAPSHOT_DIR for inspector screenshots.")
+    }
+    let directory = URL(fileURLWithPath: dir, isDirectory: true)
+    try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+    for (name, result) in [
+      ("clean", #"{"ok":false,"status":"ordinary_ready","prRef":"acme/webapp#42","ordinary":{"prRef":"acme/webapp#42","baseRef":"main","headSha":"0123456789abcdef0123456789abcdef01234567"}}"#),
+      ("review", #"{"ok":true,"status":"review_required","prRef":"acme/webapp#42","adminMergeEligible":true}"#)
+    ] {
+      let fleet = try consumer { request in
+        let body = try JSONSerialization.jsonObject(with: request.httpBody ?? Data()) as? [String: Any]
+        XCTAssertEqual(body?["inspect"] as? Bool, true)
+        return stubReply(200, #"{"result":\#(result)}"#, request)
+      }
+      fleet.apply(try state())
+      let inspector = SupervisorThreadInspectorView(
+        selection: .question("fq_m"), fleet: fleet, supervisor: .shared,
+        activeLabelFilters: .constant([]), canStepBackward: false, canStepForward: false,
+        onStep: { _ in }, onClose: {}, onOpenQuestionInChat: { _ in },
+        onClaimTask: { _ in }, onPromoteSessionToTask: { _ in })
+      try WorkspaceSnapshotRenderer.render(inspector, appearance: .aqua,
+        size: NSSize(width: 450, height: 640), directory: directory, name: "mac-merge-\(name)")
+    }
   }
 
   // MARK: Decoding and notes
@@ -74,6 +103,54 @@ final class FleetMergeClickTests: XCTestCase {
   }
 
   // MARK: Requests
+
+  func testInspectionIsReadOnlyAndCleanMergePinsTheDisplayedHead() async throws {
+    let sha = String(repeating: "a", count: 40)
+    var requests: [URLRequest] = []
+    let fleet = try consumer { request in
+      requests.append(request)
+      if request.url?.path.hasSuffix("/act") == true {
+        return stubReply(200, #"{"result":{"ok":false,"status":"halted","detail":"Head changed."}}"#, request)
+      }
+      return stubReply(200, #"{"result":{"ok":false,"status":"ordinary_ready","prRef":"acme/webapp#42","ordinary":{"prRef":"acme/webapp#42","headSha":"\#(sha)","baseRef":"main"}}}"#, request)
+    }
+    fleet.apply(try state())
+    let q = try XCTUnwrap(fleet.question("fq_m"))
+    let inspection = await fleet.inspectMerge(q)
+    let target = try XCTUnwrap(inspection?.ordinary)
+    XCTAssertEqual(requests.count, 1)
+    XCTAssertEqual(inspection?.matchesInspection(pr: Self.pr, head: "aaaaaaa"), true)
+    XCTAssertEqual(inspection?.matchesInspection(pr: Self.pr, head: "bbbbbbb"), false)
+    XCTAssertEqual(inspection?.matchesInspection(pr: "acme/webapp#43", head: sha), false)
+    let first = try XCTUnwrap(requests.first?.httpBody)
+    XCTAssertEqual(try JSONSerialization.jsonObject(with: first) as? [String: Bool], ["preview": true, "inspect": true])
+    XCTAssertNil(fleet.notes[q.id])
+    XCTAssertNil(inspection?.consent)
+    await fleet.mergeCard(q, ordinary: target)
+    let body = try XCTUnwrap(requests.last?.httpBody)
+    let sent = try XCTUnwrap(JSONSerialization.jsonObject(with: body) as? [String: Any])
+    XCTAssertEqual(sent["op"] as? String, "merge")
+    let expected = try XCTUnwrap(sent["expected"] as? [String: Any])
+    XCTAssertEqual(expected["ordinaryOnly"] as? Bool, true)
+    XCTAssertEqual(expected["headSha"] as? String, sha)
+    XCTAssertEqual(expected["baseRef"] as? String, "main")
+    XCTAssertEqual(expected["prRef"] as? String, Self.pr)
+  }
+
+  func testCleanPreviewDoesNotLeaveAnErrorOrApproveTheMerge() async throws {
+    var requests = 0
+    let fleet = try consumer { request in
+      requests += 1
+      return stubReply(200, #"{"result":{"ok":false,"status":"ordinary_ready","prRef":"acme/webapp#42","ordinary":{"prRef":"acme/webapp#42","headSha":"0123456789abcdef0123456789abcdef01234567","baseRef":"main"}},"state":\#(Self.stateJSON())}"#, request)
+    }
+    fleet.apply(try state())
+    let q = try XCTUnwrap(fleet.question("fq_m"))
+    let result = await fleet.previewAdminMerge(q)
+    XCTAssertNotNil(result?.ordinary)
+    XCTAssertNil(result?.consent)
+    XCTAssertNil(fleet.notes[q.id])
+    XCTAssertEqual(requests, 1)
+  }
 
   func testMergePostsTheCardsMergeAndShowsTheHubsRefusal() async throws {
     var requests: [URLRequest] = []

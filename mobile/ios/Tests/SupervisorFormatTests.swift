@@ -6,6 +6,36 @@ import XCTest
 final class SupervisorFormatTests: XCTestCase {
     private let now = Date(timeIntervalSince1970: 1_790_000_000)
 
+    func testOwnerQuestionOverridesRunningSessionAndCountsOnce() {
+        let thread = FleetThread(key: "session", state: "running")
+        let decision = SupervisorCard(id: "card", questionId: "question", headline: "Choose a recording method")
+        var duplicate = decision
+        duplicate.id = "alternate"
+        let state = FleetState(questions: [FleetQuestion(id: "question"), FleetQuestion(id: "other")],
+                               cards: [decision, duplicate, SupervisorCard(id: "update", headline: "Done", needsYou: false)])
+        XCTAssertEqual(SupervisorFormat.statusBadge(thread: thread, card: decision).label, "Needs you")
+        XCTAssertEqual(Set(SupervisorFormat.allActionableCards(state).map(\.id)), ["card", "question:other"])
+    }
+
+    func testRequiredCheckDetailsKeepOriginalOutcomeAndLink() {
+        let note = SupervisorFormat.Note(text: "A check Supervisor requires for team/project has not passed on team/project#12446. Nothing was merged.", isAlert: true)
+        XCTAssertEqual(note.headline, "A required check hasn’t passed")
+        XCTAssertEqual(note.pullRequestURL?.absoluteString, "https://github.com/team/project/pull/12446")
+        XCTAssertTrue(note.text.contains("Nothing was merged."))
+        XCTAssertNil(SupervisorFormat.Note(text: "Result unconfirmed", isAlert: true).pullRequestURL)
+    }
+
+    func testVerificationLinksPreserveRoutingAndOptions() throws {
+        let raw = "**Post-send verification — paseo:srv_demo finished**\n- **Session:** `paseo:srv_demo` · **Goal:** Finish\n- **Action card:** `fq_1` (options: Wait / Proceed)"
+        let rendered = SupervisorLink.verificationMarkdown(raw)
+        XCTAssertFalse(rendered.contains("paseo:srv_demo"))
+        XCTAssertTrue(rendered.contains("[Open session](openagi://supervisor?thread=paseo%3Asrv_demo)"))
+        XCTAssertTrue(rendered.contains("[Review decision](openagi://supervisor?question=fq_1) (options: Wait / Proceed)"))
+        XCTAssertEqual(SupervisorLink.questionID(in: try XCTUnwrap(URL(string: "openagi://supervisor?question=fq_1"))), "fq_1")
+        XCTAssertNil(SupervisorLink.questionID(in: try XCTUnwrap(URL(string: "https://example.org?question=fq_1"))))
+        XCTAssertEqual(SupervisorLink.verificationMarkdown("Example: " + raw), "Example: " + raw)
+    }
+
     func testOpeningAThreadIsNavigationAndNeverAnAnswer() {
         let question = FleetQuestion(id: "q", options: ["yes", "open thread", "opened", "dismiss", "  "],
                                      threadKey: "codex:a", threadKeys: ["codex:a", "codex:b"])

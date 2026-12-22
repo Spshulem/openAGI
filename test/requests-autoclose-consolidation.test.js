@@ -381,7 +381,7 @@ test("Routes share supervisor.requestsLedger, find owners of completed work, emi
 
   const sup = new FleetSupervisor({
     dataDir: dir,
-    now: () => now,
+    deps: { now: () => now },
     config: { paseo: { enabled: false } }
   });
   sup.deps.getSupervisorChatMessages = () => messages;

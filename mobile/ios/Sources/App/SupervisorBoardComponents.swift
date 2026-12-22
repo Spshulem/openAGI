@@ -118,14 +118,12 @@ private struct BoardLabelPillStyle: View {
 
     var body: some View {
         HStack(spacing: 2) {
-            Text(label.key)
+            Text(label.key.capitalized + ":")
                 .foregroundStyle(selected ? .white.opacity(0.85) : Theme.muted)
-            Text("=")
-                .foregroundStyle(selected ? .white.opacity(0.65) : Theme.muted.opacity(0.7))
             Text(label.value)
                 .fontWeight(.semibold)
         }
-        .font(.caption2.monospaced())
+        .font(.caption)
         .padding(.horizontal, 8)
         .padding(.vertical, 4)
         .background(selected ? Theme.live : Theme.surface, in: Capsule())

@@ -38,13 +38,14 @@ import { SuggestionManager, createDiagnoseModels, diagnoseDue, runDiagnosis } fr
 import { localDay } from "./diagnose.js";
 import { DEVICE_MESSAGE, DEVICE_RETRY, deviceStep, latestTurn, sessionOutcome } from "./session-outcomes.js";
 import { questionHasVerifiedOwnerBlocker, buildCatchUpSummary, summaryCards, buildOwnerDecision, buildSupervisorDeck, computeBlockingImpact, deriveActorLabel, deriveBoardLabels, deriveCardProject, deriveSubchannel, extractExplicitQuestionPrRef, extractExplicitQuestionPrRefs, hasConflictingNamedRepoPr, isReviewerWork, needsOwnerDecision, noticeHoldScope, ownerInterruptionTier, prOnlyInRecoveryContext, resolveCanonicalCardProject } from "./cards.js";
-import { ADMIN_MERGE_WAIVER, executeAdminMerge, executeSafePrMerge, preflightAdminMerge } from "./intent-resolver.js";
+import { ADMIN_MERGE_WAIVER, executeAdminMerge, executeOrdinaryCardMerge, executeSafePrMerge, preflightAdminMerge } from "./intent-resolver.js";
 import { MergeAttempts, mergeAttemptKey } from "./merge-attempts.js";
 import { HANDOFF_RETRY_MS, HandoffQueue, handoffStaleReason } from "./handoff-queue.js";
 import { HandoffWatchStore, evaluateHandoffWatch, formatCharterHeaderForWorker } from "./handoff-watch.js";
 import { throttleFor } from "./github-throttle.js";
 import { AFFIRMATIVE_ANSWERS, applyPreferencePatch, classifyQuestionSlice, effectiveCheckinCooldownMs, isSuppressedByQuietCadence, isSuppressedFromProactiveChat, SAFE_SLICES, autoSliceAnswer, recordAutonomousSliceAction, recordPreferenceSignal, syncLearnedMergeHabitsToPreferences, checkinComposerInForce } from "./preferences.js";
-import { dedupeDecisionDeltas, reviewProactiveUpdateWithAgent, isProactiveCheckinMessage } from "./proactive-gate.js";
+import { dedupeDecisionDeltas, reviewProactiveUpdateWithAgent, isProactiveCheckinMessage, REWRITE_ONLY_KINDS } from "./proactive-gate.js";
+import { buildHumanRewriteContext, cleanSessionLabel, formatHumanFollowUpUpdate } from "./human-update.js";
 import {
   CHECKIN_DRAFT_TTL_MS,
   CHECKIN_FAILURES_BEFORE_FALLBACK,
@@ -4909,7 +4910,10 @@ Command preview: ${card.command ?? "(not supplied)"}`,
         || visibleCards.has(q.id)).map((question) => {
         const projected = visibleCards.get(question.id);
         if (projected && ["completed", "owner-step"].includes(question.kind)) {
-          question = { ...question, title: projected.headline, body: projected.summary, kind: projected.kind,
+          // Question-only clients need the instruction as well as the status.
+          const step = projected.kind === "blocker" && projected.brief?.decision;
+          const body = step && !projected.summary.includes(step) ? projected.summary + "\n" + step : projected.summary;
+          question = { ...question, title: projected.headline, body, kind: projected.kind,
             decisionHeadline: projected.decisionHeadline, decisionFact: projected.decisionFact,
             decisionAction: projected.primaryAction, options: projected.options, canReply: projected.canReply,
             prRef: projected.prRef, prUrl: projected.prUrl,
@@ -9511,6 +9515,12 @@ Command preview: ${card.command ?? "(not supplied)"}`,
         ...(proactive ? { proactive: true, proactiveMeta } : {})
       };
     };
+    const rewriteSourceText = typeof metadata?.rawContext === "string" && metadata.rawContext.trim()
+      ? metadata.rawContext.trim().slice(0, 2400)
+      : null;
+    const cleanMetadata = metadata && typeof metadata === "object"
+      ? Object.fromEntries(Object.entries(metadata).filter(([k]) => k !== "rawContext"))
+      : {};
     if (workerOnlyPaired && metadata?.kind === "follow_through_verification") {
       const noticeId = stableMsgId || `msg_ftw_${shortHash(`${dedupeKey || cleanContent}:${nowMs}`)}`;
       this.store.enqueuePendingChatNotice({
@@ -9526,7 +9536,7 @@ Command preview: ${card.command ?? "(not supplied)"}`,
         threadRootId: resolvedThreadRootId,
         replyToText: resolvedReplyToText,
         proactive: proactive !== false,
-        metadata
+        metadata: rewriteSourceText ? { ...cleanMetadata, rawContext: rewriteSourceText } : cleanMetadata
       });
       if (dedupeKey) this.store.recordSupervisorChatNotice(dedupeKey, cleanContent);
       if (proactive) this.store.recordProactiveChatAt(nowMs);
@@ -9545,7 +9555,7 @@ Command preview: ${card.command ?? "(not supplied)"}`,
           sessionId: "devices:supervisor:main",
           proactive: true,
           at: nowIso,
-          ...(Object.keys(metadata).length ? { metadata } : {})
+          ...(Object.keys(cleanMetadata).length ? { metadata: cleanMetadata } : {})
         });
       }
       return true;
@@ -9574,15 +9584,17 @@ Command preview: ${card.command ?? "(not supplied)"}`,
       this.usage.model("proactive", { skipped: "budget" });
       if (!sendUnreviewed) return { posted: false, deferred: true, reason: "model_budget" };
     }
-    const skipProactiveJudge = metadata?.kind === "follow_through_verification" && typeof this.deps.judgeProactiveUpdate !== "function";
+    const isRewriteOnly = REWRITE_ONLY_KINDS.has(metadata?.kind);
     if (!sendUnreviewed && proactive && !remoteRequired && typeof this.runtime?.hubProactiveGuard?.evaluate === "function") {
       const verdict = await this.runtime.hubProactiveGuard.evaluate({
         text: cleanContent,
+        sourceText: rewriteSourceText,
         kind: metadata?.kind ?? "proactive_supervisor_delta",
         decisionKeys: Array.isArray(metadata?.decisionKeys) ? metadata.decisionKeys : [],
         decisionTokens: Array.isArray(metadata?.decisionTokens) ? metadata.decisionTokens : [],
         decisionKinds: Array.isArray(metadata?.decisionKinds) ? metadata.decisionKinds : [],
-        alreadyAgentReviewed: skipProactiveJudge,
+        alreadyAgentReviewed: false,
+        rewriteOnly: isRewriteOnly,
         judgeFn: this.deps.judgeProactiveUpdate ?? null,
         persist: async (finalText, { agentReviewed: reviewedFlag }) => {
           const clamped = clampTailLines(redactSecrets(String(finalText ?? cleanContent).trim()), clampedMaxChars);
@@ -9611,16 +9623,18 @@ Command preview: ${card.command ?? "(not supplied)"}`,
       if (dedupeKey) this.store.recordSupervisorChatNotice(dedupeKey, cleanContent);
       this.store.recordProactiveChatAt(nowMs);
       return { posted: true, deliveredRemote: false, deliveredLocal, remoteRequired: false, messageId: stableMsgId };
-    } else if (!sendUnreviewed && !skipProactiveJudge && proactive && (!remoteRequired || typeof this.deps.judgeProactiveUpdate === "function")) {
+    } else if (!sendUnreviewed && proactive && (!remoteRequired || typeof this.deps.judgeProactiveUpdate === "function")) {
       const recentMessages = sessionStore?.getSession?.("devices:supervisor:main")?.messages ?? [];
       const verdict = await reviewProactiveUpdateWithAgent({
         candidateText: cleanContent,
+        sourceText: rewriteSourceText,
         kind: metadata?.kind ?? "proactive_supervisor_delta",
         decisionKeys: Array.isArray(metadata?.decisionKeys) ? metadata.decisionKeys : [],
         recentMessages,
         preferences: this.store.preferences(),
         modelProvider: this.runtime?.agentHost?.modelProvider ?? null,
-        judgeFn: this.deps.judgeProactiveUpdate ?? null
+        judgeFn: this.deps.judgeProactiveUpdate ?? null,
+        rewriteOnly: isRewriteOnly
       });
       agentReviewed = verdict.agentReviewed === true;
       // A request that went out is spend, whatever verdict (if any) came back.
@@ -9772,7 +9786,8 @@ Command preview: ${card.command ?? "(not supplied)"}`,
       const blockedAsk = item?.classified?.state === "needs-human"
         ? (item.classified.ask?.text || item.classified.reason)
         : null;
-      let replyExcerpt = clampText(stripAgentInternalMarkup(thread.lastAgentFull || thread.lastAgentText || ""), 800);
+      let rawFullReply = clampTextLines(stripAgentInternalMarkup(thread.lastAgentFull || thread.lastAgentText || ""), 2400);
+      let replyExcerpt = clampText(rawFullReply, 800);
       const ownerDirected = ["owner-message", "owner-queued", "owner-send", "owner-reply", "owner-answer"].includes(String(watch.source ?? ""));
       if (!replyExcerpt && ownerDirected && typeof this.readChatTranscript === "function") {
         try {
@@ -9780,8 +9795,9 @@ Command preview: ${card.command ?? "(not supplied)"}`,
           const msgs = Array.isArray(tr?.messages) ? tr.messages : [];
           for (let i = msgs.length - 1; i >= 0; i -= 1) {
             if (msgs[i]?.role === "assistant" && msgs[i]?.text) {
-              const candidate = clampText(stripAgentInternalMarkup(String(msgs[i].text)), 800);
-              if (candidate) { replyExcerpt = candidate; break; }
+              const candidateLines = clampTextLines(stripAgentInternalMarkup(String(msgs[i].text)), 2400);
+              const candidate = clampText(candidateLines, 800);
+              if (candidate) { rawFullReply = candidateLines; replyExcerpt = candidate; break; }
             }
           }
         } catch { /* best-effort transcript fallback */ }
@@ -9797,6 +9813,7 @@ Command preview: ${card.command ?? "(not supplied)"}`,
             ? "unverified"
             : "completed";
 
+      const fullDetail = errText || blockedAsk || openQ?.title || rawFullReply || "Turn finished";
       const detail = errText || blockedAsk || openQ?.title || replyExcerpt || "Turn finished";
       const shouldNotify = notifyPrefs.cadence !== "off"
         && !(notifyPrefs.cadence === "quiet_until_ready" && outcomeKind !== "error")
@@ -9807,34 +9824,41 @@ Command preview: ${card.command ?? "(not supplied)"}`,
 
       // Whenever an owner-directed session finishes its turn in an error, owner-blocker,
       // unverified goal, or completed state (without a redundant completed card), report
-      // the verified truth back to Supervisor chat. If the hub defers the notice, keep the
-      // watch open so a later scan retries delivery instead of dropping it.
+      // the verified truth back to Supervisor chat in clean human prose. If the hub defers
+      // the notice, keep the watch open so a later scan retries delivery instead of dropping it.
       if (shouldNotify) {
-        const label = clampText(redactSecrets(thread.title || thread.workspace || thread.key), 80);
-        const statusHeadline = outcomeKind === "error"
-          ? "hit a session error"
-          : outcomeKind === "blocked"
-            ? "stopped on an owner blocker"
-            : outcomeKind === "unverified"
-              ? "finished its turn without completing the tracked goal"
-              : "finished";
+        const label = cleanSessionLabel(thread.title || thread.workspace || activeGoal?.project || "Workstream", "Workstream", 72);
         const prRef = thread.prRefs?.[0] ?? null;
-        const lines = [
-          `**Post-send verification — ${label} ${statusHeadline}**`,
-          `- **Session:** \`${thread.key}\`${activeGoal ? ` · **Goal:** ${clampText(activeGoal.goal, 140)}` : ""}${prRef ? ` · **PR:** ${prRef}` : ""}`,
-          `- **What happened:** ${clampText(detail, 800)}`
-        ];
-        if (openQ?.id) {
-          const opts = (openQ.options ?? []).filter((o) => o !== "dismiss").join(" / ");
-          lines.push(`- **Action card:** \`${openQ.id}\`${opts ? ` (options: ${opts})` : ""}`);
-        }
-        const postRes = await this.postSupervisorChatUpdate(lines.join("\n"), {
+        const humanText = formatHumanFollowUpUpdate({
+          label,
+          outcomeKind,
+          detail: fullDetail,
+          prRef,
+          activeGoal,
+          openQ
+        });
+        const rawContext = buildHumanRewriteContext({
+          label,
+          outcomeKind,
+          prRef,
+          activeGoal,
+          openQ,
+          rawDetail: fullDetail
+        });
+        const postRes = await this.postSupervisorChatUpdate(humanText, {
           dedupeKey: `ftw:${thread.key}:${shortHash(detail)}`,
           minGapMs: 10 * MIN,
           replyToMessageId: watch.originMessageId ?? null,
           threadRootId: watch.threadRootId ?? watch.originMessageId ?? null,
           replyToText: watch.originTextSnippet || (watch.directiveSummary ? String(watch.directiveSummary).slice(0, 160) : null),
-          metadata: { kind: "follow_through_verification", threadKey: thread.key, outcome: outcomeKind, goalId: activeGoal?.id ?? null }
+          metadata: {
+            kind: "follow_through_verification",
+            threadKey: thread.key,
+            outcome: outcomeKind,
+            goalId: activeGoal?.id ?? null,
+            ...(openQ?.id ? { questionId: openQ.id } : {}),
+            rawContext
+          }
         });
         if (postRes?.deferred === true) {
           continue;
@@ -11922,9 +11946,10 @@ Command preview: ${card.command ?? "(not supplied)"}`,
 
     const codingMessages = [];
     let chats = [];
-    try { chats = coding.listAllChats({ includeArchived: true }) ?? []; } catch { chats = []; }
+    try { chats = coding.listAllChats({ includeArchived: false }) ?? []; } catch { chats = []; }
     for (const chat of chats) {
       if (!chat?.chatId) continue;
+      if (chat.archived === true || chat.archivedAt) continue;
       const lastSeq = Number.isSafeInteger(chat.lastSeq) ? chat.lastSeq : null;
       const cached = this._codingOwnerMessagesCache.get(chat.chatId);
       if (cached && lastSeq !== null && cached.lastSeq === lastSeq) {
@@ -11933,6 +11958,7 @@ Command preview: ${card.command ?? "(not supplied)"}`,
       }
       const normalized = [];
       let latestOwnerMessageId = null;
+      let firstOwnerMessageId = null;
       let events = [];
       try { events = coding.readAllEvents(chat.chatId) ?? []; } catch { events = []; }
       for (const event of events) {
@@ -11943,10 +11969,18 @@ Command preview: ${card.command ?? "(not supplied)"}`,
         const at = event.ts ?? event.at ?? event.createdAt ?? null;
         if (event.role === "user") {
           const eventSource = String(event.source ?? event.metadata?.origin ?? "").toLowerCase();
-          if (eventSource === "supervisor" || eventSource === "system" || eventSource === "cron") continue;
+          if (["supervisor", "system", "cron", "agent", "orchestrator"].includes(eventSource)) continue;
+          if (isSyntheticAgentDispatchNoise(raw)) continue;
           const text = ownerRequestText(raw, { includeReplies: true });
           if (!text) continue;
           if (isSyntheticAgentDispatchNoise(text)) continue;
+          const isNewGoal = /^\s*\/goal\b/i.test(text);
+          let replyToMessageId = null;
+          if (firstOwnerMessageId === null || isNewGoal) {
+            firstOwnerMessageId = eventId;
+          } else {
+            replyToMessageId = firstOwnerMessageId;
+          }
           latestOwnerMessageId = eventId;
           normalized.push({
             id: eventId,
@@ -11955,10 +11989,12 @@ Command preview: ${card.command ?? "(not supplied)"}`,
             content: text,
             createdAt: at,
             at,
+            ...(replyToMessageId ? { replyToMessageId } : {}),
             metadata: {
               authority: { kind: "owner" },
               source: "coding-chat",
               chatId: chat.chatId,
+              ...(replyToMessageId ? { replyToMessageId } : {}),
               ...(event.sourceEventKey ? { sourceEventKey: event.sourceEventKey } : {})
             }
           });
@@ -12207,6 +12243,7 @@ Command preview: ${card.command ?? "(not supplied)"}`,
       activeWork,
       ...this.requestDirectiveOptions(),
       followThroughWatches: this.store.state.followThroughWatches,
+      now: this.now(),
       // Cache the full bounded dashboard view; apply the caller's limit only
       // when returning it so a first small request cannot truncate later
       // refreshes for the Requests page.
@@ -14200,7 +14237,7 @@ Command preview: ${card.command ?? "(not supplied)"}`,
       if (mergeAttemptKey(card?.prRef ?? question.prRef) !== key) return false;
       const op = String(card?.primaryAction?.op ?? "");
       if (question.kind === "ready" || question.mergeAsk === true || card?.kind === "merge_ready"
-        || card?.adminMergeEligible === true || ["merge", "ship", "merge_and_deploy"].includes(op)) {
+        || card?.adminMergeCandidate === true || ["merge", "ship", "merge_and_deploy"].includes(op)) {
         return true;
       }
       if (question.meta?.ownerGate === "pr_merge") return true;
@@ -14342,11 +14379,11 @@ Command preview: ${card.command ?? "(not supplied)"}`,
     }
   }
 
-  async previewAdminMerge(cardId, { initiator = null } = {}) {
+  async previewAdminMerge(cardId, { initiator = null, inspect = false } = {}) {
     if (initiator !== "owner") return { ok: false, kind: "admin_merge", status: "owner_required", detail: ADMIN_MERGE_OWNER_ONLY };
     const target = this.adminMergeTarget(cardId);
     if (!target) {
-      this.noteClosedCardClick(cardId, "pr-admin-merge-preview");
+      if (!inspect) this.noteClosedCardClick(cardId, "pr-admin-merge-preview");
       return null;
     }
     if (!target.prRef) return { ok: false, kind: "admin_merge", status: "halted", reason: "no_pr", detail: "This card is not about a pull request." };
@@ -14365,6 +14402,24 @@ Command preview: ${card.command ?? "(not supplied)"}`,
       run: this.deps.run ?? runCommand,
       throttle: this.githubThrottle
     }));
+    // Concurrent cards for one PR share the GitHub read, not their pins.
+    const observed = preflight.plan?.headSha ?? preflight.ordinary?.headSha;
+    const pin = String(target.expectedHeadSha ?? "").toLowerCase();
+    if (observed && pin && (pin.length < 7 || !observed.startsWith(pin))) {
+      return { ok: false, status: "halted", reason: "head_changed", prRef: target.prRef,
+        detail: "This PR has new commits. Review the updated changes before merging." };
+    }
+    // Rendering a card must not mint consent, log a failed click or
+    // replace an earlier merge result. A stale preview gets the same target.
+    if (preflight.ordinary) {
+      return { ok: false, adminMergeEligible: false, kind: "merge", status: "ordinary_ready", reason: preflight.reason,
+        prRef: target.prRef, ordinary: preflight.ordinary, detail: preflight.detail };
+    }
+    if (inspect) {
+      if (!preflight.ok) return preflight;
+      return { ok: true, status: "review_required", prRef: target.prRef, headSha: preflight.plan.headSha,
+        adminMergeEligible: target.card?.adminMergeCandidate === true };
+    }
     if (!preflight.ok) {
       // Refused before anything could merge: the reason stays on every card
       // for this PR and in the action log (once, not per joined click).
@@ -14436,7 +14491,8 @@ Command preview: ${card.command ?? "(not supplied)"}`,
       return { ok: false, kind: "admin_merge", status: "consent_required", detail: `That Admin Merge confirmation expired or was already used. Preview Admin Merge again and confirm.${lastLine}`, ...(last ? { mergeAttempt: last } : {}) };
     }
     const headSha = String(consent.headSha ?? "").trim().toLowerCase();
-    if (issued.questionId !== target.question.id || consent.action !== issued.action
+    if (issued.questionId !== target.question.id || mergeAttemptKey(issued.prRef) !== mergeAttemptKey(target.prRef)
+        || consent.action !== issued.action
         || consent.repo !== issued.repo || consent.number !== issued.number || headSha !== issued.headSha
         || consent.baseRef !== issued.baseRef) {
       return { ok: false, kind: "admin_merge", status: "consent_mismatch", detail: `The confirmation does not match the Admin Merge you previewed (${issued.prRef} at ${issued.headSha.slice(0, 7)} into ${issued.baseRef}). Nothing was merged.` };
@@ -14472,14 +14528,21 @@ Command preview: ${card.command ?? "(not supplied)"}`,
         throttle: this.githubThrottle
       });
       const merged = outcome.status === "merged" || outcome.status === "already_merged";
+      const waivedReview = outcome.adminOverride === true;
       if (merged) this.recordPrOutcome(issued.prRef, this.mergeOutcomeRecord(outcome, issued.headSha), { via: "live-action" });
+      const ordinary = outcome.adminOverride === false;
+      if (ordinary && attempt) attempt.kind = "merge";
       this.store.updateAction(intent.id, {
+        // Keep the original consent, but do not teach the preference miner
+        // that an ordinary merge used an admin waiver.
+        ...(ordinary ? { kind: "pr-merge", playbook: "owner-merge" } : {}),
         status: merged ? "done" : "blocked",
         reason: outcome.detail,
         ...(outcome.retryAt ? { retryAt: outcome.retryAt } : {}),
         clicks: attempt?.clicks ?? 1,
         adminMerge: {
           ...intent.adminMerge,
+          waived: outcome.waived ?? [],
           result: outcome.status,
           resultReason: outcome.reason ?? null,
           githubLogin: outcome.githubLogin ?? null,
@@ -14488,21 +14551,21 @@ Command preview: ${card.command ?? "(not supplied)"}`,
       });
       let cleared = [];
       if (merged) {
-        this.store.resolveQuestion(target.question.id, outcome.status === "merged" ? `admin merged ${issued.prRef}` : `merged ${issued.prRef}`, PR_CLOSED);
+        this.store.resolveQuestion(target.question.id, waivedReview ? `admin merged ${issued.prRef}` : `merged ${issued.prRef}`, PR_CLOSED);
         this.resolveOutreach(target.question, "merged", "acted");
-        cleared = this.clearMergedPrCards(issued.prRef, { exceptId: target.question.id, via: "admin merge" });
-        this.store.savePreferences(recordPreferenceSignal(this.store.preferences(), {
+        cleared = this.clearMergedPrCards(issued.prRef, { exceptId: target.question.id, via: waivedReview ? "admin merge" : "merge" });
+        if (waivedReview) this.store.savePreferences(recordPreferenceSignal(this.store.preferences(), {
           type: "admin_merge",
           question: target.question,
           prRef: issued.prRef,
           now: this.now()
         }));
-        this.emitFleet("pr-admin-merged");
+        this.emitFleet(waivedReview ? "pr-admin-merged" : "pr-merged");
       } else {
         this.emitFleet("pr-admin-merge-halted");
       }
       const { plan: _plan, ...rest } = outcome;
-      return { kind: "admin_merge", ...rest, auditId: intent.id, ...(cleared.length ? { clearedCards: cleared } : {}) };
+      return { kind: outcome.adminOverride === false ? "merge" : "admin_merge", ...rest, auditId: intent.id, ...(cleared.length ? { clearedCards: cleared } : {}) };
     });
     if (joined) return this.joinedMergeResult("admin_merge", attempt, result);
     return { ...result, ...(attempt ? { mergeAttempt: this.mergeAttempts.view(issued.prRef) } : {}) };
@@ -14545,7 +14608,7 @@ Command preview: ${card.command ?? "(not supplied)"}`,
     return { ...result, ...(delivery ? { delivery } : {}), ...(outcome ? { outcome } : {}) };
   }
 
-  async _actCard(cardId, { op = "primary", value = null, confirmed = false, clarification = null, instructions = null, images = null, deadlineAt = null, items = null, skip = null, actor = null, actorVia = null, answerActor = null } = {}) {
+  async _actCard(cardId, { expected = null, op = "primary", value = null, confirmed = false, clarification = null, instructions = null, images = null, deadlineAt = null, items = null, skip = null, actor = null, actorVia = null, answerActor = null } = {}) {
     const id = String(cardId ?? "").trim();
     if (!id) return null;
     const cardActorBy = (typeof actor === "object" && actor !== null ? actor.by : actor) || "owner";
@@ -14732,7 +14795,7 @@ Command preview: ${card.command ?? "(not supplied)"}`,
             || prefs.mergePolicy === "admin_when_owner_approves"
             || prefs.mergePolicy === "auto_admin_when_green");
         const expectedHeadSha = this.mergeHeadFor(prRef, card, question, currentState.cards);
-        const mergeOutcome = await executeSafePrMerge({
+        const mergeOptions = {
           throttle: this.githubThrottle,
           prRef,
           expectedHeadSha,
@@ -14741,7 +14804,10 @@ Command preview: ${card.command ?? "(not supplied)"}`,
           config: this.config,
           ghBin: this.config.bins?.gh ?? "gh",
           run: this.deps.run ?? runCommand
-        });
+        };
+        const mergeOutcome = expected?.ordinaryOnly === true
+          ? await executeOrdinaryCardMerge({ target: expected, ...mergeOptions })
+          : await executeSafePrMerge(mergeOptions);
 
         const playbookPrefix = cardActorBy === "owner" ? "owner" : "client";
         if (mergeOutcome.status === "merged" || mergeOutcome.status === "already_merged") {

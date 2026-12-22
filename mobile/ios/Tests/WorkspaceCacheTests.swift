@@ -109,6 +109,10 @@ final class WorkspaceCacheTests: XCTestCase {
         XCTAssertNotNil(app.pendingActionsError)
         XCTAssertNil(app.clarificationsError)
         XCTAssertEqual(app.inboxBadgeCount, actions.count + 1)
+        app.acceptFleetState(FleetState(cards: [SupervisorCard(id: "ask", headline: "Choose a region")]))
+        XCTAssertEqual(app.inboxBadgeCount, 1)
+        XCTAssertEqual(app.inboxBadgeCount, app.ownerDecisions.count)
+        XCTAssertEqual(app.workspace.pendingActions, actions)
         XCTAssertEqual(model().workspace.clarifications?.first?.id, "clar_workspace")
     }
 

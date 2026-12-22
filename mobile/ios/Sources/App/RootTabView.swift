@@ -196,15 +196,15 @@ struct RootTabView: View {
         @Bindable var model = model
         return TabView(selection: $model.selectedTab) {
             Tab("Today", systemImage: "sun.max", value: AppTab.today) {
-                withSupportingChat(TodayView(onRevoked: onRevoked))
+                withSupportingChat(TodayView(onRevoked: onRevoked)).railSafeContent()
             }
             Tab("Tasks", systemImage: "checklist", value: AppTab.tasks) {
-                withSupportingChat(TasksView())
+                withSupportingChat(TasksView()).railSafeContent()
             }
             Tab("Inbox", systemImage: "tray", value: AppTab.inbox) {
-                withSupportingChat(InboxView())
+                withSupportingChat(InboxView()).railSafeContent()
             }.badge(model.inboxBadgeCount)
-            Tab("Chat", systemImage: "bubble.left.and.bubble.right", value: AppTab.chat) { ChatView() }
+            Tab("Chat", systemImage: "bubble.left.and.bubble.right", value: AppTab.chat) { ChatView().railSafeContent() }
         }
         // iOS 27.1 places the system tab and navigation bars around Duo's
         // status bar and camera. Keep this same hierarchy across every pose
@@ -269,5 +269,16 @@ struct WorkspaceChatToolbar: ToolbarContent {
                 .accessibilityIdentifier("toggle-chat-pane")
             }
         }
+    }
+}
+
+
+// Keep horizontally scrolling content inside the tab's safe bounds.
+// Apply to each destination, not the TabView: the system owns the rail.
+extension View {
+    func railSafeContent() -> some View {
+        self.frame(maxWidth: .infinity, maxHeight: .infinity)
+            .clipped()
+            .padding(.trailing, 8)
     }
 }

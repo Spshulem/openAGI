@@ -920,13 +920,32 @@ function verifyKind(task) {
   return null;
 }
 
+function detectStructuredDecisionAsk(rawText) {
+  const stripped = stripMarkdown(rawText);
+  const match = /\bDecision:\s*([^\n]+(?:\n(?!\s*(?:Options?|Recommendation|Original question|Context|Next):)[^\n]+)*)/i.exec(stripped);
+  if (!match) return null;
+  const decisionText = match[1].replace(/\s+/g, " ").trim();
+  if (!decisionText || decisionText.length < 12) return null;
+  const hasOptionsOrImperative = /\bOptions?:\s*/i.test(stripped)
+    || /\b(?:decide|choose|confirm|sign\s+in|refresh|approve|authorize|pick|select)\b/i.test(decisionText);
+  if (!hasOptionsOrImperative) return null;
+  const options = listedOptions(stripped);
+  const hit = OUT_OF_SCOPE_PATTERNS.find(({ pattern }) => pattern.test(decisionText));
+  return {
+    kind: "needs-human",
+    topic: hit ? hit.topic : "decision",
+    options,
+    text: decisionText
+  };
+}
+
 function detectAsk(raw) {
   if (!raw) return null;
   // "**Blocked on:** your call" reads as "Blocked on: your call".
   const text = stripMarkdown(raw);
   const sentences = splitSentences(text);
   const askIndexes = sentences.map((sentence, index) => (isAsk(sentence) ? index : -1)).filter((index) => index >= 0);
-  if (!askIndexes.length) return null;
+  if (!askIndexes.length) return detectStructuredDecisionAsk(raw);
   const askText = askIndexes.map((index) => sentences[index]).join(" ");
   const options = listedOptions(text);
   const recommended = /\(recommended\)/i.test(text);

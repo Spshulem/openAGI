@@ -126,6 +126,102 @@ test("Admin Merge runs one gh pr merge --admin bound to the consented head and r
   assert.deepEqual(gh.merges(), [["gh", "pr", "merge", "42", "--repo", REPO, "--admin", "--squash", "--match-head-commit", SHA]]);
 });
 
+const cleanView = { mergeStateStatus: "CLEAN", reviewDecision: "APPROVED" };
+
+test("CLEAN after exact Admin approval uses one ordinary pinned write and no waiver", async () => {
+  const gh = fakeGh({ plainMerge: { code: 0 } });
+  const t = tempSupervisor(gh);
+  try {
+    const preview = await t.post(t.question.id, { preview: true });
+    Object.assign(gh.view, cleanView);
+    const result = (await t.post(t.question.id, { consent: preview.body.result.consent })).body.result;
+    assert.equal(result.status, "merged");
+    assert.equal(result.kind, "merge");
+    assert.equal(result.adminOverride, false);
+    assert.deepEqual(result.waived, []);
+    assert.equal(result.mergeAttempt.kind, "merge");
+    assert.equal(adminAudit(t.supervisor).length, 0, "an ordinary merge must not teach an admin habit");
+    const audit = t.supervisor.store.action(result.auditId);
+    assert.equal(audit.kind, "pr-merge");
+    assert.deepEqual(audit.adminMerge.waived, []);
+    assert.deepEqual(gh.merges(), [["gh", "pr", "merge", "42", "--repo", REPO, "--squash", "--match-head-commit", SHA]]);
+    assert.equal(t.delivered.length, 0);
+  } finally { t.cleanup(); }
+});
+
+test("render checks never issue consent; a CLEAN preview offers one pinned ordinary action", async () => {
+  const gh = fakeGh({ plainMerge: { code: 0 } });
+  const t = tempSupervisor(gh);
+  try {
+    t.supervisor.store.savePreferences({ allowAdminMergeOnOwnerApproval: true, mergePolicy: "admin_when_owner_approves" });
+    const inspect = async () => (await t.post(t.question.id, { preview: true, inspect: true })).body.result;
+    const blocked = await inspect();
+    assert.equal(blocked.adminMergeEligible, true);
+    assert.equal(blocked.consent, undefined);
+    Object.assign(gh.view, cleanView);
+    const clean = await inspect();
+    assert.equal(clean.status, "ordinary_ready");
+    assert.equal(clean.ordinary.headSha, SHA);
+    assert.equal(t.supervisor.adminMergeConsents.size, 0);
+    const stalePreview = (await t.post(t.question.id, { preview: true })).body.result;
+    assert.deepEqual(stalePreview.ordinary, clean.ordinary);
+    assert.equal(stalePreview.consent, undefined);
+    assert.equal(gh.merges().length, 0);
+    const result = await t.post(t.question.id, { op: "merge", expected: { ...clean.ordinary, ordinaryOnly: true } }, "act");
+    assert.equal(result.body.result.status, "merged");
+    assert.equal(gh.merges().length, 1);
+    assert.equal(gh.merges()[0].includes("--admin"), false);
+  } finally { t.cleanup(); }
+});
+
+test("inspection hides Admin Merge when a second branch rule blocks it and does not record a click", async () => {
+  const gh = fakeGh({ rules: [{ type: "pull_request" }, { type: "merge_queue" }] });
+  const t = tempSupervisor(gh);
+  try {
+    t.supervisor.store.savePreferences({ allowAdminMergeOnOwnerApproval: true });
+    const result = (await t.post(t.question.id, { preview: true, inspect: true })).body.result;
+    assert.equal(result.reason, "other_rule");
+    assert.notEqual(result.adminMergeEligible, true);
+    assert.equal(result.consent, undefined);
+    assert.equal(t.supervisor.store.actions(50).filter((a) => a.kind === "pr-admin-merge-preview").length, 0);
+    assert.equal(gh.merges().length, 0);
+  } finally { t.cleanup(); }
+});
+
+test("ordinary approval never escalates when review becomes required again", async () => {
+  const gh = fakeGh({ view: cleanView });
+  const t = tempSupervisor(gh);
+  try {
+    t.supervisor.store.savePreferences({ allowAdminMergeOnOwnerApproval: true, mergePolicy: "admin_when_owner_approves" });
+    const clean = (await t.post(t.question.id, { preview: true, inspect: true })).body.result;
+    Object.assign(gh.view, { mergeStateStatus: "BLOCKED", reviewDecision: "REVIEW_REQUIRED" });
+    const result = await t.post(t.question.id, { op: "merge", expected: { ...clean.ordinary, ordinaryOnly: true } }, "act");
+    assert.equal(result.body.result.reason, "review_required");
+    assert.equal(gh.merges().length, 0);
+  } finally { t.cleanup(); }
+});
+
+test("CLEAN is insufficient when head, base, CI, conflicts or required checks disagree", async () => {
+  for (const [view, reason, checks] of [
+    [{ headRefOid: NEW_SHA }, "head_changed"],
+    [{ baseRefName: "other" }, "base_changed"],
+    [{ mergeable: "CONFLICTING" }, "merge_conflict"],
+    [{ statusCheckRollup: null }, "checks_unknown"],
+    [{ statusCheckRollup: [{ name: "ci", status: "QUEUED" }] }, "ci_pending"],
+    [{ statusCheckRollup: [{ name: "ci", state: "FAILURE" }] }, "ci_failed"],
+    [{}, "required_checks_not_passing", { code: 1, stderr: "required check not posted" }]
+  ]) {
+    const gh = fakeGh({ view: { ...cleanView, ...view }, checks });
+    const result = await executeAdminMerge({ prRef: PR, consent: consentFor(), run: gh.run });
+    assert.equal(result.reason, reason);
+    assert.equal(gh.merges().length, 0);
+  }
+  const denied = fakeGh({ view: cleanView, plainMerge: { code: 1, stderr: DENIAL } });
+  assert.equal((await executeAdminMerge({ prRef: PR, consent: consentFor(), run: denied.run })).reason, "github_rejected");
+  assert.equal(denied.merges().length, 1);
+  assert.equal(denied.merges()[0].includes("--admin"), false);
+});
+
 test("Admin Merge without exact consent never calls GitHub", async () => {
   for (const consent of [
     null,
@@ -346,7 +442,7 @@ test("Admin Merge only waives a required review: every other blocker halts with 
   const cases = [
     [{ view: { reviewDecision: "CHANGES_REQUESTED" } }, "changes_requested"],
     [{ view: { reviewDecision: "APPROVED" } }, "blocked_other"],
-    [{ view: { mergeStateStatus: "CLEAN", reviewDecision: "APPROVED" } }, "nothing_to_waive"],
+    [{ view: { mergeStateStatus: "CLEAN", reviewDecision: "REVIEW_REQUIRED" } }, "nothing_to_waive"],
     [{ view: { mergeStateStatus: "DIRTY", mergeable: "CONFLICTING" } }, "merge_conflict"],
     [{ view: { mergeable: "UNKNOWN" } }, "mergeability_unknown"],
     [{ view: { mergeStateStatus: "BEHIND" } }, "behind_base"],

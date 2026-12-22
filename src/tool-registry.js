@@ -15,6 +15,8 @@ import {
   isBareAssent,
   isConversationalAssentOrChoice,
   isOwnerPrincipal,
+  isOwnerStatusOrProgressQuery,
+  isReadOnlyDiagnosticSend,
   isSupervisorActionableDirective,
   matchesActionTargetBinding,
   ownerAuthorityEnabled,
@@ -654,8 +656,20 @@ export class ToolRegistry {
     // intentCovers, the decisions check), which is how every reply to a
     // check-in was judged before check-ins were model-written.
     const assentToModelCheckin = turn.modelCheckinPending === true && isBareAssent(turn.intent ?? "");
-    const directiveMatch = categoryDirectiveAllowed && !assentToModelCheckin
-      && isSupervisorActionableDirective(turn.intent ?? "", { previousAssistantText: prevAssistant });
+    const readOnlyStatusCheckAllowed = Boolean(
+      categoryAutoApprove
+      && categoryId === "session_messaging"
+      && !hardRedLine
+      && !categoryAlwaysAsk
+      && !assentToModelCheckin
+      && isOwnerNonVoice
+      && tool.name === "fleet_send_message"
+      && isOwnerStatusOrProgressQuery(turn.intent ?? "")
+      && isReadOnlyDiagnosticSend(args?.message ?? "")
+    );
+    const directiveMatch = (categoryDirectiveAllowed && !assentToModelCheckin
+      && isSupervisorActionableDirective(turn.intent ?? "", { previousAssistantText: prevAssistant }))
+      || readOnlyStatusCheckAllowed;
     const autoCategoryUntainted = categoryAutoApprove && !turn.untrusted && !conversationalCover;
     const refinedBinding = turn.refinedConfirmedTools instanceof Map
       ? (turn.refinedConfirmedTools.get(tool.name) ?? null)
@@ -667,7 +681,18 @@ export class ToolRegistry {
       && refinedBinding
       && matchesActionTargetBinding(refinedBinding, tool.name, args)
     );
-    const autoApproved = isNonDestructiveOwnerBookkeeping || directiveMatch || conversationalCover || refinedConfirmed;
+    const SESSION_PIVOT_CATEGORIES = new Set(["session_messaging", "session_launch"]);
+    const sessionPivotConfirmed = Boolean(
+      !hardRedLine
+      && !isAutonomyPreferenceMutation
+      && !categoryAlwaysAsk
+      && isOwnerNonVoice
+      && categoryId
+      && SESSION_PIVOT_CATEGORIES.has(categoryId)
+      && turn.approvedSessionPivot
+      && Number(turn.approvedSessionPivot.remaining) > 0
+    );
+    const autoApproved = isNonDestructiveOwnerBookkeeping || directiveMatch || conversationalCover || refinedConfirmed || sessionPivotConfirmed;
     const intentAuthorizesTool = !assentToModelCheckin && (isAutonomyPreferenceMutation
       ? intentFamilies(turn.intent ?? "").includes("preferences")
       : intentCovers(turn.intent ?? "", tool.name));
@@ -691,12 +716,17 @@ export class ToolRegistry {
     if (refinedConfirmed && !insist) {
       turn.refinedConfirmedTools.delete(tool.name);
     }
+    if (sessionPivotConfirmed && !insist && turn.approvedSessionPivot) {
+      turn.approvedSessionPivot.remaining = Math.max(0, Number(turn.approvedSessionPivot.remaining) - 1);
+    }
     const allowedByCategory = (categoryAutoApprove && (directiveMatch || autoCategoryUntainted))
       ? categoryId
       : (isNonDestructiveOwnerBookkeeping && categoryId && turn.supervisorAutoApprove !== true)
         ? categoryId
         : null;
-    let approvedBy = allowedByCategory ? `owner:${owner.via}:category:${allowedByCategory}` : `owner:${owner.via}`;
+    let approvedBy = allowedByCategory
+      ? `owner:${owner.via}:category:${allowedByCategory}`
+      : (sessionPivotConfirmed ? `owner:${owner.via}:failover-pivot` : `owner:${owner.via}`);
     if (
       tainted
       && !insist
@@ -751,7 +781,7 @@ export class ToolRegistry {
       ?? (autoApproved && categoryId ? categoryId : null);
     // A category label can also accompany the owner's assent. Keep actual
     // automatic authorization separate from owner authorization in the receipt.
-    const approvalSource = isNonDestructiveOwnerBookkeeping || ((directiveMatch || autoCategoryUntainted) && !conversationalCover)
+    const approvalSource = isNonDestructiveOwnerBookkeeping || ((directiveMatch || autoCategoryUntainted) && !conversationalCover && !sessionPivotConfirmed)
       ? "automatic" : "owner";
     const claim = this.pendingActions.recordOwnerApproved({
       toolName: tool.name, args, context, summary, reason: context.__reason ?? null,
@@ -2472,19 +2502,27 @@ export function registerCoreTools(registry, runtime) {
 
   registry.register({
     name: "complete_task",
-    description: "Mark a task as completed. Moves it to the 'done' bucket.",
+    description: "Mark a task as completed. Moves it to the 'done' bucket. Pass a concise summary of the answer, findings, or outcome when finishing research, status checks, or auto-routed tasks.",
     parameters: {
       type: "object",
       properties: {
         id: { type: "string" },
-        completedVia: { type: "string", description: "Why/how it was completed (e.g. 'manual', 'observed-rize-activity', 'linear-webhook')." }
+        completedVia: { type: "string", description: "Why/how it was completed (e.g. 'manual', 'observed-rize-activity', 'linear-webhook')." },
+        summary: { type: "string", description: "Concise summary of the answer, findings, or outcome (saved on the completed task and delivered back to the user when the task requests report-back)." }
       },
       required: ["id"],
       additionalProperties: false
     },
     handler: async (args, context) => {
-      const task = runtime.tasks.complete(args.id, args.completedVia ?? "agent", { byAgent: true, signal: context?.__signal ?? null });
-      return task ? { id: task.id, status: task.status } : { error: "unknown task" };
+      const hasSummary = typeof args.summary === "string" && args.summary.trim().length > 0;
+      const task = runtime.tasks.complete(args.id, args.completedVia ?? "agent", {
+        byAgent: true,
+        signal: context?.__signal ?? null,
+        ...(hasSummary ? { resultSummary: args.summary } : {})
+      });
+      return task
+        ? { id: task.id, status: task.status, ...(task.resultSummary ? { resultSummary: task.resultSummary } : {}) }
+        : { error: "unknown task" };
     }
   });
 
@@ -3249,38 +3287,51 @@ export function registerPebbleNotesTool(registry, runtime) {
     handler: async (args) => {
       const query = typeof args?.query === "string" ? args.query.trim() : "";
       const limit = Number.isFinite(Number(args?.limit)) ? Math.max(1, Math.min(50, Math.floor(Number(args.limit)))) : 10;
-      let notes = [];
+      const fallbackSearch = (all) => {
+        if (!query) return [...all].reverse().slice(0, limit);
+        const lower = query.toLowerCase();
+        const tokens = lower.split(/\s+/).filter(Boolean);
+        return all
+          .map((n) => {
+            const hay = `${n.title ?? ""} ${n.text ?? ""} ${(n.tags ?? []).join(" ")}`.toLowerCase();
+            let score = hay.includes(lower) ? 3 : 0;
+            for (const tok of tokens) if (hay.includes(tok)) score += 1;
+            return { n, score };
+          })
+          .filter((x) => x.score > 0)
+          .sort((a, b) => (b.score - a.score) || String(b.n.createdAt ?? "").localeCompare(String(a.n.createdAt ?? "")))
+          .slice(0, limit)
+          .map((x) => x.n);
+      };
+
+      let pebbleNotes = [];
       if (typeof runtime.pebblePeri?.searchNotes === "function") {
-        notes = runtime.pebblePeri.searchNotes({ query, limit });
+        pebbleNotes = runtime.pebblePeri.searchNotes({ query, limit });
       } else {
         const notesPath = path.join(runtime.dataDir ?? resolveDataDir(), "pebble", "peri-notes.json");
-        const all = readJsonFile(notesPath, { notes: [] })?.notes ?? [];
-        if (!query) {
-          notes = [...all].reverse().slice(0, limit);
-        } else {
-          const lower = query.toLowerCase();
-          const tokens = lower.split(/\s+/).filter(Boolean);
-          notes = all
-            .map((n) => {
-              const hay = `${n.title ?? ""} ${n.text ?? ""} ${(n.tags ?? []).join(" ")}`.toLowerCase();
-              let score = hay.includes(lower) ? 3 : 0;
-              for (const tok of tokens) if (hay.includes(tok)) score += 1;
-              return { n, score };
-            })
-            .filter((x) => x.score > 0)
-            .sort((a, b) => (b.score - a.score) || String(b.n.createdAt ?? "").localeCompare(String(a.n.createdAt ?? "")))
-            .slice(0, limit)
-            .map((x) => x.n);
-        }
+        pebbleNotes = fallbackSearch(readJsonFile(notesPath, { notes: [] })?.notes ?? []);
       }
+
+      let intakeNotes = [];
+      if (typeof runtime.textIntake?.searchNotes === "function") {
+        intakeNotes = runtime.textIntake.searchNotes({ query, limit });
+      } else {
+        const intakeNotesPath = path.join(runtime.dataDir ?? resolveDataDir(), "intake", "notes.json");
+        intakeNotes = fallbackSearch(readJsonFile(intakeNotesPath, { notes: [] })?.notes ?? []);
+      }
+
+      const merged = [...pebbleNotes, ...intakeNotes]
+        .sort((a, b) => String(b.createdAt ?? "").localeCompare(String(a.createdAt ?? "")))
+        .slice(0, limit);
       return {
-        count: notes.length,
-        notes: notes.map((n) => ({
+        count: merged.length,
+        notes: merged.map((n) => ({
           id: n.id,
           title: n.title ?? null,
           text: n.text,
+          source: n.source ?? "pebble-index",
           tags: Array.isArray(n.tags) ? n.tags : [],
-          recordedAt: n.recordedAt ?? null,
+          recordedAt: n.recordedAt ?? n.capturedAt ?? null,
           createdAt: n.createdAt ?? null
         }))
       };

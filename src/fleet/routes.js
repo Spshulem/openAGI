@@ -943,6 +943,7 @@ export function createFleetRoute({ supervisor, pendingActions, dataDir, actAnswe
               portfolio,
               activeWork,
               followThroughWatches: supervisor.store?.state?.followThroughWatches ?? [],
+              ...(typeof supervisor.now === "function" ? { now: supervisor.now() } : {}),
               limit,
               statusFilter: status || null,
               projectFilter: project || null,
@@ -1923,7 +1924,7 @@ export function createFleetRoute({ supervisor, pendingActions, dataDir, actAnswe
         const body = (await readObject(readBody)) ?? {};
         let outcome;
         if (body.preview === true) {
-          outcome = await supervisor.previewAdminMerge(cardId, { initiator: "owner" });
+          outcome = await supervisor.previewAdminMerge(cardId, { initiator: "owner", inspect: body.inspect === true });
         } else {
           const c = isPlainObject(body.consent) ? body.consent : null;
           const consent = c && typeof c.token === "string" && c.token.length <= 64
@@ -1940,7 +1941,8 @@ export function createFleetRoute({ supervisor, pendingActions, dataDir, actAnswe
           logCardActRejection({ route: "cards.admin-merge", cardId, op: body.preview === true ? "preview" : "confirm", status: resp.status, code: resp.body?.code ?? "closed", reason: resp.body?.reason ?? null, detail: resp.body?.error, actor: resolvedActor, actorVia: resolvedActorVia });
           return resp;
         }
-        if (outcome.ok === false) {
+        if (body.preview === true && body.inspect === true) return ok({ result: outcome });
+        if (outcome.ok === false && !outcome.ordinary) {
           logCardActRejection({ route: "cards.admin-merge", cardId, op: body.preview === true ? "preview" : "confirm", status: 200, code: outcome.status ?? "halted", reason: outcome.reason ?? null, detail: outcome.detail, actor: resolvedActor, actorVia: resolvedActorVia });
         }
         return ok({ result: outcome, state: state() });

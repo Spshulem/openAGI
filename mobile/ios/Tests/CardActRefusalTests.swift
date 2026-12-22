@@ -185,7 +185,7 @@ final class CardActRefusalTests: XCTestCase {
         XCTAssertFalse(note.text.contains("Nothing was merged"))
     }
 
-    func testAdminMergeEligibleExposesOneTapAdminMergeChoiceOnReviewWaitCard() {
+    func testCachedAdminMergeFlagCannotInventAnAdminButton() {
         let view = SupervisorDecisionView(
             goal: .init(title: "Fix Loopit call privacy access", text: nil, unknown: false),
             status: .init(done: [], blocked: ["Waiting on Nikhil's approval"], unverified: [], prs: [], unknown: false),
@@ -213,9 +213,7 @@ final class CardActRefusalTests: XCTestCase {
         )
         let choices = DecisionContract.choices(for: card)
         let adminChoice = choices.first { $0.label == "Admin merge" }
-        XCTAssertNotNil(adminChoice)
-        XCTAssertEqual(adminChoice?.action.op, "merge")
-        XCTAssertEqual(adminChoice?.adminBypass, true)
-        XCTAssertEqual(adminChoice?.recommended, false)
+        XCTAssertNil(adminChoice)
+        XCTAssertEqual(choices.map(\.label), ["Authorize after approval", "Hold merge"])
     }
 }

@@ -88,7 +88,7 @@ test("TaskStore preserves top-level keys while storing Board sourceMeta, key=val
   assert.equal(plain.sourceMeta, null);
   assert.deepEqual(Object.keys(plain).sort(), [
     "bucket", "category", "completedAt", "completedVia", "createdAt", "dependsOn",
-    "description", "dueDate", "id", "parentGoalId", "priority", "queue",
+    "description", "dueDate", "id", "parentGoalId", "priority", "queue", "resultSummary",
     "scheduledFor", "source", "sourceId", "sourceMeta", "sourceUrl", "status", "tags", "title", "updatedAt"
   ]);
 

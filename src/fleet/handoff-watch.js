@@ -18,6 +18,7 @@
 import path from "node:path";
 import { ensureDir, readJsonFile, writeJsonAtomic } from "../file-utils.js";
 import { SUPERVISOR_PREFIX, clampText, redactSecrets, shortHash } from "./contracts.js";
+import { cleanSessionLabel, stripTableAndPlumbing, truncateAtSentence } from "./human-update.js";
 import { checkHardRedLine } from "./precedent-memory.js";
 import { isWorkerFailure } from "./errors.js";
 
@@ -504,9 +505,10 @@ export function evaluateHandoffWatch({ watch, thread = null, project = null, own
     return { action: "close_archived", reason: "watched thread archived" };
   }
 
-  const label = clampText(
-    redactSecrets(project?.name || watch.projectName || thread?.title || thread?.workspace || watch.threadKey),
-    80
+  const label = cleanSessionLabel(
+    project?.name || watch.projectName || thread?.title || thread?.workspace || "Workstream",
+    "Workstream",
+    72
   );
 
   // Surface live interactive question cards or permission prompts immediately —
@@ -521,21 +523,20 @@ export function evaluateHandoffWatch({ watch, thread = null, project = null, own
       return { action: "wait" };
     }
     const lines = [
-      `**${label} is waiting on your input**`,
-      `- **Session:** \`${watch.threadKey}\``
+      `**${label} — needs your input**`
     ];
     for (let i = 0; i < pendingCardItems.length; i += 1) {
       const item = pendingCardItems[i];
       const qText = clampText(redactSecrets(normalizeWhitespace(item?.question || item?.header || "Owner decision")), 260);
-      const qPrefix = pendingCardItems.length > 1 ? `Q${i + 1}: ` : "Question: ";
-      lines.push(`- **${qPrefix}**${qText}`);
+      lines.push(pendingCardItems.length > 1 ? `${i + 1}. ${qText}` : qText);
       const opts = Array.isArray(item?.options)
         ? item.options.map((o) => clampText(redactSecrets(normalizeWhitespace(o)), 80)).filter(Boolean)
         : [];
       if (opts.length > 0) {
-        lines.push(`  Options: ${opts.map((o, idx) => `${idx + 1}. ${o}`).join(" | ")}`);
+        lines.push(`   Options: ${opts.map((o, idx) => `${idx + 1}. ${o}`).join(" | ")}`);
       }
     }
+    lines.push("", "**How to answer:** Reply here with your choice (or tap it in **Needs You**).");
     const summary = clampText(
       `${label} asked: ${pendingCardItems.map((it) => normalizeWhitespace(it?.question || it?.header || "")).filter(Boolean).join(" / ")}`,
       240
@@ -555,10 +556,9 @@ export function evaluateHandoffWatch({ watch, thread = null, project = null, own
       ? pendingPermission.actions.map((a) => clampText(redactSecrets(normalizeWhitespace(a?.label ?? "")), 60)).filter(Boolean)
       : [];
     const lines = [
-      `**${label} is waiting on your approval**`,
-      `- **Session:** \`${watch.threadKey}\``,
-      `- **Request:** ${permTitle}${permDetail ? ` — \`${permDetail}\`` : ""}`,
-      ...(actions.length > 0 ? [`- **Options:** ${actions.map((a, idx) => `${idx + 1}. ${a}`).join(" | ")}`] : [])
+      `**${label} — needs your approval**`,
+      `${permTitle}${permDetail ? ` — \`${permDetail}\`` : ""}`,
+      ...(actions.length > 0 ? [`**How to answer:** Reply with your choice (${actions.join(" / ")}) or tap it in **Needs You**.`] : ["**How to answer:** Reply here or approve it in **Needs You**."])
     ];
     const summary = clampText(`${label} needs approval: ${permTitle}`, 240);
     return { action: "report_question_card", cardSig, message: lines.join("\n"), summary };
@@ -628,10 +628,11 @@ export function evaluateHandoffWatch({ watch, thread = null, project = null, own
         ? ` (nudge delivery ${watch.lastNudgeStatus})`
         : "";
       const message = [
-        `**Handoff stalled — ${label} ${progressOnly ? "has only promised a check" : "has not replied"} (${minutesSilent}m)**`,
-        `- **Session:** \`${watch.threadKey}\``,
-        `- **Directive:** ${goalSnippet}`,
-        `- **Status:** Nudged ${stallNudges === 1 ? "once" : `${stallNudges} times`} with no response${nudgeStatusNote}${agentStatus ? ` (current state: \`${agentStatus}\`)` : ""}. Needs a retry, reassignment, or manual check.`
+        `**${label} — stalled (${minutesSilent}m)**`,
+        "",
+        `Asked: ${goalSnippet}. It ${progressOnly ? "only promised a check" : "hasn't replied"} after ${stallNudges === 1 ? "1 nudge" : `${stallNudges} nudges`}${nudgeStatusNote}.`,
+        "",
+        "**How to answer:** Reply **\"retry\"** to push it again, or tell me to reassign it."
       ].join("\n");
       return { action: "report_stalled", message };
     }
@@ -691,23 +692,22 @@ export function evaluateHandoffWatch({ watch, thread = null, project = null, own
     }
   }
 
-  const replyExcerpt = clampText(redactSecrets(normalizeWhitespace(replyText)), 340);
+  const replyExcerpt = truncateAtSentence(stripTableAndPlumbing(replyText), 320);
   const ownerGate = isHardOwnerGateText(replyText) || OWNER_RED_LINE_ASK_RE.test(replyText);
   const headline = ownerGate
-    ? `**Handoff update — ${label} needs your decision**`
-    : `**Handoff update — ${label} replied**`;
+    ? `**${label} — needs your decision**`
+    : `**${label} — update**`;
   const summary = clampText(
     `${label}: ${ownerGate ? "needs owner decision — " : ""}${replyExcerpt}`,
     280
   );
   const lines = [
     headline,
-    `- **Session:** \`${watch.threadKey}\``,
-    `- **Directive:** ${goalSnippet}`,
-    `- **Outcome:** ${replyExcerpt}`
+    "",
+    replyExcerpt || "Finished its latest turn."
   ];
-  if (iterationPushes > 0) {
-    lines.push(`- **Iterations pushed:** ${iterationPushes}/${maxPushes}`);
+  if (ownerGate) {
+    lines.push("", "**How to answer:** Reply here with your call.");
   }
   return {
     action: "report_outcome",

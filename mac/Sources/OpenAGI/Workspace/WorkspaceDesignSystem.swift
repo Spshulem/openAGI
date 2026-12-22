@@ -717,6 +717,7 @@ struct WorkspaceStatusCardSection: Equatable, Hashable {
     case needsReview
     case done
     case active
+    case muted
   }
 
   let title: String
@@ -759,12 +760,21 @@ enum WorkspaceMarkdownSectionGrouper {
   static func group(_ blocks: [WorkspaceMarkdownBlock]) -> [WorkspaceMarkdownDisplayItem] {
     var result: [WorkspaceMarkdownDisplayItem] = []
     var statusCardCount = 0
+    var ownerSectionLevel: Int?
     var i = 0
     while i < blocks.count {
+      if case let .heading(level, _) = blocks[i], let boundary = ownerSectionLevel, level <= boundary {
+        ownerSectionLevel = nil
+      }
+      if case .thematicBreak = blocks[i] { ownerSectionLevel = nil }
+      if let title = sectionTitle(from: blocks[i]), title.localizedCaseInsensitiveContains("needs your call") {
+        if case let .heading(level, _) = blocks[i] { ownerSectionLevel = level }
+        else { ownerSectionLevel = Int.max }
+      }
       if i + 1 < blocks.count,
          let title = sectionTitle(from: blocks[i]),
          let rows = structuredRows(from: blocks[i + 1]) {
-        let (badgeLabel, tone) = classifyTone(rows: rows)
+        let (badgeLabel, tone) = classifyTone(title: title, rows: rows, ownerSection: ownerSectionLevel != nil)
         result.append(.statusCard(WorkspaceStatusCardSection(
           title: title,
           badgeLabel: badgeLabel,
@@ -842,20 +852,36 @@ enum WorkspaceMarkdownSectionGrouper {
     return (label, rest)
   }
 
-  private static func classifyTone(rows: [WorkspaceStatusCardRow]) -> (String, WorkspaceStatusCardSection.Tone) {
+  private static func classifyTone(title: String, rows: [WorkspaceStatusCardRow], ownerSection: Bool) -> (String, WorkspaceStatusCardSection.Tone) {
+    let lowerTitle = title.lowercased()
     let labels = rows.compactMap { $0.label?.lowercased() }
     let allText = rows.map { "\($0.label ?? "") \($0.body)".lowercased() }.joined(separator: " ")
-    if labels.contains(where: { $0 == "blocker" || $0 == "blocked" || $0 == "error" }) {
+    let asks = ["ask", "question", "open question", "owner question", "decision", "decision needed", "your decision",
+                "owner decision", "needs you", "your call", "needs your call", "waiting on you"]
+    if ownerSection || labels.contains(where: asks.contains)
+        || allText.contains("waiting on you") || allText.contains("waiting for your")
+        || allText.contains("needs your decision") || allText.contains("needs your approval") {
+      return ("Needs you", .needsReview)
+    }
+    if ["ended", "paused", "stopped", "closed", "archived", "inactive", "skipped", "dismissed"].contains(where: lowerTitle.contains) {
+      return ("Paused", .muted)
+    }
+    if ["not promoting", "on hold", "holding", "waiting", "pending"].contains(where: lowerTitle.contains) {
+      return ("On hold", .needsReview)
+    }
+    if ["blocked", "failed", "error", "snag"].contains(where: lowerTitle.contains)
+        || labels.contains(where: { $0 == "blocker" || $0 == "blocked" || $0 == "error" }) {
       return ("Blocked", .blocked)
     }
-    if labels.contains(where: { $0 == "not done" || $0 == "decision" || $0 == "needs you" })
+    if labels.contains("not done")
         || allText.contains("waiting for")
         || allText.contains("needs a reviewer")
         || allText.contains("needs approval")
         || allText.contains("nothing has been uploaded") {
       return ("Needs review", .needsReview)
     }
-    if labels.contains(where: { $0 == "done" || $0 == "verified" || $0 == "shipped" }) {
+    if ["done", "merged", "shipped", "completed", "ready"].contains(where: lowerTitle.contains)
+        || labels.contains(where: { $0 == "done" || $0 == "verified" || $0 == "shipped" }) {
       return ("Ready", .done)
     }
     return ("Active", .active)
@@ -1516,6 +1542,7 @@ private struct WorkspaceMarkdownStatusCardView: View {
     case .needsReview: return .orange
     case .done: return .green
     case .active: return WorkspaceTheme.live
+    case .muted: return .secondary
     }
   }
 

@@ -43,6 +43,7 @@ test("a live device blocker replaces stale completion copy in both payloads and 
     assert.equal(card.headline, goal);
     assert.equal(questions[0].decisionHeadline, goal);
     assert.deepEqual(questions[0].options, ["Done, retry"]);
+    assert.match(questions[0].body, /Developer options.*Wireless debugging/);
     assert.match(card.recommendation, /Fold.*Wireless debugging/i);
     assert.match(card.summary, /31bd4c2.*cut failed/);
     assert.doesNotMatch(JSON.stringify(card), /Session finished|Got it/i);

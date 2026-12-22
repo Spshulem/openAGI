@@ -97,6 +97,9 @@ enum SupervisorFormat {
         if card?.kind == "merge_ready" || card?.kind == "pr_ready" {
             return (.green, [card?.kindLabel ?? "PR Ready", ci].compactMap { $0 }.joined(separator: " · "))
         }
+        if let card, card.needsYou, card.kind != "completed" {
+            return (.yellow, "Needs you")
+        }
         if let state = nonBlank(thread.state) {
             let rawHealth = FleetHealth.of(thread)
             let health = (rawHealth == .gray && card != nil) ? .yellow : rawHealth
@@ -253,6 +256,19 @@ enum SupervisorFormat {
     struct Note: Equatable {
         let text: String
         let isAlert: Bool
+
+        var headline: String {
+            guard isAlert else { return text }
+            if text.localizedCaseInsensitiveContains("has not passed") {
+                return "A required check hasn’t passed"
+            }
+            return text
+        }
+
+        var pullRequestURL: URL? {
+            guard let range = text.range(of: #"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+#\d+"#, options: .regularExpression) else { return nil }
+            return GitHubPRLink.url(fromRef: String(text[range]))
+        }
     }
 
     // What happened to an answer or a sent nudge, in one line.
@@ -425,13 +441,9 @@ enum SupervisorFormat {
 
         for card in actionableCards {
             guard seenCardIDs.insert(card.id).inserted else { continue }
-            if let qid = nonBlank(card.questionId) {
-                seenQuestionIDs.insert(qid)
-            }
-            if card.id.hasPrefix("question:") {
-                let stripped = String(card.id.dropFirst("question:".count))
-                if !stripped.isEmpty { seenQuestionIDs.insert(stripped) }
-            }
+            let syntheticQuestion = card.id.hasPrefix("question:") ? String(card.id.dropFirst("question:".count)) : nil
+            if let qid = nonBlank(card.questionId) ?? nonBlank(syntheticQuestion),
+               !seenQuestionIDs.insert(qid).inserted { continue }
             merged.append(card)
         }
 
