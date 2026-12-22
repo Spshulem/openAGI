@@ -27,6 +27,17 @@ struct ChatMessage: Identifiable, Equatable, Sendable {
     // The daemon's id once this line is known to be stored in the shared
     // thread; nil while it exists only on this phone.
     var threadRootId: String?
+    var replyToMessageId: String?
+    var replyToText: String?
+    var inThreadOnly: Bool?
+    var threadDetail: Bool?
+    var autoLinkedThread: Bool?
+    var threadTitle: String?
+    var threadRequestId: String?
+    var threadReplyCount: Int?
+    var threadLastReplyAt: String?
+    var threadLastReplyPreview: String?
+    var threadHasDetail: Bool?
     var serverID: String?
     // Who sent a user line. Set only for lines read back from the daemon,
     // so the phone can say when a message came from another device.
@@ -110,14 +121,14 @@ enum ChatHistoryCodec {
         // A reply main has accepted is still coming: keep recovering it after
         // a relaunch instead of calling it stopped.
         if message.isStreaming, message.requestID != nil, message.accepted || message.isDetached {
-            return SavedChatEntry(id: message.id, threadRootId: message.threadRootId, serverID: message.serverID, role: "assistant", at: message.timestamp,
+            return SavedChatEntry(id: message.id, threadRootId: message.threadRootId, replyToMessageId: message.replyToMessageId, inThreadOnly: message.inThreadOnly, serverID: message.serverID, role: "assistant", at: message.timestamp,
                                   text: "", failed: false, retrySafe: false, requestID: message.requestID, detached: true,
                                   tools: savedTools(message))
         }
         // A send main never confirmed (cut off, or the app died mid-send):
         // delivery unknown, checked against main's history before any resend.
         if (message.isStreaming || message.deliveryUnknown), message.requestID != nil, !message.accepted {
-            return SavedChatEntry(id: message.id, threadRootId: message.threadRootId, serverID: message.serverID, role: "assistant", at: message.timestamp,
+            return SavedChatEntry(id: message.id, threadRootId: message.threadRootId, replyToMessageId: message.replyToMessageId, inThreadOnly: message.inThreadOnly, serverID: message.serverID, role: "assistant", at: message.timestamp,
                                   text: unknownDeliveryText, failed: false, retrySafe: true, requestID: message.requestID,
                                   deliveryUnknown: true, receiptCheck: message.receiptCheck ? true : nil)
         }
@@ -125,6 +136,17 @@ enum ChatHistoryCodec {
         return SavedChatEntry(
             id: message.id,
             threadRootId: message.threadRootId,
+            replyToMessageId: message.replyToMessageId,
+            replyToText: message.replyToText,
+            inThreadOnly: message.inThreadOnly,
+            threadDetail: message.threadDetail,
+            autoLinkedThread: message.autoLinkedThread,
+            threadTitle: message.threadTitle,
+            threadRequestId: message.threadRequestId,
+            threadReplyCount: message.threadReplyCount,
+            threadLastReplyAt: message.threadLastReplyAt,
+            threadLastReplyPreview: message.threadLastReplyPreview,
+            threadHasDetail: message.threadHasDetail,
             serverID: message.serverID,
             role: message.role == .user ? "user" : "assistant",
             at: message.timestamp,
@@ -165,6 +187,17 @@ enum ChatHistoryCodec {
         )
         message.retrySafe = entry.retrySafe ?? !entry.failed
         message.threadRootId = entry.threadRootId
+        message.replyToMessageId = entry.replyToMessageId
+        message.replyToText = entry.replyToText
+        message.inThreadOnly = entry.inThreadOnly
+        message.threadDetail = entry.threadDetail
+        message.autoLinkedThread = entry.autoLinkedThread
+        message.threadTitle = entry.threadTitle
+        message.threadRequestId = entry.threadRequestId
+        message.threadReplyCount = entry.threadReplyCount
+        message.threadLastReplyAt = entry.threadLastReplyAt
+        message.threadLastReplyPreview = entry.threadLastReplyPreview
+        message.threadHasDetail = entry.threadHasDetail
         message.requestID = entry.requestID
         message.autoRetry = entry.autoRetry ?? false
         message.newRequestOnRetry = entry.newRequestOnRetry ?? false
@@ -247,6 +280,17 @@ enum ChatHistoryMerge {
                                             media: item.media,
                                             decisionCards: item.decisionCards)
                 result[index].threadRootId = item.threadRootId
+                result[index].replyToMessageId = item.replyToMessageId
+                result[index].replyToText = item.replyToText
+                result[index].inThreadOnly = item.inThreadOnly
+                result[index].threadDetail = item.threadDetail
+                result[index].autoLinkedThread = item.autoLinkedThread
+                result[index].threadTitle = item.threadTitle
+                result[index].threadRequestId = item.threadRequestId
+                result[index].threadReplyCount = item.threadReplyCount
+                result[index].threadLastReplyAt = item.threadLastReplyAt
+                result[index].threadLastReplyPreview = item.threadLastReplyPreview
+                result[index].threadHasDetail = item.threadHasDetail
                 result[index].requestID = item.requestId
                 result[index].tools = ChatToolStep.from(item.tools)
                 continue
@@ -265,6 +309,17 @@ enum ChatHistoryMerge {
                                     media: item.media,
                                     decisionCards: item.decisionCards)
             older.threadRootId = item.threadRootId
+            older.replyToMessageId = item.replyToMessageId
+            older.replyToText = item.replyToText
+            older.inThreadOnly = item.inThreadOnly
+            older.threadDetail = item.threadDetail
+            older.autoLinkedThread = item.autoLinkedThread
+            older.threadTitle = item.threadTitle
+            older.threadRequestId = item.threadRequestId
+            older.threadReplyCount = item.threadReplyCount
+            older.threadLastReplyAt = item.threadLastReplyAt
+            older.threadLastReplyPreview = item.threadLastReplyPreview
+            older.threadHasDetail = item.threadHasDetail
             older.requestID = item.requestId
             older.tools = ChatToolStep.from(item.tools)
             result.insert(older, at: index)
@@ -340,6 +395,17 @@ enum ChatHistoryMerge {
                 decisionCards: item.decisionCards
             )
             message.threadRootId = item.threadRootId
+            message.replyToMessageId = item.replyToMessageId
+            message.replyToText = item.replyToText
+            message.inThreadOnly = item.inThreadOnly
+            message.threadDetail = item.threadDetail
+            message.autoLinkedThread = item.autoLinkedThread
+            message.threadTitle = item.threadTitle
+            message.threadRequestId = item.threadRequestId
+            message.threadReplyCount = item.threadReplyCount
+            message.threadLastReplyAt = item.threadLastReplyAt
+            message.threadLastReplyPreview = item.threadLastReplyPreview
+            message.threadHasDetail = item.threadHasDetail
             message.requestID = item.requestId
             message.tools = ChatToolStep.from(item.tools)
             result.append((message, item.at))

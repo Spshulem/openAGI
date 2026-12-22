@@ -82,6 +82,7 @@ import { buildCanonicalPortfolio, reconcileOrphanedDecisions } from "./portfolio
 import { OwnerDirectiveStore, directiveFor, directiveReason, directiveTimestamp, parseOwnerDirectives } from "./owner-directives.js";
 import { isOwnerPrincipal } from "../owner-authority.js";
 import { isSyntheticAgentDispatchNoise, RequestsLedgerStore } from "./requests-ledger.js";
+import { splitMainAndThreadDetail } from "./thread-routing.js";
 import { BoundedMemo, memoized } from "./bounded-memo.js";
 import { FRESHNESS_REASONS, SourceHealth, buildFreshness, markCardEvidence, prEvidence } from "./freshness.js";
 import { UsageMeter } from "./usage-meter.js";
@@ -9660,10 +9661,18 @@ Command preview: ${card.command ?? "(not supplied)"}`,
     return watch;
   }
 
-  async postSupervisorChatUpdate(content, { alreadyPersistedLocally = false, dedupeKey = null, messageId = null, minGapMs = 30 * MIN, metadata = {}, media = null, maxChars = 1600, proactive = true, replyToMessageId = null, threadRootId = null, replyToText = null } = {}) {
+  async postSupervisorChatUpdate(content, { alreadyPersistedLocally = false, dedupeKey = null, messageId = null, minGapMs = 30 * MIN, metadata = {}, media = null, maxChars = 1600, proactive = true, replyToMessageId = null, threadRootId = null, replyToText = null, inThreadOnly = false, threadDetail = null } = {}) {
     const clampedMaxChars = Math.max(200, Math.min(24000, Number(maxChars) || 1600));
-    let cleanContent = clampTailLines(redactSecrets(String(content ?? "").trim()), clampedMaxChars);
-    if (!cleanContent) return { posted: false, reason: "empty" };
+    const rawClamped = clampTailLines(redactSecrets(String(content ?? "").trim()), clampedMaxChars);
+    if (!rawClamped) return { posted: false, reason: "empty" };
+    const explicitDetail = typeof threadDetail === "string" && threadDetail.trim()
+      ? clampTailLines(redactSecrets(threadDetail.trim()), 16000)
+      : null;
+    const autoSplit = !inThreadOnly && proactive && !explicitDetail
+      ? splitMainAndThreadDetail(rawClamped, { autoSplitProactive: false })
+      : { mainText: rawClamped, detailText: null };
+    let cleanContent = autoSplit.mainText || rawClamped;
+    const resolvedDetailText = explicitDetail ?? autoSplit.detailText;
     const nowMs = this.now();
     if (dedupeKey) {
       const prev = this.store.lastSupervisorChatNotice(dedupeKey);
@@ -9734,6 +9743,7 @@ Command preview: ${card.command ?? "(not supplied)"}`,
         ...(resolvedReplyToMessageId ? { replyToMessageId: resolvedReplyToMessageId } : {}),
         ...(resolvedThreadRootId ? { threadRootId: resolvedThreadRootId } : {}),
         ...(resolvedReplyToText ? { replyToText: resolvedReplyToText } : {}),
+        ...(inThreadOnly ? { inThreadOnly: true } : {}),
         ...(!proactive && metadata?.kind === "portfolio_brief" ? {
           portfolioBrief: {
             scheduledJobId: metadata.scheduledJobId,
@@ -9774,6 +9784,24 @@ Command preview: ${card.command ?? "(not supplied)"}`,
       if (proactive) this.store.recordProactiveChatAt(nowMs);
       return { posted: true, queuedForHub: true, deliveredRemote: false, deliveredLocal: false, remoteRequired: false, messageId: noticeId };
     }
+    const buildDetailPayload = (resolvedMainId = null) => {
+      if (!resolvedDetailText || inThreadOnly) return null;
+      const mainId = resolvedMainId ?? stableMsgId;
+      const rootForDetail = resolvedThreadRootId ?? mainId;
+      if (!rootForDetail) return null;
+      const detailId = `msg_dtl_${shortHash(`${mainId || rootForDetail}:${resolvedDetailText.slice(0, 80)}`)}`;
+      return {
+        id: detailId,
+        role: "assistant",
+        text: resolvedDetailText,
+        at: nowIso,
+        replyToMessageId: mainId ?? rootForDetail,
+        threadRootId: rootForDetail,
+        inThreadOnly: true,
+        threadDetail: true,
+        proactive: false
+      };
+    };
     const persistLocalPayload = (payload) => {
       if (!sessionStore || typeof sessionStore.getSession !== "function" || typeof sessionStore.appendMessage !== "function") {
         return false;
@@ -9783,7 +9811,17 @@ Command preview: ${card.command ?? "(not supplied)"}`,
         messages: [payload]
       });
       if (scheduledBrief && !appendedRes.appended.some(row => row.id === stableMsgId)) return false;
+      const mainId = appendedRes?.appended?.[0]?.id ?? stableMsgId ?? null;
       if ((appendedRes?.appended?.length ?? 0) > 0) {
+        const detailPayload = buildDetailPayload(mainId);
+        if (detailPayload) {
+          try {
+            appendSharedThreadMessages(sessionStore, "supervisor", {
+              conversationId: "main",
+              messages: [detailPayload]
+            });
+          } catch { /* best-effort thread detail child */ }
+        }
         this.runtime?.events?.emit?.("conversation.updated", {
           sessionId: "devices:supervisor:main",
           proactive: true,
@@ -9916,10 +9954,12 @@ Command preview: ${card.command ?? "(not supplied)"}`,
               signal: controller.signal
             });
             deliveredRemote = Boolean(res?.ok);
+            let appendedMainId = stableMsgId;
             if (deliveredRemote && typeof res?.json === "function") {
               try {
                 const body = await res.json();
                 if (scheduledBrief) deliveredRemote = body?.appended?.some?.(row => row.id === stableMsgId) === true;
+                if (typeof body?.appended?.[0]?.id === "string") appendedMainId = body.appended[0].id;
                 if (body?.suppressed === true) {
                   suppressedRemote = true;
                   deferredRemote = Boolean(body?.deferred === true || body?.reason === "hub_cooldown");
@@ -9929,6 +9969,26 @@ Command preview: ${card.command ?? "(not supplied)"}`,
               } catch { if (scheduledBrief) deliveredRemote = false; }
             } else if (scheduledBrief) {
               deliveredRemote = false;
+            }
+            if (deliveredRemote && !suppressedRemote) {
+              const detailPayload = buildDetailPayload(appendedMainId);
+              if (detailPayload) {
+                try {
+                  await fetchFn(endpoint, {
+                    method: "POST",
+                    headers: {
+                      "Content-Type": "application/json",
+                      "Authorization": `Bearer ${nodeConfig.ownerProxyToken}`,
+                      "X-OpenAGI-Node-ID": identity.nodeId
+                    },
+                    body: JSON.stringify({
+                      conversationId: "main",
+                      messages: [detailPayload]
+                    }),
+                    signal: controller.signal
+                  });
+                } catch { /* best-effort detail append */ }
+              }
             }
           } finally {
             clearTimeout(timer);

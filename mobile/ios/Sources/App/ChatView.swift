@@ -202,6 +202,7 @@ struct ChatConversationView: View {
     var onHistorySelectionConsumed: () -> Void = {}
     var onOpenAgentThread: ((FleetThread) -> Void)? = nil
     var onReplyToAgent: ((DispatchedAgentRef) -> Void)? = nil
+    var onOpenThreadPresentation: ((ActiveThreadPresentation) -> Void)? = nil
 
     private struct DirectAgentRoute: Identifiable, Hashable {
         let thread: FleetThread
@@ -225,8 +226,7 @@ struct ChatConversationView: View {
     @State private var selectedPhotos: [PhotosPickerItem] = []
     @State private var isPreparingImages = false
     @State private var attachmentError: String?
-    private struct ReplyScope: Identifiable { let id: String }
-    @State private var replyScope: ReplyScope?
+    @State private var activeThread: ActiveThreadPresentation?
     @State private var selectedAttachment: ChatAttachment?
     @State private var reviewingApproval: PendingAction?
     @State private var showingBudgetSheet = false
@@ -277,21 +277,19 @@ struct ChatConversationView: View {
         .fileImporter(isPresented: $showingFiles, allowedContentTypes: [.image], allowsMultipleSelection: true) { result in
             Task { await importFiles(result) }
         }
-        .sheet(item: $replyScope) { scope in
-            NavigationStack {
-                List(messages.filter { $0.serverID == scope.id || $0.threadRootId == scope.id }) { line in
-                    VStack(alignment: .leading, spacing: 4) {
-                        Text(line.role == .user ? "You" : "Supervisor").font(.caption)
-                        Text(line.text).textSelection(.enabled)
-                    }
-                }
-                .navigationTitle("Replies")
-                .toolbar {
-                    ToolbarItem(placement: .cancellationAction) {
-                        Button("Back to conversation") { replyScope = nil }
-                    }
-                }
-            }
+        .sheet(item: $activeThread) { opened in
+            ChatThreadSheet(
+                presentation: opened,
+                conversation: conversation,
+                liveFleetThreads: liveFleetThreads,
+                onOpenAgentThread: { thread in openDispatchedAgent(thread) },
+                onReplyToAgent: { ref in replyToDispatchedAgent(ref) },
+                onSendSecret: { tk, env in
+                    secretHandoffRequest = SecretHandoffRequest(threadKey: tk, envName: env)
+                },
+                onDismiss: { activeThread = nil }
+            )
+            .environment(model)
         }
         .sheet(item: $selectedAttachment) { attachment in
             NavigationStack {
@@ -494,8 +492,9 @@ struct ChatConversationView: View {
                             .padding(.horizontal, max(0, 20 - Theme.gutter))
                         if !starters.isEmpty { starterButtons }
                     }
-                    ForEach(MessageGrouping.displayItems(for: messages), id: \.message.id) { item in
-                        messageItemView(item)
+                    let threadIndex = ChatThreadIndex(messages: messages)
+                    ForEach(MessageGrouping.displayItems(for: threadIndex.mainFeedMessages), id: \.message.id) { item in
+                        messageItemView(item, threadIndex: threadIndex)
                     }
                     ForEach(raisedApprovals) { action in
                         ChatApprovalCard(action: action, onReview: { reviewingApproval = action },
@@ -663,10 +662,39 @@ struct ChatConversationView: View {
     // DESIGN.md: "Consecutive messages from the same speaker tighten to 2pt
     // apart; a change of speaker opens to 12... a centred `caption` in
     // `muted` between the two groups" for a >15-minute gap.
-    private func messageItemView(_ item: MessageGrouping.DisplayItem) -> some View {
+    private func messageItemView(_ item: MessageGrouping.DisplayItem, threadIndex: ChatThreadIndex) -> some View {
         let isUser = item.message.role == .user
         let isLatestReply = item.message.id == latestFinishedReplyID
         let approvalItems = ApprovalCodeParser.extractAll(from: item.message.text)
+        let targetRootID = threadIndex.resolvedThreadRootId(for: item.message)
+        let parentRootID = threadIndex.parentThreadRootId(for: item.message)
+        let quotedSnippet = parentRootID != nil ? threadIndex.quotedPreview(for: item.message) : nil
+        let replyCount = threadIndex.effectiveReplyCount(for: item.message)
+        let isDetailOnly = threadIndex.hasDetailOnlyReply(for: item.message)
+        let latestPreview = threadIndex.latestReplyPreview(for: item.message)
+        let openThisThread: (() -> Void)? = targetRootID.map { rootID in
+            {
+                let presentation = ActiveThreadPresentation(
+                    id: rootID,
+                    title: item.message.threadTitle
+                )
+                if let onOpenThreadPresentation {
+                    onOpenThreadPresentation(presentation)
+                } else {
+                    activeThread = presentation
+                }
+            }
+        }
+        let replyToThisMessage: (() -> Void)? = (!conversation.isReadOnly && targetRootID != nil) ? {
+            guard let msgID = item.message.serverID ?? targetRootID, let rootID = targetRootID else { return }
+            conversation.replyTarget = ChatReplyTarget(
+                messageID: msgID,
+                threadRootId: rootID,
+                preview: ChatThreadIndex.compactSnippet(item.message.text, maxLength: 60),
+                title: item.message.threadTitle
+            )
+            composerFocused = true
+        } : nil
         return VStack(alignment: .leading, spacing: Theme.Spacing.x1) {
             if let dividerText = item.timestampDividerText {
                 Text(dividerText)
@@ -680,6 +708,33 @@ struct ChatConversationView: View {
                 Text(source)
                     .font(Theme.Typography.caption)
                     .foregroundStyle(Theme.muted)
+            }
+            if let parentRootID, let quotedSnippet, !quotedSnippet.isEmpty {
+                Button {
+                    let presentation = ActiveThreadPresentation(id: parentRootID, title: item.message.threadTitle)
+                    if let onOpenThreadPresentation {
+                        onOpenThreadPresentation(presentation)
+                    } else {
+                        activeThread = presentation
+                    }
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: item.message.autoLinkedThread == true ? "link" : "arrowshape.turn.up.left.fill")
+                            .font(.system(size: 9.5, weight: .semibold))
+                        Text(item.message.autoLinkedThread == true ? "Thread: \(quotedSnippet)" : quotedSnippet)
+                            .font(.caption.weight(.medium))
+                            .lineLimit(1)
+                        Image(systemName: "chevron.right")
+                            .font(.system(size: 8.5, weight: .semibold))
+                    }
+                    .foregroundStyle(Theme.muted)
+                    .padding(.horizontal, 9)
+                    .padding(.vertical, 4)
+                    .background(Theme.surface, in: Capsule())
+                    .overlay(Capsule().strokeBorder(Theme.edge, lineWidth: Theme.hairlineWidth))
+                }
+                .buttonStyle(.plain)
+                .accessibilityIdentifier("chat-reply-reference-pill")
             }
             if !item.message.attachments.isEmpty {
                 LazyVGrid(columns: [GridItem(.adaptive(minimum: 100))], spacing: 8) {
@@ -695,12 +750,45 @@ struct ChatConversationView: View {
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
             }
-            MessageBubbleRow(message: item.message, showsActions: isLatestReply)
+            MessageBubbleRow(
+                message: item.message,
+                showsActions: isLatestReply,
+                onReply: replyToThisMessage,
+                onOpenThread: openThisThread
+            )
             // Keep a single, stable child per lazy row as the keyboard
             // closes and the Supervisor deck reclaims vertical space.
-            if let root = item.message.threadRootId {
-                Button("View reply thread") { replyScope = ReplyScope(id: root) }
-                    .font(.caption)
+            if replyCount > 0, let openThisThread {
+                Button(action: openThisThread) {
+                    HStack(spacing: 7) {
+                        Image(systemName: isDetailOnly ? "text.alignleft" : "bubble.left.and.bubble.right.fill")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(Theme.live)
+                        Text(isDetailOnly ? "More context" : "\(replyCount) \(replyCount == 1 ? "reply" : "replies")")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(Theme.live)
+                        if !isDetailOnly, let latestPreview, !latestPreview.isEmpty {
+                            Text("· \(latestPreview)")
+                                .font(.caption)
+                                .foregroundStyle(Theme.muted)
+                                .lineLimit(1)
+                        }
+                        Spacer(minLength: 4)
+                        Image(systemName: "chevron.right")
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(Theme.muted)
+                    }
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 7)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(Theme.surface, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 10, style: .continuous)
+                            .strokeBorder(Theme.edge, lineWidth: Theme.hairlineWidth)
+                    )
+                }
+                .buttonStyle(.plain)
+                .accessibilityIdentifier("chat-thread-footer-pill")
             }
             if conversation.thread == .supervisor,
                item.message.role == .assistant,
@@ -927,6 +1015,39 @@ struct ChatConversationView: View {
                 ChatQueueBar(conversation: conversation)
                     .id(conversation.identity)
                     .padding(.horizontal, 14)
+            }
+            if let replyTarget = conversation.replyTarget {
+                HStack(spacing: 8) {
+                    Image(systemName: "arrowshape.turn.up.left.fill")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(Theme.live)
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text(replyTarget.title.map { "Replying in \($0)" } ?? "Replying to message")
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(Theme.live)
+                            .lineLimit(1)
+                        Text(replyTarget.preview)
+                            .font(.caption)
+                            .foregroundStyle(Theme.muted)
+                            .lineLimit(1)
+                    }
+                    Spacer(minLength: 4)
+                    Button {
+                        conversation.replyTarget = nil
+                    } label: {
+                        Image(systemName: "xmark.circle.fill")
+                            .font(.body)
+                            .foregroundStyle(Theme.muted)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Cancel reply")
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 7)
+                .background(Theme.surface, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(Theme.edge, lineWidth: Theme.hairlineWidth))
+                .padding(.horizontal, 14)
+                .accessibilityIdentifier("chat-reply-target-pill")
             }
             if !conversation.draftAttachments.isEmpty { attachmentStrip }
             if isPreparingImages { ProgressView("Preparing images…").font(.caption) }
@@ -1606,12 +1727,14 @@ private struct ChatConfirmationCodeBar: View {
     }
 }
 
-private struct MessageBubbleRow: View {
+struct MessageBubbleRow: View {
     @Environment(\.chatFont) private var chatFont
     @Environment(\.chatFontSize) private var chatFontSize
     @State private var isExpanded = false
     let message: ChatMessage
     var showsActions = false
+    var onReply: (() -> Void)? = nil
+    var onOpenThread: (() -> Void)? = nil
 
     private var cleanedText: String {
         let unwrapped = ChatMessageDisplay.unwrapSystemWrappers(message.text)
@@ -1672,7 +1795,7 @@ private struct MessageBubbleRow: View {
         )
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("chat-bubble-user")
-        .contextMenu { copyButton }
+        .contextMenu { bubbleContextMenu }
     }
 
     private var reply: some View {
@@ -1719,13 +1842,42 @@ private struct MessageBubbleRow: View {
         .frame(maxWidth: .infinity, alignment: .leading)
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("chat-bubble-assistant")
-        .contextMenu { copyButton }
+        .contextMenu { bubbleContextMenu }
     }
 
-    // Copy and Share under the newest reply.
+    @ViewBuilder
+    private var bubbleContextMenu: some View {
+        if let onReply {
+            Button(action: onReply) {
+                Label("Reply", systemImage: "arrowshape.turn.up.left")
+            }
+        }
+        if let onOpenThread {
+            Button(action: onOpenThread) {
+                Label("Open Thread", systemImage: "bubble.left.and.bubble.right")
+            }
+        }
+        copyButton
+    }
+
+    // Reply, Thread, Copy and Share under the newest reply.
     private var actions: some View {
         let copyText = cleanedText
         return HStack(spacing: Theme.Spacing.x1) {
+            if let onReply {
+                Button(action: onReply) {
+                    Image(systemName: "arrowshape.turn.up.left").frame(width: 36, height: 36)
+                }
+                .accessibilityLabel("Reply")
+                .accessibilityIdentifier("chat-reply-button")
+            }
+            if let onOpenThread {
+                Button(action: onOpenThread) {
+                    Image(systemName: "bubble.left.and.bubble.right").frame(width: 36, height: 36)
+                }
+                .accessibilityLabel("Open thread")
+                .accessibilityIdentifier("chat-thread-button")
+            }
             Button {
                 UIPasteboard.general.string = copyText
             } label: {

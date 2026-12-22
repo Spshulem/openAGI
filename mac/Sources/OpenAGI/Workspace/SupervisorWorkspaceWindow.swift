@@ -452,6 +452,7 @@ struct SupervisorWorkspaceView: View {
   @FocusState private var focusedThreadSlot: String?
   @State private var focusedThreadRootID: String? = nil
   @State private var threadOverlayComposerText: String = ""
+  @State private var threadOverlayAlsoSendToMain: Bool = false
   @State private var focusedThreadDrafts: [String: String] = [:]
   @FocusState private var threadOverlayComposerFocused: Bool
 
@@ -3495,6 +3496,27 @@ struct SupervisorWorkspaceView: View {
           },
           onOpenThread: { tk in
             nav.selectedChannel = .agentChat(tk)
+          },
+          onOpenRequestThread: { req in
+            if let rootId = req.effectiveThreadRootId {
+              openFocusedThread(rootId: rootId)
+            } else if let msgId = req.messageId, !msgId.isEmpty {
+              jumpToSupervisorMessage(msgId)
+            }
+          },
+          onReplyToRequest: { req, text in
+            let rootId = req.effectiveThreadRootId
+            Task {
+              let ok = await supervisor.sendMessage(
+                text,
+                replyToMessageId: req.messageId ?? rootId,
+                threadRootId: rootId,
+                inThreadOnly: false
+              )
+              if ok {
+                await fleet.fetchOwnerRequests()
+              }
+            }
           },
           onOpenProjectChannel: { name in
             nav.selectedChannel = .project(name)
@@ -6961,9 +6983,10 @@ struct SupervisorWorkspaceView: View {
 
   @ViewBuilder
   private func supervisorMessagesView(_ messages: [SyncedSupervisorMessage]) -> some View {
-    let lastAssistantId = messages.last(where: { $0.role != "user" })?.id
+    let feedMessages = messages.filter { $0.inThreadOnly != true && $0.threadDetail != true }
+    let lastAssistantId = feedMessages.last(where: { $0.role != "user" })?.id
     let threadIndex = supervisor.threadIndex
-    ForEach(messages) { msg in
+    ForEach(feedMessages) { msg in
       let isHighlighted = highlightedMessageID == msg.id
       let retryPrompt = (msg.isFailedTurn || msg.isBudgetError)
         ? SyncedSupervisorMessage.triggeringPrompt(for: msg, in: messages)
@@ -7054,6 +7077,9 @@ struct SupervisorWorkspaceView: View {
     Task { @MainActor in
       threadOverlayComposerFocused = true
     }
+    Task {
+      await supervisor.fetchThreadMessages(rootId: rootId)
+    }
   }
 
   private func closeFocusedThread() {
@@ -7098,15 +7124,25 @@ struct SupervisorWorkspaceView: View {
   }
 
   @ViewBuilder
-  private func threadReplyCountPill(count: Int, rootId: String) -> some View {
+  private func threadReplyCountPill(count: Int, rootId: String, isDetailOnly: Bool = false, latestPreview: String? = nil) -> some View {
     Button {
       openFocusedThread(rootId: rootId)
     } label: {
-      HStack(spacing: 4) {
-        Image(systemName: "bubble.left.and.bubble.right")
+      HStack(spacing: 5) {
+        Image(systemName: isDetailOnly ? "text.alignleft" : "bubble.left.and.bubble.right")
           .font(.system(size: 9.5, weight: .semibold))
-        Text("\(count) \(count == 1 ? "reply" : "replies") \u{203A}")
+        Text(isDetailOnly ? "More context \u{203A}" : "\(count) \(count == 1 ? "reply" : "replies")")
           .font(.caption2.weight(.semibold))
+        if !isDetailOnly, let latestPreview, !latestPreview.isEmpty {
+          Text("· \(latestPreview) \u{203A}")
+            .font(.caption2)
+            .foregroundStyle(appearance.muted)
+            .lineLimit(1)
+            .truncationMode(.tail)
+        } else if !isDetailOnly {
+          Text("\u{203A}")
+            .font(.caption2.weight(.semibold))
+        }
       }
       .foregroundStyle(appearance.accent)
       .padding(.horizontal, 8)
@@ -7115,15 +7151,17 @@ struct SupervisorWorkspaceView: View {
       .overlay(Capsule().strokeBorder(appearance.accentBorder, lineWidth: 0.5))
     }
     .buttonStyle(.plain)
-    .help("View all \(count) \(count == 1 ? "reply" : "replies") in focused thread")
+    .help(isDetailOnly ? "Open full supporting context in thread" : "View all \(count) \(count == 1 ? "reply" : "replies") in focused thread")
   }
 
   private func userBubbleRow(_ msg: SyncedSupervisorMessage, threadIndex: SupervisorThreadIndex) -> some View {
     let messagePreview = Self.compactReplyPreview(ScheduledMessageDisplay.label(msg.text) ?? msg.text)
-    let isReply = msg.replyToMessageId != nil || msg.replyToText != nil
-    let quotedSnippet = isReply ? (threadIndex.quotedPreview(for: msg) ?? msg.replyToText) : nil
+    let isReply = msg.replyToMessageId != nil || msg.replyToText != nil || msg.autoLinkedThread == true
+    let quotedSnippet = isReply ? (threadIndex.quotedPreview(for: msg) ?? msg.replyToText ?? msg.threadTitle) : nil
     let parentRootId = isReply ? (threadIndex.parentThreadRootId(for: msg) ?? msg.threadRootId ?? msg.replyToMessageId ?? msg.id) : nil
-    let repliesCount = threadIndex.replyCount(for: msg.id)
+    let repliesCount = threadIndex.effectiveReplyCount(for: msg)
+    let detailOnly = threadIndex.hasDetailOnlyReply(for: msg)
+    let latestPreview = threadIndex.latestReplyPreview(for: msg)
 
     return VStack(alignment: .trailing, spacing: WorkspaceTheme.Spacing.x1) {
       if let src = msg.sourceName?.trimmingCharacters(in: .whitespacesAndNewlines),
@@ -7197,16 +7235,14 @@ struct SupervisorWorkspaceView: View {
             composerMode = .chat
             composerFocused = true
           }
-          if repliesCount > 0 {
-            Button("Open thread (\(repliesCount))") {
-              openFocusedThread(rootId: msg.id)
-            }
+          Button(repliesCount > 0 ? "Open thread (\(repliesCount))" : "Open in thread") {
+            openFocusedThread(rootId: msg.id)
           }
           Button("Copy") { copyText(msg.text) }
         }
       HStack(spacing: 10) {
         if repliesCount > 0 {
-          threadReplyCountPill(count: repliesCount, rootId: msg.id)
+          threadReplyCountPill(count: repliesCount, rootId: msg.id, isDetailOnly: detailOnly, latestPreview: latestPreview)
         }
         Button {
           composerReplyTarget = .message(id: msg.id, preview: messagePreview)
@@ -7247,10 +7283,12 @@ struct SupervisorWorkspaceView: View {
       threadsByKey: cachedThreadsByKey
     )
     let messagePreview = Self.compactReplyPreview(msg.text)
-    let isReply = msg.replyToMessageId != nil || msg.replyToText != nil
-    let quotedSnippet = isReply ? (threadIndex.quotedPreview(for: msg) ?? msg.replyToText) : nil
+    let isReply = msg.replyToMessageId != nil || msg.replyToText != nil || msg.autoLinkedThread == true
+    let quotedSnippet = isReply ? (threadIndex.quotedPreview(for: msg) ?? msg.replyToText ?? msg.threadTitle) : nil
     let parentRootId = isReply ? (threadIndex.parentThreadRootId(for: msg) ?? msg.threadRootId ?? msg.replyToMessageId ?? msg.id) : nil
-    let repliesCount = threadIndex.replyCount(for: msg.id)
+    let repliesCount = threadIndex.effectiveReplyCount(for: msg)
+    let detailOnly = threadIndex.hasDetailOnlyReply(for: msg)
+    let latestPreview = threadIndex.latestReplyPreview(for: msg)
 
     return VStack(alignment: .leading, spacing: WorkspaceTheme.Spacing.x2) {
       if let quotedSnippet, !quotedSnippet.isEmpty, let parentRootId {
@@ -7460,7 +7498,7 @@ struct SupervisorWorkspaceView: View {
         .help("Reply targeting this Supervisor message")
 
         if repliesCount > 0 {
-          threadReplyCountPill(count: repliesCount, rootId: msg.id)
+          threadReplyCountPill(count: repliesCount, rootId: msg.id, isDetailOnly: detailOnly, latestPreview: latestPreview)
         }
 
         if showsActions {
@@ -7488,6 +7526,9 @@ struct SupervisorWorkspaceView: View {
         composerMode = .chat
         composerFocused = true
       }
+      Button(repliesCount > 0 ? "Open thread (\(repliesCount))" : "Open in thread") {
+        openFocusedThread(rootId: msg.id)
+      }
       Button("Copy") { copyText(msg.text) }
     }
   }
@@ -7495,7 +7536,8 @@ struct SupervisorWorkspaceView: View {
   /// iMessage-style Focused Thread Overlay mounted over `.general` when `focusedThreadRootID != nil`.
   private func focusedThreadOverlay(rootId: String) -> some View {
     let threadIndex = supervisor.threadIndex
-    let threadMessages = threadIndex.threadMessages(for: rootId)
+    let supplemental = supervisor.remoteThreadMessagesByRoot[rootId] ?? []
+    let threadMessages = threadIndex.threadMessages(for: rootId, supplemental: supplemental)
     let rootMessage = threadMessages.first
     let replyCount = max(0, threadMessages.count - (rootMessage == nil ? 0 : 1))
     let rootPreview = rootMessage.map { SupervisorThreadIndex.compactSnippet($0.text, maxLength: 88) } ?? "Focused Thread"
@@ -7642,6 +7684,40 @@ struct SupervisorWorkspaceView: View {
                         )
                         VStack(alignment: .leading, spacing: 6) {
                           WorkspaceMarkdownContent(blocks: WorkspaceMarkdownParser.parse(msg.text))
+                          if let mediaItems = msg.media, !mediaItems.isEmpty {
+                            let inlineURLs = WorkspaceMarkdownParser.extractImageURLs(from: msg.text)
+                            let extraVisuals = mediaItems.map(\.asInlineVisual).filter { !inlineURLs.contains($0.normalizedURLKey) }
+                            if !extraVisuals.isEmpty {
+                              InlineVisualGalleryView(items: extraVisuals)
+                            }
+                          }
+                          if let cards = msg.decisionCards, !cards.isEmpty {
+                            ForEach(cards) { card in
+                              InlineDecisionCardView(
+                                card: card,
+                                onSelectOption: { reply in
+                                  Task {
+                                    _ = await supervisor.sendMessage(
+                                      reply,
+                                      replyToMessageId: msg.id,
+                                      threadRootId: rootId,
+                                      inThreadOnly: !threadOverlayAlsoSendToMain
+                                    )
+                                    await supervisor.fetchThreadMessages(rootId: rootId)
+                                  }
+                                },
+                                onSendSecret: { tk, env in
+                                  secretHandoffTargetKey = tk
+                                  secretHandoffEnvName = env
+                                  showSecretHandoffSheet = true
+                                },
+                                onInspectThread: { tk in
+                                  closeFocusedThread()
+                                  nav.selectedChannel = .agentChat(tk)
+                                }
+                              )
+                            }
+                          }
                           if !msgAgents.isEmpty {
                             ForEach(msgAgents) { agent in
                               inlineDispatchedAgentStrip(agent)
@@ -7708,6 +7784,18 @@ struct SupervisorWorkspaceView: View {
               .foregroundStyle(appearance.caution)
               .padding(.horizontal, 12)
           }
+          HStack(spacing: 8) {
+            Toggle("Also send to main", isOn: $threadOverlayAlsoSendToMain)
+              .toggleStyle(.checkbox)
+              .font(.caption)
+              .foregroundStyle(appearance.inkSecondary)
+            Spacer(minLength: 4)
+            Text(threadOverlayAlsoSendToMain ? "Visible in main + thread" : "Stays in this thread")
+              .font(.caption2)
+              .foregroundStyle(appearance.muted)
+          }
+          .padding(.horizontal, 14)
+          .padding(.top, 8)
           HStack(alignment: .bottom, spacing: 8) {
             TextField("Reply in thread…", text: $threadOverlayComposerText, axis: .vertical)
               .shiftReturnInsertsNewline()
@@ -7797,7 +7885,8 @@ struct SupervisorWorkspaceView: View {
         override: nil,
         parallel: false,
         replyToMessageId: replyToId,
-        threadRootId: rootId
+        threadRootId: rootId,
+        inThreadOnly: !threadOverlayAlsoSendToMain
       )
       if !ok {
         if focusedThreadRootID == rootId, threadOverlayComposerText.isEmpty {
@@ -7806,6 +7895,7 @@ struct SupervisorWorkspaceView: View {
           focusedThreadDrafts[rootId] = draftToRestore
         }
       } else {
+        await supervisor.fetchThreadMessages(rootId: rootId)
         await fleet.fetchOwnerRequests()
       }
     }

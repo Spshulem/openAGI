@@ -3215,6 +3215,7 @@ struct FleetOwnerRequest: Codable, Equatable, Identifiable, Sendable {
   let turnCount: Int?
   let latestSummary: String?
   let rootMessageId: String?
+  let threadRootId: String?
   let mergedIds: [String]?
   let closedBy: String?
   let turns: [FleetOwnerRequestTurn]?
@@ -3223,12 +3224,12 @@ struct FleetOwnerRequest: Codable, Equatable, Identifiable, Sendable {
     case id, messageId, requestId, summary, project, stage, status, statusReason
     case threadKey, prRef, prUrl, createdAt, updatedAt
     case questionId, handoffConfirmed, lastReply, suggestedActions, readyToVerify
-    case theme, turnCount, latestSummary, rootMessageId, mergedIds, closedBy, turns
+    case theme, turnCount, latestSummary, rootMessageId, threadRootId, mergedIds, closedBy, turns
   }
 
   private enum AltKeys: String, CodingKey {
     case title, text, prompt, reason, stageReason, prURL
-    case turn_count, latest_summary, root_message_id, merged_ids, closed_by
+    case turn_count, latest_summary, root_message_id, thread_root_id, merged_ids, closed_by
   }
 
   init(
@@ -3254,6 +3255,7 @@ struct FleetOwnerRequest: Codable, Equatable, Identifiable, Sendable {
     turnCount: Int? = nil,
     latestSummary: String? = nil,
     rootMessageId: String? = nil,
+    threadRootId: String? = nil,
     mergedIds: [String]? = nil,
     closedBy: String? = nil,
     turns: [FleetOwnerRequestTurn]? = nil
@@ -3280,6 +3282,7 @@ struct FleetOwnerRequest: Codable, Equatable, Identifiable, Sendable {
     self.turnCount = turnCount
     self.latestSummary = latestSummary
     self.rootMessageId = rootMessageId
+    self.threadRootId = threadRootId
     self.mergedIds = mergedIds
     self.closedBy = closedBy
     self.turns = turns
@@ -3347,6 +3350,10 @@ struct FleetOwnerRequest: Codable, Equatable, Identifiable, Sendable {
     let altRootMsg: String? = alt.flatMap { try? $0.decodeIfPresent(String.self, forKey: .root_message_id) }
     rootMessageId = Self.clean(rawRootMsg) ?? Self.clean(altRootMsg)
 
+    let rawThreadRoot: String? = try? c.decodeIfPresent(String.self, forKey: .threadRootId)
+    let altThreadRoot: String? = alt.flatMap { try? $0.decodeIfPresent(String.self, forKey: .thread_root_id) }
+    threadRootId = Self.clean(rawThreadRoot) ?? Self.clean(altThreadRoot) ?? rootMessageId ?? messageId
+
     if c.contains(.mergedIds), (try? c.decodeNil(forKey: .mergedIds)) != true {
       mergedIds = ((try? c.decodeIfPresent([Lossy<String>].self, forKey: .mergedIds)) ?? [])
         .compactMap(\.value)
@@ -3373,6 +3380,13 @@ struct FleetOwnerRequest: Codable, Equatable, Identifiable, Sendable {
   private static func clean(_ raw: String?) -> String? {
     guard let s = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !s.isEmpty else { return nil }
     return s
+  }
+
+  var effectiveThreadRootId: String? {
+    for candidate in [threadRootId, rootMessageId, messageId] {
+      if let clean = Self.clean(candidate) { return clean }
+    }
+    return nil
   }
 
   var resolvedTurnCount: Int {

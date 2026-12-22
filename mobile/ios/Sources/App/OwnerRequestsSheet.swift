@@ -221,6 +221,8 @@ enum OwnerRequestGrouping {
 
 struct OwnerRequestsSheet: View {
     var onOpenThread: ((String) -> Void)? = nil
+    var onOpenRequestThread: ((FleetOwnerRequest) -> Void)? = nil
+    var onReplyToRequest: ((FleetOwnerRequest, String) -> Void)? = nil
     var onJumpInSupervisor: ((String?) -> Void)? = nil
     var onSendToSupervisor: ((String) -> Void)? = nil
 
@@ -337,6 +339,17 @@ struct OwnerRequestsSheet: View {
                                         },
                                         onOpenThread: { threadKey in
                                             openThread(threadKey)
+                                        },
+                                        onOpenRequestThread: onOpenRequestThread.map { handler in
+                                            {
+                                                dismiss()
+                                                handler(req)
+                                            }
+                                        },
+                                        onReplyToRequest: onReplyToRequest.map { handler in
+                                            { text in
+                                                handler(req, text)
+                                            }
                                         },
                                         onJumpInSupervisor: { messageID in
                                             jumpInSupervisor(messageID: messageID)
@@ -658,6 +671,8 @@ private struct OwnerRequestCardView: View {
     let onSendToSupervisor: (String) -> Void
     let onUpdateStatus: (String) -> Void
     let onOpenThread: (String) -> Void
+    var onOpenRequestThread: (() -> Void)? = nil
+    var onReplyToRequest: ((String) -> Void)? = nil
     let onJumpInSupervisor: (String?) -> Void
 
     @Environment(\.themeSurfaceSchema) private var surfaceSchema
@@ -761,6 +776,12 @@ private struct OwnerRequestCardView: View {
                 .foregroundStyle(request.isDone ? Theme.muted : Theme.ink)
                 .lineLimit(3)
                 .fixedSize(horizontal: false, vertical: true)
+                .contentShape(Rectangle())
+                .onTapGesture {
+                    if let onOpenRequestThread, request.effectiveThreadRootId != nil {
+                        onOpenRequestThread()
+                    }
+                }
 
             if !showTurnsTimeline,
                request.resolvedTurnCount > 1,
@@ -1221,6 +1242,26 @@ private struct OwnerRequestCardView: View {
                     .fixedSize(horizontal: true, vertical: false)
                 }
 
+                if let onOpenRequestThread, request.effectiveThreadRootId != nil {
+                    Button {
+                        onOpenRequestThread()
+                    } label: {
+                        HStack(spacing: 3.5) {
+                            Image(systemName: "bubble.left.and.bubble.right")
+                                .font(.system(size: 9.5, weight: .semibold))
+                            Text(request.resolvedTurnCount > 1 ? "Thread (\(request.resolvedTurnCount))" : "Thread")
+                                .font(.caption2.weight(.semibold))
+                        }
+                        .foregroundStyle(Theme.live)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 4.5)
+                        .background(Theme.live.opacity(0.12), in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .fixedSize(horizontal: true, vertical: false)
+                    .accessibilityIdentifier("owner-request-open-thread-\(request.id)")
+                }
+
                 Button {
                     onJumpInSupervisor(request.messageId)
                 } label: {
@@ -1334,13 +1375,17 @@ private struct OwnerRequestCardView: View {
     private func submitInlineReply() {
         let trimmed = replyDraft.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
-        let prNote = request.prRef.map { " (\($0))" } ?? ""
-        let prompt = "\(projectPrefix)Re: \(request.summary)\(prNote)\n\n\(trimmed)"
         replyDraft = ""
         withAnimation(.easeOut(duration: 0.15)) {
             showReplyBox = false
         }
-        onSendToSupervisor(prompt)
+        if let onReplyToRequest {
+            onReplyToRequest(trimmed)
+        } else {
+            let prNote = request.prRef.map { " (\($0))" } ?? ""
+            let prompt = "\(projectPrefix)Re: \(request.summary)\(prNote)\n\n\(trimmed)"
+            onSendToSupervisor(prompt)
+        }
         showSentFeedback("Sent ✓")
         if !request.isDone && request.normalizedStage != "moving_forward" {
             onUpdateStatus("moving_forward")

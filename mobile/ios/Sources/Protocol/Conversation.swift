@@ -446,6 +446,17 @@ public struct ConversationMessage: Codable, Sendable, Equatable, Identifiable {
 
     public let id: String
     public let threadRootId: String?
+    public let replyToMessageId: String?
+    public let replyToText: String?
+    public let inThreadOnly: Bool?
+    public let threadDetail: Bool?
+    public let autoLinkedThread: Bool?
+    public let threadTitle: String?
+    public let threadRequestId: String?
+    public let threadReplyCount: Int?
+    public let threadLastReplyAt: String?
+    public let threadLastReplyPreview: String?
+    public let threadHasDetail: Bool?
     public let role: Role
     public let text: String
     public let at: Date
@@ -476,12 +487,28 @@ public struct ConversationMessage: Codable, Sendable, Equatable, Identifiable {
         return text.localizedCaseInsensitiveContains("daily budget")
     }
 
-    public init(id: String, threadRootId: String? = nil, role: Role, text: String, at: Date, sourceNodeId: String? = nil, sourceName: String? = nil,
+    public init(id: String, threadRootId: String? = nil, replyToMessageId: String? = nil, replyToText: String? = nil,
+                inThreadOnly: Bool? = nil, threadDetail: Bool? = nil, autoLinkedThread: Bool? = nil,
+                threadTitle: String? = nil, threadRequestId: String? = nil,
+                threadReplyCount: Int? = nil, threadLastReplyAt: String? = nil,
+                threadLastReplyPreview: String? = nil, threadHasDetail: Bool? = nil,
+                role: Role, text: String, at: Date, sourceNodeId: String? = nil, sourceName: String? = nil,
                 attachments: [ChatAttachment]? = nil, requestId: String? = nil, status: String? = nil,
                 errorCode: String? = nil, tools: [ConversationTool]? = nil,
                 dispatchedAgents: [DispatchedAgentRef]? = nil, media: [InlineVisualItem]? = nil,
                 decisionCards: [DecisionCardItem]? = nil) {
         self.threadRootId = threadRootId
+        self.replyToMessageId = replyToMessageId
+        self.replyToText = replyToText
+        self.inThreadOnly = inThreadOnly
+        self.threadDetail = threadDetail
+        self.autoLinkedThread = autoLinkedThread
+        self.threadTitle = threadTitle
+        self.threadRequestId = threadRequestId
+        self.threadReplyCount = threadReplyCount
+        self.threadLastReplyAt = threadLastReplyAt
+        self.threadLastReplyPreview = threadLastReplyPreview
+        self.threadHasDetail = threadHasDetail
         self.id = id
         self.role = role
         self.text = text
@@ -499,7 +526,9 @@ public struct ConversationMessage: Codable, Sendable, Equatable, Identifiable {
     }
 
     private enum CodingKeys: String, CodingKey {
-        case id, threadRootId, role, text, at, sourceNodeId, sourceName, attachments, requestId, status, errorCode, tools, dispatchedAgents, media
+        case id, threadRootId, replyToMessageId, replyToText, inThreadOnly, threadDetail, autoLinkedThread
+        case threadTitle, threadRequestId, threadReplyCount, threadLastReplyAt, threadLastReplyPreview, threadHasDetail
+        case role, text, at, sourceNodeId, sourceName, attachments, requestId, status, errorCode, tools, dispatchedAgents, media
         case decisionCards
         case decisionCardsSnake = "decision_cards"
     }
@@ -507,6 +536,17 @@ public struct ConversationMessage: Codable, Sendable, Equatable, Identifiable {
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         threadRootId = try? c.decodeIfPresent(String.self, forKey: .threadRootId)
+        replyToMessageId = try? c.decodeIfPresent(String.self, forKey: .replyToMessageId)
+        replyToText = try? c.decodeIfPresent(String.self, forKey: .replyToText)
+        inThreadOnly = try? c.decodeIfPresent(Bool.self, forKey: .inThreadOnly)
+        threadDetail = try? c.decodeIfPresent(Bool.self, forKey: .threadDetail)
+        autoLinkedThread = try? c.decodeIfPresent(Bool.self, forKey: .autoLinkedThread)
+        threadTitle = try? c.decodeIfPresent(String.self, forKey: .threadTitle)
+        threadRequestId = try? c.decodeIfPresent(String.self, forKey: .threadRequestId)
+        threadReplyCount = try? c.decodeIfPresent(Int.self, forKey: .threadReplyCount)
+        threadLastReplyAt = try? c.decodeIfPresent(String.self, forKey: .threadLastReplyAt)
+        threadLastReplyPreview = try? c.decodeIfPresent(String.self, forKey: .threadLastReplyPreview)
+        threadHasDetail = try? c.decodeIfPresent(Bool.self, forKey: .threadHasDetail)
         id = try c.decode(String.self, forKey: .id)
         role = try c.decode(Role.self, forKey: .role)
         text = try c.decode(String.self, forKey: .text)
@@ -542,6 +582,17 @@ public struct ConversationMessage: Codable, Sendable, Equatable, Identifiable {
     public func encode(to encoder: Encoder) throws {
         var c = encoder.container(keyedBy: CodingKeys.self)
         try c.encodeIfPresent(threadRootId, forKey: .threadRootId)
+        try c.encodeIfPresent(replyToMessageId, forKey: .replyToMessageId)
+        try c.encodeIfPresent(replyToText, forKey: .replyToText)
+        try c.encodeIfPresent(inThreadOnly, forKey: .inThreadOnly)
+        try c.encodeIfPresent(threadDetail, forKey: .threadDetail)
+        try c.encodeIfPresent(autoLinkedThread, forKey: .autoLinkedThread)
+        try c.encodeIfPresent(threadTitle, forKey: .threadTitle)
+        try c.encodeIfPresent(threadRequestId, forKey: .threadRequestId)
+        try c.encodeIfPresent(threadReplyCount, forKey: .threadReplyCount)
+        try c.encodeIfPresent(threadLastReplyAt, forKey: .threadLastReplyAt)
+        try c.encodeIfPresent(threadLastReplyPreview, forKey: .threadLastReplyPreview)
+        try c.encodeIfPresent(threadHasDetail, forKey: .threadHasDetail)
         try c.encode(id, forKey: .id)
         try c.encode(role, forKey: .role)
         try c.encode(text, forKey: .text)

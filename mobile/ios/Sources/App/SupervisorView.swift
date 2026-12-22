@@ -141,6 +141,8 @@ struct SupervisorView: View {
     @AppStorage(BusySendBehavior.defaultsKey) private var busySendPreference = BusySendBehavior.default.rawValue
 
     @State private var openThread: ThreadPresentation?
+    @State private var activeChatThread: ActiveThreadPresentation?
+    @State private var secretHandoffRequest: SecretHandoffRequest?
     @State private var projectsSegment: Int = 0
     /// "Review N questions" reached the shared action path: the walkthrough
     /// opens here instead of the action being sent.
@@ -654,6 +656,28 @@ struct SupervisorView: View {
                 onAskSupervisor: showsInlineChat ? { askSupervisor(about: thread, card: card) } : nil
             )
         }
+        .sheet(item: $secretHandoffRequest) { req in
+            SecretHandoffSheet(
+                client: model.client,
+                threads: state?.snapshot?.threads ?? model.latestFleetState?.snapshot?.threads ?? [],
+                initialThreadKey: req.threadKey,
+                initialEnvName: req.envName
+            )
+        }
+        .sheet(item: $activeChatThread) { opened in
+            ChatThreadSheet(
+                presentation: opened,
+                conversation: conversation,
+                liveFleetThreads: state?.snapshot?.threads ?? model.latestFleetState?.snapshot?.threads ?? [],
+                onOpenAgentThread: { thread in openDirectConversation(thread) },
+                onReplyToAgent: { ref in replyToDispatchedAgent(ref) },
+                onSendSecret: { tk, env in
+                    secretHandoffRequest = SecretHandoffRequest(threadKey: tk, envName: env)
+                },
+                onDismiss: { activeChatThread = nil }
+            )
+            .environment(model)
+        }
         .sheet(item: $activeSheet) { sheet in
             switch sheet {
             case .search:
@@ -667,6 +691,29 @@ struct SupervisorView: View {
                         Task { @MainActor in
                             try? await Task.sleep(for: .milliseconds(200))
                             openDirectConversation(resolved)
+                        }
+                    },
+                    onOpenRequestThread: { req in
+                        activeSheet = nil
+                        if let rootID = req.effectiveThreadRootId {
+                            Task { @MainActor in
+                                try? await Task.sleep(for: .milliseconds(180))
+                                activeChatThread = ActiveThreadPresentation(id: rootID, title: req.summary, request: req)
+                            }
+                        } else {
+                            jumpToSupervisorMessage(serverID: req.messageId)
+                        }
+                    },
+                    onReplyToRequest: { req, text in
+                        let supervisorConv = model.conversations.selected(.supervisor)
+                        let rootID = req.effectiveThreadRootId
+                        Task { @MainActor in
+                            await supervisorConv.send(
+                                text,
+                                replyToMessageId: req.messageId ?? rootID,
+                                threadRootId: rootID,
+                                inThreadOnly: false
+                            )
                         }
                     },
                     onJumpInSupervisor: { messageID in
@@ -898,6 +945,9 @@ struct SupervisorView: View {
                 },
                 onReplyToAgent: { ref in
                     replyToDispatchedAgent(ref)
+                },
+                onOpenThreadPresentation: { presentation in
+                    activeChatThread = presentation
                 }
             )
             .id(conversation.identity)

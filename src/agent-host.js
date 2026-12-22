@@ -23,6 +23,7 @@ import { isOwnerRule, supervisorOwnerGuidance } from "./owner-guidance.js";
 import { scrubSecretsFromText } from "./fleet/secret-handoff.js";
 import { extractDispatchedAgents } from "./dispatched-agents.js";
 import { normalizeDecisionCards, normalizeVisualMedia } from "./shared-conversations.js";
+import { matchOwnerMessageToRequestThread, splitMainAndThreadDetail } from "./fleet/thread-routing.js";
 
 const MARKDOWN_IMAGE_RE = /!\[([^\]]*)\]\(([^\s)]+)\)/g;
 const HUB_MEDIA_PATH_RE = /^\/api\/media\/med_[a-f0-9]{16,32}$/;
@@ -356,9 +357,15 @@ export class AgentHost {
     else delete metadata.requestId;
     const validatedReplyToMessageId = validMessageId(metadata.replyToMessageId);
     const validatedThreadRootId = validMessageId(metadata.threadRootId);
+    const validatedInThreadOnly = metadata.inThreadOnly === true;
     delete metadata.replyToMessageId;
     delete metadata.threadRootId;
     delete metadata.replyToText;
+    delete metadata.inThreadOnly;
+    delete metadata.threadDetail;
+    delete metadata.autoLinkedThread;
+    delete metadata.threadTitle;
+    delete metadata.threadRequestId;
     if (briefContext) metadata.briefContext = briefContext;
     else delete metadata.briefContext;
     // Owner authority comes only from the transport's principal in options;
@@ -414,22 +421,60 @@ export class AgentHost {
       }
     }
 
-    let parentMsg = null;
-    if (validatedReplyToMessageId && !ephemeral) {
+    const loadSessionHistoryAll = () => {
       const existingSession = this.store.getSession(sessionId);
       const activeMessages = existingSession?.messages ?? [];
-      parentMsg = activeMessages.find((m) => m?.id === validatedReplyToMessageId) ?? null;
-      if (!parentMsg && Array.isArray(existingSession?.archivedMessages)) {
-        parentMsg = existingSession.archivedMessages.find((m) => m?.id === validatedReplyToMessageId) ?? null;
-      }
-      if (!parentMsg && typeof this.store.archivedMessages === "function") {
+      let all = activeMessages;
+      if (Array.isArray(existingSession?.archivedMessages) && existingSession.archivedMessages.length > 0) {
+        const activeIds = new Set(activeMessages.map((m) => m?.id).filter(Boolean));
+        const archived = existingSession.archivedMessages.filter((m) => m?.id && !activeIds.has(m.id));
+        all = [...archived, ...activeMessages];
+      } else if (existingSession?.metadata?.historyArchived === true && typeof this.store.archivedMessages === "function") {
         try {
-          parentMsg = (this.store.archivedMessages(sessionId) ?? []).find((m) => m?.id === validatedReplyToMessageId) ?? null;
-        } catch { parentMsg = null; }
+          const activeIds = new Set(activeMessages.map((m) => m?.id).filter(Boolean));
+          const archived = (this.store.archivedMessages(sessionId) ?? []).filter((m) => m?.id && !activeIds.has(m.id));
+          all = [...archived, ...activeMessages];
+        } catch { /* active only */ }
       }
+      return all;
+    };
+
+    let parentMsg = null;
+    let allHistoryForThread = null;
+    if ((validatedReplyToMessageId || validatedThreadRootId) && !ephemeral) {
+      allHistoryForThread = loadSessionHistoryAll();
+      const targetId = validatedReplyToMessageId ?? validatedThreadRootId;
+      parentMsg = allHistoryForThread.find((m) => m?.id === targetId) ?? null;
     }
     const parentThreadRootId = validMessageId(parentMsg?.metadata?.threadRootId);
-    const resolvedThreadRootId = parentThreadRootId ?? validMessageId(parentMsg?.id) ?? validatedThreadRootId ?? validatedReplyToMessageId ?? null;
+    let resolvedThreadRootId = parentThreadRootId ?? validatedThreadRootId ?? validMessageId(parentMsg?.id) ?? validatedReplyToMessageId ?? null;
+    let autoLinkedMatch = null;
+    let resolvedThreadTitle = boundedText(parentMsg?.metadata?.threadTitle, 120) || null;
+    let resolvedThreadRequestId = boundedText(parentMsg?.metadata?.threadRequestId, 120) || null;
+
+    if (!ephemeral && !isolatedContext && metadata.thread === "supervisor"
+        && sessionId === "devices:supervisor:main"
+        && !validatedReplyToMessageId && !validatedThreadRootId && !validatedInThreadOnly) {
+      try {
+        const candidates = this.runtime?.fleetSupervisor?.requestsLedger?.listRecentCaptured?.(14) ?? [];
+        const matched = matchOwnerMessageToRequestThread({
+          text,
+          requests: candidates,
+          focusedCardId,
+          focusedThreadKey
+        });
+        if (matched?.rootMessageId) {
+          autoLinkedMatch = matched;
+          resolvedThreadRootId = matched.rootMessageId;
+          resolvedThreadTitle = matched.title ?? resolvedThreadTitle;
+          resolvedThreadRequestId = matched.requestId ?? resolvedThreadRequestId;
+          if (!allHistoryForThread) allHistoryForThread = loadSessionHistoryAll();
+          if (!parentMsg) {
+            parentMsg = allHistoryForThread.find((m) => m?.id === matched.rootMessageId) ?? null;
+          }
+        }
+      } catch { /* auto-threading is best-effort */ }
+    }
     const resolvedReplyToText = parentMsg?.content
       ? String(parentMsg.content).trim().replace(/\s+/g, " ").slice(0, 160) || null
       : null;
@@ -450,6 +495,10 @@ export class AgentHost {
         ...(validatedReplyToMessageId ? { replyToMessageId: validatedReplyToMessageId } : {}),
         ...(resolvedThreadRootId ? { threadRootId: resolvedThreadRootId } : {}),
         ...(resolvedReplyToText ? { replyToText: resolvedReplyToText } : {}),
+        ...(validatedInThreadOnly ? { inThreadOnly: true } : {}),
+        ...(autoLinkedMatch ? { autoLinkedThread: true } : {}),
+        ...(resolvedThreadTitle ? { threadTitle: resolvedThreadTitle } : {}),
+        ...(resolvedThreadRequestId ? { threadRequestId: resolvedThreadRequestId } : {}),
         ...(isParallelLane ? { parallelLane: true } : {}),
         ...(attachments.length ? { attachments } : {}),
         ...(implicitCapture ? {} : { noCapture: true })
@@ -489,7 +538,7 @@ export class AgentHost {
       persistedUserMsgId = sessionBefore.messages.at(-1)?.id ?? persistedUserMsgId;
     }
     const assistantReplyThreading = (scrubSecrets = null) => {
-      if (!resolvedThreadRootId && !validatedReplyToMessageId) return {};
+      if (!resolvedThreadRootId && !validatedReplyToMessageId && !validatedInThreadOnly) return {};
       const replyId = persistedUserMsgId ?? validatedReplyToMessageId;
       const snippet = resolvedReplyToText && Array.isArray(scrubSecrets) && scrubSecrets.length > 0
         ? scrubSecretsFromText(resolvedReplyToText, scrubSecrets)
@@ -497,7 +546,11 @@ export class AgentHost {
       return {
         ...(replyId ? { replyToMessageId: replyId } : {}),
         ...(resolvedThreadRootId ? { threadRootId: resolvedThreadRootId } : {}),
-        ...(snippet ? { replyToText: snippet } : {})
+        ...(snippet ? { replyToText: snippet } : {}),
+        ...(validatedInThreadOnly ? { inThreadOnly: true } : {}),
+        ...(autoLinkedMatch ? { autoLinkedThread: true } : {}),
+        ...(resolvedThreadTitle ? { threadTitle: resolvedThreadTitle } : {}),
+        ...(resolvedThreadRequestId ? { threadRequestId: resolvedThreadRequestId } : {})
       };
     };
 
@@ -1047,14 +1100,43 @@ export class AgentHost {
     // The owner can ask this chat to think harder or lighter
     // (chat_reasoning_effort); it applies to this session's foreground turns.
     const sessionEffort = effectiveSessionReasoningEffort(sessionBefore, this.modelProvider, { task: turnTask });
-    const replyTurnContext = parentMsg
-      ? (() => {
-          const snippet = resolvedReplyToText && Array.isArray(turnState?.scrubSecrets) && turnState.scrubSecrets.length > 0
-            ? scrubSecretsFromText(resolvedReplyToText, turnState.scrubSecrets)
-            : (resolvedReplyToText ?? "");
-          return `[Owner is replying to earlier message ${parentMsg.id}: "${snippet}"]`;
-        })()
-      : "";
+    const replyTurnContext = (() => {
+      const scrub = (s) => (Array.isArray(turnState?.scrubSecrets) && turnState.scrubSecrets.length > 0
+        ? scrubSecretsFromText(s, turnState.scrubSecrets)
+        : s);
+      const parts = [];
+      if (resolvedThreadRootId && !ephemeral) {
+        const pool = allHistoryForThread ?? loadSessionHistoryAll();
+        const threadSet = new Set([resolvedThreadRootId]);
+        for (const m of pool) {
+          if (!m?.id) continue;
+          const mRoot = validMessageId(m.metadata?.threadRootId);
+          const mParent = validMessageId(m.metadata?.replyToMessageId);
+          if ((mRoot && threadSet.has(mRoot)) || (mParent && threadSet.has(mParent))) {
+            threadSet.add(m.id);
+          }
+        }
+        const threadMsgs = pool
+          .filter((m) => m && ["user", "assistant"].includes(m.role) && typeof m.content === "string" && threadSet.has(m.id) && m.id !== persistedUserMsgId)
+          .slice(-16);
+        if (threadMsgs.length > 0) {
+          const titleBit = resolvedThreadTitle ? ` ("${scrub(resolvedThreadTitle)}")` : "";
+          const autoBit = autoLinkedMatch ? " (auto-linked to matching request — mention the thread naturally and keep the main reply concise)" : "";
+          const inThreadBit = validatedInThreadOnly ? " (owner is chatting inside this thread — answer directly in full depth)" : "";
+          const formatted = threadMsgs.map((m) => {
+            const who = m.role === "user" ? "Owner" : "Supervisor";
+            const body = scrub(m.content.trim().replace(/\s+/g, " ")).slice(0, 450);
+            return `- ${who} (${m.id}): ${body}`;
+          }).join("\n");
+          parts.push(`[Thread context — root ${resolvedThreadRootId}${titleBit}${autoBit}${inThreadBit}:\n${formatted}\n]`);
+        }
+      }
+      if (parentMsg) {
+        const snippet = resolvedReplyToText ? scrub(resolvedReplyToText) : "";
+        parts.unshift(`[Owner is replying to earlier message ${parentMsg.id}: "${snippet}"]`);
+      }
+      return parts.join("\n\n");
+    })();
     const modelResult = await this.modelProvider.generate({
       input: modelInputText,
       attachments,
@@ -1178,6 +1260,12 @@ export class AgentHost {
       ? modelResult.text
       : null;
     const finalReplyText = turnScrubSecrets ? scrubSecretsFromText(rawReplyText, turnScrubSecrets) : rawReplyText;
+    const { mainText: splitMainText, detailText: splitDetailText } = (
+      !ephemeral && !validatedInThreadOnly && metadata.thread === "supervisor"
+        ? splitMainAndThreadDetail(finalReplyText)
+        : { mainText: finalReplyText, detailText: null }
+    );
+    const persistedReplyText = splitDetailText ? splitMainText : finalReplyText;
     const finalModelHistoryContent = rawModelHistoryContent
       ? (turnScrubSecrets ? scrubSecretsFromText(rawModelHistoryContent, turnScrubSecrets) : rawModelHistoryContent)
       : null;
@@ -1218,10 +1306,10 @@ export class AgentHost {
 
     persistParallelUserOnce();
     const sessionAfter = ephemeral
-      ? { id: sessionId, messages: [{ role: "user", content: finalUserText }, { role: "assistant", content: finalReplyText }] }
+      ? { id: sessionId, messages: [{ role: "user", content: finalUserText }, { role: "assistant", content: persistedReplyText }] }
       : this.store.appendMessage(sessionId, {
           role: "assistant",
-          content: finalReplyText,
+          content: persistedReplyText,
           agentId,
           channel,
           from: "openagi",
@@ -1262,6 +1350,36 @@ export class AgentHost {
           }
         });
     assistantPersisted = true;
+    const persistedAssistantMsgId = sessionAfter.messages.at(-1)?.id ?? null;
+    if (!ephemeral && splitDetailText && persistedAssistantMsgId) {
+      const detailRootId = resolvedThreadRootId ?? persistedAssistantMsgId;
+      try {
+        this.store.appendMessage(sessionId, {
+          role: "assistant",
+          content: splitDetailText,
+          agentId,
+          channel,
+          from: "openagi",
+          metadata: {
+            thread: metadata.thread,
+            replyToMessageId: persistedAssistantMsgId,
+            threadRootId: detailRootId,
+            inThreadOnly: true,
+            threadDetail: true,
+            ...(resolvedThreadTitle ? { threadTitle: resolvedThreadTitle } : {}),
+            ...(resolvedThreadRequestId ? { threadRequestId: resolvedThreadRequestId } : {})
+          }
+        });
+      } catch { /* best-effort thread detail child */ }
+      if (finalReplyText !== persistedReplyText) {
+        reportTextDelta({
+          text: persistedReplyText,
+          reset: true,
+          sessionId,
+          ...(requestId ? { requestId } : {})
+        });
+      }
+    }
 
     if (outcomeRecord) outcomeRecord.refId = sessionAfter.messages.at(-1)?.id ?? null;
     if (outcomeRecord) {
@@ -1316,7 +1434,7 @@ export class AgentHost {
         id: sessionAfter.id,
         messageCount: sessionAfter.messages.length
       },
-      reply: finalReplyText,
+      reply: persistedReplyText,
       model: {
         provider: modelResult.provider,
         model: modelResult.model,
@@ -1803,6 +1921,7 @@ Your job is to help through the ABI loop:
 3. Propagate bounded specialists only when repeated or novel high-risk work justifies it.
 
 Answer the user plainly like a sharp human chief of staff — no robotic boilerplate, no walls of text, and never paste raw internal IDs (\`paseo:srv_...\`, \`coding:...\`, \`fq_...\`, \`act_...\`, \`chat_...\`, or UUIDs). Lead with what happened and what the owner needs to know; when you need their input, end with one plain sentence telling them how to answer. If a specialist was created, mention its name and scope. When the owner confirms a pending action with an obvious typo or transposed digits (for example "confirm 3074" when only build 3047 exists and is waiting), execute on the single unambiguous target and note the correction in one sentence rather than bouncing them for another confirmation. Never invent typed magic-phrase reply rituals (such as \`Reply "confirm 3047"\`) — execute routine reversible steps directly, or use one-click \`decision_cards\` when a real decision is needed. When summarizing an external platform rejection (such as App Store Guideline 3.1.1), surface applicable B2B/SaaS/multiplatform exemptions (such as 3.1.3(b) and 3.1.3(c)) rather than presenting a false binary.
+Main-channel brevity & thread details: When replying in the main Supervisor channel (not inside a sub-thread), keep the main message crisp and scannable (headline + plain status/answer + any decision needed in 2–5 lines). Whenever you have deep supporting context (full logs, file-by-file breakdowns, detailed audits, long background), place it after a standalone line \`---THREAD_DETAIL---\` so OpenAGI keeps the main chat clean and puts the full breakdown inside the message's thread. When the owner is already chatting inside a thread, answer directly in full depth with no delimiter.
 For coding-thread handoffs, confirm routine sends in 1–2 plain sentences naming the workstream/session title and whether it started (expand target/route details only if delivery failed or is unverified). When the owner asks for the status of a project or workstream and the owning session is idle with stale context, do NOT stop and ask them to say a magic phrase like 'check the queue' — immediately send a read-only status/diagnostic check to the owning session (or pivot to an online host) and tell the owner you're checking it now. Still stay strictly honest with tool receipts: read fleet_thread's recentDeliveries when asked about a previous handoff; missing evidence means delivery is unverified, not that it failed or succeeded; a changed app, remembered claim, or success on another route is not a delivery receipt; a blocked route applies only to that target and route.${fleetCoordinatorGuidance}${progressiveToolGuidance}
 ${computerUseGuidance}
 ${GET_STARTED_GUIDANCE}

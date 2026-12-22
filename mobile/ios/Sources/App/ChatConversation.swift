@@ -20,13 +20,27 @@ struct ChatQueuedPayload: Equatable, Sendable {
     var focusedCardID: String?
     // A coding thread asked about from its detail view (no decision card).
     var focusedThreadKey: String? = nil
+    var replyToMessageId: String? = nil
+    var threadRootId: String? = nil
+    var inThreadOnly: Bool = false
+}
+
+// Target message when replying directly from the main composer.
+struct ChatReplyTarget: Equatable, Sendable {
+    let messageID: String
+    let threadRootId: String
+    let preview: String
+    var title: String? = nil
 }
 
 // What one sent turn was about. A retry resends it about the same item, never
 // about whatever is selected by the time Retry is tapped.
 struct ChatTurnFocus: Equatable, Sendable {
-    var cardID: String?
-    var threadKey: String?
+    var cardID: String? = nil
+    var threadKey: String? = nil
+    var replyToMessageId: String? = nil
+    var threadRootId: String? = nil
+    var inThreadOnly: Bool = false
 }
 
 typealias QueuedChatSubmission = QueuedTurn<ChatQueuedPayload>
@@ -102,6 +116,9 @@ final class ChatConversation {
     var focusedCardID: String?
     var focusedThreadKey: String?
     var selectedCardID: String?
+    var replyTarget: ChatReplyTarget?
+    private(set) var remoteThreadMessages: [String: [ChatMessage]] = [:]
+    private(set) var loadingThreadRoots: Set<String> = []
     // Recent turns' focus, by turn id, for Retry and resends (kept across
     // relaunch with the draft; bounded).
     private var turnFocus: [ChatComposerState.TurnFocus] = []
@@ -216,7 +233,10 @@ final class ChatConversation {
                                       focusedCardID: item.payload.focusedCardID, pendingUpload: item.origin?.pendingUpload == true,
                                       uploadAttempted: item.origin?.uploadAttempted == true, error: item.origin?.error,
                                       sendNext: item.origin?.sendNext == true ? true : nil,
-                                      focusedThreadKey: item.payload.focusedThreadKey)
+                                      focusedThreadKey: item.payload.focusedThreadKey,
+                                      replyToMessageId: item.payload.replyToMessageId,
+                                      threadRootId: item.payload.threadRootId,
+                                      inThreadOnly: item.payload.inThreadOnly ? true : nil)
         }
     }
 
@@ -224,7 +244,10 @@ final class ChatConversation {
         var queue = QueuedTurnQueue<ChatQueuedPayload>()
         for message in saved where queue.item(requestID: message.requestID) == nil {
             queue.enqueue(text: message.text, payload: ChatQueuedPayload(attachments: message.attachments, focusedCardID: message.focusedCardID,
-                                                                         focusedThreadKey: message.focusedThreadKey),
+                                                                         focusedThreadKey: message.focusedThreadKey,
+                                                                         replyToMessageId: message.replyToMessageId,
+                                                                         threadRootId: message.threadRootId,
+                                                                         inThreadOnly: message.inThreadOnly == true),
                           requestID: message.requestID,
                           origin: message.pendingUpload
                             ? QueuedOrigin(mine: true, pendingUpload: true, error: message.error, sendNext: message.sendNext == true,
@@ -604,6 +627,8 @@ final class ChatConversation {
                     let (snapshot, interrupt) = try await self.client.enqueueMessage(
                         thread: self.thread, text: next.text, attachments: next.attachments,
                         focusedCardId: next.payload.focusedCardID, focusedThreadKey: next.payload.focusedThreadKey,
+                        replyToMessageId: next.payload.replyToMessageId, threadRootId: next.payload.threadRootId,
+                        inThreadOnly: next.payload.inThreadOnly,
                         requestId: next.requestID,
                         conversationId: self.conversationID, next: next.origin?.sendNext == true)
                     if next.origin?.sendNext == true {
@@ -672,9 +697,13 @@ final class ChatConversation {
     private func drainQueue() async {
         while !hubQueueAvailable, !forgotten, !hasDetachedTurn, let next = queue.takeNext() {
             appendTurn(text: next.text, attachments: next.attachments, requestID: next.requestID,
-                       focus: ChatTurnFocus(cardID: next.payload.focusedCardID, threadKey: next.payload.focusedThreadKey))
+                       focus: ChatTurnFocus(cardID: next.payload.focusedCardID, threadKey: next.payload.focusedThreadKey,
+                                            replyToMessageId: next.payload.replyToMessageId, threadRootId: next.payload.threadRootId,
+                                            inThreadOnly: next.payload.inThreadOnly))
             await streamReply(text: next.text, attachments: next.attachments, replyID: messages[messages.count - 1].id,
-                              focus: ChatTurnFocus(cardID: next.payload.focusedCardID, threadKey: next.payload.focusedThreadKey))
+                              focus: ChatTurnFocus(cardID: next.payload.focusedCardID, threadKey: next.payload.focusedThreadKey,
+                                                   replyToMessageId: next.payload.replyToMessageId, threadRootId: next.payload.threadRootId,
+                                                   inThreadOnly: next.payload.inThreadOnly))
         }
     }
 
@@ -691,15 +720,18 @@ final class ChatConversation {
         let text = draft
         let attachments = draftAttachments
         let decision = SendDecision.resolve(busy: isBusy, preference: busySendBehavior, override: override)
+        let activeReply = replyTarget
         if decision == .sendNext {
             guard !forgotten else { return false }
             let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
             let effective = trimmed.isEmpty ? "Please describe the attached images." : trimmed
             draft = ""
             draftAttachments = []
+            replyTarget = nil
             composerRevision += 1
             saveComposerState()
-            let id = queue.enqueue(text: effective, payload: ChatQueuedPayload(attachments: attachments, focusedCardID: focusedCardID, focusedThreadKey: focusedThreadKey),
+            let id = queue.enqueue(text: effective, payload: ChatQueuedPayload(attachments: attachments, focusedCardID: focusedCardID, focusedThreadKey: focusedThreadKey,
+                                                                               replyToMessageId: activeReply?.messageID, threadRootId: activeReply?.threadRootId, inThreadOnly: false),
                                    requestID: Self.newRequestID(),
                                    origin: hubQueueAvailable ? QueuedOrigin(mine: true, pendingUpload: true, sendNext: true) : nil)
             persistQueue()
@@ -717,19 +749,22 @@ final class ChatConversation {
         // Busy, or messages are still waiting (one is being edited), here or
         // on the hub: this one goes after them, never ahead.
         if decision == .queue {
-            guard enqueueBehindWaiting(text, attachments: attachments) else { return false }
+            guard enqueueBehindWaiting(text, attachments: attachments, replyToMessageId: activeReply?.messageID, threadRootId: activeReply?.threadRootId, inThreadOnly: false) else { return false }
             draft = ""
             draftAttachments = []
+            replyTarget = nil
             composerRevision += 1
             saveComposerState()
             return true
         }
-        guard let turn = beginSend(text, attachments: attachments) else { return false }
+        let capturedFocus = ChatTurnFocus(cardID: focusedCardID, threadKey: focusedThreadKey,
+                                          replyToMessageId: activeReply?.messageID, threadRootId: activeReply?.threadRootId, inThreadOnly: false)
+        guard let turn = beginSend(text, attachments: attachments, focus: capturedFocus) else { return false }
         draft = ""
         draftAttachments = []
+        replyTarget = nil
         composerRevision += 1
         saveComposerState()
-        let capturedFocus = currentFocus
         Task { await finishSend(text: turn.text, attachments: attachments, replyID: turn.replyID, focus: capturedFocus) }
         return true
     }
@@ -741,11 +776,14 @@ final class ChatConversation {
     private var mustQueue: Bool { isBusy }
 
     @discardableResult
-    private func enqueueBehindWaiting(_ rawText: String, attachments: [ChatAttachment]) -> Bool {
+    private func enqueueBehindWaiting(_ rawText: String, attachments: [ChatAttachment],
+                                      replyToMessageId: String? = nil, threadRootId: String? = nil,
+                                      inThreadOnly: Bool = false) -> Bool {
         let trimmed = rawText.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !isReadOnly, !forgotten, !trimmed.isEmpty || !attachments.isEmpty else { return false }
         let effective = trimmed.isEmpty ? "Please describe the attached images." : trimmed
-        queue.enqueue(text: effective, payload: ChatQueuedPayload(attachments: attachments, focusedCardID: focusedCardID, focusedThreadKey: focusedThreadKey),
+        queue.enqueue(text: effective, payload: ChatQueuedPayload(attachments: attachments, focusedCardID: focusedCardID, focusedThreadKey: focusedThreadKey,
+                                                                  replyToMessageId: replyToMessageId, threadRootId: threadRootId, inThreadOnly: inThreadOnly),
                       requestID: Self.newRequestID(),
                       origin: hubQueueAvailable ? QueuedOrigin(mine: true, pendingUpload: true) : nil)
         persistQueue()
@@ -753,24 +791,32 @@ final class ChatConversation {
         return true
     }
 
-    func send(_ rawText: String, attachments: [ChatAttachment] = []) async {
+    func send(_ rawText: String, attachments: [ChatAttachment] = [],
+              replyToMessageId: String? = nil, threadRootId: String? = nil,
+              inThreadOnly: Bool = false) async {
+        let resolvedRoot = threadRootId ?? replyToMessageId
         if mustQueue {
-            enqueueBehindWaiting(rawText, attachments: attachments)
+            enqueueBehindWaiting(rawText, attachments: attachments, replyToMessageId: replyToMessageId, threadRootId: resolvedRoot, inThreadOnly: inThreadOnly)
             return
         }
-        guard let turn = beginSend(rawText, attachments: attachments) else { return }
-        await finishSend(text: turn.text, attachments: attachments, replyID: turn.replyID, focus: currentFocus)
+        let sendFocus = ChatTurnFocus(cardID: focusedCardID, threadKey: focusedThreadKey,
+                                      replyToMessageId: replyToMessageId, threadRootId: resolvedRoot, inThreadOnly: inThreadOnly)
+        guard let turn = beginSend(rawText, attachments: attachments, focus: sendFocus) else { return }
+        await finishSend(text: turn.text, attachments: attachments, replyID: turn.replyID, focus: sendFocus)
     }
 
-    private var currentFocus: ChatTurnFocus { ChatTurnFocus(cardID: focusedCardID, threadKey: focusedThreadKey) }
+    private var currentFocus: ChatTurnFocus {
+        ChatTurnFocus(cardID: focusedCardID, threadKey: focusedThreadKey,
+                      replyToMessageId: replyTarget?.messageID, threadRootId: replyTarget?.threadRootId, inThreadOnly: false)
+    }
 
-    private func beginSend(_ rawText: String, attachments: [ChatAttachment]) -> (text: String, replyID: UUID)? {
+    private func beginSend(_ rawText: String, attachments: [ChatAttachment], focus: ChatTurnFocus? = nil) -> (text: String, replyID: UUID)? {
         let trimmed = rawText.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !isReadOnly, !isSending, !forgotten, !trimmed.isEmpty || !attachments.isEmpty,
               attachments.allSatisfy({ $0.data != nil }) else { return nil }
         let text = trimmed.isEmpty ? "Please describe the attached images." : trimmed
         isSending = true
-        appendTurn(text: text, attachments: attachments, focus: currentFocus)
+        appendTurn(text: text, attachments: attachments, focus: focus ?? currentFocus)
         return (text, messages[messages.count - 1].id)
     }
 
@@ -781,8 +827,13 @@ final class ChatConversation {
         recordFocus(focus, for: requestID)
         var user = ChatMessage(role: .user, text: text, attachments: attachments)
         user.requestID = requestID
+        user.replyToMessageId = focus.replyToMessageId
+        user.threadRootId = focus.threadRootId
+        user.inThreadOnly = focus.inThreadOnly ? true : nil
         var reply = ChatMessage(role: .assistant, text: "", isStreaming: true)
         reply.requestID = requestID
+        reply.threadRootId = focus.threadRootId
+        reply.inThreadOnly = focus.inThreadOnly ? true : nil
         messages.append(user)
         messages.append(reply)
         // Its images stay on disk in full until main confirms the turn.
@@ -916,7 +967,11 @@ final class ChatConversation {
             let stream = try await client.sendMessageStreaming(
                 text: text, thread: thread, from: legacyConversationKey, sessionId: legacyConversationKey,
                 attachments: attachments, conversationId: conversationID, focusedCardId: focus.cardID,
-                focusedThreadKey: focus.threadKey, requestId: requestID
+                focusedThreadKey: focus.threadKey,
+                replyToMessageId: focus.replyToMessageId,
+                threadRootId: focus.threadRootId,
+                inThreadOnly: focus.inThreadOnly,
+                requestId: requestID
             )
             openedStream = true
             // Relayed so `enterBackground` can end this loop: a socket iOS
@@ -1275,6 +1330,52 @@ final class ChatConversation {
         } catch {
             guard !forgotten else { return }
             olderHistoryError = "Couldn't load earlier messages. Try again."
+        }
+    }
+
+    /// Loads the full history (including archived messages) for a focused thread root.
+    func loadThread(rootId: String) async {
+        let cleanRoot = rootId.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !forgotten, !cleanRoot.isEmpty, !loadingThreadRoots.contains(cleanRoot) else { return }
+        loadingThreadRoots.insert(cleanRoot)
+        defer { loadingThreadRoots.remove(cleanRoot) }
+        do {
+            let page = try await client.conversationThreadMessages(thread: thread, threadRootId: cleanRoot, limit: 100, conversationId: conversationID)
+            guard !forgotten else { return }
+            let converted = page.messages.map { item -> ChatMessage in
+                var msg = ChatMessage(
+                    role: item.role == .user ? .user : .assistant,
+                    text: item.text,
+                    isFailed: item.status == "failed",
+                    errorCode: item.errorCode,
+                    timestamp: item.at,
+                    serverID: item.id,
+                    sourceNodeId: item.sourceNodeId,
+                    sourceName: item.sourceName,
+                    attachments: item.attachments ?? [],
+                    dispatchedAgents: item.dispatchedAgents,
+                    media: item.media,
+                    decisionCards: item.decisionCards
+                )
+                msg.threadRootId = item.threadRootId
+                msg.replyToMessageId = item.replyToMessageId
+                msg.replyToText = item.replyToText
+                msg.inThreadOnly = item.inThreadOnly
+                msg.threadDetail = item.threadDetail
+                msg.autoLinkedThread = item.autoLinkedThread
+                msg.threadTitle = item.threadTitle
+                msg.threadRequestId = item.threadRequestId
+                msg.threadReplyCount = item.threadReplyCount
+                msg.threadLastReplyAt = item.threadLastReplyAt
+                msg.threadLastReplyPreview = item.threadLastReplyPreview
+                msg.threadHasDetail = item.threadHasDetail
+                msg.requestID = item.requestId
+                msg.tools = ChatToolStep.from(item.tools)
+                return msg
+            }
+            remoteThreadMessages[cleanRoot] = converted
+        } catch {
+            // Keep any locally cached/live messages for this thread.
         }
     }
 
