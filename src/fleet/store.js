@@ -3229,6 +3229,14 @@ export class FleetStore {
     return Array.isArray(this.state.pendingChatNotices) ? this.state.pendingChatNotices : [];
   }
 
+  removeConfirmedBriefs(ids) {
+    const list = this.pendingChatNotices();
+    const keep = list.filter(n => n.kind !== "portfolio_brief" || !ids.includes(n.id));
+    if (keep.length === list.length) return;
+    this.state.pendingChatNotices = keep;
+    this._save();
+  }
+
   enqueuePendingChatNotice(notice) {
     if (!notice || typeof notice.id !== "string" || !notice.id || typeof notice.text !== "string" || !notice.text) {
       return null;

@@ -86,11 +86,27 @@ export class FileBackedCronScheduler extends CronScheduler {
         {
           scheduledAt, runId: run.runId, startedAt: run.startedAt, finishedAt: run.finishedAt, status,
           transportConfirmed: status === "ok" && hasReply && Boolean(result?.delivered),
+          ...(status === "ok" && hasReply && result?.pendingBriefId ? { pendingBriefId: result.pendingBriefId } : {}),
           outreachId: status === "ok" && hasReply ? result?.accountabilityOutreachId ?? null : null
         }
       ];
     }
     return execution;
+  }
+
+  // Only the enrolled main's next poll can acknowledge a queued occurrence.
+  // A manual rerun or a later brief for this same job has a different id.
+  confirmBriefDelivery(ids) {
+    let changed = false;
+    for (const job of this.jobs.values()) {
+      for (const row of job.accountabilityRuns ?? []) {
+        if (row.status !== "ok" || !row.pendingBriefId || !ids.includes(row.pendingBriefId)) continue;
+        row.transportConfirmed = true;
+        delete row.pendingBriefId;
+        changed = true;
+      }
+    }
+    if (changed) this.save();
   }
 
   // runDue() hooks (see CronScheduler.runDue): persist the mid-run marker
