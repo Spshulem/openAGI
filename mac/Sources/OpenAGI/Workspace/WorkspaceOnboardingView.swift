@@ -202,6 +202,10 @@ final class WorkspaceOnboardingViewModel: ObservableObject {
   @Published var selectedProvider: OnboardingModelProvider = .claudeCli {
     didSet { if oldValue != selectedProvider { modelSaved = false; modelFeedback = nil; apiKeyDraft = "" } }
   }
+  /// Runtime used when the Supervisor starts a new coding session. Paseo is
+  /// available for installs that already run the linked daemon; OpenAGI stays
+  /// the safe default for a fresh host.
+  @Published var selectedAgentLocation: String = "openagi"
   @Published var cliModelDrafts: [OnboardingModelProvider: String] = [:] {
     didSet { if oldValue != cliModelDrafts { modelSaved = false } }
   }
@@ -298,7 +302,8 @@ final class WorkspaceOnboardingViewModel: ObservableObject {
   func buildSetupPayload() -> [String: Any] {
     var body: [String: Any] = [
       "setupModel": true,
-      "OPENAGI_PROVIDER": selectedProvider.rawValue
+      "OPENAGI_PROVIDER": selectedProvider.rawValue,
+      "OPENAGI_DEFAULT_AGENT_LOCATION": selectedAgentLocation
     ]
     if isNewSetup || changedWordOfModel {
       body["OPENAGI_WORD_OF_MODEL"] = wordOfModelEnabled ? "1" : "0"
@@ -1078,6 +1083,20 @@ struct WorkspaceOnboardingView: View {
               .strokeBorder(detected ? appearance.accent.opacity(0.4) : appearance.edge, lineWidth: detected ? 0.8 : 0.5)
           )
         }
+      }
+
+      VStack(alignment: .leading, spacing: 6) {
+        Text("Default Runtime for New Coding Sessions")
+          .font(.system(size: 12, weight: .semibold))
+          .foregroundStyle(appearance.muted)
+        Picker("Default runtime", selection: $vm.selectedAgentLocation) {
+          Text("OpenAGI native (recommended)").tag("openagi")
+          Text("Paseo (linked coding daemon)").tag("paseo")
+        }
+        .pickerStyle(.segmented)
+        Text("Paseo must be installed and running on the coding host. Existing chats and imported history are unchanged.")
+          .font(.system(size: 10.5))
+          .foregroundStyle(appearance.muted)
       }
 
       VStack(alignment: .leading, spacing: 10) {

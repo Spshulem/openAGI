@@ -127,6 +127,13 @@ npm run install-launchd              # macOS
 ./scripts/install-systemd.sh user     # Linux user service
 ```
 
+During `/setup`, the Supervisor section now includes **Paseo** as a default
+runtime choice for new coding sessions. Select it when this host already runs
+the Paseo daemon; the linked CLI can be installed with `npm install -g
+@getpaseo/cli` and started with `paseo`. OpenAGI native remains the default on
+fresh hosts, and changing this choice does not alter existing chats or imported
+history.
+
 ## Use the coding sessions you already have
 
 On the computer that runs the daemon, open **http://127.0.0.1:43210/fleet**.

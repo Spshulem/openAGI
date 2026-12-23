@@ -2023,11 +2023,16 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
             ? String(body.OPENAGI_SUPERVISOR_NUDGES).trim().toLowerCase()
             : "";
           const wizardNudges = DEFAULT_NUDGE_MODES.includes(rawNudges) ? rawNudges : null;
+          const rawAgentLocation = body.OPENAGI_DEFAULT_AGENT_LOCATION !== undefined
+            ? String(body.OPENAGI_DEFAULT_AGENT_LOCATION).trim().toLowerCase()
+            : "";
+          const wizardAgentLocation = ["openagi", "paseo"].includes(rawAgentLocation) ? rawAgentLocation : null;
           const prefPatch = {};
           if (wizardAutoApprove !== null) prefPatch.autoApprove = wizardAutoApprove;
           if (wizardAutoSlices) prefPatch.autoSlices = wizardAutoSlices;
           if (wizardCadence) prefPatch.cadence = wizardCadence;
           if (wizardNudges) prefPatch.defaultPermittedNudges = wizardNudges;
+          if (wizardAgentLocation) prefPatch.defaultAgentLocation = wizardAgentLocation;
           const hasPrefPatch = Object.keys(prefPatch).length > 0;
           if (wizardFleetMode || hasPrefPatch) {
             if (runtime.fleetSupervisor) {
