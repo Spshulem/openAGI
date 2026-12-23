@@ -162,11 +162,26 @@ export const hasFollowupChoice = fields => Boolean(followupChoice(fields));
 // One test for the scan's two settled-PR rules and the portfolio sweep, so
 // the sweep opens no card those rules close.
 export function treatsPrAsOpen(fields, prRef) {
-  const text = `${fields?.title ?? ""} ${fields?.body ?? ""}`;
+  const itemTexts = Array.isArray(fields?.meta?.items)
+    ? fields.meta.items.flatMap((item) => [
+        item?.question ?? "",
+        ...(Array.isArray(item?.options) ? item.options : [])
+      ])
+    : [];
+  const text = [
+    fields?.title ?? "",
+    fields?.body ?? "",
+    ...(Array.isArray(fields?.options) ? fields.options : []),
+    ...itemTexts
+  ].filter(Boolean).join(" ");
   if (/\bmerged\b/i.test(text)) return false;
   if (fields?.mergeAsk) return true;
   const number = parsePrRef(prRef)?.number;
-  return Boolean(number) && new RegExp(`#${number}\\b[^.\\n]{0,50}\\b(?:is\\s+(?:up|open|ready)|to\\s+merge|merge\\s+it)`, "i").test(text);
+  if (!number) return false;
+  if (new RegExp(`#${number}\\b[^.\\n]{0,50}\\b(?:is\\s+(?:up|open|ready)|to\\s+merge|merge\\s+it)`, "i").test(text)) {
+    return true;
+  }
+  return /\b(?:keep\s+(?:the\s+|this\s+)?pr\s+unmerged|before\s+merging\s+(?:the\s+|this\s+)?pr|until\s+(?:the\s+|this\s+)?pr\s+(?:is\s+)?merged|in\s+this\s+pr)\b/i.test(text);
 }
 
 // A merge card (a "ready" card or an agent's merge ask) about a PR already

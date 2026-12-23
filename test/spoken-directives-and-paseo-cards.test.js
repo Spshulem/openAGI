@@ -11,7 +11,8 @@ import { shouldHoldForContext } from "../src/fleet/decision-context.js";
 import { FleetStore } from "../src/fleet/store.js";
 import { decideThread } from "../src/fleet/policy.js";
 import { REWRITE_ONLY_KINDS } from "../src/fleet/proactive-gate.js";
-import { FleetSupervisor } from "../src/fleet/supervisor.js";
+import { FleetSupervisor, settledAsk, shouldCloseSettledPrAgentCard } from "../src/fleet/supervisor.js";
+import { treatsPrAsOpen } from "../src/fleet/terminal-prs.js";
 
 function tempDir(t) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "openagi-spoken-paseo-"));
@@ -288,4 +289,162 @@ test("agent_question_card is rewrite-only (guaranteed delivery) and newly surfac
     posted[0].opts.metadata.decisionCards[1].options.map((o) => o.reply),
     ["Question 2: 1", "Question 2: 2"]
   );
+});
+
+test("treatsPrAsOpen detects unmerged/in-this-PR phrasing in options and meta.items, and false once merged", () => {
+  const ref = "buildbetter-app/buildbetter#12547";
+  assert.equal(
+    treatsPrAsOpen(
+      {
+        title: "Scale Wave PR 1 — Unlimited streaming",
+        body: "How should I handle this review thread before merging #12475?",
+        options: [
+          "1. Accept a separate UI follow-up",
+          "2. Keep the PR unmerged until the UI owner fixes it",
+          "3. Authorize a narrow picker fix and browser QA in this PR"
+        ]
+      },
+      ref
+    ),
+    true
+  );
+
+  // Also caught via meta.items options even when body/options omit it
+  assert.equal(
+    treatsPrAsOpen(
+      {
+        title: "Scope question",
+        body: "How should I proceed?",
+        options: ["Follow up"],
+        meta: {
+          items: [
+            {
+              question: "Pick one",
+              options: ["Authorize a narrow picker fix in this PR", "Defer"]
+            }
+          ]
+        }
+      },
+      ref
+    ),
+    true
+  );
+
+  // Explicitly merged text never matches treatsPrAsOpen
+  assert.equal(
+    treatsPrAsOpen(
+      {
+        title: "Scale Wave PR 1",
+        body: "#12547 is already merged; follow up?",
+        options: ["Keep the PR unmerged until fixed"]
+      },
+      ref
+    ),
+    false
+  );
+
+  assert.equal(treatsPrAsOpen({ title: "x", body: "Keep the PR unmerged" }, null), false);
+});
+
+test("shouldCloseSettledPrAgentCard and reapGhostQuestions auto-close merged-PR zombie agent-cards while keeping live deploy and open-PR cards", async (t) => {
+  const scaleWaveCard = {
+    id: "fq_fcd1db2d7a624a2e",
+    kind: "agent-card",
+    prRef: "buildbetter-app/buildbetter#12547",
+    threadKey: "paseo:srv_YPz-2GSDPtzJ.c0c6a983-67e3-45f3-a39b-ea8350dc8d34",
+    title: "Scale Wave PR 1 — Unlimited streaming",
+    body: "Codex found that the existing picker counts sampled page IDs. How should I handle this review thread before merging #12475? 2. Keep the PR unmerged until the UI owner fixes it 3. Authorize a narrow picker fix and browser QA in this PR",
+    options: [
+      "1. Accept a separate UI follow-up",
+      "2. Keep the PR unmerged until the UI owner fixes it",
+      "3. Authorize a narrow picker fix in this PR"
+    ],
+    createdAt: "2026-12-23T00:47:12.002Z",
+    agentAskedAt: "2026-12-22T05:32:13.526Z",
+    meta: { paseoPermissionId: "permission-call_f0792f355de14abdad30875974991fc4" }
+  };
+  const stalePendingThread = {
+    key: scaleWaveCard.threadKey,
+    kind: "paseo",
+    meta: { pendingCard: { requestId: "permission-call_f0792f355de14abdad30875974991fc4" } }
+  };
+  const merged12547 = { ref: "buildbetter-app/buildbetter#12547", state: "MERGED", mergedAt: "2026-12-22T18:00:00.000Z" };
+  // Closes even with stale pendingCard because wording treats the PR as unmerged
+  assert.equal(shouldCloseSettledPrAgentCard(scaleWaveCard, { settledPr: merged12547, thread: stalePendingThread }), "#12547 already merged");
+  assert.equal(settledAsk(scaleWaveCard, { pr: merged12547, thread: stalePendingThread }), "#12547 already merged");
+
+  // Closes #12499 cards with no active Paseo prompt
+  const bobCard = {
+    id: "fq_b917767a37774599",
+    kind: "agent-card",
+    prRef: "buildbetter-app/buildbetter#12499",
+    threadKey: "paseo:srv_YPz-2GSDPtzJ.273046e6-98a3-4f52-a621-41050cf6bdae",
+    title: "Coordinate the authorized BoB releas: Staging infra (2 open)",
+    body: "Should these two staging settings be applied so the release can deploy?",
+    options: ["Apply both (Recommended)", "Ask the PR authors first", "Hold everything", "Dismiss"],
+    createdAt: "2026-12-22T08:57:23.265Z",
+    agentAskedAt: "2026-12-21T09:54:51.434Z",
+    meta: { paseoPermissionId: "permission-c8500780-daa2-4ceb-b4e5-6d31a4b49b05" }
+  };
+  const merged12499 = { ref: "buildbetter-app/buildbetter#12499", state: "MERGED", mergedAt: "2026-12-21T12:00:00.000Z" };
+  assert.equal(
+    shouldCloseSettledPrAgentCard(bobCard, { settledPr: merged12499, thread: { key: bobCard.threadKey, kind: "paseo", meta: {} } }),
+    "#12499 already merged (no active prompt)"
+  );
+
+  // Keeps open a live post-merge deploy prompt (active prompt + asked after merge + deploy ask)
+  const liveDeployCard = {
+    ...bobCard,
+    id: "fq_live_deploy",
+    agentAskedAt: "2026-12-21T14:00:00.000Z",
+    createdAt: "2026-12-21T14:00:00.000Z",
+    body: "#12499 is already merged. Ready to deploy to staging?"
+  };
+  const liveThread = {
+    key: bobCard.threadKey,
+    kind: "paseo",
+    meta: { pendingCard: { requestId: bobCard.meta.paseoPermissionId } }
+  };
+  assert.equal(shouldCloseSettledPrAgentCard(liveDeployCard, { settledPr: merged12499, thread: liveThread }), null);
+  assert.equal(settledAsk(liveDeployCard, { pr: merged12499, thread: liveThread }), null);
+
+  // Keeps open an OPEN PR card (#12446)
+  const openSlackCard = {
+    id: "fq_f650d211cfa34db7",
+    kind: "agent-card",
+    prRef: "buildbetter-app/buildbetter#12446",
+    threadKey: "paseo:srv_YPz-2GSDPtzJ.140f03c3-0be2-4276-a59e-41a1dc12fb44",
+    title: "Fix Slack marketplace submission",
+    body: "Which supported replacement should I use for the Marketplace Review app?",
+    options: ["Use Staging", "Restore Testing", "Dismiss"],
+    meta: { paseoPermissionId: "permission-call_5ad7a04637454635bebb7f8fad17e481" }
+  };
+  const open12446 = { ref: "buildbetter-app/buildbetter#12446", state: "OPEN" };
+  assert.equal(shouldCloseSettledPrAgentCard(openSlackCard, { settledPr: open12446, thread: null }), null);
+
+  // End-to-end reapGhostQuestions check
+  const supervisor = new FleetSupervisor({
+    dataDir: tempDir(t),
+    config: { paseo: { enabled: false } },
+    deps: { getSupervisorChatMessages: () => [] }
+  });
+  const qScale = supervisor.store.upsertQuestion({ ...scaleWaveCard, dedupeKey: "card:1" });
+  const qBob = supervisor.store.upsertQuestion({ ...bobCard, dedupeKey: "card:2" });
+  const qSlack = supervisor.store.upsertQuestion({ ...openSlackCard, dedupeKey: "card:3" });
+
+  const prs = new Map([
+    [merged12547.ref, merged12547],
+    [merged12499.ref, merged12499],
+    [open12446.ref, open12446]
+  ]);
+  const byKey = new Map([
+    [stalePendingThread.key, stalePendingThread],
+    [bobCard.threadKey, { key: bobCard.threadKey, kind: "paseo", meta: {} }]
+  ]);
+
+  const reaped = supervisor.reapGhostQuestions({ prs, byKey, now: Date.parse("2026-12-23T01:00:00.000Z") });
+  const reapedIds = reaped.map((r) => r.id).sort();
+  assert.deepEqual(reapedIds, [qScale.id, qBob.id].sort());
+  const openIds = supervisor.store.openQuestions().map((q) => q.id);
+  assert.deepEqual(openIds, [qSlack.id]);
 });
