@@ -812,6 +812,10 @@ function askSettlement(question, { thread = null, pr = null, prMissing = false, 
     return settled("Verify non-default target branch before requesting a merge");
   }
   if (pr && SETTLED_PR_STATES.has(pr.state) && !hasFollowupChoice(question)) {
+    if (question.kind === "agent-card") {
+      const reason = shouldCloseSettledPrAgentCard(question, { settledPr: pr, thread });
+      return reason ? prClosed(reason) : null;
+    }
     // An ask made after the merge (a release, QA on it) is not about it —
     // unless the ask explicitly treats the PR as still open/unmerged ("PR #283 is up", mergeAsk)
     // OR the PR settled >48h ago with no fresh agent activity in the last 48h (merged-PR ghost).
@@ -1710,6 +1714,45 @@ function stillPendingInPaseo(question, thread) {
   if (thread.kind !== "paseo") return false;
   const id = question?.meta?.paseoPermissionId;
   return Boolean(id && (id === thread.meta?.pendingCard?.requestId || id === thread.meta?.pendingPermission?.id));
+}
+
+export function shouldCloseSettledPrAgentCard(question, { settledPr, thread = null } = {}) {
+  if (!question || question.kind !== "agent-card") return null;
+  const state = String(settledPr?.state ?? "").toUpperCase();
+  if (!settledPr || !SETTLED_PR_STATES.has(state) || hasFollowupChoice(question)) return null;
+  const hasLivePrompt = stillPendingInPaseo(question, thread);
+  const prNum = parsePrRef(settledPr.ref)?.number;
+  const prLabel = prNum ? `#${prNum}` : "PR";
+  if (state === "CLOSED") {
+    if (!hasLivePrompt || treatsPrAsOpen(question, settledPr.ref) || question.mergeAsk) {
+      return `${prLabel} already closed`;
+    }
+    return null;
+  }
+  if (treatsPrAsOpen(question, settledPr.ref) || question.mergeAsk) {
+    return `${prLabel} already merged`;
+  }
+  if (!hasLivePrompt) {
+    return `${prLabel} already merged (no active prompt)`;
+  }
+  const settledMs = Date.parse(settledPr.mergedAt ?? settledPr.closedAt ?? "");
+  const askedMs = Date.parse(question.agentAskedAt ?? thread?.lastAgentAt ?? question.createdAt ?? "");
+  const itemTexts = Array.isArray(question.meta?.items)
+    ? question.meta.items.flatMap((item) => [
+        item?.question ?? "",
+        ...(Array.isArray(item?.options) ? item.options : [])
+      ])
+    : [];
+  const cardText = [
+    question.title,
+    question.body,
+    ...(Array.isArray(question.options) ? question.options : []),
+    ...itemTexts
+  ].filter(Boolean).join(" ");
+  if (Number.isFinite(settledMs) && Number.isFinite(askedMs) && askedMs <= settledMs && !ASKS_OR_AWAITS_DEPLOY_RE.test(cardText)) {
+    return `${prLabel} already merged`;
+  }
+  return null;
 }
 
 function isPromptOrTriageQuestion(question) {
@@ -4780,6 +4823,16 @@ export class FleetSupervisor {
             reaped.push({ id: q.id, reason });
             continue;
           }
+        }
+      } else if (q.kind === "agent-card") {
+        const ref = this.inferQuestionPrRef(q, known);
+        const settled = ref ? settledPrs.get(String(ref).trim().toLowerCase()) : null;
+        const reason = settled ? shouldCloseSettledPrAgentCard(q, { settledPr: settled, thread: known }) : null;
+        if (reason) {
+          store.resolveQuestion(q.id, reason, PR_CLOSED);
+          this.resolveOutreach(q, "resolved", "dismissed");
+          reaped.push({ id: q.id, reason });
+          continue;
         }
       }
 
@@ -19111,6 +19164,22 @@ Command preview: ${card.command ?? "(not supplied)"}`,
       // provider for model / transient model-limit errors (auto-remediation owns those).
       if (isTransientModelErrorStuckQuestion(fields, askThread)) {
         continue;
+      }
+      // Do not open or re-open an agent-card whose linked PR is already MERGED or
+      // CLOSED (unless it is a live post-merge prompt such as asking to deploy).
+      if (fields.kind === "agent-card") {
+        const ref = this.inferQuestionPrRef(fields, askThread);
+        const refKey = ref ? String(ref).trim().toLowerCase() : null;
+        const terminalLedger = typeof store.terminalPrs === "function" ? store.terminalPrs() : (store.state?.terminalPrs ?? null);
+        const terminalMatch = (terminalLedger && refKey)
+          ? (terminalLedger[ref] ?? Object.entries(terminalLedger).find(([k]) => k.toLowerCase() === refKey)?.[1] ?? null)
+          : null;
+        const candidatePr = ref
+          ? (prs.get(ref) ?? this.settledPrs?.get(ref) ?? terminalMatch)
+          : null;
+        if (candidatePr && shouldCloseSettledPrAgentCard(fields, { settledPr: candidatePr, thread: askThread })) {
+          continue;
+        }
       }
       // Do not re-open stale (>48h) un-pinned prompt / triage / agent-card ghosts
       // when the underlying thread has been idle >48h without re-raising.
