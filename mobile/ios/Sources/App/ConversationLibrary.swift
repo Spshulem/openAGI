@@ -40,9 +40,13 @@ final class ConversationLibrary {
     }
 
     func select(_ summary: ConversationSummary) {
+        select(thread: summary.thread, id: summary.id)
+    }
+
+    func select(thread: ConversationThread, id: String) {
         guard active else { return }
-        selectedIDs[summary.thread] = summary.id
-        _ = conversation(thread: summary.thread, id: summary.id)
+        selectedIDs[thread] = id
+        _ = conversation(thread: thread, id: id)
     }
 
     func records(for thread: ConversationThread) -> [ConversationSummary] {

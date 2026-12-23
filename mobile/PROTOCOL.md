@@ -215,6 +215,7 @@ this table, if the two ever disagree — but as of `136c15b` it allows exactly:
 | GET | `/mobile/summary` | §4 |
 | GET | `/mobile/capabilities` | authenticated image-upload support preflight |
 | POST | `/mobile/push` | iOS push registration, §7.1 |
+| GET | `/mobile/push/status` | own phone's redacted registration and last send result, §7.1 |
 | DELETE | `/mobile/push` | remove it, §7.1 |
 | GET | `/tasks` | list, with `?queue=&bucket=&status=&limit=` |
 | POST | `/tasks` | create a task |
@@ -959,6 +960,13 @@ X-OpenAGI-Node-ID: <nodeId>
   permission. `false` means no alerts are sent and no question is marked
   alerted, so turning it back on (re-POST, same pass is fine) alerts the
   questions still open.
+- `questions` (optional boolean, default `true`): enable Needs You alerts.
+  Private previews omit custom options and text. With approvals enabled,
+  permission prompts may retain generic Allow, Allow once, Approve and Deny
+  choices. These open the live decision for confirmation before the card act.
+- `messages` (optional boolean, default `false`): coalesce new shared chat
+  replies per phone. The sealed alert contains generic text and a
+  `message:<thread>:<conversationId>:<digest>` route, never a chat excerpt.
 - `approvals` (optional boolean, default `false`): the app can show and act
   on an approval alert. With it, every pending action that waits on the
   owner (a queued approval or a chat card's code; never an owner-mode
@@ -975,7 +983,8 @@ question, which is what the notification's Reply field sends.
 
 Response `{"ok": true, "renew": false}`; a bad body is `400 {"error": "..."}`.
 `renew: true` means the relay refused this same pass (`bad_pass`,
-`pass_expired` or `pass_revoked`) and the daemon sends nothing with it: mint
+`pass_expired` or `pass_revoked`) or APNs rejected the device token on this
+pass. The daemon sends nothing more with it: mint
 a new pass and POST that (a new pass clears it). Only a paired
 phone's own credential may call it (the owner token gets `403`). The daemon
 keeps one record per phone in `<dataDir>/nodes/push.json` (0600), replacing
@@ -985,10 +994,17 @@ started and the questions already alerted; a different `pass` resets the
 activity only (the next change starts a new one) and still never re-alerts.
 The started activity is persisted, so a daemon restart updates it rather
 than starting a second one.
+
+`GET /mobile/push/status` reports `registered`, `sendingEnabled`, and when
+registered, `environment` and channel settings. Optional `delivery` contains
+the latest alert attempt (or activity until an alert is attempted), including
+the timestamp, result, reason and APNs ID when available. A rejected device
+token leaves a redacted receipt even when `registered` is false.
+An `ok` result means APNs accepted the push, not that iOS displayed it.
 `DELETE /mobile/push` (no body) removes it, and so does revoking the phone
 (§9). Envelope format, plaintexts and relay API:
 `docs/superpowers/specs/2026-10-15-ios-supervisor-push-design.md`. The daemon
-sends only when it runs the fleet supervisor or the approval queue and
+sends only when it runs the fleet supervisor, approval queue or shared chat and
 `OPENAGI_PUSH` is not `0`;
 `OPENAGI_PUSH_RELAY` overrides the relay URL (default
 `https://push.openagi.sh`).

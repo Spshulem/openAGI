@@ -264,6 +264,39 @@ Setup (owner, once):
    its signing profile (development profiles are sandbox; App Store and
    TestFlight are production).
 
+**Troubleshooting.** In Settings → Notifications, check the iOS permission,
+token timestamp, APNs environment, enabled channels and last relay result.
+The token goes only to the relay. The paired hub gets an opaque pass and
+the phone's encryption key. Never paste the contents of `nodes/push.json`
+into logs or a bug report. The phone's authenticated `GET /mobile/push/status`
+returns a redacted receipt. An APNs ID proves a request reached Apple;
+acceptance does not prove a banner appeared.
+
+- No registration: refresh the phone registration, then check relay reachability.
+  A refused broadcast channel now falls back to alerts only for an hour.
+- `BadDeviceToken` or `Unregistered`: refresh on the signed build and compare
+  the environment with the **signed app's** `aps-environment` entitlement
+  (`codesign -d --entitlements :- /path/to/OpenAGI.app` on macOS). The unsigned
+  CI archive cannot establish the final distribution entitlement.
+- `DeviceTokenNotForTopic` or `TopicDisallowed`: check the final bundle ID
+  against the relay topic and the key's team and scope. For
+  `ExpiredProviderToken` check the relay clock; for `InvalidProviderToken`
+  check the configured key ID, key and team.
+- `OPENAGI_PUSH=0` disables the hub sender. The phone's Needs You, approval,
+  chat and outcome switches are independent. Supervisor cadence and quiet
+  hours govern proactive check-ins upstream; they don't mute pending
+  approvals. Chat alerts omit proactive check-ins, failures and decision
+  messages. Check iOS Focus, Scheduled Summary and banner settings if Apple
+  accepted a request but nothing appeared.
+
+**Simulator action check** (from the repository root on a Mac): launch the
+installed app normally, allow notifications and background it. Run
+`xcrun simctl push booted com.spencershulem.openagi mobile/fixtures/approval-smoke.apns`.
+Long-press the banner, verify **Approve** and **Deny**, then run
+`xcrun simctl io booted screenshot /tmp/openagi-approval.png`. This fixture
+has no action ID and cannot approve a tool. It tests the registered category
+and presentation only; it bypasses APNs and the decryption extension.
+
 Manual device checklist (needs the setup above and a real iPhone):
 
 - [ ] Pair; allow notifications. The daemon's `<dataDir>/nodes/push.json`
@@ -275,9 +308,13 @@ Manual device checklist (needs the setup above and a real iPhone):
 - [ ] With the phone **locked**, the activity still shows rows, not
       "Open OpenAGI to refresh" (proves the widget reads the key while
       locked).
-- [ ] Raise a question: the alert shows the real title, body and one button
-      per option (long-press). Tap one; the alert clears and the question
-      closes on the daemon. Tap Dismiss on another; it is dismissed.
+- [ ] With a QA hub, raise an Allow/Deny prompt. Expand the alert, select
+      Allow and verify the app asks for confirmation against the live card.
+      Cancel without performing the action. Private previews hide custom
+      choices; Show details includes question text and options.
+- [ ] Enqueue a harmless pending action on the QA hub. Capture the expanded
+      Approve/Deny alert and match the time to the hub's alert receipt.
+      Verify a new shared chat reply opens the same conversation on tap.
 - [ ] Turn the daemon off, tap an answer: a "Not sent" notice replaces the
       alert; tapping it opens the Supervisor tab.
 - [ ] Turn Live Activities off for OpenAGI (Settings), reopen the app:

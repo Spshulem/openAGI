@@ -157,7 +157,7 @@ enum SupervisorAnswerSender {
     // owner clears it or opens the catch-up.
     nonisolated static func staleNotificationIDs(delivered: [(id: String, questionID: String?)], open: Set<String>) -> [String] {
         delivered.compactMap { entry in
-            guard let questionID = entry.questionID, !questionID.hasPrefix("outcome:"), !open.contains(questionID) else { return nil }
+            guard let questionID = entry.questionID, !questionID.hasPrefix("outcome:"), !questionID.hasPrefix(SupervisorPushContent.messagePrefix), !open.contains(questionID) else { return nil }
             return entry.id
         }
     }

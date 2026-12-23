@@ -132,8 +132,21 @@ public struct PushRegistrationResult: Decodable, Sendable, Equatable {
 }
 
 public struct PushRegistrationStatus: Decodable, Sendable, Equatable {
+    public struct Delivery: Decodable, Sendable, Equatable {
+        public var attemptedAt: Date?
+        public var type: String?
+        public var collapseId: String?
+        public var result: String?
+        public var error: String?
+        public var apnsId: String?
+    }
+
     public var registered: Bool
     public var updatedAt: Date?
+    public var environment: String?
+    public var delivery: Delivery?
+    public var sendingEnabled: Bool?
+    public var messages: Bool?
     public var alerts: Bool
     public var questions: Bool
     public var approvals: Bool
@@ -144,12 +157,15 @@ public struct PushRegistrationStatus: Decodable, Sendable, Equatable {
     public var noLiveActivity: Bool
     public var activityRunning: Bool
 
-    public init(registered: Bool = false, updatedAt: Date? = nil, alerts: Bool = false, questions: Bool = false,
+    public init(registered: Bool = false, updatedAt: Date? = nil, environment: String? = nil,
+                delivery: Delivery? = nil, alerts: Bool = false, questions: Bool = false,
                 approvals: Bool = false, outcomes: Bool = false, activities: Bool = false,
                 previews: String = "private", renew: Bool = false,
                 noLiveActivity: Bool = false, activityRunning: Bool = false) {
         self.registered = registered
         self.updatedAt = updatedAt
+        self.environment = environment
+        self.delivery = delivery
         self.alerts = alerts
         self.questions = questions
         self.approvals = approvals
@@ -162,7 +178,7 @@ public struct PushRegistrationStatus: Decodable, Sendable, Equatable {
     }
 
     private enum CodingKeys: String, CodingKey {
-        case registered, updatedAt, alerts, questions, approvals, outcomes, activities, previews,
+        case registered, updatedAt, environment, delivery, sendingEnabled, messages, alerts, questions, approvals, outcomes, activities, previews,
              renew, noLiveActivity, activityRunning
     }
 
@@ -171,6 +187,8 @@ public struct PushRegistrationStatus: Decodable, Sendable, Equatable {
         self.init(
             registered: (try? c.decodeIfPresent(Bool.self, forKey: .registered)) ?? false,
             updatedAt: (try? c.decodeIfPresent(Date.self, forKey: .updatedAt)) ?? nil,
+            environment: try? c.decodeIfPresent(String.self, forKey: .environment),
+            delivery: try? c.decodeIfPresent(Delivery.self, forKey: .delivery),
             alerts: (try? c.decodeIfPresent(Bool.self, forKey: .alerts)) ?? false,
             questions: (try? c.decodeIfPresent(Bool.self, forKey: .questions)) ?? true,
             approvals: (try? c.decodeIfPresent(Bool.self, forKey: .approvals)) ?? false,
@@ -181,6 +199,8 @@ public struct PushRegistrationStatus: Decodable, Sendable, Equatable {
             noLiveActivity: (try? c.decodeIfPresent(Bool.self, forKey: .noLiveActivity)) ?? false,
             activityRunning: (try? c.decodeIfPresent(Bool.self, forKey: .activityRunning)) ?? false
         )
+        sendingEnabled = try? c.decodeIfPresent(Bool.self, forKey: .sendingEnabled)
+        messages = try? c.decodeIfPresent(Bool.self, forKey: .messages)
     }
 }
 
@@ -1636,10 +1656,10 @@ public actor DaemonClient {
     // catch-up); an older daemon ignores both.
     // Keys sorted so a test can assert the body byte for byte.
     public func registerPush(pass: String, key: String, env: String, activities: Bool,
-                             alerts: Bool, questions: Bool = true, approvals: Bool = true, outcomes: Bool = true,
+                             alerts: Bool, questions: Bool = true, messages: Bool = true, approvals: Bool = true, outcomes: Bool = true,
                              previews: String = "private") async throws -> PushRegistrationResult {
         var request = try authorizedRequest(path: "/mobile/push", method: "POST")
-        let body: [String: Any] = ["pass": pass, "key": key, "env": env, "activities": activities, "alerts": alerts, "questions": questions,
+        let body: [String: Any] = ["pass": pass, "key": key, "env": env, "activities": activities, "alerts": alerts, "questions": questions, "messages": messages,
                                    "approvals": approvals, "outcomes": outcomes, "previews": previews]
         request.httpBody = try JSONSerialization.data(withJSONObject: body, options: [.sortedKeys])
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")

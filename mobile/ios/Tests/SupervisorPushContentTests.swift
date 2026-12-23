@@ -89,6 +89,36 @@ final class SupervisorPushContentTests: XCTestCase {
         XCTAssertEqual(SupervisorPushContent.categoryIdentifier(for: []), "sq.cbf29ce484222325")
     }
 
+    func testChatTapValidatesTheConversationBeforeSelectingIt() {
+        XCTAssertEqual(PushRouter.ChatRoute("message:agent:main:123")?.thread, .agent)
+        let id = UUID().uuidString.lowercased()
+        XCTAssertEqual(PushRouter.ChatRoute("message:supervisor:\(id):123")?.conversationID, id)
+        XCTAssertNil(PushRouter.ChatRoute("message:agent:../other:123"))
+        XCTAssertNil(PushRouter.ChatRoute("message:unknown:main:123"))
+    }
+
+    func testGenericPermissionButtonsUseTheExactCardAnswerAfterUnlock() throws {
+        let info = try sealedAlert(#"{"questionId":"fq123","options":["Allow","Deny"],"private":true}"#)
+        let alert = try XCTUnwrap(SupervisorPushContent.alert(userInfo: info, key: key))
+        let actions = SupervisorCategories.category(for: alert).actions
+        XCTAssertEqual(actions.map(\.title), ["Allow", "Deny", "Dismiss"])
+        for action in actions.prefix(2) {
+            XCTAssertTrue(action.options.contains([.authenticationRequired, .foreground]))
+            XCTAssertEqual(SupervisorAnswerAction.from(actionIdentifier: action.identifier, defaultActionIdentifier: defaultID,
+                                                        userInfo: alert.userInfo),
+                           .answer(questionId: "fq123", answer: action.title))
+        }
+    }
+
+    func testMessageWaitingIsNotAnAnswerableQuestion() throws {
+        let userInfo = try sealedAlert(#"{"questionId":"message:supervisor:main:42","title":"OpenAGI","body":"A message is waiting in Supervisor.","options":[]}"#)
+        let alert = try XCTUnwrap(SupervisorPushContent.alert(userInfo: userInfo, key: key))
+        XCTAssertEqual(alert.categoryIdentifier, SupervisorPushContent.baseCategory)
+        XCTAssertTrue(SupervisorCategories.category(for: alert).actions.isEmpty)
+        XCTAssertEqual(SupervisorAnswerAction.from(actionIdentifier: defaultID, defaultActionIdentifier: defaultID,
+                                                   userInfo: alert.userInfo), .open)
+    }
+
     func testCategoryHasOneButtonPerOptionThenDismiss() throws {
         let alert = try XCTUnwrap(SupervisorPushContent.alert(from: .init(questionId: "q", options: ["Approve", "Skip"])))
         let category = SupervisorCategories.category(for: alert)

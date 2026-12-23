@@ -215,7 +215,7 @@ final class SupervisorPushRequestTests: XCTestCase {
 
     func testRelayUnregisterAcceptsRetiredPassesAndRetriesTemporaryErrors() async throws {
         let relay = PushRelayClient(base: URL(string: "https://push.example.com")!, session: stubSession)
-        for code in ["pass_expired", "pass_revoked"] {
+        for code in ["pass_expired", "pass_revoked", "bad_pass"] {
             respond(400, "{\"error\":\"\(code)\"}")
             try await relay.unregister(pass: "p1.old.pass")
         }
@@ -288,6 +288,42 @@ final class SupervisorPushRequestTests: XCTestCase {
         XCTAssertEqual(raced, .notPending, "decided elsewhere between the check and the tap")
     }
 
+    @MainActor
+    func testCachedDeviceTokenCannotCrossAPNsEnvironments() throws {
+        let suite = "push-env-\(UUID())"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        defaults.set("old", forKey: "push.deviceToken")
+        defaults.set(PushRegistrar.env == "sandbox" ? "production" : "sandbox", forKey: "push.deviceEnvironment")
+        XCTAssertFalse(PushRegistrar.localStatus(defaults: defaults).hasDeviceToken)
+        let registrar = PushRegistrar(defaults: defaults, session: stubSession)
+        registrar.didFailToRegister(error: NSError(domain: "test", code: 3000))
+        XCTAssertNotNil(PushRegistrar.localStatus(defaults: defaults).registrationError)
+        registrar.didRegister(deviceToken: Data([0xAB]))
+        let local = PushRegistrar.localStatus(defaults: defaults)
+        XCTAssertTrue(local.hasDeviceToken)
+        XCTAssertNil(local.registrationError)
+        XCTAssertNotNil(local.tokenReceivedAt)
+        XCTAssertEqual(defaults.string(forKey: "push.deviceToken"), "ab")
+    }
+
+    func testBroadcastChannelRefusalFallsBackToDeviceOnly() async throws {
+        let attempts = OSAllocatedUnfairLock(initialState: 0)
+        StubProtocol.handler = { request in
+            let first = attempts.withLock { $0 += 1; return $0 == 1 }
+            let reply = first ? #"{"error":"channel_TopicDisallowed"}"# : #"{"pass":"p1.alerts.only"}"#
+            return (HTTPURLResponse(url: request.url!, statusCode: first ? 502 : 200, httpVersion: nil, headerFields: nil)!,
+                    Data(reply.utf8))
+        }
+        let relay = PushRelayClient(base: URL(string: "https://push.example.com")!, session: stubSession)
+        let saved = try await relay.registerForAlerts(deviceToken: "aa01", startToken: "bb02", env: "production")
+        XCTAssertFalse(saved.activities)
+        XCTAssertEqual(saved.pass, "p1.alerts.only")
+        let sent = try body(of: XCTUnwrap(StubProtocol.lastRequest))
+        XCTAssertNil(sent["startToken"])
+        XCTAssertEqual(sent["env"] as? String, "production")
+    }
+
     func testDaemonRegisterAndUnregister() async throws {
         respond(200, #"{"ok":true}"#)
         let client = makeClient()
@@ -308,7 +344,8 @@ final class SupervisorPushRequestTests: XCTestCase {
         XCTAssertEqual(sent["approvals"] as? Bool, true, "this build acts on approval alerts")
         XCTAssertEqual(sent["outcomes"] as? Bool, true, "this build shows verified-outcome alerts")
         XCTAssertEqual(sent["previews"] as? String, "private")
-        XCTAssertEqual(sent.count, 9)
+        XCTAssertEqual(sent["messages"] as? Bool, true)
+        XCTAssertEqual(sent.count, 10)
 
         respond(200, #"{"ok":true,"renew":true}"#)
         let renew = try await client.registerPush(pass: "p1.x.y", key: "k", env: "sandbox", activities: true, alerts: true)
@@ -323,6 +360,16 @@ final class SupervisorPushRequestTests: XCTestCase {
         request = try XCTUnwrap(StubProtocol.lastRequest)
         XCTAssertEqual(request.httpMethod, "DELETE")
         XCTAssertEqual(request.url?.path, "/mobile/push")
+    }
+
+    func testPushStatusKeepsTheRejectionWhenTheRegistrationIsGone() async throws {
+        respond(200, #"{"registered":false,"sendingEnabled":true,"delivery":{"attemptedAt":"2026-12-13T21:00:00.123Z","type":"alert","result":"gone","error":"BadDeviceToken","apnsId":"request-42"}}"#)
+        let status = try await makeClient().pushRegistrationStatus()
+        XCTAssertFalse(status.registered)
+        XCTAssertEqual(status.sendingEnabled, true)
+        XCTAssertNotNil(status.delivery?.attemptedAt)
+        XCTAssertEqual(status.delivery?.error, "BadDeviceToken")
+        XCTAssertEqual(status.delivery?.apnsId, "request-42")
     }
 
     func testPushStatusReadbackDoesNotNeedTheRelayPass() async throws {
@@ -463,6 +510,7 @@ final class SupervisorPushRequestTests: XCTestCase {
         let suite = "push-renew-test-\(UUID())"
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
         defaults.set("device", forKey: "push.deviceToken")
+        defaults.set(PushRegistrar.env, forKey: "push.deviceEnvironment")
         defer {
             defaults.removePersistentDomain(forName: suite)
             Credentials.clear(); PushPassStore.clear(); PushKeyStore.clear()
@@ -498,6 +546,7 @@ final class SupervisorPushRequestTests: XCTestCase {
         let suite = "push-embedded-test-\(UUID())"
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
         defaults.set("device", forKey: "push.deviceToken")
+        defaults.set(PushRegistrar.env, forKey: "push.deviceEnvironment")
         let session = stubSession
         defer {
             session.invalidateAndCancel()
@@ -516,6 +565,7 @@ final class SupervisorPushRequestTests: XCTestCase {
         let suite = "push-waiter-test-\(UUID())"
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
         defaults.set("device", forKey: "push.deviceToken")
+        defaults.set(PushRegistrar.env, forKey: "push.deviceEnvironment")
         let session = stubSession
         defer {
             session.invalidateAndCancel()
@@ -562,6 +612,7 @@ final class SupervisorPushRequestTests: XCTestCase {
         let suite = "push-retirement-test-\(UUID())"
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
         defaults.set("device", forKey: "push.deviceToken")
+        defaults.set(PushRegistrar.env, forKey: "push.deviceEnvironment")
         let session = stubSession
         defer {
             session.invalidateAndCancel()
@@ -592,6 +643,7 @@ final class SupervisorPushRequestTests: XCTestCase {
         let suite = "push-cancel-test-\(UUID())"
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
         defaults.set("device", forKey: "push.deviceToken")
+        defaults.set(PushRegistrar.env, forKey: "push.deviceEnvironment")
         let started = expectation(description: "relay registration started")
         let stopped = expectation(description: "relay registration cancelled")
         let finished = expectation(description: "background synchronization returned")

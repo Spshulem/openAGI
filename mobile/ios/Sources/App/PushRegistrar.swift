@@ -52,18 +52,51 @@ final class PushRegistrar {
     private enum Keys {
         static let deviceToken = "push.deviceToken"
         static let startToken = "push.startToken"
+        static let deviceEnvironment = "push.deviceEnvironment"
+        static let startEnvironment = "push.startEnvironment"
+        static let deviceTokenAt = "push.deviceTokenAt"
+        static let syncError = "push.syncError"
+        static let registrationError = "push.registrationError"
+    }
+
+    struct LocalStatus: Equatable {
+        let hasDeviceToken: Bool
+        let tokenReceivedAt: Date?
+        let registrationError: String?
+        let syncError: String?
+        let environment: String
+    }
+
+    // A development install and TestFlight can share defaults. Never
+    // register a cached token at the other APNs host while awaiting UIKit.
+    private static func cachedDeviceToken(_ defaults: UserDefaults) -> String? {
+        guard defaults.string(forKey: Keys.deviceEnvironment) == env,
+              let token = defaults.string(forKey: Keys.deviceToken), !token.isEmpty else { return nil }
+        return token
+    }
+
+    static func localStatus(defaults: UserDefaults = .standard) -> LocalStatus {
+        LocalStatus(
+            hasDeviceToken: cachedDeviceToken(defaults) != nil,
+            tokenReceivedAt: cachedDeviceToken(defaults) == nil ? nil : defaults.object(forKey: Keys.deviceTokenAt) as? Date,
+            registrationError: defaults.string(forKey: Keys.registrationError),
+            syncError: defaults.string(forKey: Keys.syncError),
+            environment: env
+        )
     }
 
     static let alertsEnabledKey = "notifications.alertsEnabled"
+    static let messagesEnabledKey = "notifications.messagesEnabled"
     static let approvalsEnabledKey = "notifications.approvalsEnabled"
     static let outcomesEnabledKey = "notifications.outcomesEnabled"
     static let activitiesEnabledKey = "notifications.activitiesEnabled"
     static let previewsKey = "notifications.previews"
 
-    static func preferences(defaults: UserDefaults = .standard) -> (alerts: Bool, approvals: Bool, outcomes: Bool, activities: Bool, previews: String) {
+    static func preferences(defaults: UserDefaults = .standard) -> (alerts: Bool, messages: Bool, approvals: Bool, outcomes: Bool, activities: Bool, previews: String) {
         let previews = defaults.string(forKey: previewsKey) == "full" ? "full" : "private"
         return (
             defaults.object(forKey: alertsEnabledKey) as? Bool ?? true,
+            defaults.object(forKey: messagesEnabledKey) as? Bool ?? true,
             defaults.object(forKey: approvalsEnabledKey) as? Bool ?? true,
             defaults.object(forKey: outcomesEnabledKey) as? Bool ?? true,
             defaults.object(forKey: activitiesEnabledKey) as? Bool ?? true,
@@ -110,8 +143,6 @@ final class PushRegistrar {
     func start() async {
         // Phone-only mode has no push service: nothing leaves the phone.
         guard let credentials = Credentials.load(), !credentials.isEmbedded else { return }
-        SupervisorCategories.register(SupervisorCategories.base())
-        SupervisorCategories.register(SupervisorCategories.approval())
         // Not awaited: whatever the answer, the device token is asked for. A
         // Live Activity started by push needs no notification permission.
         // The answer changes `alerts`, so it is reported once given; the sync
@@ -124,11 +155,23 @@ final class PushRegistrar {
     }
 
     func didRegister(deviceToken: Data) {
+        defaults.set(Self.env, forKey: Keys.deviceEnvironment)
         defaults.set(deviceToken.hexString, forKey: Keys.deviceToken)
+        defaults.set(Date(), forKey: Keys.deviceTokenAt)
+        defaults.removeObject(forKey: Keys.registrationError)
         Task { await sync() }
     }
 
+    // Keep this failure visible. Previously APNs could reject registration
+    // (missing Push Notifications entitlement, wrong signing profile, or a
+    // simulator/ad-hoc build) and the app silently looked connected forever.
+    func didFailToRegister(error: Error) {
+        let code = (error as NSError).code
+        defaults.set("iOS registration error \(code)", forKey: Keys.registrationError)
+    }
+
     private func didReceive(startToken: Data) {
+        defaults.set(Self.env, forKey: Keys.startEnvironment)
         defaults.set(startToken.hexString, forKey: Keys.startToken)
         Task { await sync() }
     }
@@ -230,17 +273,19 @@ final class PushRegistrar {
             !Task.isCancelled && Self.isCurrent(started: started, now: generation, startedNodeID: credentials.nodeID,
                            currentNodeID: Credentials.load()?.nodeID, forgotten: forgottenNodeIDs)
         }
-        let deviceToken = defaults.string(forKey: Keys.deviceToken)
+        let deviceToken = Self.cachedDeviceToken(defaults)
         // Live Activities switched off in Settings: register as alerts-only
         // rather than hand the relay a token that can start nothing.
         let preferences = Self.preferences(defaults: defaults)
-        let startToken = preferences.activities && ActivityAuthorizationInfo().areActivitiesEnabled ? defaults.string(forKey: Keys.startToken) : nil
+        var startToken = preferences.activities && ActivityAuthorizationInfo().areActivitiesEnabled
+            && defaults.string(forKey: Keys.startEnvironment) == Self.env ? defaults.string(forKey: Keys.startToken) : nil
+        let stored = PushPassStore.load()
+        // Don't churn passes on every foreground while broadcast is unavailable.
+        if let retry = stored?.retryActivityAfter, retry > Date() { startToken = nil }
         let relay = PushRelayClient(session: session)
         let signature = deviceToken.map {
             Self.signature(deviceToken: $0, startToken: startToken, env: Self.env, relay: relay.base)
         }
-        let stored = PushPassStore.load()
-
         var current: PushPassStore.Stored
         var minted = false
         switch Self.step(paired: true, signature: signature, stored: stored, now: Date()) {
@@ -255,9 +300,21 @@ final class PushRegistrar {
                 do { try await relay.unregister(pass: older) } catch { return }
                 guard stillCurrent() else { return }
             }
-            guard let deviceToken, let signature,
-                  let fresh = try? await relay.register(deviceToken: deviceToken, startToken: startToken, env: Self.env)
-            else { return }
+            guard let deviceToken, var signature else { return }
+            let fresh: String
+            var retryActivityAfter: Date?
+            do {
+                let registration = try await relay.registerForAlerts(deviceToken: deviceToken, startToken: startToken, env: Self.env)
+                fresh = registration.pass
+                if startToken != nil && !registration.activities {
+                    startToken = nil
+                    signature = Self.signature(deviceToken: deviceToken, startToken: nil, env: Self.env, relay: relay.base)
+                    retryActivityAfter = Date().addingTimeInterval(3600)
+                }
+            } catch {
+                if stillCurrent() { defaults.set("Could not register with the push relay.", forKey: Keys.syncError) }
+                return
+            }
             guard stillCurrent() else {
                 // Forgotten while the relay answered: retire what it made.
                 await Task { try? await relay.unregister(pass: fresh) }.value
@@ -265,10 +322,12 @@ final class PushRegistrar {
             }
             // The replaced pass waits until the daemon holds the new one.
             current = .init(pass: fresh, signature: signature, mintedAt: Date(), retire: replacing)
+            current.retryActivityAfter = retryActivityAfter
             // Saved before the daemon step, so a failed POST retries with it.
             // Not durable means the next run mints yet another channel, so the
             // fresh one is retired and nothing is posted.
             guard savePass(current) else {
+                defaults.set("Could not save push registration.", forKey: Keys.syncError)
                 await Task { try? await relay.unregister(pass: fresh) }.value
                 return
             }
@@ -280,7 +339,11 @@ final class PushRegistrar {
         // independent Needs You preference; approvals and verified outcomes
         // must remain deliverable when only Needs You is muted.
         let alerts = Self.alertsAllowed(await authorizationStatus())
-        guard stillCurrent(), let key = try? PushKeyStore.loadOrCreate() else { return }
+        guard stillCurrent() else { return }
+        guard let key = try? PushKeyStore.loadOrCreate() else {
+            defaults.set("Could not access the notification key.", forKey: Keys.syncError)
+            return
+        }
         let client = DaemonClient(server: credentials.server, nodeID: credentials.nodeID, token: credentials.token, session: session)
         // Activities on the lock screen now belong to the pass being retired;
         // taken before the daemon learns the new pass and can start another.
@@ -294,11 +357,15 @@ final class PushRegistrar {
         // A failure here is retried on the next sync with the same pass.
         guard let result = try? await client.registerPush(pass: current.pass, key: key.base64URLEncodedString(),
                                                          env: Self.env, activities: startToken != nil, alerts: alerts,
-                                                         questions: preferences.alerts,
+                                                         questions: preferences.alerts, messages: preferences.messages,
                                                          approvals: preferences.approvals, outcomes: preferences.outcomes,
                                                          previews: preferences.previews),
               stillCurrent()
-        else { return }
+        else {
+            if stillCurrent() { defaults.set("The hub did not accept this phone’s registration.", forKey: Keys.syncError) }
+            return
+        }
+        defaults.removeObject(forKey: Keys.syncError)
 
         if let retire = current.retire {
             // The daemon starts afresh on the new pass and the old channel is
@@ -436,6 +503,7 @@ enum PushPassStore {
         // The pass this one replaced, unregistered at the relay once the
         // daemon holds the new one.
         var retire: String?
+        var retryActivityAfter: Date?
         var retiringActivityIDs: [String]?
 
         init(pass: String, signature: String, mintedAt: Date? = nil, retire: String? = nil,

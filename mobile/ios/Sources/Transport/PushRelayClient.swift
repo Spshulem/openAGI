@@ -38,6 +38,18 @@ public struct PushRelayClient: Sendable {
 
     // No start token (Live Activities off or unsupported): the relay makes
     // no broadcast channel and the pass carries alerts only.
+    // Broadcast channels need a separate Apple capability. A rejected
+    // channel must not prevent ordinary notifications from registering.
+    func registerForAlerts(deviceToken: String, startToken: String?, env: String) async throws -> (pass: String, activities: Bool) {
+        do {
+            return (try await register(deviceToken: deviceToken, startToken: startToken, env: env), startToken != nil)
+        } catch PushRelayError.rejected(let code) where startToken != nil &&
+            (code?.hasPrefix("channel_") == true || code == "invalid_startToken" || code == "apns_unreachable") {
+            try Task.checkCancellation()
+            return (try await register(deviceToken: deviceToken, startToken: nil, env: env), false)
+        }
+    }
+
     public func register(deviceToken: String, startToken: String?, env: String) async throws -> String {
         var body = ["deviceToken": deviceToken, "env": env]
         if let startToken { body["startToken"] = startToken }
@@ -53,7 +65,7 @@ public struct PushRelayClient: Sendable {
     public func unregister(pass: String) async throws {
         do {
             _ = try await post("/v1/unregister", body: ["pass": pass])
-        } catch PushRelayError.rejected(let code) where code == "pass_expired" || code == "pass_revoked" {
+        } catch PushRelayError.rejected(let code) where code == "pass_expired" || code == "pass_revoked" || code == "bad_pass" {
             // These passes can no longer send and need no further retirement.
         }
     }
