@@ -5,7 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import { buildDecisionView, stripEmphasis } from "../src/fleet/decision-view.js";
 import { buildSupervisorCard, buildSupervisorDeck } from "../src/fleet/cards.js";
-import { inferSessionTheme } from "../src/fleet/themes.js";
+import { deriveProjectStatus, inferSessionTheme } from "../src/fleet/themes.js";
 import { createFleetRoute } from "../src/fleet/routes.js";
 import { FleetSupervisor } from "../src/fleet/supervisor.js";
 
@@ -14,6 +14,17 @@ function makeTempDir(t, prefix = "openagi-pr3-") {
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   return dir;
 }
+
+test("an open owner question wins over running sessions in the project status badge", () => {
+  assert.deepEqual(
+    deriveProjectStatus({ needsYouCount: 1, running: 3 }),
+    { status: "needs-you", statusLabel: "Needs You (1)" }
+  );
+  assert.deepEqual(
+    deriveProjectStatus({ needsYouCount: 0, running: 3 }),
+    { status: "active", statusLabel: "Active (3 running)" }
+  );
+});
 
 test("stripEmphasis removes orphaned leading/trailing bold markers while keeping path globs intact", () => {
   assert.equal(stripEmphasis("** Four read-only audits ran against current main."), "Four read-only audits ran against current main.");

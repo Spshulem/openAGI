@@ -308,6 +308,20 @@ export function inferSessionTheme(session = {}, projectName = "", { projectAlias
   };
 }
 
+// Attention has precedence over live session activity. A workspace can have
+// running agents while one of its owner questions is still open; that state is
+// a decision waiting on the owner, not merely Active work.
+export function deriveProjectStatus({ needsYouCount = 0, errorCount = 0, ciFailing = 0, prReady = 0, running = 0, stalled = false, idleHours = null, openPrs = 0, activeGoals = 0 } = {}) {
+  if (needsYouCount > 0) return { status: "needs-you", statusLabel: `Needs You (${needsYouCount})` };
+  if (errorCount > 0) return { status: "error", statusLabel: `Errored (${errorCount})` };
+  if (ciFailing > 0) return { status: "ci-failing", statusLabel: `CI Failing (${ciFailing} PR${ciFailing === 1 ? "" : "s"})` };
+  if (prReady > 0) return { status: "pr-ready", statusLabel: `PR Ready (${prReady})` };
+  if (running > 0) return { status: "active", statusLabel: `Active (${running} running)` };
+  if (stalled) return { status: "stalled", statusLabel: idleHours !== null && idleHours > 0 ? `Stalled (${idleHours}h idle)` : "Stalled" };
+  if (openPrs > 0 || activeGoals > 0) return { status: "monitoring", statusLabel: openPrs > 0 ? `${openPrs} open PR${openPrs === 1 ? "" : "s"}` : `${activeGoals} active goal${activeGoals === 1 ? "" : "s"}` };
+  return { status: "idle", statusLabel: "Quiet" };
+}
+
 export async function buildFleetHierarchy(supervisor, { project = null, includeArchived = false, limit = 40, refresh = false, factory = null } = {}) {
   const wsResult = await listWorkspaces(supervisor, {
     query: project ? String(project).trim() : "",
@@ -324,6 +338,26 @@ export async function buildFleetHierarchy(supervisor, { project = null, includeA
   const projectAliases = mergedProjectAliases(supervisor);
   const threadAssignments = org.threadAssignments ?? {};
   const openCards = (Array.isArray(state.cards) ? state.cards : []).filter((c) => c?.needsYou !== false);
+  // A live owner question is the source of truth for attention. Older or
+  // partially refreshed hubs can expose the question before projecting its
+  // Fleet card; deriving the project status from cards alone then incorrectly
+  // labels the project Active while the owner is waiting on a decision.
+  const openQuestions = (Array.isArray(state.questions) ? state.questions : [])
+    .filter((q) => q?.status === "open" && q?.needsYou !== false);
+  const questionsByThread = new Map();
+  const questionsByPr = new Map();
+  for (const question of openQuestions) {
+    if (question.threadKey) {
+      const list = questionsByThread.get(question.threadKey) ?? [];
+      list.push(question);
+      questionsByThread.set(question.threadKey, list);
+    }
+    if (question.prRef) {
+      const list = questionsByPr.get(question.prRef) ?? [];
+      list.push(question);
+      questionsByPr.set(question.prRef, list);
+    }
+  }
   const cardsByThread = new Map();
   const cardsByPr = new Map();
   for (const card of openCards) {
@@ -674,6 +708,10 @@ export async function buildFleetHierarchy(supervisor, { project = null, includeA
         ...(cardsByThread.get(session.key) ?? []),
         ...(session.prRefs ?? []).flatMap((r) => cardsByPr.get(r) ?? [])
       ];
+      const linkedQuestions = [
+        ...(questionsByThread.get(session.key) ?? []),
+        ...(session.prRefs ?? []).flatMap((r) => questionsByPr.get(r) ?? [])
+      ];
       const uniqueCards = [];
       const seenCardIds = new Set();
       for (const c of linkedCards) {
@@ -692,6 +730,18 @@ export async function buildFleetHierarchy(supervisor, { project = null, includeA
           threadKey: c.threadKey ?? session.key,
           prRef: c.prRef ?? null,
           recommendedLabel: c.primaryAction?.label ?? null
+        });
+      }
+      // Keep an owner question visible in the project rollup even when its
+      // projected card has not arrived in this state refresh.
+      for (const q of linkedQuestions) {
+        if (!q?.id || seenCardIds.has(q.id)) continue;
+        seenCardIds.add(q.id);
+        const headline = q.decisionHeadline ?? q.title ?? "Needs your decision";
+        uniqueCards.push({ id: q.id, headline, category: q.kind ?? "owner-question", recommendedLabel: null });
+        projectCardMap.set(q.id, {
+          id: q.id, headline, category: q.kind ?? "owner-question",
+          threadKey: q.threadKey ?? session.key, prRef: q.prRef ?? null, recommendedLabel: null
         });
       }
       if (uniqueCards.length > 0) {
@@ -843,30 +893,18 @@ export async function buildFleetHierarchy(supervisor, { project = null, includeA
       && (errorSessions.length > 0 || workBlocked > 0 || prCiFailing > 0 || (ws.pinned === true && (prOpen > 0 || workActive > 0) && idleHours !== null && idleHours >= 4));
     const stalledCount = errorSessions.length + workBlocked + (prCiFailing > 0 && ws.counts.running === 0 ? prCiFailing : 0);
 
-    let status = "idle";
-    let statusLabel = "Quiet";
-    if (projectCards.length > 0) {
-      status = "needs-you";
-      statusLabel = `Needs You (${projectCards.length})`;
-    } else if (errorSessions.length > 0) {
-      status = "error";
-      statusLabel = `Errored (${errorSessions.length})`;
-    } else if (prCiFailing > 0) {
-      status = "ci-failing";
-      statusLabel = `CI Failing (${prCiFailing} PR${prCiFailing === 1 ? "" : "s"})`;
-    } else if (prReady > 0) {
-      status = "pr-ready";
-      statusLabel = `PR Ready (${prReady})`;
-    } else if (ws.counts.running > 0) {
-      status = "active";
-      statusLabel = `Active (${ws.counts.running} running)`;
-    } else if (isStalled) {
-      status = "stalled";
-      statusLabel = idleHours !== null && idleHours > 0 ? `Stalled (${idleHours}h idle)` : "Stalled";
-    } else if (prOpen > 0 || workActive > 0) {
-      status = "monitoring";
-      statusLabel = prOpen > 0 ? `${prOpen} open PR${prOpen === 1 ? "" : "s"}` : `${workActive} active goal${workActive === 1 ? "" : "s"}`;
-    }
+    const projectStatus = deriveProjectStatus({
+      needsYouCount: projectCards.length,
+      errorCount: errorSessions.length,
+      ciFailing: prCiFailing,
+      prReady,
+      running: ws.counts.running,
+      stalled: isStalled,
+      idleHours,
+      openPrs: prOpen,
+      activeGoals: workActive
+    });
+    const { status, statusLabel } = projectStatus;
 
     const headlineParts = [];
     if (effectivePriority === "asap") headlineParts.push("ASAP");
