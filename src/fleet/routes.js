@@ -1780,7 +1780,7 @@ export function createFleetRoute({ supervisor, pendingActions, dataDir, actAnswe
         // Later's hours may come as a number; every other value is text.
         const value = typeof body.value === "string" ? body.value.trim()
           : (op.toLowerCase() === "defer" && typeof body.value === "number" && Number.isFinite(body.value) ? body.value : null);
-        const maxLen = op.toLowerCase() === "reply" ? REPLY_MAX : ANSWER_MAX;
+        const maxLen = ["reply", "answer"].includes(op.toLowerCase()) ? REPLY_MAX : ANSWER_MAX;
         if (typeof value === "string" && value.length > maxLen) return fail(400, "Option value is too long.");
         // An item answer is never cut short: too long is refused, with the
         // limit, so the owner's full text stays in their draft.

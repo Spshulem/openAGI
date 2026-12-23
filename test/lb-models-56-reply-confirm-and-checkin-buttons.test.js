@@ -7,7 +7,7 @@ import { probeProxyAvailableProviders, pickHealthyProviderAndModel, clearProxyHe
 import { BudgetGuard } from "../src/budget-guard.js";
 import { synthesizeDecisionCardsFromProactiveText } from "../src/fleet/supervisor.js";
 import { __stripDanglingTruncateTestOnly } from "../src/fleet/human-update.js";
-import { assistantProposedActionOrQuestion, isConversationalAssentOrChoice } from "../src/owner-authority.js";
+import { assistantProposedActionOrQuestion, isConversationalAssentOrChoice, ownerPrincipal } from "../src/owner-authority.js";
 import { ToolRegistry } from "../src/tool-registry.js";
 import { resolveRepliedAssistantMessage } from "../src/agent-host.js";
 
@@ -170,4 +170,94 @@ test("synthesizeDecisionCardsFromProactiveText enriches bare numeric quoted repl
   assert.deepEqual(cards[0].options.map((o) => o.reply), ["1", "2"]);
   assert.match(cards[0].options[0].label, /^1\. Have it merged once checks are green/);
   assert.match(cards[0].options[1].label, /^2\. Merge it yourself$/);
+});
+
+test("direct thread reply to non-destructive agent-card skips yes-NN confirmation while merge/deploy stays gated", async () => {
+  const slackPrompt = [
+    "**Fix Slack marketplace submission** has 2 questions waiting on you:",
+    "**Question 1:** Which supported replacement should I use?",
+    "- 1) Use Staging as the replacement (recommended)",
+    "- 2) Restore and use Testing",
+    "**Question 2:** May I prepare the Staging PR?",
+    "- 1) Yes, prepare the Staging code/config change",
+    "- 2) No, only report the blocker",
+    "Pick an option below, reply here, or tap it in Needs You."
+  ].join("\n");
+
+  let acted = 0;
+  let queued = 0;
+  const reg = new ToolRegistry();
+  reg.bindPendingActions({
+    enqueue: ({ toolName, summary }) => {
+      queued += 1;
+      return { id: `pa_${queued}`, toolName, summary, confirmCode: String(70 + queued) };
+    },
+    recordOwnerApproved: ({ toolName, summary }) => ({ action: { id: `own_${acted + 1}`, toolName, summary } }),
+    list: () => [],
+    decide: () => {}
+  });
+  reg.register({
+    name: "fleet_act_card",
+    needsConfirmation: true,
+    supervisorAutoApprove: true,
+    parameters: {
+      type: "object",
+      properties: { cardId: { type: "string" }, op: { type: "string" }, value: { type: "string" } },
+      required: ["cardId"]
+    },
+    summarize: (args) => `${args.op} on ${args.cardId}: ${args.value ?? ""}`,
+    handler: async () => {
+      acted += 1;
+      return { ok: true, status: "done" };
+    }
+  });
+
+  // Safe non-merge/non-deploy direct answer runs immediately without confirmation code
+  const prevEnv = process.env.OPENAGI_DECISIONS_OWNER_INTENT;
+  process.env.OPENAGI_DECISIONS_OWNER_INTENT = "off";
+  try {
+    const safeRes = await reg.invoke(
+      "fleet_act_card",
+      { cardId: "fq_12446", op: "answer", value: "Question 1: 1 — use Staging. Question 2: 1 — prepare PR." },
+      {
+        __owner: ownerPrincipal("owner"),
+        __turn: {
+          intent: "staging, yes",
+          untrusted: true,
+          isSupervisorThread: true,
+          supervisorAutoApprove: true,
+          modelCheckinPending: true,
+          repliedToAssistant: true,
+          previousAssistantText: slackPrompt
+        }
+      }
+    );
+    assert.equal(safeRes.ok, true);
+    assert.equal(safeRes.result?.status, "done");
+    assert.equal(acted, 1);
+
+    // Merge/deploy answer MUST still require explicit confirmation code
+    const mergeRes = await reg.invoke(
+      "fleet_act_card",
+      { cardId: "fq_12446", op: "answer", value: "Question 1: 1 — merge and deploy to production." },
+      {
+        __owner: ownerPrincipal("owner"),
+        __turn: {
+          intent: "staging, yes",
+          untrusted: true,
+          isSupervisorThread: true,
+          supervisorAutoApprove: true,
+          modelCheckinPending: true,
+          repliedToAssistant: true,
+          previousAssistantText: slackPrompt
+        }
+      }
+    );
+    assert.equal(mergeRes.result?.status, "awaiting_owner_confirmation");
+    assert.equal(acted, 1);
+    assert.equal(queued, 1);
+  } finally {
+    if (prevEnv === undefined) delete process.env.OPENAGI_DECISIONS_OWNER_INTENT;
+    else process.env.OPENAGI_DECISIONS_OWNER_INTENT = prevEnv;
+  }
 });

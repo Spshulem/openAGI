@@ -272,8 +272,20 @@ test("agent_question_card is rewrite-only (guaranteed delivery) and newly surfac
   assert.equal(posted.length, 1, `expected exactly 1 deduped chat post, got ${posted.length}`);
   assert.equal(posted[0].opts.metadata.kind, "agent_question_card");
   assert.match(posted[0].content, /Kudos integration questions/);
-  assert.match(posted[0].content, /Where should I run Steel\?/);
-  assert.match(posted[0].content, /Use same sign-in\?/);
+  assert.match(posted[0].content, /\*\*Question 1:\*\* Where should I run Steel\?/);
+  assert.match(posted[0].content, /\*\*Question 2:\*\* Use same sign-in\?/);
   assert.match(posted[0].content, /My MacBook \(Recommended\)/);
   assert.match(posted[0].content, /Same as before/);
+  assert.match(posted[0].content, /Pick an option below/);
+  assert.equal(Array.isArray(posted[0].opts.metadata.decisionCards), true);
+  assert.equal(posted[0].opts.metadata.decisionCards.length, 2);
+  assert.deepEqual(
+    posted[0].opts.metadata.decisionCards[0].options.map((o) => o.reply),
+    ["Question 1: 1", "Question 1: 2"]
+  );
+  assert.equal(posted[0].opts.metadata.decisionCards[0].options[0].style, "primary");
+  assert.deepEqual(
+    posted[0].opts.metadata.decisionCards[1].options.map((o) => o.reply),
+    ["Question 2: 1", "Question 2: 2"]
+  );
 });

@@ -1786,6 +1786,75 @@ const UNREADABLE_MIN_MS = 10 * MIN;
 // Outcomes that prove the app's window was read.
 const READ_THE_APP = /^(turn running|draft in composer|could not verify thread|thread changed|permission prompt|text mismatch|composer)/;
 
+export function buildAgentCardChatNotice({
+  label = "Session",
+  questionId = "",
+  threadKey = null,
+  cardItems = [],
+  fallbackBody = ""
+} = {}) {
+  const items = Array.isArray(cardItems) ? cardItems.filter((it) => it && typeof it === "object" && String(it.question ?? "").trim()) : [];
+  const heading = items.length > 1
+    ? `**${label}** has ${items.length} questions waiting on you:`
+    : `**${label}** needs your pick:`;
+  let detail = "";
+  if (items.length > 0) {
+    detail = items.map((it, idx) => {
+      const qText = String(it.question ?? "").trim();
+      // Use **Question N:** instead of Markdown ordered list "1." / "2.",
+      // which resets back to "1." after blank lines and nested bullets.
+      const prefix = items.length > 1 ? `**Question ${idx + 1}:** ${qText}` : `**${qText}**`;
+      const rawOpts = Array.isArray(it.options) ? it.options : (Array.isArray(it.choices) ? it.choices : []);
+      const optTexts = rawOpts.map((o) => String(typeof o === "string" ? o : (o?.label ?? o?.value ?? "")).trim()).filter(Boolean);
+      const opts = optTexts.length
+        ? optTexts.map((opt, oi) => `- ${oi + 1}) ${opt}`).join("\n")
+        : "";
+      return [prefix, opts].filter(Boolean).join("\n");
+    }).join("\n\n");
+  } else {
+    detail = String(fallbackBody ?? "").trim();
+  }
+
+  const rawCards = [];
+  for (let idx = 0; idx < items.length && rawCards.length < 4; idx += 1) {
+    const it = items[idx];
+    const qText = String(it.question ?? "").trim();
+    const rawOpts = Array.isArray(it.options) ? it.options : (Array.isArray(it.choices) ? it.choices : []);
+    const optTexts = rawOpts.map((o) => String(typeof o === "string" ? o : (o?.label ?? o?.value ?? "")).trim()).filter(Boolean);
+    if (optTexts.length < 2) continue;
+    const recIdx = optTexts.findIndex((o) => /\brecommended\b/i.test(o));
+    const primaryIdx = recIdx >= 0 ? recIdx : 0;
+    const options = optTexts.slice(0, 5).map((opt, oi) => {
+      let cleanLabel = opt.replace(/\s+/g, " ").trim();
+      if (cleanLabel.length > 56) {
+        const parenIdx = cleanLabel.indexOf(" (");
+        if (parenIdx >= 8) cleanLabel = cleanLabel.slice(0, parenIdx).trim();
+      }
+      const prefixed = /^\d+[.)]\s/.test(cleanLabel) ? cleanLabel : `${oi + 1}. ${cleanLabel}`;
+      return {
+        label: clampText(prefixed, 60),
+        reply: items.length > 1 ? `Question ${idx + 1}: ${oi + 1}` : String(oi + 1),
+        style: oi === primaryIdx ? "primary" : "secondary"
+      };
+    });
+    rawCards.push({
+      id: `ac-${shortHash(`${questionId}:${idx}:${qText}`)}`,
+      title: items.length > 1 ? `Q${idx + 1}: ${clampText(qText, 95)}` : clampText(`${label}: ${qText}`, 115),
+      kind: "choice",
+      ...(threadKey ? { targetThreadKey: threadKey } : {}),
+      options
+    });
+  }
+  const decisionCards = normalizeDecisionCards(rawCards);
+  const footer = decisionCards.length > 0
+    ? "Pick an option below, reply here, or tap it in Needs You."
+    : "Reply with your choice here or tap it in Needs You.";
+  return {
+    chatNotice: [heading, "", detail, "", footer].join("\n"),
+    decisionCards
+  };
+}
+
 export class FleetSupervisor {
   // forceMode pins the mode over the owner's saved choice (the dry-run CLI).
   constructor({ dataDir, runtime = null, config = null, deps = {}, executor = null, skip = {}, forceMode = null } = {}) {
@@ -19790,22 +19859,13 @@ Command preview: ${card.command ?? "(not supplied)"}`,
             64
           );
           const cardItems = Array.isArray(question.meta?.items) ? question.meta.items.filter((it) => it?.question) : [];
-          const heading = cardItems.length > 1
-            ? `**${label}** has ${cardItems.length} questions waiting on you:`
-            : `**${label}** needs your pick:`;
-          let detail = "";
-          if (cardItems.length > 0) {
-            detail = cardItems.map((it, idx) => {
-              const prefix = cardItems.length > 1 ? `${idx + 1}. **${it.question}**` : `**${it.question}**`;
-              const opts = Array.isArray(it.options) && it.options.length
-                ? it.options.map((opt, oi) => `   - ${oi + 1}) ${opt}`).join("\n")
-                : "";
-              return [prefix, opts].filter(Boolean).join("\n");
-            }).join("\n\n");
-          } else {
-            detail = String(question.body ?? "").trim();
-          }
-          const chatNotice = [heading, "", detail, "", "Reply with your choice here or tap it in Needs You."].join("\n");
+          const { chatNotice, decisionCards } = buildAgentCardChatNotice({
+            label,
+            questionId: question.id,
+            threadKey: question.threadKey ?? null,
+            cardItems,
+            fallbackBody: question.body
+          });
           await this.postSupervisorChatUpdate(chatNotice, {
             dedupeKey: `agent-card:${question.id}`,
             minGapMs: 0,
@@ -19814,6 +19874,7 @@ Command preview: ${card.command ?? "(not supplied)"}`,
               questionId: question.id,
               threadKey: question.threadKey ?? null,
               cardId: question.meta?.cardId ?? null,
+              ...(decisionCards.length ? { decisionCards } : {}),
               questionCard: {
                 questionId: question.id,
                 threadKey: question.threadKey ?? null,

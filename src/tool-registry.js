@@ -14,6 +14,7 @@ import {
   intentFamilies,
   isBareAssent,
   isConversationalAssentOrChoice,
+  isDirectOwnerAnswerToQuestion,
   isOwnerPrincipal,
   isOwnerStatusOrProgressQuery,
   isReadOnlyDiagnosticSend,
@@ -630,9 +631,30 @@ export class ToolRegistry {
       && args?.allowPlaintextFallback !== true
       && isExplicitOwnerAssent(turn.intent ?? "", unquotedProposalTail)
       && /\b(?:api\s*keys?|keys?|secrets?|tokens?|credentials?|env(?:\s+vars?|\s+file)?)\b/i.test(unquotedProposalTail);
-    const conversationalCover = !categoryAlwaysAsk && (
+    const NON_DESTRUCTIVE_CARD_ANSWER_REDLINE_RE = /\b(?:merge|admin[- ]?merge|deploy|ship|publish|release|delete|drop|archive|restart|reboot|force[- ]?push|reset\s+--hard)\b/i;
+    const cardAnswerOp = ["answer", "reply"].includes(String(args?.op ?? "").trim().toLowerCase());
+    const cardAnswerValue = String(args?.value ?? "").trim();
+    const isRedLineCardAnswer = tool.name === "fleet_act_card"
+      && cardAnswerOp
+      && NON_DESTRUCTIVE_CARD_ANSWER_REDLINE_RE.test(cardAnswerValue);
+    const isSafeCardAnswerReply = Boolean(
+      turn.repliedToAssistant === true
+      && !isAutonomyPreferenceMutation
+      && !categoryAlwaysAsk
+      && isOwnerNonVoice
+      && tool.name === "fleet_act_card"
+      && cardAnswerOp
+      && cardAnswerValue.length > 0
+      && !isRedLineCardAnswer
+      && (
+        isConversationalAssentOrChoice(turn.intent ?? "", prevAssistant)
+        || isDirectOwnerAnswerToQuestion(turn.intent ?? "", prevAssistant)
+      )
+    );
+    const conversationalCover = !categoryAlwaysAsk && !isRedLineCardAnswer && (
       prefProposalAssent
       || secretProposalAssent
+      || isSafeCardAnswerReply
       || (!isAutonomyPreferenceMutation && ((
         tool.supervisorAutoApprove === true
         || intentCovers("approve", tool.name)
@@ -655,7 +677,7 @@ export class ToolRegistry {
     // the ordinary intent rules below (isSupervisorActionableDirective,
     // intentCovers, the decisions check), which is how every reply to a
     // check-in was judged before check-ins were model-written.
-    const directThreadReplyToSend = Boolean(
+    const directThreadReplyToSend = isSafeCardAnswerReply || Boolean(
       turn.repliedToAssistant === true
       && !hardRedLine
       && !isAutonomyPreferenceMutation
