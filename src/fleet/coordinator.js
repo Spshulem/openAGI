@@ -24,7 +24,7 @@ import {
 } from "./contracts.js";
 import { chooseRoute } from "./policy.js";
 import { readThreadConversation } from "./conversation.js";
-import { normalizePaseoImages, readHostModelUsageCounts, resolveDefaultPaseoModeId, selectBestPaseoModel, titlesMatchForFailover } from "./paseo-delivery.js";
+import { normalizePaseoImages, parseModelVersionScore, readHostModelUsageCounts, resolveDefaultPaseoModeId, selectBestPaseoModel, titlesMatchForFailover } from "./paseo-delivery.js";
 import { enforceCreatedPaseoSessionSettings } from "./paseo-settings.js";
 import { ownerStandingRules } from "../owner-guidance.js";
 import { collectArchiveThreads } from "./search.js";
@@ -1675,7 +1675,8 @@ export async function resolvePaseoAgentConfig(api, cwd, {
   dataDir = null,
   wordOfModelSnapshot = null,
   store = null,
-  exhaustedProviders = []
+  exhaustedProviders = [],
+  liveCatalogModels = null
 } = {}) {
   const effectiveEffort = resolveEffectiveSessionEffort({ effort, prompt, title, preferences, ownerRules });
   const rawProv = typeof provider === "string" && provider.trim().toLowerCase() !== "auto" ? provider.trim() : "";
@@ -1684,7 +1685,17 @@ export async function resolvePaseoAgentConfig(api, cwd, {
   // New chats start on the first provider in `providerPriority` that is not out of quota.
   const prefDefaultProvider = pickPriorityEntry(preferences, { unavailable: exhaustedProviders })?.provider ?? "claude";
   const prefPermissionMode = String(preferences?.defaultPermissionMode ?? "bypass").toLowerCase();
-  const prefDefaultModels = priorityModelMap(preferences);
+  const prefDefaultModels = { ...priorityModelMap(preferences) };
+  if (liveCatalogModels && typeof liveCatalogModels === "object") {
+    for (const [prov, liveId] of Object.entries(liveCatalogModels)) {
+      if (typeof liveId === "string" && liveId.trim()) {
+        const cur = prefDefaultModels[prov];
+        if (!cur || parseModelVersionScore(liveId, prov) > parseModelVersionScore(cur, prov)) {
+          prefDefaultModels[prov] = liveId.trim();
+        }
+      }
+    }
+  }
 
   let explicitFamily = null;
   let modelQuery = rawModel || null;
@@ -1736,9 +1747,9 @@ export async function resolvePaseoAgentConfig(api, cwd, {
         ];
 
     // Versioned Opus requests must not fuzzy-match a different release.
-    const pinnedOpus = modelQuery?.match(/^(?:claude[- ]?)?opus[- ]?5[.-]([56])$/i);
+    const pinnedOpus = modelQuery?.match(/^(?:claude[- ]?)?opus[- ]?(\d+)[.-](\d+)$/i);
     if (pinnedOpus) {
-      const exact = 'claude-opus-5-' + pinnedOpus[1];
+      const exact = `claude-opus-${pinnedOpus[1]}-${pinnedOpus[2]}`;
       const family = entries.find((e) => e.provider === (selectionFamily ?? "claude"));
       if (!family || (family.models?.length && !family.models.some((m) => m.id === exact && m.isSelectable !== false))) {
         throw new Error('Requested model ' + exact + ' is unavailable on this host.');
@@ -1768,16 +1779,16 @@ export async function resolvePaseoAgentConfig(api, cwd, {
           }
           const hayTokens = tokenizeMatchQuery(`${mid} ${mlabel} ${entry.provider ?? ""}`);
           if (qTokens.length > 0 && qTokens.every((t) => hayTokens.includes(t) || midLower.includes(t) || labelLower.includes(t))) {
-            // An unversioned Opus query prefers the current release.
-            const genBonus = /opus-5[-.]6/.test(midLower) ? 10 : /5[-.]5/.test(midLower) ? 8 : /-[5-9]\b/.test(midLower) ? 5 : /-4[-.]7/.test(midLower) ? -10 : 0;
-            const score = 50 + qTokens.length + famMatchBonus + genBonus;
+            // An unversioned query prefers the newest flagship release dynamically.
+            const verScore = parseModelVersionScore(mid, entry.provider);
+            const score = verScore + qTokens.length + famMatchBonus;
             if (score > bestScore) {
               bestScore = score;
               bestMatch = { entry, model: m };
             }
           }
         }
-        if (bestScore >= 100) break;
+        if (bestScore >= 100 && bestScore < 1000) break;
       }
 
       matchedModel = bestMatch;
@@ -1826,7 +1837,8 @@ export async function resolvePaseoAgentConfig(api, cwd, {
       : null;
     const pickedModel = selectBestPaseoModel(picked, {
       usageCounts,
-      preferredModelId: smartPreferred ?? prefDefaultModels?.[pickedProviderLower] ?? null
+      preferredModelId: smartPreferred ?? prefDefaultModels?.[pickedProviderLower] ?? null,
+      allowOlderPreferred: Boolean(smartPreferred)
     });
     const catalogHasModels = entries.some((entry) => Array.isArray(entry?.models) && entry.models.length > 0);
     if (picked?.provider && (pickedModel?.id || (modelQuery && !catalogHasModels))) {
@@ -4080,7 +4092,8 @@ async function startPaseoSessionDirect(supervisor, {
           dataDir: supervisor?.dataDir ?? null,
           wordOfModelSnapshot: supervisor?.deps?.wordOfModelSnapshot ?? null,
           store: supervisor?.store ?? null,
-          exhaustedProviders: await readUnavailableProviders(supervisor)
+          exhaustedProviders: await readUnavailableProviders(supervisor),
+          liveCatalogModels: typeof supervisor?.latestLiveCatalogModels === "function" ? supervisor.latestLiveCatalogModels() : null
         });
         signal.throwIfAborted();
         createAttempted = true;

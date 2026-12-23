@@ -49,8 +49,8 @@ export const DEFAULT_FALLBACK_MODELS = Object.freeze(defaultPriorityModels());
 // Extra models to try after the configured one when the proxy cannot be listed.
 // The provider order itself comes from the `providerPriority` preference.
 const UNCHECKED_FALLBACK_CANDIDATES = Object.freeze({
-  codex: ["gpt-6.3-astra", "gpt-6.2-sol", "gpt-6.1-sol", "gpt-6.2-astra", "gpt-6.1-terra"],
-  claude: ["claude-opus-5-6", "claude-sonnet-5-6", "claude-opus-5-5", "claude-sonnet-5-5"],
+  codex: ["gpt-6.3-astra", "gpt-6.2-astra", "gpt-6.2-sol"],
+  claude: ["claude-opus-5-6", "claude-sonnet-5-6", "claude-opus-5-5"],
   antigravity: ["gemini-4-neon", "gemini-4-carbon-high"]
 });
 
@@ -299,35 +299,58 @@ export async function probeProxyAvailableProviders({
 
 function baseRankModelForProvider(provider, modelId) {
   const m = String(modelId ?? "").toLowerCase();
+  if (/image|auto-review|embedding|moderation|realtime|audio|transcrib|tts/.test(m)) return -100;
   if (provider === "codex") {
-    if (m === "gpt-6.3-astra") return 520;
-    if (m === "gpt-6.2-sol") return 500;
-    if (/gpt-6\.3/.test(m) && !/image/.test(m)) return 480;
-    if (/gpt-6\.2/.test(m) && !/image/.test(m)) return 460;
-    if (/gpt-6\.1/.test(m) && !/image/.test(m)) return 420;
-    if (/gpt-6/.test(m) && !/image/.test(m)) return 380;
-    if (/codex/.test(m) && !/auto-review/.test(m)) return 350;
-    if (/image|auto-review/.test(m)) return -100;
+    const gv = /gpt-(\d+)(?:[.-](\d+))?/.exec(m);
+    if (gv) {
+      const major = Number(gv[1]) || 0;
+      const minor = Number(gv[2]) || 0;
+      const tier = m.includes("astra") ? 95 : m.includes("sol") ? 90 : m.includes("terra") ? 70 : (m.includes("luna") || m.includes("mini") || m.includes("nano")) ? 25 : 60;
+      return major * 100_000 + minor * 1_000 + tier * 10;
+    }
+    if (/codex/.test(m)) return 350;
     return 200;
   }
   if (provider === "claude") {
-    if (/opus-5[-.]6/.test(m)) return 540;
-    if (/sonnet-5[-.]6/.test(m)) return 510;
-    if (/opus-5-5|opus-5\.5/.test(m)) return 500;
-    if (/sonnet-5-5|sonnet-5\.5/.test(m)) return 460;
+    const cv = /(?:opus|sonnet|haiku|fable)-(\d+)(?:[.-](\d+))?/.exec(m);
+    if (cv) {
+      const major = Number(cv[1]) || 0;
+      const minor = Number(cv[2]) || 0;
+      const tier = m.includes("opus") ? 95 : m.includes("fable") ? 80 : m.includes("sonnet") ? 70 : m.includes("haiku") ? 30 : 50;
+      const stalePenalty = (major < 5 || (major === 5 && minor < 5)) ? -200_000 : 0;
+      return major * 100_000 + minor * 1_000 + tier * 10 + stalePenalty;
+    }
     if (/opus/.test(m)) return 420;
     if (/sonnet/.test(m)) return 380;
     if (/haiku/.test(m)) return 240;
     return 200;
   }
   if (provider === "antigravity") {
-    if (/gemini-4-neon/.test(m)) return 500;
-    if (/gemini-4-carbon-high/.test(m)) return 500;
-    if (/gemini-4-carbon/.test(m)) return 450;
-    if (/gemini-4/.test(m)) return 400;
+    const av = /gemini-(\d+)(?:[.-](\d+))?/.exec(m);
+    if (av) {
+      const major = Number(av[1]) || 0;
+      const minor = Number(av[2]) || 0;
+      const tier = m.includes("neon") ? 95 : (m.includes("carbon-high") || m.includes("pro")) ? 90 : m.includes("argon-high") ? 80 : m.includes("carbon") ? 75 : 60;
+      return major * 100_000 + minor * 1_000 + tier * 10;
+    }
     return 200;
   }
   return 100;
+}
+
+// Returns the highest-ranked live model advertised by the load balancer for
+// each provider family so priority buckets automatically track new releases.
+export function latestProxyModelsByProvider(proxyHealth, { isDenied = () => false } = {}) {
+  const out = {};
+  if (!proxyHealth?.checked || !proxyHealth?.providerModels) return out;
+  for (const prov of ["codex", "claude", "antigravity"]) {
+    const models = (proxyHealth.providerModels[prov] ?? [])
+      .filter((m) => m && !isDenied(m) && baseRankModelForProvider(prov, m) > 0);
+    if (!models.length) continue;
+    models.sort((a, b) => baseRankModelForProvider(prov, b) - baseRankModelForProvider(prov, a));
+    out[prov] = models[0];
+  }
+  return out;
 }
 
 function rankModelForProvider(provider, modelId, preferredModel = null, now = Date.now()) {
@@ -338,9 +361,9 @@ function rankModelForProvider(provider, modelId, preferredModel = null, now = Da
   if (penalty > 0) {
     // A degraded model loses its preferredModel bonus and is demoted below
     // healthier peers so failover does not pile onto an overloaded model.
-    return base - penalty;
+    return base - penalty * 10;
   }
-  if (preferredModel && m === String(preferredModel).toLowerCase()) return 1000;
+  if (preferredModel && m === String(preferredModel).toLowerCase()) return base + 500;
   return base;
 }
 
