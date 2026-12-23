@@ -638,6 +638,18 @@ test("the review's schema and verdict contract include optional executive brief 
             briefContext: { type: "string" },
             briefSummary: { type: "string" },
             briefDecision: { type: "string" },
+            optionConsequences: {
+              type: "array",
+              items: {
+                type: "object",
+                properties: {
+                  option: { type: "string" },
+                  consequence: { type: "string" }
+                },
+                required: ["option", "consequence"],
+                additionalProperties: false
+              }
+            },
             recommendation: { type: "string" },
             suggestedReplies: { type: "array", items: { type: "string" } }
           },
@@ -650,22 +662,34 @@ test("the review's schema and verdict contract include optional executive brief 
     additionalProperties: false
   });
   const item = REVIEW_SCHEMA_CODEX.properties.reviews.items;
-  assert.deepEqual(item.required, ["id", "decision", "category", "reason", "title", "options", "duplicateOf", "briefContext", "briefSummary", "briefDecision", "recommendation", "suggestedReplies"]);
+  assert.deepEqual(item.required, ["id", "decision", "category", "reason", "title", "options", "duplicateOf", "briefContext", "briefSummary", "briefDecision", "optionConsequences", "recommendation", "suggestedReplies"]);
   assert.deepEqual(item.properties.title, { type: ["string", "null"] });
   assert.deepEqual(item.properties.options, { type: ["array", "null"], items: { type: "string" } });
+  assert.deepEqual(item.properties.optionConsequences, {
+    type: ["array", "null"],
+    items: {
+      type: "object",
+      properties: { option: { type: "string" }, consequence: { type: "string" } },
+      required: ["option", "consequence"],
+      additionalProperties: false
+    }
+  });
   assert.deepEqual(item.properties.suggestedReplies, { type: ["array", "null"], items: { type: "string" } });
   for (const name of ["id", "decision", "category", "reason"]) assert.deepEqual(item.properties[name], REVIEW_SCHEMA.properties.reviews.items.properties[name]);
   assert.equal(item.additionalProperties, false);
   // The same codex answer and Claude answer give the same verdicts.
   const questions = [question({ id: "fq_a" }), question({ id: "fq_b", threadKey: "codex:t2" })];
   const viaCodex = reviewRun({ codexOut: { reviews: [
-    { id: "fq_a", decision: "close", category: "stale", reason: "PR #7 merged", title: null, options: null, duplicateOf: null, briefContext: null, briefSummary: null, briefDecision: null, recommendation: null, suggestedReplies: null },
-    { id: "fq_b", decision: "keep", category: "live", reason: "still blocked", title: null, options: null, duplicateOf: null, briefContext: "Auth migration", briefSummary: "Tests pass", briefDecision: "Merge?", recommendation: "Safe to merge", suggestedReplies: ["Ship it", "Hold"] }
+    { id: "fq_a", decision: "close", category: "stale", reason: "PR #7 merged", title: null, options: null, duplicateOf: null, briefContext: null, briefSummary: null, briefDecision: null, optionConsequences: null, recommendation: null, suggestedReplies: null },
+    { id: "fq_b", decision: "keep", category: "live", reason: "still blocked", title: null, options: null, duplicateOf: null, briefContext: "Auth migration", briefSummary: "Tests pass", briefDecision: "Merge?", optionConsequences: [{ option: "Merge", consequence: "Merges PR #7 to main." }], recommendation: "Safe to merge", suggestedReplies: ["Ship it", "Hold"] }
   ] } });
   const codexVerdicts = await reviewQuestions({ questions, now: NOW, runModel: createReviewRunner({ config: codexConfig(t), run: viaCodex.run, env: { PATH: "/usr/bin" } }) });
   const claudeVerdicts = await reviewQuestions({ questions, now: NOW, runModel: async () => ({ reviews: [
     { id: "fq_a", decision: "close", category: "stale", reason: "PR #7 merged" },
-    { id: "fq_b", decision: "keep", category: "live", reason: "still blocked", briefContext: "Auth migration", briefSummary: "Tests pass", briefDecision: "Merge?", recommendation: "Safe to merge", suggestedReplies: ["Ship it", "Hold"] }
+    { id: "fq_b", decision: "keep", category: "live", reason: "still blocked", briefContext: "Auth migration", briefSummary: "Tests pass", briefDecision: "Merge?", optionConsequences: [{ option: "Merge", consequence: "Merges PR #7 to main." }], recommendation: "Safe to merge", suggestedReplies: ["Ship it", "Hold"] }
   ] }) });
   assert.deepEqual(codexVerdicts, claudeVerdicts);
+  assert.deepEqual(codexVerdicts.find((v) => v.id === "fq_b").brief.optionConsequences, [
+    { option: "Merge", consequence: "Merges PR #7 to main." }
+  ]);
 });

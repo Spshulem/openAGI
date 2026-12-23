@@ -612,7 +612,9 @@ private struct DecisionStatusBody: View {
                     .accessibilityIdentifier("decision-pr-\(pr.ref)")
                 }
                 if !compact {
-                    ForEach(DecisionContract.unknowns(view, in: .status), id: \.self) { reason in
+                    ForEach(DecisionContract.unknowns(view, in: .status).filter {
+                        !$0.localizedCaseInsensitiveContains("does not say what is still unverified")
+                    }, id: \.self) { reason in
                         Text(reason)
                             .font(.caption)
                             .foregroundStyle(Theme.muted)
@@ -632,9 +634,9 @@ private struct DecisionOptionsBody: View {
 
     var body: some View {
         let question = DecisionContract.clean(view.decision.question)
-        // Consequences are listed with the question; the options themselves
-        // are offered once, as the buttons below.
-        let consequences = choices.filter { $0.consequence != nil || (!compact) }
+        // Consequences are listed with the question only when stated; the
+        // options themselves are offered once, as the buttons below.
+        let consequences = choices.filter { $0.consequence != nil }
         if view.decision.unknown && question == nil && choices.isEmpty {
             DecisionNotStated(reasons: compact ? [] : DecisionContract.unknowns(view, in: .decision))
         } else {
@@ -650,9 +652,9 @@ private struct DecisionOptionsBody: View {
                 }
                 ForEach(consequences) { choice in
                     VStack(alignment: .leading, spacing: 1) {
-                        Text("If \(Text(choice.label).fontWeight(.semibold)): \(choice.consequence ?? "consequence not stated")")
+                        Text("If \(Text(choice.label).fontWeight(.semibold)): \(choice.consequence ?? "")")
                             .font(compact ? .caption : .footnote)
-                            .foregroundStyle(choice.consequence == nil ? Theme.muted : Theme.ink.opacity(0.9))
+                            .foregroundStyle(Theme.ink.opacity(0.9))
                             .fixedSize(horizontal: false, vertical: true)
                     }
                     .accessibilityElement(children: .combine)

@@ -1306,6 +1306,14 @@ export class FleetStore {
           suggestedReplies: Array.isArray(reviewBrief.suggestedReplies)
             ? reviewBrief.suggestedReplies.map((r) => clampText(redactSecrets(r), 80)).filter(Boolean).slice(0, 4)
             : [],
+          ...(Array.isArray(reviewBrief.optionConsequences) && reviewBrief.optionConsequences.length
+            ? {
+                optionConsequences: reviewBrief.optionConsequences
+                  .filter((oc) => isObject(oc) && typeof oc.option === "string" && oc.option.trim() && typeof oc.consequence === "string" && oc.consequence.trim())
+                  .slice(0, 5)
+                  .map((oc) => ({ option: clampText(redactSecrets(oc.option), 80), consequence: clampText(redactSecrets(oc.consequence), 240) }))
+              }
+            : {}),
           ...(reviewBrief.deterministic === true ? { deterministic: true } : {})
         }
       : null;
@@ -1733,7 +1741,17 @@ export class FleetStore {
           recommendation: recommendation ? cleanBriefField(recommendation, 420) : (question.reviewBrief?.recommendation ?? null),
           suggestedReplies: Array.isArray(suggestedReplies) && suggestedReplies.length
             ? suggestedReplies.slice(0, 4).map((item) => clampText(redactSecrets(item), 120)).filter(Boolean)
-            : (question.reviewBrief?.suggestedReplies ?? [])
+            : (question.reviewBrief?.suggestedReplies ?? []),
+          ...((Array.isArray(brief?.optionConsequences) && brief.optionConsequences.length)
+            ? {
+                optionConsequences: brief.optionConsequences
+                  .filter((oc) => isObject(oc) && typeof oc.option === "string" && oc.option.trim() && typeof oc.consequence === "string" && oc.consequence.trim())
+                  .slice(0, 5)
+                  .map((oc) => ({ option: clampText(redactSecrets(oc.option), 80), consequence: clampText(redactSecrets(oc.consequence), 240) }))
+              }
+            : (Array.isArray(question.reviewBrief?.optionConsequences) && question.reviewBrief.optionConsequences.length
+                ? { optionConsequences: question.reviewBrief.optionConsequences }
+                : {}))
         }
       : (question.reviewBrief ?? null);
     Object.assign(question, {
