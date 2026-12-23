@@ -547,5 +547,31 @@ final class ApprovalDedupeAndStatusCardTests: XCTestCase {
     let occurrences = expanded.components(separatedBy: "Until you decide, it stays as is.").count - 1
     XCTAssertEqual(occurrences, 1)
     XCTAssertTrue(expanded.contains("staging to deploy a4d0a4b"))
+
+    // Boilerplate "The other five questions are unchanged:" is suppressed
+    let bpItem = FleetQuestionItem(itemId: "q_bp", index: 1, question: "Merge #12651?", context: "The other five questions are unchanged:")
+    let bpCard = FleetCardBrief(id: "c_bp", kind: "agent-ask", headline: "Approve merges?", summary: "The other five questions are unchanged:", questionItems: [bpItem])
+    let bpQuestion = try JSONDecoder().decode(FleetQuestion.self, from: Data("""
+    {
+      "id": "fq_bp",
+      "title": "Approve merges?",
+      "body": "The other five questions are unchanged:"
+    }
+    """.utf8))
+    XCTAssertNil(SupervisorQuestionStepperLogic.contextSummary(item: bpItem, card: bpCard, question: bpQuestion))
+
+    // Multi-line PR context stays readable past 240 chars and preserves line breaks
+    let prBullets = [
+      "#12651 [DRAFT]: A clipped inbox line never ends on half an emoji — Prevents Postgres jsonb save failures on BoB notices.",
+      "#12640 [DRAFT]: Cap the BoB digest at five lines, grouped by person — Fixes the 42-draft flood from Dec 22.",
+      "#12641 [DRAFT]: Record when a mailbox caught up — Holds silence-based drafts until mail sync finishes catching up."
+    ].joined(separator: "\n")
+    let prItem = FleetQuestionItem(itemId: "q_prs", index: 1, question: "Merge #12651, #12640 and #12641?", context: prBullets)
+    let prCard = FleetCardBrief(id: "c_prs", kind: "agent-ask", headline: "Approve merges?", questionItems: [prItem])
+    let rendered = SupervisorQuestionStepperLogic.contextSummary(item: prItem, card: prCard, question: bpQuestion)
+    XCTAssertNotNil(rendered)
+    XCTAssertTrue(rendered?.contains("#12651 [DRAFT]") == true)
+    XCTAssertTrue(rendered?.contains("#12641 [DRAFT]") == true)
+    XCTAssertTrue(rendered?.contains("\n") == true)
   }
 }

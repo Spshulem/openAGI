@@ -895,8 +895,12 @@ function askSettlement(question, { thread = null, pr = null, prMissing = false, 
   const itemAnswers = question.meta?.itemAnswers;
   if (itemAnswers && typeof itemAnswers === "object" && Object.keys(itemAnswers).length > 0) return null;
   if (threadGone) return settled(`thread ${thread?.excluded ?? "left the scan"}`);
+  const QUESTIONS_UNCHANGED_RE = /\b(?:(?:open|other|pending|same|original)\s+(?:\w+\s+){0,2}questions?|pending\s+(?:decisions?|approvals?))\s+(?:are|remain)\s+(?:still\s+)?(?:unchanged|open|waiting|unanswered)\b|\bnothing\s+new\s+to\s+decide\b/i;
   const spokeAt = Date.parse(agentReply(thread).at ?? "");
-  if (!question.mergeAsk && thread && Number.isFinite(spokeAt) && Number.isFinite(askedAt) && spokeAt > askedAt) return settled("agent moved on: no longer asks");
+  if (!question.mergeAsk && thread && Number.isFinite(spokeAt) && Number.isFinite(askedAt) && spokeAt > askedAt) {
+    const replyText = String(agentReply(thread).text ?? "");
+    if (!QUESTIONS_UNCHANGED_RE.test(replyText)) return settled("agent moved on: no longer asks");
+  }
   const ownerAt = Date.parse(thread?.lastUserAt ?? "");
   const ownerDirect = Boolean(thread && !String(thread.lastUserText ?? "").startsWith(SUPERVISOR_PREFIX));
   if (!question.mergeAsk && ownerDirect && Number.isFinite(ownerAt) && Number.isFinite(askedAt) && ownerAt > askedAt && thread.agentStatus === "running") {
@@ -5130,6 +5134,7 @@ Command preview: ${card.command ?? "(not supplied)"}`,
       now: this.now(),
       threadsByKey: new Map([...this.knownThreads, ...this.lastThreads]),
       prsByKey: this.lastPrs,
+      prCatalog: new Map([...(this.lastPrReads ?? []), ...(this.lastPrs ?? [])]),
       knownRows: this.knownRows,
       blockingResolver,
       projectAliases,
@@ -12251,6 +12256,7 @@ Command preview: ${card.command ?? "(not supplied)"}`,
       now: this.now(),
       threadsByKey: new Map([...this.knownThreads, ...this.lastThreads]),
       prsByKey: this.lastPrs,
+      prCatalog: new Map([...(this.lastPrReads ?? []), ...(this.lastPrs ?? [])]),
       knownRows: this.knownRows,
       projectAliases: this.store.projectAliases?.(),
       organizationProjects: organization.projects,

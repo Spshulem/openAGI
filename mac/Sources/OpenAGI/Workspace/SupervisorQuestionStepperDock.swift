@@ -70,7 +70,9 @@ enum SupervisorQuestionStepperLogic {
     "needs your decision",
     "waiting for your input",
     "answer them one at a time",
-    "separate questions need your answers"
+    "separate questions need your answers",
+    "questions are unchanged",
+    "remain unchanged"
   ]
 
   static func effectiveChoices(for item: FleetQuestionItem) -> [String] {
@@ -146,11 +148,13 @@ enum SupervisorQuestionStepperLogic {
       guard !key.isEmpty else { continue }
       let lower = cleaned.lowercased()
       if boilerplateContextPhrases.contains(where: { lower.contains($0) }) { continue }
+      if cleaned.hasSuffix(":") && cleaned.count <= 80 { continue }
       if key == qKey || (!titleKey.isEmpty && key == titleKey) { continue }
       if !qKey.isEmpty && qKey.count >= 16 && (key == qKey || key.hasPrefix(qKey) && key.count <= qKey.count + 10) {
         continue
       }
-      return clampAtBoundary(cleaned, maxLength: 240)
+      let hasPrListOrMultiline = cleaned.contains("\n") || cleaned.range(of: #"#\d{2,}"#, options: .regularExpression) != nil
+      return clampAtBoundary(cleaned, maxLength: hasPrListOrMultiline ? 650 : 240)
     }
     return nil
   }
@@ -403,7 +407,7 @@ struct SupervisorQuestionStepperDock: View {
                 Text(showMoreContext ? expandedText : contextText)
                   .font(.system(size: 11.5))
                   .foregroundStyle(appearance.inkSecondary)
-                  .lineLimit(showMoreContext ? nil : 3)
+                  .lineLimit(showMoreContext ? nil : (contextText.contains("\n") ? 6 : 3))
                   .fixedSize(horizontal: false, vertical: true)
                 if contextText.count > 140 || hasExtra {
                   Button(showMoreContext ? "Less" : "More") {
