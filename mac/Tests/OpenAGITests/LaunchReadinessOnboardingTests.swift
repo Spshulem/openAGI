@@ -15,11 +15,13 @@ final class LaunchReadinessOnboardingTests: XCTestCase {
     )
     vm.selectedMode = .fleetSupervisor
     vm.selectedProvider = .claudeCli
+    vm.selectedAgentLocation = "paseo"
     vm.wordOfModelEnabled = true
 
     let payload = vm.buildSetupPayload()
     XCTAssertEqual(payload["setupModel"] as? Bool, true)
     XCTAssertEqual(payload["OPENAGI_PROVIDER"] as? String, "claude-cli")
+    XCTAssertEqual(payload["OPENAGI_DEFAULT_AGENT_LOCATION"] as? String, "paseo")
     XCTAssertEqual(payload["OPENAGI_WORD_OF_MODEL"] as? String, "1")
     XCTAssertEqual(payload["OPENAGI_FLEET_SUPERVISOR"] as? String, "1")
     XCTAssertEqual(payload["OPENAGI_FLEET_PASEO"] as? String, "1")

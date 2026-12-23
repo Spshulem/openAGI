@@ -65,6 +65,7 @@ test("setup wizard exposes clear recommended defaults and presets for autonomy, 
     "OPENAGI_SUPERVISOR_AUTO_SLICES",
     "OPENAGI_SUPERVISOR_CADENCE",
     "OPENAGI_SUPERVISOR_NUDGES",
+    "OPENAGI_DEFAULT_AGENT_LOCATION",
     "OPENAGI_VOICE"
   ]) {
     assert.ok(SETUP_FIELDS.includes(field), `SETUP_FIELDS missing ${field}`);
@@ -76,6 +77,8 @@ test("setup wizard exposes clear recommended defaults and presets for autonomy, 
   assert.match(shortHtml, /<option value="all" selected>/);
   assert.match(shortHtml, /<option value="quiet_until_ready" selected>/);
   assert.match(shortHtml, /<option value="resume_owner" selected>/);
+  assert.match(shortHtml, /name="OPENAGI_DEFAULT_AGENT_LOCATION"/);
+  assert.match(shortHtml, /value="paseo"[^>]*>Paseo/);
   assert.match(shortHtml, /name="OPENAGI_VOICE"/);
   assert.match(shortHtml, /<option value="1" selected>/);
 
@@ -83,6 +86,7 @@ test("setup wizard exposes clear recommended defaults and presets for autonomy, 
   assert.match(html, /id="presetRecommended"/);
   assert.match(html, /id="presetConservative"/);
   assert.match(html, /name="OPENAGI_SUPERVISOR_AUTO_SLICES"[^>]*value="in_scope_test_fix,pr_review_followup,lockfile_rebase"/);
+  assert.match(html, /name="OPENAGI_DEFAULT_AGENT_LOCATION"/);
   assert.match(html, /data-auto-slice="in_scope_test_fix"[^>]*checked/);
   assert.match(html, /data-auto-slice="pr_review_followup"[^>]*checked/);
   assert.match(html, /data-auto-slice="lockfile_rebase"[^>]*checked/);
@@ -237,6 +241,7 @@ test("/setup/save persists and applies autoSlices, cadence, nudges, and OPENAGI_
       OPENAGI_SUPERVISOR_AUTO_SLICES: "in_scope_test_fix,pr_review_followup,lockfile_rebase",
       OPENAGI_SUPERVISOR_CADENCE: "quiet_until_ready",
       OPENAGI_SUPERVISOR_NUDGES: "resume_owner",
+      OPENAGI_DEFAULT_AGENT_LOCATION: "paseo",
       OPENAGI_VOICE: "1"
     })
   });
@@ -246,6 +251,7 @@ test("/setup/save persists and applies autoSlices, cadence, nudges, and OPENAGI_
   assert.match(envText, /^OPENAGI_SUPERVISOR_AUTO_SLICES=in_scope_test_fix,pr_review_followup,lockfile_rebase$/m);
   assert.match(envText, /^OPENAGI_SUPERVISOR_CADENCE=quiet_until_ready$/m);
   assert.match(envText, /^OPENAGI_SUPERVISOR_NUDGES=resume_owner$/m);
+  assert.match(envText, /^OPENAGI_DEFAULT_AGENT_LOCATION=paseo$/m);
   assert.match(envText, /^OPENAGI_VOICE=1$/m);
 
   const fleetStore = new FleetStore({ dir: path.join(dataDir, "fleet") });
@@ -259,6 +265,7 @@ test("/setup/save persists and applies autoSlices, cadence, nudges, and OPENAGI_
   });
   assert.equal(prefs.cadence, "quiet_until_ready");
   assert.equal(prefs.defaultPermittedNudges, "resume_owner");
+  assert.equal(prefs.defaultAgentLocation, "paseo");
   assert.equal(prefs.mergePolicy, "manual_confirm");
 });
 
