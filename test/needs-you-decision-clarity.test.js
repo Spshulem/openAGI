@@ -129,3 +129,102 @@ test("alignActionsWithDecisionView promotes snooze/wait action when recommendati
   assert.equal(aligned.primaryAction?.label, "Wait");
   assert.equal(aligned.primaryAction?.recommended, true);
 });
+
+test("Kudos card regression: real Goal, clean Done/Blocked, no raw paths, concrete per-option consequences, and no unverified boilerplate", () => {
+  const originalMessage = [
+    "Four things are waiting on you, most urgent first:",
+    "",
+    "1. **AWS sign-in, about 2 minutes.** Say \"ready\" when you're at your Mac. I'll generate a fresh code, and you approve it on the AWS page signed in as sshulem. That gives me 60 minutes in production to sign in as Mélanie and check Kudos's workflows, Zoom card, reports and their Zoom flag. The last three codes expired before anyone approved them.",
+    "",
+    "2. **Kudos reply email.** It's in `/home/dev/kudos-followup-20261221/reply-draft.md`. It answers Mélanie's unanswered Dec 1 Zoom question and adds Dave to the thread. Read it and say \"send\", or tell me what to change. I won't send it without your OK.",
+    "",
+    "3. **The EU compliance declaration on the Zoom app.** It's a legal statement on BuildBetter's behalf, and Zoom requires it before we can submit. Either tell me \"tick it\" or tick it yourself; it's on the App Listing page under EU & Discoverability. That's needed by Dec 28, when Zoom reopens submissions.",
+    "",
+    "4. **Kudos owes us (for the Jira automation).** Their Jira board, the field mapping and the link type. They promised these on the Dec 2 call; the reply email in item 2 can ask for them.",
+    "",
+    "Nothing else needs you. On Dec 28 I'll resolve Zoom's review note and submit the app, and once Zoom approves I'll handle production setup and test with Kudos."
+  ].join("\n");
+
+  const question = {
+    id: "fq_f2929512cbc54a26",
+    kind: "agent-ask",
+    status: "open",
+    threadKey: "paseo:srv_YPz-2GSDPtzJ.kudos",
+    title: "Kudos workspace: AWS access, email, EU declaration?",
+    body: originalMessage,
+    originalMessage,
+    options: ["Ready; send; tick it", "Ready only", "Send draft", "Tick declaration"],
+    reviewedAt: "2026-12-23T10:00:00Z",
+    reviewBrief: {
+      context: "Restore Kudos and Zoom integration readiness before the Dec 28 submission window, including production checks and the required partner follow-up.",
+      whatChanged: "Execution is paused on three owner actions: approve a fresh AWS sign-in for a 60-minute production check, approve or edit/send `/home/dev/kudos-followup-20261221/reply-draft.md`, and make BuildBetter's EU compliance declaration in Zoom. The reply also requests Kudos's Jira board, field mapping, and link type. Zoom submissions are closed through Dec 27; no external message or legal declaration will be sent without approval.",
+      decision: "Choose which owner actions to authorize now: AWS sign-in, send the drafted Kudos reply, and/or tick the EU declaration. Acting now preserves readiness for Dec 28; waiting leaves those steps blocked.",
+      recommendation: "Recommend: send the reply and tick the declaration; say “ready” for AWS only when at your Mac."
+    },
+    contextSnapshot: {
+      recentMessages: [
+        { role: "user", text: "sow hatws waiting on me?" },
+        { role: "assistant", text: originalMessage }
+      ]
+    }
+  };
+
+  const card = buildSupervisorCard(question, { now: Date.parse("2026-12-23T12:00:00Z") });
+  const dv = card.decisionView;
+  assert.match(dv.goal.text, /Restore Kudos and Zoom integration readiness/i);
+  assert.doesNotMatch(dv.goal.text, /sow hatws/i);
+
+  const doneText = dv.status.done.join(" ");
+  assert.doesNotMatch(doneText, /Execution is paused|Zoom submissions are closed|AWS sign-in, about 2 minutes|reply also requests/i);
+  assert.ok(dv.status.blocked.length > 0, "expected real blocked items");
+  assert.ok(dv.status.blocked.every((b) => !/:\s*$/.test(b.trim())), `dangling blocked line: ${dv.status.blocked.join(" | ")}`);
+  assert.doesNotMatch(JSON.stringify(dv), /\/home\/dev\/kudos-followup-20261221\/reply-draft\.md/);
+  assert.ok(dv.unknowns.every((u) => !/does not say what is still unverified/i.test(u)), `unexpected unverified boilerplate: ${dv.unknowns.join(" | ")}`);
+
+  const opts = new Map(dv.decision.options.map((o) => [o.label, o.consequence]));
+  for (const label of ["Ready; send; tick it", "Ready only", "Send draft", "Tick declaration"]) {
+    assert.ok(opts.get(label), `expected concrete consequence for "${label}", got ${JSON.stringify([...opts])}`);
+  }
+  assert.match(opts.get("Tick declaration"), /EU compliance declaration|legal statement|Zoom/i);
+  assert.match(opts.get("Ready; send; tick it"), /Authorizes:/i);
+  assert.match(opts.get("Ready only"), /AWS sign-in/i);
+  assert.match(opts.get("Send draft"), /Kudos reply email|reply-draft\.md/i);
+});
+
+test("common operational options and bundled fixes all receive accurate plain-English consequences", () => {
+  const cases = [
+    { kind: "ready", prRef: "org/repo#12", options: ["merged"], match: /#12 merges/i },
+    { kind: "ready", prRef: "org/repo#13", options: ["approved"], match: /#13 merges/i },
+    { kind: "stuck", options: ["Resume", "Mute 24h"], match: /Resumes automatic Supervisor follow-ups/i },
+    { kind: "agent-ask", options: ["Complete CAPTCHA, resume"], match: /completed the CAPTCHA/i },
+    { kind: "deliver", options: ["Retry send now", "Start fresh session"], match: /Starts a new coding session/i },
+    { kind: "suggestion", options: ["Answer question", "Review plan", "Not now", "Never"], match: /concrete plan/i }
+  ];
+  for (const c of cases) {
+    const card = buildSupervisorCard({
+      id: `fq_${c.options[0].replace(/\W+/g, "_")}`,
+      kind: c.kind,
+      prRef: c.prRef ?? null,
+      status: "open",
+      title: "Action needed",
+      body: "Choose how to proceed.",
+      options: c.options
+    });
+    const opts = card.decisionView.decision.options;
+    assert.ok(opts.every((o) => Boolean(o.consequence)), `missing consequence in ${c.kind}: ${JSON.stringify(opts)}`);
+    assert.ok(opts.some((o) => c.match.test(o.consequence)), `expected ${c.match} in ${JSON.stringify(opts)}`);
+  }
+
+  // Fix Keycloak only with no PR must NOT claim "before anything merges".
+  const kcCard = buildSupervisorCard({
+    id: "fq_kc",
+    kind: "agent-ask",
+    status: "open",
+    title: "BuildBetter release failures: choose three fixes",
+    body: "Choose whether to fix Keycloak only or approve all three fixes.",
+    options: ["Fix Keycloak only", "Hold all changes"]
+  });
+  const kcOpts = new Map(kcCard.decisionView.decision.options.map((o) => [o.label, o.consequence]));
+  assert.doesNotMatch(kcOpts.get("Fix Keycloak only"), /before anything merges/i);
+  assert.match(kcOpts.get("Hold all changes"), /unchanged/i);
+});

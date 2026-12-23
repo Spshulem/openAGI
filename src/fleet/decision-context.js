@@ -387,6 +387,17 @@ export function isLowSignalGoal(text, { sessionTitle = null, project = null } = 
   if (isDecisionBoilerplate(cleaned) || TRIVIAL_USER_MSG_RE.test(cleaned) || GENERIC_GOAL_PHRASE_RE.test(cleaned)) {
     return true;
   }
+  // Casual waiting/status questions (including common typos like "sow hatws waiting on me?").
+  if (/^(?:so\s+|sow\s+|hey\s+|ok(?:ay)?\s+)?(?:what(?:'?s|\s+is|\s+are|\s+ws)|hatws|whats|anything)\s+(?:waiting\s+on\s+me|left\s+for\s+me|needs?\s+(?:me|my\s+call)|blocked|open|pending|the\s+status|going\s+on)\s*\??$/i.test(cleaned)) {
+    return true;
+  }
+  if (/^any\s+updates?\s*\??$/i.test(cleaned)) return true;
+  // PR-comment @mention openers are review replies, not product goals.
+  if (/^@[a-z0-9_-]{2,39}[,:\s]/i.test(cleaned)) return true;
+  // Bare URL-dominated exploratory prompts ("what kinda stuff can we add ... https://...").
+  if (/^what\s+kinda?\s+stuff\b.*https?:\/\//i.test(cleaned)) return true;
+  const withoutUrls = cleaned.replace(/https?:\/\/\S+/gi, "").replace(/\s+/g, " ").trim();
+  if (/https?:\/\//i.test(cleaned) && withoutUrls.length < 20) return true;
   const title = prose(sessionTitle, 160);
   const proj = prose(project, 80);
   const combinedLabel = [proj, title].filter(Boolean).join(" · ");
@@ -904,15 +915,24 @@ function summarizeBundledItems(contextText) {
 }
 
 const OPTION_CONSEQUENCES = [
-  [/^(?:merge(?: pr)?|approve (?:&|and) merge)$/i, (c) => `${c.prName ?? "The PR"} merges into the base branch. Deploying is a separate step.`],
+  [/^(?:merged|approved|merge(?:\s+now)?|merge(?:\s+pr)?|approve\s*(?:&|and)\s*merge)$/i, (c) => `${c.prName ?? "The PR"} merges into the base branch. Deploying is a separate step.`],
   [/^approve$/i, (c) => (c.isMerge ? `${c.prName ?? "The PR"} merges into the base branch. Deploying is a separate step.` : null)],
   [/^merge (?:&|and) deploy$/i, (c) => `${c.prName ?? "The PR"} merges and then deploys.`],
   [/^(?:approve deployment|deploy(?: &| and)? qa|authorize(?: the)?(?: production)? release)$/i, (c) => `Deploys ${c.prName ?? "this merged change"} and runs post-deploy verification checks.`],
   [/^(?:hold (?:for qa|deploy(?:ment)?)|wait for verification)$/i, () => "Keeps the change merged without deploying anything yet; this stays open and the agent stays paused."],
+  [/^(?:hold\s+all(?:\s+changes)?|wait\s+for\s+.+|no,?\s*keep\s+.+|keep\s+.+)$/i, () => "Leaves current behavior unchanged; the agent stays paused without modifying anything."],
   [/^(?:approve all(?: three| \w+)?|authorize both)$/i, (c) => {
     const items = summarizeBundledItems(c.contextText);
     return items ? `Approves all bundled actions: ${items}.` : null;
   }],
+  [/^complete\s+captcha/i, () => "Tells the agent you completed the CAPTCHA so it resumes sign-in and verification."],
+  [/^resume$/i, () => "Resumes automatic Supervisor follow-ups on this paused session."],
+  [/^mute(?:\s+(\d+h))?$/i, (_c, m) => `Mutes Supervisor nudges on this session${m?.[1] ? ` for ${m[1]}` : ""}; work stays paused.`],
+  [/^start\s+fresh\s+session$/i, () => "Starts a new coding session with the queued instructions instead of retrying the blocked chat."],
+  [/^not\s+now$/i, () => "Leaves this unchanged for now; you can revisit it later."],
+  [/^never$/i, () => "Permanently dismisses this suggestion so it will not be asked again."],
+  [/^review\s+plan$/i, () => "Asks the agent to show the concrete plan before changing anything."],
+  [/^answer\s+question$/i, () => "Opens a reply so you can send your answer directly to the agent."],
   [/^allow\s*&\s*full\s+access$/i, (c) => {
     const what = c.command ? describeCommandPlainEnglish(c.command) : "Approves this step";
     return `${what} Also switches this agent to Full Access so it stops asking on routine shell commands.`;
@@ -926,6 +946,9 @@ const OPTION_CONSEQUENCES = [
     }
     return what;
   }],
+  [/^yes$/i, (c) => (c.decisionSummary
+    ? `Approves the proposed action (${clampText(c.decisionSummary, 140)}).`
+    : "Approves the agent's proposal so it proceeds.")],
   [/^(?:go ahead|proceed|continue)$/i, (c) => {
     const target = c.prName ? `${c.isDraft ? "draft " : ""}${c.prName}` : "the proposed next step";
     const summary = c.decisionSummary ? ` (${clampText(c.decisionSummary, 100)})` : "";
@@ -944,17 +967,133 @@ const OPTION_CONSEQUENCES = [
   [/^assign orphan$/i, () => "A session is assigned to own this open work again."],
   [/^propose archive$/i, () => "The finished session is proposed for archiving (you confirm before anything is archived)."],
   [/^switch to fast$/i, () => "Switches this Codex session from Ultrafast to Fast (priority) and retries it."],
-  [/^(?:fix|retry|rebase)/i, () => "The owning session is sent back to do this before anything merges."],
+  [/^(?:fix|retry|rebase)/i, (c) => (c.isMerge || c.prName
+    ? "The owning session is sent back to do this before anything merges."
+    : "Sends the agent back to execute this scoped fix.")],
   [/^(?:added|done|opened)$/i, () => "Tells the Supervisor you handled it, so it retries the stuck sessions."]
 ];
 
 function optionConsequence(label, ctx) {
   for (const [re, fn] of OPTION_CONSEQUENCES) {
-    if (!re.test(label)) continue;
-    const text = fn(ctx);
+    const m = re.exec(label);
+    if (!m) continue;
+    const text = fn(ctx, m);
     if (text) return text;
   }
   return null;
+}
+
+const GENERIC_SOURCE_SKIP_RE = /^(?:merge(?:d)?|approve(?:d)?|allow|deny|yes|no|wait|hold|later|resume|mute(?:\s+\d+h)?|skip|dismiss|continue|proceed|go ahead|done|not now|never|retry|answer question|review plan)$/i;
+const CONSEQUENCE_STOPWORDS = new Set(["the", "and", "for", "with", "this", "that", "from", "into", "your", "our", "you", "are", "was", "were", "have", "has", "will", "would", "only", "now", "all", "can", "may", "not", "yes", "let", "say", "tell", "tick", "send", "make", "about", "first", "second", "third", "then", "also", "when", "what", "which"]);
+
+function sanitizePathsForConsequence(text) {
+  return String(text ?? "")
+    .replace(/`?(?:\/(?:home|Users|var|tmp|etc)\/[\w./-]*\/([\w.-]+\.\w{1,8}))`?/g, "the saved file ($1)")
+    .replace(/`?(?:\/(?:home|Users|var|tmp|etc)\/[\w./-]{3,})`?/g, "the workspace folder");
+}
+
+function parseSourceBlocks(contextText) {
+  const raw = String(contextText ?? "").replace(/\r/g, "");
+  if (!raw.trim()) return [];
+  const blocks = [];
+  let cur = null;
+  for (const line of raw.split("\n")) {
+    const trimmed = line.trim();
+    const numMatch = /^(?:[-*•]\s+)?(\d+)[.)]\s+(.+)$/.exec(trimmed);
+    if (numMatch) {
+      if (cur) blocks.push(cur);
+      cur = { num: numMatch[1], text: numMatch[2].trim() };
+      continue;
+    }
+    if (cur && trimmed && !/^(?:Nothing else needs you|Recommend(?:ation)?\s*:)/i.test(trimmed)) {
+      cur.text += " " + trimmed;
+    } else if (cur && !trimmed) {
+      blocks.push(cur);
+      cur = null;
+    }
+  }
+  if (cur) blocks.push(cur);
+  // Also recognize explicit inline "Decision 1, yes: ..." lines.
+  for (const m of raw.matchAll(/\bDecision\s+(\d+)\s*,\s*yes:\s*([^.\n]+(?:\.[^.\n]+)?)/gi)) {
+    blocks.push({ num: `D${m[1]}`, text: m[2].trim() });
+  }
+  return blocks;
+}
+
+function cleanMatchedBlockEffect(blockText) {
+  let clean = sanitizePathsForConsequence(stripEmphasis(String(blockText ?? "")).replace(/`/g, "")).replace(/\s+/g, " ").trim();
+  if (!clean) return null;
+  // Extract optional bold-style lead title (e.g. "AWS sign-in, about 2 minutes. Say ...")
+  const sents = splitSentences(clean).map((s) => s.trim()).filter(Boolean);
+  const useful = sents.filter((s) => !/^(?:Say\s+["“']|Either\s+tell\s+me\s+["“']|Read\s+it\s+and\s+say|I\s+won'?t\s+send\s+it\s+without)/i.test(s));
+  const picked = (useful.length ? useful : sents).slice(0, 2).join(" ");
+  return clampText(picked, 200);
+}
+
+function matchBlockForPart(part, blocks) {
+  const cleanPart = String(part ?? "").trim();
+  if (!cleanPart || !blocks.length) return null;
+  const partLower = cleanPart.toLowerCase();
+  const partStem = partLower.replace(/\s+(?:only|it|now|first|later)$/i, "").trim();
+
+  // 1. Exact quoted trigger match ("say 'ready'", "say 'send'", "tell me 'tick it'").
+  for (const b of blocks) {
+    const quotes = [...b.text.matchAll(/["“'`]([^"”'`]{2,32})["”'`]/g)].map((m) => m[1].trim().toLowerCase());
+    if (quotes.some((q) => q === partLower || (partStem.length >= 3 && q === partStem) || q.startsWith(partLower) || (partStem.length >= 4 && q.startsWith(partStem)))) {
+      return cleanMatchedBlockEffect(b.text);
+    }
+  }
+
+  // 2. Token overlap scoring across substantive words.
+  const partWords = partLower
+    .replace(/[^a-z0-9#\s]/g, " ")
+    .split(/\s+/)
+    .filter((w) => w.length >= 3 && !CONSEQUENCE_STOPWORDS.has(w));
+  if (!partWords.length) return null;
+  let best = null;
+  let bestScore = 0;
+  for (const b of blocks) {
+    const bLower = b.text.toLowerCase();
+    let score = 0;
+    let distinctiveHit = false;
+    for (const w of partWords) {
+      if (new RegExp(`\\b${w.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}`).test(bLower)) {
+        score += 1;
+        if (w.length >= 5) distinctiveHit = true;
+      }
+    }
+    if ((score >= 2 || (score === 1 && distinctiveHit)) && score > bestScore) {
+      bestScore = score;
+      best = b;
+    }
+  }
+  return best ? cleanMatchedBlockEffect(best.text) : null;
+}
+
+export function extractOptionConsequenceFromSource(label, contextText) {
+  const rawLabel = String(label ?? "").trim();
+  if (!rawLabel || GENERIC_SOURCE_SKIP_RE.test(rawLabel) || !contextText) return null;
+  const blocks = parseSourceBlocks(contextText);
+  if (!blocks.length) return null;
+  const parts = rawLabel.includes(";")
+    ? rawLabel.split(";").map((p) => p.trim()).filter(Boolean)
+    : [rawLabel];
+  const matched = [];
+  const seen = new Set();
+  for (const part of parts) {
+    const effect = matchBlockForPart(part, blocks);
+    if (!effect) continue;
+    const key = effect.toLowerCase().slice(0, 48);
+    if (seen.has(key)) continue;
+    seen.add(key);
+    matched.push(effect);
+  }
+  if (!matched.length) return null;
+  if (parts.length > 1 && matched.length > 1) {
+    const joined = matched.map((m, i) => `(${i + 1}) ${clampText(m.replace(/[.]+$/, ""), 90)}`).join("; ");
+    return clampText(`Authorizes: ${joined}.`, 240);
+  }
+  return clampText(matched[0], 220);
 }
 
 export function humanOption(label) {
@@ -1052,21 +1191,30 @@ export function buildDecisionContext({
     ? isLowSignalGoal(rawGoalFromTracked, { sessionTitle, project })
     : false;
   const goalFromTracked = lowSignalTrackedGoal ? null : rawGoalFromTracked;
-  const storyFromPr = prUserStory(prMeta?.rawBody ?? prMeta?.bodySummary);
+  const rawStoryFromPr = prUserStory(prMeta?.rawBody ?? prMeta?.bodySummary);
+  const storyFromPr = rawStoryFromPr && !/^@[a-z0-9_-]{2,39}[,:\s]/i.test(rawStoryFromPr.trim()) ? rawStoryFromPr : null;
   const substantiveFirstReq = req.first && !isLowSignalGoal(req.first, { sessionTitle, project }) ? req.first : null;
   const substantiveReviewContext = reviewBrief?.context && !/^you asked/i.test(String(reviewBrief.context)) && !isDecisionBoilerplate(reviewBrief.context) && !isLowSignalGoal(reviewBrief.context, { sessionTitle, project })
     ? prose(reviewBrief.context, 600)
     : null;
   const prGoalLine = prName && prTitle && !isLowSignalGoal(prTitle) ? `${prName}: ${prTitle}` : null;
+  const operationalFallbackGoal = ["stuck", "owner-step", "deliver", "suggestion", "work-blocker"].includes(String(question?.kind ?? ""))
+    ? (prGoalLine
+        || (project && sessionTitle ? `${project}: ${sessionTitle}` : null)
+        || (question?.body && !/^(?:needs your (?:decision|approval)|answer question)\.?$/i.test(String(question.body).trim()) ? prose(question.body, 220) : null)
+        || (question?.title && !/^(?:needs your (?:decision|approval)|answer question)\.?$/i.test(String(question.title).trim()) ? prose(question.title, 200) : null)
+        || null)
+    : null;
   const goal = supplied?.goal
     || goalFromTracked
+    || substantiveReviewContext
     || storyFromPr
     || substantiveFirstReq
-    || substantiveReviewContext
     || prGoalLine
     || rawGoalFromTracked
     || req.first
     || (prName && prTitle ? `${prName}: ${prTitle}` : null)
+    || operationalFallbackGoal
     || null;
 
   // 2. What the owner assigned the agent.
@@ -1203,7 +1351,21 @@ export function buildDecisionContext({
     cwd: permission?.cwd ?? null,
     ownerName: prose(followUp?.owner?.label, 60),
     isMerge: String(question?.kind ?? "") === "ready" || Boolean(question?.mergeAsk),
-    contextText: [question?.body, agentSummary, ...(recentMessages ?? []).map((m) => m?.text ?? "")].filter(Boolean).join("\n")
+    contextText: [question?.originalMessage, question?.body, agentSummary, ...(recentMessages ?? []).map((m) => m?.text ?? "")].filter(Boolean).join("\n")
+  };
+  const briefOptionConsequences = new Map(
+    (Array.isArray(reviewBrief?.optionConsequences) ? reviewBrief.optionConsequences : [])
+      .filter((entry) => entry && typeof entry.option === "string" && typeof entry.consequence === "string" && entry.consequence.trim())
+      .map((entry) => [entry.option.trim().toLowerCase(), prose(entry.consequence, 240)])
+  );
+  const lookupConsequence = (optLabel, inline = null) => {
+    const key = String(optLabel ?? "").trim().toLowerCase();
+    return briefOptionConsequences.get(key)
+      ?? supplied?.options?.find((o) => o.label.toLowerCase() === key)?.consequence
+      ?? inline
+      ?? extractOptionConsequenceFromSource(optLabel, consequenceCtx.contextText)
+      ?? optionConsequence(optLabel, consequenceCtx)
+      ?? null;
   };
   let options;
   // Whose options these are. The agent's own: its context block, its card,
@@ -1213,10 +1375,10 @@ export function buildDecisionContext({
   const originalOptions = question?.originalMessage && !originalContext?.options?.length
     ? realDecisionOptions(question.options).filter((o) => !/^(?:approve|hold|yes|no|proceed|stop|answer question|got it)$/i.test(o)) : [];
   if (supplied?.options?.length && !originalOptions.length) {
-    options = supplied.options.map((opt) => ({ label: opt.label, consequence: opt.consequence ?? optionConsequence(opt.label, consequenceCtx) }));
+    options = supplied.options.map((opt) => ({ label: opt.label, consequence: lookupConsequence(opt.label, opt.consequence) }));
     optionsSource = "agent";
   } else if (followUp?.choices?.length) {
-    options = followUp.choices.map((c) => ({ label: c.label, consequence: optionConsequence(c.label, consequenceCtx) }));
+    options = followUp.choices.map((c) => ({ label: c.label, consequence: lookupConsequence(c.label) }));
   } else {
     const fromQuestion = activeItem?.options?.length ? activeItem.options : realDecisionOptions(question?.options);
     const raw = fromQuestion.length ? fromQuestion : agentListedOptions(agentSummary, recentMessages);
@@ -1227,7 +1389,7 @@ export function buildDecisionContext({
       const text = String(opt).replace(/^\d+[.)]\s*/, "");
       const parts = /^(.{1,80}?)\s+(?:—|–|:|→)\s+(.+)$/.exec(text);
       const label = humanOption(parts ? parts[1] : text);
-      return { label: prose(label, 160), consequence: parts ? prose(parts[2], 220) : (supplied?.options?.find((o) => o.label.toLowerCase() === label.toLowerCase())?.consequence ?? optionConsequence(label, consequenceCtx)) };
+      return { label: prose(label, 160), consequence: lookupConsequence(label, parts ? prose(parts[2], 220) : null) };
     });
   }
   options = options.filter((o) => o.label);

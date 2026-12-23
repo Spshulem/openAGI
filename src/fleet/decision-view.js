@@ -14,8 +14,8 @@ const SECTION_PREFIX_RE = /^\s*(?:recommend(?:ation|ed)?|decision|goal|status)\s
 // Instructions about which agent or session should do the work, and the
 // internal identifiers that come with them, are routing, not the goal.
 const ROUTING_RE = /\b(?:route|routed|routing|re-?route|hand(?:ed|ing)?\s+(?:it\s+)?off|delegate[ds]?)\b[^.;]*\b(?:owner|agent|session|workspace|thread|chat)\b|\bif\s+viable\b|\bpaseo\b|\b(?:srv|wks|fq|msg)_[\w-]{4,}|\b(?:session|thread)\s+[0-9a-f]{8}(?:-[0-9a-f]{4}){0,4}\b|\bimported-history\b/i;
-const UNVERIFIED_RE = /\b(?:not\s+(?:yet\s+)?(?:verified|checked|tested|confirmed|run|deployed|done|configured)|unverified|untested|still\s+(?:running|queued|pending|in\s+progress)|(?:verification|ci|checks?|tests?|run|qa)\s+(?:is\s+|are\s+|remains?\s+)?(?:still\s+)?(?:running|queued|pending|in\s+progress|unavailable|missing|incomplete|skipped)|(?:preview|callback|staging|prod(?:uction)?)\s+(?:access|callback|qa|verification)\s+(?:is\s+|remains?\s+)?(?:unavailable|missing|pending)|hasn'?t\s+(?:picked|run|been\s+(?:verified|checked))|no\s+(?:ci|checks?|status|production\s+deploy(?:ment)?)\s+(?:runs?\s+|or\s+\w+\s+\w+\s+)?(?:has\s+|have\s+|was\s+|were\s+)?(?:shown|reported|appeared|done|completed|run))\b/i;
-const BLOCKED_RE = /\b(?:blocked|blocker|needs?\s+(?:your|an?|the|one|1)\b|requires?\b|still\s+(?:requires?|needs?|lacks?)|waiting\s+(?:on|for)|can(?:no|')t\s+(?:proceed|merge|approve|continue)|lacks?\b|remains?\s+unavailable|access\s+is\s+missing|explicitly\s+stopped\s+before)\b/i;
+const UNVERIFIED_RE = /\b(?:not\s+(?:yet\s+)?(?:verified|checked|tested|confirmed|run|deployed|done|configured)|unverified|untested|still\s+(?:running|queued|pending|in\s+progress)|(?:verification|ci|checks?|tests?|run|qa)\s+(?:is\s+|are\s+|remains?\s+)?(?:still\s+)?(?:running|queued|pending|in\s+progress|unavailable|missing|incomplete|skipped)|(?:preview|callback|staging|prod(?:uction)?)\s+(?:access|callback|qa|verification)\s+(?:is\s+|remains?\s+)?(?:unavailable|missing|pending)|hasn'?t\s+(?:picked|run|been\s+(?:verified|checked))|no\s+(?:ci|checks?|status|production\s+deploy(?:ment)?)\s+(?:runs?\s+|or\s+\w+\s+\w+\s+)?(?:has\s+|have\s+|was\s+|were\s+)?(?:shown|reported|appeared|done|completed|run)|i\s+didn['’]?t\s+(?:query|run|check|test|verify)|no\s+changes?\s+(?:have\s+been|were)\s+made|no\s+(?:platform\s+upload|ad\s+launch|spend|release)\s+(?:has\s+been|was|exists))\b/i;
+const BLOCKED_RE = /\b(?:blocked|blocker|needs?\s+(?:your|an?|the|one|1)\b|requires?\b|still\s+(?:requires?|needs?|lacks?)|waiting\s+(?:on|for)|can(?:no|')t\s+(?:proceed|merge|approve|continue)|lacks?\b|remains?\s+unavailable|access\s+is\s+missing|explicitly\s+stopped\s+before|execution\s+is\s+paused|paused\s+on\b|submissions?\s+(?:are|is)\s+closed|no\s+external\s+message|will\s+(?:not|never)\s+be\s+sent\s+without|won['’]t\s+send\s+without|without\s+your\s+(?:ok|approval)|approve\s+a\s+fresh|make\s+[^.]{0,60}\bdeclaration|sign-in,\s*about\s+\d+|reply\s+also\s+requests)\b/i;
 const BYPASS_RE = /\b(?:admin(?:istrator)?\s+(?:rights|override|merge|bypass|privileges)|bypass(?:ing)?|override\s+(?:the\s+)?(?:required\s+)?review|over\s+(?:the\s+)?required\s+review|without\s+(?:the\s+)?(?:required\s+)?(?:review|approval)|skip(?:ping)?\s+(?:the\s+)?(?:required\s+)?review)\b/i;
 const MERGE_RE = /\bmerge\b/i;
 // A failed check or error is a blocker, never completed work; "no failing
@@ -130,13 +130,20 @@ export function cleanDecisionProse(text, { max = 600, dropRouting = true, keepLi
     || /\|\s*:?-{3,}:?\s*\|/.test(s)
     || /^\s*:?-{3,}(?:\s+:?-{3,})*\s*\.?\s*$/.test(s)
     || FLATTENED_TABLE_RESIDUE_RE.test(s);
-  const rawBase = tableToSentences(iconsToWords(asText(text)))
+  const rawBaseRaw = tableToSentences(iconsToWords(asText(text)))
     .replace(BRACKET_LABEL_RE, "")
     .split(/(`[^`]*`)/)
     // Code spans are literal; elsewhere only real emphasis pairs are removed
     // ("**word**", " __word__ "), never "__cache__" in a path or "**/build".
     .map((part) => (part.startsWith("`") && part.endsWith("`") && part.length > 1 ? part.slice(1, -1) : stripEmphasis(part)))
     .join("");
+  // Keep exact paths on permission commands (dropRouting: false); shorten raw
+  // server paths in owner-facing Status/Goal/Blocked prose.
+  const rawBase = dropRouting
+    ? rawBaseRaw
+        .replace(/\/(?:home|Users|var|tmp|etc)\/[\w./-]*\/([\w.-]+\.\w{1,8})\b/g, "the saved file ($1)")
+        .replace(/\/(?:home|Users|var|tmp|etc)\/[\w./-]{3,}/g, "the workspace folder")
+    : rawBaseRaw;
   // Drop a broken leading mid-word slice ("…eal can be tested" / "...he previewed")
   // cleanly up to the next sentence or line boundary.
   const base = /^(?:…|\.\.\.)\s*[a-z]/.test(rawBase)
@@ -447,14 +454,15 @@ export function buildDecisionView({ ctx = null, options = [], recommendation = n
   const prs = prFacts({ texts: statusTexts, prContext, prRef, knownPrRefs });
   // A PR's table row is shown once, as that PR's facts.
   const isPrRow = (s) => prs.some((p) => [p.ref, `#${p.ref.split("#")[1]}`].some((r) => s.startsWith(`${r} `) || s.startsWith(`${r}:`)) && /:\s/.test(s));
+  const isDanglingOrOptionNote = (s) => /:\s*$/.test(s.trim()) || /^decision\s+\d+\s*,/i.test(s.trim());
   const blockedList = uniq([
     ...(ctx?.blocked ? splitSentences(cleanDecisionProse(ctx.blocked, { max: 400 })) : []),
     ...statusSentences.filter((s) => (BLOCKED_RE.test(s) || isFailure(s)) && !UNVERIFIED_RE.test(s) && !isPrRow(s))
-  ]).slice(0, 3);
+  ].filter((s) => s && !isDanglingOrOptionNote(s))).slice(0, 3);
   const unverified = uniq([...statusSentences, ...agentSentences].filter((s) => UNVERIFIED_RE.test(s) && !isPrRow(s))).slice(0, 3);
   const mereVerdict = /^(?:(?:the )?(?:PR|pull request|change|work)\s*(?:#\d+)?\s*(?:is )?)?(?:ready (?:for (?:review|merge)|to merge)|(?:all |the )*(?:requested )?(?:tasks?|work|steps?) (?:are |is |have been )?(?:complete[d]?|done))(?:[.!]| (?:because|as|since) .*(?:complete[d]?|done)[.!]?)?$/i;
   const doneRaw = uniq(statusSentences.filter((s) => !/\?$/.test(s) && !mereVerdict.test(s)
-    && !UNVERIFIED_RE.test(s) && !BLOCKED_RE.test(s) && !isFailure(s) && !isPrRow(s)));
+    && !isDanglingOrOptionNote(s) && !UNVERIFIED_RE.test(s) && !BLOCKED_RE.test(s) && !isFailure(s) && !isPrRow(s)));
   // Always tell the owner WHAT is changing when a PR title/summary is known
   // and isn't already described in `done` (prevents "Deploy & QA?" with zero
   // clue what the PR actually changes).
@@ -479,7 +487,6 @@ export function buildDecisionView({ ctx = null, options = [], recommendation = n
     unknown: !doneCapped.length && !blockedList.length && !unverified.length && !prs.length
   };
   if (!doneCapped.length) unknowns.push("Done: nothing confirmed as done in the source");
-  if (!unverified.length) unknowns.push("Unverified: the source does not say what is still unverified");
 
   // 3. Decision: exact choice, each option with its consequence.
   // The decision is shown as the source states it: a permission prompt's

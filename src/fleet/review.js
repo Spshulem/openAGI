@@ -64,6 +64,18 @@ export const REVIEW_SCHEMA = Object.freeze({
           briefContext: { type: "string" },
           briefSummary: { type: "string" },
           briefDecision: { type: "string" },
+          optionConsequences: {
+            type: "array",
+            items: {
+              type: "object",
+              properties: {
+                option: { type: "string" },
+                consequence: { type: "string" }
+              },
+              required: ["option", "consequence"],
+              additionalProperties: false
+            }
+          },
           recommendation: { type: "string" },
           suggestedReplies: { type: "array", items: { type: "string" } }
         },
@@ -79,7 +91,7 @@ export const REVIEW_SCHEMA = Object.freeze({
 // The same contract for codex --output-schema, whose strict mode wants every
 // property required: the optional ones may be null instead, and a null is
 // dropped again before the verdicts are read (codexReviews).
-const REVIEW_OPTIONAL = new Set(["title", "options", "duplicateOf", "briefContext", "briefSummary", "briefDecision", "recommendation", "suggestedReplies"]);
+const REVIEW_OPTIONAL = new Set(["title", "options", "duplicateOf", "briefContext", "briefSummary", "briefDecision", "optionConsequences", "recommendation", "suggestedReplies"]);
 export const REVIEW_SCHEMA_CODEX = Object.freeze({
   ...REVIEW_SCHEMA,
   properties: {
@@ -123,9 +135,10 @@ export const REVIEW_SYSTEM_PROMPT = [
   "Other kinds keep the supervisor's own title and buttons: leave title and options out for them.",
   "",
   "For EVERY question you keep (all kinds: ready, agent-ask, agent-card, prompt, stuck), also write a crisp 4-part executive decision brief so the owner has 100% of the context on the card without opening the chat:",
-  "- briefContext (<= 220 chars): [1. Agent Goal] What job-to-be-done or user outcome the agent was tasked to accomplish (never write 'You asked: Resume working' or 'Continue').",
-  "- briefSummary (<= 460 chars): [2. Where It Is & 3. What to Know] State clearly where execution stands (e.g. 'Finished 2 of 3 steps', 'Code complete, CI green, paused at merge', or for permission prompts the exact command/action requested and why), what passed, and any caveats, bugs, red checks, or unverified gaps the owner needs to know.",
+  "- briefContext (<= 220 chars): [1. Agent Goal] Plain-English Goal understandable by someone with zero prior context ('What are we trying to ship/approve and why?'). Never copy user typos or @mention PR comments or write 'You asked: Resume working'.",
+  "- briefSummary (<= 460 chars): [2. Where It Is & 3. What to Know] Clearly separate what is already completed/verified from what is currently blocking the goal; never present paused/unapproved steps as done; never paste raw /home/... paths without describing what the file says.",
   "- briefDecision (<= 240 chars): Exact decision or choice needed from the owner right now, naming the concrete options and tradeoffs.",
+  "- optionConsequences: For EVERY option, return { option, consequence } explaining in plain English what happens if the owner picks it, why it is needed, and its outcome/impact (no vague boilerplate).",
   "- recommendation (<= 180 chars): [4. Default Recommendation] Always start with a concrete default call ('Recommend: Merge PR #350...', 'Recommend: Allow — read-only repo check...', 'Recommend: Hold merge until Mac QA...', 'Recommend: Option 1...'). Never write generic UI instructions like 'Reply below' or leave the owner guessing what you recommend.",
   "- suggestedReplies: 2 to 4 concrete, specific quick replies (each <= 100 chars) naming the action (never write vague 'Go ahead with your recommendation' without naming what it does).",
   "reason: one short plain sentence with the audit evidence (times, PR state, which thread). Never close without one.",
@@ -424,13 +437,20 @@ function cleanVerdict(raw, entry, ids) {
   const briefContext = text(raw.briefContext, BRIEF_CONTEXT_MAX);
   const briefSummary = clampText(redactSecrets(raw.briefSummary ?? ""), BRIEF_SUMMARY_MAX);
   const briefDecision = text(raw.briefDecision, BRIEF_DECISION_MAX);
+  const optionConsequences = Array.isArray(raw.optionConsequences)
+    ? raw.optionConsequences
+        .filter((item) => isObject(item) && typeof item.option === "string" && item.option.trim() && typeof item.consequence === "string" && item.consequence.trim())
+        .slice(0, 5)
+        .map((item) => ({ option: text(item.option, 80), consequence: text(item.consequence, 240) }))
+    : null;
   const recommendation = text(raw.recommendation, RECOMMENDATION_MAX);
   const suggestedReplies = cleanSuggestedReplies(raw.suggestedReplies);
-  if (briefContext || briefSummary || briefDecision) {
+  if (briefContext || briefSummary || briefDecision || (optionConsequences && optionConsequences.length)) {
     verdict.brief = {
       context: briefContext || null,
       whatChanged: briefSummary || null,
-      decision: briefDecision || null
+      decision: briefDecision || null,
+      ...(optionConsequences && optionConsequences.length ? { optionConsequences } : {})
     };
   }
   if (recommendation) verdict.recommendation = recommendation;
