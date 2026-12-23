@@ -448,3 +448,178 @@ test("shouldCloseSettledPrAgentCard and reapGhostQuestions auto-close merged-PR 
   const openIds = supervisor.store.openQuestions().map((q) => q.id);
   assert.deepEqual(openIds, [qSlack.id]);
 });
+
+test("Paseo multi-question agent-card answerQuestionItems batches partial answers and dispatches directly via expectedPermissionId without queueing", async (t) => {
+  const deliveries = [];
+  let sendOwnerMessageCalls = 0;
+  const threadKey = "paseo:srv_abc.slack-review";
+  const permId = "permission-call_slack_1";
+  const supervisor = new FleetSupervisor({
+    dataDir: tempDir(t),
+    config: { paseo: { enabled: true } },
+    deps: {
+      getSupervisorChatMessages: () => [],
+      executor: {
+        deliver: async (args) => {
+          deliveries.push(args);
+          return { status: "sent", route: "paseo-send", detail: "Answered Paseo question directly" };
+        }
+      }
+    }
+  });
+  supervisor.sendOwnerMessage = async () => {
+    sendOwnerMessageCalls += 1;
+    throw new Error("sendOwnerMessage must not be called for Paseo permission agent-card");
+  };
+  supervisor.lastThreads.set(threadKey, {
+    key: threadKey,
+    kind: "paseo",
+    id: "slack-review",
+    agentStatus: "waiting",
+    meta: { serverId: "srv_abc", pendingCard: { requestId: permId } }
+  });
+  const q = supervisor.store.upsertQuestion({
+    dedupeKey: "card:slack-multi",
+    kind: "agent-card",
+    threadKey,
+    title: "Fix Slack marketplace submission (2 open)",
+    body: "Which replacement? Can I prepare the change?",
+    options: ["Use Staging", "Restore Testing", "Dismiss"],
+    meta: { app: "paseo", paseoPermissionId: permId, cardId: permId }
+  });
+  // Seed a stale queuedOwnerMessages entry linked to this question to verify cleanup.
+  supervisor.store.enqueueOwnerMessage({
+    threadKey,
+    message: "stale partial answer",
+    source: "owner-answer",
+    questionId: q.id
+  });
+  const card = {
+    questionId: q.id,
+    threadKey,
+    questionItems: [
+      { itemId: `${permId}:0`, index: 1, label: "Replacement", question: "Which replacement?", options: ["Staging", "Testing"] },
+      { itemId: `${permId}:1`, index: 2, label: "Prepare PR", question: "Prepare the Staging change?", options: ["Yes", "No"] }
+    ],
+    questionItemsSummary: { totalQuestions: 2 }
+  };
+
+  // Partial answer: saved locally as queued without calling sendOwnerMessage or executor.deliver.
+  const partial = await supervisor.answerQuestionItems(q, card, {
+    items: [{ itemId: `${permId}:0`, answer: "Staging" }]
+  });
+  assert.equal(partial.ok, true);
+  assert.equal(partial.status, "queued");
+  assert.equal(sendOwnerMessageCalls, 0);
+  assert.equal(deliveries.length, 0);
+  assert.equal(supervisor.store.question(q.id).status, "open");
+  assert.equal(supervisor.store.question(q.id).meta.itemAnswers[`${permId}:0`].status, "queued");
+  assert.equal(supervisor.store.question(q.id).meta.itemAnswers[`${permId}:0`].handoffKey, undefined);
+
+  // Completing the remaining answer dispatches both together via executor.deliver.
+  const done = await supervisor.answerQuestionItems(supervisor.store.question(q.id), card, {
+    items: [{ itemId: `${permId}:1`, answer: "Yes, prepare it" }]
+  });
+  assert.equal(done.ok, true);
+  assert.equal(done.status, "delivered");
+  assert.equal(sendOwnerMessageCalls, 0);
+  assert.equal(deliveries.length, 1);
+  assert.equal(deliveries[0].expectedPermissionId, permId);
+  assert.equal(deliveries[0].ownerChoice, "1: Staging\n2: Yes, prepare it");
+  assert.equal(deliveries[0].message, "1: Staging\n2: Yes, prepare it");
+  assert.equal(supervisor.store.question(q.id).status, "answered");
+  assert.equal(supervisor.store.queuedOwnerMessages().filter((m) => m.questionId === q.id).length, 0);
+});
+
+test("Paseo multi-question agent-card answered in one call delivers immediately and closes", async (t) => {
+  const deliveries = [];
+  const threadKey = "paseo:srv_abc.bob-multi";
+  const permId = "permission-call_bob_2";
+  const supervisor = new FleetSupervisor({
+    dataDir: tempDir(t),
+    config: { paseo: { enabled: true } },
+    deps: {
+      getSupervisorChatMessages: () => [],
+      executor: {
+        deliver: async (args) => {
+          deliveries.push(args);
+          return { status: "sent", route: "paseo-send", detail: "Answered Paseo question directly" };
+        }
+      }
+    }
+  });
+  const q = supervisor.store.upsertQuestion({
+    dedupeKey: "card:bob-multi",
+    kind: "agent-card",
+    threadKey,
+    title: "BoB staging/prod keys (2 open)",
+    body: "Staging and prod key choices",
+    options: ["Apply both", "Hold", "Dismiss"],
+    meta: { app: "paseo", paseoPermissionId: permId, cardId: permId }
+  });
+  const card = {
+    questionId: q.id,
+    threadKey,
+    questionItems: [
+      { itemId: `${permId}:0`, index: 1, label: "Staging", question: "Apply both?", options: ["Apply both", "Hold"] },
+      { itemId: `${permId}:1`, index: 2, label: "Prod", question: "Prod key?", options: ["Confirm", "Revert"] }
+    ],
+    questionItemsSummary: { totalQuestions: 2 }
+  };
+  const res = await supervisor.answerQuestionItems(q, card, {
+    items: [
+      { itemId: `${permId}:0`, answer: "Apply both" },
+      { itemId: `${permId}:1`, answer: "Confirm" }
+    ]
+  });
+  assert.equal(res.ok, true);
+  assert.equal(res.status, "delivered");
+  assert.equal(deliveries.length, 1);
+  assert.equal(deliveries[0].expectedPermissionId, permId);
+  assert.equal(deliveries[0].ownerChoice, "1: Apply both\n2: Confirm");
+  assert.equal(supervisor.store.question(q.id).status, "answered");
+});
+
+test("syncWorkBlockers suppresses and auto-resolves duplicate work-blocker on a thread waiting on an open agent-card", (t) => {
+  const threadKey = "paseo:srv_abc.slack-waiting";
+  const sup = new FleetSupervisor({
+    dataDir: tempDir(t),
+    config: { paseo: { enabled: false } },
+    deps: { getSupervisorChatMessages: () => [] }
+  });
+  sup.lastThreads.set(threadKey, {
+    key: threadKey,
+    kind: "paseo",
+    agentStatus: "waiting",
+    state: "needs-human"
+  });
+  sup.activeWork.trackWork({
+    goal: "Restore Slack Marketplace review environment",
+    theme: "Slack Marketplace review",
+    project: "BuildBetter",
+    state: "blocked",
+    pinned: true,
+    urgency: "high",
+    owner: { kind: "human", threadKey },
+    blocker: "Testing was retired; need a replacement.",
+    nextAction: "Pick Staging or restore Testing."
+  });
+
+  // Before an agent-card exists, work-blocker is opened normally.
+  sup.syncWorkBlockers();
+  assert.equal(sup.store.openQuestions().filter((q) => q.kind === "work-blocker").length, 1);
+
+  // Once an open agent-card exists on the same waiting thread, syncWorkBlockers resolves the duplicate.
+  sup.store.upsertQuestion({
+    dedupeKey: "card:slack-waiting",
+    kind: "agent-card",
+    threadKey,
+    title: "Slack marketplace replacement",
+    body: "Use Staging or restore Testing?",
+    options: ["Use Staging", "Restore Testing", "Dismiss"],
+    meta: { app: "paseo", paseoPermissionId: "permission-slack-wait" }
+  });
+  sup.syncWorkBlockers();
+  assert.equal(sup.store.openQuestions().filter((q) => q.kind === "work-blocker").length, 0);
+  assert.equal(sup.store.openQuestions().filter((q) => q.kind === "agent-card").length, 1);
+});

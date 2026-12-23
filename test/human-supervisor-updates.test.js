@@ -15,6 +15,7 @@ import {
 } from "../src/fleet/proactive-gate.js";
 import { RemoteFleetSupervisor } from "../src/fleet/remote.js";
 import { evaluateHandoffWatch } from "../src/fleet/handoff-watch.js";
+import { synthesizeDecisionCardsFromProactiveText } from "../src/shared-conversations.js";
 
 function tempDir(t, prefix) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
@@ -213,4 +214,121 @@ test("evaluateHandoffWatch omits raw session IDs and uses human-readable headlin
   assert.doesNotMatch(res.message, /Session:/i);
   assert.match(res.message, /\*\*Defense Chronicles — needs your decision\*\*/);
   assert.match(res.message, /\*\*How to answer:\*\*/);
+});
+
+test("synthesizeDecisionCardsFromProactiveText parses multi-question blocks with bulleted sub-options without turning headings into buttons", () => {
+  const slackText = [
+    "**Fix Slack marketplace submission — needs two answers from you**",
+    "",
+    "The Marketplace Review app needs a replacement environment. Only Staging and Production are live, and Staging is healthy. There is no Testing environment right now.",
+    "",
+    "1. **Which replacement should I use?**",
+    "- 1) Staging (recommended)",
+    "- 2) Restore Testing, which means a merge and deploy path",
+    "- 3) Hold for a different decision",
+    "2. **Can I prepare the Staging change?** This means tests plus a reviewable PR. It won't merge, deploy, change Slack settings or send anything to the Marketplace.",
+    "- 1) Yes, prepare it",
+    "- 2) No, only report the blocker",
+    "",
+    "**How to answer:** Reply \"1 and 1\" to use Staging and prepare the PR. Or tell me which options you want."
+  ].join("\n");
+
+  const cards = synthesizeDecisionCardsFromProactiveText(slackText, {
+    messageId: "msg_sup_slack_test",
+    targetThreadKey: "paseo:srv_abc.slack"
+  });
+  assert.equal(cards.length, 2);
+  assert.equal(cards[0].title, "Q1: Which replacement should I use?");
+  assert.deepEqual(
+    cards[0].options.map((o) => o.label),
+    [
+      "1. Staging (recommended)",
+      "2. Restore Testing, which means a merge and deploy path",
+      "3. Hold for a different decision"
+    ]
+  );
+  assert.deepEqual(
+    cards[0].options.map((o) => o.reply),
+    ["Question 1: 1", "Question 1: 2", "Question 1: 3"]
+  );
+  assert.equal(cards[0].options[0].style, "primary");
+
+  assert.equal(cards[1].title, "Q2: Can I prepare the Staging change?");
+  assert.deepEqual(
+    cards[1].options.map((o) => o.label),
+    ["1. Yes, prepare it", "2. No, only report the blocker"]
+  );
+  assert.deepEqual(
+    cards[1].options.map((o) => o.reply),
+    ["Question 2: 1", "Question 2: 2"]
+  );
+  // Question headings themselves must never become option buttons.
+  assert.ok(!cards.flatMap((c) => c.options).some((o) => /Which replacement/i.test(o.label)));
+});
+
+test("RemoteFleetSupervisor.mirrorPendingChatNotices preserves explicit decisionCards and synthesizes from finalText when absent", async (t) => {
+  const hubDir = tempDir(t, "openagi-remote-cards-");
+  let hubMsgs = [];
+  const hubStore = {
+    getSession: () => ({ id: "devices:supervisor:main", messages: hubMsgs }),
+    appendMessage: (_id, m) => {
+      hubMsgs = [...hubMsgs, m];
+      return { id: "devices:supervisor:main", messages: hubMsgs };
+    }
+  };
+  const remote = new RemoteFleetSupervisor({
+    nodeId: "node-bb3",
+    dataDir: hubDir,
+    runtime: {
+      events: { emit: () => {} },
+      agentHost: { store: hubStore },
+      hubProactiveGuard: {
+        async evaluate(args) {
+          const out = args.kind === "agent_question_card" && args.text.includes("SYNTH")
+            ? "1. **Which env?**\n- 1) Staging (recommended)\n- 2) Prod\n2. **Prepare PR?**\n- 1) Yes\n- 2) No\n\nReply with your choice here."
+            : args.text;
+          await args.persist(out, { agentReviewed: true });
+          return { send: true, agentReviewed: true };
+        }
+      }
+    }
+  });
+
+  remote.mirrorPendingChatNotices([
+    {
+      id: "msg_explicit_1",
+      text: "Pick one below.",
+      at: new Date().toISOString(),
+      kind: "agent_question_card",
+      proactive: true,
+      decisionCards: [
+        {
+          id: "dc_explicit",
+          title: "Choose",
+          kind: "choice",
+          options: [
+            { label: "1. Option A", reply: "1", style: "primary" },
+            { label: "2. Option B", reply: "2", style: "secondary" }
+          ]
+        }
+      ],
+      metadata: { kind: "agent_question_card", threadKey: "paseo:srv.1" }
+    },
+    {
+      id: "msg_synth_2",
+      text: "SYNTH raw text",
+      at: new Date().toISOString(),
+      kind: "agent_question_card",
+      proactive: true,
+      metadata: { kind: "agent_question_card", threadKey: "paseo:srv.2" }
+    }
+  ]);
+
+  await new Promise((r) => setTimeout(r, 40));
+  assert.equal(hubMsgs.length, 2);
+  assert.equal(hubMsgs[0].metadata.decisionCards?.length, 1);
+  assert.equal(hubMsgs[0].metadata.decisionCards[0].id, "dc_explicit");
+  assert.equal(hubMsgs[1].metadata.decisionCards?.length, 2);
+  assert.equal(hubMsgs[1].metadata.decisionCards[0].title, "Q1: Which env?");
+  assert.equal(hubMsgs[1].metadata.decisionCards[1].title, "Q2: Prepare PR?");
 });

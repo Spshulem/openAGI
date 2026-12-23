@@ -175,6 +175,8 @@ import {
   sharedQueueRoute,
   sharedThreadHistory,
   appendSharedThreadMessages,
+  normalizeDecisionCards,
+  synthesizeDecisionCardsFromProactiveText,
   sharedConversations,
   createSharedConversation
 } from "./shared-conversations.js";
@@ -3279,11 +3281,19 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
                 decisionKinds: Array.isArray(item?.proactiveMeta?.decisionKinds) ? item.proactiveMeta.decisionKinds : [],
                 alreadyAgentReviewed: item?.proactiveMeta?.agentReviewed === true,
                 persist: async (finalText, { agentReviewed }) => {
+                  const explicitCards = normalizeDecisionCards(item?.decisionCards);
+                  const finalCards = explicitCards.length
+                    ? explicitCards
+                    : synthesizeDecisionCardsFromProactiveText(finalText, {
+                        messageId: item?.id ?? null,
+                        targetThreadKey: item?.proactiveMeta?.threadKey ?? null
+                      });
                   const resPart = appendSharedThreadMessages(store, "supervisor", {
                     conversationId,
                     messages: [{
                       ...item,
                       text: finalText,
+                      ...(finalCards.length ? { decisionCards: finalCards } : {}),
                       proactive: true,
                       proactiveMeta: {
                         ...(item?.proactiveMeta && typeof item.proactiveMeta === "object" ? item.proactiveMeta : {}),

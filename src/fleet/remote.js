@@ -22,7 +22,7 @@ import { INLINE_TEXT_MAX, MAX_HANDOFF_FILES, filesFingerprint, isLongTextRef, lo
 import { ageFreshness, markCardEvidence, prEvidence } from './freshness.js';
 import { foldTerminalOutcome, mergeCardBlocked, terminalEntry } from './terminal-prs.js';
 import { scheduledPortfolioCadence } from './brief.js';
-import { appendSharedThreadMessages } from '../shared-conversations.js';
+import { appendSharedThreadMessages, normalizeDecisionCards, synthesizeDecisionCardsFromProactiveText } from '../shared-conversations.js';
 
 // How an answer's actor crosses the link to the fleet computer. The owner's
 // goes as the initiator its route already takes from a main. A chat turn's
@@ -2778,12 +2778,22 @@ export class RemoteFleetSupervisor {
         const rawContext = typeof notice.metadata?.rawContext === 'string' && notice.metadata.rawContext.trim()
           ? notice.metadata.rawContext.trim().slice(0, 2400)
           : null;
+        const explicitCards = normalizeDecisionCards(notice.decisionCards ?? notice.metadata?.decisionCards);
         const persistFn = (finalText, reviewedFlag) => {
+          const finalCards = explicitCards.length
+            ? explicitCards
+            : (basePayload.proactive
+                ? synthesizeDecisionCardsFromProactiveText(finalText, {
+                    messageId: notice.id,
+                    targetThreadKey: notice.threadKey ?? notice.metadata?.threadKey ?? null
+                  })
+                : []);
           const appendedRes = appendSharedThreadMessages(sessionStore, 'supervisor', {
             conversationId: 'main',
             messages: [{
               ...basePayload,
               text: finalText,
+              ...(finalCards.length ? { decisionCards: finalCards } : {}),
               proactiveMeta: { ...basePayload.proactiveMeta, ...(reviewedFlag ? { agentReviewed: true } : {}) }
             }]
           });
