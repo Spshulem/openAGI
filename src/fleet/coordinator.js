@@ -1469,8 +1469,9 @@ export function resolveSmartModelForTask({
   const filteredAvailable = (Array.isArray(availableModels) ? availableModels : [])
     .map((m) => (typeof m === "string" ? m.trim() : String(m?.id ?? "").trim()))
     .filter((m) => m && !isNonCodingCandidateModel(m));
-  const baseline = filteredAvailable.length && !filteredAvailable.includes(requestedBaseline)
-    ? filteredAvailable[0] : requestedBaseline;
+  const usableAvailable = filteredAvailable.filter((m) => !/^claude[-/]?opus[- ]?5$/i.test(m));
+  const baseline = usableAvailable.length && !usableAvailable.includes(requestedBaseline)
+    ? usableAvailable[0] : requestedBaseline;
 
   const envDisabled = ["0", "false", "off", "no"].includes(String(process.env.OPENAGI_WORD_OF_MODEL ?? "").trim().toLowerCase());
   const wordOfModelEnabled = typeof preferences?.wordOfModelEnabled === "boolean"

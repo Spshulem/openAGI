@@ -215,17 +215,17 @@ export function selectBestPaseoModel(providerEntry, { usageCounts = null, prefer
     && rawModels.some((m) => /(?:opus|sonnet|haiku)-(?:5[-.](?:[5-9]|\d{2})|[6-9])\b/.test(String(m.id).toLowerCase()));
   const hasGen5PlusClaude = provider === "claude"
     && rawModels.some((m) => /(?:opus|sonnet|haiku|fable)-[5-9]\b/.test(String(m.id).toLowerCase()));
-  const deprecatedFiltered = hasGen55PlusClaude
-    ? rawModels.filter((m) => {
-        const id = String(m.id).toLowerCase();
-        if (/(?:opus|sonnet|haiku)-4\b/.test(id)) return false;
-        const m5 = /(?:opus|sonnet|haiku)-5(?:[-.](\d+))?(?:\[|$|-)/.exec(id);
-        if (m5 && (m5[1] === undefined || Number(m5[1]) < 5)) return false;
-        return true;
-      })
-    : (hasGen5PlusClaude
-      ? rawModels.filter((m) => !/(?:opus|sonnet|haiku)-4\b/.test(String(m.id).toLowerCase()))
-      : rawModels);
+  const deprecatedFiltered = rawModels.filter((m) => {
+    const id = String(m.id).toLowerCase();
+    if (/^claude[-/]?opus[- ]?5$/.test(id)) return false;
+    if (hasGen55PlusClaude) {
+      if (/(?:opus|sonnet|haiku)-4\b/.test(id)) return false;
+      const m5 = /(?:opus|sonnet|haiku)-5(?:[-.](\d+))?(?:\[|$|-)/.exec(id);
+      if (m5 && (m5[1] === undefined || Number(m5[1]) < 5)) return false;
+      return true;
+    }
+    return !hasGen5PlusClaude || !/(?:opus|sonnet|haiku)-4\b/.test(id);
+  });
   const excluded = new Set((Array.isArray(excludeModelIds) ? excludeModelIds : [excludeModelIds])
     .map((id) => String(id ?? "").trim().toLowerCase()).filter(Boolean));
   const candidates = deprecatedFiltered.filter((m) => !excluded.has(String(m.id).toLowerCase()));
