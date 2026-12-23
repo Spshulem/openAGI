@@ -1045,6 +1045,8 @@ function matchBlockForPart(part, blocks) {
   }
 
   // 2. Token overlap scoring across substantive words.
+  // Skip pure question blocks (asking "will you X? Or Y?" with no quoted trigger)
+  // so a sub-decision question is never echoed back as its own option's consequence.
   const partWords = partLower
     .replace(/[^a-z0-9#\s]/g, " ")
     .split(/\s+/)
@@ -1053,6 +1055,7 @@ function matchBlockForPart(part, blocks) {
   let best = null;
   let bestScore = 0;
   for (const b of blocks) {
+    if (b.text.includes("?")) continue;
     const bLower = b.text.toLowerCase();
     let score = 0;
     let distinctiveHit = false;

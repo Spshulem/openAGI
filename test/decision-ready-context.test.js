@@ -416,7 +416,7 @@ test("agent-supplied context parses, internal ids strip, and gaps are named rath
   const text = renderDecisionContext(bare);
   // Gaps are named in ctx.missing (and requested from the agent), not
   // printed as boilerplate: only what is known is rendered.
-  assert.equal(text, "4. Decision now: Options: Yes; No (The agent skips that step and stays paused until it hears how else to proceed).");
+  assert.equal(text, "4. Decision now: Options: Yes (Approves the agent's proposal so it proceeds); No (The agent skips that step and stays paused until it hears how else to proceed).");
   assert.doesNotMatch(text, /undefined|null|Not recoverable/);
 });
 
