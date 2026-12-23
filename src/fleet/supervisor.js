@@ -7758,6 +7758,108 @@ Command preview: ${card.command ?? "(not supplied)"}`,
     // handoff; the same attempt (queued, unconfirmed) keeps one identity.
     const attempt = Math.max(0, ...composed.answered.map((itemId) => Number(saved?.[itemId]?.attempts) || 0));
     const handoffKey = `items:${question.id}:${shortHash(composed.text)}:${attempt}`;
+    const answerById = new Map(answers.map((it) => [it.itemId, it.answer.trim()]));
+    const paseoPermId = question.kind === "agent-card" && String(targetKey).startsWith("paseo:")
+      ? (question.meta?.paseoPermissionId
+          ?? (String(question.meta?.cardId ?? "").startsWith("permission-") ? question.meta.cardId : null))
+      : null;
+    if (paseoPermId) {
+      const combinedByItemId = new Map();
+      for (const it of all) {
+        const prev = saved?.[it.itemId];
+        if (prev && ["queued", "delivered"].includes(prev.status) && typeof prev.answer === "string" && prev.answer.trim()) {
+          combinedByItemId.set(it.itemId, prev.answer.trim());
+        }
+      }
+      for (const [itemId, val] of answerById.entries()) {
+        combinedByItemId.set(itemId, val);
+      }
+      const allAnswered = all.length > 0 && all.every((it) => Boolean(combinedByItemId.get(it.itemId)));
+      const itemDefs = all.map(({ state: _state, ...item }) => item);
+      if (!allAnswered) {
+        const partialUpdates = { ...skipUpdates };
+        for (const itemId of composed.answered) {
+          partialUpdates[itemId] = {
+            status: "queued",
+            answer: answerById.get(itemId) ?? null,
+            detail: "Saved — answer the remaining question(s) to send all answers together to Paseo."
+          };
+        }
+        this.store.recordQuestionItemAnswers(question.id, partialUpdates, { defs: itemDefs, total: card?.questionItemsSummary?.totalQuestions ?? null });
+        this.recordOwnerActivity();
+        this.emitFleet("card-items-answered");
+        return {
+          ok: true,
+          kind: "answer_items",
+          status: "queued",
+          detail: `${composed.answered.length} answer${composed.answered.length === 1 ? "" : "s"} saved; answer the remaining question(s) to send all answers to Paseo.`,
+          delivery: { status: "queued", route: "paseo-send", detail: "Waiting for remaining question(s) on this Paseo prompt." },
+          items: this.questionItemStates(question.id, all)
+        };
+      }
+      const numberedReply = all
+        .map((it, idx) => `${idx + 1}: ${String(combinedByItemId.get(it.itemId)).replace(/\r?\n+/g, " ").trim()}`)
+        .join("\n");
+      const targetThread = this.lastThreads?.get?.(targetKey)
+        ?? this.knownThreads?.get?.(targetKey)
+        ?? this.syntheticPaseoThread(targetKey, question);
+      const delivery = await this.executor.deliver({
+        thread: targetThread,
+        message: numberedReply,
+        route: "paseo-send",
+        playbook: "owner-answer",
+        spentMs: 0,
+        deadlineAt,
+        ownerChoice: numberedReply,
+        expectedPermissionId: paseoPermId,
+        actor
+      });
+      if (delivery?.status === "sent") {
+        const doneUpdates = {};
+        for (const it of all) {
+          doneUpdates[it.itemId] = {
+            status: "delivered",
+            answer: combinedByItemId.get(it.itemId),
+            detail: delivery.detail ?? "Answered Paseo question directly"
+          };
+        }
+        this._permissionHoldUntil?.delete(targetKey);
+        if (typeof this.store.queuedOwnerMessages === "function" && typeof this.store.removeQueuedOwnerMessage === "function") {
+          for (const queued of this.store.queuedOwnerMessages()) {
+            if (queued?.questionId === question.id) {
+              this.store.removeQueuedOwnerMessage(queued.id);
+            }
+          }
+        }
+        this.store.recordQuestionItemAnswers(question.id, doneUpdates, { defs: itemDefs, total: card?.questionItemsSummary?.totalQuestions ?? null });
+        this.recordOwnerActivity();
+        this.closeQuestionIfAllItemsDelivered(question.id, numberedReply, actor);
+        this.emitFleet("card-items-answered");
+        return {
+          ok: true,
+          kind: "answer_items",
+          status: "delivered",
+          detail: `${all.length} answer${all.length === 1 ? "" : "s"} delivered to the agent.`,
+          delivery,
+          items: this.questionItemStates(question.id, all)
+        };
+      }
+      const failDetail = delivery?.detail ?? "Could not deliver the answers; they are kept to retry.";
+      const failUpdates = { ...skipUpdates };
+      for (const itemId of composed.answered) {
+        failUpdates[itemId] = { status: "failed", answer: answerById.get(itemId) ?? null, detail: failDetail };
+      }
+      this.store.recordQuestionItemAnswers(question.id, failUpdates, { defs: itemDefs, total: card?.questionItemsSummary?.totalQuestions ?? null });
+      this.emitFleet("card-items-answered");
+      return {
+        ok: false,
+        kind: "answer_items",
+        status: "failed",
+        detail: failDetail,
+        delivery,
+        items: this.questionItemStates(question.id, all)
+      };
+    }
     const approvalId = question.kind === "agent-card" && String(targetKey).startsWith("coding:")
       ? (question.meta?.requestId ?? question.meta?.cardId ?? null)
       : null;
@@ -7791,7 +7893,6 @@ Command preview: ${card.command ?? "(not supplied)"}`,
     const statusDetail = unconfirmed
       ? "Accepted but not confirmed yet; not sent again so it can't arrive twice."
       : pendingBackground ? "Sent; waiting for the agent's turn to start." : (delivery?.detail ?? null);
-    const answerById = new Map(answers.map((it) => [it.itemId, it.answer.trim()]));
     const updates = { ...skipUpdates };
     for (const itemId of composed.answered) {
       // Every queued answer keeps its handoff link (unconfirmed, or held for
@@ -13597,24 +13698,15 @@ Command preview: ${card.command ?? "(not supplied)"}`,
       const body = item.blocker || "Batch checks finished. The requested outcome has not been verified.";
       const next = item.blocker ? item.nextAction : "Verify the result: " + (item.acceptanceCriteria || item.doneCriteria || item.goal);
       const key = "work-blocker:" + item.id + ":" + shortHash(JSON.stringify([item.goal, body, item.acceptanceCriteria]));
-      wanted.add(key);
       const threadKey = item.owner?.threadKey;
-      if (this.ownerDirective(item) || (threadKey && (this.store.mutedUntil(threadKey)
-        || this.goalContracts.get(threadKey)?.ownerStoppedContinuation))) continue;
-      const ownerSession = threadKey
-        ? (this.lastThreads?.get?.(threadKey) ?? this.knownThreads?.get?.(threadKey) ?? null)
-        : null;
-      const sessionLive = Boolean(ownerSession && (
-        ownerSession.agentStatus === "running"
-        || ownerSession.state === "running"
-        || ownerSession.live?.status === "running"
-        || ownerSession.live?.status === "busy"
-      ));
       const existingSessionDecision = threadKey && questions.some(q => q.status === "open"
         && q.kind !== "work-blocker"
         && q.threadKey === threadKey
         && needsOwnerDecision(q));
-      if (sessionLive && existingSessionDecision) continue;
+      if (existingSessionDecision) continue;
+      wanted.add(key);
+      if (this.ownerDirective(item) || (threadKey && (this.store.mutedUntil(threadKey)
+        || this.goalContracts.get(threadKey)?.ownerStoppedContinuation))) continue;
       if (questions.some(q => q.dedupeKey === key && q.status === "snoozed")) continue;
       if (item.dismissedBlocker === key || questions.some(q => q.dedupeKey === key && ["dismissed", "answered"].includes(q.status))) continue;
       const decisionText = next || "Identify the next owner.";

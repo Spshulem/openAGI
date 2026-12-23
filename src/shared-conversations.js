@@ -207,7 +207,70 @@ export function formatProactiveStructure(textBody) {
  */
 export function synthesizeDecisionCardsFromProactiveText(textBody, { messageId = null, targetThreadKey = null } = {}) {
   const raw = formatProactiveStructure(textBody);
-  if (!raw || !/\bhow\s+to\s+answer\s*:/i.test(raw)) return [];
+  if (!raw) return [];
+
+  // 0) Multi-question blocks with bulleted/indented sub-options (e.g.
+  //    "1. **Which replacement should I use?**\n- 1) Staging (recommended)\n- 2) ...").
+  const lines = raw.split("\n");
+  const blocks = [];
+  let current = null;
+  for (const line of lines) {
+    const qMatch = /^\s*(?:\d+[.)]\s*\*\*([^*\n]{3,160}?)\*\*|\*\*Question\s+\d+:\*\*\s*([^\n]{3,160}?))(?:\s|$)/i.exec(line);
+    if (qMatch) {
+      if (current) blocks.push(current);
+      const qTitle = (qMatch[1] ?? qMatch[2] ?? "").replace(/\*{1,2}/g, "").trim();
+      current = qTitle ? { title: qTitle, options: [] } : null;
+      continue;
+    }
+    if (!current) continue;
+    if (/^\s*\*\*(?:how\s+to\s+answer|next|decision|note)\s*:/i.test(line) || /^\s*(?:reply\s+with|pick\s+an\s+option)/i.test(line)) {
+      blocks.push(current);
+      current = null;
+      continue;
+    }
+    const optMatch = /^\s*(?:[-*•]\s*)?\d+[.)]\s+(.+?)\s*$/.exec(line);
+    if (optMatch) {
+      const optText = optMatch[1].replace(/\*{1,2}/g, "").replace(/\s+/g, " ").trim();
+      if (optText) current.options.push(optText);
+    }
+  }
+  if (current) blocks.push(current);
+  const validBlocks = blocks.filter((b) => b.options.length >= 2).slice(0, 4);
+  if (
+    validBlocks.length >= 2
+    || (validBlocks.length === 1 && /\b(?:how\s+to\s+answer\s*:|reply\s+with\s+your\s+choice|pick\s+an\s+option)\b/i.test(raw))
+  ) {
+    const multiCards = validBlocks.map((block, idx) => {
+      const recIdx = block.options.findIndex((o) => /\brecommended\b/i.test(o));
+      const primaryIdx = recIdx >= 0 ? recIdx : 0;
+      const options = block.options.slice(0, 5).map((opt, oi) => {
+        let cleanLabel = opt;
+        if (cleanLabel.length > 56) {
+          const parenIdx = cleanLabel.indexOf(" (");
+          if (parenIdx >= 8) cleanLabel = cleanLabel.slice(0, parenIdx).trim();
+        }
+        return {
+          label: clampCardText(`${oi + 1}. ${cleanLabel}`, 60),
+          reply: validBlocks.length > 1 ? `Question ${idx + 1}: ${oi + 1}` : String(oi + 1),
+          style: oi === primaryIdx ? "primary" : "secondary"
+        };
+      });
+      const title = validBlocks.length > 1
+        ? `Q${idx + 1}: ${clampCardText(block.title, 95)}`
+        : clampCardText(block.title, 120);
+      return {
+        id: `syn-${shortCardHash(`${messageId ?? ""}:q${idx}:${block.title}`)}`,
+        title,
+        kind: "choice",
+        ...(targetThreadKey ? { targetThreadKey } : {}),
+        options
+      };
+    });
+    const normalizedMulti = normalizeDecisionCards(multiCards);
+    if (normalizedMulti.length > 0) return normalizedMulti;
+  }
+
+  if (!/\bhow\s+to\s+answer\s*:/i.test(raw)) return [];
   const boldHead = /^\s*\*\*([^*\n]{3,120}?)\*\*/.exec(raw);
   const lineHead = /^\s*\*{0,2}([^\n*]{3,120}?)\*{0,2}(?:\n|$)/.exec(raw);
   const title = clampCardText((boldHead?.[1] ?? lineHead?.[1] ?? "Choose an option").trim(), 120);
