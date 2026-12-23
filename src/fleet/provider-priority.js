@@ -40,18 +40,60 @@ export function defaultPriorityModels() {
   return Object.fromEntries(DEFAULT_PROVIDER_PRIORITY.map((entry) => [entry.provider, entry.model]));
 }
 
+function parseSemverPair(modelId) {
+  const s = String(modelId ?? "").toLowerCase();
+  const m = /(?:opus|sonnet|haiku|fable|gpt|gemini)-(\d+)(?:[.-](\d+))?/.exec(s);
+  if (!m) return null;
+  return [Number(m[1]) || 0, Number(m[2]) || 0];
+}
+
+function isStrictlyNewerVersion(candidateId, currentId) {
+  const cand = parseSemverPair(candidateId);
+  const cur = parseSemverPair(currentId);
+  if (!cand) return false;
+  if (!cur) return true;
+  if (cand[0] !== cur[0]) return cand[0] > cur[0];
+  return cand[1] > cur[1];
+}
+
 // Only migrate saved defaults. A model on a specific session is a pin.
-export function migrateClaudeDefault(model) {
-  return /^(?:anthropic\/|claude\/)?(?:claude[- ]?)?opus[- ]?5[.-]5$/i.test(model)
-    ? "claude-opus-5-6"
-    : model;
+export function migrateClaudeDefault(model, latestModel = "claude-opus-5-6") {
+  const raw = String(model ?? "").trim();
+  if (!raw) return latestModel;
+  const staleClaude = /^(?:anthropic\/|claude\/)?(?:claude[- ]?)?(?:opus[- ]?(?:4(?:[.-]\d+)?|5(?:[.-][0-5])?)|sonnet[- ]?4(?:[.-]\d+)?|opus)(?:\[1m\])?$/i;
+  return staleClaude.test(raw) ? latestModel : raw;
+}
+
+export function migrateCodexDefault(model, latestModel = "gpt-6.3-astra") {
+  const raw = String(model ?? "").trim();
+  if (!raw) return latestModel;
+  const staleCodex = /^(?:openai\/|codex\/)?gpt-(?:5(?:[.-]\d+)?(?:[-.](?:sol|astra|terra|mini|nano|luna))?|6(?:-?(?:sol|astra|terra))?|6\.1(?:[-.](?:sol|astra|terra))?)$/i;
+  return staleCodex.test(raw) ? latestModel : raw;
 }
 
 function cleanModel(provider, value, fallback) {
   const model = typeof value === "string" ? value.trim().slice(0, MODEL_MAX_CHARS) : "";
-  // Deprecated Claude 4.7 is never kept as a configured model.
+  // Deprecated Claude 4.x / 5.0-5.5 defaults and stale Codex defaults are auto-upgraded.
   if (!model || (provider === "claude" && /4[-.]7/.test(model))) return fallback;
-  return provider === "claude" ? migrateClaudeDefault(model) : model;
+  if (provider === "claude") return migrateClaudeDefault(model);
+  if (provider === "codex") return migrateCodexDefault(model);
+  return model;
+}
+
+// Upgrade each priority bucket's model to the newest flagship advertised by
+// the live load-balancer / API catalog, preserving the owner's bucket order.
+export function resolvePriorityWithLiveCatalog(preferences = null, liveCatalogModels = null) {
+  const entries = priorityEntries(preferences);
+  if (!liveCatalogModels || typeof liveCatalogModels !== "object") return entries;
+  return entries.map((entry) => {
+    const live = typeof liveCatalogModels[entry.provider] === "string"
+      ? liveCatalogModels[entry.provider].trim()
+      : "";
+    if (live && isStrictlyNewerVersion(live, entry.model)) {
+      return { ...entry, model: live };
+    }
+    return entry;
+  });
 }
 
 // Validates an ordered list of {provider, model} (strings such as "codex" or

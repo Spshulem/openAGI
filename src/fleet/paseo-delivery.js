@@ -146,7 +146,7 @@ export function parseModelVersionScore(modelId, provider = "") {
   const prov = String(provider ?? "").toLowerCase();
   let major = 0;
   let minor = 0;
-  const claudeVer = /(?:opus|sonnet|haiku|fable)-(\d+)(?:-(\d+))?/.exec(raw);
+  const claudeVer = /(?:opus|sonnet|haiku|fable)-(\d+)(?:[.-](\d+))?/.exec(raw);
   const gptVer = /gpt-(\d+)(?:[.-](\d+))?/.exec(raw);
   const geminiVer = /gemini-(\d+)(?:[.-](\d+))?/.exec(raw);
   const match = claudeVer || gptVer || geminiVer;
@@ -156,21 +156,23 @@ export function parseModelVersionScore(modelId, provider = "") {
   }
   let tier = 50;
   if (prov === "claude" || /claude|opus|sonnet|haiku|fable/.test(raw)) {
-    if (raw.includes("opus")) tier = 90;
+    if (raw.includes("opus")) tier = 95;
     else if (raw.includes("fable")) tier = 80;
-    else if (raw.includes("sonnet")) tier = 65;
+    else if (raw.includes("sonnet")) tier = 70;
     else if (raw.includes("haiku")) tier = 30;
   } else if (prov === "codex" || raw.includes("gpt")) {
-    if (raw.includes("sol")) tier = 90;
-    else if (raw.includes("astra")) tier = 85;
+    if (raw.includes("astra")) tier = 95;
+    else if (raw.includes("sol")) tier = 90;
+    else if (raw.includes("terra")) tier = 70;
     else if (raw.includes("mini") || raw.includes("nano") || raw.includes("luna")) tier = 25;
-    else tier = 70;
+    else tier = 60;
   } else if (prov === "antigravity" || raw.includes("gemini")) {
-    if (raw.includes("carbon-high") || raw.includes("pro")) tier = 90;
+    if (raw.includes("neon")) tier = 95;
+    else if (raw.includes("carbon-high") || raw.includes("pro")) tier = 90;
     else if (raw.includes("argon-high")) tier = 80;
     else if (raw.includes("medium")) tier = 65;
   }
-  return major * 1000 + minor * 20 + tier;
+  return major * 100_000 + minor * 1_000 + tier * 10;
 }
 
 export async function readHostModelUsageCounts(api) {
@@ -200,30 +202,53 @@ export async function readHostModelUsageCounts(api) {
   return counts;
 }
 
-export function selectBestPaseoModel(providerEntry, { usageCounts = null, preferredModelId = null, excludeModelIds = [] } = {}) {
+export function selectBestPaseoModel(providerEntry, { usageCounts = null, preferredModelId = null, excludeModelIds = [], allowOlderPreferred = false } = {}) {
   const rawModels = Array.isArray(providerEntry?.models)
     ? providerEntry.models.filter((m) => m?.id && m?.isSelectable !== false)
     : [];
   if (!rawModels.length) return null;
   const provider = String(providerEntry?.provider ?? "").toLowerCase();
 
-  // Hard guard: never auto-select deprecated 4.x Claude models (e.g. Opus 4.7)
-  // when 5.x+ models exist in the catalog, even if an older CLI marks 4.7 isDefault.
+  // Hard guard: never auto-select deprecated 4.x or 5.0 Claude models (e.g. Opus 4.7, Opus 5.0)
+  // when 5.5+ models exist in the catalog, even if an older CLI marks one isDefault.
+  const hasGen55PlusClaude = provider === "claude"
+    && rawModels.some((m) => /(?:opus|sonnet|haiku)-(?:5[-.](?:[5-9]|\d{2})|[6-9])\b/.test(String(m.id).toLowerCase()));
   const hasGen5PlusClaude = provider === "claude"
     && rawModels.some((m) => /(?:opus|sonnet|haiku|fable)-[5-9]\b/.test(String(m.id).toLowerCase()));
-  const deprecatedFiltered = hasGen5PlusClaude
-    ? rawModels.filter((m) => !/(?:opus|sonnet|haiku)-4\b/.test(String(m.id).toLowerCase()))
-    : rawModels;
+  const deprecatedFiltered = hasGen55PlusClaude
+    ? rawModels.filter((m) => {
+        const id = String(m.id).toLowerCase();
+        if (/(?:opus|sonnet|haiku)-4\b/.test(id)) return false;
+        const m5 = /(?:opus|sonnet|haiku)-5(?:[-.](\d+))?(?:\[|$|-)/.exec(id);
+        if (m5 && (m5[1] === undefined || Number(m5[1]) < 5)) return false;
+        return true;
+      })
+    : (hasGen5PlusClaude
+      ? rawModels.filter((m) => !/(?:opus|sonnet|haiku)-4\b/.test(String(m.id).toLowerCase()))
+      : rawModels);
   const excluded = new Set((Array.isArray(excludeModelIds) ? excludeModelIds : [excludeModelIds])
     .map((id) => String(id ?? "").trim().toLowerCase()).filter(Boolean));
   const candidates = deprecatedFiltered.filter((m) => !excluded.has(String(m.id).toLowerCase()));
+  if (!candidates.length) return null;
 
   const pref = typeof preferredModelId === "string" ? preferredModelId.trim().toLowerCase() : "";
   if (pref) {
     const exact = candidates.find(
       (m) => String(m.id).toLowerCase() === pref || String(m.label ?? "").toLowerCase() === pref
     );
-    if (exact) return exact;
+    if (exact) {
+      if (allowOlderPreferred) return exact;
+      // If the live catalog advertises a strictly newer semantic version of the
+      // same tier or stronger flagship, automatically upgrade instead of staying pinned.
+      const exactScore = parseModelVersionScore(exact.id, provider);
+      const exactMajorMinor = Math.floor(exactScore / 1000);
+      const newerBetter = candidates.filter((m) => {
+        const sc = parseModelVersionScore(m.id, provider);
+        const mm = Math.floor(sc / 1000);
+        return mm > exactMajorMinor && (sc % 1000) >= (exactScore % 1000);
+      }).sort((a, b) => parseModelVersionScore(b.id, provider) - parseModelVersionScore(a.id, provider));
+      return newerBetter[0] ?? exact;
+    }
   }
 
   let best = candidates[0];
@@ -235,9 +260,9 @@ export function selectBestPaseoModel(providerEntry, { usageCounts = null, prefer
     const uses = usageCounts instanceof Map
       ? (usageCounts.get(`${provider}/${id}`) ?? usageCounts.get(id) ?? 0)
       : 0;
-    // Usage frequency boosts models the owner actively uses (e.g. 73 sessions on opus-5-5),
-    // combined with semantic version & tier so newer flagships always beat stale models.
-    const usageBonus = uses > 0 ? Math.round(Math.log2(1 + uses) * 180) : 0;
+    // Usage is a tiny tie-breaker only (max +5), so historical session counts
+    // can never hold selection back from a newer major/minor flagship release.
+    const usageBonus = uses > 0 ? Math.min(5, Math.round(Math.log2(1 + uses))) : 0;
     const catalogOrderBonus = Math.max(0, 20 - idx);
     const total = verScore + usageBonus + catalogOrderBonus;
     if (total > bestScore) {

@@ -97,7 +97,7 @@ import { cleanTranscriptMessageText, getTransferredPaseoRefs, isPaseoThreadTrans
 import { syncChatFromLocalTranscript } from "../coding/importers/index.js";
 import { buildRedactedHandoffBrief } from "../coding/failover.js";
 import { verifyCodexCliStatus } from "../cli-subscription-providers.js";
-import { extractMentionedModelId, getModelDegradationPenalty, inferProviderFamilyFromModel, isModelUnavailableError, isProviderFailoverErrorReason, isRateLimitOrCooldownError, pickHealthyProviderAndModel, probeProxyAvailableProviders, recordModelTransientFailure } from "./proxy-health.js";
+import { extractMentionedModelId, getModelDegradationPenalty, inferProviderFamilyFromModel, isModelUnavailableError, isProviderFailoverErrorReason, isRateLimitOrCooldownError, latestProxyModelsByProvider, pickHealthyProviderAndModel, probeProxyAvailableProviders, recordModelTransientFailure } from "./proxy-health.js";
 import { readExhaustedLoadBalancerProviders } from "./lb-status.js";
 import { autoResumeOwnsPaseoFailover, priorityModelFor } from "./provider-priority.js";
 import { WORD_OF_MODEL_CACHE_TTL_MS, refreshWordOfModelCache } from "./word-of-model.js";
@@ -5995,6 +5995,7 @@ Command preview: ${card.command ?? "(not supplied)"}`,
       env: this.deps?.env ?? process.env,
       fetchImpl: this.deps?.fetchImpl ?? globalThis.fetch
     });
+    if (proxyHealth?.checked) this.lastProxyHealth = proxyHealth;
 
     if (keyStr.startsWith("coding:")) {
       const codingStore = this.deps?.codingStore ?? this.codingStore ?? this.runtime?.codingStore ?? this.runtime?.getCodingStore?.() ?? null;
@@ -12245,6 +12246,10 @@ Command preview: ${card.command ?? "(not supplied)"}`,
     return batchActCards(this, options);
   }
 
+  latestLiveCatalogModels() {
+    return latestProxyModelsByProvider(this.lastProxyHealth ?? null);
+  }
+
   async getHierarchy(options = {}) {
     return buildFleetHierarchy(this, { ...options, factory: options.factory ?? this.deps.paseoFactory });
   }
@@ -17957,6 +17962,7 @@ Command preview: ${card.command ?? "(not supplied)"}`,
           env: this.deps?.env ?? process.env,
           fetchImpl: this.deps?.fetchImpl ?? globalThis.fetch
         });
+        if (cachedProxyHealth?.checked) this.lastProxyHealth = cachedProxyHealth;
         return cachedProxyHealth;
       };
       this._recordedFailureSigs ??= new Set();
