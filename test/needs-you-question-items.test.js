@@ -10,7 +10,7 @@ import path from "node:path";
 import test from "node:test";
 import { buildSupervisorCard } from "../src/fleet/cards.js";
 import { resolveFleetConfig } from "../src/fleet/contracts.js";
-import { composeItemsReply, extractQuestionItems, GROUP_OPTION_RE } from "../src/fleet/decision-items.js";
+import { composeItemsReply, extractQuestionItems, GROUP_OPTION_RE, enrichQuestionItemsWithPrContext, isBoilerplateLeadIn, ANSWERS_ONLY_NOTE, SCOPED_ANSWERS_NOTE } from "../src/fleet/decision-items.js";
 import { FleetSupervisor } from "../src/fleet/supervisor.js";
 
 const NOW = Date.parse("2026-11-27T18:00:00Z");
@@ -642,4 +642,131 @@ test("buildSupervisorCard backfills Yes/No choices onto legacy savedDefs with em
   }), { now: NOW });
   assert.deepEqual(card.questionItems[0].choices, ["Yes", "No"]);
   assert.deepEqual(card.questionItems[1].choices, ["Yes", "No"]);
+});
+
+test("dangling unchanged-questions boilerplate is stripped from lead-in context and savedDefs", () => {
+  assert.equal(isBoilerplateLeadIn("The other five questions are unchanged:"), true);
+  assert.equal(isBoilerplateLeadIn("Remaining decisions:"), true);
+  assert.equal(isBoilerplateLeadIn("Spencer's four open questions are unchanged."), true);
+  assert.equal(isBoilerplateLeadIn("Strictly Vacations PR #4 and #5 both passed checks."), false);
+
+  const ask = [
+    "**The other five questions are unchanged:**",
+    "1. Merge #12651, #12640, #12641, #12654 and #12658, in that order?",
+    "2. Merge #12666?"
+  ].join("\n");
+  const items = extractQuestionItems(ask);
+  assert.equal(items.length, 2);
+  assert.equal(items[0].context, null);
+  assert.equal(items[1].context, null);
+
+  const prCatalog = new Map([
+    ["buildbetter-app/buildbetter#12651", {
+      ref: "buildbetter-app/buildbetter#12651",
+      number: 12651,
+      title: "fix(inbox): a clipped inbox line never ends on half an emoji",
+      isDraft: true,
+      bodySummary: "## Why\n\n`clipItemText` cuts at `max - 1` UTF-16 units so an emoji at the cut fails Postgres jsonb save."
+    }],
+    ["buildbetter-app/buildbetter#12640", {
+      ref: "buildbetter-app/buildbetter#12640",
+      number: 12640,
+      title: "fix(inbox): cap the BoB digest at five lines, grouped by person",
+      isDraft: true,
+      bodySummary: "## Why\n\nOn Dec 22 the BoB thread posted 42 drafts at once."
+    }],
+    ["buildbetter-app/buildbetter#12641", {
+      ref: "buildbetter-app/buildbetter#12641",
+      number: 12641,
+      title: "feat(mail-sync): record when a mailbox caught up (salesMailboxCaughtUpAt)",
+      isDraft: true,
+      bodySummary: "Based on main (#12623 landed).\n\n## What changes\n\n- When a mailbox becomes current after a real gap, the sync writes salesMailboxCaughtUpAt."
+    }],
+    ["buildbetter-app/buildbetter#12654", {
+      ref: "buildbetter-app/buildbetter#12654",
+      number: 12654,
+      title: "fix(mail-sync): Gmail read deadline and Outlook folder budget",
+      isDraft: true,
+      bodySummary: "Follow-ups to #12623 from its reviews.\n\n## What changes\n\n1. A deadline on every Gmail read prevents hung sync workers."
+    }],
+    ["buildbetter-app/buildbetter#12658", {
+      ref: "buildbetter-app/buildbetter#12658",
+      number: 12658,
+      title: "fix(mail-sync): the monitoring-only delta never passes unread mail at a page bound",
+      isDraft: true,
+      bodySummary: "Stacked on #12641.\n\nPartial reads at page boundaries never falsely mark a mailbox caught up."
+    }],
+    ["buildbetter-app/buildbetter#12666", {
+      ref: "buildbetter-app/buildbetter#12666",
+      number: 12666,
+      title: "feat(bob): record sent draft counts per workspace",
+      isDraft: false,
+      bodySummary: "Tracks draft volume so the cap can roll out safely."
+    }]
+  ]);
+
+  const card = buildSupervisorCard(groupedQuestion({
+    title: "bilbao workspace: approve merges and release?",
+    meta: {
+      questionItemDefs: [
+        { itemId: "q1-five", index: 1, label: null, question: "Merge #12651, #12640, #12641, #12654 and #12658, in that order?", context: "The other five questions are unchanged:", choices: ["Yes", "No"], freeText: true },
+        { itemId: "q2-66", index: 2, label: null, question: "Merge #12666?", context: "The other five questions are unchanged:", choices: ["Yes", "No"], freeText: true }
+      ]
+    }
+  }), { now: NOW, prCatalog });
+
+  const q1Ctx = card.questionItems[0].context;
+  assert.doesNotMatch(q1Ctx, /unchanged:/i);
+  assert.match(q1Ctx, /#12651 \[DRAFT\]:.*half an emoji/i);
+  assert.match(q1Ctx, /#12640 \[DRAFT\]:.*five lines/i);
+  assert.match(q1Ctx, /#12641 \[DRAFT\]:.*salesMailboxCaughtUpAt/i);
+  assert.match(q1Ctx, /#12654 \[DRAFT\]:.*Gmail read deadline/i);
+  assert.match(q1Ctx, /#12658 \[DRAFT\]:.*unread mail/i);
+  assert.match(card.questionItems[1].context, /#12666: Record sent draft counts/);
+
+  // Explicit enrichQuestionItemsWithPrContext caps at 5 bullets with (+N more)
+  const many = enrichQuestionItemsWithPrContext(
+    [{ itemId: "q1", index: 1, question: "Merge #12651, #12640, #12641, #12654, #12658 and #12666?", context: null }],
+    prCatalog
+  );
+  assert.match(many[0].context, /\(\+1 more\)/);
+});
+
+test("composeItemsReply scopes approval notes when owner answers Yes to merge/deploy questions", () => {
+  const items = extractQuestionItems([
+    "1. Merge #12651, #12640, #12641, #12654 and #12658, in that order?",
+    "2. Which font should we use?"
+  ].join("\n"));
+
+  const approvalReply = composeItemsReply(items, { answers: [{ itemId: items[0].itemId, answer: "Yes" }] });
+  assert.match(approvalReply.text, /1\. Merge #12651, #12640, #12641, #12654 and #12658, in that order\? — Yes/);
+  assert.ok(approvalReply.text.includes(SCOPED_ANSWERS_NOTE));
+  assert.doesNotMatch(approvalReply.text, /do not approve any merge, deploy, permission or other action/i);
+
+  const nonActionReply = composeItemsReply(items, { answers: [{ itemId: items[1].itemId, answer: "Inter" }] });
+  assert.ok(nonActionReply.text.includes(ANSWERS_ONLY_NOTE));
+  assert.match(nonActionReply.text, /2\. Inter/);
+});
+
+test("settledAsk does not close an open agent-ask when agent replies that open questions are unchanged", async () => {
+  const { settledAsk } = await import("../src/fleet/supervisor.js");
+  const openAsk = {
+    id: "fq_unchanged",
+    kind: "agent-ask",
+    status: "open",
+    threadKey: "paseo:srv.bilbao",
+    agentAskedAt: "2026-12-23T16:46:57.000Z",
+    createdAt: "2026-12-23T16:46:57.000Z"
+  };
+  const unchangedThread = {
+    lastAgentAt: "2026-12-23T16:51:04.000Z",
+    lastAgentText: "Main has moved on again, but nothing in it affects the frozen app version. Spencer's five open questions are unchanged. Nothing further has been merged."
+  };
+  assert.equal(settledAsk(openAsk, { thread: unchangedThread }), null);
+
+  const movedOnThread = {
+    lastAgentAt: "2026-12-23T16:55:00.000Z",
+    lastAgentText: "All five PRs are merged and verified in staging. Closing this out."
+  };
+  assert.equal(settledAsk(openAsk, { thread: movedOnThread }), "agent moved on: no longer asks");
 });

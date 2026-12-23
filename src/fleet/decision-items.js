@@ -19,8 +19,23 @@ const LABEL_RE = /^\*\*([^*]{2,80}?)\s*:?\s*\*\*\s*:?\s*(.*)$|^([A-Z][^:?.!]{1,6
 const YES_NO_RE = /^(?:should|shall|is|are|do|does|did|can|could|may|will|would|must|has|have)\b/i;
 const IMPERATIVE_YES_NO_RE = /^(?:deploy|merge|publish|ship|release|send|push|delete|remove|drop|create|add|run|start|stop|approve|close|open|update|retry|restart|keep|use|enable|disable|switch|allow|proceed|continue|confirm|submit|apply|install|upgrade|migrate|revert|rollback|post|share|trigger|re-?run|rebuild|archive|unblock|pin|unpin|reset|clear)\b/i;
 const LEAD_IN_BOILERPLATE_RE = /^(?:nothing\s+has\s+merged\s+yet\.?|original\s+questions?(?:,\s*unchanged)?:?|questions?:?|decisions?\s+needed:?|please\s+answer:?|to\s+proceed:?)$/i;
+const UNCHANGED_QUESTIONS_LEAD_IN_RE = /(?:^|\b)(?:the\s+)?(?:other|remaining|following|same|original|open|pending)\s+(?:(?:\w+\s+){0,3})?(?:questions?|items?|decisions?|approvals?)\s+(?:are|remain)(?:\s+still)?\s+(?:unchanged|open|waiting|unanswered)[:.\s]*$/i;
+const PR_TOKEN_RE = /(?:([a-z0-9_.-]+\/[a-z0-9_.-]+))?#(\d{2,6})\b/gi;
+const PR_CONVENTIONAL_PREFIX_RE = /^(?:fix|feat|chore|refactor|docs|test|ci|perf|build|style|revert)(?:\([^)]+\))?!?\s*:\s*/i;
+const PR_BOILERPLATE_SENTENCE_RE = /^(?:based\s+on\s+main\b|stacked\s+on\b|follow[- ]?ups?\s+to\b|each\s+gap\s+is\s+already\s+on\s+main\b|requested\s+by\b|relates\s+to\b|closes\s+#|fixes\s+#)/i;
+const EXPLICIT_ACTION_ASK_RE = /\b(?:merge|deploy|release|publish|ship|upload|push|approve|dismiss|delete|clear|send)\b/i;
+const AFFIRMATIVE_ANSWER_RE = /^(?:yes|y|yeah|yep|yup|ok|okay|sure|approved?|go(?:\s+ahead)?|do\s+it|proceed|confirmed?|merge|deploy|release|ship|send)\b/i;
 const RECOMMEND_RE = /\b(?:recommend(?:s|ed|ation)?|suggests?|prefers?|leans?\s+(?:toward|to))\b/i;
 const UNBLOCKS_RE = /\b(?:unblocks?|blocks?|blocker\s+for|blocking|needed\s+(?:for|before)|required\s+(?:for|before)|so\s+(?:that\s+)?[^.?!]{3,60}\s+can|until\s+(?:this|then)|before\s+[^.?!]{3,60}\s+can)\b/i;
+
+export function isBoilerplateLeadIn(text) {
+  const cleaned = clean(text, 240);
+  if (!cleaned) return true;
+  if (LEAD_IN_BOILERPLATE_RE.test(cleaned)) return true;
+  if (UNCHANGED_QUESTIONS_LEAD_IN_RE.test(cleaned)) return true;
+  if (cleaned.length <= 80 && /:\s*$/.test(cleaned)) return true;
+  return false;
+}
 
 function clean(text, max = 400) {
   const t = String(text ?? "")
@@ -150,14 +165,14 @@ export function extractQuestionItems(text) {
     // Strip trailing boilerplate sentence fragments on a combined line
     // like "Nothing has merged yet. Original questions, unchanged:".
     const nonBoilerplate = sentences(trimmed)
-      .filter((s) => !LEAD_IN_BOILERPLATE_RE.test(s.trim()))
+      .filter((s) => !isBoilerplateLeadIn(s.trim()))
       .join(" ")
       .trim();
-    if (!nonBoilerplate || LEAD_IN_BOILERPLATE_RE.test(nonBoilerplate)) continue;
+    if (!nonBoilerplate || isBoilerplateLeadIn(nonBoilerplate)) continue;
     leadInLines.unshift(nonBoilerplate);
   }
   const rawLeadIn = clean(leadInLines.join(" "), 220);
-  const leadInContext = rawLeadIn.length >= 20 ? rawLeadIn : null;
+  const leadInContext = rawLeadIn.length >= 20 && !isBoilerplateLeadIn(rawLeadIn) ? rawLeadIn : null;
   // More than the walkthrough can show: the list is marked truncated so
   // answering the shown questions never closes the ask.
   const truncated = list.length > MAX_QUESTION_ITEMS;
@@ -296,7 +311,154 @@ export function ownerAnswerText(value, max = 1200) {
   return t.length > max ? t.slice(0, max) : t;
 }
 
+function stripMarkdownInline(text) {
+  return String(text ?? "")
+    .replace(/\[([^\]]+)\]\([^)]+\)/g, "$1")
+    .replace(/\*\*([^*]+)\*\*/g, "$1")
+    .replace(/`([^`]+)`/g, "$1")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+function cleanPrTitleForContext(rawTitle) {
+  const stripped = stripMarkdownInline(rawTitle).replace(PR_CONVENTIONAL_PREFIX_RE, "").trim();
+  return clean(stripped ? sentenceCase(stripped) : stripMarkdownInline(rawTitle), 100);
+}
+
+function extractPrWhyForContext(pr, cleanTitle) {
+  const raw = String(pr?.bodySummary ?? pr?.body ?? "").replace(/\r/g, "");
+  if (!raw.trim()) return null;
+  const titleWords = distinctive(cleanTitle);
+  const candidates = [];
+  for (const line of raw.split("\n")) {
+    const trimmed = line.trim();
+    if (!trimmed || /^#{1,6}\s+/.test(trimmed)) continue;
+    const withoutBullet = trimmed.replace(/^(?:[-*•]\s+|\d{1,2}[.)]\s+)/, "");
+    const plain = stripMarkdownInline(withoutBullet);
+    if (!plain) continue;
+    for (const s of sentences(plain)) {
+      const st = s.trim();
+      if (st.length < 20) continue;
+      if (PR_BOILERPLATE_SENTENCE_RE.test(st)) continue;
+      const stWords = distinctive(st);
+      if (titleWords.size > 0 && stWords.size > 0) {
+        const overlap = [...stWords].filter((w) => titleWords.has(w)).length;
+        if (overlap / Math.max(stWords.size, 1) >= 0.85) continue;
+      }
+      candidates.push(st);
+    }
+  }
+  const best = candidates[0] ?? null;
+  return best ? clean(best, 120) : null;
+}
+
+function buildPrCatalogIndex(prCatalog) {
+  const byRef = new Map();
+  const byNumber = new Map();
+  if (!prCatalog) return { byRef, byNumber };
+  const entries = prCatalog instanceof Map
+    ? [...prCatalog.entries()]
+    : Array.isArray(prCatalog)
+      ? prCatalog.map((v) => [v?.ref ?? null, v])
+      : (typeof prCatalog === "object" ? Object.entries(prCatalog) : []);
+  const seenInNumber = new Map();
+  for (const [key, pr] of entries) {
+    if (!pr || typeof pr !== "object") continue;
+    const refRaw = typeof pr.ref === "string" && pr.ref.includes("#")
+      ? pr.ref
+      : (typeof key === "string" && key.includes("#") ? key : null);
+    const refLower = refRaw ? refRaw.trim().toLowerCase() : null;
+    if (refLower && !byRef.has(refLower)) byRef.set(refLower, pr);
+    const numMatch = refRaw ? /#(\d+)$/.exec(refRaw) : null;
+    const num = Number.isFinite(Number(pr.number)) ? String(Number(pr.number)) : (numMatch ? numMatch[1] : null);
+    if (!num) continue;
+    if (!byNumber.has(num)) {
+      byNumber.set(num, []);
+      seenInNumber.set(num, new Set());
+    }
+    const dedupeKey = refLower ?? `${num}:${String(pr.title ?? "").toLowerCase()}`;
+    if (!seenInNumber.get(num).has(dedupeKey)) {
+      seenInNumber.get(num).add(dedupeKey);
+      byNumber.get(num).push(pr);
+    }
+  }
+  return { byRef, byNumber };
+}
+
+function clampLinesPreservingBullets(text, max) {
+  if (text.length <= max) return text;
+  const out = [];
+  let len = 0;
+  for (const line of text.split("\n")) {
+    const nextLen = len + (out.length ? 1 : 0) + line.length;
+    if (nextLen > max) {
+      if (!out.length) return clean(line, max);
+      break;
+    }
+    out.push(line);
+    len = nextLen;
+  }
+  return out.join("\n");
+}
+
+// Enrich question items that reference bare PR numbers (#12651, #12640, ...)
+// with plain-English PR titles, [DRAFT] flags, and 1-sentence Why summaries.
+export function enrichQuestionItemsWithPrContext(items, prCatalog, { defaultRepo = null } = {}) {
+  if (!Array.isArray(items) || !items.length) return Array.isArray(items) ? items : [];
+  const { byRef, byNumber } = buildPrCatalogIndex(prCatalog);
+  const defaultRepoLower = typeof defaultRepo === "string" && defaultRepo.trim() ? defaultRepo.trim().toLowerCase() : null;
+  return items.map((item) => {
+    const baseContext = item?.context && !isBoilerplateLeadIn(item.context) ? item.context : null;
+    const scanText = [item?.label, item?.question].filter(Boolean).join(" ");
+    const seenNums = new Set();
+    const resolved = [];
+    PR_TOKEN_RE.lastIndex = 0;
+    let m;
+    while ((m = PR_TOKEN_RE.exec(scanText)) !== null) {
+      const explicitRepo = m[1] ? m[1].toLowerCase() : null;
+      const num = m[2];
+      const key = explicitRepo ? `${explicitRepo}#${num}` : num;
+      if (seenNums.has(key)) continue;
+      seenNums.add(key);
+      let pr = null;
+      if (explicitRepo) {
+        pr = byRef.get(`${explicitRepo}#${num}`) ?? null;
+      } else {
+        if (defaultRepoLower) pr = byRef.get(`${defaultRepoLower}#${num}`) ?? null;
+        if (!pr) {
+          const matches = byNumber.get(num) ?? [];
+          if (matches.length === 1) pr = matches[0];
+        }
+      }
+      if (pr && (pr.title || pr.bodySummary || pr.body)) resolved.push({ num, pr });
+    }
+    if (!resolved.length) {
+      return baseContext === item?.context ? item : { ...item, context: baseContext };
+    }
+    const maxBullets = 5;
+    const shown = resolved.slice(0, maxBullets);
+    const bullets = shown.map(({ num, pr }) => {
+      const isDraft = pr.isDraft === true || pr.draft === true;
+      const title = cleanPrTitleForContext(pr.title || `PR #${num}`);
+      const why = extractPrWhyForContext(pr, title);
+      return clean(`#${num}${isDraft ? " [DRAFT]" : ""}: ${title}${why ? ` — ${why}` : ""}`, 170);
+    });
+    if (resolved.length > maxBullets) {
+      bullets.push(`(+${resolved.length - maxBullets} more)`);
+    }
+    const prSummary = clampLinesPreservingBullets(bullets.join("\n"), 850);
+    if (!baseContext) return { ...item, context: prSummary };
+    const firstTitle = cleanPrTitleForContext(shown[0].pr.title || "").toLowerCase().slice(0, 24);
+    if (firstTitle && baseContext.toLowerCase().includes(firstTitle)) {
+      return baseContext === item?.context ? item : { ...item, context: baseContext };
+    }
+    const merged = clampLinesPreservingBullets(`${baseContext}\n${prSummary}`, 950);
+    return { ...item, context: merged };
+  });
+}
+
 export const ANSWERS_ONLY_NOTE = "These are answers to your questions only. They do not approve any merge, deploy, permission or other action; ask for those separately.";
+export const SCOPED_ANSWERS_NOTE = "These answers apply only to the numbered items answered above. Do not take any other merge, deploy, permission or external action not explicitly approved above.";
 
 // One plain-text reply to the agent: each answered question by number and
 // label, skipped ones named as still open. A group or recommended answer is
@@ -305,15 +467,21 @@ export function composeItemsReply(items, { answers = [], skipped = [] } = {}) {
   const byId = new Map(items.map((i) => [i.itemId, i]));
   const lines = [];
   const answered = [];
+  let hasExplicitApproval = false;
   for (const entry of answers) {
     const item = byId.get(entry?.itemId);
     const text = ownerAnswerText(entry?.answer);
     if (!item || !text || GROUP_OPTION_RE.test(text)) continue;
     answered.push(item.itemId);
+    const isExplicitApproval = EXPLICIT_ACTION_ASK_RE.test(String(item.question ?? "")) && AFFIRMATIVE_ANSWER_RE.test(text);
+    if (isExplicitApproval) hasExplicitApproval = true;
     const head = `${item.index ? `${item.index}.` : ""}${item.label ? `${item.index ? " " : ""}${item.label}:` : ""}`;
     // A multi-line answer (code, config) is sent exactly as typed, on its
     // own lines below the question it answers.
-    lines.push(text.includes("\n") ? `${head}\n${text}` : `${head}${head ? " " : ""}${text}`);
+    const lineBody = !text.includes("\n") && isExplicitApproval && item.question
+      ? `${clean(item.question, 160)} — ${text}`
+      : text;
+    lines.push(text.includes("\n") ? `${head}\n${text}` : `${head}${head ? " " : ""}${lineBody}`);
   }
   const skippedItems = skipped.map((id) => byId.get(id)).filter(Boolean).filter((i) => !answered.includes(i.itemId));
   if (!lines.length && !skippedItems.length) return null;
@@ -322,6 +490,6 @@ export function composeItemsReply(items, { answers = [], skipped = [] } = {}) {
   if (skippedItems.length) {
     parts.push("", `Not answered yet (still open, I'll come back to them): ${skippedItems.map((i) => `${i.index}${i.label ? ` ${i.label}` : ""}`).join(", ")}.`);
   }
-  parts.push("", ANSWERS_ONLY_NOTE);
+  parts.push("", hasExplicitApproval ? SCOPED_ANSWERS_NOTE : ANSWERS_ONLY_NOTE);
   return { text: parts.join("\n"), answered, skipped: skippedItems.map((i) => i.itemId) };
 }

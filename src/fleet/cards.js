@@ -10,7 +10,7 @@ import { buildDecisionView, alignActionsWithDecisionView, cleanSuggestedReplies,
 import { extractProjectFromCwd, isJunkProjectName, normalizeProjectAlias } from "./project-normalize.js";
 
 export { isInputSeekingActionLabel, buildInputPromptForAction, buildInputPlaceholderForAction };
-import { inferChoices, questionItemsFor, withItemState, mainDecisionItem, GROUP_OPTION_RE } from "./decision-items.js";
+import { inferChoices, questionItemsFor, withItemState, mainDecisionItem, GROUP_OPTION_RE, enrichQuestionItemsWithPrContext, isBoilerplateLeadIn } from "./decision-items.js";
 import { asksToMergePr } from "./policy.js";
 import { classifyErrorText } from "./errors.js";
 import {
@@ -1869,7 +1869,7 @@ function redactStringsInPlace(value) {
 
 export function buildSupervisorCard(
   question,
-  { rowsByKey = new Map(), threadsByKey = new Map(), prsByKey = new Map(), knownRepos = null, knownPrRefs = null, knownSets = null, actions = [], prefs = normalizePreferences(null), blockingResolver = null, activeGoalResolver = null, organizationProjects = [], projectAliases = null, orgOverride = null, now = Date.now() } = {}
+  { rowsByKey = new Map(), threadsByKey = new Map(), prsByKey = new Map(), prCatalog = null, knownRepos = null, knownPrRefs = null, knownSets = null, actions = [], prefs = normalizePreferences(null), blockingResolver = null, activeGoalResolver = null, organizationProjects = [], projectAliases = null, orgOverride = null, now = Date.now() } = {}
 ) {
   const primaryKey = question.threadKey ?? question.threadKeys?.[0] ?? null;
   let row = primaryKey ? rowsByKey.get(primaryKey) ?? null : null;
@@ -2249,11 +2249,11 @@ export function buildSupervisorCard(
   // re-parse of excerpts that may no longer hold the whole list. Backfill
   // inferred Yes/No choices onto legacy saved defs that stored choices: [].
   const savedDefs = Array.isArray(question.meta?.questionItemDefs) && question.meta.questionItemDefs.length >= 2
-    ? question.meta.questionItemDefs.map((it) => (
-        Array.isArray(it?.choices) && it.choices.length > 0
-          ? it
-          : { ...it, choices: inferChoices(it?.question ?? "") }
-      ))
+    ? question.meta.questionItemDefs.map((it) => {
+        const cleanedCtx = it?.context && !isBoilerplateLeadIn(it.context) ? it.context : null;
+        const choices = Array.isArray(it?.choices) && it.choices.length > 0 ? it.choices : inferChoices(it?.question ?? "");
+        return { ...it, context: cleanedCtx, choices };
+      })
     : null;
   const parsedItems = structuredAgentCardItems && structuredAgentCardItems.length >= 1
     ? structuredAgentCardItems
@@ -2267,7 +2267,8 @@ export function buildSupervisorCard(
   if (hasStructuredCardItems || (itemsEligible && parsedItems.length >= 2)) {
     const main = (hasStructuredCardItems || savedDefs) ? null : mainDecisionItem(decisionContext, parsedItems);
     const totalQuestions = hasStructuredCardItems ? parsedItems.length : (savedDefs ? (question.meta?.questionItemsTotal ?? null) : (parsedItems.truncated ?? null));
-    const { items, summary } = withItemState(main ? [main, ...parsedItems] : parsedItems, question.meta?.itemAnswers ?? {}, { totalQuestions: totalQuestions ? totalQuestions + (main ? 1 : 0) : null });
+    const { items: rawItems, summary } = withItemState(main ? [main, ...parsedItems] : parsedItems, question.meta?.itemAnswers ?? {}, { totalQuestions: totalQuestions ? totalQuestions + (main ? 1 : 0) : null });
+    const items = enrichQuestionItemsWithPrContext(rawItems, prCatalog ?? prsByKey, { defaultRepo: fallbackRepo });
     redactStringsInPlace(items);
     questionItems = { items, summary };
     const isAppOnlyCard = question.answerIn === "agent app" || (question.kind === "agent-card" && question.answerIn !== "here");
@@ -3048,7 +3049,7 @@ export function computeBlockingImpact({
 
 export function buildSupervisorDeck(
   state,
-  { preferences = null, now = Date.now(), threadsByKey = new Map(), prsByKey = new Map(), knownRows = new Map(), knownRepos = null, knownPrRefs = null, blockingResolver = null, projectAliases = null, organizationProjects = null, threadAssignments = null, activeGoalResolver = null, onCardError = null } = {}
+  { preferences = null, now = Date.now(), threadsByKey = new Map(), prsByKey = new Map(), prCatalog = null, knownRows = new Map(), knownRepos = null, knownPrRefs = null, blockingResolver = null, projectAliases = null, organizationProjects = null, threadAssignments = null, activeGoalResolver = null, onCardError = null } = {}
 ) {
   const prefs = normalizePreferences(preferences ?? state?.preferences);
   const snapshot = state?.snapshot ?? null;
@@ -3127,6 +3128,7 @@ export function buildSupervisorDeck(
           rowsByKey,
           threadsByKey,
           prsByKey,
+          prCatalog,
           knownSets: { repos: deckKnownRepos, prRefs: deckKnownPrRefs },
           actions,
           prefs,
