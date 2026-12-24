@@ -17,7 +17,20 @@ import { detectPassiveMetricReport } from "./handoff-watch.js";
 
 const CONTRACTS_FILE = "goal-contracts.json";
 const MAX_CONTRACTS = 300;
+export const STALE_ACTIVE_CONTRACT_AGE_MS = 14 * 24 * 60 * 60 * 1000;
+export const MISSING_THREAD_CONTRACT_AGE_MS = 7 * 24 * 60 * 60 * 1000;
 export const DEFAULT_MAX_GOAL_CONTINUATIONS = 6;
+
+function contractActivityMs(contract) {
+  if (Number.isFinite(contract?.lastOwnerTurnAtMs) && contract.lastOwnerTurnAtMs > 0) {
+    return contract.lastOwnerTurnAtMs;
+  }
+  return Date.parse(contract?.goalUpdatedAt || contract?.createdAt || "") || 0;
+}
+
+function contractStatusPriority(contract) {
+  return contract?.status === "blocked_on_owner" || contract?.status === "awaiting_owner_gate" ? 2 : 1;
+}
 
 export const NO_SEPARATE_DEPLOY_RE = /\b(?:no\s+separate\s+deploy(?:ment)?|without\s+(?:a\s+)?separate\s+deploy(?:ment)?|do\s+not\s+deploy\s+separately|skip\s+(?:separate\s+)?deploy(?:ment)?|merge\s+(?:(?:this|the)\s+pr\s+|(?:[\w.-]+\/[\w.-]+)?#\d+\s+|it\s+)?only\b(?!\s+(?:after|if|when|once))|auto[- ]?deploys?\s+(?:on\s+merge|via\s+vercel))\b/i;
 
@@ -4975,7 +4988,16 @@ export class GoalContractStore {
   _save() {
     if (!this._pruneWouldKeepAsIs()) {
       const entries = Object.entries(this.state.contracts);
-      const activeEntries = entries.filter(([, c]) => c?.status !== "verified_done");
+      let activeEntries = entries.filter(([, c]) => c?.status !== "verified_done");
+      if (activeEntries.length > MAX_CONTRACTS) {
+        activeEntries = activeEntries
+          .sort((a, b) =>
+            (contractStatusPriority(b[1]) - contractStatusPriority(a[1]))
+            || ((contractActivityMs(b[1]) || Date.parse(b[1]?.updatedAt ?? "") || 0) - (contractActivityMs(a[1]) || Date.parse(a[1]?.updatedAt ?? "") || 0))
+            || String(b[1]?.updatedAt ?? "").localeCompare(String(a[1]?.updatedAt ?? ""))
+          )
+          .slice(0, MAX_CONTRACTS);
+      }
       const doneEntries = entries
         .filter(([, c]) => c?.status === "verified_done")
         .sort((a, b) => String(b[1]?.updatedAt ?? "").localeCompare(String(a[1]?.updatedAt ?? "")));
@@ -4989,11 +5011,9 @@ export class GoalContractStore {
     writeJsonAtomic(this.filePath, this.state, 0o600);
   }
 
-  // Past MAX_CONTRACTS, _save keeps every open contract and the newest
-  // verified ones that fit, open ones first, verified newest first. True when
-  // that would leave the contracts exactly as they are (none to drop, already
-  // in that order), so _save skips rebuilding them: a scan saves once per
-  // thread, about a thousand times, and rebuilt an identical object each time.
+  // Past MAX_CONTRACTS, _save keeps up to MAX_CONTRACTS open contracts (owner
+  // gates/blocked ahead of active, newest activity first) and the newest
+  // verified ones that fit, open ones first, verified newest first.
   _pruneWouldKeepAsIs() {
     const contracts = this.state.contracts;
     const keys = Object.keys(contracts);
@@ -5006,6 +5026,7 @@ export class GoalContractStore {
       if (contract?.status !== "verified_done") {
         if (done > 0) return false;
         active += 1;
+        if (active > MAX_CONTRACTS) return false;
         continue;
       }
       const at = String(contract?.updatedAt ?? "");
@@ -5013,7 +5034,32 @@ export class GoalContractStore {
       lastDoneAt = at;
       done += 1;
     }
-    return done <= Math.max(0, MAX_CONTRACTS - active);
+    return active <= MAX_CONTRACTS && done <= Math.max(0, MAX_CONTRACTS - active);
+  }
+
+  pruneStale({
+    liveThreadKeys = null,
+    nowMs = this.now(),
+    maxAgeMs = STALE_ACTIVE_CONTRACT_AGE_MS,
+    missingMaxAgeMs = MISSING_THREAD_CONTRACT_AGE_MS
+  } = {}) {
+    const hasLiveSet = liveThreadKeys instanceof Set;
+    let pruned = 0;
+    for (const [key, contract] of Object.entries(this.state.contracts)) {
+      if (!contract || contract.status !== "active") continue;
+      const isLive = hasLiveSet && liveThreadKeys.has(key);
+      if (isLive) continue;
+      const actMs = contractActivityMs(contract);
+      const prClosed = contract.lastKnownPrState === "MERGED" || contract.lastKnownPrState === "CLOSED";
+      const missingStale = hasLiveSet && !isLive && (prClosed || (actMs > 0 && (nowMs - actMs) > missingMaxAgeMs));
+      const ageStale = actMs > 0 && (nowMs - actMs) > maxAgeMs;
+      if (missingStale || ageStale) {
+        delete this.state.contracts[key];
+        pruned += 1;
+      }
+    }
+    if (pruned > 0) this._save();
+    return pruned;
   }
 
   // Run fn with file writes deferred: every change inside it updates and
@@ -5057,7 +5103,14 @@ export class GoalContractStore {
   }
 
   syncThread(thread, { activeGoal = null, pr = null, indexedSession = null } = {}) {
-    if (!thread?.key || thread.archived || thread.excluded) return null;
+    if (!thread?.key) return null;
+    if (thread.archived || thread.excluded) {
+      if (Object.prototype.hasOwnProperty.call(this.state.contracts, thread.key)) {
+        delete this.state.contracts[thread.key];
+        this._save();
+      }
+      return null;
+    }
     const existing = this.get(thread.key);
     const derived = deriveGoalContract(thread, {
       activeGoal,

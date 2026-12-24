@@ -1289,7 +1289,7 @@ export class FleetStore {
   // An agent's own ask (agent-ask) also carries mergeAsk (it asks to merge,
   // so it holds until answered or merged) and askedBy ("judge" when the
   // judge raised it, which reads the chat only before a nudge).
-  upsertQuestion({ dedupeKey, kind = null, threadKey = null, threadKeys = null, prRef = null, title, body = "", options = [], playbook = null, askContext = null, agentAskedAt = null, originalMessage = null, meta = null, askedHead = null, mergeAsk = false, askedBy = null, card = null, contextSnapshot = null, reviewBrief = null } = {}) {
+  upsertQuestion({ dedupeKey, kind = null, threadKey = null, threadKeys = null, prRef = null, title, body = "", options = [], playbook = null, askContext = null, agentAskedAt = null, originalMessage = null, meta = null, askedHead = null, mergeAsk = false, askedBy = null, card = null, contextSnapshot = null, reviewBrief = null, needsYou = undefined } = {}) {
     if (hasFollowupChoice({ kind, title, body, askContext, contextSnapshot })) mergeAsk = false;
     const now = this.now();
     this._expireQuestions(now);
@@ -1358,7 +1358,8 @@ export class FleetStore {
       // Grouped questions ("5 threads capped") cover several threads.
       threadKeys: Array.isArray(threadKeys) && threadKeys.length ? threadKeys.slice(0, 50) : null,
       ...(questionMeta(meta) ? { meta: questionMeta(meta) } : {}),
-      ...(kind === "agent-ask" ? { mergeAsk: Boolean(mergeAsk), askedBy: askedBy ?? null } : {})
+      ...(kind === "agent-ask" ? { mergeAsk: Boolean(mergeAsk), askedBy: askedBy ?? null } : {}),
+      ...(typeof needsYou === "boolean" ? { needsYou } : {})
     };
     const head = typeof askedHead === "string" && askedHead ? askedHead : null;
     let key = String(dedupeKey ?? "").trim() || `${fields.threadKey ?? "fleet"}:${fields.title}`;

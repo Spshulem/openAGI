@@ -307,6 +307,7 @@ export class HandoffWatchStore {
     this.now = typeof now === "function" ? now : () => Date.now();
     const saved = readJsonFile(this.file, null);
     this.watches = Array.isArray(saved?.watches) ? saved.watches : [];
+    if (this._expireStaleActive(this.now())) this._save();
   }
 
   get(id) {
@@ -339,7 +340,7 @@ export class HandoffWatchStore {
     let changed = false;
     for (const w of this.watches) {
       if (!w || (w.status !== "awaiting_reply" && w.status !== "iterating")) continue;
-      const stamp = Date.parse(w.updatedAt || w.sentAt || w.createdAt || "");
+      const stamp = Date.parse(w.sentAt || w.createdAt || w.updatedAt || "");
       if (Number.isFinite(stamp) && stamp < activeCutoff) {
         w.status = "expired";
         w.closedReason = w.closedReason || "expired after 48h without reply";

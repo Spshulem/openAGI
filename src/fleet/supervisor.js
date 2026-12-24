@@ -13854,6 +13854,17 @@ Command preview: ${card.command ?? "(not supplied)"}`,
         askedThreadKeys.add(thread.key);
       }
     }
+    if (items.length > 0 && typeof this.goalContracts.pruneStale === "function") {
+      const liveThreadKeys = new Set(
+        items
+          .map((entry) => entry?.thread)
+          .filter((t) => t?.key && !t.archived && !t.excluded)
+          .map((t) => t.key)
+      );
+      if (liveThreadKeys.size > 0) {
+        this.goalContracts.pruneStale({ liveThreadKeys, nowMs: started });
+      }
+    }
   }
 
   getActiveWork(options = {}) {
