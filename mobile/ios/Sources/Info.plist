@@ -21,7 +21,7 @@
 	<key>CFBundlePackageType</key>
 	<string>APPL</string>
 	<key>CFBundleShortVersionString</key>
-	<string>1.0</string>
+	<string>$(MARKETING_VERSION)</string>
 	<key>CFBundleURLTypes</key>
 	<array>
 		<dict>
@@ -34,7 +34,9 @@
 		</dict>
 	</array>
 	<key>CFBundleVersion</key>
-	<string>1</string>
+	<string>$(CURRENT_PROJECT_VERSION)</string>
+	<key>ITSAppUsesNonExemptEncryption</key>
+	<false/>
 	<key>NSAppTransportSecurity</key>
 	<dict>
 		<key>NSAllowsLocalNetworking</key>
@@ -50,8 +52,16 @@
 			</dict>
 		</dict>
 	</dict>
+	<key>NSBonjourServices</key>
+	<array>
+		<string>_openagi._tcp</string>
+	</array>
 	<key>NSLocalNetworkUsageDescription</key>
 	<string>OpenAGI finds and connects to your OpenAGI servers on your local network.</string>
+	<key>NSMicrophoneUsageDescription</key>
+	<string>OpenAGI uses your microphone when you tap Dictate to write a message, or start a voice conversation with your Supervisor. Voice audio goes to your paired OpenAGI hub, which uses OpenAI to understand and answer it.</string>
+	<key>NSSpeechRecognitionUsageDescription</key>
+	<string>OpenAGI transcribes your dictated messages on this iPhone. Audio is not sent to your agent or a cloud transcription service.</string>
 	<key>NSSupportsLiveActivities</key>
 	<true/>
 	<key>OpenAGIAppGroup</key>
@@ -65,10 +75,6 @@
 	</array>
 	<key>UILaunchScreen</key>
 	<dict/>
-	<key>NSBonjourServices</key>
-	<array>
-		<string>_openagi._tcp</string>
-	</array>
 	<key>UISupportedInterfaceOrientations</key>
 	<array>
 		<string>UIInterfaceOrientationPortrait</string>
