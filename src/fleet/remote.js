@@ -1330,8 +1330,8 @@ export class RemoteFleetSupervisor {
       limit: fetchLimit,
       ...(peerNodes.length > 0 ? { includeScores: true } : {})
     };
-    const timeoutMs = options?.deep === true ? 18_000 : 10_000;
-    const peerTimeoutMs = options?.deep === true ? 8_000 : 3_500;
+    const timeoutMs = options?.deep === true ? 18_000 : 12_000;
+    const peerTimeoutMs = options?.deep === true ? 12_000 : 6_000;
     const isTimeoutErr = (err) => /timeout|timed out|abort/i.test(String(err?.message ?? err ?? ''));
     const coverage = {
       primaryNodeId: this.nodeId ?? 'primary',

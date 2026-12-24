@@ -857,7 +857,7 @@ export async function readChatTranscript(supervisor, { key, limit = 20, requireL
       const parsed = parsePaseoThreadKey(cleanKey);
       if (!parsed) throw new Error(`Invalid Paseo thread key "${clampText(cleanKey, 120)}".`);
       try {
-        const paseoTimeoutCap = requireLive ? 15_000 : 8_000;
+        const paseoTimeoutCap = requireLive ? 15_000 : 12_000;
         const readCfg = {
           ...supervisor.config,
           paseo: { ...supervisor.config.paseo, timeoutMs: Math.min(supervisor.config.paseo.timeoutMs ?? paseoTimeoutCap, paseoTimeoutCap) }
@@ -931,10 +931,48 @@ export async function readChatTranscript(supervisor, { key, limit = 20, requireL
         if (requireLive) {
           throw new Error(`Could not read live Paseo chat "${clampText(cleanKey, 120)}": ${clampText(err?.message ?? String(err), 160)}`);
         }
-        // Fall back to local/cached transcript if host is temporarily offline.
+        // Fall back to local/cached transcript (or session-index) if host is temporarily offline.
         paseoLiveFallback = true;
         const fallback = supervisor?.lastThreads?.get(cleanKey) ?? supervisor?.knownThreads?.get(cleanKey) ?? null;
-        if (!fallback) throw new Error(`Could not read Paseo chat "${clampText(cleanKey, 120)}": ${clampText(err?.message ?? String(err), 160)}`);
+        if (!fallback) {
+          const indexed = typeof supervisor?.sessionIndex?.getSession === "function"
+            ? await supervisor.sessionIndex.getSession(cleanKey).catch(() => null)
+            : (typeof supervisor?.sessionIndex?.getSessionSync === "function"
+              ? supervisor.sessionIndex.getSessionSync(cleanKey)
+              : null);
+          if (indexed) {
+            const messages = [];
+            if (indexed.description) {
+              messages.push({ role: "assistant", text: clampText(redactSecrets(String(indexed.description)), 1800), at: indexed.lastActivityAt ?? null });
+            }
+            if (indexed.transcriptExcerpt) {
+              messages.push({ role: "assistant", text: clampText(redactSecrets(String(indexed.transcriptExcerpt)), 2400), at: indexed.lastActivityAt ?? null });
+            }
+            return {
+              key: cleanKey,
+              kind: indexed.kind ?? "paseo",
+              title: indexed.title ?? cleanKey,
+              workspace: indexed.workspace ?? null,
+              repo: indexed.repo ?? null,
+              prRefs: Array.isArray(indexed.prRefs) ? indexed.prRefs : [],
+              serverId: parsed.serverId,
+              cwd: null,
+              status: indexed.status ?? "idle",
+              agentStatus: indexed.status ?? "idle",
+              archived: Boolean(indexed.archived),
+              wakeable: !indexed.archived,
+              live: false,
+              fresh: false,
+              fallbackSource: "session-index",
+              transcriptPath: indexed.transcriptPath ?? indexed.meta?.file ?? null,
+              deliverables: Array.isArray(indexed.deliverables) ? indexed.deliverables : [],
+              messageCount: messages.length,
+              messages,
+              openChat: indexed.openChat ?? null
+            };
+          }
+          throw new Error(`Could not read Paseo chat "${clampText(cleanKey, 120)}": ${clampText(err?.message ?? String(err), 160)}`);
+        }
       }
     }
   }
@@ -2983,35 +3021,175 @@ async function resolveNativeTarget(supervisor, codingStore, {
   };
 }
 
-async function buildForkContextHandoff(supervisor, fromThreadKey, { maxTurns = 8, factory = null, codingStore = null } = {}) {
+const CONTEXT_DOC_EXTS = new Set([".md", ".txt", ".csv", ".tsv", ".pdf", ".json", ".yaml", ".yml", ".docx"]);
+const ABS_PATH_RE = /(?:^|[\s"'`(])(\/(?:Users|home|Volumes|opt|srv|var|tmp)\/[^\s"'`),;:<>]+?)(?=[.,;:!?)]?(?:[\s"'`),;:]|$))/g;
+
+function formatBytesHuman(bytes) {
+  const n = Number(bytes) || 0;
+  if (n >= 1024 * 1024) return `${(n / (1024 * 1024)).toFixed(1)} MB`;
+  if (n >= 1024) return `${Math.max(1, Math.round(n / 1024))} KB`;
+  return `${n} B`;
+}
+
+function discoverMentionedKnowledgeDocs(promptText, { extraPaths = [], maxFiles = 12 } = {}) {
+  const homeDir = path.resolve(os.homedir());
+  const candidateDirs = new Set();
+  const explicitFiles = new Set();
+
+  const inspectCandidate = (rawPath) => {
+    const cleaned = String(rawPath ?? "").trim().replace(/[.,;:!?)]+$/, "");
+    if (!cleaned || !cleaned.startsWith("/")) return;
+    let resolved;
+    try { resolved = path.resolve(cleaned); } catch { return; }
+    if (resolved === "/" || resolved === homeDir) return;
+    try {
+      const st = fs.statSync(resolved);
+      if (st.isDirectory()) {
+        // Avoid walking huge generic roots like ~/Downloads or ~/Dev directly.
+        if (resolved === path.join(homeDir, "Downloads") || resolved === path.join(homeDir, "Desktop") || resolved === path.join(homeDir, "Documents")) return;
+        candidateDirs.add(resolved);
+      } else if (st.isFile() && CONTEXT_DOC_EXTS.has(path.extname(resolved).toLowerCase())) {
+        explicitFiles.add(resolved);
+      }
+    } catch { /* path may exist only on a remote host */ }
+  };
+
+  let match;
+  ABS_PATH_RE.lastIndex = 0;
+  const text = String(promptText ?? "");
+  while ((match = ABS_PATH_RE.exec(text)) !== null) {
+    inspectCandidate(match[1]);
+  }
+  for (const extra of Array.isArray(extraPaths) ? extraPaths : []) {
+    inspectCandidate(extra);
+  }
+
+  const found = [];
+  const seen = new Set();
+  for (const fp of explicitFiles) {
+    if (seen.has(fp)) continue;
+    seen.add(fp);
+    try {
+      const st = fs.statSync(fp);
+      found.push({ path: fp, size: st.size, mtimeMs: st.mtimeMs });
+    } catch { /* skip unreadable */ }
+  }
+  for (const dir of candidateDirs) {
+    try {
+      const entries = fs.readdirSync(dir, { withFileTypes: true });
+      const dirFiles = [];
+      for (const entry of entries) {
+        if (!entry.isFile() || entry.name.startsWith(".")) continue;
+        const ext = path.extname(entry.name).toLowerCase();
+        if (!CONTEXT_DOC_EXTS.has(ext)) continue;
+        const fp = path.join(dir, entry.name);
+        if (seen.has(fp)) continue;
+        try {
+          const st = fs.statSync(fp);
+          dirFiles.push({ path: fp, size: st.size, mtimeMs: st.mtimeMs });
+        } catch { /* skip unreadable */ }
+      }
+      dirFiles.sort((a, b) => b.mtimeMs - a.mtimeMs);
+      for (const item of dirFiles) {
+        seen.add(item.path);
+        found.push(item);
+      }
+    } catch { /* skip unreadable dir */ }
+  }
+  found.sort((a, b) => b.mtimeMs - a.mtimeMs);
+  return found.slice(0, maxFiles).map((item) => ({
+    path: item.path,
+    label: `${item.path} (${formatBytesHuman(item.size)})`
+  }));
+}
+
+function readRelevantMemorySnippets(memory, queryText, { limit = 3 } = {}) {
+  const q = String(queryText ?? "").trim();
+  if (!memory || !q) return [];
+  try {
+    let raw = null;
+    if (typeof memory.recall === "function") {
+      raw = memory.recall(q, { limit: limit + 3 });
+    } else if (typeof memory.search === "function") {
+      raw = memory.search(q, { limit: limit + 3 });
+    }
+    const list = Array.isArray(raw) ? raw : (Array.isArray(raw?.items) ? raw.items : (Array.isArray(raw?.hits) ? raw.hits : []));
+    const snippets = [];
+    for (const entry of list) {
+      const item = entry?.item ?? entry;
+      if (!item) continue;
+      if (Array.isArray(item.tags) && item.tags.some((t) => String(t).toLowerCase() === "owner-rule")) continue;
+      const score = Number(entry?.score ?? 1);
+      if (Number.isFinite(score) && score < 0.35) continue;
+      const text = clampText(redactSecrets(String(item.content ?? item.text ?? "").trim()), 260);
+      if (!text) continue;
+      snippets.push(text);
+      if (snippets.length >= limit) break;
+    }
+    return snippets;
+  } catch {
+    return [];
+  }
+}
+
+async function getIndexedSessionRecord(supervisor, key) {
+  if (!key || !supervisor?.sessionIndex) return null;
+  try {
+    if (typeof supervisor.sessionIndex.getSession === "function") {
+      return await supervisor.sessionIndex.getSession(key);
+    }
+    if (typeof supervisor.sessionIndex.getSessionSync === "function") {
+      return supervisor.sessionIndex.getSessionSync(key);
+    }
+  } catch { /* best-effort */ }
+  return null;
+}
+
+async function buildForkContextHandoff(supervisor, fromThreadKey, {
+  maxTurns = 8,
+  factory = null,
+  codingStore = null,
+  prompt = "",
+  cwd = null,
+  isFork = true
+} = {}) {
   const cleanFromKey = typeof fromThreadKey === "string" && fromThreadKey.trim() ? fromThreadKey.trim() : null;
   if (!cleanFromKey) return null;
   const cached = supervisor?.lastThreads?.get?.(cleanFromKey)
     ?? supervisor?.knownThreads?.get?.(cleanFromKey)
     ?? null;
+  const indexedRec = await getIndexedSessionRecord(supervisor, cleanFromKey);
   const chatId = cleanFromKey.startsWith("coding:") ? cleanFromKey.slice("coding:".length).trim() : null;
   const parentChat = chatId && typeof codingStore?.getChat === "function"
     ? codingStore.getChat(chatId)
     : null;
   const parentTitle = clampText(
-    redactSecrets(String(cached?.title || parentChat?.title || cleanFromKey)),
+    redactSecrets(String(cached?.title || indexedRec?.title || parentChat?.title || cleanFromKey)),
     120
   );
-  const parentRepo = threadRepoSlug(cached) ?? parentChat?.repo ?? null;
-  const parentBranch = cached?.branch ?? parentChat?.branch ?? null;
+  const parentRepo = threadRepoSlug(cached) ?? indexedRec?.repo ?? parentChat?.repo ?? null;
+  const parentBranch = cached?.branch ?? indexedRec?.branch ?? parentChat?.branch ?? null;
   const parentPrRefs = Array.isArray(cached?.prRefs) && cached.prRefs.length
     ? cached.prRefs.slice(0, 6)
-    : (cached?.pr?.ref ? [cached.pr.ref] : []);
-  const inheritedProvider = cached?.meta?.provider ?? parentChat?.executionBinding?.provider ?? parentChat?.provider ?? null;
+    : (Array.isArray(indexedRec?.prRefs) && indexedRec.prRefs.length
+      ? indexedRec.prRefs.slice(0, 6)
+      : (cached?.pr?.ref ? [cached.pr.ref] : []));
+  const inheritedProvider = cached?.meta?.provider ?? indexedRec?.provider ?? parentChat?.executionBinding?.provider ?? parentChat?.provider ?? null;
   const inheritedModel = cached?.meta?.model ?? parentChat?.executionBinding?.model ?? parentChat?.model ?? null;
   const inheritedEffort = cached?.meta?.effort ?? cached?.meta?.thinkingOptionId ?? parentChat?.executionBinding?.effort ?? parentChat?.metadata?.thinkingOptionId ?? null;
+  const transcriptPath = indexedRec?.transcriptPath ?? indexedRec?.meta?.file ?? cached?.meta?.file ?? null;
+  const deliverables = Array.isArray(indexedRec?.deliverables) ? indexedRec.deliverables.filter(Boolean).slice(0, 8) : [];
 
   const limit = Math.max(1, Math.min(20, Number(maxTurns) || 8));
   let messages = [];
+  let transcriptFallbackUsed = false;
   try {
     const tr = await readChatTranscript(supervisor, { key: cleanFromKey, limit, factory });
     if (Array.isArray(tr?.messages)) messages = tr.messages;
-  } catch { /* fallback to cached thread summary below */ }
+    if (tr?.fallbackSource === "session-index") transcriptFallbackUsed = true;
+  } catch {
+    transcriptFallbackUsed = true;
+  }
 
   const excerpts = [];
   for (const m of messages.slice(-limit)) {
@@ -3031,27 +3209,69 @@ async function buildForkContextHandoff(supervisor, fromThreadKey, { maxTurns = 8
       excerpts.push(`AGENT: ${clampText(redactSecrets(String(lastAgent).trim()), 1200)}`);
     }
   }
+  if (excerpts.length === 0 && indexedRec) {
+    const idxParts = [
+      indexedRec.goal ? `Goal: ${clampText(redactSecrets(String(indexedRec.goal)), 300)}` : null,
+      indexedRec.outcome ? `Outcome: ${clampText(redactSecrets(String(indexedRec.outcome)), 500)}` : null,
+      indexedRec.description ? `Summary: ${clampText(redactSecrets(String(indexedRec.description)), 600)}` : null,
+      indexedRec.transcriptExcerpt ? `Excerpt: ${clampText(redactSecrets(String(indexedRec.transcriptExcerpt)), 900)}` : null
+    ].filter(Boolean);
+    if (idxParts.length > 0) {
+      transcriptFallbackUsed = true;
+      excerpts.push(idxParts.join("\n"));
+    }
+  }
+
+  const listedDocs = discoverMentionedKnowledgeDocs(prompt, {
+    extraPaths: [...deliverables, ...(cwd ? [] : [])]
+  });
+  const memorySnippets = readRelevantMemorySnippets(
+    supervisor?.runtime?.memory ?? null,
+    `${parentTitle} ${String(prompt ?? "").slice(0, 240)}`
+  );
 
   const metaParts = [];
   if (parentRepo) metaParts.push(`repo=${parentRepo}`);
   if (parentBranch) metaParts.push(`branch=${parentBranch}`);
   if (parentPrRefs.length) metaParts.push(`PRs=${parentPrRefs.join(", ")}`);
   const intro = [
-    `[Forked from session "${parentTitle}" (${cleanFromKey})]`,
+    isFork
+      ? `[Forked from session "${parentTitle}" (${cleanFromKey})]`
+      : `[Continued with prior context from session "${parentTitle}" (${cleanFromKey})]`,
     ...(metaParts.length ? [`Context: ${metaParts.join(", ")}`] : []),
-    "Carry forward the relevant decisions and technical context below while working in parallel on the new task without disturbing the parent session's active turn or branch:"
+    ...(transcriptPath ? [`Prior chat transcript file: ${transcriptPath}`] : []),
+    ...(deliverables.length ? [`Prior deliverables: ${deliverables.map((d) => clampText(redactSecrets(String(d)), 160)).join("; ")}`] : []),
+    isFork
+      ? "Carry forward the relevant decisions and technical context below while working in parallel on the new task without disturbing the parent session's active turn or branch:"
+      : "Build directly on the prior chat context, transcript, and docs below instead of starting from scratch:"
   ].join("\n");
 
-  const suffix = "\n\n---\nNew parallel task:";
-  const maxBody = Math.max(0, 5500 - intro.length - suffix.length - 4);
+  const extraSections = [];
+  if (listedDocs.length > 0) {
+    extraSections.push(
+      `Relevant prior docs & files (read these before doing fresh research):\n${listedDocs.map((d) => `- ${d.label}`).join("\n")}`
+    );
+  }
+  if (memorySnippets.length > 0) {
+    extraSections.push(
+      `Relevant memory notes:\n${memorySnippets.map((s) => `- ${s}`).join("\n")}`
+    );
+  }
+
+  const suffix = isFork ? "\n\n---\nNew parallel task:" : "\n\n---\nCurrent task:";
+  const extraText = extraSections.length > 0 ? `\n\n${extraSections.join("\n\n")}` : "";
+  const maxBody = Math.max(0, 6500 - intro.length - extraText.length - suffix.length - 4);
   let body = excerpts.join("\n\n");
   if (body.length > maxBody) {
     body = `...(earlier turns omitted)\n\n${body.slice(-Math.max(0, maxBody - 28))}`;
   }
-  const header = body ? `${intro}\n\n${body}${suffix}` : `${intro}${suffix}`;
+  const header = `${intro}${body ? `\n\n${body}` : ""}${extraText}${suffix}`;
   return {
     header,
     carriedTurns: excerpts.length,
+    transcriptPath,
+    transcriptFallbackUsed,
+    listedDocs: listedDocs.map((d) => d.path),
     parentTitle,
     parentRepo,
     parentBranch,
@@ -3059,6 +3279,76 @@ async function buildForkContextHandoff(supervisor, fromThreadKey, { maxTurns = 8
     inheritedProvider,
     inheritedModel,
     inheritedEffort
+  };
+}
+
+async function buildRelatedContextPack(supervisor, {
+  prompt = "",
+  title = "",
+  cwd = null,
+  workspace = null
+} = {}) {
+  const query = `${title ?? ""} ${String(prompt ?? "").slice(0, 240)}`.trim();
+  const relatedThreads = [];
+  const extraDocPaths = [];
+
+  if (query && typeof supervisor?.sessionIndex?.searchHybrid === "function") {
+    try {
+      const res = await supervisor.sessionIndex.searchHybrid(query, {
+        limit: 3,
+        includeArchived: true,
+        embedTimeoutMs: 1_500
+      });
+      for (const hit of Array.isArray(res?.results) ? res.results : []) {
+        if (!hit?.key || Number(hit.score ?? 0) < 4.0) continue;
+        relatedThreads.push({
+          key: hit.key,
+          title: clampText(redactSecrets(String(hit.title || hit.key)), 100),
+          status: hit.state ?? hit.audit?.status ?? "unknown",
+          transcriptPath: hit.transcriptPath ?? null,
+          outcome: hit.audit?.outcome ? clampText(redactSecrets(String(hit.audit.outcome)), 240) : null,
+          deliverables: Array.isArray(hit.audit?.deliverables) ? hit.audit.deliverables.slice(0, 4) : []
+        });
+        if (Array.isArray(hit.audit?.deliverables)) {
+          for (const d of hit.audit.deliverables.slice(0, 4)) extraDocPaths.push(d);
+        }
+      }
+    } catch { /* best-effort context enrichment */ }
+  }
+
+  const listedDocs = discoverMentionedKnowledgeDocs(prompt, { extraPaths: extraDocPaths });
+  const memorySnippets = readRelevantMemorySnippets(
+    supervisor?.runtime?.memory ?? null,
+    query || String(workspace ?? "")
+  );
+
+  if (!relatedThreads.length && !listedDocs.length && !memorySnippets.length) {
+    return null;
+  }
+
+  const sections = ["[Related Prior Context & Docs]"];
+  if (relatedThreads.length > 0) {
+    const lines = relatedThreads.map((t) => {
+      const bits = [`- "${t.title}" (${t.key}, ${t.status})`];
+      if (t.transcriptPath) bits.push(`transcript: ${t.transcriptPath}`);
+      if (t.outcome) bits.push(`outcome: ${t.outcome}`);
+      return bits.join(" | ");
+    });
+    sections.push(`Related prior sessions:\n${lines.join("\n")}`);
+  }
+  if (listedDocs.length > 0) {
+    sections.push(
+      `Relevant prior docs & files (read these before doing fresh research):\n${listedDocs.map((d) => `- ${d.label}`).join("\n")}`
+    );
+  }
+  if (memorySnippets.length > 0) {
+    sections.push(`Relevant memory notes:\n${memorySnippets.map((s) => `- ${s}`).join("\n")}`);
+  }
+  const header = clampText(`${sections.join("\n\n")}\n\n---\nCurrent task:`, 4200);
+  return {
+    header,
+    relatedThreads: relatedThreads.map((t) => ({ key: t.key, title: t.title, transcriptPath: t.transcriptPath })),
+    listedDocs: listedDocs.map((d) => d.path)
   };
 }
 
@@ -3087,6 +3377,7 @@ export async function startNativeCodingSession(supervisor, {
   serverId = null,
   isolatedWorktree = undefined,
   fork = false,
+  inheritContext = undefined,
   forkContextTurns = 8,
   allowDuplicate = false,
   forceNew = false,
@@ -3115,14 +3406,26 @@ export async function startNativeCodingSession(supervisor, {
   const normalizedImages = normalizePaseoImages(images);
   const routingPrompt = normalizedImages.length ? "Visual QA\n" + cleanPrompt : cleanPrompt;
   const cleanTitle = typeof title === "string" && title.trim() ? clampText(title.trim(), 100) : null;
-  const forkCtx = fork === true
-    ? await buildForkContextHandoff(supervisor, cleanFromKey, { maxTurns: forkContextTurns, factory, codingStore })
+  const shouldInherit = inheritContext !== false;
+  const forkCtx = fork === true || (cleanFromKey && shouldInherit)
+    ? await buildForkContextHandoff(supervisor, cleanFromKey, {
+        maxTurns: forkContextTurns,
+        factory,
+        codingStore,
+        prompt: cleanPrompt,
+        cwd,
+        isFork: fork === true
+      })
     : null;
-  const effectiveProvider = provider ?? forkCtx?.inheritedProvider ?? null;
-  const effectiveModel = model ?? forkCtx?.inheritedModel ?? null;
-  const effectiveEffort = effort ?? forkCtx?.inheritedEffort ?? null;
+  const relatedPack = !forkCtx && shouldInherit
+    ? await buildRelatedContextPack(supervisor, { prompt: cleanPrompt, title: cleanTitle, cwd, workspace })
+    : null;
+  const effectiveProvider = provider ?? (fork === true ? forkCtx?.inheritedProvider : null) ?? null;
+  const effectiveModel = model ?? (fork === true ? forkCtx?.inheritedModel : null) ?? null;
+  const effectiveEffort = effort ?? (fork === true ? forkCtx?.inheritedEffort : null) ?? null;
+  const contextHeader = forkCtx?.header ?? relatedPack?.header ?? null;
   const initialPrompt = appendStandingRulesToPrompt(
-    forkCtx?.header ? `${forkCtx.header}\n${cleanPrompt}` : cleanPrompt,
+    contextHeader ? `${contextHeader}\n${cleanPrompt}` : cleanPrompt,
     supervisor?.runtime?.memory ?? null
   );
   const callerExplicitCwd = typeof cwd === "string" && cwd.trim() ? (cwd.trim().replace(/\/+$/, "") || "/") : null;
@@ -3418,7 +3721,7 @@ export async function startNativeCodingSession(supervisor, {
     let usedIsolatedWorktree = false;
     let worktreeFallbackReason = null;
     const nowIso = new Date().toISOString();
-    const forkedFrom = forkCtx ? {
+    const forkedFrom = fork === true && forkCtx ? {
       threadKey: cleanFromKey,
       title: forkCtx.parentTitle,
       repo: resolvedRepo ?? forkCtx.parentRepo ?? null,
@@ -3673,6 +3976,13 @@ export async function startNativeCodingSession(supervisor, {
       modeId: agentSettings.modeId,
       sent: true,
       ...(forkedFrom ? { forked: true, forkedFrom, isolatedWorktree: usedIsolatedWorktree, ...(worktreeFallbackReason ? { worktreeFallbackReason } : {}) } : {}),
+      contextPack: {
+        inheritedFrom: forkCtx ? cleanFromKey : null,
+        carriedTurns: forkCtx?.carriedTurns ?? 0,
+        transcriptPath: forkCtx?.transcriptPath ?? null,
+        relatedThreads: relatedPack?.relatedThreads ?? [],
+        listedDocs: forkCtx?.listedDocs ?? relatedPack?.listedDocs ?? []
+      },
       requestId: enqueuedReceipt?.requestId ?? requestId,
       openChat: openChatFor(thread)
     };
@@ -3711,6 +4021,7 @@ async function startPaseoSessionDirect(supervisor, {
   modeId = null,
   images = null,
   fork = false,
+  inheritContext = undefined,
   forkContextTurns = 8,
   allowDuplicate = false,
   forceNew = false,
@@ -3731,14 +4042,25 @@ async function startPaseoSessionDirect(supervisor, {
   if (fork === true && !cleanFromKey) {
     throw new Error("fromThreadKey is required when fork is true.");
   }
-  const forkCtx = fork === true
-    ? await buildForkContextHandoff(supervisor, cleanFromKey, { maxTurns: forkContextTurns, factory })
+  const shouldInherit = inheritContext !== false;
+  const forkCtx = fork === true || (cleanFromKey && shouldInherit)
+    ? await buildForkContextHandoff(supervisor, cleanFromKey, {
+        maxTurns: forkContextTurns,
+        factory,
+        prompt: cleanPrompt,
+        cwd,
+        isFork: fork === true
+      })
     : null;
-  const effectiveProvider = provider ?? forkCtx?.inheritedProvider ?? null;
-  const effectiveModel = model ?? forkCtx?.inheritedModel ?? null;
-  const effectiveEffort = effort ?? forkCtx?.inheritedEffort ?? null;
+  const relatedPack = !forkCtx && shouldInherit
+    ? await buildRelatedContextPack(supervisor, { prompt: cleanPrompt, title: cleanTitle, cwd, workspace })
+    : null;
+  const effectiveProvider = provider ?? (fork === true ? forkCtx?.inheritedProvider : null) ?? null;
+  const effectiveModel = model ?? (fork === true ? forkCtx?.inheritedModel : null) ?? null;
+  const effectiveEffort = effort ?? (fork === true ? forkCtx?.inheritedEffort : null) ?? null;
+  const contextHeader = forkCtx?.header ?? relatedPack?.header ?? null;
   const initialPrompt = appendStandingRulesToPrompt(
-    forkCtx?.header ? `${forkCtx.header}\n${cleanPrompt}` : cleanPrompt,
+    contextHeader ? `${contextHeader}\n${cleanPrompt}` : cleanPrompt,
     supervisor?.runtime?.memory ?? null
   );
   const callerExplicitServerId = typeof serverId === "string" && serverId.trim() ? serverId.trim() : null;
@@ -4104,7 +4426,7 @@ async function startPaseoSessionDirect(supervisor, {
         });
         signal.throwIfAborted();
         createAttempted = true;
-        const effectiveTitle = cleanTitle ?? (forkCtx ? `Fork: ${forkCtx.parentTitle}` : null);
+        const effectiveTitle = cleanTitle ?? (fork === true && forkCtx ? `Fork: ${forkCtx.parentTitle}` : null);
         const labels = {
           "openagi.created_by": "supervisor",
           ...(fork === true ? { "openagi.forked_from": cleanFromKey } : {})
@@ -4227,7 +4549,7 @@ async function startPaseoSessionDirect(supervisor, {
       effort: created.effortSpec,
       ...(created.modeIdSpec ? { modeId: created.modeIdSpec } : {}),
       ...(created.settingsVerification ? { settingsVerification: created.settingsVerification } : {}),
-      ...(forkCtx ? {
+      ...(fork === true && forkCtx ? {
         forked: true,
         forkedFrom: {
           threadKey: cleanFromKey,
@@ -4239,6 +4561,13 @@ async function startPaseoSessionDirect(supervisor, {
           at: new Date().toISOString()
         }
       } : {}),
+      contextPack: {
+        inheritedFrom: forkCtx ? cleanFromKey : null,
+        carriedTurns: forkCtx?.carriedTurns ?? 0,
+        transcriptPath: forkCtx?.transcriptPath ?? null,
+        relatedThreads: relatedPack?.relatedThreads ?? [],
+        listedDocs: forkCtx?.listedDocs ?? relatedPack?.listedDocs ?? []
+      },
       openChat: openChatFor(created.thread)
     };
   });
