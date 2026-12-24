@@ -1018,6 +1018,17 @@ export class FleetSessionIndex {
     return this.db.prepare(sql).all().map((row) => this._rowFromDb(row)).filter(Boolean);
   }
 
+  // What the Analytics report reads of each session active since a time: no
+  // transcript or description text, which is most of the database.
+  sessionFactsSince(sinceIso) {
+    if (this.closed) return [];
+    const facts = (row) => ({ key: row.key, kind: row.kind, provider: row.provider, title: row.title, repo: row.repo, workspace: row.workspace,
+      status: row.status, archived: row.archived, lastActivityAt: row.lastActivityAt, openChat: row.openChat, meta: row.meta ?? {} });
+    if (this.fallback || !this.db) return [...this.memoryRows.values()].filter((row) => row?.lastActivityAt >= sinceIso).map(facts);
+    return this.db.prepare(`SELECT key, kind, provider, title, repo, workspace, status, archived, last_activity_at, open_chat_json, meta_json
+      FROM sessions WHERE last_activity_at >= ?`).all(sinceIso).map((row) => facts(this._rowFromDb(row)));
+  }
+
   async getSession(key) {
     await this.ready;
     return this.getSessionSync(key);

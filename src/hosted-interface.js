@@ -67,6 +67,7 @@ import { DEFAULTS as FLEET_DEFAULTS, isThreadKey } from "./fleet/contracts.js";
 import { answerActorForInitiator } from "./fleet/store.js";
 import { isQuietHour, resolveQuietTimeZone } from "./fleet/notify.js";
 import { renderFleetPage } from "./fleet/page.js";
+import { renderAnalyticsPage } from "./fleet/analytics-page.js";
 import { readAccountabilityReport, startSupervisorPulse } from "./fleet/accountability.js";
 import { mountSupervisorActivity, supervisorActivityMarkup, supervisorActivityStyles } from "./fleet/activity-panel.js";
 import { resolveDataDir } from "./data-dir.js";
@@ -4904,6 +4905,10 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
         // Pass extraCookies so /fleet?token= signs in like the dashboard does.
         res.setHeader("Cache-Control", "no-store");
         return sendHtml(res, 200, renderFleetPage(visibleDashboardPlugins()), extraCookies);
+      }
+      if (method === "GET" && pathname === "/fleet/analytics") {
+        res.setHeader("Cache-Control", "no-store");
+        return sendHtml(res, 200, renderAnalyticsPage(visibleDashboardPlugins()), extraCookies);
       }
       if (pathname === "/goals" && (method === "GET" || method === "POST")) {
         res.setHeader("Cache-Control", "no-store");

@@ -175,6 +175,24 @@ test("snapshot rows say whether the reader saw the owner write the last turn", a
   assert.equal(byKey["codex:t2"].lastOwnerBy, "unattributed");
 });
 
+test("each scan records sessions, models and PRs for Analytics, once per change", async (t) => {
+  const { supervisor } = fixture(t, { threads: [makeThread({ meta: { model: "gpt-test" } })] });
+  await supervisor.tick({ reason: "test" });
+  const log = supervisor.analyticsLog;
+  assert.equal(log.lastError, null);
+  assert.equal(log.startedAt, ago(0));
+  assert.equal(log.prior("session", "codex:t1").model, "gpt-test");
+  assert.equal(log.prior("pr", "acme/app#7").state, "OPEN");
+  const written = fs.readFileSync(log.file, "utf8");
+  await supervisor.tick({ reason: "test" });
+  assert.equal(fs.readFileSync(log.file, "utf8"), written, "an unchanged scan appends nothing");
+  await supervisor.sessionIndex.indexThreads([makeThread({ meta: { model: "gpt-test", prRef: "acme/app#7" } })]);
+  const report = await supervisor.analytics({ days: 7, project: "", repo: "" });
+  assert.equal(report.sessions.total, 1);
+  assert.equal(report.agents.model[0].name, "gpt-test");
+  assert.equal(report.prs.worked, 1);
+});
+
 test("observe records planned actions and never delivers", async (t) => {
   const { supervisor, delivered } = fixture(t);
   const snapshot = await supervisor.tick({ reason: "test" });
