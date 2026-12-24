@@ -1675,6 +1675,7 @@ public struct SupervisorCard: Codable, Sendable, Equatable, Identifiable {
     public var revision: String? = nil
     public var questionId: String?
     public var adminMergeEligible: Bool = false
+    public var mergeCandidate: Bool = false
     public var kind: String?
     public var kindLabel: String?
     public var slice: String?
@@ -1822,7 +1823,7 @@ public struct SupervisorCard: Codable, Sendable, Equatable, Identifiable {
     }
 
     private enum CodingKeys: String, CodingKey {
-        case id, questionId, adminMergeEligible, kind, kindLabel, slice, headline, needsYou, decisionHeadline, decisionFact, decisionSource, decisionAction, remainingItemIds, decisionItems, sessionTitle, summary, brief, suggestedReplies, canReply, agentSummary, originalMessage, originalMessageTruncated, recommendation
+        case id, questionId, adminMergeEligible, mergeCandidate, kind, kindLabel, slice, headline, needsYou, decisionHeadline, decisionFact, decisionSource, decisionAction, remainingItemIds, decisionItems, sessionTitle, summary, brief, suggestedReplies, canReply, agentSummary, originalMessage, originalMessageTruncated, recommendation
         case threadKey, threadKeys, repo, branch, workspace, prRef, prUrl, prNumber, headSha
         case ciState, mergeState, noticedAt, risky, options, primaryAction, secondaryAction, extraActions
         case prContext, recentMessages, timeline, resources, openChat, project, plan
@@ -1837,6 +1838,7 @@ public struct SupervisorCard: Codable, Sendable, Equatable, Identifiable {
         revision = c.lenient(String.self, .revision)
         questionId = c.lenient(String.self, .questionId)
         adminMergeEligible = c.lenient(Bool.self, .adminMergeEligible) ?? false
+        mergeCandidate = c.lenient(Bool.self, .mergeCandidate) ?? false
         kind = c.lenient(String.self, .kind)
         kindLabel = c.lenient(String.self, .kindLabel)
         slice = c.lenient(String.self, .slice)

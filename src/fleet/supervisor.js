@@ -15109,7 +15109,7 @@ Command preview: ${card.command ?? "(not supplied)"}`,
     if (inspect) {
       if (!preflight.ok) return preflight;
       return { ok: true, status: "review_required", prRef: target.prRef, headSha: preflight.plan.headSha,
-        adminMergeEligible: target.card?.adminMergeCandidate === true };
+        baseRef: preflight.plan.baseRef, adminMergeEligible: target.card?.adminMergeCandidate === true };
     }
     if (!preflight.ok) {
       // Refused before anything could merge: the reason stays on every card
@@ -15474,6 +15474,31 @@ Command preview: ${card.command ?? "(not supplied)"}`,
       const prRef = card?.prRef ?? question.prRef ?? effectiveValue;
       const heldPr = this.ownerDirective({ threadKey: question.threadKey, prRef }, "act", { exact: true });
       if (heldPr) return { ok: false, kind: effectiveOp, status: "blocked", detail: directiveReason(heldPr.kind) };
+      // A phone may already waive review through an owner-approved merge
+      // policy. Bind that click to the exact PR, head and base shown in
+      // the confirmation. Never promote an ordinary tap to a waiver.
+      if (expected?.reviewWaiver === true) {
+        const refused = { ok: false, kind: "merge", status: "halted",
+          detail: "Review the current PR and confirm the merge again." };
+        if (actor !== "owner" || confirmed !== true || effectiveOp !== "merge" || expected.ordinaryOnly
+            || !card?.adminMergeCandidate || expected.prRef !== prRef || !expected.headSha || !expected.baseRef) return refused;
+        const preview = await this.previewAdminMerge(id, { initiator: "owner" });
+        if (!preview) return null;
+        if (preview.ordinary) {
+          // Review cleared since the owner tapped. The ordinary path below
+          // revalidates the original full target, not the new preview's.
+          expected = { ...expected, ordinaryOnly: true };
+        } else if (preview.ok && preview.consent) {
+          const { consent } = preview;
+          if (preview.prRef !== expected.prRef || consent.headSha !== expected.headSha || consent.baseRef !== expected.baseRef) {
+            this.adminMergeConsents.delete(consent.token);
+            return refused;
+          }
+          return this.adminMergeCard(id, { initiator: "owner", consent });
+        } else {
+          return { ...preview, kind: "merge" };
+        }
+      }
       // One merge per PR at a time, whichever card was clicked: a second
       // click (or the duplicate card's) joins it and gets its outcome.
       const { attempt, outcome: mergeResult, joined } = await this.mergeAttempts.run(prRef, {

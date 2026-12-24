@@ -2208,7 +2208,7 @@ export class RemoteFleetSupervisor {
   }
   async adminMergeRequest(cardId, body) {
     try {
-      return (await this.request('POST', `/fleet/api/cards/${encodeURIComponent(cardId)}/admin-merge`, body)).result ?? null;
+      return (await this.request('POST', `/fleet/api/cards/${encodeURIComponent(cardId)}/admin-merge`, body, { actor: 'owner' })).result ?? null;
     } catch (error) {
       if (error.status === 404 && !error.unsupportedRoute) { this.noteClosedCard(cardId, error); return null; }
       if (error.unsupportedRoute) return { ok: false, kind: 'admin_merge', status: 'unsupported', detail: 'The fleet computer runs an older OpenAGI without Admin Merge. Update it first.' };

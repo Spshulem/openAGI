@@ -316,7 +316,7 @@ test("card act and admin-merge rejections emit structured redacted fleet.card_ac
     }
   };
   const route = createFleetRoute({ supervisor, dataDir });
-  const call = (p, body) => route("POST", p, new URL(`http://localhost${p}`), async () => body);
+  const call = (p, body) => route("POST", p, new URL(`http://localhost${p}`), async () => body, { actor: "owner" });
 
   // 1. Stale 409 rejection
   const r1 = await call("/fleet/api/cards/fq_m2/act", { op: "primary", expected: { revision: "deadbeef12345678" } });

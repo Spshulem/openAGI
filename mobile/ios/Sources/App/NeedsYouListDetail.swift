@@ -103,13 +103,14 @@ struct NeedsYouActions: Equatable {
             dismiss = dismissAction
         } else if isExplicitAction, let primary = card.primaryAction, !primary.label.isEmpty {
             let extra = card.extraActions.first { $0.op != "defer" && $0.op != "dismiss" && !$0.destructive && !$0.label.isEmpty }
-            decisions = [primary] + (extra.map { [$0] } ?? [])
+            decisions = ([primary] + (extra.map { [$0] } ?? [])).filter { !card.replacesMerge($0) }
             // Later is offered on its own; Dismiss is always the real,
             // confirmed dismiss, never a relabelled Later. A preference
             // prompt keeps its own "Keep current" (the hub records it).
             dismiss = isPreference ? CardFollowUp.keep(for: card) : dismissAction
         } else {
             let localOptions = card.options.filter { option in
+                if card.replacesMerge(option) { return false }
                 switch option.lowercased() {
                 case "answer question":
                     answersInChat = true
@@ -127,7 +128,7 @@ struct NeedsYouActions: Equatable {
             if !options.isEmpty {
                 decisions = Array(options)
             } else if !answersInChat && !reviewsPlan,
-                      let primary = card.primaryAction, !primary.label.isEmpty, primary.op != "dismiss" {
+                      let primary = card.primaryAction, !primary.label.isEmpty, primary.op != "dismiss", !card.replacesMerge(primary) {
                 decisions = [primary]
             } else {
                 decisions = []
@@ -554,6 +555,7 @@ struct NeedsYouDetailView: View {
         source(card)
 
         Section {
+            if card.usesLiveMerge { LiveMergeControl(card: card, busy: isBusy).id(card.id) }
             ForEach(Array(choices.enumerated()), id: \.element.id) { index, choice in
                 DecisionChoiceButton(choice: choice, enabled: !isBusy, fullWidth: true) {
                     handleDecisionTap(card, action: choice.action)
@@ -675,6 +677,7 @@ struct NeedsYouDetailView: View {
 
         source(card)
         Section {
+            if card.usesLiveMerge { LiveMergeControl(card: card, busy: isBusy).id(card.id) }
             ForEach(Array(actions.decisions.enumerated()), id: \.offset) { index, action in
                 Button {
                     handleDecisionTap(card, action: action)
