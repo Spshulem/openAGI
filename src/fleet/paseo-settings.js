@@ -7,8 +7,8 @@ import { hostApi, withPaseo } from "./sources/paseo.js";
 const SETTING_NAMES = new Set(["model", "reasoningEffort", "permissions", "serviceTier"]);
 const PERMISSION_WORDS = /permission|approval|sandbox|tool.?policy/i;
 const BUSY_STATUSES = new Set(["running", "initializing"]);
-const SETTINGS_TOTAL_TIMEOUT_MS = 20_000;
-const SETTINGS_STEP_TIMEOUT_MS = 8_000;
+const SETTINGS_TOTAL_TIMEOUT_MS = 25_000;
+const SETTINGS_STEP_TIMEOUT_MS = 12_000;
 
 async function withBoundedTimeout(promise, ms, message) {
   let timer;

@@ -66,6 +66,52 @@ const STOP_WORDS = new Set([
   "stuff", "did", "does", "done", "has", "have", "had", "about", "there", "some", "any"
 ]);
 
+// High-frequency git/workflow verbs that frequently collide with real topic
+// names (e.g. "PULL framework" vs "git pull" / "Pull staging QA bugs").
+const GENERIC_WORKFLOW_TERMS = new Set([
+  "pull", "push", "branch", "pr", "prs", "commit", "merge", "merged", "fix", "fixed",
+  "test", "tests", "status", "update", "review", "deploy", "staging", "prod", "main",
+  "latest", "copy", "history", "continue", "resume", "open", "read", "only"
+]);
+
+// Bounded optimal string alignment (Damerau-Levenshtein) distance for typo
+// recovery (e.g. "nyduer" -> "snyder" = distance 2). Returns maxDist + 1 early.
+function editDistanceAtMost(a, b, maxDist) {
+  if (a === b) return 0;
+  const al = a.length;
+  const bl = b.length;
+  if (Math.abs(al - bl) > maxDist) return maxDist + 1;
+  const dp = Array.from({ length: al + 1 }, () => new Int16Array(bl + 1));
+  for (let i = 0; i <= al; i += 1) dp[i][0] = i;
+  for (let j = 0; j <= bl; j += 1) dp[0][j] = j;
+  for (let i = 1; i <= al; i += 1) {
+    let rowMin = maxDist + 1;
+    const ca = a.charCodeAt(i - 1);
+    for (let j = 1; j <= bl; j += 1) {
+      const cb = b.charCodeAt(j - 1);
+      const cost = ca === cb ? 0 : 1;
+      let val = Math.min(dp[i - 1][j] + 1, dp[i][j - 1] + 1, dp[i - 1][j - 1] + cost);
+      if (i > 1 && j > 1 && ca === b.charCodeAt(j - 2) && a.charCodeAt(i - 2) === cb) {
+        val = Math.min(val, dp[i - 2][j - 2] + 1);
+      }
+      dp[i][j] = val;
+      if (val < rowMin) rowMin = val;
+    }
+    if (rowMin > maxDist) return maxDist + 1;
+  }
+  return dp[al][bl];
+}
+
+function hasSharedBigram(a, b) {
+  if (a.length < 2 || b.length < 2) return false;
+  const grams = new Set();
+  for (let i = 0; i < a.length - 1; i += 1) grams.add(a.slice(i, i + 2));
+  for (let i = 0; i < b.length - 1; i += 1) {
+    if (grams.has(b.slice(i, i + 2))) return true;
+  }
+  return false;
+}
+
 const require = createRequire(import.meta.url);
 let sqliteModule = null;
 function loadSqliteSync() {
@@ -379,6 +425,7 @@ export function auditSessionRecord(thread, { cards = [], activeWork = [], transc
     ...(thread?.meta?.conductorHost ? { conductorHost: thread.meta.conductorHost } : {}),
     ...(thread?.meta?.originator ? { originator: thread.meta.originator } : {}),
     ...(thread?.meta?.paseoCwd ? { paseoCwd: thread.meta.paseoCwd } : {}),
+    ...(thread?.meta?.file ? { file: thread.meta.file } : {}),
     ...(thread?.app ?? thread?.meta?.app ? { app: thread?.app ?? thread?.meta?.app } : {})
   };
 
@@ -1786,12 +1833,62 @@ export class FleetSessionIndex {
     });
 
     // 3. Hybrid fusion (Reciprocal Rank Fusion + field-exact boosts + live/recency tie-break).
+    const distinctiveTerms = terms.filter((t) => !GENERIC_WORKFLOW_TERMS.has(t));
+    const hasMixedSpecificity = distinctiveTerms.length > 0 && distinctiveTerms.length < terms.length;
     const candidateKeys = new Set([...ftsRanks.keys(), ...semanticScores.keys()]);
     // Also catch exact PR number / ref hits even if FTS tokenized punctuation differently.
     if (queryPrRefs.length > 0 || prNumberToken) {
       for (const [key, rec] of allRowsByKey) {
         if (matchesExactPr(rec.prRefs, queryPrRefs, prNumberToken)) {
           candidateKeys.add(key);
+        }
+      }
+    }
+
+    // Bounded typo/fuzzy fallback for distinctive terms (e.g. "nyduer" -> "snyder")
+    // when FTS AND returned few matches or any distinctive token lacked exact hits.
+    const fuzzyScores = new Map();
+    const fuzzyQueryTerms = distinctiveTerms.filter((t) => t.length >= 4 && /^[a-z]+$/.test(t));
+    if (fuzzyQueryTerms.length > 0 && allRowsByKey.size <= 2500) {
+      const missingDistinctive = fuzzyQueryTerms.filter((t) => {
+        let exactRows = 0;
+        for (const k of ftsRanks.keys()) {
+          const rec = allRowsByKey.get(k);
+          if (!rec) continue;
+          const hay = normalizeText(`${rec.title} ${rec.description} ${rec.goal} ${rec.outcome}`);
+          if (hay.includes(t)) {
+            exactRows += 1;
+            if (exactRows >= 2) return false;
+          }
+        }
+        return true;
+      });
+      if (ftsRanks.size < 3 || missingDistinctive.length > 0) {
+        const targets = missingDistinctive.length > 0 ? missingDistinctive : fuzzyQueryTerms;
+        for (const [key, rec] of allRowsByKey) {
+          const hay = normalizeText(`${rec.title} ${rec.workspace ?? ""} ${rec.description ?? ""} ${rec.goal ?? ""} ${rec.outcome ?? ""}`);
+          const words = [...new Set(hay.split(/[^a-z]+/).filter((w) => w.length >= 4))];
+          if (!words.length) continue;
+          let matchedFuzzy = 0;
+          let bestDist = 3;
+          for (const qt of targets) {
+            const maxDist = qt.length >= 6 ? 2 : 1;
+            for (const w of words) {
+              if (Math.abs(w.length - qt.length) > maxDist) continue;
+              if (w === qt) continue;
+              if (!hasSharedBigram(qt, w)) continue;
+              const d = editDistanceAtMost(qt, w, maxDist);
+              if (d <= maxDist) {
+                matchedFuzzy += 1;
+                if (d < bestDist) bestDist = d;
+                break;
+              }
+            }
+          }
+          if (matchedFuzzy > 0) {
+            candidateKeys.add(key);
+            fuzzyScores.set(key, { matchedFuzzy, bestDist });
+          }
         }
       }
     }
@@ -1835,13 +1932,39 @@ export class FleetSessionIndex {
       const branchLower = normalizeText(rec.branch);
 
       let termCoverage = 0;
+      let distinctiveHits = 0;
+      let genericHits = 0;
       if (terms.length > 0) {
-        let hits = 0;
+        let weightedHits = 0;
+        let totalWeight = 0;
+        const searchable = `${titleLower} ${descLower} ${prLower} ${branchLower} ${normalizeText(rec.goal)} ${normalizeText(rec.outcome)}`;
         for (const t of terms) {
-          if (titleLower.includes(t) || descLower.includes(t) || prLower.includes(t) || branchLower.includes(t)) hits += 1;
+          const isGeneric = hasMixedSpecificity && GENERIC_WORKFLOW_TERMS.has(t);
+          const weight = isGeneric ? 0.45 : (hasMixedSpecificity ? 2.0 : 1.0);
+          totalWeight += weight;
+          if (searchable.includes(t)) {
+            weightedHits += weight;
+            if (isGeneric) genericHits += 1;
+            else distinctiveHits += 1;
+          }
         }
-        termCoverage = hits / terms.length;
+        const fuzzy = fuzzyScores.get(key) ?? null;
+        if (fuzzy) {
+          signals.push("fuzzy_term");
+          const fuzzyBoost = fuzzy.bestDist === 1 ? 2.4 : 1.8;
+          score += fuzzy.matchedFuzzy * fuzzyBoost;
+          distinctiveHits += fuzzy.matchedFuzzy;
+          weightedHits += fuzzy.matchedFuzzy * (hasMixedSpecificity ? 1.4 : 0.8);
+        }
+        termCoverage = Math.min(1, weightedHits / Math.max(1, totalWeight));
         score += termCoverage * 2.5;
+        if (hasMixedSpecificity) {
+          if (distinctiveHits > 0 && genericHits > 0) {
+            score += 2.0; // e.g. "pull" + "framework" / "rob"
+          } else if (distinctiveHits === 0 && genericHits > 0 && !sem?.sim) {
+            score *= 0.45; // down-rank bare "git pull" / "pull staging" noise
+          }
+        }
       }
 
       let exactHit = false;
@@ -1874,6 +1997,7 @@ export class FleetSessionIndex {
         archived: rec.archived,
         lastActivityAt: rec.lastActivityAt,
         snippet: extractMatchSnippet(rec, terms),
+        transcriptPath: rec.transcriptPath ?? rec.meta?.file ?? null,
         openChat: rec.openChat,
         source: rec.meta?.source ?? rec.kind,
         host: rec.meta?.host ?? null,
