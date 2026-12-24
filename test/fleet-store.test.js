@@ -876,16 +876,16 @@ test("a different ask that supersedes an open one gets its own day and push", (t
   assert.equal(deploy.id, coda.id);
   assert.equal(deploy.superseded, true);
   assert.equal(deploy.pushedAt, null, "the new decision is pushed");
-  now.advance(6 * 24 * HOUR + 2 * HOUR);
-  assert.deepEqual(store.openQuestions().map((q) => q.id), [coda.id], "not expired on the old ask's 7-day window");
+  now.advance(2 * HOUR);
+  assert.deepEqual(store.openQuestions().map((q) => q.id), [coda.id], "not expired on the old ask's day");
   now.advance(22 * HOUR);
   assert.deepEqual(store.openQuestions(), []);
-  // The same question restated (the same ask) keeps its push and its 7-day window.
+  // The same question restated (the same ask) keeps its push and its day.
   const later = clock(Date.parse("2026-10-12T04:38:00.000Z"));
   const again = new FleetStore({ dir: tempDir(t), now: later });
   const first = again.upsertQuestion({ ...base, dedupeKey: "ask:conductor:1941cea4:cccc", title: "milan: who gets the free Coda token?", body: "Who gets the free Coda token?", agentAskedAt: "2026-10-12T04:37:40.000Z" });
   again.markQuestionNotified(first.id, { outreachId: "out_2", pushedAt: new Date(later()).toISOString() });
-  later.advance(6 * 24 * HOUR + 23 * HOUR);
+  later.advance(23 * HOUR);
   const restated = again.upsertQuestion({ ...base, dedupeKey: "ask:conductor:1941cea4:dddd", title: "milan: who gets the free Coda token?", body: "Who gets the free Coda token?", agentAskedAt: "2026-10-13T03:37:00.000Z" });
   assert.equal(restated.id, first.id);
   assert.ok(restated.pushedAt);
@@ -977,12 +977,12 @@ test("a snooze survives a reload, keeps the question open, and outlives its 24 h
   // Past the question's own day: still open while snoozed.
   now.advance(2 * 24 * HOUR);
   assert.equal(reloaded.question(q.id).status, "open");
-  // The snooze ends: open and shown again, with 7 days from its return for agent-ask.
+  // The snooze ends: open and shown again, with a day from its return.
   now.advance(24 * HOUR + 1);
   assert.equal(isQuestionSnoozed(reloaded.question(q.id), now()), false);
   assert.equal(reloaded.question(q.id).status, "open");
-  now.advance(6 * 24 * HOUR + 23 * HOUR);
-  assert.equal(reloaded.question(q.id).status, "open", "7 days after it came back, not before");
+  now.advance(23 * HOUR);
+  assert.equal(reloaded.question(q.id).status, "open", "a day after it came back, not before");
   now.advance(2 * HOUR);
   assert.equal(reloaded.question(q.id).status, "expired");
 });

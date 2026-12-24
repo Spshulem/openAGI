@@ -338,7 +338,7 @@ export class OutreachStore {
           continue;
         }
       }
-      if (item.status === "seen" && !item.needsDecision && Number.isFinite(createdMs) && (nowMs - createdMs) > STALE_SEEN_INFO_MS) {
+      if (item.status === "seen" && !item.needsDecision && item.type !== "skill" && Number.isFinite(createdMs) && (nowMs - createdMs) > STALE_SEEN_INFO_MS) {
         this.items.delete(id);
         removed += 1;
       }
@@ -347,7 +347,9 @@ export class OutreachStore {
     if (this.items.size > this.maxItems) {
       const evictable = [];
       for (const item of this.items.values()) {
-        const protectedOpen = item.status === "unseen" || ((item.status === "unseen" || item.status === "seen") && item.needsDecision);
+        const isOpenItem = item.status === "unseen" || item.status === "seen";
+        const protectedOpen = item.status === "unseen"
+          || (isOpenItem && (item.needsDecision || item.type === "skill"));
         if (!protectedOpen) evictable.push(item);
       }
       evictable.sort((a, b) => (Number(a.seq) || 0) - (Number(b.seq) || 0));
@@ -364,7 +366,7 @@ export class OutreachStore {
   }
 
   _writeSnapshot() {
-    this.prune();
+    if (this.items.size > this.maxItems) this.prune();
     writeJsonAtomic(path.join(this.dir, "snapshot.json"), {
       version: 1,
       writtenAt: nowIso(),

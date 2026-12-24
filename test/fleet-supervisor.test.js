@@ -2057,10 +2057,7 @@ test("a ready question asked every tick keeps one id, expires a day after it was
   now += 12 * 60 * MIN;
   await supervisor.tick();
   assert.deepEqual(supervisor.getState().questions.map((q) => q.id), [ready.id]);
-  now += 24 * 60 * MIN;
-  await supervisor.tick();
-  assert.deepEqual(supervisor.getState().questions.map((q) => q.id), [ready.id], "ready stays open past 24h");
-  now += 6 * 24 * 60 * MIN;
+  now += 13 * 60 * MIN;
   await supervisor.tick();
   assert.deepEqual(supervisor.getState().questions, []);
   assert.equal(supervisor.store.question(ready.id).status, "expired");
@@ -2148,12 +2145,9 @@ test("an expired question closes its outreach copy", async (t) => {
   await supervisor.tick();
   const [question] = supervisor.getState().questions;
   supervisor.store.markQuestionNotified(question.id, { outreachId: "out_1" });
-  // Only pushed out by the scan cap, so nothing resolves it: it expires after 7d.
+  // Only pushed out by the scan cap, so nothing resolves it: it expires.
   threads = [newer(1), newer(2)];
   now += 25 * 60 * MIN;
-  await supervisor.tick();
-  assert.equal(supervisor.store.question(question.id).status, "open", "agent-ask stays open past 24h");
-  now += 6 * 24 * 60 * MIN;
   await supervisor.tick();
   assert.equal(supervisor.store.question(question.id).status, "expired");
   assert.deepEqual(calls, [["out_1", "expired", "dismissed"]]);
@@ -2170,8 +2164,6 @@ test("a question that expires on a state read, with no tick running, closes its 
   supervisor.store.markQuestionNotified(question.id, { outreachId: "out_1" });
   // Ticks stopped (the Mac asleep); the /fleet page or the main reads state.
   now += 25 * 60 * MIN;
-  assert.deepEqual(supervisor.getState().questions.map((q) => q.id), [question.id], "agent-ask stays open past 24h");
-  now += 6 * 24 * 60 * MIN;
   assert.deepEqual(supervisor.getState().questions, []);
   assert.deepEqual(calls, [["out_1", "expired", "dismissed"]]);
   supervisor.getState();

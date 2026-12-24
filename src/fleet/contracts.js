@@ -750,6 +750,9 @@ export function resolveFleetConfig(env = process.env, overrides = {}) {
       ...(Number.isFinite(Number(env.OPENAGI_FLEET_LIVE_STALL_MIN)) && Number(env.OPENAGI_FLEET_LIVE_STALL_MIN) > 0
         ? { liveServerStallMs: Number(env.OPENAGI_FLEET_LIVE_STALL_MIN) * MIN }
         : {}),
+      ...(Number.isFinite(Number(env.OPENAGI_FLEET_OWNER_DECISION_TTL_HOURS)) && Number(env.OPENAGI_FLEET_OWNER_DECISION_TTL_HOURS) > 0
+        ? { ownerDecisionTtlMs: Math.max(1, Math.min(720, Number(env.OPENAGI_FLEET_OWNER_DECISION_TTL_HOURS))) * 60 * MIN }
+        : {}),
       ...(overrides.limits ?? {})
     },
     paths: { ...defaultPaths(home), ...(overrides.paths ?? {}) },

@@ -9,6 +9,7 @@ import { HandoffWatchStore, MAX_ACTIVE_WATCH_AGE_MS } from "../src/fleet/handoff
 import { normalizeAskBody } from "../src/fleet/supervisor.js";
 import { FleetStore, OWNER_DECISION_TTL_MS } from "../src/fleet/store.js";
 import { FleetSupervisor } from "../src/fleet/supervisor.js";
+import { resolveFleetConfig } from "../src/fleet/contracts.js";
 import { GoalContractStore, STALE_ACTIVE_CONTRACT_AGE_MS } from "../src/fleet/goal-contract.js";
 import { ActiveWorkManager, resolveCanonicalProjectName } from "../src/fleet/active-work.js";
 import { registerFleetTools } from "../src/fleet/tools.js";
@@ -262,12 +263,14 @@ test("resolveCanonicalProjectName matches existing project casing and ActiveWork
   assert.equal(aw.state.items.find((i) => i.id === "old_active").archivedAt, null);
 });
 
-test("FleetStore keeps owner-decision kinds open for 7 days while deliver expires in 24h and completed in 2h", (t) => {
+test("FleetStore respects configured ownerDecisionTtlMs (7d) while deliver expires in 24h and completed in 2h", (t) => {
+  const cfg = resolveFleetConfig({ OPENAGI_FLEET_OWNER_DECISION_TTL_HOURS: "168" });
+  assert.equal(cfg.limits.ownerDecisionTtlMs, OWNER_DECISION_TTL_MS);
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "openagi-store-ttl-"));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   let now = Date.parse("2026-12-24T12:00:00Z");
   const HOUR = 3600_000;
-  const store = new FleetStore({ dir, now: () => now });
+  const store = new FleetStore({ dir, now: () => now, limits: { ownerDecisionTtlMs: cfg.limits.ownerDecisionTtlMs } });
   const kinds = ["agent-ask", "agent-card", "owner-step", "prompt", "ready"];
   const created = kinds.map((kind) => store.upsertQuestion({ dedupeKey: `k:${kind}`, kind, threadKey: `paseo:${kind}`, title: kind }));
   const deliver = store.upsertQuestion({ dedupeKey: "k:deliver", kind: "deliver", title: "deliver" });
