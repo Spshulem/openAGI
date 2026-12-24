@@ -5,6 +5,7 @@
 // rendered with textContent. Client code uses plain string concatenation.
 
 import { navigationLinks, shellStyles } from "../app-shell.js";
+import { fleetViews, fleetViewStyles } from "./analytics-page.js";
 import { codingSessionUi } from "../coding-session-ui.js";
 import { DEFAULTS } from "./contracts.js";
 
@@ -134,6 +135,7 @@ textarea.reply{display:block;width:100%;min-height:76px;margin-top:10px;padding:
 <div class="workspace fleet-workspace">
 <header class="workspace-header"><button type="button" id="menuToggle" aria-label="Toggle navigation" aria-controls="appNavigation" aria-expanded="false">☰</button><h1>Supervisor</h1></header>
 <div class="wrap coding-pane">
+<!-- SUPERVISOR_VIEWS -->
 <section class="fleet-controls" aria-label="Supervisor controls">
   <div class="top"><button id="scan" class="btn primary" type="button">Scan now</button></div>
   <p class="hint">Follow your coding work and review what needs you. Replies to managed sessions always require approval.</p>
@@ -1730,7 +1732,8 @@ textarea.reply{display:block;width:100%;min-height:76px;margin-top:10px;padding:
 })();
 </script>
 </body></html>`
-  .replace("/* SHARED_SHELL_STYLES */", shellStyles)
+  .replace("/* SHARED_SHELL_STYLES */", shellStyles + fleetViewStyles)
+  .replace("<!-- SUPERVISOR_VIEWS -->", fleetViews("overview"))
   .replace("/* SHARED_CODING_CONTROLS */", codingSessionUi)
   .replace("FLEET_FULL_SLOW_SEC", String(DEFAULTS.fullRunSlowMs / 1000))
   .replace("FLEET_QUICK_SLOW_SEC", String(DEFAULTS.quickVerifyEscalateMs / 1000));

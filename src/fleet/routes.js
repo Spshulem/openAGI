@@ -14,6 +14,7 @@ import { DEADLINE_MARGIN_MS } from "./ui-delivery.js";
 import { SupervisorWalkthrough, WalkthroughError } from "./walkthrough.js";
 import { CatchUpCursor, buildCatchUp, catchUpActionsFrom, catchUpOutcomesFrom } from "./catch-up.js";
 import { summarizeSupervisorActivity } from "./activity-summary.js";
+import { ANALYTICS_DAYS, ANALYTICS_ITEM_TYPES, localAnalytics } from "./analytics.js";
 import { collectLoadBalancerStatus } from "./lb-status.js";
 import { buildInputPromptForAction, isInputSeekingActionLabel } from "./cards.js";
 import { buildCanonicalPortfolio } from "./portfolio.js";
@@ -637,6 +638,34 @@ export function createFleetRoute({ supervisor, pendingActions, dataDir, actAnswe
           evidence: supervisor?.activityEvidence?.(now) ?? {},
           days: Number(days), group, project, now
         }));
+      }
+      if (parts.length === 1 && parts[0] === "analytics") {
+        if (method !== "GET") return fail(405, "Use GET.");
+        const param = (name) => (url?.searchParams?.get(name) ?? "").trim();
+        const days = Number(param("days") || 7);
+        const project = param("project").toLowerCase();
+        const repo = param("repo").toLowerCase();
+        const offset = Number(param("offset") || 0);
+        const items = param("view") === "items"
+          ? { type: param("type") || "sessions", outcome: param("outcome"), bucket: param("bucket"), by: param("by"), offset } : null;
+        if (!ANALYTICS_DAYS.includes(days) || project.length > 80 || repo.length > 140
+          || (items && (!ANALYTICS_ITEM_TYPES.includes(items.type) || !Number.isInteger(offset) || offset < 0
+            || items.outcome.length > 40 || items.by.length > 20 || (items.bucket && !/^\d{4}-\d{2}-\d{2}$/.test(items.bucket))))) {
+          return fail(400, "Use 7, 30 or 90 days, a project of at most 80 characters, and a listed record type.");
+        }
+        if (typeof supervisor?.analytics !== "function") return fail(503, "Analytics is not available on this server.");
+        let report;
+        try { report = await supervisor.analytics({ days, project, repo, items }); } catch (error) {
+          if (!supervisor.isRemote) throw error;
+          return fail(503, "The fleet computer could not provide analytics. Check its connection, and that it runs this version of OpenAGI.");
+        }
+        if (items) return ok(report);
+        const now = typeof supervisor.now === "function" ? supervisor.now() : Date.now();
+        return ok({ ...report, ...localAnalytics({
+          receipts: pendingActions?.activityReceipts?.() ?? null,
+          budgetDays: resolveRuntime()?.budget?.state?.days ?? null,
+          evidence: supervisor.activityEvidence?.(now) ?? {}, days, project, repo, now
+        }) });
       }
       if (parts.length === 1 && parts[0] === "load-balancer") {
         if (method !== "GET") return fail(405, "Use GET.");

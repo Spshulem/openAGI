@@ -5,6 +5,7 @@ export const supervisorActivityMarkup = `
         <h3 id="supervisorActivityHeading">Supervisor activity</h3>
         <p>Approval decisions, waiting work, coding sessions, and GitHub merges.</p>
       </div>
+      <a href="/fleet/analytics">Full analytics</a>
       <a href="#historyHeading">Jump to computer history</a>
     </div>
     <div class="supervisor-activity-controls">

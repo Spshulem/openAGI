@@ -175,6 +175,35 @@ test("snapshot rows say whether the reader saw the owner write the last turn", a
   assert.equal(byKey["codex:t2"].lastOwnerBy, "unattributed");
 });
 
+test("each scan records sessions, models and PRs for Analytics, once per change", async (t) => {
+  const { supervisor } = fixture(t, { threads: [makeThread({ meta: { model: "gpt-test" } })] });
+  await supervisor.tick({ reason: "test" });
+  const log = supervisor.analyticsLog;
+  assert.equal(log.lastError, null);
+  assert.equal(log.startedAt, ago(0));
+  assert.equal(log.prior("session", "codex:t1").model, "gpt-test");
+  assert.equal(log.prior("pr", "acme/app#7").state, "OPEN");
+  const written = fs.readFileSync(log.file, "utf8");
+  await supervisor.tick({ reason: "test" });
+  assert.equal(fs.readFileSync(log.file, "utf8"), written, "an unchanged scan appends nothing");
+  await supervisor.sessionIndex.indexThreads([makeThread({ meta: { model: "gpt-test", prRef: "acme/app#7" } })]);
+  const report = await supervisor.analytics({ days: 7, project: "", repo: "" });
+  assert.equal(report.sessions.total, 1);
+  assert.equal(report.agents.model[0].name, "gpt-test");
+  assert.equal(report.prs.total, 1);
+
+  // A PR only listed for its repository and a session only discovered count too.
+  supervisor.repoOpenPrs.set("acme/app#8", { ref: "acme/app#8", repo: "acme/app", state: "OPEN", createdAt: ago(1), updatedAt: ago(1) });
+  supervisor._repoOpenPrsAt.set("acme/app", NOW);
+  supervisor.recordAnalytics();
+  assert.equal(supervisor.analyticsLog.prior("pr", "acme/app#8").readOn, null, "asking GitHub is not an answer");
+  supervisor._repoOpenPrsReadAt.set("acme/app", NOW);
+  supervisor.allDiscoveredThreads.set("codex:t9", makeThread({ key: "codex:t9" }));
+  supervisor.recordAnalytics();
+  const wider = await supervisor.analytics({ days: 7, project: "", repo: "" });
+  assert.deepEqual([wider.prs.total, wider.prs.linked, wider.sessions.total], [2, 1, 2]);
+});
+
 test("observe records planned actions and never delivers", async (t) => {
   const { supervisor, delivered } = fixture(t);
   const snapshot = await supervisor.tick({ reason: "test" });

@@ -37,6 +37,9 @@ import { StorageManager } from "./storage.js";
 import { FleetStore, answerActorForInitiator, clearedShown, formatSnoozeEnd, isQuestionSnoozed, questionLinksOf, snoozeUntilFor } from "./store.js";
 import { SuggestionManager, createDiagnoseModels, diagnoseDue, runDiagnosis } from "./suggestions.js";
 import { localDay } from "./diagnose.js";
+import { AnalyticsLog, ANALYTICS_RETENTION_MS } from "./analytics-log.js";
+import { TranscriptUsageMeter } from "./transcript-usage.js";
+import { analyticsItems, summarizeAnalytics } from "./analytics.js";
 import { DEVICE_MESSAGE, DEVICE_RETRY, deviceStep, latestTurn, sessionOutcome } from "./session-outcomes.js";
 import { questionHasVerifiedOwnerBlocker, buildCatchUpSummary, summaryCards, buildOwnerDecision, buildSupervisorDeck, computeBlockingImpact, deriveActorLabel, deriveBoardLabels, deriveCardProject, deriveSubchannel, extractExplicitQuestionPrRef, extractExplicitQuestionPrRefs, hasConflictingNamedRepoPr, isReviewerWork, needsOwnerDecision, noticeHoldScope, ownerInterruptionTier, prOnlyInRecoveryContext, resolveCanonicalCardProject } from "./cards.js";
 import { ADMIN_MERGE_WAIVER, executeAdminMerge, executeOrdinaryCardMerge, executeSafePrMerge, preflightAdminMerge } from "./intent-resolver.js";
@@ -2028,6 +2031,8 @@ export class FleetSupervisor {
     // repoOpenPrs: ref ("owner/repo#123") -> open PR summary from periodic repo-wide scan.
     this.repoOpenPrs = new Map();
     this._repoOpenPrsAt = new Map();
+    // When a repository's list last came back, not when it was last asked for.
+    this._repoOpenPrsReadAt = new Map();
     // Coding chats are a second owner-intake surface beside
     // devices:supervisor:main. Cache their normalized messages by lastSeq so
     // every fleet tick can reconcile them without rereading unchanged logs.
@@ -2058,6 +2063,19 @@ export class FleetSupervisor {
   get handoffs() {
     this._handoffs ??= new HandoffQueue({ dir: path.join(this.dataDir, "fleet"), now: () => this.now() });
     return this._handoffs;
+  }
+
+  // The long-term record behind the Analytics page (analytics-log.js).
+  get analyticsLog() {
+    this._analyticsLog ??= new AnalyticsLog({ dir: path.join(this.dataDir, "fleet"), now: () => this.now() });
+    return this._analyticsLog;
+  }
+
+  get transcriptUsage() {
+    this._transcriptUsage ??= new TranscriptUsageMeter({
+      dir: path.join(this.dataDir, "fleet"), claudeHome: this.config.paths.claudeHome, codexHome: this.config.paths.codexHome, now: () => this.now()
+    });
+    return this._transcriptUsage;
   }
 
   get ownerDirectives() {
@@ -4502,6 +4520,7 @@ export class FleetSupervisor {
       this.idleTimer.unref?.();
     }
     if (this.config.storage?.enabled) this.storage.start();
+    this.transcriptUsage.start();
     return true;
   }
 
@@ -4527,6 +4546,7 @@ export class FleetSupervisor {
     this.hookFollowUp = null;
     this._hookLastByThread?.clear?.();
     this._storage?.stop();
+    this._transcriptUsage?.stop();
     try { this._sessionIndex?.close?.(); } catch { /* best effort */ }
     this._sessionIndex = null;
     // Usage recorded since the last scan (an owner's preview, a routing call).
@@ -4730,6 +4750,42 @@ export class FleetSupervisor {
         counts: snap?.counts ?? null
       });
     } catch { /* listeners never break a mutation */ }
+  }
+
+  // The Analytics report, from records already kept: it reads the session
+  // index and in-memory state, and never scans, asks or writes.
+  async analytics({ days, project, repo, items = null } = {}) {
+    const now = this.now();
+    const since = new Date(now - ANALYTICS_RETENTION_MS).toISOString();
+    // Sessions the scan sees that the search index has not taken in.
+    const sessionRows = this.sessionIndex.sessionFactsSince(since, (key) => this.allDiscoveredThreads.get(key));
+    const indexed = new Set(sessionRows.flatMap((row) => [row.key, ...(row.meta.aliases ?? [])]));
+    for (const thread of this.allDiscoveredThreads.values()) {
+      if (indexed.has(thread.key) || !(thread.lastActivityAt >= since)) continue;
+      sessionRows.push({ key: thread.key, kind: thread.kind, provider: thread.meta?.provider ?? thread.provider ?? thread.kind, title: thread.title,
+        repo: thread.repo ?? null, workspace: thread.workspace ?? null, status: thread.agentStatus ?? null, archived: thread.archived === true,
+        lastActivityAt: thread.lastActivityAt, openChat: thread.openChat ?? null, prRefs: thread.prRefs ?? [],
+        meta: { ...thread.meta, project: thread.project ?? thread.meta?.project ?? null, prRef: thread.pr?.ref ?? null } });
+    }
+    const input = {
+      log: this.analyticsLog, usage: this.transcriptUsage.report(), evidence: this.activityEvidence(now), sessionRows,
+      // A large fleet is inspected in turns; the snapshot holds one turn's rows.
+      running: [...this.allDiscoveredThreads.values()].filter((thread) => thread.agentStatus === "running").map((thread) => thread.key),
+      days, project, repo, now
+    };
+    return items ? analyticsItems(input, items) : summarizeAnalytics(input);
+  }
+
+  recordAnalytics() {
+    const readAt = (at) => (Number.isFinite(at) ? new Date(at).toISOString() : null);
+    const prs = [
+      ...[...this.repoOpenPrs.values()].map((pr) => ({ ...pr, readAt: readAt(this._repoOpenPrsReadAt.get(pr.repo)) })),
+      ...[...this.lastPrs.values()].filter((pr) => pr?.ref).map((pr) => ({ ...pr, readAt: readAt(this.prReadAt.get(pr.ref)) }))
+    ];
+    this.analyticsLog.observe({
+      state: this.store.state, prs, threads: [...this.allDiscoveredThreads.values()], contracts: Object.values(this.goalContracts.state.contracts),
+      items: this.activeWork.state.items, handoffs: this.handoffs.entries
+    });
   }
 
   activityEvidence(now = this.now()) {
@@ -16695,6 +16751,7 @@ Command preview: ${card.command ?? "(not supplied)"}`,
       } catch { /* metering never breaks a scan */ }
     };
     store.recordSnapshot(snapshot);
+    try { this.recordAnalytics(); } catch { /* reporting never breaks a scan */ }
     // Capture current owner commitments even when nobody opens Requests.
     // Recovery reads the source receipts and never invokes a dispatch path.
     if (this.timer || reason === "interval") {
@@ -17483,6 +17540,7 @@ Command preview: ${card.command ?? "(not supplied)"}`,
           `open PRs ${repo}`
         );
         if (!Array.isArray(rows)) continue;
+        this._repoOpenPrsReadAt.set(repo, now);
         // Drop stale entries for this repo that are no longer open.
         const freshRefs = new Set(rows.map((r) => r?.ref).filter(Boolean));
         for (const existingRef of [...this.repoOpenPrs.keys()]) {

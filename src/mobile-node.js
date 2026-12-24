@@ -82,6 +82,7 @@ const EXACT = new Set([
   "GET /fleet/api/state",
   "GET /fleet/api/load-balancer",
   "GET /fleet/api/activity-summary",
+  "GET /fleet/api/analytics",
   "GET /fleet/api/walkthrough",
   // Catch-up on open (phone and Watch) and the owner's "seen" cursor.
   "GET /fleet/api/catch-up",

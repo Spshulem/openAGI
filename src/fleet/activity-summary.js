@@ -42,7 +42,7 @@ function messageDelivery(receipt) {
   return "unconfirmed";
 }
 
-function projectIndex(snapshot, organization) {
+export function projectIndex(snapshot, organization) {
   const names = new Map();
   const byThread = new Map();
   const byRef = new Map();
@@ -94,8 +94,10 @@ function waitCandidate(kind, item, projectId, at, label) {
   return { kind, id: item.id, title: text(label), projectId, since: iso(at) };
 }
 
-function approvalSummary(receipts, { since, now, project, projects }) {
+export function approvalSummary(receipts, { since, now, project, projects }) {
   const messages = { automatic: 0, manual: 0, denied: 0, unknown: 0 };
+  // Every gated tool call, messages included.
+  const totals = { automatic: 0, manual: 0, denied: 0, unknown: 0 };
   const delivery = { confirmed: 0, queued: 0, unconfirmed: 0 };
   const categories = new Map();
   const samples = [];
@@ -140,6 +142,7 @@ function approvalSummary(receipts, { since, now, project, projects }) {
       if (isMessage) undatedMessages += 1;
       continue;
     }
+    totals[kind] += 1;
     if (isMessage) {
       messages[kind] += 1;
       if (kind !== "denied") delivery[messageDelivery(receipt)] += 1;
@@ -172,7 +175,7 @@ function approvalSummary(receipts, { since, now, project, projects }) {
       medianMs: samples.length ? (samples[mid] + samples[Math.floor((samples.length - 1) / 2)]) / 2 : null,
       p95Ms: samples.length ? samples[Math.ceil(0.95 * samples.length) - 1] : null
     },
-    oldestWait, unattributedWait, oldestReceiptAt: iso(oldestReceiptAt), unattributed, unknownCategories, undated
+    totals, oldestWait, unattributedWait, oldestReceiptAt: iso(oldestReceiptAt), unattributed, unknownCategories, undated
   };
 }
 
@@ -244,7 +247,7 @@ function agentSummary(evidence, blocked, { now, project, projects }) {
   return { status: partial ? "partial" : "current", asOf, counts: partial && !hasCounts ? null : counts };
 }
 
-function periodStart(at, group) {
+export function periodStart(at, group) {
   const date = new Date(at);
   date.setUTCHours(0, 0, 0, 0);
   if (group === "week") date.setUTCDate(date.getUTCDate() - (date.getUTCDay() + 6) % 7);
@@ -314,7 +317,7 @@ function mergeSummary(evidence, { since, now, project, group, projects }) {
 export function summarizeSupervisorActivity({ receipts = null, evidence = {}, days = 7, group = "day", project = "", now = Date.now() } = {}) {
   const since = now - days * DAY;
   const projects = projectIndex(evidence.snapshot, evidence.organization);
-  const { oldestWait, unattributedWait, ...approvals } = approvalSummary(receipts, { since, now, project, projects });
+  const { oldestWait, unattributedWait, totals: _totals, ...approvals } = approvalSummary(receipts, { since, now, project, projects });
   const { blocked, wait } = waitingSummary(evidence.questions, {
     oldestWait, unattributedWait, now, project, projects, receiptsAvailable: receipts != null,
     questionsAuthoritative: evidence.questionsAuthoritative ?? !evidence.unreachable
