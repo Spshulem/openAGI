@@ -95,6 +95,7 @@ struct SupervisorView: View {
     @AppStorage("supervisor.dismissedCatchUpAt") private var dismissedCatchUpAt = ""
     @AppStorage("supervisor.dismissedCatchUpSummary") private var dismissedCatchUpSummary = ""
     @AppStorage("supervisor.dismissedAutonomySignature") private var dismissedAutonomySignature = ""
+    @AppStorage(OwnerRequestBadgeCount.windowStorageKey) private var requestsWindowRaw: Int = OwnerRequestWindow.week.rawValue
     @State private var showingReviewSheet = false
     @State private var showingQuickTaskBar = false
     @State private var quickTaskTitle = ""
@@ -441,41 +442,27 @@ struct SupervisorView: View {
                         compactChannelMenuTitle
                     }
                 }
-                if !isUITesting {
+                if !isUITesting && !isSidebarVisible {
+                    // Only Projects lives on the leading edge, and only when
+                    // the sidebar (which already lists Projects) is hidden. A
+                    // leading group left holding just Requests was floated by
+                    // the system under the composer on the Duo, so Requests
+                    // now sits with the other trailing actions everywhere.
                     ToolbarItemGroup(placement: .topBarLeading) {
-                        if !isSidebarVisible {
-                            Button {
-                                model.workspaceChannel = (model.workspaceChannel == .projects) ? .general : .projects
-                            } label: {
-                                Image(systemName: "folder")
-                                    .font(.system(size: Theme.iconSize, weight: .regular))
-                                    .foregroundStyle(model.workspaceChannel == .projects ? Theme.ink : Theme.muted)
-                            }
-                            .accessibilityLabel(model.workspaceChannel == .projects ? "Back to Supervisor" : "Projects")
-                            .accessibilityIdentifier("supervisor-projects-toolbar-button")
-                        }
-
                         Button {
-                            activeSheet = .requests
+                            model.workspaceChannel = (model.workspaceChannel == .projects) ? .general : .projects
                         } label: {
-                            let openCount = model.latestFleetRequests?.openCount ?? 0
-                            HStack(spacing: 3) {
-                                Image(systemName: "checklist")
-                                    .font(.system(size: Theme.iconSize, weight: .regular))
-                                if openCount > 0 {
-                                    Text("\(openCount)")
-                                        .font(.caption2.weight(.bold).monospacedDigit())
-                                }
-                            }
-                            .foregroundStyle(openCount > 0 ? Theme.caution : Theme.muted)
+                            Image(systemName: "folder")
+                                .font(.system(size: Theme.iconSize, weight: .regular))
+                                .foregroundStyle(model.workspaceChannel == .projects ? Theme.ink : Theme.muted)
                         }
-                        .accessibilityLabel("Requests")
-                        .accessibilityIdentifier("supervisor-requests-toolbar-button")
+                        .accessibilityLabel(model.workspaceChannel == .projects ? "Back to Supervisor" : "Projects")
+                        .accessibilityIdentifier("supervisor-projects-toolbar-button")
                     }
                 }
-                // One home per destination: Conversations and Sessions here;
-                // Board, Model and Settings in More; channels in the chips /
-                // compact title menu; tasks in the Tasks tab.
+                // One home per destination: Requests, Conversations and
+                // Sessions here; Board, Model and Settings in More; channels
+                // in the chips / compact title menu; tasks in the Tasks tab.
                 ToolbarItemGroup(placement: .primaryAction) {
                     if !isUITesting && horizontalSizeClass == .compact && !availableLabels.isEmpty {
                         compactLabelFilterMenu
@@ -486,6 +473,9 @@ struct SupervisorView: View {
                         }
                         .keyboardShortcut("k", modifiers: .command)
                         .accessibilityIdentifier("open-mobile-search")
+                    }
+                    if !isUITesting {
+                        requestsToolbarButton
                     }
                     activeSessionsPill
                     Button("Conversations", systemImage: "text.bubble") {
@@ -1435,6 +1425,25 @@ struct SupervisorView: View {
     }
 
     // MARK: - Toolbar
+
+    private var requestsToolbarButton: some View {
+        let openCount = OwnerRequestBadgeCount.open(model.latestFleetRequests?.requests ?? [], windowRaw: requestsWindowRaw)
+        return Button {
+            activeSheet = .requests
+        } label: {
+            HStack(spacing: 3) {
+                Image(systemName: "checklist")
+                    .font(.system(size: Theme.iconSize, weight: .regular))
+                if openCount > 0 {
+                    Text("\(openCount)")
+                        .font(.caption2.weight(.bold).monospacedDigit())
+                }
+            }
+            .foregroundStyle(openCount > 0 ? Theme.caution : Theme.muted)
+        }
+        .accessibilityLabel(openCount > 0 ? "Requests, \(openCount) open" : "Requests")
+        .accessibilityIdentifier("supervisor-requests-toolbar-button")
+    }
 
     private var activeSessionsPill: some View {
         let label = state.map(SupervisorFormat.activePill) ?? (loadError != nil ? "Offline" : "Loading…")

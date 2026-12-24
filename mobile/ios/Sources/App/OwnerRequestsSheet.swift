@@ -30,6 +30,20 @@ enum OwnerRequestGroupMode: String, CaseIterable, Identifiable, Equatable, Senda
     var id: String { rawValue }
 }
 
+/// The count the Requests sheet opens to ("All Open" in the saved time
+/// window). Entry-point badges use it so they match the list they open,
+/// instead of an all-time total (144 on the button, 43 in the sheet).
+enum OwnerRequestBadgeCount {
+    static let windowStorageKey = "ios.requests.windowDays"
+
+    static func open(_ requests: [FleetOwnerRequest], windowRaw: Int, now: Date = Date()) -> Int {
+        let window = OwnerRequestWindow(rawValue: windowRaw) ?? .week
+        return requests.reduce(0) { total, req in
+            total + ((OwnerRequestFilter.open.matches(req) && window.matches(req, now: now)) ? 1 : 0)
+        }
+    }
+}
+
 enum OwnerRequestWindow: Int, CaseIterable, Identifiable, Equatable, Sendable {
     case today = 1
     case week = 7
@@ -937,11 +951,33 @@ private struct OwnerRequestCardView: View {
         .accessibilityIdentifier("owner-request-card-\(request.id)")
     }
 
+    // Badges wrap onto a second line instead of forcing the card wider than
+    // its pane: on a half-width Duo window a single fixed-size row (stage +
+    // turns + PR + age) was wider than the column and pushed the card off
+    // screen. The age stays pinned to the trailing edge of the first line.
     private var headerRow: some View {
-        let info = stageInfo
         let age = requestRelativeAge(request.updatedAt ?? request.createdAt)
 
-        return HStack(spacing: 6) {
+        return HStack(alignment: .top, spacing: 6) {
+            FlowLayout(spacing: 6) {
+                headerBadges
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+
+            if let age {
+                Text(age == "now" ? "now" : "\(age) ago")
+                    .font(.caption2.monospacedDigit())
+                    .foregroundStyle(Theme.muted)
+                    .fixedSize(horizontal: true, vertical: false)
+                    .padding(.top, 2.5)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var headerBadges: some View {
+        let info = stageInfo
+        Group {
             Text(info.label)
                 .font(.caption2.weight(.semibold))
                 .foregroundStyle(info.color)
@@ -966,7 +1002,7 @@ private struct OwnerRequestCardView: View {
             }
 
             if isGroupedByProject {
-                if let theme = request.theme, !theme.isEmpty {
+                if let theme = request.theme?.trimmingCharacters(in: .whitespacesAndNewlines), !theme.isEmpty {
                     Text(theme)
                         .font(.caption2.weight(.medium))
                         .foregroundStyle(Theme.muted)
@@ -1021,8 +1057,6 @@ private struct OwnerRequestCardView: View {
                 .accessibilityIdentifier("owner-request-turns-toggle-\(request.id)")
             }
 
-            Spacer(minLength: 4)
-
             if let prURL = request.githubURL {
                 Link(destination: prURL) {
                     HStack(spacing: 2.5) {
@@ -1039,13 +1073,6 @@ private struct OwnerRequestCardView: View {
                 }
                 .buttonStyle(.borderless)
                 .fixedSize(horizontal: true, vertical: false)
-            }
-
-            if let age {
-                Text(age == "now" ? "now" : "\(age) ago")
-                    .font(.caption2.monospacedDigit())
-                    .foregroundStyle(Theme.muted)
-                    .fixedSize(horizontal: true, vertical: false)
             }
         }
     }
@@ -1256,7 +1283,6 @@ private struct OwnerRequestCardView: View {
                     .padding(.horizontal, 7)
                     .padding(.vertical, 3.5)
                     .background(Color.green.opacity(0.13), in: Capsule())
-                    .fixedSize(horizontal: true, vertical: false)
                     .transition(.opacity)
             }
 
