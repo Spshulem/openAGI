@@ -25,6 +25,8 @@ import { normalizeStallReviewFailures, normalizeStallReviewRuns, normalizeStallR
 // An agent's own question does not come back when that quiet time is over:
 // it stays closed until its session changes (changedSince).
 const QUESTION_TTL_MS = 24 * 60 * 60 * 1000;
+export const OWNER_DECISION_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+const OWNER_DECISION_KINDS = new Set(["agent-ask", "agent-card", "owner-step", "prompt", "ready"]);
 const COMPLETED_NOTICE_TTL_MS = 2 * 60 * 60 * 1000;
 // A ready/mergeAsk PR card closed for a specific (prRef, askedHead) stays
 // suppressed for 30 days unless a strictly newer head commit lands.
@@ -57,10 +59,14 @@ function readyKeysEqual(a, b) {
   return false;
 }
 
-function questionTtlMs(question) {
+function questionTtlMs(question, limits = null) {
   if (question?.kind === "work-blocker") return Infinity;
   if (question?.kind === "completed" && question?.pinned !== true) {
     return COMPLETED_NOTICE_TTL_MS;
+  }
+  if (OWNER_DECISION_KINDS.has(question?.kind)) {
+    const configured = Number(limits?.ownerDecisionTtlMs);
+    if (Number.isFinite(configured) && configured > 0) return configured;
   }
   return QUESTION_TTL_MS;
 }
@@ -996,14 +1002,14 @@ function downtimeSince(downtime, since) {
 // other card counts the wall clock, and comes back by itself. The day still
 // starts when the question was put to the owner (liveSinceMs), so a Later
 // ends when the owner said and nothing a card's revision is made of moves.
-function expiryMs(question, downtime) {
+function expiryMs(question, downtime, limits = null) {
   const since = liveSinceMs(question);
-  return since + questionTtlMs(question) + (AGENT_KINDS.has(question.kind) ? downtimeSince(downtime, since) : 0);
+  return since + questionTtlMs(question, limits) + (AGENT_KINDS.has(question.kind) ? downtimeSince(downtime, since) : 0);
 }
 
-function questionHasExpired(question, now, downtime) {
+function questionHasExpired(question, now, downtime, limits = null) {
   if (question?.kind === "work-blocker") return false; // Lifetime follows the tracked goal.
-  return now >= expiryMs(question, downtime);
+  return now >= expiryMs(question, downtime, limits);
 }
 
 function restoredDowntime(raw) {
@@ -1504,7 +1510,7 @@ export class FleetStore {
       Object.assign(resolved, fields, (origin.askContext || origin.agentAskedAt || origin.originalMessage) ? origin : {}, mergedSnap ? { contextSnapshot: mergedSnap } : {}, cleanReviewBrief && !resolved.reviewBrief ? { reviewBrief: cleanReviewBrief } : {}, secondLook, {
         status: "open", answeredAt: null, resolveReason: null, reopenedAt: iso(now), updatedAt: iso(now),
         reopenHistory: [...(resolved.reopenHistory ?? []), iso(now)].filter((at) => now - Date.parse(at) <= 7 * DAY_MS),
-        lastAskedAt: iso(now), scanAskedAt: iso(now), expiresAt: iso(expiryMs(resolved, this.state.downtime))
+        lastAskedAt: iso(now), scanAskedAt: iso(now), expiresAt: iso(expiryMs(resolved, this.state.downtime, this.limits))
       });
       this._save();
       return { ...resolved, reopened: true };
@@ -1525,7 +1531,7 @@ export class FleetStore {
       answeredAt: null,
       lastAskedAt: iso(now),
       scanAskedAt: iso(now),
-      expiresAt: iso(now + questionTtlMs(fields)),
+      expiresAt: iso(now + questionTtlMs(fields, this.limits)),
       outreachId: null,
       pushedAt: null
     };
@@ -1574,7 +1580,7 @@ export class FleetStore {
         domain: clampText(stewardDelegation.domain ?? "", 48) || null
       };
     }
-    question.expiresAt = iso(expiryMs(question, this.state.downtime));
+    question.expiresAt = iso(expiryMs(question, this.state.downtime, this.limits));
     this._save();
     return { ...question };
   }
@@ -1934,7 +1940,7 @@ export class FleetStore {
 
   // Activity reporting projects expiry without retiring a question.
   activityQuestions(now = this.now()) {
-    return this.state.questions.filter((q) => q.status === "open" && !questionHasExpired(q, now, this.state.downtime));
+    return this.state.questions.filter((q) => q.status === "open" && !questionHasExpired(q, now, this.state.downtime, this.limits));
   }
 
   question(id) {
@@ -2754,7 +2760,7 @@ export class FleetStore {
     let changed = false;
     for (const question of this.state.questions) {
       if (question.status !== "open") continue;
-      if (!questionHasExpired(question, now, this.state.downtime)) continue;
+      if (!questionHasExpired(question, now, this.state.downtime, this.limits)) continue;
       question.status = "expired";
       question.expiredAt = iso(now);
       question.updatedAt = iso(now);
@@ -2779,7 +2785,7 @@ export class FleetStore {
     this.state.downtime = last && from - last.to <= DOWNTIME_JOIN_MS
       ? [...this.state.downtime.slice(0, -1), { from: Math.min(last.from, from), to: Math.max(last.to, to) }]
       : [...this.state.downtime, { from, to }].slice(-DOWNTIME_SPANS_KEPT);
-    for (const question of waiting) question.expiresAt = iso(expiryMs(question, this.state.downtime));
+    for (const question of waiting) question.expiresAt = iso(expiryMs(question, this.state.downtime, this.limits));
     this._save();
   }
 

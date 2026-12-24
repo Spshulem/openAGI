@@ -154,3 +154,57 @@ test("recordDelivery persists notification acceptance and bounded retry evidence
   assert.equal(reloaded.get(item.id).delivery.status, "accepted");
   assert.equal(reloaded.get(item.id).delivery.attempts, 2);
 });
+
+test("prune dismisses stale stalled-tasks, drops old terminal/seen items, preserves open decisions and nextSeq", () => {
+  const dir = tmpDir();
+  const baseMs = Date.parse("2026-12-24T12:00:00.000Z");
+  const day = 24 * 60 * 60 * 1000;
+  let nowMs = baseMs;
+  const s = new OutreachStore({ dir, now: () => nowMs, maxItems: 5 });
+  const release = s.holdWrites();
+
+  const oldStalled = s.append({ type: "stalled-task", title: "Old stalled", needsDecision: true });
+  oldStalled.createdAt = new Date(baseMs - 20 * day).toISOString();
+
+  const freshStalled = s.append({ type: "stalled-task", title: "Fresh stalled", needsDecision: true });
+  freshStalled.createdAt = new Date(baseMs - 2 * day).toISOString();
+
+  const oldDismissed = s.append({ type: "fleet-question", title: "Old dismissed" });
+  oldDismissed.status = "dismissed";
+  oldDismissed.decision = "dismissed";
+  oldDismissed.resolvedAt = new Date(baseMs - 20 * day).toISOString();
+
+  const recentResolved = s.append({ type: "fleet-question", title: "Recent resolved" });
+  recentResolved.status = "dismissed";
+  recentResolved.decision = "resolved";
+  recentResolved.resolvedAt = new Date(baseMs - 2 * day).toISOString();
+
+  const oldSeenInfo = s.append({ type: "scheduled-run", title: "Old info", needsDecision: false });
+  oldSeenInfo.status = "seen";
+  oldSeenInfo.createdAt = new Date(baseMs - 35 * day).toISOString();
+
+  const seqBefore = s.nextSeq;
+  const res = s.prune(baseMs);
+  release();
+  assert.equal(res.dismissed, 1);
+  assert.ok(res.removed >= 2);
+  assert.equal(s.nextSeq, seqBefore);
+  assert.equal(s.get(oldStalled.id).status, "dismissed");
+  assert.equal(s.get(oldStalled.id).needsDecision, false);
+  assert.equal(s.get(oldStalled.id).decision, "expired");
+  assert.equal(s.get(freshStalled.id).status, "unseen");
+  assert.equal(s.get(oldDismissed.id), null);
+  assert.ok(s.get(recentResolved.id), "recent resolved stays reopenable");
+  assert.equal(s.get(oldSeenInfo.id), null);
+
+  // Cap protects open unseen/needsDecision items ahead of older seen non-decision items.
+  for (let i = 0; i < 6; i += 1) {
+    const info = s.append({ type: "digest", title: `Digest ${i}`, needsDecision: false });
+    info.status = "seen";
+    info.createdAt = new Date(baseMs - day).toISOString();
+  }
+  s.prune(baseMs);
+  assert.equal(s.items.size, 5);
+  assert.ok(s.get(freshStalled.id), "open needsDecision item is protected");
+  assert.ok(s.nextSeq > seqBefore);
+});

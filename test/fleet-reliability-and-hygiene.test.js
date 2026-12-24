@@ -7,7 +7,9 @@ import { listWorkspaces } from "../src/fleet/coordinator.js";
 import { isNonSubstantiveCapturedNoise } from "../src/fleet/requests-ledger.js";
 import { HandoffWatchStore, MAX_ACTIVE_WATCH_AGE_MS } from "../src/fleet/handoff-watch.js";
 import { normalizeAskBody } from "../src/fleet/supervisor.js";
-import { FleetStore } from "../src/fleet/store.js";
+import { FleetStore, OWNER_DECISION_TTL_MS } from "../src/fleet/store.js";
+import { FleetSupervisor } from "../src/fleet/supervisor.js";
+import { resolveFleetConfig } from "../src/fleet/contracts.js";
 import { GoalContractStore, STALE_ACTIVE_CONTRACT_AGE_MS } from "../src/fleet/goal-contract.js";
 import { ActiveWorkManager, resolveCanonicalProjectName } from "../src/fleet/active-work.js";
 import { registerFleetTools } from "../src/fleet/tools.js";
@@ -259,4 +261,75 @@ test("resolveCanonicalProjectName matches existing project casing and ActiveWork
   assert.ok(aw.state.items.find((i) => i.id === "old_done").archivedAt);
   assert.equal(aw.state.items.find((i) => i.id === "fresh_done").archivedAt, null);
   assert.equal(aw.state.items.find((i) => i.id === "old_active").archivedAt, null);
+});
+
+test("FleetStore respects configured ownerDecisionTtlMs (7d) while deliver expires in 24h and completed in 2h", (t) => {
+  const cfg = resolveFleetConfig({ OPENAGI_FLEET_OWNER_DECISION_TTL_HOURS: "168" });
+  assert.equal(cfg.limits.ownerDecisionTtlMs, OWNER_DECISION_TTL_MS);
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "openagi-store-ttl-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  let now = Date.parse("2026-12-24T12:00:00Z");
+  const HOUR = 3600_000;
+  const store = new FleetStore({ dir, now: () => now, limits: { ownerDecisionTtlMs: cfg.limits.ownerDecisionTtlMs } });
+  const kinds = ["agent-ask", "agent-card", "owner-step", "prompt", "ready"];
+  const created = kinds.map((kind) => store.upsertQuestion({ dedupeKey: `k:${kind}`, kind, threadKey: `paseo:${kind}`, title: kind }));
+  const deliver = store.upsertQuestion({ dedupeKey: "k:deliver", kind: "deliver", title: "deliver" });
+  const completed = store.upsertQuestion({ dedupeKey: "k:completed", kind: "completed", title: "completed", needsYou: false });
+
+  now += 3 * HOUR;
+  assert.equal(store.question(completed.id).status, "expired");
+  assert.equal(store.question(deliver.id).status, "open");
+
+  now += 22 * HOUR; // 25h total
+  store.takeExpired();
+  assert.equal(store.question(deliver.id).status, "expired", "deliver expires after 24h");
+  for (const q of created) {
+    assert.equal(store.question(q.id).status, "open", `${q.kind} should stay open past 24h`);
+  }
+
+  now += OWNER_DECISION_TTL_MS;
+  store.takeExpired();
+  for (const q of created) {
+    assert.equal(store.question(q.id).status, "expired", `${q.kind} expires after 7d`);
+  }
+});
+
+test("FleetSupervisor.getRequestsFast caches the full unfiltered 90-day result across narrow calls", (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "openagi-req-cache-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const now = Date.parse("2026-12-24T12:00:00Z");
+  const sup = new FleetSupervisor({
+    dataDir: dir,
+    now: () => now,
+    runtime: { codingStore: { listAllChats: () => [], readAllEvents: () => [] } },
+    config: { paseo: { enabled: false } }
+  });
+  let reconcileCalls = 0;
+  Object.defineProperty(sup, "requestsLedger", {
+    configurable: true,
+    value: {
+      reconcile: (opts) => {
+        reconcileCalls += 1;
+        assert.equal(opts.statusFilter, null);
+        assert.equal(opts.projectFilter, null);
+        assert.equal(opts.windowDays, 90);
+        return {
+          at: new Date(now).toISOString(),
+          items: [
+            { id: "r1", stage: "waiting_on_you", status: "blocked", project: "BuildBetter", createdAt: new Date(now - 2 * 86400_000).toISOString() },
+            { id: "r2", stage: "done", status: "done", project: "openAGI", createdAt: new Date(now - 40 * 86400_000).toISOString() }
+          ]
+        };
+      }
+    }
+  });
+  sup.getState = () => ({ questions: [], cards: [] });
+  sup.getPortfolio = () => ({ projects: [] });
+  const narrow = sup.getRequestsFast({ status: "blocked", project: "BuildBetter", windowDays: 14 });
+  assert.equal(reconcileCalls, 1);
+  assert.equal(narrow.items.length, 1);
+  assert.equal(narrow.items[0].id, "r1");
+  const wide = sup.getRequestsFast({ windowDays: 90 });
+  assert.equal(reconcileCalls, 1, "subsequent 90d unfiltered call must hit cache");
+  assert.equal(wide.items.length, 2);
 });

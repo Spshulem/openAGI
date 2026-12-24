@@ -12984,8 +12984,9 @@ Command preview: ${card.command ?? "(not supplied)"}`,
   // reconcileOwnerRequestIntake() on the normal fleet cadence.
   getRequestsFast({ limit = 250, status = null, project = null, windowDays = 14, filterByWindow = false } = {}) {
     const now = this.now();
+    const cacheWindowDays = Math.max(90, windowDays);
     const cached = this._fastRequestsCache;
-    if (cached && cached.windowDays >= windowDays && now - cached.cachedAt < 15_000) {
+    if (cached && cached.windowDays >= windowDays && now - cached.cachedAt < 45_000) {
       return this._filterFastRequests(cached.result, { limit, status, project, windowDays, filterByWindow, now });
     }
     const state = this.getState();
@@ -13001,17 +13002,15 @@ Command preview: ${card.command ?? "(not supplied)"}`,
       activeWork,
       ...this.requestDirectiveOptions(),
       followThroughWatches: this.store.state.followThroughWatches,
-      now: this.now(),
-      // Cache the full bounded dashboard view; apply the caller's limit only
-      // when returning it so a first small request cannot truncate later
-      // refreshes for the Requests page.
+      // Cache the full unfiltered 90-day dashboard view; apply caller filters
+      // in _filterFastRequests so a narrow/short request never poisons the cache.
       limit: 400,
-      statusFilter: status,
-      projectFilter: project,
-      windowDays: Math.max(90, windowDays),
+      statusFilter: null,
+      projectFilter: null,
+      windowDays: cacheWindowDays,
       now
     });
-    this._fastRequestsCache = { cachedAt: now, windowDays, result };
+    this._fastRequestsCache = { cachedAt: now, windowDays: cacheWindowDays, result };
     return this._filterFastRequests(result, { limit, status, project, windowDays, filterByWindow, now });
   }
 
