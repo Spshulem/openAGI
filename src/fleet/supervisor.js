@@ -270,6 +270,16 @@ export function extractUnlinkedLocalMediaPaths(text) {
  */
 export function matchMissingPreviewBeforePublishAsk(question, { ownerRules = [], thread = null } = {}) {
   if (!question) return null;
+  // Never bounce raw tool-permission prompts (e.g. Bash/Edit "Allow?"):
+  // project titles like "Bob on calls launch" or script paths mentioning
+  // `video-v2/` must never be mistaken for publish/media review asks.
+  if (
+    question.kind === "prompt"
+    || question.meta?.paseoPermissionId
+    || question.meta?.paseoPermissionTool
+  ) {
+    return null;
+  }
   const options = Array.isArray(question.options) ? question.options.map((o) => String(o ?? "").trim()) : [];
   const itemTexts = Array.isArray(question.meta?.items)
     ? question.meta.items.flatMap((it) => [it?.question, it?.title, it?.body, ...(Array.isArray(it?.options) ? it.options : [])])
@@ -19906,7 +19916,7 @@ Command preview: ${card.command ?? "(not supplied)"}`,
       // preview link BEFORE pushing a dead-end card to the owner's phone.
       if (
         this.mode === "auto"
-        && ["prompt", "agent-ask", "agent-card", "stuck"].includes(fields.kind)
+        && ["agent-ask", "agent-card", "stuck"].includes(fields.kind)
         && fields.threadKey
         && !fields.mergeAsk
         && !fields.meta?.ownerGate
@@ -20134,7 +20144,10 @@ Command preview: ${card.command ?? "(not supplied)"}`,
         // cards are bounced immediately to ask for a Tailscale preview link.
         this._autoPreviewBounceAttempted ??= new Set();
         const previewBounceKey = `${openQ.threadKey}:${openQ.dedupeKey || openQ.id}`;
-        const previewBounceMatch = !this._autoPreviewBounceAttempted.has(previewBounceKey)
+        const previewBounceMatch = (
+          ["agent-ask", "agent-card", "stuck"].includes(openQ.kind)
+          && !this._autoPreviewBounceAttempted.has(previewBounceKey)
+        )
           ? matchMissingPreviewBeforePublishAsk(openQ, {
               ownerRules: ownerStandingRules(this.runtime?.memory ?? null),
               thread: targetThread

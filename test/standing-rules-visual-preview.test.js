@@ -345,4 +345,33 @@ test("matchMissingPreviewBeforePublishAsk bounces publish/boost asks lacking pre
   };
   assert.equal(matchMissingPreviewBeforePublishAsk(storeAssetAsk, { ownerRules: rules })?.reason, "standing-rule-visual-preview-required");
   assert.equal(matchMissingPreviewBeforePublishAsk(storeAssetAsk, { ownerRules: [] }), null);
+
+  // Never bounce raw tool-permission prompts (Bash/Edit Allow?), even if the
+  // project title says "launch" or the command path mentions a video folder.
+  assert.equal(
+    matchMissingPreviewBeforePublishAsk(
+      {
+        kind: "prompt",
+        title: "Bob on calls launch: allow Bash?",
+        body: "Run sed on '../../2026-12-14/video-v2/snaps/capture-f3.sh'",
+        options: ["Allow", "Deny"],
+        meta: { paseoPermissionId: "permission-123", paseoPermissionTool: "Bash" }
+      },
+      { ownerRules: rules }
+    ),
+    null
+  );
+  assert.equal(
+    matchMissingPreviewBeforePublishAsk(
+      {
+        kind: "agent-ask",
+        title: "Allow Bash?",
+        body: "Watch output/flight11/reel.mp4",
+        options: ["Allow", "Deny"],
+        meta: { paseoPermissionTool: "Bash" }
+      },
+      { ownerRules: rules }
+    ),
+    null
+  );
 });
