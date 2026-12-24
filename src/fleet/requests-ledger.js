@@ -61,7 +61,11 @@ export function isNonSubstantiveCapturedNoise(text) {
     || SCHEDULED_OR_SYSTEM_PREFIX_RE.test(s)
     || MULTI_CONFIRM_REPLY_RE.test(s)
     || NOISE_ONLY_RE.test(s)
-    || /^status\??$/i.test(s);
+    || /^status\??$/i.test(s)
+    || /^(?:your\s+session\s+was\s+upgraded\s+to\b|your\s+response\s+above\s+was\s+cut\s+off\s+mid[- ]?stream\b|your\s+previous\s+turn\s+exited\s+with\s+code\b)/i.test(s)
+    || /^(?:what(?:'s|s|\s+is)?\s+(?:left|next|the\s+status)(?:\s+or\s+(?:left|next))?)\??$/i.test(s)
+    || /^(?:yes,?\s+)?(?:finish|continue|resume|keep\s+going)(?:\s+the\s+work)?[.!?]*$/i.test(s)
+    || /^(?:how\s+come|why)\s+(?:it['’]?s|is\s+it)\s+stopping\b/i.test(s);
 }
 
 function isCapturedNoiseRow(row) {

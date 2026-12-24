@@ -188,6 +188,18 @@ const ROUTINE_WORKSTART_NEGATIVE_RE = /^(?:no\b|later\b|wait\b|hold\b|keep\b.*\b
 const ROUTINE_WORKSTART_TEXT_RE = /\b(?:start|begin|kick\s+off|proceed|continue|run\s+(?:the\s+)?tests?|move\s+forward|keep\s+going)\b/i;
 const ROUTINE_WORKSTART_RED_LINE_RE = /\b(?:merge|prod(?:uction)?|deploy|publish|release|app\s+store|testflight|delete|drop\s+table|truncate|send\s+(?:email|message|outreach)|charge|billing|spend|paid\s+plan|enable\s+for\s+(?:everyone|all\s+users|customers)|turn\s+(?:it\s+)?on\s+in\s+prod)\b/i;
 
+export function normalizeAskBody(rawBody, fallbackText = "", maxChars = 900) {
+  const clean = (value) => String(value ?? "").replace(/\s+needs\s+you:?\s*$/i, "").trim();
+  const primary = clean(rawBody);
+  const isStub = !primary || primary.length < 25 || /^[….\s*-]*needs\s+you:?\s*$/i.test(primary);
+  if (!isStub) return clampTailLines(redactSecrets(primary), maxChars);
+  const fallback = clean(fallbackText);
+  if (fallback && fallback.length >= 25 && !/^[….\s*-]*needs\s+you:?\s*$/i.test(fallback)) {
+    return clampTailLines(redactSecrets(fallback), maxChars);
+  }
+  return clampTailLines(redactSecrets(primary || fallback), maxChars);
+}
+
 /**
  * Matches routine "should I start / proceed with in-scope work?" asks that
  * should auto-continue when the owner already directed the work, while
@@ -18964,11 +18976,14 @@ Command preview: ${card.command ?? "(not supplied)"}`,
         const result = sessionOutcome(fields, { thread, classified, pr: threadPr,
           goal: this.decisionGoal(thread.key, threadPrRef), verified: questionHasVerifiedOwnerBlocker(fields, { kind: "completed" }) });
         if (!result || result.kind === "waiting") continue;
+        const isCompletedInfoOnly = !result.owner && (!Array.isArray(result.options) || result.options.length === 0);
         asks.push({ threadKey: thread.key, action: "ask-user", playbook: null, question: {
           ...fields, kind: result.owner ? "owner-step" : "completed",
           dedupeKey: "completed:" + thread.key + ":" + (stampIso || "latest"),
-          title: result.headline, body: clampTailLines(redactSecrets(bodySource), 900),
-          options: result.options, ...(result.owner ? { meta: { ownerBlocker: "true" } } : {})
+          title: result.headline, body: normalizeAskBody(bodySource, thread.lastAgentFull || thread.lastAgentText || "", 900),
+          options: result.options,
+          ...(isCompletedInfoOnly ? { needsYou: false } : {}),
+          ...(result.owner ? { meta: { ownerBlocker: "true" } } : {})
         } });
         askedThreadKeys.add(thread.key);
         continue;
