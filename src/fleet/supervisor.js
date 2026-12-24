@@ -229,27 +229,47 @@ export function matchRoutineWorkStartAsk(question, { thread = null, activeGoal =
 
 const VISUAL_RULE_CUE_RE = /\b(?:visual(?:ly)?|preview|tailscale|see\s+it|inspect|watch|link)\b/i;
 const PUBLISH_RULE_CUE_RE = /\b(?:publish|upload|schedule|boost|post|ad|ads|short|video|content)\b/i;
-const PUBLISH_ASK_ACTION_RE = /\b(?:upload|publish|schedule|boost|post|promote|launch)\b/i;
-const PUBLISH_ASK_SUBJECT_RE = /\b(?:short|video|reel|tiktok|youtube|linkedin|instagram|ad|ads|campaign|creative|post|content|thumbnail)\b/i;
+const PUBLISH_ASK_ACTION_RE = /\b(?:upload|publish|schedule|boost|post|promote|launch|ship|release|distribute|submit|testflight)\b/i;
+const PUBLISH_ASK_SUBJECT_RE = /\b(?:short|video|reel|music|audio|recording|clip|demo|tiktok|youtube|linkedin|instagram|ad|ads|campaign|creative|post|content|thumbnail|screenshot|store\s+assets?)\b/i;
 const NON_GITHUB_PREVIEW_URL_RE = /https?:\/\/(?!(?:www\.)?github\.com\/[^\s/]+\/[^\s/]+\/(?:pull|issues)\b)\S+/i;
-const PREVIEW_MEDIA_RE = /\.ts\.net\b|\/api\/media\/|!\[[^\]]*\]\(/i;
+const PREVIEW_MEDIA_RE = /\.ts\.net\b|https?:\/\/100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.\d{1,3}\.\d{1,3}\b|\/api\/media\/|!\[[^\]]*\]\(/i;
+const LOCAL_MEDIA_FILE_PATH_RE = /(?:^|[\s`"'(\[])((?:~\/|\/|\.\.?\/|[a-zA-Z0-9_.-]+\/)[a-zA-Z0-9_./-]+\.(?:mp4|mov|webm|m4v|mkv|avi|mp3|wav|m4a|ogg|aac|flac|png|jpe?g|webp|gif|svg|pdf|html|htm))(?=$|[\s`"'),.;:!?\]])/gi;
+const LOCAL_MEDIA_REVIEW_ACTION_RE = /\b(?:watch|listen(?:\s+to)?|hear|play|view|inspect|judge|preview|check\s+out|review|open|look\s+at|you\s+do)\b/i;
+const BLIND_MEDIA_REVIEW_ACTION_RE = /\b(?:watch|listen(?:\s+to)?|play|judge|hear)\b/i;
+const MEDIA_REVIEW_SUBJECT_RE = /\b(?:reel|video|clip|recording|demo|audio|music|sound|voiceover|track|song|screenshot|screen\s*recording|mockup|render|animation|short|thumbnail|storyboard|deck|pdf)\b/i;
+
+export function extractUnlinkedLocalMediaPaths(text) {
+  const cleaned = String(text ?? "")
+    .replace(/https?:\/\/[^\s)>"'`]+/gi, " ")
+    .replace(/\/api\/media\/[^\s)>"'`]+/gi, " ");
+  const found = [];
+  const seen = new Set();
+  for (const m of cleaned.matchAll(LOCAL_MEDIA_FILE_PATH_RE)) {
+    const p = String(m[1] ?? "").trim();
+    if (!p || seen.has(p)) continue;
+    seen.add(p);
+    found.push(p);
+    if (found.length >= 4) break;
+  }
+  return found;
+}
 
 /**
- * Matches publish/upload/schedule/boost approval asks for videos, shorts, ads,
- * or public content when an active owner standing rule requires visual preview
- * links first and no preview link/media is present yet.
- * Bouncing back asks only for read-only preview links and explicitly holds off
- * on publishing or spend — it never approves a Hard Red Line.
+ * Matches asks that require visual/audio inspection before the owner can act,
+ * when no clickable preview link/media is present yet:
+ *   1. Universal local-media review gate (no memory prerequisite): the agent
+ *      tells the owner to watch/listen/review/judge a bare local file path
+ *      (e.g. `output/flight11/reel.mp4`) or a reel/video/audio asset with no
+ *      Tailscale/HTTPS/Hub preview link.
+ *   2. Standing visual-preview rule gate: publish/upload/schedule/boost/ship
+ *      approval asks for visual/media/content items when an active owner
+ *      standing rule requires Tailscale preview links first.
+ * Bouncing back asks only for read-only Tailscale preview/download links and
+ * explicitly holds off on publishing, shipping, deleting, or spend — it never
+ * approves a Hard Red Line.
  */
 export function matchMissingPreviewBeforePublishAsk(question, { ownerRules = [], thread = null } = {}) {
   if (!question) return null;
-  const rulesList = Array.isArray(ownerRules) ? ownerRules : [];
-  const matchingRule = rulesList.find((rule) => {
-    const text = typeof rule === "string" ? rule : String(rule?.content ?? "");
-    return VISUAL_RULE_CUE_RE.test(text) && PUBLISH_RULE_CUE_RE.test(text);
-  });
-  if (!matchingRule) return null;
-  const ruleText = typeof matchingRule === "string" ? matchingRule : String(matchingRule?.content ?? "");
   const options = Array.isArray(question.options) ? question.options.map((o) => String(o ?? "").trim()) : [];
   const itemTexts = Array.isArray(question.meta?.items)
     ? question.meta.items.flatMap((it) => [it?.question, it?.title, it?.body, ...(Array.isArray(it?.options) ? it.options : [])])
@@ -257,11 +277,11 @@ export function matchMissingPreviewBeforePublishAsk(question, { ownerRules = [],
   const askText = [
     question.title,
     question.body,
-    question.contextSnapshot,
+    question.askContext,
+    typeof question.contextSnapshot === "string" ? question.contextSnapshot : "",
     ...options,
     ...itemTexts
   ].filter(Boolean).join(" ").trim();
-  if (!PUBLISH_ASK_ACTION_RE.test(askText) || !PUBLISH_ASK_SUBJECT_RE.test(askText)) return null;
   const evidenceText = [
     askText,
     question.originalMessage,
@@ -272,6 +292,37 @@ export function matchMissingPreviewBeforePublishAsk(question, { ownerRules = [],
     thread?.lastAgentText
   ].filter(Boolean).join(" ");
   if (NON_GITHUB_PREVIEW_URL_RE.test(evidenceText) || PREVIEW_MEDIA_RE.test(evidenceText)) return null;
+
+  // 1. Universal gate: agent asks owner to watch/listen/judge/review a local
+  // media file path (e.g. `output/flight11/reel.mp4`) or media asset with no
+  // viewable Tailscale/HTTPS link.
+  const localPaths = extractUnlinkedLocalMediaPaths(evidenceText);
+  const asksToInspectLocalFile = localPaths.length > 0 && LOCAL_MEDIA_REVIEW_ACTION_RE.test(evidenceText);
+  const asksToWatchOrListenBlind = BLIND_MEDIA_REVIEW_ACTION_RE.test(askText) && MEDIA_REVIEW_SUBJECT_RE.test(askText);
+  if (asksToInspectLocalFile || asksToWatchOrListenBlind) {
+    const pathList = localPaths.length ? ` (${localPaths.join(", ")})` : "";
+    const targetDesc = localPaths.length
+      ? localPaths.map((p) => `\`${p}\``).join(", ")
+      : "the media you asked Spencer to review";
+    const cwd = thread?.paseoCwd ?? question?.contextSnapshot?.paseoCwd ?? null;
+    const hostHint = cwd ? ` from \`${cwd}\`` : "";
+    return {
+      reason: "unlinked-local-media-review",
+      localPaths,
+      ruleText: "Owner reviews media from iPhone/Mac over Tailscale and cannot open bare local file paths.",
+      replyMessage: `Hold off on shipping, publishing, or deleting. Spencer reviews from his iPhone over Tailscale and cannot open local file paths${pathList}. Serve a Tailscale-accessible preview/download URL for ${targetDesc}${hostHint} (using \`tailscale serve\` or a Tailscale-bound HTTP server with HTTP Range support for video/audio playback, verified returning HTTP 200 over Tailscale), then re-ask with the clickable link attached.`
+    };
+  }
+
+  // 2. Standing visual-preview rule gate before publish/boost/ship asks.
+  const rulesList = Array.isArray(ownerRules) ? ownerRules : [];
+  const matchingRule = rulesList.find((rule) => {
+    const text = typeof rule === "string" ? rule : String(rule?.content ?? "");
+    return VISUAL_RULE_CUE_RE.test(text) && PUBLISH_RULE_CUE_RE.test(text);
+  });
+  if (!matchingRule) return null;
+  const ruleText = typeof matchingRule === "string" ? matchingRule : String(matchingRule?.content ?? "");
+  if (!PUBLISH_ASK_ACTION_RE.test(askText) || !PUBLISH_ASK_SUBJECT_RE.test(askText)) return null;
   return {
     reason: "standing-rule-visual-preview-required",
     ruleText,
@@ -19850,6 +19901,68 @@ Command preview: ${card.command ?? "(not supplied)"}`,
           }
         }
       }
+      // Bounce newly arrived asks that tell the owner to watch/review a local
+      // file path or publish visual/media content without a clickable Tailscale
+      // preview link BEFORE pushing a dead-end card to the owner's phone.
+      if (
+        this.mode === "auto"
+        && ["prompt", "agent-ask", "agent-card", "stuck"].includes(fields.kind)
+        && fields.threadKey
+        && !fields.mergeAsk
+        && !fields.meta?.ownerGate
+        && fields.meta?.ownerBlocker !== "true"
+        && !store.mutedUntil(fields.threadKey)
+        && !(byKey.get(fields.threadKey)?.watchOnly || askThread?.watchOnly)
+        && allowsAutonomousPaseoAction(byKey.get(fields.threadKey) ?? askThread, config, this.runtime)
+        && sends < config.limits.maxSendsPerTick
+      ) {
+        const targetThread = byKey.get(fields.threadKey) ?? askThread;
+        this._autoPreviewBounceAttempted ??= new Set();
+        const previewBounceKey = `${fields.threadKey}:${question.dedupeKey || question.id}`;
+        const previewBounceMatch = !this._autoPreviewBounceAttempted.has(previewBounceKey)
+          ? matchMissingPreviewBeforePublishAsk(question, {
+              ownerRules: ownerStandingRules(this.runtime?.memory ?? null),
+              thread: targetThread
+            })
+          : null;
+        if (previewBounceMatch && targetThread) {
+          const route = chooseRoute(targetThread, "auto", this.lastDelivery);
+          const uiKey = route === "computer-use" ? uiTargetFor(targetThread)?.targetKey ?? null : null;
+          if (route && !(deferUi && route === "computer-use") && !(uiKey && typedInto.has(uiKey))) {
+            this._autoPreviewBounceAttempted.add(previewBounceKey);
+            const actor = { by: "supervisor-rule", via: previewBounceMatch.reason };
+            const sent = await this.deliverToAsker(question, "Send Tailscale preview links first", previewBounceMatch.replyMessage, {
+              startedAt: started,
+              ownerChoice: "Send Tailscale preview links first",
+              actor
+            });
+            if (sent?.delivery?.status === "sent" || sent?.delivery?.status === "queued") {
+              sends += 1;
+              attempted.add(targetThread.key);
+              autoAnsweredThreads.add(targetThread.key);
+              this._lastTickAutoResolved.push(clampText(`Requested Tailscale preview link: ${question.title}`, 110));
+              if (uiKey) typedInto.add(uiKey);
+              store.answerQuestion(question.id, "Send Tailscale preview links first", actor);
+              this.resolveOutreach(question, "Send Tailscale preview links first", "acted");
+              store.recordAction({
+                kind: "nudge",
+                playbook: previewBounceMatch.reason,
+                threadKey: targetThread.key,
+                route: sent.delivery.route ?? route,
+                status: sent.delivery.status,
+                reason: previewBounceMatch.reason === "unlinked-local-media-review"
+                  ? "auto-requested Tailscale link for bare local media review ask"
+                  : "auto-requested Tailscale preview links before publish/boost approval",
+                questionId: question.id,
+                answeredBy: actor.by,
+                answeredVia: actor.via,
+                at
+              });
+              continue;
+            }
+          }
+        }
+      }
       // Historical Owner-Decision Precedent Engine: auto-resolve read-only permissions
       // (`prec_readonly_bash`), owner reviewer policy, consistent historical owner
       // precedents (`>= 0.85`), and reversible goal-progression steps without ever
@@ -20012,21 +20125,13 @@ Command preview: ${card.command ?? "(not supplied)"}`,
         // closes them cleanly without restarting completed sessions or racing
         // mid-review owner answers.
         if (settledReason || (openQ.kind !== "prompt" && !standing(openQ) && decided)) continue;
-        const ledger = store.ledgerFor(targetThread.key);
-        const lastNudgeMs = Math.max(
-          Date.parse(ledger.lastNudgeAt ?? "") || 0,
-          Date.parse(ledger.nudges.at(-1)?.at ?? "") || 0
-        );
-        if (openQ.kind !== "prompt") {
-          if (started - lastNudgeMs < config.limits.nudgeCooldownMs) continue;
-          if ((ledger.attemptsWithoutProgress ?? 0) >= config.limits.maxNudgesWithoutProgress) continue;
-        }
         const route = chooseRoute(targetThread, "auto", this.lastDelivery);
         if (!route) continue;
         const uiKey = route === "computer-use" ? uiTargetFor(targetThread)?.targetKey ?? null : null;
         if ((deferUi && route === "computer-use") || (uiKey && typedInto.has(uiKey))) continue;
-        const openGoal = this.activeWork.findActiveGoalForThread(openQ.threadKey, openPrRef);
-        const hasActiveWatch = Boolean(this.handoffWatches?.listActive?.().some((w) => w.threadKey === openQ.threadKey));
+        // Missing-preview / unlinked local-media bounce runs even within nudge
+        // cooldown (bounded once per dedupeKey) so dead-end "Watch output/.../reel.mp4"
+        // cards are bounced immediately to ask for a Tailscale preview link.
         this._autoPreviewBounceAttempted ??= new Set();
         const previewBounceKey = `${openQ.threadKey}:${openQ.dedupeKey || openQ.id}`;
         const previewBounceMatch = !this._autoPreviewBounceAttempted.has(previewBounceKey)
@@ -20037,7 +20142,7 @@ Command preview: ${card.command ?? "(not supplied)"}`,
           : null;
         if (previewBounceMatch) {
           this._autoPreviewBounceAttempted.add(previewBounceKey);
-          const actor = { by: "supervisor-rule", via: "owner-rule-visual-preview" };
+          const actor = { by: "supervisor-rule", via: previewBounceMatch.reason };
           const sent = await this.deliverToAsker(openQ, "Send Tailscale preview links first", previewBounceMatch.replyMessage, {
             startedAt: started,
             ownerChoice: "Send Tailscale preview links first",
@@ -20047,17 +20152,19 @@ Command preview: ${card.command ?? "(not supplied)"}`,
             sends += 1;
             attempted.add(targetThread.key);
             autoAnsweredThreads.add(targetThread.key);
-            this._lastTickAutoResolved.push(clampText(`Requested preview links per standing rule: ${openQ.title}`, 110));
+            this._lastTickAutoResolved.push(clampText(`Requested Tailscale preview link: ${openQ.title}`, 110));
             if (uiKey) typedInto.add(uiKey);
             store.answerQuestion(openQ.id, "Send Tailscale preview links first", actor);
             this.resolveOutreach(openQ, "Send Tailscale preview links first", "acted");
             store.recordAction({
               kind: "nudge",
-              playbook: "owner-rule-visual-preview",
+              playbook: previewBounceMatch.reason,
               threadKey: targetThread.key,
               route: sent.delivery.route ?? route,
               status: sent.delivery.status,
-              reason: "auto-requested Tailscale preview links before publish/boost approval",
+              reason: previewBounceMatch.reason === "unlinked-local-media-review"
+                ? "auto-requested Tailscale link for bare local media review ask"
+                : "auto-requested Tailscale preview links before publish/boost approval",
               questionId: openQ.id,
               answeredBy: actor.by,
               answeredVia: actor.via,
@@ -20066,6 +20173,17 @@ Command preview: ${card.command ?? "(not supplied)"}`,
             continue;
           }
         }
+        const ledger = store.ledgerFor(targetThread.key);
+        const lastNudgeMs = Math.max(
+          Date.parse(ledger.lastNudgeAt ?? "") || 0,
+          Date.parse(ledger.nudges.at(-1)?.at ?? "") || 0
+        );
+        if (openQ.kind !== "prompt") {
+          if (started - lastNudgeMs < config.limits.nudgeCooldownMs) continue;
+          if ((ledger.attemptsWithoutProgress ?? 0) >= config.limits.maxNudgesWithoutProgress) continue;
+        }
+        const openGoal = this.activeWork.findActiveGoalForThread(openQ.threadKey, openPrRef);
+        const hasActiveWatch = Boolean(this.handoffWatches?.listActive?.().some((w) => w.threadKey === openQ.threadKey));
         this._autoWorkStartAttempted ??= new Set();
         const workStartKey = `${openQ.threadKey}:${openQ.dedupeKey || openQ.id}`;
         const workStartMatch = !this._autoWorkStartAttempted.has(workStartKey)
