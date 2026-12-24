@@ -115,6 +115,7 @@ const REPLY_MAX = 2000;
 // first: still running, may go through, never resent automatically. The act
 // keeps running; its idempotency key returns the real outcome to a retry.
 export const CARD_ACT_ANSWER_MS = 170_000;
+export const REMOTE_SCAN_WAIT_CAP_MS = 45_000;
 export const STILL_RUNNING_RESULT = Object.freeze({
   ok: false, kind: "unconfirmed", status: "unconfirmed", outcome: "ambiguous", stillRunning: true,
   detail: "OpenAGI is still working on this. It may go through: check the card before sending it again. It is not resent automatically.",
@@ -2011,7 +2012,9 @@ export function createFleetRoute({ supervisor, pendingActions, dataDir, actAnswe
           // running if it must.
           if (remote && Number.isFinite(deadlineAt)) {
             let timer;
-            const cutoff = new Promise((resolve) => { timer = setTimeout(resolve, Math.max(0, deadlineAt - DEADLINE_MARGIN_MS - Date.now()), false); });
+            const remainingMs = Math.max(0, deadlineAt - DEADLINE_MARGIN_MS - Date.now());
+            const waitMs = Math.min(REMOTE_SCAN_WAIT_CAP_MS, remainingMs);
+            const cutoff = new Promise((resolve) => { timer = setTimeout(resolve, waitMs, false); });
             const done = await Promise.race([Promise.resolve(scan).then(() => true), cutoff]).finally(() => clearTimeout(timer));
             if (!done) Promise.resolve(scan).catch(() => {});
           } else await scan;
