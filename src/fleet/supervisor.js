@@ -4758,13 +4758,13 @@ export class FleetSupervisor {
     const now = this.now();
     const since = new Date(now - ANALYTICS_RETENTION_MS).toISOString();
     // Sessions the scan sees that the search index has not taken in.
-    const sessionRows = this.sessionIndex.sessionFactsSince(since);
+    const sessionRows = this.sessionIndex.sessionFactsSince(since, (key) => this.allDiscoveredThreads.get(key));
     const indexed = new Set(sessionRows.flatMap((row) => [row.key, ...(row.meta.aliases ?? [])]));
     for (const thread of this.allDiscoveredThreads.values()) {
       if (indexed.has(thread.key) || !(thread.lastActivityAt >= since)) continue;
       sessionRows.push({ key: thread.key, kind: thread.kind, provider: thread.meta?.provider ?? thread.provider ?? thread.kind, title: thread.title,
         repo: thread.repo ?? null, workspace: thread.workspace ?? null, status: thread.agentStatus ?? null, archived: thread.archived === true,
-        lastActivityAt: thread.lastActivityAt, openChat: thread.openChat ?? null,
+        lastActivityAt: thread.lastActivityAt, openChat: thread.openChat ?? null, prRefs: thread.prRefs ?? [],
         meta: { ...thread.meta, project: thread.project ?? thread.meta?.project ?? null, prRef: thread.pr?.ref ?? null } });
     }
     const input = {

@@ -14,7 +14,7 @@ Open **Supervisor → Analytics**, or go to `/fleet/analytics`. The screenshots 
 | --- | --- |
 | Pull requests | Every PR the Supervisor saw that is open now or had activity in the window, whoever opened it. The tile also says how many a session, decision card or goal names. |
 | Merged, closed | GitHub's own state and time for those PRs. |
-| Stalled | Open, with no push, update or session activity for 3 days. An open PR that GitHub has not confirmed for more than 3 days shows as "State not known". |
+| Stalled | Open, with no push, update or activity in its own session for 3 days. A session that only mentions a PR is linked to it but does not count as activity. An open PR that GitHub has not confirmed for more than 3 days shows as "State not known". |
 | Verified | Goals the Supervisor or the owner confirmed. A finished turn is not enough. |
 | Stuck | Goals waiting on the owner or blocked. One the session replaced, or whose record is gone, shows as "Replaced or dropped" instead. |
 | Decisions | Needs You cards by how each one ended. Tool-call approvals are a separate table, read from the answering server's receipts. |
@@ -40,6 +40,6 @@ The log holds keys, titles, states and times. It does not hold message text.
 
 In Chromium: the 7, 30 and 90 day views, project and repository filters, picking a bar, Show more, the breakdown tabs, light and dark, and 390 px width.
 
-A preview on BuildBot3 ran one real scan with an isolated data folder, observe mode and read-only commands: Claude and Codex sessions plus GitHub, with Paseo and other sources off. It logged sessions and PRs without errors and sent nothing. A second server process then read that report over HTTP, and the headline counts matched the records behind them at 7, 30 and 90 days.
+A preview on BuildBot3 ran one real scan with an isolated data folder, observe mode and read-only commands: Claude and Codex sessions plus GitHub, with Paseo and other sources off. It logged sessions and PRs without errors and sent nothing. A second server process then read that report over HTTP, and every clickable number and bar matched the list it opens at 7, 30 and 90 days.
 
 Not checked: the installed service, Paseo sessions in a live scan, and the paired-computer connection itself (the preview used plain HTTP in its place).

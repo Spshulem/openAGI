@@ -96,7 +96,9 @@ function mergeSessions(rows, log) {
     const session = {
       key: main.key, kind: main.kind, title: clean(main.title), status: main.status,
       repo: first((row) => row.repo), workspace: first((row) => row.workspace), project: first((row) => row.meta.project) ?? own?.project ?? null,
-      prRefs: [...new Set(group.map((row) => terminalKey(row.meta.prRef)).filter(Boolean))],
+      // Its own PR, and every PR it names (which may only be a mention).
+      mainRefs: [...new Set(group.map((row) => terminalKey(row.meta.prRef)).filter(Boolean))],
+      prRefs: [...new Set([...group.map((row) => row.meta.prRef), ...group.flatMap((row) => row.prRefs ?? [])].map((ref) => terminalKey(ref)).filter(Boolean))],
       agent: agentName(own?.provider ?? main.provider, main.kind),
       model: logged.find((row) => row.model)?.model ?? null,
       serverId: main.meta.serverId ?? null,
@@ -149,8 +151,8 @@ function build({ log = null, sessionRows = [], usage = null, evidence = {}, days
   };
   const placeOf = ({ key = null, ref = null, repo: named = null, project: label = null, workspace = null }) => {
     const session = byKey.get(key) ?? null;
-    const at = repoOf(parsePrRef(ref)?.repo ?? named ?? session?.repo ?? (session?.prRefs.length === 1 ? parsePrRef(session.prRefs[0])?.repo : null));
-    const id = projects.resolve({ key: session?.key ?? key, ref: ref ?? session?.prRefs[0] ?? null, repo: at,
+    const at = repoOf(parsePrRef(ref)?.repo ?? named ?? session?.repo ?? (session?.mainRefs.length === 1 ? parsePrRef(session.mainRefs[0])?.repo : null));
+    const id = projects.resolve({ key: session?.key ?? key, ref: ref ?? session?.mainRefs[0] ?? null, repo: at,
       project: label ?? session?.project ?? null, workspace: workspace ?? session?.workspace ?? null });
     return { projectId: id ?? "", project: projects.names.get(id) ?? UNASSIGNED, repo: at ?? NO_REPO };
   };
@@ -161,6 +163,7 @@ function build({ log = null, sessionRows = [], usage = null, evidence = {}, days
 
   for (const session of sessions) Object.assign(session, place({ key: session.key }));
   const localTokens = [];
+  const spenders = new Map();
   let unlinkedTokens = 0;
   for (const row of usage?.rows ?? []) {
     const at = ms(row.day);
@@ -169,6 +172,12 @@ function build({ log = null, sessionRows = [], usage = null, evidence = {}, days
     const owner = session ?? { projectId: "", project: UNASSIGNED, repo: NO_REPO };
     if (!wanted(owner)) { if (!session) unlinkedTokens += TOKEN_FIELDS.reduce((sum, field) => sum + row[field], 0); continue; }
     if (session) addTokens(session.tokens ??= zeroTokens(), row);
+    // Tokens of a session no list holds any more still have a record.
+    const spender = session ?? (spenders.get(row.session) ?? { key: row.session, title: null, ...owner, agent: row.session.startsWith("codex:") ? "Codex" : "Claude",
+      model: row.model, prRefs: [], openChat: null, createdBySupervisor: false, localHost: true, last: null, tokens: zeroTokens(), days: new Set() });
+    if (!session) addTokens(spender.tokens, row);
+    (spender.days ??= new Set()).add(at);
+    spenders.set(spender.key, spender);
     localTokens.push({ ...row, at, model: row.model ?? session?.model ?? null, agent: session?.agent ?? (row.session.startsWith("codex:") ? "Codex" : "Claude"), project: owner.project, projectId: owner.projectId, repo: owner.repo });
   }
 
@@ -181,9 +190,10 @@ function build({ log = null, sessionRows = [], usage = null, evidence = {}, days
     : session.serverId ? `Paseo ${session.serverId}` : "Not recorded";
 
   const lists = {};
-  lists.sessions = sessions.filter((row) => inside(row.last) && wanted(row)).map((row) => ({
-    ...row, at: row.last, host: hostName(row), model: row.model ?? "Not recorded", running: running.has(row.key)
-  }));
+  const listed = ({ mainRefs, ...row }) => ({ ...row, at: row.last, host: hostName(row), model: row.model ?? "Not recorded", running: running.has(row.key) });
+  lists.sessions = sessions.filter((row) => inside(row.last) && wanted(row)).map(listed);
+  // By the day the tokens were used, which need not be the last active one.
+  const spent = [...spenders.values()].map(listed).sort((a, b) => b.tokens.total - a.tokens.total);
 
   const prRows = new Map(rows("pr").map((row) => [row.id, row]));
   // A PR a session names that the Supervisor never read: known, state unknown.
@@ -197,20 +207,23 @@ function build({ log = null, sessionRows = [], usage = null, evidence = {}, days
     const opened = ms(row.createdAt);
     const merged = row.state === "MERGED" ? ms(row.mergedAt) : null;
     const closed = row.state === "CLOSED" ? ms(row.closedAt) : null;
-    const worked = latest(...work.map((session) => session.last));
+    // A session's activity is this PR's only when it is the session's own: an
+    // agent that lists ten PRs has not moved them.
+    const own = work.filter((session) => session.mainRefs.includes(row.id));
+    const worked = latest(...own.map((session) => session.last));
     const activity = latest(worked, ms(row.pushSeenAt), ms(row.updatedAt));
     // Open now counts in every window: the longest-idle PR is the one to see.
     const read = ms(row.readOn);
     const openNow = row.state === "OPEN" && read !== null && now - read <= READ_WITHIN_MS;
     if (!openNow && ![opened, merged, closed, activity].some(inside)) continue;
-    const session = work.toSorted((a, b) => b.last - a.last)[0] ?? null;
+    const session = (own.length ? own : work).toSorted((a, b) => b.last - a.last)[0] ?? null;
     const where = place({ key: session?.key, ref: row.id });
     if (!wanted(where)) continue;
     let outcome = { MERGED: "merged", CLOSED: "closed" }[row.state] ?? (row.state === "OPEN" ? "open" : "unknown");
     if (outcome === "open") {
       if (!openNow) outcome = "unknown";
       else if (activity === null) outcome = "open-unknown";
-      else if (now - activity > STALLED_AFTER_MS && !work.some((item) => running.has(item.key))) outcome = "stalled";
+      else if (now - activity > STALLED_AFTER_MS && !own.some((item) => running.has(item.key))) outcome = "stalled";
     }
     lists.prs.push({
       ref: row.id, title: row.title, ...where, outcome, isDraft: row.isDraft === true, linked: ours.has(row.id),
@@ -259,7 +272,7 @@ function build({ log = null, sessionRows = [], usage = null, evidence = {}, days
   }).filter((row) => [row.created, row.changed, row.at].some(inside) && wanted(row));
 
   for (const list of Object.values(lists)) list.sort((a, b) => (b.at ?? 0) - (a.at ?? 0));
-  return { window, inside, lists, tokens: localTokens, unlinkedTokens, log, usage };
+  return { window, inside, lists, spent, tokens: localTokens, unlinkedTokens, log, usage };
 }
 
 function countBy(rows, key) {
@@ -400,15 +413,19 @@ function optionsFor(data) {
 
 // Which rows of a list a tile, bar or status names. The field a trend counts
 // by differs per chart, so a bar passes it (`by`).
-const BY = { sessions: ["at"], prs: ["opened", "merged"], cards: ["asked"], nudges: ["at"], handoffs: ["at"], goals: ["changed", "created"] };
+const BY = { sessions: ["at", "tokens"], prs: ["opened", "merged"], cards: ["asked", "closed"], nudges: ["at"], handoffs: ["at"], goals: ["changed", "created"] };
 
 export function analyticsItems(input, { type = "sessions", outcome = "", bucket = "", by = "", offset = 0, limit = ANALYTICS_PAGE } = {}) {
   const data = build(input);
   const field = BY[type].includes(by) ? by : null;
-  const rows = data.lists[type].filter((row) => {
+  const usage = field === "tokens";
+  const rows = (usage ? data.spent : data.lists[type]).filter((row) => {
+    if (usage) return !bucket || [...row.days].some((at) => periodStart(at, data.window.group) === bucket);
     if (field && !data.inside(row[field])) return false;
     if (bucket && periodStart(row[field ?? "at"], data.window.group) !== bucket) return false;
     if (type === "cards" && outcome === "deferred") return row.deferred > 0;
+    if (type === "cards" && outcome === "open") return row.outcome === "open" || row.outcome === "deferred";
+    if (type === "handoffs" && outcome === "handoff") return row.type === "handoff";
     if (type === "nudges" && !outcome) return true;
     if (type === "nudges" && outcome === "undelivered") return !row.owner && (row.outcome === "blocked" || row.outcome === "failed");
     if (type === "nudges") return !row.owner && row.outcome === outcome;
@@ -417,7 +434,7 @@ export function analyticsItems(input, { type = "sessions", outcome = "", bucket 
   });
   return {
     type, total: rows.length, offset,
-    items: rows.slice(offset, offset + limit).map(({ last, opened, merged, asked, closed, created, changed, workspace, serverId, localHost, at, ...row }) => ({ ...row, at: iso(at) }))
+    items: rows.slice(offset, offset + limit).map(({ last, days, opened, merged, asked, closed, created, changed, workspace, serverId, localHost, at, ...row }) => ({ ...row, at: iso(at) }))
   };
 }
 

@@ -106,7 +106,7 @@ test("tokens count from the first pass on: nothing earlier, no repeated reply, w
   assert.deepEqual(meter.report().rows, [], "history is skipped, not guessed at");
 
   const partial = claudeLine("m2", 7);
-  fs.appendFileSync(claude, claudeLine("m1", 3) + claudeLine("m1", 20) + claudeLine("m1", 20) + partial.slice(0, 40));
+  fs.appendFileSync(claude, claudeLine("m0", 1000) + claudeLine("m1", 3) + claudeLine("m1", 20) + claudeLine("m1", 20) + partial.slice(0, 40));
   fs.writeFileSync(path.join(project, "s1/subagents/agent-1.jsonl"), claudeLine("s", 4) + claudeLine("copied", 999, { at: "2020-01-01T00:00:00.000Z" }));
   fs.appendFileSync(rollout, codexLine(150, 9, 50) + codexLine(150, 9, 50));
   await meter.collect();
@@ -132,6 +132,52 @@ test("tokens count from the first pass on: nothing earlier, no repeated reply, w
   await restarted.collect();
   const last = by(restarted.report(), "codex:01a28d13-809c-7442-acdc-53a382d43c13");
   assert.deepEqual([last.input, last.output], [70, 9]);
+});
+
+test("a Claude reply that straddles the first pass counts only what it adds, even when cut mid-line", async (t) => {
+  const dir = tempDir(t);
+  fs.mkdirSync(path.join(dir, ".claude/projects/app"), { recursive: true });
+  const file = path.join(dir, ".claude/projects/app/s2.jsonl");
+  const cut = claudeLine("r", 8);
+  fs.writeFileSync(file, claudeLine("r", 5) + cut.slice(0, 60));
+  const meter = new TranscriptUsageMeter({ dir, claudeHome: path.join(dir, ".claude"), codexHome: path.join(dir, ".codex") });
+  await meter.collect();
+  fs.appendFileSync(file, cut.slice(60));
+  await meter.collect();
+  const [only] = meter.report().rows;
+  assert.deepEqual([only.input, only.output, only.cacheRead], [0, 3, 0]);
+});
+
+test("each number opens exactly the records behind it", (t) => {
+  const day = (days) => ago(days).slice(0, 10);
+  const spend = (days, session) => ({ day: day(days), session, model: "m", input: 1, output: 1, cacheRead: 0, cacheWrite: 0 });
+  const { input, summary } = report(t, {
+    sessionRows: [row("claude:a", { lastActivityAt: ago(0) }), row("claude:b")],
+    usage: { startedAt: ago(9), rows: [spend(3, "claude:a"), spend(0, "claude:a"), spend(3, "claude:gone")] },
+    state: {
+      questions: [question("open"), question("later", { snoozedAt: ago(0.5) }), question("odd", { status: "answered", answeredBy: "owner", answeredAt: ago(-1) })],
+      providerFailovers: { "claude:a": { newKey: "codex:b", at: ago(1) } }
+    },
+    handoffs: [{ key: "h", threadKey: "claude:a", status: "queued", createdAt: ago(1) }]
+  });
+  const keys = (options) => analyticsItems(input, { type: "sessions", by: "tokens", ...options }).items.map((item) => item.key).sort();
+  assert.deepEqual(keys({ bucket: day(3) }), ["claude:a", "claude:gone"], "by the day tokens were used");
+  assert.deepEqual(keys({ bucket: day(1) }), []);
+  assert.deepEqual(keys({}), ["claude:a", "claude:gone"]);
+  const total = (options) => analyticsItems(input, options).total;
+  assert.deepEqual([summary.cards.open, total({ type: "cards", outcome: "open" })], [2, 2]);
+  assert.deepEqual([summary.cards.answered, total({ type: "cards", outcome: "answered", by: "closed" })], [0, 0]);
+  assert.deepEqual([summary.handoffs.total, total({ type: "handoffs", outcome: "handoff" })], [1, 1]);
+});
+
+test("every PR a session names is linked, but only its own takes the session's activity", (t) => {
+  const open = { state: "OPEN", createdAt: ago(20), updatedAt: ago(9), readAt: ago(0) };
+  const { input, summary } = report(t, {
+    sessionRows: [row("claude:a", { prRefs: ["acme/app#1", "acme/app#2"], meta: { prRef: "acme/app#1" } })],
+    state: { lastPrReads: { "acme/app#1": open, "acme/app#2": open } }
+  });
+  assert.deepEqual([summary.prs.linked, summary.prs.open, summary.prs.stalled], [2, 1, 1]);
+  assert.deepEqual(analyticsItems(input, { type: "prs", outcome: "stalled" }).items.map((pr) => [pr.ref, pr.sessions.length]), [["acme/app#2", 1]]);
 });
 
 test("a row written after a torn line survives the next restart", (t) => {

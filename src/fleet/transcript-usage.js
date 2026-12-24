@@ -122,7 +122,9 @@ export class TranscriptUsageMeter {
       // Rewritten shorter: the old position means nothing.
       if (stat.size < mark.at) { files[file] = { at: stat.size }; continue; }
       if (stat.size === mark.at) continue;
-      if (tool === "codex" && mark.at > 0 && !mark.total) await this._codexBaseline(file, mark);
+      if (mark.at > 0 && !(tool === "codex" ? mark.total : mark.replies)) {
+        try { await this._baseline(file, mark, tool); } catch { continue; }
+      }
       try { await this._read(file, stat.size, mark, tool, session, days); } catch { /* unreadable now; the next pass tries again */ }
     }
     for (const file of Object.keys(files)) if (!present.has(file)) delete files[file];
@@ -133,17 +135,22 @@ export class TranscriptUsageMeter {
     writeJsonAtomic(this.file, this.state);
   }
 
-  // Codex counts are running totals: what an old session had already used
-  // when counting began, and its model, are in the lines just before.
-  async _codexBaseline(file, mark) {
+  // Codex counts are running totals, and one Claude reply repeats its count
+  // on several lines: what was already used when counting began is in the
+  // lines just before. A line cut by the start is read whole from here on.
+  async _baseline(file, mark, tool) {
     const from = Math.max(0, mark.at - TAIL);
     const handle = await fsp.open(file, "r");
     try {
       const buffer = Buffer.alloc(mark.at - from);
       await handle.read(buffer, 0, buffer.length, from);
-      for (const line of buffer.toString("utf8").split("\n")) {
+      const whole = buffer.lastIndexOf(10) + 1;
+      if (whole > 0) mark.at = from + whole;
+      if (tool === "claude") mark.replies = [];
+      for (const line of buffer.subarray(0, whole).toString("utf8").split("\n")) {
         let row;
         try { row = JSON.parse(line); } catch { continue; }
+        if (tool === "claude") { if (row?.type === "assistant") this._reply(mark, row.message); continue; }
         if (row?.type === "turn_context" && row.payload?.model) mark.model = String(row.payload.model).slice(0, 100);
         const total = codexTotals(row?.payload?.info?.total_token_usage);
         if (total) mark.total = total;
@@ -196,16 +203,7 @@ export class TranscriptUsageMeter {
       // A resumed or forked session starts as a copy of the earlier one, its
       // turns still carrying their own (older) times: counted there already.
       if (mark.born && at < mark.born - 1000) return;
-      const counts = [num(usage.input_tokens), num(usage.output_tokens), num(usage.cache_read_input_tokens), num(usage.cache_creation_input_tokens)];
-      // One reply is several lines (one per content block) that repeat the
-      // same usage: only what grew since its previous line is new.
-      const id = row.message.id ?? null;
-      const recent = (mark.replies ??= []);
-      const before = id ? recent.find((entry) => entry[0] === id) : null;
-      const added = counts.map((count, i) => Math.max(0, count - (before?.[1][i] ?? 0)));
-      if (before) before[1] = counts.map((count, i) => Math.max(count, before[1][i]));
-      else if (id) mark.replies = [...recent, [id, counts]].slice(-8);
-      this._add(days, at, session, row.message.model, added);
+      this._add(days, at, session, row.message.model, this._reply(mark, row.message));
       return;
     }
     const info = row.payload?.info;
@@ -218,6 +216,21 @@ export class TranscriptUsageMeter {
     mark.total = total;
     if (mark.born && at < mark.born - 1000) return;
     if (added) this._add(days, at, session, mark.model, added);
+  }
+
+  // One Claude reply is several lines (one per content block) that repeat the
+  // same usage: only what grew since its previous line is new.
+  _reply(mark, message) {
+    const usage = message?.usage;
+    if (!usage) return [0, 0, 0, 0];
+    const counts = [num(usage.input_tokens), num(usage.output_tokens), num(usage.cache_read_input_tokens), num(usage.cache_creation_input_tokens)];
+    const id = message.id ?? null;
+    const recent = (mark.replies ??= []);
+    const before = id ? recent.find((entry) => entry[0] === id) : null;
+    const added = counts.map((count, i) => Math.max(0, count - (before?.[1][i] ?? 0)));
+    if (before) before[1] = counts.map((count, i) => Math.max(count, before[1][i]));
+    else if (id) mark.replies = [...recent, [id, counts]].slice(-8);
+    return added;
   }
 
   _add(days, at, session, model, counts) {

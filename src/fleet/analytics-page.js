@@ -154,7 +154,7 @@ export function mountAnalytics(root, fetchJson) {
       tile("Decisions asked", cards && n(cards.asked), [cards && count.format(cards.answered) + " answered by you · " + count.format(cards.deferred) + " deferred",
         approvals && count.format(approvals.automatic) + " actions auto-approved"], "cards", () => drill("cards", { by: "asked", label: "Asked" })),
       tile("Agent sessions", sessions && n(sessions.total), sessions ? [count.format(sessions.running) + " running now"] : [], "sessions", () => drill("sessions")),
-      tile("Tokens", tokens && compact.format(tokens.total), tokens ? [compact.format(tokens.output) + " output · " + compact.format(tokens.cacheRead) + " cache reads"] : [], "tokens", () => drill("sessions")));
+      tile("Tokens", tokens && compact.format(tokens.total), tokens ? [compact.format(tokens.output) + " output · " + compact.format(tokens.cacheRead) + " cache reads"] : [], "tokens", () => drill("sessions", { by: "tokens", label: "Used tokens" })));
   }
 
   function gaps() {
@@ -197,7 +197,7 @@ export function mountAnalytics(root, fetchJson) {
     const parts = [];
     if (prs) {
       const pr = (label, value, outcome, extra) => ({ label, value, open: () => drill("prs", { outcome, label, ...extra }) });
-      parts.push(bars("Pull requests: merged or stalled", "Every PR the Supervisor saw. Stalled: open, with no push, update or session activity for 3 days.", "prs", [
+      parts.push(bars("Pull requests: merged or stalled", "Every PR the Supervisor saw. Stalled: open, with no push, update or activity in its own session for 3 days.", "prs", [
         pr("Merged", prs.merged, "merged", { by: "merged" }), pr("Open and moving", prs.open, "open"), pr("Stalled", prs.stalled, "stalled"),
         pr("Closed unmerged", prs.closed, "closed"), pr("Open, activity unknown", prs.activityUnknown, "open-unknown"), pr("State not known", prs.stateUnknown, "unknown")]));
     }
@@ -284,12 +284,12 @@ export function mountAnalytics(root, fetchJson) {
       chart("Sessions, by last active day", "sessions", t.sessions, to("sessions", "at", "Last active")),
       chart("Decision cards asked", "cards", t.cards, to("cards", "asked", "Asked")),
       chart("Nudges sent", "nudges", t.nudges, to("nudges", "at", "Sent", "sent")),
-      chart("Tokens", "tokens", t.tokens, to("sessions", "at", "Last active")));
+      chart("Tokens", "tokens", t.tokens, to("sessions", "tokens", "Used tokens")));
   }
 
   function activity() {
     const { cards, approvals, nudges, handoffs, cost, tokens } = data;
-    const card = (label, value, outcome) => [label, n(value), () => drill("cards", { outcome, by: outcome === "asked" ? "asked" : "", label, ...(outcome === "asked" ? { outcome: "" } : {}) })];
+    const card = (label, value, outcome) => [label, n(value), () => drill("cards", { outcome, by: outcome === "asked" ? "asked" : outcome === "open" || outcome === "deferred" ? "" : "closed", label, ...(outcome === "asked" ? { outcome: "" } : {}) })];
     return el("div", { class: "grid" },
       cards ? facts("Needs You cards", "Questions put to you, by how each one ended.", "cards", [
         card("Asked", cards.asked, "asked"), card("Answered by you", cards.answered, "answered"), card("Answered by a standing rule", cards.auto, "auto"),
@@ -302,7 +302,7 @@ export function mountAnalytics(root, fetchJson) {
       nudges && handoffs ? facts("Nudges and handoffs", "Messages the Supervisor sent to agents, and work moved between them.", "nudges", [
         ["Nudges sent", n(nudges.sent), () => drill("nudges", { outcome: "sent", label: "Sent" })], ["Nudges queued", n(nudges.queued), () => drill("nudges", { outcome: "queued", label: "Queued" })],
         ["Nudges not delivered", n(nudges.blocked + nudges.failed), () => drill("nudges", { outcome: "undelivered", label: "Not delivered" })],
-        ["Your messages passed on", n(nudges.ownerMessages)], ["Handoffs", n(handoffs.total), () => drill("handoffs")],
+        ["Your messages passed on", n(nudges.ownerMessages)], ["Handoffs", n(handoffs.total), () => drill("handoffs", { outcome: "handoff", label: "Handoffs" })],
         ["Handoffs delivered", n(handoffs.delivered), () => drill("handoffs", { outcome: "delivered", label: "Delivered" })],
         ["Switched to another model or provider", n(handoffs.failovers), () => drill("handoffs", { outcome: "switched", label: "Switched" })]])
         : facts("Nudges and handoffs", null, "nudges", []),

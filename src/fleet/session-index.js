@@ -1019,14 +1019,16 @@ export class FleetSessionIndex {
   }
 
   // What the Analytics report reads of each session active since a time: no
-  // transcript or description text, which is most of the database.
-  sessionFactsSince(sinceIso) {
+  // transcript or description text (most of the database), except to check the
+  // references of a session that names several PRs.
+  sessionFactsSince(sinceIso, sourceOf = () => null) {
     if (this.closed) return [];
     const facts = (row) => ({ key: row.key, kind: row.kind, provider: row.provider, title: row.title, repo: row.repo, workspace: row.workspace,
-      status: row.status, archived: row.archived, lastActivityAt: row.lastActivityAt, openChat: row.openChat, meta: row.meta ?? {} });
+      status: row.status, archived: row.archived, lastActivityAt: row.lastActivityAt, openChat: row.openChat, meta: row.meta ?? {},
+      prRefs: indexedPrEvidence(row, sourceOf(row.key)).refs });
     if (this.fallback || !this.db) return [...this.memoryRows.values()].filter((row) => row?.lastActivityAt >= sinceIso).map(facts);
-    return this.db.prepare(`SELECT key, kind, provider, title, repo, workspace, status, archived, last_activity_at, open_chat_json, meta_json
-      FROM sessions WHERE last_activity_at >= ?`).all(sinceIso).map((row) => facts(this._rowFromDb(row)));
+    return this.db.prepare(`SELECT key, kind, provider, title, repo, workspace, status, archived, last_activity_at, open_chat_json, meta_json, pr_refs_json, transcript_path,
+      CASE WHEN pr_refs_json LIKE '%,%' THEN transcript_excerpt END AS transcript_excerpt FROM sessions WHERE last_activity_at >= ?`).all(sinceIso).map((row) => facts(this._rowFromDb(row)));
   }
 
   async getSession(key) {
