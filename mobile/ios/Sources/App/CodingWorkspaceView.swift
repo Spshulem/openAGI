@@ -428,6 +428,7 @@ struct CodingChatDetailView: View {
     @State private var sendingReply: Bool = false
     @State private var replyNote: (text: String, isError: Bool)? = nil
     @State private var showBrowserTakeover: Bool = false
+    @FocusState private var replyFocused: Bool
 
     init(initialChat: CodingChat, targetEventId: String? = nil) {
         _chat = State(initialValue: initialChat)
@@ -744,44 +745,54 @@ struct CodingChatDetailView: View {
 
     private var codingReplyBar: some View {
         let trimmed = replyText.trimmingCharacters(in: .whitespacesAndNewlines)
-        return VStack(alignment: .leading, spacing: 6) {
+        let canSend = !trimmed.isEmpty && !sendingReply
+        return VStack(alignment: .leading, spacing: 4) {
             if let replyNote {
                 Text(replyNote.text)
                     .font(Theme.Typography.caption)
                     .foregroundStyle(replyNote.isError ? Theme.alert : Theme.muted)
+                    .padding(.horizontal, 16)
             }
-            Label("To \(chat.title)", systemImage: "arrow.turn.down.right")
-                .font(Theme.Typography.caption.weight(.semibold))
-                .foregroundStyle(Theme.muted)
-                .lineLimit(1)
-                .accessibilityIdentifier("coding-chat-reply-recipient")
-            HStack(alignment: .bottom, spacing: 6) {
+            UnifiedComposerBar(
+                focused: replyFocused,
+                compact: false,
+                hasSettingsPill: false
+            ) {
+                Image(systemName: "arrow.turn.down.right")
+                    .font(.system(size: 14, weight: .semibold))
+                    .foregroundStyle(Theme.muted)
+                    .accessibilityLabel("To \(chat.title)")
+                    .accessibilityIdentifier("coding-chat-reply-recipient")
+            } field: {
                 TextField("Reply to \(chat.title)…", text: $replyText, axis: .vertical)
-                    .lineLimit(1...4)
+                    .focused($replyFocused)
+                    .textFieldStyle(.plain)
+                    .lineLimit(1...5)
                     .disabled(sendingReply)
-                    .padding(.horizontal, 14)
+                    .padding(.horizontal, 6)
                     .padding(.vertical, 10)
-                    .frame(minHeight: 44)
-                    .background(Theme.surface, in: RoundedRectangle(cornerRadius: 22, style: .continuous))
-                    .overlay(RoundedRectangle(cornerRadius: 22, style: .continuous).strokeBorder(Theme.edge.opacity(0.6), lineWidth: 1))
+                    .frame(minWidth: 0, maxWidth: .infinity, minHeight: 44)
                     .accessibilityLabel("Reply to coding chat")
-                Button {
+            } settingsPill: {
+                EmptyView()
+            } trailing: {
+                UnifiedComposerSendButton(
+                    canSend: canSend,
+                    isBusy: sendingReply,
+                    accessibilityLabel: "Send to coding chat",
+                    accessibilityIdentifier: "coding-chat-send-reply"
+                ) {
                     Task { await sendCodingReply(trimmed) }
-                } label: {
-                    Image(systemName: sendingReply ? "hourglass" : "arrow.up.circle.fill")
-                        .font(.title2)
-                        .foregroundStyle(trimmed.isEmpty || sendingReply ? Theme.muted : Theme.live)
-                        .frame(width: 44, height: 44)
-                        .contentShape(.rect)
                 }
-                .disabled(trimmed.isEmpty || sendingReply)
-                .accessibilityLabel("Send to coding chat")
-                .accessibilityIdentifier("coding-chat-send-reply")
             }
         }
-        .padding(.horizontal, Theme.gutter)
-        .padding(.vertical, 10)
-        .background(.ultraThinMaterial)
+        .background(
+            LinearGradient(
+                colors: [Theme.canvas.opacity(0), Theme.canvas.opacity(0.92), Theme.canvas],
+                startPoint: .top,
+                endPoint: .bottom
+            )
+        )
     }
 
     private func sendCodingReply(_ trimmed: String) async {

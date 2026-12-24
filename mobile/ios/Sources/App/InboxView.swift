@@ -104,7 +104,7 @@ struct InboxView: View {
                 }
 
                 if showDecisions && !visibleFleetCards.isEmpty {
-                    Section("Needs You · Decisions (\(visibleFleetCards.count))") {
+                    Section("Decisions (\(visibleFleetCards.count))") {
                         ForEach(visibleFleetCards) { card in
                             fleetCardRow(card)
                                 .swipeActions(edge: .trailing, allowsFullSwipe: true) {
@@ -173,7 +173,7 @@ struct InboxView: View {
                     }
                 }
             }
-            .navigationTitle(isUITesting ? "Inbox" : "Needs You (\(model.inboxBadgeCount))")
+            .navigationTitle(isUITesting ? "Inbox" : (totalInboxCount > 0 ? "Needs You (\(totalInboxCount))" : "Needs You"))
             .toolbar {
                 WorkspaceChatToolbar()
                 ToolbarItem(placement: .topBarTrailing) {
@@ -329,7 +329,7 @@ struct InboxView: View {
             .buttonStyle(.borderless)
             .accessibilityIdentifier("inbox-fleet-\(card.id)")
 
-            VStack(alignment: .leading, spacing: 8) {
+            FlowLayout(spacing: 8) {
                 if card.usesLiveMerge {
                     LiveMergeControl(card: card, busy: busy).id(card.id)
                 } else if let primary = quickPrimaryAction(for: card) {
@@ -341,15 +341,14 @@ struct InboxView: View {
                         }
                     } label: {
                         Label(primary.label, systemImage: primary.symbol)
-                            .font(.subheadline.weight(.semibold))
-                            .lineLimit(nil)
-                            .fixedSize(horizontal: false, vertical: true)
+                            .font(.caption.weight(.semibold))
+                            .lineLimit(2)
                             .multilineTextAlignment(.leading)
                             .foregroundStyle(accentPalette.onAccentColor)
-                            .padding(.horizontal, 12)
-                            .padding(.vertical, 6)
-                            .frame(maxWidth: .infinity, minHeight: 44)
-                            .background(accentPalette.color, in: RoundedRectangle(cornerRadius: 16))
+                            .padding(.horizontal, 13)
+                            .padding(.vertical, 8)
+                            .frame(minHeight: 36)
+                            .background(accentPalette.color, in: Capsule())
                     }
                     .buttonStyle(.borderless)
                     .accessibilityIdentifier("inbox-primary-\(card.id)")
@@ -362,7 +361,8 @@ struct InboxView: View {
                             .font(.caption.weight(.semibold))
                             .foregroundStyle(Theme.ink)
                             .padding(.horizontal, 12)
-                            .padding(.vertical, 6)
+                            .padding(.vertical, 8)
+                            .frame(minHeight: 36)
                             .background(Theme.surfaceFill, in: Capsule())
                             .overlay(Capsule().strokeBorder(Theme.edge, lineWidth: Theme.hairlineWidth))
                     }
@@ -370,38 +370,38 @@ struct InboxView: View {
                     .disabled(busy)
                 }
 
-                FlowLayout(spacing: 8) {
-                    if let threadKey = card.threadKey ?? card.threadKeys.first, !threadKey.isEmpty {
-                        Button {
-                            openAgentChat(for: threadKey)
-                        } label: {
-                            Label("Open Chat", systemImage: "bubble.left.and.text.bubble.right")
-                                .font(.caption.weight(.semibold))
-                                .foregroundStyle(Theme.ink)
-                                .padding(.horizontal, 10)
-                                .padding(.vertical, 6)
-                                .background(Theme.surfaceFill, in: Capsule())
-                                .overlay(Capsule().strokeBorder(Theme.edge, lineWidth: Theme.hairlineWidth))
-                        }
-                        .buttonStyle(.borderless)
-                        .disabled(busy)
-                        .accessibilityIdentifier("inbox-open-chat-\(card.id)")
-                    }
-
+                if let threadKey = card.threadKey ?? card.threadKeys.first, !threadKey.isEmpty {
                     Button {
-                        Task { await dismissFleetCard(card) }
+                        openAgentChat(for: threadKey)
                     } label: {
-                        Text("Dismiss")
-                            .font(.caption.weight(.medium))
-                            .foregroundStyle(Theme.muted)
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 6)
+                        Label("Open Chat", systemImage: "bubble.left.and.text.bubble.right")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(Theme.ink)
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 8)
+                            .frame(minHeight: 36)
                             .background(Theme.surfaceFill, in: Capsule())
                             .overlay(Capsule().strokeBorder(Theme.edge, lineWidth: Theme.hairlineWidth))
                     }
                     .buttonStyle(.borderless)
                     .disabled(busy)
+                    .accessibilityIdentifier("inbox-open-chat-\(card.id)")
                 }
+
+                Button {
+                    Task { await dismissFleetCard(card) }
+                } label: {
+                    Text("Dismiss")
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(Theme.muted)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 8)
+                        .frame(minHeight: 36)
+                        .background(Theme.surfaceFill, in: Capsule())
+                        .overlay(Capsule().strokeBorder(Theme.edge, lineWidth: Theme.hairlineWidth))
+                }
+                .buttonStyle(.borderless)
+                .disabled(busy)
             }
         }
         .padding(.vertical, 2)

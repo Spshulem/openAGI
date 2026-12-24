@@ -115,7 +115,7 @@ struct ChatView: View {
                         }
                     }
                 }
-                .navigationSplitViewColumnWidth(min: page ?? 220, ideal: page ?? 260, max: page ?? 300)
+                .navigationSplitViewColumnWidth(min: page ?? 200, ideal: page ?? 224, max: page ?? 260)
             } detail: {
                 chatDetailView
             }
@@ -129,6 +129,12 @@ struct ChatView: View {
             SupervisorView(
                 navigationTitle: "Supervisor chat",
                 externalScrollToMessageID: selectedMessage,
+                isSidebarVisible: columns != .detailOnly,
+                onCollapseSidebar: {
+                    withAnimation(.easeInOut(duration: 0.2)) {
+                        columns = .detailOnly
+                    }
+                },
                 onExternalScrollConsumed: { selectedMessage = nil },
                 onOpenConversations: { destination = .conversations },
                 onOpenSettings: { destination = .settings }
@@ -192,11 +198,11 @@ struct ChatConversationView: View {
     var starters: [String] = []
     var placeholder = "Message OpenAGI"
     var emptyDetail = "OpenAGI reads this the same way it reads everything else you tell it."
-    var topAccessory: ((Bool, CGSize) -> AnyView)? = nil
+    var topAccessory: ((Bool, CGSize, Bool) -> AnyView)? = nil
     // The host (the Supervisor) already says OpenAGI can't be reached in its
     // own banner: the chat doesn't say it a second time.
     var hostShowsUnreachable = false
-    var composerAccessory: ((Bool, SupervisorChatPulseBar?) -> AnyView)? = nil
+    var composerAccessory: ((Bool, SupervisorChatPulseBar?, CGSize) -> AnyView)? = nil
     var modelButton: ComposerModelButton? = nil
     var onComposerFocusChanged: (Bool) -> Void = { _ in }
     var onHistorySelectionConsumed: () -> Void = {}
@@ -412,7 +418,7 @@ struct ChatConversationView: View {
             // The fixed part above the messages keeps its full height, and
             // the composer area never covers it (ConversationLayout).
             VStack(spacing: 0) {
-                if let topAccessory { topAccessory(composerFocused, pane) }
+                if let topAccessory { topAccessory(composerFocused, pane, userIsScrolling || !isPinnedToBottom) }
                 header
             }
             .fixedSize(horizontal: false, vertical: true)
@@ -951,7 +957,7 @@ struct ChatConversationView: View {
     private func inputBar(in pane: CGSize) -> some View {
         VStack(spacing: composerAccessory == nil ? 8 : 3) {
             if let composerAccessory {
-                let accessory = composerAccessory(composerFocused, supervisorPulse)
+                let accessory = composerAccessory(composerFocused, supervisorPulse, pane)
                 // Long decisions and large text can exhaust a tall pane too.
                 // Keep the editor outside the scrolling accessory.
                 ViewThatFits(in: .vertical) {
@@ -1079,8 +1085,7 @@ struct ChatConversationView: View {
     // the microphone and Send. Glass belongs to the pill, not each button.
     @ViewBuilder
     private var composerBar: some View {
-        let shape = RoundedRectangle(cornerRadius: Theme.composerRadius + 4, style: .continuous)
-        let pill = composerLayout {
+        composerLayout {
             attachmentMenu.buttonStyle(.plain).foregroundStyle(Theme.muted).frame(width: 44, height: 44)
             composerField
             if let modelButton { modelButton }
@@ -1091,16 +1096,11 @@ struct ChatConversationView: View {
             }
             sendButton.buttonStyle(.plain).frame(width: 44, height: 44)
         }
-        .padding(.horizontal, modelButton != nil ? 6 : 4)
-        .padding(.vertical, modelButton != nil ? 4 : 2)
-        Group {
-            if #available(iOS 26, *) {
-                pill.glassEffect(.regular, in: shape)
-            } else {
-                pill.background(Theme.surface, in: shape)
-                    .overlay(shape.strokeBorder(composerFocused ? Theme.live.opacity(0.6) : Theme.edge, lineWidth: Theme.hairlineWidth))
-            }
-        }
+        .unifiedComposerPill(
+            focused: composerFocused,
+            horizontalPadding: modelButton != nil ? 6 : 4,
+            verticalPadding: modelButton != nil ? 4 : 2
+        )
         .padding(.horizontal, composerAccessory == nil ? 12 : 8)
         .padding(.vertical, composerAccessory == nil ? 8 : 3)
     }

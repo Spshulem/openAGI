@@ -52,4 +52,13 @@ final class OfflineCopyTests: XCTestCase {
         XCTAssertEqual(listed, 1)
         XCTAssertFalse(marked)
     }
+
+    @MainActor
+    func testOfflineCopySyncIsOptInUnlessForced() {
+        XCTAssertFalse(OfflineCopy.shouldStartSync(isAvailable: true, isEnabled: false, force: false, isSyncing: false))
+        XCTAssertTrue(OfflineCopy.shouldStartSync(isAvailable: true, isEnabled: true, force: false, isSyncing: false))
+        XCTAssertTrue(OfflineCopy.shouldStartSync(isAvailable: true, isEnabled: false, force: true, isSyncing: false))
+        XCTAssertFalse(OfflineCopy.shouldStartSync(isAvailable: true, isEnabled: true, force: true, isSyncing: true))
+        XCTAssertFalse(OfflineCopy.shouldStartSync(isAvailable: false, isEnabled: true, force: true, isSyncing: false))
+    }
 }

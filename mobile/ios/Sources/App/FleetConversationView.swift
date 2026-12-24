@@ -106,6 +106,7 @@ struct FleetConversationView: View {
 
     @State private var dictation = ChatDictation()
     @FocusState private var composerFocused: Bool
+    @State private var showingSessionSettings = false
 
     @State private var showingNewAgentPrompt = false
     @State private var newAgentGoal = ""
@@ -318,7 +319,9 @@ struct FleetConversationView: View {
         let _ = accentPalette
         VStack(spacing: 0) {
             workspaceAgentTabStrip
-            liveSessionStatusStrip
+            if shouldShowLiveStatusStrip {
+                liveSessionStatusStrip
+            }
             ScrollViewReader { proxy in
                 ZStack(alignment: .top) {
                     ScrollView {
@@ -365,6 +368,9 @@ struct FleetConversationView: View {
                     .accessibilityIdentifier("conversation-show-details")
                 }
             }
+        }
+        .sheet(isPresented: $showingSessionSettings) {
+            sessionSettingsSheet
         }
         .accessibilityIdentifier("supervisor-thread-conversation")
         .photosPicker(
@@ -443,12 +449,28 @@ struct FleetConversationView: View {
         }
     }
 
+    private static func displayBranchTabLabel(_ thread: FleetThread) -> String {
+        let raw = SupervisorFormat.name(thread).trimmingCharacters(in: .whitespacesAndNewlines)
+        for prefix in ["bugfix/", "feature/", "feat/", "fix/", "chore/", "hotfix/", "refactor/"] {
+            if raw.lowercased().hasPrefix(prefix), raw.count > prefix.count {
+                return String(raw.dropFirst(prefix.count))
+            }
+        }
+        return raw
+    }
+
+    private var shouldShowLiveStatusStrip: Bool {
+        let status = (activeThread.agentStatus ?? activeThread.state ?? "unknown").lowercased()
+        return ["running", "initializing", "waiting", "error", "stalled", "failed"].contains(status)
+    }
+
     // MARK: - Workspace Agent Tab Strip
 
     private var workspaceAgentTabStrip: some View {
         let resolved = workspaceResolution
+        let hasMultipleSiblings = resolved.siblings.count > 1
         return VStack(spacing: 0) {
-            HStack(spacing: 6) {
+            HStack(spacing: 8) {
                 if let onToggleSidebar {
                     Button {
                         onToggleSidebar()
@@ -456,7 +478,7 @@ struct FleetConversationView: View {
                         Image(systemName: (isSidebarCollapsed == true) ? "sidebar.left" : "sidebar.leading")
                             .font(.system(size: Theme.iconSize, weight: .medium))
                             .foregroundStyle(Theme.ink)
-                            .frame(width: 30, height: 28)
+                            .frame(width: 34, height: 34)
                             .background(Theme.surfaceFill, in: RoundedRectangle(cornerRadius: Theme.pillRadius, style: .continuous))
                             .overlay(
                                 RoundedRectangle(cornerRadius: Theme.pillRadius, style: .continuous)
@@ -469,7 +491,7 @@ struct FleetConversationView: View {
                 }
 
                 ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 6) {
+                    HStack(spacing: 8) {
                         ForEach(resolved.siblings) { sibling in
                             let selected = sibling.key == activeThread.key
                             Button {
@@ -481,13 +503,15 @@ struct FleetConversationView: View {
                                     Circle()
                                         .fill(FleetHealth.of(sibling).color)
                                         .frame(width: 6, height: 6)
-                                    Text(SupervisorFormat.name(sibling))
+                                    Text(Self.displayBranchTabLabel(sibling))
                                         .font(.caption.weight(selected ? .semibold : .regular))
                                         .foregroundStyle(selected ? Theme.ink : Theme.muted)
                                         .lineLimit(1)
+                                        .truncationMode(.middle)
                                 }
-                                .padding(.horizontal, 9)
-                                .padding(.vertical, 5)
+                                .frame(minWidth: hasMultipleSiblings ? 88 : nil, maxWidth: 220, alignment: .leading)
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 6)
                                 .background(
                                     selected ? Theme.surfaceActive : Color.clear,
                                     in: RoundedRectangle(cornerRadius: Theme.pillRadius, style: .continuous)
@@ -503,13 +527,21 @@ struct FleetConversationView: View {
                     }
                 }
 
+                if !shouldShowLiveStatusStrip, let lastActivity = activeThread.lastActivityAt {
+                    Text(lastActivity, style: .relative)
+                        .font(.caption2.monospacedDigit())
+                        .foregroundStyle(Theme.muted)
+                        .lineLimit(1)
+                        .fixedSize()
+                }
+
                 Button {
                     showingNewAgentPrompt = true
                 } label: {
                     Image(systemName: startingNewAgent ? "hourglass" : "plus")
                         .font(.system(size: Theme.compactIconSize, weight: .semibold))
                         .foregroundStyle(Theme.ink)
-                        .frame(width: 28, height: 28)
+                        .frame(width: 34, height: 34)
                         .background(Theme.surfaceFill, in: RoundedRectangle(cornerRadius: Theme.pillRadius, style: .continuous))
                         .overlay(
                             RoundedRectangle(cornerRadius: Theme.pillRadius, style: .continuous)
@@ -518,22 +550,9 @@ struct FleetConversationView: View {
                 }
                 .buttonStyle(.plain)
                 .disabled(startingNewAgent)
+                .padding(.leading, 4)
                 .accessibilityLabel("Start new agent in \(resolved.workspaceLabel)")
                 .accessibilityIdentifier("conversation-new-agent-tab")
-
-                if onToggleSidebar != nil, let onShowDetails {
-                    Button {
-                        onShowDetails()
-                    } label: {
-                        Image(systemName: "info.circle")
-                            .font(.system(size: Theme.iconSize, weight: .medium))
-                            .foregroundStyle(Theme.muted)
-                            .frame(width: 28, height: 28)
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel("Session details")
-                    .accessibilityIdentifier("conversation-show-details")
-                }
             }
             .padding(.horizontal, 12)
             .padding(.vertical, 6)
@@ -916,67 +935,65 @@ struct FleetConversationView: View {
         )
     }
 
-    // MARK: - Paseo-Grade Composer + Settings Controls
+    // MARK: - Unified Native Liquid Glass Composer + Settings Sheet
+
+    private var compactSessionSettingsSummary: (title: String, detail: String?, showRestrictedDot: Bool) {
+        let modelLabel = FleetSessionSettingsFormat.shortModelLabel(
+            sessionSettings?.current.model,
+            choices: sessionSettings?.supported.model ?? []
+        )
+        let effortLabel = sessionSettings?.current.reasoningEffort.map {
+            FleetSessionSettingsFormat.effortLabel($0, choices: sessionSettings?.supported.reasoningEffort ?? [])
+        }
+        let perm = (sessionSettings?.current.permissions ?? "").lowercased()
+        let isRestricted = !perm.isEmpty && !perm.contains("full") && !perm.contains("bypass") && !perm.contains("allow")
+        return (modelLabel, effortLabel, isRestricted)
+    }
 
     @ViewBuilder
     private func bottomReplyBar(proxy: ScrollViewProxy) -> some View {
         if showsReplyBar && !activeThread.key.hasPrefix("fleet:") {
             let trimmed = replyText.trimmingCharacters(in: .whitespacesAndNewlines)
             let canSend = (!trimmed.isEmpty || !draftAttachments.isEmpty) && !sendingReply && !isPreparingImages && !dictation.isFinishing
-            VStack(alignment: .leading, spacing: 6) {
-                Rectangle()
-                    .fill(Theme.edge)
-                    .frame(height: Theme.hairlineWidth)
-                    .padding(.horizontal, -Theme.gutter)
-
-                if let sendNote {
-                    Text(sendNote.text)
-                        .font(Theme.Typography.caption)
-                        .foregroundStyle(sendNote.isAlert ? Theme.alert : Theme.muted)
-                }
-                if let settingsNote {
-                    Text(settingsNote.text)
-                        .font(Theme.Typography.caption)
-                        .foregroundStyle(settingsNote.isAlert ? Theme.alert : Theme.muted)
-                        .lineLimit(2)
-                }
-                if let attachmentError {
-                    Text(attachmentError)
-                        .font(Theme.Typography.caption)
-                        .foregroundStyle(Theme.alert)
-                }
-                if let dictErr = dictation.error {
-                    Text(dictErr)
-                        .font(Theme.Typography.caption)
-                        .foregroundStyle(Theme.alert)
+            let summary = compactSessionSettingsSummary
+            VStack(alignment: .leading, spacing: 4) {
+                if sendNote != nil || settingsNote != nil || attachmentError != nil || dictation.error != nil {
+                    VStack(alignment: .leading, spacing: 2) {
+                        if let sendNote {
+                            Text(sendNote.text)
+                                .font(Theme.Typography.caption)
+                                .foregroundStyle(sendNote.isAlert ? Theme.alert : Theme.muted)
+                        }
+                        if let settingsNote {
+                            Text(settingsNote.text)
+                                .font(Theme.Typography.caption)
+                                .foregroundStyle(settingsNote.isAlert ? Theme.alert : Theme.muted)
+                                .lineLimit(2)
+                        }
+                        if let attachmentError {
+                            Text(attachmentError)
+                                .font(Theme.Typography.caption)
+                                .foregroundStyle(Theme.alert)
+                        }
+                        if let dictErr = dictation.error {
+                            Text(dictErr)
+                                .font(Theme.Typography.caption)
+                                .foregroundStyle(Theme.alert)
+                        }
+                    }
+                    .padding(.horizontal, 14)
                 }
 
                 if !draftAttachments.isEmpty {
                     attachmentStrip
+                        .padding(.horizontal, 14)
                 }
 
-                // Compact Paseo-style composer controls row: Model, Effort, Access/Permission
-                HStack(spacing: 6) {
-                    Label("To agent", systemImage: "arrow.turn.down.right")
-                        .font(.caption2.weight(.semibold))
-                        .foregroundStyle(Theme.muted)
-                        .accessibilityIdentifier("conversation-reply-recipient")
-
-                    ScrollView(.horizontal, showsIndicators: false) {
-                        HStack(spacing: 6) {
-                            modelPickerControl
-                            serviceTierPickerControl
-                            effortPickerControl
-                            permissionPickerControl
-                            if updatingSetting || loadingSettings {
-                                ProgressView()
-                                    .controlSize(.mini)
-                            }
-                        }
-                    }
-                }
-
-                HStack(alignment: .bottom, spacing: 4) {
+                UnifiedComposerBar(
+                    focused: composerFocused,
+                    compact: false,
+                    hasSettingsPill: true
+                ) {
                     Menu {
                         Button("Photo Library", systemImage: "photo.on.rectangle") { showingPhotos = true }
                         Button("Paste Image", systemImage: "doc.on.clipboard") {
@@ -985,30 +1002,41 @@ struct FleetConversationView: View {
                         Button("Choose Image File", systemImage: "folder") { showingFiles = true }
                     } label: {
                         Image(systemName: "plus")
-                            .font(.system(size: Theme.iconSize, weight: .semibold))
+                            .font(.system(size: 18, weight: .medium))
                             .foregroundStyle(Theme.muted)
-                            .frame(width: 34, height: 38)
+                            .frame(width: 44, height: 44)
                             .contentShape(.rect)
                     }
+                    .buttonStyle(.plain)
                     .menuIndicator(.hidden)
                     .disabled(isPreparingImages || draftAttachments.count >= ChatAttachment.maximumCount)
                     .accessibilityLabel("Attach image")
                     .accessibilityIdentifier("conversation-attach-button")
-
+                } field: {
                     TextField("Reply to \(SupervisorFormat.name(activeThread))…", text: $replyText, axis: .vertical)
                         .focused($composerFocused)
-                        .lineLimit(1...4)
+                        .textFieldStyle(.plain)
+                        .lineLimit(1...5)
                         .disabled(sendingReply)
-                        .padding(.horizontal, 12)
-                        .padding(.vertical, 8)
-                        .frame(minHeight: 38)
-                        .background(Theme.surfaceFill, in: RoundedRectangle(cornerRadius: Theme.composerRadius, style: .continuous))
-                        .overlay(
-                            RoundedRectangle(cornerRadius: Theme.composerRadius, style: .continuous)
-                                .strokeBorder(composerFocused ? Theme.live.opacity(0.65) : Theme.edge, lineWidth: Theme.hairlineWidth)
-                        )
+                        .padding(.horizontal, 10)
+                        .padding(.top, 8)
+                        .padding(.bottom, 2)
+                        .frame(minWidth: 0, maxWidth: .infinity, minHeight: 44)
                         .accessibilityLabel("Reply to agent")
-
+                        .accessibilityIdentifier("conversation-reply-recipient")
+                } settingsPill: {
+                    ComposerSettingsPill(
+                        icon: "sparkles",
+                        title: summary.title,
+                        detail: summary.detail,
+                        showBadgeDot: summary.showRestrictedDot,
+                        isLoading: updatingSetting || loadingSettings,
+                        accessibilityLabel: "Agent session settings",
+                        accessibilityIdentifier: "conversation-model-picker"
+                    ) {
+                        showingSessionSettings = true
+                    }
+                } trailing: {
                     Button {
                         if dictation.isListening || dictation.isStarting {
                             dictation.finish()
@@ -1022,12 +1050,12 @@ struct FleetConversationView: View {
                         }
                     } label: {
                         Image(systemName: dictation.isListening ? "stop.fill" : "mic")
-                            .font(.system(size: Theme.iconSize, weight: .semibold))
+                            .font(.system(size: 18, weight: .medium))
                             .foregroundStyle(dictation.isListening ? Theme.alert : Theme.muted)
-                            .frame(width: 34, height: 38)
+                            .frame(width: 44, height: 44)
                             .background {
                                 if dictation.isListening {
-                                    Circle().fill(Theme.alert.opacity(0.16)).frame(width: 30, height: 30)
+                                    Circle().fill(Theme.alert.opacity(0.16)).frame(width: 34, height: 34)
                                 }
                             }
                             .contentShape(.rect)
@@ -1038,202 +1066,181 @@ struct FleetConversationView: View {
                     .accessibilityLabel(dictation.isListening || dictation.isStarting ? "Stop dictation" : "Dictate message")
                     .accessibilityIdentifier("conversation-dictation-button")
 
-                    Button {
+                    UnifiedComposerSendButton(
+                        canSend: canSend,
+                        isBusy: sendingReply,
+                        accessibilityLabel: "Send to agent",
+                        accessibilityIdentifier: "conversation-send-reply"
+                    ) {
                         Task {
                             await sendReply(trimmed, proxy: proxy)
                         }
-                    } label: {
-                        Image(systemName: sendingReply ? "hourglass" : "arrow.up.circle.fill")
-                            .font(.system(size: 24, weight: .semibold))
-                            .foregroundStyle(canSend ? Theme.live : Theme.muted)
-                            .frame(width: 36, height: 38)
-                            .contentShape(.rect)
-                    }
-                    .buttonStyle(.plain)
-                    .disabled(!canSend)
-                    .accessibilityLabel("Send to agent")
-                    .accessibilityIdentifier("conversation-send-reply")
-                }
-            }
-            .padding(.horizontal, Theme.gutter)
-            .padding(.bottom, 10)
-            .padding(.top, 2)
-            .background(Theme.surface)
-        }
-    }
-
-    @ViewBuilder
-    private var modelPickerControl: some View {
-        let choices = sessionSettings?.supported.model.filter(\.selectable) ?? []
-        let currentID = sessionSettings?.current.model
-        let label = FleetSessionSettingsFormat.shortModelLabel(currentID, choices: sessionSettings?.supported.model ?? [])
-        let canEdit = !choices.isEmpty && (sessionSettings?.canMutate ?? false) && !updatingSetting
-
-        Menu {
-            if choices.isEmpty {
-                Text(sessionSettings?.unavailable["model"] ?? "Model choices unavailable for this session.")
-            } else {
-                ForEach(choices) { choice in
-                    Button {
-                        Task {
-                            await applySetting(
-                                FleetSessionSettingsUpdate(
-                                    model: choice.id,
-                                    targetFingerprint: sessionSettings?.targetFingerprint
-                                )
-                            )
-                        }
-                    } label: {
-                        if choice.id == currentID {
-                            Label(FleetSessionSettingsFormat.displayChoiceLabel(choice, kind: "model"), systemImage: "checkmark")
-                        } else {
-                            Text(FleetSessionSettingsFormat.displayChoiceLabel(choice, kind: "model"))
-                        }
                     }
                 }
             }
-        } label: {
-            composerSettingPill(icon: "cpu", text: label, active: currentID != nil, interactive: canEdit)
+            .background(
+                LinearGradient(
+                    colors: [Theme.canvas.opacity(0), Theme.canvas.opacity(0.92), Theme.canvas],
+                    startPoint: .top,
+                    endPoint: .bottom
+                )
+            )
         }
-        .disabled(!canEdit && choices.isEmpty && currentID == nil)
-        .accessibilityLabel("Model: \(label)")
-        .accessibilityIdentifier("conversation-model-picker")
     }
 
-    @ViewBuilder
-    private var effortPickerControl: some View {
-        let choices = sessionSettings?.supported.reasoningEffort.filter(\.selectable) ?? []
-        let currentID = sessionSettings?.current.reasoningEffort
-        let label = FleetSessionSettingsFormat.effortLabel(currentID, choices: sessionSettings?.supported.reasoningEffort ?? [])
-        let canEdit = !choices.isEmpty && (sessionSettings?.canMutate ?? false) && !updatingSetting
-
-        Menu {
-            if choices.isEmpty {
-                Text(sessionSettings?.unavailable["reasoningEffort"] ?? "Reasoning effort unavailable for this model.")
-            } else {
-                ForEach(choices) { choice in
-                    Button {
-                        Task {
-                            await applySetting(
-                                FleetSessionSettingsUpdate(
-                                    reasoningEffort: choice.id,
-                                    targetFingerprint: sessionSettings?.targetFingerprint
-                                )
-                            )
-                        }
-                    } label: {
-                        if choice.id == currentID {
-                            Label(FleetSessionSettingsFormat.displayChoiceLabel(choice, kind: "effort"), systemImage: "checkmark")
-                        } else {
-                            Text(FleetSessionSettingsFormat.displayChoiceLabel(choice, kind: "effort"))
+    private var sessionSettingsSheet: some View {
+        NavigationStack {
+            List {
+                Section("Model") {
+                    let choices = sessionSettings?.supported.model.filter(\.selectable) ?? []
+                    let currentID = sessionSettings?.current.model
+                    let canEdit = !choices.isEmpty && (sessionSettings?.canMutate ?? false) && !updatingSetting
+                    if choices.isEmpty {
+                        Text(sessionSettings?.unavailable["model"] ?? "Model choices unavailable for this session.")
+                            .font(.footnote)
+                            .foregroundStyle(Theme.muted)
+                    } else {
+                        ForEach(choices) { choice in
+                            Button {
+                                Task {
+                                    await applySetting(
+                                        FleetSessionSettingsUpdate(
+                                            model: choice.id,
+                                            targetFingerprint: sessionSettings?.targetFingerprint
+                                        )
+                                    )
+                                }
+                            } label: {
+                                HStack {
+                                    Text(FleetSessionSettingsFormat.displayChoiceLabel(choice, kind: "model"))
+                                        .foregroundStyle(Theme.ink)
+                                    Spacer()
+                                    if choice.id == currentID {
+                                        Image(systemName: "checkmark")
+                                            .foregroundStyle(Theme.live)
+                                    }
+                                }
+                            }
+                            .disabled(!canEdit)
                         }
                     }
                 }
-            }
-        } label: {
-            composerSettingPill(icon: "sparkles", text: label, active: currentID != nil, interactive: canEdit)
-        }
-        .disabled(!canEdit && choices.isEmpty && currentID == nil)
-        .accessibilityLabel("Reasoning effort: \(label)")
-        .accessibilityIdentifier("conversation-effort-picker")
-    }
 
-    @ViewBuilder
-    private var serviceTierPickerControl: some View {
-        let choices = sessionSettings?.supported.serviceTier.filter(\.selectable) ?? []
-        let currentID = sessionSettings?.current.serviceTier
-        let label = FleetSessionSettingsFormat.serviceTierLabel(currentID, choices: sessionSettings?.supported.serviceTier ?? [])
-        let canEdit = !choices.isEmpty && (sessionSettings?.canMutate ?? false) && !updatingSetting
-
-        Menu {
-            if choices.isEmpty {
-                Text(sessionSettings?.unavailable["serviceTier"] ?? "Speed choices unavailable for this session.")
-            } else {
-                ForEach(choices) { choice in
-                    Button {
-                        Task {
-                            await applySetting(
-                                FleetSessionSettingsUpdate(
-                                    serviceTier: choice.id,
-                                    targetFingerprint: sessionSettings?.targetFingerprint
-                                )
-                            )
-                        }
-                    } label: {
-                        if choice.id == currentID {
-                            Label(FleetSessionSettingsFormat.displayChoiceLabel(choice, kind: "serviceTier"), systemImage: "checkmark")
-                        } else {
-                            Text(FleetSessionSettingsFormat.displayChoiceLabel(choice, kind: "serviceTier"))
+                Section("Reasoning Effort") {
+                    let choices = sessionSettings?.supported.reasoningEffort.filter(\.selectable) ?? []
+                    let currentID = sessionSettings?.current.reasoningEffort
+                    let canEdit = !choices.isEmpty && (sessionSettings?.canMutate ?? false) && !updatingSetting
+                    if choices.isEmpty {
+                        Text(sessionSettings?.unavailable["reasoningEffort"] ?? "Reasoning effort unavailable for this model.")
+                            .font(.footnote)
+                            .foregroundStyle(Theme.muted)
+                    } else {
+                        ForEach(choices) { choice in
+                            Button {
+                                Task {
+                                    await applySetting(
+                                        FleetSessionSettingsUpdate(
+                                            reasoningEffort: choice.id,
+                                            targetFingerprint: sessionSettings?.targetFingerprint
+                                        )
+                                    )
+                                }
+                            } label: {
+                                HStack {
+                                    Text(FleetSessionSettingsFormat.displayChoiceLabel(choice, kind: "effort"))
+                                        .foregroundStyle(Theme.ink)
+                                    Spacer()
+                                    if choice.id == currentID {
+                                        Image(systemName: "checkmark")
+                                            .foregroundStyle(Theme.live)
+                                    }
+                                }
+                            }
+                            .disabled(!canEdit)
                         }
                     }
                 }
-            }
-        } label: {
-            composerSettingPill(icon: "bolt.fill", text: label, active: currentID != nil, interactive: canEdit)
-        }
-        .disabled(!canEdit && choices.isEmpty && currentID == nil)
-        .accessibilityLabel("Speed: \(label)")
-        .accessibilityIdentifier("conversation-speed-picker")
-    }
 
-    @ViewBuilder
-    private var permissionPickerControl: some View {
-        let choices = sessionSettings?.supported.permissions.filter(\.selectable) ?? []
-        let currentID = sessionSettings?.current.permissions
-        let label = FleetSessionSettingsFormat.permissionLabel(currentID, choices: sessionSettings?.supported.permissions ?? [])
-        let symbol = FleetSessionSettingsFormat.permissionSymbol(currentID)
-        let canEdit = !choices.isEmpty && (sessionSettings?.canMutate ?? false) && !updatingSetting
-
-        Menu {
-            if choices.isEmpty {
-                Text(sessionSettings?.unavailable["permissions"] ?? "Access mode unavailable for this session.")
-            } else {
-                ForEach(choices) { choice in
-                    Button {
-                        Task {
-                            await applySetting(
-                                FleetSessionSettingsUpdate(
-                                    permissions: choice.id,
-                                    targetFingerprint: sessionSettings?.targetFingerprint
-                                )
-                            )
+                Section("Speed") {
+                    let choices = sessionSettings?.supported.serviceTier.filter(\.selectable) ?? []
+                    let currentID = sessionSettings?.current.serviceTier
+                    let canEdit = !choices.isEmpty && (sessionSettings?.canMutate ?? false) && !updatingSetting
+                    if choices.isEmpty {
+                        Text(sessionSettings?.unavailable["serviceTier"] ?? "Speed choices unavailable for this session.")
+                            .font(.footnote)
+                            .foregroundStyle(Theme.muted)
+                    } else {
+                        ForEach(choices) { choice in
+                            Button {
+                                Task {
+                                    await applySetting(
+                                        FleetSessionSettingsUpdate(
+                                            serviceTier: choice.id,
+                                            targetFingerprint: sessionSettings?.targetFingerprint
+                                        )
+                                    )
+                                }
+                            } label: {
+                                HStack {
+                                    Text(FleetSessionSettingsFormat.displayChoiceLabel(choice, kind: "serviceTier"))
+                                        .foregroundStyle(Theme.ink)
+                                    Spacer()
+                                    if choice.id == currentID {
+                                        Image(systemName: "checkmark")
+                                            .foregroundStyle(Theme.live)
+                                    }
+                                }
+                            }
+                            .disabled(!canEdit)
                         }
-                    } label: {
-                        if choice.id == currentID {
-                            Label(FleetSessionSettingsFormat.displayChoiceLabel(choice, kind: "permissions"), systemImage: "checkmark")
-                        } else {
-                            Text(FleetSessionSettingsFormat.displayChoiceLabel(choice, kind: "permissions"))
+                    }
+                }
+
+                Section("Access Mode") {
+                    let choices = sessionSettings?.supported.permissions.filter(\.selectable) ?? []
+                    let currentID = sessionSettings?.current.permissions
+                    let canEdit = !choices.isEmpty && (sessionSettings?.canMutate ?? false) && !updatingSetting
+                    if choices.isEmpty {
+                        Text(sessionSettings?.unavailable["permissions"] ?? "Access mode unavailable for this session.")
+                            .font(.footnote)
+                            .foregroundStyle(Theme.muted)
+                    } else {
+                        ForEach(choices) { choice in
+                            Button {
+                                Task {
+                                    await applySetting(
+                                        FleetSessionSettingsUpdate(
+                                            permissions: choice.id,
+                                            targetFingerprint: sessionSettings?.targetFingerprint
+                                        )
+                                    )
+                                }
+                            } label: {
+                                HStack {
+                                    Text(FleetSessionSettingsFormat.displayChoiceLabel(choice, kind: "permissions"))
+                                        .foregroundStyle(Theme.ink)
+                                    Spacer()
+                                    if choice.id == currentID {
+                                        Image(systemName: "checkmark")
+                                            .foregroundStyle(Theme.live)
+                                    }
+                                }
+                            }
+                            .disabled(!canEdit)
                         }
                     }
                 }
             }
-        } label: {
-            composerSettingPill(icon: symbol, text: label, active: currentID != nil, interactive: canEdit)
-        }
-        .disabled(!canEdit && choices.isEmpty && currentID == nil)
-        .accessibilityLabel("Access mode: \(label)")
-        .accessibilityIdentifier("conversation-permission-picker")
-    }
-
-    private func composerSettingPill(icon: String, text: String, active: Bool, interactive: Bool) -> some View {
-        HStack(spacing: 4) {
-            Image(systemName: icon)
-                .font(.system(size: 11, weight: .semibold))
-                .foregroundStyle(active ? Theme.live : Theme.muted)
-            Text(text)
-                .font(.caption2.weight(.medium))
-                .foregroundStyle(active ? Theme.ink : Theme.muted)
-                .lineLimit(1)
-            if interactive {
-                Image(systemName: "chevron.up.chevron.down")
-                    .font(.system(size: 8, weight: .semibold))
-                    .foregroundStyle(Theme.muted)
+            .navigationTitle("Session Settings")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Done") { showingSessionSettings = false }
+                }
             }
         }
-        .padding(.horizontal, 8)
-        .padding(.vertical, 4)
-        .background(Theme.surfaceFill, in: Capsule())
-        .overlay(Capsule().strokeBorder(Theme.edge, lineWidth: Theme.hairlineWidth))
+        .presentationDetents([.medium, .large])
+        .presentationDragIndicator(.visible)
     }
 
     private var attachmentStrip: some View {

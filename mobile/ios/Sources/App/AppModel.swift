@@ -149,7 +149,7 @@ final class AppModel {
             }
             return WorkspaceCache.RecentChat(key: key, conversation: conv)
         }
-        try? workspaceCache.saveRecents(chats)
+        workspaceCache.scheduleSaveRecents(chats)
     }
     private(set) var recentThreadKeys: [String] = []
 
@@ -364,17 +364,32 @@ final class AppModel {
         self.snapshot = store.load()
         let workspaceCache = WorkspaceCache(credentials: credentials, directory: chatDirectory)
         self.workspaceCache = workspaceCache
-        let cachedWorkspace = workspaceCache.load()
-        self.workspace = cachedWorkspace
-        let recents = workspaceCache.loadRecents()
-        self.recentThreadKeys = recents.map(\.key)
-        self.cachedThreadDetails = Dictionary(recents.map { ($0.key, FleetThreadDetail(key: $0.key, conversation: $0.conversation)) }, uniquingKeysWith: { first, _ in first })
-        self.latestFleetState = cachedWorkspace.fleetState
-        self.latestFleetHierarchy = cachedWorkspace.fleetHierarchy
-        self.latestFleetPortfolio = cachedWorkspace.fleetPortfolio
-        self.latestFleetRequests = cachedWorkspace.fleetRequests
-        self.pendingActionsCount = cachedWorkspace.pendingActions?.count ?? 0
-        self.clarificationsCount = cachedWorkspace.clarifications?.count ?? 0
+        let isTestEnv = ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil
+            || ProcessInfo.processInfo.arguments.contains("--ui-testing")
+        let loadAsync = !isTestEnv && workspaceCache.shouldLoadAsynchronously()
+        if loadAsync {
+            self.workspace = WorkspaceSnapshot()
+            self.recentThreadKeys = []
+            self.cachedThreadDetails = [:]
+            self.latestFleetState = nil
+            self.latestFleetHierarchy = nil
+            self.latestFleetPortfolio = nil
+            self.latestFleetRequests = nil
+            self.pendingActionsCount = 0
+            self.clarificationsCount = 0
+        } else {
+            let cachedWorkspace = workspaceCache.load()
+            self.workspace = cachedWorkspace
+            let recents = workspaceCache.loadRecents()
+            self.recentThreadKeys = recents.map(\.key)
+            self.cachedThreadDetails = Dictionary(recents.map { ($0.key, FleetThreadDetail(key: $0.key, conversation: $0.conversation)) }, uniquingKeysWith: { first, _ in first })
+            self.latestFleetState = cachedWorkspace.fleetState
+            self.latestFleetHierarchy = cachedWorkspace.fleetHierarchy
+            self.latestFleetPortfolio = cachedWorkspace.fleetPortfolio
+            self.latestFleetRequests = cachedWorkspace.fleetRequests
+            self.pendingActionsCount = cachedWorkspace.pendingActions?.count ?? 0
+            self.clarificationsCount = cachedWorkspace.clarifications?.count ?? 0
+        }
         self.agentChat = ChatConversation(thread: .agent, client: client,
                                           store: ChatHistoryStore(thread: ConversationThread.agent.rawValue, directory: chatDirectory),
                                           nodeID: credentials.nodeID)
@@ -383,6 +398,15 @@ final class AppModel {
                                                nodeID: credentials.nodeID)
         self.conversations = ConversationLibrary(client: client, credentials: credentials, directory: chatDirectory,
                                                  agent: agentChat, supervisor: supervisorChat)
+        if loadAsync {
+            Task.detached(priority: .userInitiated) { [weak self, workspaceCache] in
+                let loaded = await workspaceCache.loadAsync()
+                await MainActor.run {
+                    guard let self, self.isActive else { return }
+                    self.hydrateWorkspaceCacheIfUnset(loaded.snapshot, recents: loaded.recents)
+                }
+            }
+        }
     }
 
     @ObservationIgnored private lazy var coordinator = RefreshCoordinator(client: client, store: store, queue: queue)
@@ -585,19 +609,68 @@ final class AppModel {
         workspace.fleetState = state
         workspace.fleetHierarchy = hierarchy
         workspace.fleetFetchedAt = fetchedAt
-        try? workspaceCache.save(workspace)
+        workspaceCache.scheduleSave(workspace)
     }
 
     private func persistPortfolioSnapshot(_ portfolio: FleetPortfolio?) {
         guard isActive, !isOnPhone, !ProcessInfo.processInfo.arguments.contains("--ui-testing") else { return }
         workspace.fleetPortfolio = portfolio
-        try? workspaceCache.save(workspace)
+        workspaceCache.scheduleSave(workspace)
     }
 
     private func persistRequestsSnapshot(_ requests: FleetOwnerRequestsSnapshot?) {
         guard isActive, !isOnPhone, !ProcessInfo.processInfo.arguments.contains("--ui-testing") else { return }
         workspace.fleetRequests = requests
-        try? workspaceCache.save(workspace)
+        workspaceCache.scheduleSave(workspace)
+    }
+
+    private func hydrateWorkspaceCacheIfUnset(_ snapshot: WorkspaceSnapshot, recents: [WorkspaceCache.RecentChat]) {
+        // Fill only slots still empty so live network results that beat disk I/O are never overwritten.
+        if workspace.tasks.isEmpty && !snapshot.tasks.isEmpty {
+            workspace.tasks = snapshot.tasks
+            workspace.tasksFetchedAt = snapshot.tasksFetchedAt
+        }
+        if workspace.pendingActions == nil, let actions = snapshot.pendingActions {
+            let filtered = Self.filterPendingActions(actions, tombstones: activeActedApprovalIDs)
+            workspace.pendingActions = filtered
+            pendingActionsCount = filtered.count
+        }
+        if workspace.clarifications == nil, let clarifications = snapshot.clarifications {
+            workspace.clarifications = clarifications
+            clarificationsCount = clarifications.count
+        }
+        if workspace.inboxFetchedAt == nil {
+            workspace.inboxFetchedAt = snapshot.inboxFetchedAt
+        }
+        if workspace.fleetFetchedAt == nil {
+            workspace.fleetFetchedAt = snapshot.fleetFetchedAt
+        }
+        if recentThreadKeys.isEmpty && !recents.isEmpty {
+            recentThreadKeys = recents.map(\.key)
+        }
+        for recent in recents where cachedThreadDetails[recent.key] == nil {
+            cachedThreadDetails[recent.key] = FleetThreadDetail(key: recent.key, conversation: recent.conversation)
+        }
+        isUpdatingFleetCache = true
+        let activeCardTombstones = activeActedCardIDs
+        if latestFleetState == nil, let state = snapshot.fleetState {
+            let filtered = Self.filterFleetState(state, tombstones: activeCardTombstones)
+            latestFleetState = filtered
+            workspace.fleetState = filtered
+        }
+        if latestFleetHierarchy == nil, let hierarchy = snapshot.fleetHierarchy {
+            latestFleetHierarchy = hierarchy
+            workspace.fleetHierarchy = hierarchy
+        }
+        if latestFleetPortfolio == nil, let portfolio = snapshot.fleetPortfolio {
+            latestFleetPortfolio = portfolio
+            workspace.fleetPortfolio = portfolio
+        }
+        if latestFleetRequests == nil, let requests = snapshot.fleetRequests {
+            latestFleetRequests = requests
+            workspace.fleetRequests = requests
+        }
+        isUpdatingFleetCache = false
     }
 
     func refreshRequests(force: Bool = false) async {
@@ -729,7 +802,7 @@ final class AppModel {
                     workspace.tasks[key] = tasks
                     workspace.tasksFetchedAt[key] = generation == tasksGeneration ? Date() : nil
                     tasksErrors[key] = nil
-                    try? workspaceCache.save(workspace)
+                    await workspaceCache.flushSave(workspace)
                 } catch {
                     guard isActive, !Task.isCancelled else { return }
                     workspace.tasksFetchedAt[key] = nil
@@ -759,7 +832,7 @@ final class AppModel {
                 guard isActive, !Task.isCancelled else { return }
                 workspace.inboxFetchedAt = pendingActionsError == nil && clarificationsError == nil
                     && generation == inboxGeneration ? Date() : nil
-                try? workspaceCache.save(workspace)
+                await workspaceCache.flushSave(workspace)
             } while isActive && !Task.isCancelled && generation != inboxGeneration
         }
         inboxRefresh = running

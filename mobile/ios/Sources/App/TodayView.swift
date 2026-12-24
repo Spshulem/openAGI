@@ -11,6 +11,7 @@ struct TodayView: View {
     @State private var searchShown = false
     @State private var showingProjectsBoard = false
     @State private var showingRequestsSheet = false
+    @AppStorage(OwnerRequestBadgeCount.windowStorageKey) private var requestsWindowRaw: Int = OwnerRequestWindow.week.rawValue
 
     private var isUITesting: Bool {
         ProcessInfo.processInfo.arguments.contains("--ui-testing")
@@ -334,7 +335,7 @@ struct TodayView: View {
         let board = projectsBoardSnapshot
         let allProjects = board.projects
         let inlineProjects = Array(allProjects.prefix(6))
-        let openRequestsCount = model.latestFleetRequests?.openCount ?? 0
+        let openRequestsCount = OwnerRequestBadgeCount.open(model.latestFleetRequests?.requests ?? [], windowRaw: requestsWindowRaw)
         return VStack(alignment: .leading, spacing: 10) {
             HStack(spacing: 8) {
                 Label("Live Projects", systemImage: "folder")

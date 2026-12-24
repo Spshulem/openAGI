@@ -30,6 +30,20 @@ enum OwnerRequestGroupMode: String, CaseIterable, Identifiable, Equatable, Senda
     var id: String { rawValue }
 }
 
+/// The count the Requests sheet opens to ("All Open" in the saved time
+/// window). Entry-point badges use it so they match the list they open,
+/// instead of an all-time total (144 on the button, 43 in the sheet).
+enum OwnerRequestBadgeCount {
+    static let windowStorageKey = "ios.requests.windowDays"
+
+    static func open(_ requests: [FleetOwnerRequest], windowRaw: Int, now: Date = Date()) -> Int {
+        let window = OwnerRequestWindow(rawValue: windowRaw) ?? .week
+        return requests.reduce(0) { total, req in
+            total + ((OwnerRequestFilter.open.matches(req) && window.matches(req, now: now)) ? 1 : 0)
+        }
+    }
+}
+
 enum OwnerRequestWindow: Int, CaseIterable, Identifiable, Equatable, Sendable {
     case today = 1
     case week = 7
@@ -302,26 +316,42 @@ struct OwnerRequestsSheet: View {
         let visible = filteredRequests
 
         NavigationStack {
-            ScrollView {
-                LazyVStack(alignment: .leading, spacing: 10) {
-                    groupModeAndFilterHeader
+            List {
+                Section {
+                    filterChipsBar
+                        .listRowInsets(EdgeInsets(top: 4, leading: Theme.gutter, bottom: 4, trailing: Theme.gutter))
+                        .listRowBackground(Color.clear)
+                        .listRowSeparator(.hidden)
+                }
 
-                    if let err = model.requestsError, !err.isEmpty {
+                if let err = model.requestsError, !err.isEmpty {
+                    Section {
                         Text(err)
                             .font(.caption)
                             .foregroundStyle(Theme.caution)
-                            .padding(.horizontal, 4)
                     }
+                    .listRowBackground(Color.clear)
+                    .listRowSeparator(.hidden)
+                }
 
-                    if model.latestFleetRequests == nil && model.isRefreshingRequests {
+                if model.latestFleetRequests == nil && model.isRefreshingRequests {
+                    Section {
                         loadingPlaceholder
-                    } else if visible.isEmpty {
+                            .listRowInsets(EdgeInsets(top: 4, leading: Theme.gutter, bottom: 4, trailing: Theme.gutter))
+                            .listRowBackground(Color.clear)
+                            .listRowSeparator(.hidden)
+                    }
+                } else if visible.isEmpty {
+                    Section {
                         emptyState
-                    } else {
-                        let sections = groupedRequests(visible)
-                        ForEach(sections) { section in
-                            sectionHeader(section, isFirst: section.id == sections.first?.id)
-
+                            .listRowInsets(EdgeInsets(top: 8, leading: Theme.gutter, bottom: 8, trailing: Theme.gutter))
+                            .listRowBackground(Color.clear)
+                            .listRowSeparator(.hidden)
+                    }
+                } else {
+                    let sections = groupedRequests(visible)
+                    ForEach(sections) { section in
+                        Section {
                             if !collapsedSections.contains(section.id) {
                                 ForEach(section.items) { req in
                                     let isUpdating = model.updatingRequestIDs.contains(req.id)
@@ -355,24 +385,60 @@ struct OwnerRequestsSheet: View {
                                             jumpInSupervisor(messageID: messageID)
                                         }
                                     )
+                                    .listRowInsets(EdgeInsets(top: 5, leading: Theme.gutter, bottom: 5, trailing: Theme.gutter))
+                                    .listRowBackground(Color.clear)
+                                    .listRowSeparator(.hidden)
+                                    .swipeActions(edge: .leading, allowsFullSwipe: true) {
+                                        if req.isDone {
+                                            Button("Reopen", systemImage: "arrow.uturn.backward") {
+                                                Task { @MainActor in
+                                                    _ = await model.updateRequestStatus(id: req.id, status: "open")
+                                                }
+                                            }
+                                            .tint(accentPalette.color)
+                                        } else {
+                                            Button("Done", systemImage: "checkmark") {
+                                                Task { @MainActor in
+                                                    _ = await model.updateRequestStatus(id: req.id, status: "done")
+                                                }
+                                            }
+                                            .tint(.green)
+                                        }
+                                    }
+                                    .swipeActions(edge: .trailing, allowsFullSwipe: false) {
+                                        if !req.isDone {
+                                            Button("Dismiss", systemImage: "xmark", role: .destructive) {
+                                                Task { @MainActor in
+                                                    _ = await model.updateRequestStatus(id: req.id, status: "dismissed")
+                                                }
+                                            }
+                                        }
+                                    }
                                 }
                             }
+                        } header: {
+                            sectionHeader(section, isFirst: section.id == sections.first?.id)
+                                .textCase(nil)
                         }
                     }
                 }
-                .padding(.horizontal, Theme.gutter)
-                .padding(.top, 10)
-                .padding(.bottom, 24)
             }
+            .listStyle(.plain)
+            .listSectionSeparator(.hidden)
+            .scrollContentBackground(.hidden)
             .background(canvas)
-            .searchable(text: $searchText, prompt: "Search requests, projects, PRs")
+            .searchable(
+                text: $searchText,
+                placement: .navigationBarDrawer(displayMode: .always),
+                prompt: "Search requests, projects, PRs"
+            )
             .refreshable {
                 await model.refreshRequests(force: true)
             }
             .navigationTitle("Requests")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
-                ToolbarItem(placement: .topBarLeading) {
+                ToolbarItemGroup(placement: .topBarLeading) {
                     if model.isRefreshingRequests {
                         ProgressView().controlSize(.mini)
                     } else {
@@ -385,6 +451,49 @@ struct OwnerRequestsSheet: View {
                         }
                         .accessibilityLabel("Refresh Requests")
                     }
+
+                    Menu {
+                        Section("Group by") {
+                            ForEach(OwnerRequestGroupMode.allCases) { mode in
+                                Button {
+                                    withAnimation(.easeOut(duration: 0.15)) {
+                                        groupMode = mode
+                                    }
+                                } label: {
+                                    if groupMode == mode {
+                                        Label(mode.rawValue, systemImage: "checkmark")
+                                    } else {
+                                        Text(mode.rawValue)
+                                    }
+                                }
+                                .accessibilityIdentifier("owner-requests-group-\(mode.rawValue.lowercased().replacingOccurrences(of: " ", with: "-"))")
+                            }
+                        }
+                        Section("Time window") {
+                            ForEach(OwnerRequestWindow.allCases) { window in
+                                Button {
+                                    withAnimation(.easeOut(duration: 0.15)) {
+                                        selectedWindowRaw = window.rawValue
+                                    }
+                                } label: {
+                                    if selectedWindow == window {
+                                        Label(window.title, systemImage: "checkmark")
+                                    } else {
+                                        Text(window.title)
+                                    }
+                                }
+                                .accessibilityIdentifier("owner-requests-window-\(window.title)")
+                            }
+                        }
+                    } label: {
+                        HStack(spacing: 3) {
+                            Image(systemName: "line.3.horizontal.decrease.circle")
+                            Text(selectedWindow.title)
+                                .font(.caption.weight(.semibold).monospacedDigit())
+                        }
+                    }
+                    .accessibilityLabel("Filter and group requests")
+                    .accessibilityIdentifier("owner-requests-filter-menu")
                 }
                 ToolbarItem(placement: .confirmationAction) {
                     Button("Done") { dismiss() }
@@ -812,14 +921,25 @@ private struct OwnerRequestCardView: View {
             }
 
             if !request.isDone {
-                primaryActionRow
+                compactActionRow
+            } else {
+                HStack {
+                    if let prURL = request.githubURL {
+                        Link(destination: prURL) {
+                            Label(request.shortPrRef ?? "PR", systemImage: "arrow.triangle.pull")
+                                .font(.caption2.weight(.medium).monospacedDigit())
+                                .foregroundStyle(Color(red: 0.34, green: 0.65, blue: 1.0))
+                        }
+                        .buttonStyle(.borderless)
+                    }
+                    Spacer()
+                    requestOverflowMenu
+                }
             }
 
             if showReplyBox {
                 inlineReplyBox
             }
-
-            linksAndStatusRow
         }
         .padding(12)
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -831,11 +951,33 @@ private struct OwnerRequestCardView: View {
         .accessibilityIdentifier("owner-request-card-\(request.id)")
     }
 
+    // Badges wrap onto a second line instead of forcing the card wider than
+    // its pane: on a half-width Duo window a single fixed-size row (stage +
+    // turns + PR + age) was wider than the column and pushed the card off
+    // screen. The age stays pinned to the trailing edge of the first line.
     private var headerRow: some View {
-        let info = stageInfo
         let age = requestRelativeAge(request.updatedAt ?? request.createdAt)
 
-        return HStack(spacing: 6) {
+        return HStack(alignment: .top, spacing: 6) {
+            FlowLayout(spacing: 6) {
+                headerBadges
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+
+            if let age {
+                Text(age == "now" ? "now" : "\(age) ago")
+                    .font(.caption2.monospacedDigit())
+                    .foregroundStyle(Theme.muted)
+                    .fixedSize(horizontal: true, vertical: false)
+                    .padding(.top, 2.5)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var headerBadges: some View {
+        let info = stageInfo
+        Group {
             Text(info.label)
                 .font(.caption2.weight(.semibold))
                 .foregroundStyle(info.color)
@@ -860,7 +1002,7 @@ private struct OwnerRequestCardView: View {
             }
 
             if isGroupedByProject {
-                if let theme = request.theme, !theme.isEmpty {
+                if let theme = request.theme?.trimmingCharacters(in: .whitespacesAndNewlines), !theme.isEmpty {
                     Text(theme)
                         .font(.caption2.weight(.medium))
                         .foregroundStyle(Theme.muted)
@@ -915,13 +1057,22 @@ private struct OwnerRequestCardView: View {
                 .accessibilityIdentifier("owner-request-turns-toggle-\(request.id)")
             }
 
-            Spacer(minLength: 4)
-
-            if let age {
-                Text(age == "now" ? "now" : "\(age) ago")
-                    .font(.caption2.monospacedDigit())
-                    .foregroundStyle(Theme.muted)
-                    .fixedSize(horizontal: true, vertical: false)
+            if let prURL = request.githubURL {
+                Link(destination: prURL) {
+                    HStack(spacing: 2.5) {
+                        Image(systemName: "arrow.triangle.pull")
+                            .font(.system(size: 8.5, weight: .semibold))
+                        Text(request.shortPrRef ?? "PR")
+                            .font(.caption2.weight(.medium).monospacedDigit())
+                            .lineLimit(1)
+                    }
+                    .foregroundStyle(Color(red: 0.34, green: 0.65, blue: 1.0))
+                    .padding(.horizontal, 6.5)
+                    .padding(.vertical, 2.5)
+                    .background(Color(red: 0.34, green: 0.65, blue: 1.0).opacity(0.12), in: Capsule())
+                }
+                .buttonStyle(.borderless)
+                .fixedSize(horizontal: true, vertical: false)
             }
         }
     }
@@ -1028,7 +1179,7 @@ private struct OwnerRequestCardView: View {
         .accessibilityIdentifier("owner-request-last-reply-\(request.id)")
     }
 
-    private var primaryActionRow: some View {
+    private var compactActionRow: some View {
         let suggested = resolvedSuggestedAction
         let isUrgentKind: Bool = {
             let kind = (suggested?.kind ?? "").lowercased()
@@ -1048,8 +1199,28 @@ private struct OwnerRequestCardView: View {
             }
         }()
 
-        return HStack(spacing: 7) {
-            if let suggested {
+        return HStack(spacing: 8) {
+            if isReadyToVerify {
+                Button {
+                    onUpdateStatus("done")
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: "checkmark.circle")
+                            .font(.system(size: 11, weight: .semibold))
+                        Text("Confirm Done")
+                            .font(.caption.weight(.semibold))
+                            .lineLimit(1)
+                    }
+                    .foregroundStyle(Color.green)
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 7)
+                    .background(Color.green.opacity(0.14), in: Capsule())
+                    .overlay(Capsule().strokeBorder(Color.green.opacity(0.32), lineWidth: Theme.hairlineWidth))
+                }
+                .buttonStyle(.borderless)
+                .disabled(isUpdating)
+                .accessibilityIdentifier("owner-request-confirm-done-\(request.id)")
+            } else if let suggested {
                 Button {
                     triggerSuggestedAction(suggested)
                 } label: {
@@ -1062,8 +1233,8 @@ private struct OwnerRequestCardView: View {
                             .truncationMode(.tail)
                     }
                     .foregroundStyle(isUrgentKind ? Theme.caution : accentPalette.onAccentColor)
-                    .padding(.horizontal, 11)
-                    .padding(.vertical, 6.5)
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 7)
                     .background(
                         isUrgentKind ? Theme.caution.opacity(0.16) : accentPalette.color,
                         in: Capsule()
@@ -1075,7 +1246,7 @@ private struct OwnerRequestCardView: View {
                         )
                     )
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(.borderless)
                 .accessibilityIdentifier("owner-request-suggested-\(request.id)")
             }
 
@@ -1091,18 +1262,18 @@ private struct OwnerRequestCardView: View {
                         .font(.caption.weight(.semibold))
                 }
                 .foregroundStyle(showReplyBox ? accentPalette.color : Theme.ink)
-                .padding(.horizontal, 10)
-                .padding(.vertical, 6.5)
+                .padding(.horizontal, 11)
+                .padding(.vertical, 7)
                 .background(
                     showReplyBox ? accentPalette.color.opacity(0.14) : Theme.surfaceFill,
                     in: Capsule()
                 )
             }
-            .buttonStyle(.plain)
+            .buttonStyle(.borderless)
             .fixedSize(horizontal: true, vertical: false)
             .accessibilityIdentifier("owner-request-reply-toggle-\(request.id)")
 
-            Spacer(minLength: 2)
+            Spacer(minLength: 4)
 
             if let confirmation = sentConfirmation {
                 Text(confirmation)
@@ -1112,10 +1283,67 @@ private struct OwnerRequestCardView: View {
                     .padding(.horizontal, 7)
                     .padding(.vertical, 3.5)
                     .background(Color.green.opacity(0.13), in: Capsule())
-                    .fixedSize(horizontal: true, vertical: false)
                     .transition(.opacity)
             }
+
+            if isUpdating {
+                ProgressView()
+                    .controlSize(.mini)
+                    .frame(width: 32, height: 32)
+            } else {
+                requestOverflowMenu
+            }
         }
+    }
+
+    private var requestOverflowMenu: some View {
+        Menu {
+            if let tk = request.threadKey, !tk.isEmpty {
+                Button("Open Chat", systemImage: "terminal") {
+                    onOpenThread(tk)
+                }
+            }
+            if let onOpenRequestThread, request.effectiveThreadRootId != nil {
+                Button(
+                    request.resolvedTurnCount > 1 ? "View Thread (\(request.resolvedTurnCount))" : "View Thread",
+                    systemImage: "bubble.left.and.bubble.right"
+                ) {
+                    onOpenRequestThread()
+                }
+                .accessibilityIdentifier("owner-request-open-thread-\(request.id)")
+            }
+            Button("Jump to Supervisor Message", systemImage: "arrow.up.left") {
+                onJumpInSupervisor(request.messageId)
+            }
+            if let prURL = request.githubURL {
+                Link(destination: prURL) {
+                    Label("Open \(request.shortPrRef ?? "PR") on GitHub", systemImage: "arrow.triangle.pull")
+                }
+            }
+            Divider()
+            if request.isDone {
+                Button("Reopen", systemImage: "arrow.uturn.backward") {
+                    onUpdateStatus("open")
+                }
+            } else {
+                Button("Mark Done", systemImage: "checkmark") {
+                    onUpdateStatus("done")
+                }
+                Button("Dismiss", systemImage: "xmark", role: .destructive) {
+                    onUpdateStatus("dismissed")
+                }
+                .accessibilityIdentifier("owner-request-dismiss-\(request.id)")
+            }
+        } label: {
+            Image(systemName: "ellipsis.circle")
+                .font(.system(size: 18, weight: .regular))
+                .foregroundStyle(Theme.muted)
+                .frame(width: 36, height: 36)
+                .contentShape(.rect)
+        }
+        .buttonStyle(.borderless)
+        .accessibilityLabel("More actions")
+        .accessibilityIdentifier("owner-request-more-\(request.id)")
     }
 
     private var inlineReplyBox: some View {

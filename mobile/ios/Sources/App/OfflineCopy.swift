@@ -17,9 +17,13 @@ final class OfflineCopy {
     private(set) var lastSyncedAt: Date? = UserDefaults.standard.object(forKey: Keys.lastSynced) as? Date
     private(set) var isSyncing = false
     private(set) var syncIssue: String?
+    var isEnabled: Bool = UserDefaults.standard.bool(forKey: Keys.enabled) {
+        didSet { UserDefaults.standard.set(isEnabled, forKey: Keys.enabled) }
+    }
 
     private enum Keys {
         static let lastSynced = "sh.openagi.offlineCopy.lastSynced"
+        static let enabled = "sh.openagi.offlineCopy.enabled"
     }
 
     private static let minimumInterval: TimeInterval = 30 * 60
@@ -27,12 +31,16 @@ final class OfflineCopy {
     var isAvailable: Bool { EmbeddedDaemon.isBundled }
     var hasCopy: Bool { lastSyncedAt != nil }
 
-    // Pulls a fresh snapshot from the Mac into the phone's daemon. Throttled
-    // unless forced; any unsent offline work goes to the Mac first so the
-    // import never has to keep it aside.
+    static func shouldStartSync(isAvailable: Bool, isEnabled: Bool, force: Bool, isSyncing: Bool) -> Bool {
+        isAvailable && (force || isEnabled) && !isSyncing
+    }
+
+    // Pulls a fresh snapshot from the Mac into the phone's daemon. Opt-in so
+    // server-paired phones never load the ~212 MB embedded NodeMobile runtime
+    // unless the owner enables offline copy (or forces a sync).
     @discardableResult
     func sync(from client: DaemonClient, force: Bool = false) async -> Bool {
-        guard isAvailable, !isSyncing else { return false }
+        guard Self.shouldStartSync(isAvailable: isAvailable, isEnabled: isEnabled, force: force, isSyncing: isSyncing) else { return false }
         if !force, let lastSyncedAt, Date().timeIntervalSince(lastSyncedAt) < Self.minimumInterval { return false }
         isSyncing = true
         defer { isSyncing = false }

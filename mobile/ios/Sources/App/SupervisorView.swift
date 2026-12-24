@@ -28,6 +28,8 @@ struct SupervisorView: View {
     var showsInlineChat = true
     var navigationTitle: String = "Supervisor chat"
     var externalScrollToMessageID: UUID? = nil
+    var isSidebarVisible: Bool = false
+    var onCollapseSidebar: (() -> Void)? = nil
     var onExternalScrollConsumed: () -> Void = {}
     var onOpenConversations: (() -> Void)? = nil
     var onOpenSettings: (() -> Void)? = nil
@@ -92,6 +94,9 @@ struct SupervisorView: View {
     @State private var showingCatchUp = false
     @AppStorage("supervisor.dismissedCatchUpAt") private var dismissedCatchUpAt = ""
     @AppStorage("supervisor.dismissedCatchUpSummary") private var dismissedCatchUpSummary = ""
+    @AppStorage("supervisor.dismissedAutonomySignature") private var dismissedAutonomySignature = ""
+    @AppStorage(OwnerRequestBadgeCount.windowStorageKey) private var requestsWindowRaw: Int = OwnerRequestWindow.week.rawValue
+    @State private var showingReviewSheet = false
     @State private var showingQuickTaskBar = false
     @State private var quickTaskTitle = ""
     @State private var creatingQuickTask = false
@@ -432,7 +437,17 @@ struct SupervisorView: View {
             }
             .animation(.spring(duration: 0.25), value: toastBanner?.id)
             .toolbar {
-                if !isUITesting {
+                if !isUITesting && horizontalSizeClass == .compact {
+                    ToolbarItem(placement: .principal) {
+                        compactChannelMenuTitle
+                    }
+                }
+                if !isUITesting && !isSidebarVisible {
+                    // Only Projects lives on the leading edge, and only when
+                    // the sidebar (which already lists Projects) is hidden. A
+                    // leading group left holding just Requests was floated by
+                    // the system under the composer on the Duo, so Requests
+                    // now sits with the other trailing actions everywhere.
                     ToolbarItemGroup(placement: .topBarLeading) {
                         Button {
                             model.workspaceChannel = (model.workspaceChannel == .projects) ? .general : .projects
@@ -443,35 +458,24 @@ struct SupervisorView: View {
                         }
                         .accessibilityLabel(model.workspaceChannel == .projects ? "Back to Supervisor" : "Projects")
                         .accessibilityIdentifier("supervisor-projects-toolbar-button")
-
-                        Button {
-                            activeSheet = .requests
-                        } label: {
-                            let openCount = model.latestFleetRequests?.openCount ?? 0
-                            HStack(spacing: 3) {
-                                Image(systemName: "checklist")
-                                    .font(.system(size: Theme.iconSize, weight: .regular))
-                                if openCount > 0 {
-                                    Text("\(openCount)")
-                                        .font(.caption2.weight(.bold).monospacedDigit())
-                                }
-                            }
-                            .foregroundStyle(openCount > 0 ? Theme.caution : Theme.muted)
-                        }
-                        .accessibilityLabel("Requests")
-                        .accessibilityIdentifier("supervisor-requests-toolbar-button")
                     }
                 }
-                // One home per destination: Conversations and Sessions here;
-                // Board, Model and Settings in More; channels in the chips;
-                // tasks in the Tasks tab.
+                // One home per destination: Requests, Conversations and
+                // Sessions here; Board, Model and Settings in More; channels
+                // in the chips / compact title menu; tasks in the Tasks tab.
                 ToolbarItemGroup(placement: .primaryAction) {
-                    if !isUITesting && horizontalSizeClass != .compact {
+                    if !isUITesting && horizontalSizeClass == .compact && !availableLabels.isEmpty {
+                        compactLabelFilterMenu
+                    }
+                    if !isUITesting && horizontalSizeClass != .compact && !isSidebarVisible {
                         Button("Search", systemImage: "magnifyingglass") {
                             activeSheet = .search
                         }
                         .keyboardShortcut("k", modifiers: .command)
                         .accessibilityIdentifier("open-mobile-search")
+                    }
+                    if !isUITesting {
+                        requestsToolbarButton
                     }
                     activeSessionsPill
                     Button("Conversations", systemImage: "text.bubble") {
@@ -544,6 +548,9 @@ struct SupervisorView: View {
         }
         .onChange(of: model.workspaceChannel, initial: true) { _, channel in
             applyWorkspaceChannelSelection(channel)
+            if channel == .sessions && horizontalSizeClass != .compact {
+                onCollapseSidebar?()
+            }
         }
         .onChange(of: model.requestedDirectConversationThreadKey, initial: true) { _, threadKey in
             guard let threadKey, !threadKey.isEmpty else { return }
@@ -905,6 +912,9 @@ struct SupervisorView: View {
             QuestionWalkthroughSheet(card: start.card, startItemID: start.itemID,
                                      liveItems: (cards + updateCards).first { $0.id == start.card.id }?.questionItems)
         }
+        .sheet(isPresented: $showingReviewSheet) {
+            reviewDockSheet
+        }
         // Item answers sent from any walkthrough or list come back here, so
         // the deck, the decision screen and the Thread sheet update at once.
         .environment(\.questionItemsResultHandler, QuestionItemsResultHandler { result in
@@ -930,11 +940,11 @@ struct SupervisorView: View {
                 scrollToMessageID: selectedMessage ?? externalScrollToMessageID,
                 placeholder: focusedPlaceholder,
                 emptyDetail: "One OpenAGI supervisor across your coding agents. Review decisions, route a bug, or ask about any repo.",
-                topAccessory: { focused, pane in
-                    AnyView(topBannerStack(composerFocused: focused, shortAndWide: pane.width >= 580 && pane.height < 460))
+                topAccessory: { focused, pane, scrolledAway in
+                    AnyView(topBannerStack(composerFocused: focused, shortAndWide: pane.width >= 580 && pane.height < 460, scrolledAway: scrolledAway))
                 },
                 hostShowsUnreachable: hostUnreachable,
-                composerAccessory: { focused, pulse in AnyView(deckAccessory(composerFocused: focused, pulse: pulse)) },
+                composerAccessory: { focused, pulse, pane in AnyView(deckAccessory(composerFocused: focused, pulse: pulse, paneSize: pane)) },
                 modelButton: composerModelButton,
                 onHistorySelectionConsumed: {
                     selectedMessage = nil
@@ -991,25 +1001,21 @@ struct SupervisorView: View {
                 default: return .themes
                 }
             }()
-            VStack(spacing: 0) {
-                topBannerStack(composerFocused: false)
-                Divider()
-                ActiveSessionsSheet(
-                    state: state,
-                    initialMode: mappedMode,
-                    embeddedInWorkspace: true,
-                    scanning: scanning || state?.running == true,
-                    onScan: { Task { await scan() } },
-                    onAcceptState: { fresh in accept(nextSequence(), fresh) },
-                    onSelectThread: { thread in
-                        openThread = ThreadPresentation(thread: thread)
-                        actionNote = nil
-                    },
-                    onOpenConversation: { thread in
-                        openDirectConversation(thread)
-                    }
-                )
-            }
+            ActiveSessionsSheet(
+                state: state,
+                initialMode: mappedMode,
+                embeddedInWorkspace: true,
+                scanning: scanning || state?.running == true,
+                onScan: { Task { await scan() } },
+                onAcceptState: { fresh in accept(nextSequence(), fresh) },
+                onSelectThread: { thread in
+                    openThread = ThreadPresentation(thread: thread)
+                    actionNote = nil
+                },
+                onOpenConversation: { thread in
+                    openDirectConversation(thread)
+                }
+            )
             .background(Theme.canvas)
             .navigationTitle(workspaceNavigationTitle)
             .navigationBarTitleDisplayMode(.inline)
@@ -1420,6 +1426,25 @@ struct SupervisorView: View {
 
     // MARK: - Toolbar
 
+    private var requestsToolbarButton: some View {
+        let openCount = OwnerRequestBadgeCount.open(model.latestFleetRequests?.requests ?? [], windowRaw: requestsWindowRaw)
+        return Button {
+            activeSheet = .requests
+        } label: {
+            HStack(spacing: 3) {
+                Image(systemName: "checklist")
+                    .font(.system(size: Theme.iconSize, weight: .regular))
+                if openCount > 0 {
+                    Text("\(openCount)")
+                        .font(.caption2.weight(.bold).monospacedDigit())
+                }
+            }
+            .foregroundStyle(openCount > 0 ? Theme.caution : Theme.muted)
+        }
+        .accessibilityLabel(openCount > 0 ? "Requests, \(openCount) open" : "Requests")
+        .accessibilityIdentifier("supervisor-requests-toolbar-button")
+    }
+
     private var activeSessionsPill: some View {
         let label = state.map(SupervisorFormat.activePill) ?? (loadError != nil ? "Offline" : "Loading…")
         let isLive = (state?.running == true) || scanning || (state?.activeSummary?.running ?? 0) > 0
@@ -1435,7 +1460,7 @@ struct SupervisorView: View {
                     Image(systemName: "terminal")
                         .font(.system(size: Theme.iconSize, weight: .medium))
                 } else {
-                    Text("Sessions · \(label)")
+                    Text(isSidebarVisible ? label : "Sessions · \(label)")
                         .font(Theme.Typography.caption.weight(.medium))
                         .lineLimit(1)
                 }
@@ -1620,7 +1645,10 @@ struct SupervisorView: View {
         if let statusNote { list.append(statusNote.isAlert ? .statusAlert : .statusNote) }
         if !unreachable, let state {
             if SupervisorFormat.warning(state) != nil { list.append(.warning) }
-            if SupervisorFormat.autonomyLine(state.autonomy) != nil { list.append(.autonomy) }
+            if SupervisorFormat.autonomyLine(state.autonomy) != nil,
+               SupervisorAutonomyBannerState.signature(for: state.autonomy) != dismissedAutonomySignature {
+                list.append(.autonomy)
+            }
             if let summary = state.catchUpSummary?.trimmingCharacters(in: .whitespacesAndNewlines),
                !summary.isEmpty,
                summary != dismissedCatchUpSummary,
@@ -1643,33 +1671,200 @@ struct SupervisorView: View {
         }
     }
 
-    private func topBannerStack(composerFocused: Bool = false, compactForNeedsYou: Bool = false, shortAndWide: Bool = false) -> some View {
+    private func topBannerStack(composerFocused: Bool = false, compactForNeedsYou: Bool = false, shortAndWide: Bool = false, scrolledAway: Bool = false) -> some View {
         SupervisorRegion {
-            bannerContent(composerFocused: composerFocused, compactForNeedsYou: compactForNeedsYou, shortAndWide: shortAndWide)
+            bannerContent(composerFocused: composerFocused, compactForNeedsYou: compactForNeedsYou, shortAndWide: shortAndWide, scrolledAway: scrolledAway)
         }
     }
 
-    private func bannerContent(composerFocused: Bool, compactForNeedsYou: Bool, shortAndWide: Bool) -> some View {
+    private func bannerContent(composerFocused: Bool, compactForNeedsYou: Bool, shortAndWide: Bool, scrolledAway: Bool) -> some View {
         let banners = activeBanners
         let visible = showsAllBanners ? banners[...] : banners.prefix(1)
-        // On a short landscape or tabletop pane, put routine status beside
-        // the channels. Urgent banners and expanded details keep the full width.
-        let showsHorizontalChannelRail = horizontalSizeClass != .regular || isUITesting
+        // On compact widths (Duo cover, standard iPhones), the native
+        // navigation-title menu replaces the pinned chip rows so nothing clips
+        // into the right rail and the transcript gets ~100pt more height.
+        let showsHorizontalChannelRail = (horizontalSizeClass != .regular && horizontalSizeClass != .compact) || isUITesting
+        let hideRoutineBanners = composerFocused || scrolledAway
         let sharedRail = shortAndWide && showsHorizontalChannelRail && !showsAllBanners && banners.first == .autonomy
         return VStack(alignment: .leading, spacing: showsAllBanners ? 6 : 0) {
             SupervisorRegion {
-                catchUpAndBudget(composerFocused: composerFocused, compactForNeedsYou: compactForNeedsYou, visible: visible)
+                catchUpAndBudget(composerFocused: hideRoutineBanners, compactForNeedsYou: compactForNeedsYou, visible: visible)
             }
             SupervisorRegion {
                 walkthroughBanner(visible: visible)
             }
             SupervisorRegion {
-                statusBanners(composerFocused: composerFocused, compactForNeedsYou: compactForNeedsYou, sharedRail: sharedRail, banners: banners, visible: visible)
+                statusBanners(composerFocused: hideRoutineBanners, compactForNeedsYou: compactForNeedsYou, sharedRail: sharedRail, banners: banners, visible: visible)
             }
             SupervisorRegion {
                 channelRail(composerFocused: composerFocused, showsHorizontalChannelRail: showsHorizontalChannelRail, sharedRail: sharedRail, bannerCount: banners.count)
             }
         }
+    }
+
+    private var compactChannelMenuTitle: some View {
+        Menu {
+            Button {
+                model.workspaceChannel = .general
+            } label: {
+                if model.workspaceChannel == .general {
+                    Label("#general", systemImage: "checkmark")
+                } else {
+                    Text("#general")
+                }
+            }
+            Button {
+                model.workspaceChannel = .needsYou
+            } label: {
+                let label = cards.isEmpty ? "#needs-you" : "#needs-you · \(cards.count)"
+                if model.workspaceChannel == .needsYou {
+                    Label(label, systemImage: "checkmark")
+                } else {
+                    Text(label)
+                }
+            }
+            Button {
+                model.workspaceChannel = .sessions
+            } label: {
+                let total = state?.activeSummary?.total ?? state?.snapshot?.threads.count ?? 0
+                let label = total > 0 ? "#sessions · \(total)" : "#sessions"
+                if model.workspaceChannel == .sessions {
+                    Label(label, systemImage: "checkmark")
+                } else {
+                    Text(label)
+                }
+            }
+            Button {
+                model.workspaceChannel = .activity
+            } label: {
+                let count = state?.activityEvents.count ?? 0
+                let label = count > 0 ? "#activity · \(count)" : "#activity"
+                if model.workspaceChannel == .activity {
+                    Label(label, systemImage: "checkmark")
+                } else {
+                    Text(label)
+                }
+            }
+            Button {
+                model.workspaceChannel = .projects
+            } label: {
+                if model.workspaceChannel == .projects {
+                    Label("Projects", systemImage: "checkmark")
+                } else {
+                    Label("Projects", systemImage: "folder")
+                }
+            }
+            if !channelSummaries.isEmpty {
+                Section("Projects") {
+                    ForEach(channelSummaries) { ch in
+                        let projName: String = {
+                            if case let .project(name) = ch.kind { return name }
+                            return ch.displayName
+                        }()
+                        let isSelected: Bool = {
+                            switch model.workspaceChannel {
+                            case .project(let active), .subchannel(let active, _):
+                                return active.caseInsensitiveCompare(projName) == .orderedSame
+                            default:
+                                return false
+                            }
+                        }()
+                        let label = ch.waitingCount > 0 ? "#\(projName) · \(ch.waitingCount)" : "#\(projName)"
+                        Button {
+                            model.workspaceChannel = isSelected ? .general : .project(projName)
+                        } label: {
+                            if isSelected {
+                                Label(label, systemImage: "checkmark")
+                            } else {
+                                Text(label)
+                            }
+                        }
+                    }
+                }
+            }
+            if !subchannelSummaries.isEmpty, let proj = selectedProjectChannel {
+                Section("Subchannels") {
+                    ForEach(subchannelSummaries) { sub in
+                        let isSelected = selectedSubchannel?.caseInsensitiveCompare(sub.displayName) == .orderedSame
+                        let label = sub.waitingCount > 0 ? "\(sub.displayName) · \(sub.waitingCount)" : sub.displayName
+                        Button {
+                            model.workspaceChannel = isSelected ? .project(proj) : .subchannel(project: proj, subchannel: sub.displayName)
+                        } label: {
+                            if isSelected {
+                                Label(label, systemImage: "checkmark")
+                            } else {
+                                Text(label)
+                            }
+                        }
+                    }
+                }
+            }
+            if case .general = model.workspaceChannel {
+                Divider()
+                Button("New Quick Task", systemImage: "plus") {
+                    withAnimation(.spring(duration: 0.2)) {
+                        showingQuickTaskBar.toggle()
+                    }
+                }
+            }
+        } label: {
+            HStack(spacing: 4) {
+                Text(compactChannelTitleLabel)
+                    .font(.headline.weight(.semibold))
+                    .foregroundStyle(Theme.ink)
+                    .lineLimit(1)
+                Image(systemName: "chevron.down")
+                    .font(.caption2.weight(.bold))
+                    .foregroundStyle(Theme.muted)
+            }
+            .contentShape(.rect)
+        }
+        .accessibilityLabel("Channel: \(compactChannelTitleLabel)")
+        .accessibilityIdentifier("supervisor-compact-channel-menu")
+    }
+
+    private var compactChannelTitleLabel: String {
+        switch model.workspaceChannel {
+        case .general:
+            return "OpenAGI"
+        case .needsYou:
+            return cards.isEmpty ? "#needs-you" : "#needs-you (\(cards.count))"
+        default:
+            return workspaceNavigationTitle
+        }
+    }
+
+    private var compactLabelFilterMenu: some View {
+        Menu {
+            if !activeLabelFilters.isEmpty {
+                Button("Clear filters", systemImage: "xmark.circle") {
+                    activeLabelFilters.removeAll()
+                }
+                Divider()
+            }
+            ForEach(availableLabels) { label in
+                let isActive = activeLabelFilters.contains(label.raw)
+                Button {
+                    if isActive {
+                        activeLabelFilters.remove(label.raw)
+                    } else {
+                        activeLabelFilters.insert(label.raw)
+                    }
+                } label: {
+                    if isActive {
+                        Label("\(label.key.capitalized): \(label.value)", systemImage: "checkmark")
+                    } else {
+                        Text("\(label.key.capitalized): \(label.value)")
+                    }
+                }
+            }
+        } label: {
+            Image(systemName: activeLabelFilters.isEmpty ? "line.3.horizontal.decrease.circle" : "line.3.horizontal.decrease.circle.fill")
+                .font(.system(size: Theme.iconSize, weight: .regular))
+                .foregroundStyle(activeLabelFilters.isEmpty ? Theme.muted : accentPalette.color)
+        }
+        .accessibilityLabel(activeLabelFilters.isEmpty ? "Filter labels" : "Filter labels (\(activeLabelFilters.count) active)")
+        .accessibilityIdentifier("supervisor-compact-label-filter")
     }
 
     @ViewBuilder
@@ -2516,34 +2711,83 @@ struct SupervisorView: View {
     }
 
     private func autonomyBanner(line: String, autonomy: SupervisorAutonomy?, bannerCount: Int) -> some View {
-        let latestVetoable = autonomy?.recentActions.first(where: { $0.canVeto && !$0.vetoed })
-        let inlineDetails = !showsAllBanners && bannerCount > 1
+        let vetoable = autonomy?.recentActions.filter { $0.canVeto && !$0.vetoed } ?? []
+        let hasMore = bannerCount > 1
+        let signature = SupervisorAutonomyBannerState.signature(for: autonomy)
         return HStack(spacing: 6) {
             Image(systemName: "bolt.fill")
                 .font(.caption)
                 .foregroundStyle(Theme.live)
-            Text(inlineDetails ? "\(autonomy?.handledCount ?? 0) handled" : line)
-                .font(.caption)
+            Text("\(autonomy?.handledCount ?? 0) handled")
+                .font(.caption.weight(.medium))
                 .foregroundStyle(Theme.ink)
-                .lineLimit(showsAllBanners ? nil : 1)
+                .lineLimit(1)
                 .accessibilityLabel(line)
-            Spacer(minLength: 0)
-            if let latest = latestVetoable {
+            Spacer(minLength: 4)
+            if let latest = vetoable.first {
                 let sliceTitle = latest.sliceLabel?.trimmingCharacters(in: .whitespacesAndNewlines)
-                Button(sliceTitle?.isEmpty == false ? "Undo \(sliceTitle!)" : "Undo auto") {
-                    Task {
-                        await updatePreferences(cadence: nil, mergePolicy: nil,
-                                                vetoSlice: latest.slice, vetoActionID: latest.id)
+                let undoTitle = sliceTitle?.isEmpty == false ? "Undo \(sliceTitle!)" : "Undo auto"
+                Menu {
+                    Button(role: .destructive) {
+                        Task {
+                            await updatePreferences(cadence: nil, mergePolicy: nil,
+                                                    vetoSlice: latest.slice, vetoActionID: latest.id)
+                        }
+                    } label: {
+                        Label(undoTitle, systemImage: "arrow.uturn.backward")
                     }
+                    .accessibilityIdentifier("supervisor-autonomy-veto")
+
+                    ForEach(vetoable.dropFirst()) { item in
+                        let label = item.sliceLabel?.trimmingCharacters(in: .whitespacesAndNewlines)
+                        Button(role: .destructive) {
+                            Task {
+                                await updatePreferences(cadence: nil, mergePolicy: nil,
+                                                        vetoSlice: item.slice, vetoActionID: item.id)
+                            }
+                        } label: {
+                            Label(label?.isEmpty == false ? "Undo \(label!)" : "Undo auto action", systemImage: "arrow.uturn.backward")
+                        }
+                    }
+
+                    if hasMore {
+                        Divider()
+                        Button(showsAllBanners ? "Hide extra notices" : "Show \(bannerCount - 1) more notice\(bannerCount - 1 == 1 ? "" : "s")") {
+                            withAnimation(.easeInOut(duration: 0.2)) { showsAllBanners.toggle() }
+                        }
+                    }
+                } label: {
+                    HStack(spacing: 3) {
+                        Text("Undo")
+                        Image(systemName: "chevron.down")
+                            .font(.system(size: 9, weight: .bold))
+                    }
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(Theme.alert)
+                    .padding(.horizontal, 9)
+                    .padding(.vertical, 4)
+                    .background(Theme.alert.opacity(0.12), in: Capsule())
                 }
-                .font(.caption.weight(.semibold))
-                .lineLimit(inlineDetails ? 1 : 2)
-                .frame(minWidth: 44, minHeight: 44)
-                .foregroundStyle(Theme.alert)
-                .buttonStyle(.plain)
+                .accessibilityLabel(undoTitle)
                 .accessibilityIdentifier("supervisor-autonomy-veto")
+            } else if hasMore {
+                bannerDetailsButton(count: bannerCount)
             }
-            if inlineDetails { bannerDetailsButton(count: bannerCount) }
+
+            Button {
+                withAnimation(.easeOut(duration: 0.18)) {
+                    dismissedAutonomySignature = signature
+                }
+            } label: {
+                Image(systemName: "xmark")
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(Theme.muted)
+                    .frame(width: 34, height: 34)
+                    .contentShape(.rect)
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("Dismiss handled summary")
+            .accessibilityIdentifier("supervisor-autonomy-dismiss")
         }
         .padding(.horizontal, Theme.gutter)
         .frame(minHeight: 36)
@@ -2563,9 +2807,15 @@ struct SupervisorView: View {
     }
 
     @ViewBuilder
-    private func deckAccessory(composerFocused: Bool, pulse: SupervisorChatPulseBar?) -> some View {
+    private func deckAccessory(composerFocused: Bool, pulse: SupervisorChatPulseBar?, paneSize: CGSize) -> some View {
         let stepperCard = activeStepperCard
-        let collapsed = !composerFocused && !isDeckExpanded && currentCard != nil && stepperCard == nil
+        let useSheetReview = SupervisorDeckPresentation.shouldUseSheetReview(
+            paneHeight: paneSize.height,
+            isCompactWidth: horizontalSizeClass == .compact,
+            isUITesting: isUITesting
+        )
+        let activeReviewCard = stepperCard ?? currentCard
+        let showCollapsedBar = !composerFocused && activeReviewCard != nil && (useSheetReview || (!isDeckExpanded && stepperCard == nil))
         VStack(spacing: 3) {
             if showingQuickTaskBar && !composerFocused {
                 quickTaskComposerBar
@@ -2577,7 +2827,15 @@ struct SupervisorView: View {
                 }
                 .padding(.horizontal, 10)
             }
-            if let stepperCard, !composerFocused {
+            if showCollapsedBar, let card = activeReviewCard {
+                collapsedDeckBar(
+                    card: card,
+                    count: displayedCards.count,
+                    pulse: pulse,
+                    opensSheet: useSheetReview
+                )
+                .padding(.horizontal, 8)
+            } else if let stepperCard, !composerFocused, !useSheetReview {
                 SupervisorQuestionStepperDock(
                     card: stepperCard,
                     onDismiss: {
@@ -2598,52 +2856,47 @@ struct SupervisorView: View {
                 )
                 .id(stepperCard.id)
                 .padding(.horizontal, 10)
-            } else if let card = currentCard, !composerFocused {
-                if isDeckExpanded {
-                    SupervisorCardDeckView(
-                        cards: displayedCards,
-                        draftsVersion: reviewDraftsVersion,
-                        onRequestAnswer: { deckAnswerRequest = $0 },
-                        index: clampedCardIndex,
-                        focusedCardID: conversation.focusedCardID,
-                        busyCardID: busyCardID ?? busyQuestionID,
-                        onSelectIndex: { newIndex in
-                            let ids = displayedCards.map(\.id)
-                            guard !ids.isEmpty else { return }
-                            deckFocus.select(ids[min(max(0, newIndex), ids.count - 1)])
-                            applyFocus()
-                        },
-                        onCollapse: {
-                            withAnimation(.spring(duration: 0.22)) {
-                                isDeckExpanded = false
-                            }
-                        },
-                        onOpenAll: {
-                            model.workspaceChannel = .needsYou
-                        },
-                        onOpenDecision: { navPath.append(NeedsYouRoute(cardID: $0.id)) },
-                        onOpenContext: { target in openContext(for: target) },
-                        onReplyInChat: { target in
-                            deckFocus.focus(cardID: target.id)
-                            applyFocus()
-                            conversation.requestComposerFocus()
-                        },
-                        onClearFocus: { _ in
-                            deckFocus.clearFocus()
-                            applyFocus()
-                        },
-                        onAct: { target, action in
-                            handleOrConfirmCardAction(target, action: action)
+            } else if let card = currentCard, !composerFocused, isDeckExpanded, !useSheetReview {
+                SupervisorCardDeckView(
+                    cards: displayedCards,
+                    draftsVersion: reviewDraftsVersion,
+                    onRequestAnswer: { deckAnswerRequest = $0 },
+                    index: clampedCardIndex,
+                    focusedCardID: conversation.focusedCardID,
+                    busyCardID: busyCardID ?? busyQuestionID,
+                    onSelectIndex: { newIndex in
+                        let ids = displayedCards.map(\.id)
+                        guard !ids.isEmpty else { return }
+                        deckFocus.select(ids[min(max(0, newIndex), ids.count - 1)])
+                        applyFocus()
+                    },
+                    onCollapse: {
+                        withAnimation(.spring(duration: 0.22)) {
+                            isDeckExpanded = false
                         }
-                    )
-                    .padding(.horizontal, 12)
-                    .transition(.move(edge: .bottom).combined(with: .opacity))
-                } else {
-                    collapsedDeckBar(card: card, count: displayedCards.count, pulse: pulse)
-                        .padding(.horizontal, 8)
-                }
+                    },
+                    onOpenAll: {
+                        model.workspaceChannel = .needsYou
+                    },
+                    onOpenDecision: { navPath.append(NeedsYouRoute(cardID: $0.id)) },
+                    onOpenContext: { target in openContext(for: target) },
+                    onReplyInChat: { target in
+                        deckFocus.focus(cardID: target.id)
+                        applyFocus()
+                        conversation.requestComposerFocus()
+                    },
+                    onClearFocus: { _ in
+                        deckFocus.clearFocus()
+                        applyFocus()
+                    },
+                    onAct: { target, action in
+                        handleOrConfirmCardAction(target, action: action)
+                    }
+                )
+                .padding(.horizontal, 12)
+                .transition(.move(edge: .bottom).combined(with: .opacity))
             }
-            if !collapsed { pulse }
+            if !showCollapsedBar { pulse }
             if recipient.kind != .general || droppedCardTitle != nil {
                 SupervisorRecipientLine(
                     recipient: recipient,
@@ -2662,12 +2915,125 @@ struct SupervisorView: View {
         .animation(.spring(duration: 0.22), value: isDeckExpanded)
     }
 
-    private func collapsedDeckBar(card: SupervisorCard, count: Int, pulse: SupervisorChatPulseBar?) -> some View {
+    private var reviewDockSheet: some View {
+        NavigationStack {
+            ScrollView {
+                VStack(spacing: 12) {
+                    if let stepperCard = activeStepperCard {
+                        SupervisorQuestionStepperDock(
+                            card: stepperCard,
+                            onDismiss: {
+                                showingReviewSheet = false
+                            },
+                            onSubmitted: { summary in
+                                answeredQuestionsSummary = summary
+                                showingReviewSheet = false
+                            },
+                            onOpenDetails: {
+                                showingReviewSheet = false
+                                navPath.append(NeedsYouRoute(cardID: stepperCard.id))
+                            },
+                            onDismissCard: {
+                                dismissedStepperCardIDs.insert(stepperCard.id)
+                                showingReviewSheet = false
+                                Task {
+                                    await act(stepperCard, action: SupervisorCardAction(op: "dismiss", label: "Dismiss", value: "dismiss"))
+                                }
+                            }
+                        )
+                        .id(stepperCard.id)
+                    } else if currentCard != nil {
+                        SupervisorCardDeckView(
+                            cards: displayedCards,
+                            draftsVersion: reviewDraftsVersion,
+                            onRequestAnswer: { req in
+                                showingReviewSheet = false
+                                deckAnswerRequest = req
+                            },
+                            index: clampedCardIndex,
+                            focusedCardID: conversation.focusedCardID,
+                            busyCardID: busyCardID ?? busyQuestionID,
+                            onSelectIndex: { newIndex in
+                                let ids = displayedCards.map(\.id)
+                                guard !ids.isEmpty else { return }
+                                deckFocus.select(ids[min(max(0, newIndex), ids.count - 1)])
+                                applyFocus()
+                            },
+                            onCollapse: {
+                                showingReviewSheet = false
+                            },
+                            onOpenAll: {
+                                showingReviewSheet = false
+                                model.workspaceChannel = .needsYou
+                            },
+                            onOpenDecision: { card in
+                                showingReviewSheet = false
+                                navPath.append(NeedsYouRoute(cardID: card.id))
+                            },
+                            onOpenContext: { target in
+                                showingReviewSheet = false
+                                openContext(for: target)
+                            },
+                            onReplyInChat: { target in
+                                showingReviewSheet = false
+                                deckFocus.focus(cardID: target.id)
+                                applyFocus()
+                                conversation.requestComposerFocus()
+                            },
+                            onClearFocus: { _ in
+                                deckFocus.clearFocus()
+                                applyFocus()
+                            },
+                            onAct: { target, action in
+                                handleOrConfirmCardAction(target, action: action)
+                            }
+                        )
+                    } else {
+                        ContentUnavailableView(
+                            "All caught up",
+                            systemImage: "checkmark.circle",
+                            description: Text("No decisions are waiting on you right now.")
+                        )
+                    }
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 12)
+            }
+            .background(Theme.canvas)
+            .navigationTitle(displayedCards.isEmpty ? "Review" : "Review (\(displayedCards.count))")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                if displayedCards.count > 1 {
+                    ToolbarItem(placement: .topBarLeading) {
+                        Button("All") {
+                            showingReviewSheet = false
+                            model.workspaceChannel = .needsYou
+                        }
+                    }
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Done") { showingReviewSheet = false }
+                }
+            }
+        }
+        .presentationDetents([.medium, .large])
+        .presentationDragIndicator(.visible)
+        .environment(model)
+        .environment(\.questionItemsResultHandler, QuestionItemsResultHandler { result in
+            acceptQuestionItemsResult(result)
+        })
+    }
+
+    private func collapsedDeckBar(card: SupervisorCard, count: Int, pulse: SupervisorChatPulseBar?, opensSheet: Bool = false) -> some View {
         let headline = card.decisionHeadline ?? card.headline
         return HStack(spacing: 4) {
             Button {
-                withAnimation(.spring(duration: 0.22)) {
-                    isDeckExpanded = true
+                if opensSheet {
+                    showingReviewSheet = true
+                } else {
+                    withAnimation(.spring(duration: 0.22)) {
+                        isDeckExpanded = true
+                    }
                 }
             } label: {
                 HStack(spacing: 6) {
@@ -4531,6 +4897,7 @@ private struct ActiveSessionsSheet: View {
                                     sessionRow(thread, isWide: isWide)
                                 }
                             }
+                            .listRowBackground(Theme.surface)
                             .accessibilityIdentifier("coding-session-recents")
                         }
                     }
@@ -4560,7 +4927,7 @@ private struct ActiveSessionsSheet: View {
                 }
             }
         }
-        .listStyle(.grouped)
+        .listStyle(.insetGrouped)
         .listSectionSpacing(10)
         .scrollContentBackground(.hidden)
         .background(isWide ? Theme.sidebar : Theme.canvas)
@@ -6001,17 +6368,25 @@ private struct ThreadDetailSheet: View {
                                 Text(card.decisionHeadline ?? card.headline)
                                     .font(.footnote.weight(.medium))
                                     .foregroundStyle(.secondary)
-                                TextField("Reply to session…", text: $replyText, axis: .vertical)
-                                    .focused($replyFocused)
-                                    .onAppear { replyFocused = true }
-                                    .lineLimit(2...5)
-                                    .textFieldStyle(.roundedBorder)
-                                    .accessibilityIdentifier("thread-reply-field")
+                                let trimmed = replyText.trimmingCharacters(in: .whitespacesAndNewlines)
+                                let canSendReply = !questionBusy && !preparingReplyImages && (!trimmed.isEmpty || !replyAttachments.isEmpty)
                                 replyAttachmentSection(disabled: questionBusy || preparingReplyImages)
-                                FlowLayout(spacing: 10) {
-                                    let trimmed = replyText.trimmingCharacters(in: .whitespacesAndNewlines)
-                                    let canSendReply = !questionBusy && !preparingReplyImages && (!trimmed.isEmpty || !replyAttachments.isEmpty)
-                                    Button("Send to session") {
+                                HStack(alignment: .bottom, spacing: 6) {
+                                    TextField("Reply to session…", text: $replyText, axis: .vertical)
+                                        .focused($replyFocused)
+                                        .onAppear { replyFocused = true }
+                                        .textFieldStyle(.plain)
+                                        .lineLimit(1...5)
+                                        .padding(.horizontal, 10)
+                                        .padding(.vertical, 8)
+                                        .frame(minWidth: 0, maxWidth: .infinity, minHeight: 44)
+                                        .accessibilityIdentifier("thread-reply-field")
+                                    UnifiedComposerSendButton(
+                                        canSend: canSendReply,
+                                        isBusy: questionBusy,
+                                        accessibilityLabel: "Send to session",
+                                        accessibilityIdentifier: "thread-reply-send"
+                                    ) {
                                         let effectiveText = trimmed.isEmpty ? "Please inspect the attached image(s)." : trimmed
                                         let sentImages = replyAttachments
                                         if let onCardReply {
@@ -6030,18 +6405,16 @@ private struct ThreadDetailSheet: View {
                                             replyOpen = false
                                         }
                                     }
-                                    .buttonStyle(.borderedProminent)
-                                    .disabled(!canSendReply)
-
-                                    Button("Cancel") {
-                                        replyOpen = false
-                                    }
-                                    .buttonStyle(.bordered)
                                 }
+                                .unifiedComposerPill(focused: replyFocused, horizontalPadding: 4, verticalPadding: 2)
+                                Button("Cancel") {
+                                    replyOpen = false
+                                }
+                                .font(.caption.weight(.medium))
+                                .foregroundStyle(Theme.muted)
+                                .buttonStyle(.plain)
                             }
                             .padding(.top, 4)
-                            .controlSize(.large)
-                            .buttonBorderShape(.roundedRectangle(radius: 12))
                             .id("thread-reply-composer")
                         }
 
@@ -6153,40 +6526,49 @@ private struct ThreadDetailSheet: View {
 
                 if card == nil && !thread.key.hasPrefix("fleet:") {
                     Section("Message coding session") {
-                        TextField("Send message or attach images…", text: $replyText, axis: .vertical)
-                            .lineLimit(2...5)
-                        replyAttachmentSection(disabled: directSendBusy || preparingReplyImages)
                         let trimmed = replyText.trimmingCharacters(in: .whitespacesAndNewlines)
                         let canDirectSend = !directSendBusy && !preparingReplyImages && (!trimmed.isEmpty || !replyAttachments.isEmpty)
-                        Button {
-                            let effectiveText = trimmed.isEmpty ? "Please inspect the attached image(s)." : trimmed
-                            let sentImages = replyAttachments
-                            Task {
-                                directSendBusy = true
-                                directSendNote = nil
-                                defer { directSendBusy = false }
-                                do {
-                                    let res = try await model.client.fleetSendMessage(
-                                        threadKey: thread.key,
-                                        message: effectiveText,
-                                        images: sentImages
-                                    )
-                                    let note = SupervisorFormat.deliveryNote(res.delivery, fallback: "Sent to coding session.")
-                                    directSendNote = note
-                                    if !note.isAlert {
-                                        replyText = ""
-                                        replyAttachments = []
+                        replyAttachmentSection(disabled: directSendBusy || preparingReplyImages)
+                        HStack(alignment: .bottom, spacing: 6) {
+                            TextField("Send message or attach images…", text: $replyText, axis: .vertical)
+                                .textFieldStyle(.plain)
+                                .lineLimit(1...5)
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 8)
+                                .frame(minWidth: 0, maxWidth: .infinity, minHeight: 44)
+                            UnifiedComposerSendButton(
+                                canSend: canDirectSend,
+                                isBusy: directSendBusy,
+                                accessibilityLabel: "Send to session",
+                                accessibilityIdentifier: "thread-direct-send"
+                            ) {
+                                let effectiveText = trimmed.isEmpty ? "Please inspect the attached image(s)." : trimmed
+                                let sentImages = replyAttachments
+                                Task {
+                                    directSendBusy = true
+                                    directSendNote = nil
+                                    defer { directSendBusy = false }
+                                    do {
+                                        let res = try await model.client.fleetSendMessage(
+                                            threadKey: thread.key,
+                                            message: effectiveText,
+                                            images: sentImages
+                                        )
+                                        let note = SupervisorFormat.deliveryNote(res.delivery, fallback: "Sent to coding session.")
+                                        directSendNote = note
+                                        if !note.isAlert {
+                                            replyText = ""
+                                            replyAttachments = []
+                                        }
+                                    } catch let err as DaemonError {
+                                        directSendNote = SupervisorFormat.failureNote(err)
+                                    } catch {
+                                        directSendNote = .init(text: "Couldn't reach OpenAGI.", isAlert: true)
                                     }
-                                } catch let err as DaemonError {
-                                    directSendNote = SupervisorFormat.failureNote(err)
-                                } catch {
-                                    directSendNote = .init(text: "Couldn't reach OpenAGI.", isAlert: true)
                                 }
                             }
-                        } label: {
-                            Label(directSendBusy ? "Sending…" : "Send to session", systemImage: "paperplane.fill")
                         }
-                        .disabled(!canDirectSend)
+                        .unifiedComposerPill(focused: false, horizontalPadding: 4, verticalPadding: 2)
                         if let directSendNote {
                             NoteLine(note: directSendNote)
                         }
@@ -6672,6 +7054,25 @@ struct FlowLayout: Layout {
         }
         if !current.indices.isEmpty { rows.append(current) }
         return rows
+    }
+}
+
+/// Pure helpers for deciding whether Supervisor review cards open in a native
+/// sheet (short/thin Duo screens) and how autonomy banners track dismissal.
+enum SupervisorDeckPresentation {
+    static let inlineReviewMinHeight: CGFloat = 780
+
+    static func shouldUseSheetReview(paneHeight: CGFloat, isCompactWidth: Bool, isUITesting: Bool) -> Bool {
+        guard !isUITesting else { return false }
+        return isCompactWidth || paneHeight < inlineReviewMinHeight
+    }
+}
+
+enum SupervisorAutonomyBannerState {
+    static func signature(for autonomy: SupervisorAutonomy?) -> String {
+        guard let autonomy else { return "" }
+        let latestID = autonomy.recentActions.first?.id ?? ""
+        return "\(autonomy.handledCount):\(latestID)"
     }
 }
 
