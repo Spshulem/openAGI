@@ -7,6 +7,9 @@ import { listWorkspaces } from "../src/fleet/coordinator.js";
 import { isNonSubstantiveCapturedNoise } from "../src/fleet/requests-ledger.js";
 import { HandoffWatchStore, MAX_ACTIVE_WATCH_AGE_MS } from "../src/fleet/handoff-watch.js";
 import { normalizeAskBody } from "../src/fleet/supervisor.js";
+import { FleetStore } from "../src/fleet/store.js";
+import { GoalContractStore, STALE_ACTIVE_CONTRACT_AGE_MS } from "../src/fleet/goal-contract.js";
+import { ActiveWorkManager, resolveCanonicalProjectName } from "../src/fleet/active-work.js";
 import { registerFleetTools } from "../src/fleet/tools.js";
 import { ToolRegistry } from "../src/tool-registry.js";
 
@@ -117,4 +120,143 @@ test("fleet_act_card runs op=open_chat without demanding owner confirmation", as
   const res = await registry.invoke("fleet_act_card", { cardId: "card_1", op: "open_chat" }, { agentId: "main" });
   assert.equal(res.ok, true);
   assert.deepEqual(calledWith, { cardId: "card_1", op: "open_chat" });
+});
+
+test("FleetStore.upsertQuestion persists needsYou=false on insert and update for completed questions", (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "openagi-store-ny-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const store = new FleetStore({ dir });
+  const q1 = store.upsertQuestion({
+    dedupeKey: "completed:paseo:srv_1.a:1",
+    kind: "completed",
+    threadKey: "paseo:srv_1.a",
+    title: "PR sweep finished",
+    body: "All checks green, nothing else needed.",
+    options: [],
+    needsYou: false
+  });
+  assert.equal(q1.needsYou, false);
+  const stored1 = store.state.questions.find((q) => q.id === q1.id);
+  assert.equal(stored1.needsYou, false);
+
+  // Also persists when updating an existing question that previously omitted needsYou.
+  const q2 = store.upsertQuestion({
+    dedupeKey: "completed:paseo:srv_1.b:1",
+    kind: "completed",
+    threadKey: "paseo:srv_1.b",
+    title: "Audit finished",
+    body: "No blockers.",
+    options: []
+  });
+  assert.equal(q2.needsYou, undefined);
+  const q2Updated = store.upsertQuestion({
+    dedupeKey: "completed:paseo:srv_1.b:1",
+    kind: "completed",
+    threadKey: "paseo:srv_1.b",
+    title: "Audit finished",
+    body: "No blockers.",
+    options: [],
+    needsYou: false
+  });
+  assert.equal(q2Updated.needsYou, false);
+});
+
+test("HandoffWatchStore expires watches >48h since sentAt/createdAt even if updatedAt was refreshed", (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "openagi-watch-sentat-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const now = Date.parse("2026-12-24T15:00:00Z");
+  const store = new HandoffWatchStore({ dir, now: () => now });
+  const w = store.register({
+    threadKey: "paseo:srv_1.bumped",
+    ownerGoal: "old sent watch",
+    now: now - MAX_ACTIVE_WATCH_AGE_MS - 3600_000
+  });
+  // Simulate a periodic update() bumping updatedAt without completing.
+  store.update(w.id, { stallNudges: 1 }, now - 60_000);
+  // Reloading constructor should immediately expire it based on sentAt/createdAt.
+  const reloaded = new HandoffWatchStore({ dir, now: () => now });
+  assert.equal(reloaded.listActive().length, 0);
+  assert.equal(reloaded.get(w.id).status, "expired");
+});
+
+test("GoalContractStore removes archived contracts, prunes stale contracts ignoring updatedAt, and caps active contracts at 300", (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "openagi-gc-prune-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const now = Date.parse("2026-12-24T15:00:00Z");
+  const store = new GoalContractStore({ dir, now: () => now });
+
+  // 1. syncThread deletes existing contract when thread becomes archived.
+  const t1 = { key: "paseo:srv_1.arch", title: "Archived goal", lastOwnerText: "Ship it", archived: false };
+  store.syncThread(t1);
+  assert.ok(store.get(t1.key));
+  store.syncThread({ ...t1, archived: true });
+  assert.equal(store.get(t1.key), null);
+
+  // 2. pruneStale ignores scan-refreshed updatedAt and uses lastOwnerTurnAtMs/createdAt.
+  store.state.contracts["paseo:srv_1.stale"] = {
+    threadKey: "paseo:srv_1.stale",
+    status: "active",
+    lastOwnerTurnAtMs: now - STALE_ACTIVE_CONTRACT_AGE_MS - 60_000,
+    updatedAt: new Date(now).toISOString(),
+    createdAt: new Date(now - STALE_ACTIVE_CONTRACT_AGE_MS - 120_000).toISOString()
+  };
+  store.state.contracts["paseo:srv_1.missing_merged"] = {
+    threadKey: "paseo:srv_1.missing_merged",
+    status: "active",
+    lastOwnerTurnAtMs: now - 3600_000,
+    lastKnownPrState: "MERGED",
+    updatedAt: new Date(now).toISOString(),
+    createdAt: new Date(now - 3600_000).toISOString()
+  };
+  store.state.contracts["paseo:srv_1.live"] = {
+    threadKey: "paseo:srv_1.live",
+    status: "active",
+    lastOwnerTurnAtMs: now - STALE_ACTIVE_CONTRACT_AGE_MS - 60_000,
+    updatedAt: new Date(now).toISOString(),
+    createdAt: new Date(now - STALE_ACTIVE_CONTRACT_AGE_MS - 120_000).toISOString()
+  };
+  const pruned = store.pruneStale({ liveThreadKeys: new Set(["paseo:srv_1.live"]), nowMs: now });
+  assert.equal(pruned, 2);
+  assert.equal(store.get("paseo:srv_1.stale"), null);
+  assert.equal(store.get("paseo:srv_1.missing_merged"), null);
+  assert.ok(store.get("paseo:srv_1.live"));
+
+  // 3. _save caps active contracts at 300 while keeping blocked_on_owner/awaiting_owner_gate ahead of active.
+  store.state.contracts = {};
+  for (let i = 0; i < 320; i += 1) {
+    const key = `paseo:srv_1.k${i}`;
+    store.state.contracts[key] = {
+      threadKey: key,
+      status: i === 0 ? "blocked_on_owner" : (i === 1 ? "awaiting_owner_gate" : "active"),
+      lastOwnerTurnAtMs: now - (320 - i) * 60_000,
+      updatedAt: new Date(now - (320 - i) * 60_000).toISOString(),
+      createdAt: new Date(now - (320 - i) * 60_000).toISOString()
+    };
+  }
+  store._save();
+  assert.equal(Object.keys(store.state.contracts).length, 300);
+  assert.ok(store.get("paseo:srv_1.k0"), "blocked_on_owner should be preserved");
+  assert.ok(store.get("paseo:srv_1.k1"), "awaiting_owner_gate should be preserved");
+  assert.equal(store.get("paseo:srv_1.k2"), null, "oldest active should be evicted");
+  assert.ok(store.get("paseo:srv_1.k319"), "newest active should be kept");
+});
+
+test("resolveCanonicalProjectName matches existing project casing and ActiveWorkManager.archiveSettled archives old done items", (t) => {
+  assert.equal(resolveCanonicalProjectName("buildbetter", {}, ["BuildBetter", "openAGI"]), "BuildBetter");
+  assert.equal(resolveCanonicalProjectName("OPEN-AGI", {}, ["BuildBetter", "openAGI"]), "openAGI");
+
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "openagi-aw-settle-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const now = Date.parse("2026-12-24T15:00:00Z");
+  const aw = new ActiveWorkManager({ dir, now: () => now });
+  aw.state.items = [
+    { id: "old_done", state: "done", archivedAt: null, updatedAt: new Date(now - 8 * 86400_000).toISOString() },
+    { id: "fresh_done", state: "done", archivedAt: null, updatedAt: new Date(now - 2 * 86400_000).toISOString() },
+    { id: "old_active", state: "active", archivedAt: null, updatedAt: new Date(now - 30 * 86400_000).toISOString() }
+  ];
+  const archived = aw.archiveSettled({ nowMs: now });
+  assert.equal(archived, 1);
+  assert.ok(aw.state.items.find((i) => i.id === "old_done").archivedAt);
+  assert.equal(aw.state.items.find((i) => i.id === "fresh_done").archivedAt, null);
+  assert.equal(aw.state.items.find((i) => i.id === "old_active").archivedAt, null);
 });

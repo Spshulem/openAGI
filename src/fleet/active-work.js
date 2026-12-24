@@ -767,13 +767,26 @@ function compactAlnum(value) {
   return String(value ?? "").toLowerCase().replace(/[^a-z0-9]/g, "");
 }
 
-function resolveCanonicalProjectName(rawProject, aliases = {}) {
+export function resolveCanonicalProjectName(rawProject, aliases = {}, canonicalNames = []) {
   const clean = cleanText(rawProject, 80);
   if (!clean) return "General";
-  const mapped = aliases?.[clean.toLowerCase()]
-    ?? aliases?.[slugKey(clean)]
-    ?? aliases?.[compactAlnum(clean)];
-  return mapped ? cleanText(mapped, 80) : clean;
+  const lower = clean.toLowerCase();
+  const slug = slugKey(clean);
+  const compact = compactAlnum(clean);
+  const mapped = aliases?.[lower]
+    ?? aliases?.[slug]
+    ?? aliases?.[compact];
+  if (mapped) return cleanText(mapped, 80);
+  if (Array.isArray(canonicalNames) && canonicalNames.length > 0) {
+    for (const candidate of canonicalNames) {
+      const cClean = cleanText(candidate, 80);
+      if (!cClean) continue;
+      if (cClean.toLowerCase() === lower || slugKey(cClean) === slug || compactAlnum(cClean) === compact) {
+        return cClean;
+      }
+    }
+  }
+  return clean;
 }
 
 function readCompletionReviewedIso(store, threadKey) {
@@ -1036,7 +1049,12 @@ export class ActiveWorkManager {
       ...(this.supervisor?.config?.projectAliases ?? {}),
       ...(aliases && typeof aliases === "object" ? aliases : {})
     };
-    const project = resolveCanonicalProjectName(input.project || inferredProj || input.customer || "General", mergedAliases);
+    const orgProjects = this.store?.organization?.()?.projects ?? this.supervisor?.store?.organization?.()?.projects ?? [];
+    const canonicalNames = [
+      ...orgProjects.map((p) => p?.name).filter(Boolean),
+      ...(this.state.items ?? []).map((it) => it?.project).filter(Boolean)
+    ];
+    const project = resolveCanonicalProjectName(input.project || inferredProj || input.customer || "General", mergedAliases, canonicalNames);
     const theme = input.theme !== undefined && input.theme !== null && String(input.theme).trim()
       ? cleanText(input.theme, 80)
       : (linkedSession ? cleanText(inferSessionTheme(linkedSession, project, { projectAliases: mergedAliases })?.name ?? "", 80) || null : null);
@@ -3436,6 +3454,7 @@ export class ActiveWorkManager {
         recheck.status = "checked"; recheck.result = { type: "still_open", itemId: recheck.itemId }; recheck.completedAt = nowIso;
       }
     }
+    this.archiveSettled({ nowMs, save: false });
     this._save();
 
     return {
@@ -3490,6 +3509,21 @@ export class ActiveWorkManager {
     }
     if (updated > 0) this._save();
     return updated;
+  }
+
+  archiveSettled({ nowMs = this.now(), doneAgeMs = 7 * 24 * 60 * 60 * 1000, save = true } = {}) {
+    const nowIso = new Date(nowMs).toISOString();
+    let archived = 0;
+    for (const item of this.state.items) {
+      if (!item || item.state !== "done" || item.archivedAt) continue;
+      const stamp = parseIsoMs(item.updatedAt ?? item.verifiedAt ?? item.createdAt);
+      if (Number.isFinite(stamp) && (nowMs - stamp) >= doneAgeMs) {
+        item.archivedAt = nowIso;
+        archived += 1;
+      }
+    }
+    if (save && archived > 0) this._save();
+    return archived;
   }
 
   evaluateUrgentEscalations({ nowMs = this.now(), quietHours = false, maxPerPass = 2 } = {}) {

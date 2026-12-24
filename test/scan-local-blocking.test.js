@@ -547,7 +547,20 @@ test("a change held back by a scan reaches the disk when the process exits on a 
 function referencePrune(contracts, max = 300) {
   const entries = Object.entries(contracts);
   if (entries.length <= max) return contracts;
-  const active = entries.filter(([, c]) => c?.status !== "verified_done");
+  const prio = (c) => (c?.status === "blocked_on_owner" || c?.status === "awaiting_owner_gate" ? 2 : 1);
+  const actMs = (c) => (Number.isFinite(c?.lastOwnerTurnAtMs) && c.lastOwnerTurnAtMs > 0
+    ? c.lastOwnerTurnAtMs
+    : (Date.parse(c?.goalUpdatedAt || c?.createdAt || "") || 0));
+  let active = entries.filter(([, c]) => c?.status !== "verified_done");
+  if (active.length > max) {
+    active = active
+      .sort((a, b) =>
+        (prio(b[1]) - prio(a[1]))
+        || ((actMs(b[1]) || Date.parse(b[1]?.updatedAt ?? "") || 0) - (actMs(a[1]) || Date.parse(a[1]?.updatedAt ?? "") || 0))
+        || String(b[1]?.updatedAt ?? "").localeCompare(String(a[1]?.updatedAt ?? ""))
+      )
+      .slice(0, max);
+  }
   const done = entries.filter(([, c]) => c?.status === "verified_done")
     .sort((a, b) => String(b[1]?.updatedAt ?? "").localeCompare(String(a[1]?.updatedAt ?? "")));
   return Object.fromEntries([...active, ...done.slice(0, Math.max(0, max - active.length))]);
@@ -565,9 +578,11 @@ test("goal contracts are pruned exactly as before, and an identical rebuild is s
     assert.deepEqual(store.state.contracts, expected, label);
     return before;
   };
-  // 320 open contracts: nothing to drop, already in order: kept as the same object.
+  // 320 open contracts: capped to MAX_CONTRACTS (300) newest first; a second save skips rebuilding.
   fill(Array.from({ length: 320 }, (_, n) => contract(n, "active", n)));
-  const kept = check("all open");
+  check("all open");
+  assert.equal(Object.keys(store.state.contracts).length, 300);
+  const kept = check("all open settled");
   assert.equal(store.state.contracts, kept, "no rebuild");
   // Done contracts out of order, some over the budget: pruned and ordered as before.
   fill([
