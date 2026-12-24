@@ -16,7 +16,7 @@ Open **Supervisor → Analytics**, or go to `/fleet/analytics`. The screenshots 
 | Merged, closed | GitHub's own state and time for those PRs. |
 | Stalled | Open, with no push, update or session activity for 3 days. An open PR that GitHub has not confirmed for more than 3 days shows as "State not known". |
 | Verified | Goals the Supervisor or the owner confirmed. A finished turn is not enough. |
-| Stuck | Goals waiting on the owner or blocked. |
+| Stuck | Goals waiting on the owner or blocked. One the session replaced, or whose record is gone, shows as "Replaced or dropped" instead. |
 | Decisions | Needs You cards by how each one ended. Tool-call approvals are a separate table, read from the answering server's receipts. |
 | Sessions | Every session the Supervisor sees, once each, on the day it was last active. |
 | Tokens | Counts reported in Claude and Codex transcripts on the fleet computer. |

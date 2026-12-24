@@ -43,6 +43,7 @@ export class AnalyticsLog {
     this.lastError = null;
     this.rows = Object.fromEntries(TYPES.map((type) => [type, new Map()]));
     this._pending = [];
+    this._torn = false;
     this._compactedAt = now();
     this._load();
   }
@@ -53,6 +54,7 @@ export class AnalyticsLog {
       if (error.code !== "ENOENT") this.lastError = error.message;
       return;
     }
+    this._torn = raw !== "" && !raw.endsWith("\n");
     for (const line of raw.split("\n")) {
       if (!line) continue;
       let row;
@@ -98,8 +100,10 @@ export class AnalyticsLog {
       }
       for (const entry of handoffs) this._handoff(entry);
       for (const [oldKey, entry] of Object.entries(state.providerFailovers ?? {})) this._failover(oldKey, entry);
-      for (const contract of contracts) this._sessionGoal(contract, starting);
-      for (const item of items) this._projectGoal(item, starting);
+      const current = new Set();
+      for (const contract of contracts) current.add(this._sessionGoal(contract, starting));
+      for (const item of items) current.add(this._projectGoal(item, starting));
+      this._dropGoals(current);
       this.flush();
     } catch (error) {
       this.lastError = error?.message ?? String(error);
@@ -224,6 +228,7 @@ export class AnalyticsLog {
       createdAt: iso(contract.createdAt),
       statusAt: this._statusAt(id, status, status === "verified" ? contract.updatedAt : null, starting)
     });
+    return id;
   }
 
   _projectGoal(item, starting) {
@@ -237,13 +242,29 @@ export class AnalyticsLog {
       createdAt: iso(item.createdAt),
       statusAt: this._statusAt(id, status, status === "verified" ? item.verifiedAt : null, starting)
     });
+    return id;
+  }
+
+  // A goal replaced by the session's next one, or whose record is gone, is
+  // not still active or waiting. A verified one keeps its outcome.
+  _dropGoals(current) {
+    for (const [id, row] of this.rows.goal) {
+      if (current.has(id) || ["verified", "unverified", "dropped"].includes(row.status)) continue;
+      const { type: _t, id: _i, at: _a, ...fields } = row;
+      this.put("goal", id, { ...fields, status: "dropped", statusAt: iso(this.now()) });
+    }
   }
 
   flush() {
     if (!this._pending.length) return;
     ensureDir(this.dir);
     // One write for the scan: the first one alone can be thousands of rows.
-    fs.appendFileSync(this.file, this._pending.map((row) => JSON.stringify(row) + "\n").join(""), { mode: FILE_MODE });
+    // After a write cut short, start on a new line: joined to the fragment,
+    // the first new row would be unreadable too.
+    const lead = this._torn ? "\n" : "";
+    this._torn = true;
+    fs.appendFileSync(this.file, lead + this._pending.map((row) => JSON.stringify(row) + "\n").join(""), { mode: FILE_MODE });
+    this._torn = false;
     this._pending = [];
     this.lastError = null;
     // By size, and daily, so rows past retention leave the disk too.

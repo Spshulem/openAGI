@@ -63,7 +63,8 @@ export class TranscriptUsageMeter {
   constructor({ dir, claudeHome, codexHome, now = () => Date.now(), maxBytesPerFile = MAX_BYTES_PER_FILE } = {}) {
     this.file = path.join(dir, USAGE_FILE);
     this.claudeRoot = path.join(claudeHome, "projects");
-    this.codexRoot = path.join(codexHome, "sessions");
+    // Codex moves a finished session's file to the second folder.
+    this.codexRoots = [path.join(codexHome, "sessions"), path.join(codexHome, "archived_sessions")];
     this.now = now;
     this.maxBytesPerFile = maxBytesPerFile;
     this.lastError = null;
@@ -101,12 +102,16 @@ export class TranscriptUsageMeter {
     const first = !this.state.startedAt;
     const found = [
       ...(await jsonlUnder(this.claudeRoot, 4)).map((file) => ({ file, tool: "claude", session: `claude:${claudeSessionId(file, this.claudeRoot)}` })),
-      ...(await jsonlUnder(this.codexRoot, 4)).map((file) => ({ file, tool: "codex", session: `codex:${codexSessionId(file)}` }))
+      ...(await Promise.all(this.codexRoots.map((root) => jsonlUnder(root, 4)))).flat().map((file) => ({ file, tool: "codex", session: `codex:${codexSessionId(file)}` }))
     ];
+    const present = new Set(found.map((entry) => entry.file));
+    // A Codex file that moved keeps its place, by its (unique) name.
+    const moved = new Map(Object.keys(files).filter((file) => !present.has(file)).map((file) => [path.basename(file), files[file]]));
     for (const { file, tool, session } of found) {
       let stat;
       try { stat = await fsp.stat(file); } catch { continue; }
       let mark = files[file];
+      if (!mark && tool === "codex" && moved.has(path.basename(file))) mark = files[file] = moved.get(path.basename(file));
       if (!mark) {
         // Older than the meter but only visible now (a restored folder):
         // nothing says which of its turns are new.
@@ -120,7 +125,6 @@ export class TranscriptUsageMeter {
       if (tool === "codex" && mark.at > 0 && !mark.total) await this._codexBaseline(file, mark);
       try { await this._read(file, stat.size, mark, tool, session, days); } catch { /* unreadable now; the next pass tries again */ }
     }
-    const present = new Set(found.map((entry) => entry.file));
     for (const file of Object.keys(files)) if (!present.has(file)) delete files[file];
     const oldest = new Date(passAt - ANALYTICS_RETENTION_MS).toISOString().slice(0, 10);
     for (const day of Object.keys(days)) if (day < oldest) delete days[day];

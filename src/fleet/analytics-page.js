@@ -205,7 +205,7 @@ export function mountAnalytics(root, fetchJson) {
       const goal = (label, value, outcome, extra) => ({ label, value, open: () => drill("goals", { outcome, label, ...extra }) });
       parts.push(bars("Goals: verified or stuck", "Verified: the Supervisor or you confirmed the result. Finished turns alone do not count.", "goals", [
         goal("Verified", goals.verified, "verified", { by: "changed" }), goal("Marked done, not verified", goals.unverified, "unverified"), goal("In progress", goals.active, "active"),
-        goal("Waiting on you", goals.waiting, "waiting"), goal("Blocked", goals.blocked, "blocked")]));
+        goal("Waiting on you", goals.waiting, "waiting"), goal("Blocked", goals.blocked, "blocked"), goal("Replaced or dropped", goals.dropped, "dropped")]));
     }
     return parts.length ? el("div", { class: "grid" }, ...parts) : note("No outcomes recorded yet.");
   }
@@ -348,7 +348,7 @@ export function mountAnalytics(root, fetchJson) {
   const TYPES = [["sessions", "Sessions"], ["prs", "PRs"], ["cards", "Decisions"], ["nudges", "Nudges"], ["handoffs", "Handoffs"], ["goals", "Goals"]];
   const LABEL = { merged: "Merged", closed: "Closed", open: "Open", stalled: "Stalled", "open-unknown": "Activity unknown", unknown: "State unknown", answered: "Answered", auto: "Answered by rule",
     "answered-unknown": "Answered", deferred: "Deferred", dismissed: "Dismissed", expired: "Expired", cleared: "Cleared", verified: "Verified", unverified: "Done, not verified", waiting: "Waiting on you",
-    blocked: "Blocked", active: "In progress", switched: "Switched", sent: "Sent", queued: "Queued", failed: "Failed", delivered: "Delivered" };
+    blocked: "Blocked", dropped: "Replaced or dropped", active: "In progress", switched: "Switched", sent: "Sent", queued: "Queued", failed: "Failed", delivered: "Delivered" };
   const GOOD = ["merged", "verified", "answered", "sent", "delivered"], BAD = ["stalled", "blocked", "failed", "expired"], WAIT = ["waiting", "queued", "deferred"];
   const pill = (id) => el("span", { class: "pill" + (GOOD.includes(id) ? " good" : BAD.includes(id) ? " bad" : WAIT.includes(id) ? " wait" : "") }, LABEL[id] || id);
   const prLink = (ref) => (/^[\w.-]+\/[\w.-]+#\d+$/.test(ref || "") ? el("a", { href: "https://github.com/" + ref.replace("#", "/pull/"), target: "_blank", rel: "noopener noreferrer" }, ref) : ref);

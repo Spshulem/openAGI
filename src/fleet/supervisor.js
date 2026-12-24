@@ -2031,6 +2031,8 @@ export class FleetSupervisor {
     // repoOpenPrs: ref ("owner/repo#123") -> open PR summary from periodic repo-wide scan.
     this.repoOpenPrs = new Map();
     this._repoOpenPrsAt = new Map();
+    // When a repository's list last came back, not when it was last asked for.
+    this._repoOpenPrsReadAt = new Map();
     // Coding chats are a second owner-intake surface beside
     // devices:supervisor:main. Cache their normalized messages by lastSeq so
     // every fleet tick can reconcile them without rereading unchanged logs.
@@ -4775,7 +4777,7 @@ export class FleetSupervisor {
   recordAnalytics() {
     const readAt = (at) => (Number.isFinite(at) ? new Date(at).toISOString() : null);
     const prs = [
-      ...[...this.repoOpenPrs.values()].map((pr) => ({ ...pr, readAt: readAt(this._repoOpenPrsAt.get(pr.repo)) })),
+      ...[...this.repoOpenPrs.values()].map((pr) => ({ ...pr, readAt: readAt(this._repoOpenPrsReadAt.get(pr.repo)) })),
       ...[...this.lastPrs.values()].filter((pr) => pr?.ref).map((pr) => ({ ...pr, readAt: readAt(this.prReadAt.get(pr.ref)) }))
     ];
     this.analyticsLog.observe({
@@ -17536,6 +17538,7 @@ Command preview: ${card.command ?? "(not supplied)"}`,
           `open PRs ${repo}`
         );
         if (!Array.isArray(rows)) continue;
+        this._repoOpenPrsReadAt.set(repo, now);
         // Drop stale entries for this repo that are no longer open.
         const freshRefs = new Set(rows.map((r) => r?.ref).filter(Boolean));
         for (const existingRef of [...this.repoOpenPrs.keys()]) {

@@ -122,6 +122,33 @@ test("tokens count from the first pass on: nothing earlier, no repeated reply, w
   assert.equal(by(restarted.report(), "claude:s1").output, 31);
   await restarted.collect();
   assert.equal(by(restarted.report(), "claude:s1").output, 31);
+
+  // Codex archives a finished session by moving its file.
+  fs.appendFileSync(rollout, codexLine(170, 14, 50));
+  const archive = path.join(dir, ".codex/archived_sessions");
+  fs.mkdirSync(archive);
+  fs.renameSync(rollout, path.join(archive, path.basename(rollout)));
+  await restarted.collect();
+  await restarted.collect();
+  const last = by(restarted.report(), "codex:01a28d13-809c-7442-acdc-53a382d43c13");
+  assert.deepEqual([last.input, last.output], [70, 9]);
+});
+
+test("a row written after a torn line survives the next restart", (t) => {
+  const { log } = report(t, { state: { questions: [question("q")] } });
+  fs.appendFileSync(log.file, '{"type":"card","id":"q","sta');
+  const open = () => new AnalyticsLog({ dir: log.dir, now: () => NOW });
+  open().observe({ state: { questions: [question("q", { status: "answered", answeredBy: "owner", answeredAt: ago(0) })] } });
+  assert.equal(open().prior("card", "q").status, "answered");
+});
+
+test("a replaced or vanished goal is no longer stuck, and a verified one keeps its outcome", (t) => {
+  const goal = (threadKey, goalDigest, status) => ({ threadKey, goalDigest, goal: goalDigest, status, createdAt: ago(20), updatedAt: ago(1) });
+  const { log, input } = report(t, { sessionRows: [row("claude:a")],
+    contracts: [goal("claude:a", "one", "blocked_on_owner"), goal("claude:b", "two", "active"), goal("claude:c", "three", "verified_done")] });
+  log.observe({ contracts: [goal("claude:a", "next", "active")] });
+  const { goals } = summarizeAnalytics(input);
+  assert.deepEqual([goals.active, goals.waiting, goals.verified, goals.dropped], [1, 0, 1, 2]);
 });
 
 // ── the report ─────────────────────────────────────────────────────────────
@@ -272,10 +299,17 @@ test("a main server reads the fleet computer's report and adds its own receipts"
   assert.deepEqual(asked[1].items, { type: "prs", outcome: "merged", bucket: "", by: "", offset: 50 });
   assert.ok(isFleetCapabilityRequest("GET", "/fleet/api/analytics"));
 
-  remote.analytics = async () => { throw new Error("offline"); };
+  // Offline: another computer's history never stands in for this one's.
+  const tried = [];
+  runtime.nodeCapabilities = { list: () => [{ nodeId: "other" }], dispatch: async (nodeId, ...rest) => {
+    tried.push(nodeId);
+    if (nodeId === "worker") throw new Error("selected node is not connected");
+    return capability.invoke(rest[1], rest[2]);
+  } };
   const down = await get("");
   assert.equal(down.status, 503);
   assert.match(down.body.error, /fleet computer/);
+  assert.deepEqual(tried, ["worker"]);
 });
 
 test("the page's script is self-contained and shows record text as text only", () => {

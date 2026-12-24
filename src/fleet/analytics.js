@@ -255,7 +255,7 @@ function build({ log = null, sessionRows = [], usage = null, evidence = {}, days
     return { id: row.id, source: row.source, title: row.title, threadKey: row.threadKey, ref: row.prRef,
       ...place({ key: row.threadKey, ref: row.prRef, repo: row.repo, project: row.project }),
       outcome: row.status, created: ms(row.createdAt), statusAt: iso(changed), changed,
-      at: latest(ms(row.createdAt), changed, session?.last ?? null) };
+      at: latest(ms(row.createdAt), changed, row.status === "dropped" ? null : session?.last ?? null) };
   }).filter((row) => [row.created, row.changed, row.at].some(inside) && wanted(row));
 
   for (const list of Object.values(lists)) list.sort((a, b) => (b.at ?? 0) - (a.at ?? 0));
@@ -371,7 +371,7 @@ export function summarizeAnalytics(input) {
       delivered: lists.handoffs.filter((row) => row.outcome === "delivered").length, failovers: lists.handoffs.filter((row) => row.type === "failover").length }),
     goals: has("goals", { total: lists.goals.length, set: when(lists.goals, "created").length, active: goals.active ?? 0,
       verified: lists.goals.filter((row) => row.outcome === "verified" && inside(row.changed)).length,
-      unverified: goals.unverified ?? 0, waiting: goals.waiting ?? 0, blocked: goals.blocked ?? 0 }),
+      unverified: goals.unverified ?? 0, waiting: goals.waiting ?? 0, blocked: goals.blocked ?? 0, dropped: goals.dropped ?? 0 }),
     tokens: tokens && { ...tokens, unlinked: data.unlinkedTokens },
     trends: {
       sessions: trend(data, coverage, lists.sessions, "sessions"),

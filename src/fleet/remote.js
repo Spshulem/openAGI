@@ -1272,9 +1272,10 @@ export class RemoteFleetSupervisor {
   }
   async diagnose(options = {}) { return this.request('GET', '/fleet/api/diagnose', options); }
   // The fleet computer keeps the records; this server adds its own approval
-  // receipts and budget meter (routes.js).
+  // receipts and budget meter (routes.js). Another computer's history is not
+  // this one's, so an offline computer is an error, never a substitute.
   async analytics({ days, project, repo, items = null } = {}) {
-    return this.request('GET', '/fleet/api/analytics', { days, project, repo, ...(items ? { view: 'items', ...items } : {}) }, { timeoutMs: 25_000 });
+    return this.request('GET', '/fleet/api/analytics', { days, project, repo, ...(items ? { view: 'items', ...items } : {}) }, { timeoutMs: 25_000, allowFailover: false });
   }
   async loadBalancer(options = {}) {
     const forceRefresh = Boolean(options?.forceRefresh ?? options?.refresh);

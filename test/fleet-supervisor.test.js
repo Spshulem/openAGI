@@ -195,6 +195,9 @@ test("each scan records sessions, models and PRs for Analytics, once per change"
   // A PR only listed for its repository and a session only discovered count too.
   supervisor.repoOpenPrs.set("acme/app#8", { ref: "acme/app#8", repo: "acme/app", state: "OPEN", createdAt: ago(1), updatedAt: ago(1) });
   supervisor._repoOpenPrsAt.set("acme/app", NOW);
+  supervisor.recordAnalytics();
+  assert.equal(supervisor.analyticsLog.prior("pr", "acme/app#8").readOn, null, "asking GitHub is not an answer");
+  supervisor._repoOpenPrsReadAt.set("acme/app", NOW);
   supervisor.allDiscoveredThreads.set("codex:t9", makeThread({ key: "codex:t9" }));
   supervisor.recordAnalytics();
   const wider = await supervisor.analytics({ days: 7, project: "", repo: "" });
