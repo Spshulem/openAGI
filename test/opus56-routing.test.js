@@ -36,6 +36,19 @@ test("installation and load balancer prefer Opus 5.6 and preserve 5.5", () => {
   }
 });
 
+test("the retired unversioned Opus 5 alias is never selected", () => {
+  const ids = ["claude-opus-5", "claude-opus-5-5", "claude-opus-5-6"];
+  const pick = pickHealthyProviderAndModel({
+    failedProvider: "codex",
+    failedModel: "gpt-6.3-astra",
+    preferences,
+    proxyHealth: { checked: true, availableProviders: new Set(["claude"]), providerModels: { claude: ids } }
+  });
+  assert.equal(pick.model, opus);
+  const staleOnly = resolveNativeAgentSettings({ prompt: "review", preferences, availableModels: ["claude-opus-5"] });
+  assert.notEqual(staleOnly.model, "claude-opus-5");
+});
+
 test("native and Paseo route by deliverable, retain overrides, and skip exhausted accounts", async () => {
   for (const [request, expected] of [
     [{ prompt: "iOS visual QA for the new screenshots" }, opus],

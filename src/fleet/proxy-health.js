@@ -300,6 +300,11 @@ export async function probeProxyAvailableProviders({
 function baseRankModelForProvider(provider, modelId) {
   const m = String(modelId ?? "").toLowerCase();
   if (/image|auto-review|embedding|moderation|realtime|audio|transcrib|tts/.test(m)) return -100;
+  // The unversioned Opus 5 alias is retired. It can still appear in an older
+  // CLIProxyAPI catalog, but must never be selected when 5.6 or 5.5 is absent
+  // from the current preference list. The caller may still choose a different
+  // provider rather than silently downgrading to this alias.
+  if (provider === "claude" && /^claude[-/]?opus[- ]?5$/.test(m)) return -100;
   if (provider === "codex") {
     const gv = /gpt-(\d+)(?:[.-](\d+))?/.exec(m);
     if (gv) {
