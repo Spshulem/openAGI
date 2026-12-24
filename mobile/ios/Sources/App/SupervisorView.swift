@@ -2721,7 +2721,7 @@ struct SupervisorView: View {
         .dynamicTypeSize(...DynamicTypeSize.xxxLarge)
         .padding(.leading, 11)
         .padding(.trailing, 6)
-        .frame(maxWidth: 720)
+        .frame(maxWidth: ChatColumn.maxWidth)
         .background(Theme.surface, in: Capsule())
         .overlay(Capsule().strokeBorder(Theme.edge.opacity(0.6), lineWidth: 1))
         // Contain the children: an identifier on a plain stack is copied onto
@@ -2764,7 +2764,7 @@ struct SupervisorView: View {
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 8)
-        .frame(maxWidth: 720)
+        .frame(maxWidth: ChatColumn.maxWidth)
         .background(Theme.surface, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
         .overlay(
             RoundedRectangle(cornerRadius: 14, style: .continuous)
@@ -3608,7 +3608,7 @@ private struct SupervisorCardDeckView: View {
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 12)
-        .frame(maxWidth: 720, alignment: .leading)
+        .frame(maxWidth: ChatColumn.maxWidth, alignment: .leading)
         .background(Theme.surface, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
         .overlay(
             RoundedRectangle(cornerRadius: 20, style: .continuous)
@@ -5857,7 +5857,7 @@ private struct ThreadDetailSheet: View {
 
     var body: some View {
         ScrollViewReader { reader in
-            threadSheet.railSafeContent().onChange(of: replyOpen) { _, open in
+            threadSheet.onChange(of: replyOpen) { _, open in
                 // The composer is a lazy row below the decision. Reveal
                 // it even when the reply button is at the bottom edge.
                 if open { reader.scrollTo("thread-reply-composer", anchor: .center) }

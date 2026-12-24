@@ -382,10 +382,11 @@ function queuedFeedback(entry) {
 
 export class RemoteFleetSupervisor {
   isRemote = true;
-  constructor({ runtime, nodeId, intervalMs = 30000, dataDir = null, sendRetryDelaysMs = SEND_RETRY_DELAYS_MS }) {
+  constructor({ runtime, nodeId, intervalMs = 30000, dataDir = null, sendRetryDelaysMs = SEND_RETRY_DELAYS_MS, transientTimeoutRetryDelayMs = 1500 }) {
     this.runtime = runtime;
     this.nodeId = nodeId;
     this.intervalMs = intervalMs;
+    this.transientTimeoutRetryDelayMs = transientTimeoutRetryDelayMs;
     this.selfFixHub = dataDir ? new SelfFixHub({ runtime, store: new FleetStore({ dir: path.join(dataDir, "fleet-self-fix") }) }) : null;
     this.modeFile = dataDir ? path.join(dataDir, "fleet-remote-mode.json") : null;
     this.preferencesFile = dataDir ? path.join(dataDir, "fleet-remote-preferences.json") : null;
@@ -730,8 +731,23 @@ export class RemoteFleetSupervisor {
         // can own a brief mirrored from its pending notices.
         const receipts = method === 'GET' && path === '/fleet/api/state'
           ? this.deliveredChatNoticeIds.filter(id => id.startsWith('brief:')).slice(-30).map(id => id.slice(6)) : [];
-        result = await this.runtime.nodeCapabilities.dispatch(this.nodeId, 'fleet-supervisor', 'request',
-          receipts.length ? { ...payload, briefReceipts: receipts } : payload, { timeoutMs: effectiveTimeoutMs });
+        const dispatchPayload = receipts.length ? { ...payload, briefReceipts: receipts } : payload;
+        const retryableTransientTimeout = (method === 'GET' && path === '/fleet/api/state')
+          || (method === 'POST' && path === '/fleet/api/scan');
+        try {
+          result = await this.runtime.nodeCapabilities.dispatch(this.nodeId, 'fleet-supervisor', 'request',
+            dispatchPayload, { timeoutMs: effectiveTimeoutMs });
+        } catch (firstErr) {
+          const isUnackTimeout = firstErr?.nodeAcknowledged !== true
+            && /timed out/i.test(String(firstErr?.message ?? ''));
+          if (retryableTransientTimeout && isUnackTimeout) {
+            if (this.transientTimeoutRetryDelayMs > 0) await sleep(this.transientTimeoutRetryDelayMs);
+            result = await this.runtime.nodeCapabilities.dispatch(this.nodeId, 'fleet-supervisor', 'request',
+              dispatchPayload, { timeoutMs: effectiveTimeoutMs });
+          } else {
+            throw firstErr;
+          }
+        }
       } catch (primaryErr) {
         const primaryMsg = String(primaryErr?.message ?? '');
         const primaryOffline = /selected node is not connected|no poll in|not connected/i.test(primaryMsg);
