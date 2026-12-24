@@ -22,6 +22,7 @@ export const ANALYTICS_LOG_FILE = "analytics-log.jsonl";
 // Ten days past the longest window (90), so its first day is always whole.
 export const ANALYTICS_RETENTION_MS = 100 * 86_400_000;
 const COMPACT_BYTES = 8 * 1024 * 1024;
+const LATEST = new Set(["updatedAt", "readAt"]);
 const TYPES = ["session", "pr", "card", "nudge", "handoff", "failover", "goal"];
 
 const ms = (value) => {
@@ -82,14 +83,14 @@ export class AnalyticsLog {
 
   // The state one finished scan left behind. Never throws: a report's record
   // must not break a scan.
-  observe({ state = {}, threads = [], contracts = [], items = [], handoffs = [] } = {}) {
+  observe({ state = {}, prs = [], threads = [], contracts = [], items = [], handoffs = [] } = {}) {
     try {
       const starting = !this.startedAt;
       if (starting) {
         this.startedAt = iso(this.now());
         this._pending.push({ type: "start", at: this.startedAt });
       }
-      this._prs(state, threads);
+      this._prs(state, threads, prs);
       for (const thread of threads) this._session(thread, state.createdSessions?.[thread?.key]);
       for (const question of state.questions ?? []) this._card(question);
       for (const [threadKey, entry] of Object.entries(state.ledger ?? {})) {
@@ -120,16 +121,19 @@ export class AnalyticsLog {
     });
   }
 
-  _prs(state, threads) {
+  // `prs`: every PR this scan read or listed, whoever opened it. The stored
+  // reads alone are only the latest 400.
+  _prs(state, threads, prs) {
     const seen = new Map();
     const merge = (ref, pr) => {
       const id = terminalKey(ref);
       if (!id || !pr) return;
       const known = seen.get(id) ?? {};
-      for (const [key, value] of Object.entries(pr)) if (value !== null && value !== undefined) known[key] = value;
+      for (const [key, value] of Object.entries(pr)) if (value !== null && value !== undefined && !(LATEST.has(key) && ms(known[key]) >= ms(value))) known[key] = value;
       seen.set(id, known);
     };
     for (const [ref, pr] of Object.entries(state.lastPrReads ?? {})) merge(ref, pr);
+    for (const pr of prs) merge(pr?.ref, pr);
     for (const thread of threads) if (thread?.pr?.ref) merge(thread.pr.ref, thread.pr);
     // Verified outcomes last: a cached OPEN read never undoes a merge.
     for (const [ref, outcome] of Object.entries(state.terminalPrs ?? {})) {
@@ -147,6 +151,10 @@ export class AnalyticsLog {
         mergedAt: pr.mergedAtInferred === true ? (prior?.mergedAt ?? null) : (iso(pr.mergedAt) ?? prior?.mergedAt ?? null),
         closedAt: iso(pr.closedAt) ?? prior?.closedAt ?? null,
         head,
+        updatedAt: ms(pr.updatedAt) > (ms(prior?.updatedAt) ?? 0) ? iso(pr.updatedAt) : (prior?.updatedAt ?? null),
+        // The day GitHub last answered for it: a PR that left every list is
+        // not still open just because nothing said otherwise.
+        readOn: [iso(pr.readAt)?.slice(0, 10), prior?.readOn].filter(Boolean).sort().at(-1) ?? null,
         // Only a change this log watched happen is a push with a known time.
         pushSeenAt: prior?.head && head !== prior.head ? iso(this.now()) : (prior?.pushSeenAt ?? null)
       });

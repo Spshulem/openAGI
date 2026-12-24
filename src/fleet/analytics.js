@@ -19,6 +19,9 @@ export const ANALYTICS_ITEM_TYPES = Object.freeze(["sessions", "prs", "cards", "
 export const ANALYTICS_PAGE = 50;
 // An open PR with no push, GitHub update or session activity for this long.
 export const STALLED_AFTER_MS = 3 * DAY;
+// "Open" is believed this long after GitHub last said so (the log keeps the
+// day, so up to one day more).
+const READ_WITHIN_MS = 4 * DAY;
 const UNASSIGNED = "(no project)";
 const NO_REPO = "(no repository)";
 const TOKEN_FIELDS = ["input", "output", "cacheRead", "cacheWrite"];
@@ -128,7 +131,7 @@ function repoIndex(names) {
   };
 }
 
-function build({ log = null, sessionRows = [], usage = null, evidence = {}, prUpdatedAt = null, days = 7, project = "", repo = "", now = Date.now() }) {
+function build({ log = null, sessionRows = [], usage = null, evidence = {}, days = 7, project = "", repo = "", now = Date.now() }) {
   const window = analyticsWindow(days, now);
   const inside = (at) => at !== null && at >= window.since && at <= now;
   const rows = (type) => log?.list(type) ?? [];
@@ -185,11 +188,9 @@ function build({ log = null, sessionRows = [], usage = null, evidence = {}, prUp
   const prRows = new Map(rows("pr").map((row) => [row.id, row]));
   // A PR a session names that the Supervisor never read: known, state unknown.
   for (const ref of linked.keys()) if (!prRows.has(ref)) prRows.set(ref, { id: ref, state: null, title: null });
-  // Worked on: a session, a card or a goal of ours names it. The Supervisor
-  // also reads other people's PRs in the same repositories; those are only
-  // counted (`seenOnly`), never claimed.
+  // Every PR the Supervisor saw counts, whoever opened it. `linked` says a
+  // session, card or goal here names it, so the rest are never credited.
   const ours = new Set([...linked.keys(), ...rows("card").map((row) => row.prRef), ...rows("goal").map((row) => row.prRef)]);
-  let seenOnly = 0;
   lists.prs = [];
   for (const row of prRows.values()) {
     const work = (linked.get(row.id) ?? []);
@@ -197,19 +198,22 @@ function build({ log = null, sessionRows = [], usage = null, evidence = {}, prUp
     const merged = row.state === "MERGED" ? ms(row.mergedAt) : null;
     const closed = row.state === "CLOSED" ? ms(row.closedAt) : null;
     const worked = latest(...work.map((session) => session.last));
-    if (![opened, merged, closed, worked].some(inside)) continue;
+    const activity = latest(worked, ms(row.pushSeenAt), ms(row.updatedAt));
+    // Open now counts in every window: the longest-idle PR is the one to see.
+    const read = ms(row.readOn);
+    const openNow = row.state === "OPEN" && read !== null && now - read <= READ_WITHIN_MS;
+    if (!openNow && ![opened, merged, closed, activity].some(inside)) continue;
     const session = work.toSorted((a, b) => b.last - a.last)[0] ?? null;
     const where = place({ key: session?.key, ref: row.id });
     if (!wanted(where)) continue;
-    if (!ours.has(row.id)) { seenOnly += 1; continue; }
-    const activity = latest(worked, ms(row.pushSeenAt), ms(prUpdatedAt?.get(row.id)));
     let outcome = { MERGED: "merged", CLOSED: "closed" }[row.state] ?? (row.state === "OPEN" ? "open" : "unknown");
     if (outcome === "open") {
-      if (activity === null) outcome = "open-unknown";
+      if (!openNow) outcome = "unknown";
+      else if (activity === null) outcome = "open-unknown";
       else if (now - activity > STALLED_AFTER_MS && !work.some((item) => running.has(item.key))) outcome = "stalled";
     }
     lists.prs.push({
-      ref: row.id, title: row.title, ...where, outcome, isDraft: row.isDraft === true,
+      ref: row.id, title: row.title, ...where, outcome, isDraft: row.isDraft === true, linked: ours.has(row.id),
       openedAt: iso(opened), mergedAt: iso(merged), closedAt: iso(closed), lastActivityAt: iso(activity),
       opened, merged, at: merged ?? closed ?? latest(activity, opened),
       sessions: work.map((item) => ({ key: item.key, title: item.title, agent: item.agent }))
@@ -255,7 +259,7 @@ function build({ log = null, sessionRows = [], usage = null, evidence = {}, prUp
   }).filter((row) => [row.created, row.changed, row.at].some(inside) && wanted(row));
 
   for (const list of Object.values(lists)) list.sort((a, b) => (b.at ?? 0) - (a.at ?? 0));
-  return { window, inside, lists, seenOnly, tokens: localTokens, unlinkedTokens, log, usage };
+  return { window, inside, lists, tokens: localTokens, unlinkedTokens, log, usage };
 }
 
 function countBy(rows, key) {
@@ -352,8 +356,8 @@ export function summarizeAnalytics(input) {
     at: iso(input.now ?? Date.now()), days: window.days, group: window.group, since: iso(window.since),
     project: input.project ?? "", repo: input.repo ?? "", coverage,
     options: optionsFor(input.project || input.repo ? build({ ...input, project: "", repo: "" }) : data),
-    prs: has("prs", { worked: lists.prs.length, opened: when(lists.prs, "opened").length, merged: when(lists.prs, "merged").length,
-      closed: prs.closed ?? 0, stalled: prs.stalled ?? 0, open: prs.open ?? 0, activityUnknown: prs["open-unknown"] ?? 0, stateUnknown: prs.unknown ?? 0, seenOnly: data.seenOnly }),
+    prs: has("prs", { total: lists.prs.length, linked: lists.prs.filter((row) => row.linked).length, opened: when(lists.prs, "opened").length, merged: when(lists.prs, "merged").length,
+      closed: prs.closed ?? 0, stalled: prs.stalled ?? 0, open: prs.open ?? 0, activityUnknown: prs["open-unknown"] ?? 0, stateUnknown: prs.unknown ?? 0 }),
     sessions: has("sessions", { total: lists.sessions.length, running: lists.sessions.filter((row) => row.running).length,
       createdBySupervisor: lists.sessions.filter((row) => row.createdBySupervisor).length,
       modelUnknown: lists.sessions.filter((row) => row.model === "Not recorded").length }),

@@ -146,18 +146,21 @@ test("one chat listed by its host app and its CLI counts once, with the CLI's to
   assert.deepEqual(summary.agents.host.map((host) => host.name).sort(), ["Fleet computer", "Paseo srv"]);
 });
 
-test("PRs: merged by GitHub's time, stalled only with evidence, and other people's PRs never claimed", (t) => {
-  const open = { state: "OPEN", createdAt: ago(20) };
+test("PRs: merged by GitHub's time, stalled only with evidence, and every PR seen counts", (t) => {
+  const open = { state: "OPEN", createdAt: ago(20), readAt: ago(0) };
   const linked = (key, pr, last) => row(key, { lastActivityAt: ago(last), meta: { prRef: "acme/app#" + pr } });
   const { input, summary } = report(t, {
     sessionRows: [linked("claude:1", 1, 1), linked("claude:2", 2, 5), linked("claude:3", 3, 1), linked("claude:4", 4, 1), linked("claude:9", 9, 2)],
     state: {
-      lastPrReads: { "acme/app#2": open, "acme/app#3": open, "acme/app#8": { state: "OPEN", createdAt: ago(1) } },
+      lastPrReads: { "acme/app#2": open, "acme/app#3": open, "acme/app#8": { ...open, createdAt: ago(1) } },
       terminalPrs: { "acme/app#1": { state: "MERGED", mergedAt: ago(1) }, "acme/app#4": { state: "MERGED", mergedAt: ago(40) } }
-    }
+    },
+    // Listed for the repository, named by nothing of ours.
+    prs: [{ ref: "acme/app#20", ...open, updatedAt: ago(4) }, { ref: "acme/app#21", ...open, updatedAt: ago(1) },
+      { ref: "acme/app#22", ...open, updatedAt: ago(5), readAt: ago(5) }, { ref: "acme/app#23", ...open, updatedAt: ago(15) }]
   });
-  assert.deepEqual(summary.prs, { worked: 5, opened: 0, merged: 1, closed: 0, stalled: 1, open: 1, activityUnknown: 0, stateUnknown: 1, seenOnly: 1 });
-  assert.deepEqual(analyticsItems(input, { type: "prs", outcome: "stalled" }).items.map((pr) => pr.ref), ["acme/app#2"]);
+  assert.deepEqual(summary.prs, { total: 10, linked: 5, opened: 1, merged: 1, closed: 0, stalled: 3, open: 2, activityUnknown: 1, stateUnknown: 2 });
+  assert.deepEqual(analyticsItems(input, { type: "prs", outcome: "stalled" }).items.map((pr) => [pr.ref, pr.linked]), [["acme/app#20", false], ["acme/app#2", true], ["acme/app#23", false]]);
   const merged = analyticsItems(input, { type: "prs", outcome: "merged", by: "merged", bucket: ago(1).slice(0, 10) });
   assert.deepEqual(merged.items.map((pr) => [pr.ref, pr.sessions.length]), [["acme/app#1", 1]]);
 });

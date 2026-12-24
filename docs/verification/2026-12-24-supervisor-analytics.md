@@ -12,13 +12,13 @@ Open **Supervisor → Analytics**, or go to `/fleet/analytics`. The screenshots 
 
 | Number | Definition |
 | --- | --- |
-| PRs worked on | PRs named by an OpenAGI session, decision card or goal, with activity in the window. Other PRs the Supervisor only saw are counted separately. |
+| Pull requests | Every PR the Supervisor saw that is open now or had activity in the window, whoever opened it. The tile also says how many a session, decision card or goal names. |
 | Merged, closed | GitHub's own state and time for those PRs. |
-| Stalled | Open, with no push, update or session activity for 3 days. |
+| Stalled | Open, with no push, update or session activity for 3 days. An open PR that GitHub has not confirmed for more than 3 days shows as "State not known". |
 | Verified | Goals the Supervisor or the owner confirmed. A finished turn is not enough. |
 | Stuck | Goals waiting on the owner or blocked. |
 | Decisions | Needs You cards by how each one ended. Tool-call approvals are a separate table, read from the answering server's receipts. |
-| Sessions | Each session once, on the day it was last active. |
+| Sessions | Every session the Supervisor sees, once each, on the day it was last active. |
 | Tokens | Counts reported in Claude and Codex transcripts on the fleet computer. |
 | OpenAGI's own API calls | The budget meter's reported tokens at the configured rates. |
 
@@ -28,6 +28,7 @@ The page says so next to each affected number and never fills a gap with an esti
 
 - PRs, cards, nudges, handoffs and goals were kept only in stores that trim old rows. The Supervisor now also writes `fleet/analytics-log.jsonl` at the end of each scan and keeps it for 100 days. The first scan copies in what those stores still hold; days before it are marked incomplete.
 - Tokens are counted from the first meter pass after the update. Existing transcripts are skipped to their end, not counted.
+- Open PRs are listed for the six busiest repositories, up to 40 each. PRs named by a session, card or goal are read wherever they are.
 - Tokens from other computers and other agents are not counted.
 - Coding sessions run on subscriptions and report no dollar amount, so their cost shows as "Not recorded".
 

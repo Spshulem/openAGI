@@ -4754,19 +4754,32 @@ export class FleetSupervisor {
   // index and in-memory state, and never scans, asks or writes.
   async analytics({ days, project, repo, items = null } = {}) {
     const now = this.now();
-    const prUpdatedAt = new Map();
-    for (const pr of this.lastPrs.values()) if (pr?.ref && pr.updatedAt) prUpdatedAt.set(String(pr.ref).toLowerCase(), pr.updatedAt);
+    const since = new Date(now - ANALYTICS_RETENTION_MS).toISOString();
+    // Sessions the scan sees that the search index has not taken in.
+    const sessionRows = this.sessionIndex.sessionFactsSince(since);
+    const indexed = new Set(sessionRows.flatMap((row) => [row.key, ...(row.meta.aliases ?? [])]));
+    for (const thread of this.allDiscoveredThreads.values()) {
+      if (indexed.has(thread.key) || !(thread.lastActivityAt >= since)) continue;
+      sessionRows.push({ key: thread.key, kind: thread.kind, provider: thread.meta?.provider ?? thread.provider ?? thread.kind, title: thread.title,
+        repo: thread.repo ?? null, workspace: thread.workspace ?? null, status: thread.agentStatus ?? null, archived: thread.archived === true,
+        lastActivityAt: thread.lastActivityAt, openChat: thread.openChat ?? null,
+        meta: { ...thread.meta, project: thread.project ?? thread.meta?.project ?? null, prRef: thread.pr?.ref ?? null } });
+    }
     const input = {
-      log: this.analyticsLog, usage: this.transcriptUsage.report(), evidence: this.activityEvidence(now), prUpdatedAt,
-      sessionRows: this.sessionIndex.sessionFactsSince(new Date(now - ANALYTICS_RETENTION_MS).toISOString()),
+      log: this.analyticsLog, usage: this.transcriptUsage.report(), evidence: this.activityEvidence(now), sessionRows,
       days, project, repo, now
     };
     return items ? analyticsItems(input, items) : summarizeAnalytics(input);
   }
 
   recordAnalytics() {
+    const readAt = (at) => (Number.isFinite(at) ? new Date(at).toISOString() : null);
+    const prs = [
+      ...[...this.repoOpenPrs.values()].map((pr) => ({ ...pr, readAt: readAt(this._repoOpenPrsAt.get(pr.repo)) })),
+      ...[...this.lastPrs.values()].filter((pr) => pr?.ref).map((pr) => ({ ...pr, readAt: readAt(this.prReadAt.get(pr.ref)) }))
+    ];
     this.analyticsLog.observe({
-      state: this.store.state, threads: [...this.allDiscoveredThreads.values()], contracts: Object.values(this.goalContracts.state.contracts),
+      state: this.store.state, prs, threads: [...this.allDiscoveredThreads.values()], contracts: Object.values(this.goalContracts.state.contracts),
       items: this.activeWork.state.items, handoffs: this.handoffs.entries
     });
   }

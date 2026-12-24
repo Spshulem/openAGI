@@ -148,7 +148,7 @@ export function mountAnalytics(root, fetchJson) {
   function headline() {
     const { prs, sessions, cards, goals, tokens, approvals } = data;
     return el("section", { class: "tiles", "aria-label": "Headline numbers" },
-      tile("PRs worked on", prs && n(prs.worked), prs ? [plural(prs.opened, "opened", "opened")] : [], "prs", () => drill("prs")),
+      tile("Pull requests", prs && n(prs.total), prs ? [count.format(prs.opened) + " opened", count.format(prs.linked) + " with recorded OpenAGI work"] : [], "prs", () => drill("prs")),
       tile("PRs merged", prs && n(prs.merged), prs ? [count.format(prs.stalled) + " stalled now"] : [], "prs", () => drill("prs", { outcome: "merged", by: "merged", label: "Merged" })),
       tile("Goals verified", goals && n(goals.verified), goals ? [count.format(goals.waiting + goals.blocked) + " stuck now"] : [], "goals", () => drill("goals", goals.verified ? { outcome: "verified", by: "changed", label: "Verified" } : { outcome: "stuck", label: "Stuck" })),
       tile("Decisions asked", cards && n(cards.asked), [cards && count.format(cards.answered) + " answered by you · " + count.format(cards.deferred) + " deferred",
@@ -163,6 +163,7 @@ export function mountAnalytics(root, fetchJson) {
     const started = c.prs.since;
     if (c.prs.status === "unavailable") list.push("PRs, decision cards, nudges, handoffs and goals: long-term logging starts with the next Supervisor scan.");
     else if (c.prs.status === "partial") list.push("PRs, decision cards, nudges, handoffs and goals: logged in full since " + when(started) + ". Earlier counts are only what the Supervisor still had then, so they are too low.");
+    list.push("PRs: those named by a session, card or goal, plus open PRs listed for the six busiest repositories, up to 40 each. That includes other people's PRs. Open ones count in every window, however long they have been idle.");
     if (c.tokens.status === "unavailable") list.push("Tokens: not counted yet. Counting starts about a minute after the Supervisor starts.");
     else if (c.tokens.status === "missing") list.push("Tokens: counted since " + when(c.tokens.since) + ". Nothing before that was recorded.");
     list.push("Tokens cover Claude and Codex sessions on the fleet computer. Other hosts and other agents are not counted.");
@@ -196,9 +197,9 @@ export function mountAnalytics(root, fetchJson) {
     const parts = [];
     if (prs) {
       const pr = (label, value, outcome, extra) => ({ label, value, open: () => drill("prs", { outcome, label, ...extra }) });
-      parts.push(bars("Pull requests: merged or stalled", "Stalled: open, with no push, update or session activity for 3 days.", "prs", [
+      parts.push(bars("Pull requests: merged or stalled", "Every PR the Supervisor saw. Stalled: open, with no push, update or session activity for 3 days.", "prs", [
         pr("Merged", prs.merged, "merged", { by: "merged" }), pr("Open and moving", prs.open, "open"), pr("Stalled", prs.stalled, "stalled"),
-        pr("Closed unmerged", prs.closed, "closed"), pr("Open, activity unknown", prs.activityUnknown, "open-unknown"), pr("State not recorded", prs.stateUnknown, "unknown")]));
+        pr("Closed unmerged", prs.closed, "closed"), pr("Open, activity unknown", prs.activityUnknown, "open-unknown"), pr("State not known", prs.stateUnknown, "unknown")]));
     }
     if (goals) {
       const goal = (label, value, outcome, extra) => ({ label, value, open: () => drill("goals", { outcome, label, ...extra }) });
@@ -367,6 +368,7 @@ export function mountAnalytics(root, fetchJson) {
     } else if (type === "prs") {
       meta.push(row.ref, row.mergedAt ? "merged " + when(row.mergedAt) : row.lastActivityAt ? "last activity " + when(row.lastActivityAt) : null);
       fields.push(["Pull request", prLink(row.ref)], ["Opened", when(row.openedAt)], ["Merged", row.mergedAt ? when(row.mergedAt) : row.outcome === "merged" ? "Not recorded" : "No"], ["Last activity", when(row.lastActivityAt)],
+        ["OpenAGI work", row.linked ? "Named by a session, decision or goal" : "None recorded"],
         ["Sessions", row.sessions.length ? el("span", null, ...row.sessions.map((item) => el("div", null, item.title + " · " + item.agent))) : "None recorded"]);
     } else if (type === "cards") {
       meta.push("asked " + when(row.at));
@@ -420,11 +422,10 @@ export function mountAnalytics(root, fetchJson) {
     menu("project", data.options.projects, "All projects");
     menu("repo", data.options.repos.map((id) => ({ id, name: id })), "All repositories");
     const split = el("div", null);
-    const seen = data.prs && data.prs.seenOnly;
     body.replaceChildren(
       el("p", { class: "note", style: "margin-top:12px" }, day(data.since) + " to today, in UTC days. Updated " + when(data.at) + "."),
       headline(), gaps(),
-      el("h2", null, "Outcomes"), seen ? note(plural(seen, "other PR") + " seen in the same repositories had no OpenAGI session, card or goal, and " + (seen === 1 ? "is" : "are") + " not counted.") : "", outcomes(),
+      el("h2", null, "Outcomes"), outcomes(),
       el("h2", null, "Trends"), note((data.group === "week" ? "By week, starting Monday." : "By day.") + " Hatched: before full logging began. Pick a bar to list what is behind it."), trends(),
       el("h2", null, "Decisions, nudges and cost"), activity(), split, el("section", { id: "details" }));
     breakdowns(split);
