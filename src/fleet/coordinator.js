@@ -428,7 +428,10 @@ async function fetchPaseoHostInventory(config, { includeArchived = false, factor
   }, factory);
 }
 
-export async function listWorkspaces(supervisor, { query = "", includeArchived = false, limit = 30, maxSessionsPerWorkspace = null, preferCache = false, live = null, liveTimeoutMs = 25_000, factory } = {}) {
+export async function listWorkspaces(supervisor, { query = "", includeArchived = false, limit = 30, maxSessionsPerWorkspace = null, preferCache = false, live = null, liveTimeoutMs = undefined, factory } = {}) {
+  const effectiveLiveTimeoutMs = liveTimeoutMs === undefined
+    ? Math.min(60_000, Math.max(30_000, Number(supervisor?.config?.paseo?.timeoutMs) || 30_000))
+    : liveTimeoutMs;
   const maxWorkspaces = Math.min(60, Math.max(1, Number(limit) || 30));
   const byKey = new Map();
   const hostLabels = new Map();
@@ -455,13 +458,13 @@ export async function listWorkspaces(supervisor, { query = "", includeArchived =
   const runLiveInventoryFetch = async () => {
     const fetchPromise = fetchPaseoHostInventory(supervisor.config, { includeArchived, factory });
     let liveData;
-    if (Number.isFinite(liveTimeoutMs) && liveTimeoutMs > 0) {
+    if (Number.isFinite(effectiveLiveTimeoutMs) && effectiveLiveTimeoutMs > 0) {
       let timer = null;
       try {
         liveData = await Promise.race([
           fetchPromise,
           new Promise((_, reject) => {
-            timer = setTimeout(() => reject(new Error("Paseo workspace inventory timed out")), liveTimeoutMs);
+            timer = setTimeout(() => reject(new Error("Paseo workspace inventory timed out")), effectiveLiveTimeoutMs);
             timer.unref?.();
           })
         ]);

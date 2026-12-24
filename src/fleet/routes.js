@@ -1941,14 +1941,32 @@ export function createFleetRoute({ supervisor, pendingActions, dataDir, actAnswe
         work.catch((error) => { routeError(method, pathname, error); });
         return ok({ result: { ...STILL_RUNNING_RESULT, delivery: { ...STILL_RUNNING_RESULT.delivery } }, state: state() });
       }
+      // Paired iOS can inspect the same live gates as the Mac. This GET
+      // cannot request a consent token or confirm the owner-only route.
+      if (parts.length === 3 && parts[0] === "cards" && parts[2] === "merge-options") {
+        if (method !== "GET") return fail(405, "Use GET.");
+        if (resolvedActor !== "owner") return fail(403, "Only the owner can inspect a merge.");
+        const cardId = pathCardId(parts[1]);
+        if (!cardId) return fail(400, "Bad card id.");
+        if (!supervisor.previewAdminMerge) return fail(503, "Merge checks are unavailable.");
+        const result = await supervisor.previewAdminMerge(cardId, { initiator: resolvedActor, inspect: true });
+        if (!result) return fail(404, "This card is no longer open.");
+        const ordinary = result.status === "ordinary_ready" && result.ordinary;
+        const admin = result.ok === true && result.status === "review_required" && result.adminMergeEligible === true;
+        if (!ordinary && !admin) return ok({ mode: null, detail: result.detail ?? "An approving review is required." });
+        const { prRef, headSha, baseRef } = ordinary || result;
+        return ok({ mode: ordinary ? "merge" : "admin_merge", prRef, headSha, baseRef });
+      }
+
       // The owner's Admin Merge: { preview: true } shows exactly what would
       // be waived and returns a single-use consent; { consent } confirms that
       // exact repo/PR/head SHA. Owner-only: no paired-phone allowlist entry,
-      // and no agent tool, batch, or card action leads here.
+      // and no agent tool, batch, or ordinary approval reaches this route.
       if (parts.length === 3 && parts[0] === "cards" && parts[2] === "admin-merge") {
         if (method !== "POST") return fail(405, "Use POST.");
         const cardId = pathCardId(parts[1]);
         if (!cardId) return fail(400, "Bad card id.");
+        if (resolvedActor !== "owner") return fail(403, "Only the owner can confirm an Admin Merge.");
         if (typeof supervisor.previewAdminMerge !== "function" || typeof supervisor.adminMergeCard !== "function") {
           return fail(503, "Admin Merge is not available.");
         }

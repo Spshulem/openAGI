@@ -42,6 +42,9 @@ public struct SupervisorWatchSnapshot: Codable, Equatable, Sendable {
     /// The phone's last word on Watch actions, so a Watch that missed a
     /// report still learns how each one ended.
     public var actionStates: [String: SupervisorActionState]
+    /// The counts for the Watch's complications and Smart Stack widget.
+    /// Optional: an older iPhone sends none, and the widget says so.
+    public var glance: SupervisorGlance?
 
     public init(generatedAt: Date = Date(), hubReachable: Bool, cards: [SupervisorWatchCard],
                 catchUp: SupervisorCatchUp? = nil, actionStates: [String: SupervisorActionState] = [:]) {
@@ -105,10 +108,14 @@ public struct SupervisorWatchCard: Codable, Equatable, Sendable, Identifiable {
     public var items: [Item]
     public var canReply: Bool
     public var risky: Bool
+    /// One-tap replies the card suggests ("Indigo", "I added it to the
+    /// staging vault"), sent as a reply after the same confirmation. Optional
+    /// so a Watch and an iPhone on different builds still read each other.
+    public var quickReplies: [String]?
 
     public init(id: String, revision: String? = nil, headline: String, detail: String? = nil, project: String? = nil,
                 prRef: String? = nil, headSha: String? = nil, recommendation: String? = nil, recipient: String = "Supervisor",
-                choices: [Choice] = [], items: [Item] = [], canReply: Bool = false, risky: Bool = false) {
+                choices: [Choice] = [], items: [Item] = [], canReply: Bool = false, risky: Bool = false, quickReplies: [String]? = nil) {
         self.id = id
         self.revision = revision
         self.headline = headline
@@ -122,6 +129,7 @@ public struct SupervisorWatchCard: Codable, Equatable, Sendable, Identifiable {
         self.items = items
         self.canReply = canReply
         self.risky = risky
+        self.quickReplies = quickReplies
     }
 
     /// A card with several questions is answered question by question on

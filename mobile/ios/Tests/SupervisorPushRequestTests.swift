@@ -847,6 +847,8 @@ final class SupervisorPushRequestTests: XCTestCase {
     // MARK: - Duplicate Live Activities
 
     func testOnlyTheNewestActivitySurvives() {
+        XCTAssertEqual(PushRegistrar.activityIDsToEnd(current: ["late"], firstSeen: [:], enabled: false), ["late"],
+                       "a start already in flight when the owner turned Live off must also be dismissed")
         XCTAssertEqual(PushRegistrar.activityIDsToEnd(current: [], firstSeen: [:]), [])
         XCTAssertEqual(PushRegistrar.activityIDsToEnd(current: ["a"], firstSeen: [:]), [])
         // Never seen start in this process: the system's last one wins.

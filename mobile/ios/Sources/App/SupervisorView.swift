@@ -601,7 +601,7 @@ struct SupervisorView: View {
                 ?? state?.questions.first(where: {
                     $0.threadKey == thread.key || ($0.threadKeys ?? []).contains(thread.key)
                 })
-            let card = opened.card ?? cards.first(where: {
+            let card = cards.first(where: { $0.id == opened.card?.id }) ?? opened.card ?? cards.first(where: {
                 $0.id == opened.card?.id
                     || ($0.questionId != nil && $0.questionId == question?.id)
                     || $0.threadKey == thread.key
@@ -4010,6 +4010,7 @@ private struct SupervisorCardDeckView: View {
     @ViewBuilder
     private var cardActions: some View {
         let isCompletionOrOpenCard = card.kind == "completed" || card.primaryAction?.op == "open_chat"
+        if card.usesLiveMerge { LiveMergeControl(card: card, busy: isBusy).id(card.id) }
         if card.hasQuestionWalkthrough {
             questionItemsCardActions
         } else if DecisionContract.ownsActions(card) && !isCompletionOrOpenCard {
@@ -4099,7 +4100,7 @@ private struct SupervisorCardDeckView: View {
     /// The card's own secondary action, labelled for what it does: Later
     /// snoozes; a real dismiss says so and is confirmed before it is sent.
     private var secondaryButton: some View {
-        let secondary = card.secondaryAction ?? CardFollowUp.later
+        let secondary = card.secondaryAction.flatMap { card.replacesMerge($0) ? nil : $0 } ?? CardFollowUp.later
         let isDismiss = CardFollowUp.isDismiss(secondary)
         let title = CardFollowUp.isLater(secondary) ? "Later" : (isDismiss ? "Dismiss…" : secondary.label)
         return DeckPillButton(title: title, filled: false, enabled: !isBusy) {
@@ -4136,12 +4137,14 @@ private struct SupervisorCardDeckView: View {
                 }
                 .accessibilityIdentifier("supervisor-card-secondary-\(card.id)")
             } else if isExplicitActionCard, let primary = card.primaryAction, !primary.label.isEmpty {
-                DeckPillButton(title: busyCardID == card.id ? "Working…" : primary.label, filled: true, enabled: !isBusy) {
-                    onAct(card, primary)
+                if !card.replacesMerge(primary) {
+                    DeckPillButton(title: busyCardID == card.id ? "Working…" : primary.label, filled: true, enabled: !isBusy) {
+                        onAct(card, primary)
+                    }
+                    .accessibilityIdentifier("supervisor-card-primary-\(card.id)")
                 }
-                .accessibilityIdentifier("supervisor-card-primary-\(card.id)")
 
-                let extra = card.extraActions.first(where: { $0.op != "defer" && $0.op != "dismiss" && !$0.label.isEmpty })
+                let extra = card.extraActions.first(where: { $0.op != "defer" && $0.op != "dismiss" && !$0.label.isEmpty && !card.replacesMerge($0) })
                 if let extra {
                     DeckPillButton(title: extra.label, filled: false, enabled: !isBusy) {
                         onAct(card, extra)
@@ -4174,7 +4177,7 @@ private struct SupervisorCardDeckView: View {
                 secondaryButton
             } else {
                 // Fleet-wide question without a specific thread
-                ForEach(Array(card.options.prefix(2).enumerated()), id: \.offset) { idx, option in
+                ForEach(Array(card.options.filter { !card.replacesMerge($0) }.prefix(2).enumerated()), id: \.offset) { idx, option in
                     DeckPillButton(title: option, filled: idx == 0, enabled: !isBusy) {
                         if option == "Answer question" {
                             onReplyInChat(card)
@@ -6172,6 +6175,7 @@ private struct ThreadDetailSheet: View {
         } else {
             return []
         }
+        if let card, card.usesLiveMerge { return base.filter { !card.replacesMerge($0) } }
         guard isMergeOrCiCard else { return base }
         return base.filter { opt in
             let norm = opt.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
@@ -6347,6 +6351,7 @@ private struct ThreadDetailSheet: View {
                         }
 
                         if questionIsOpen {
+                            if let card, card.usesLiveMerge { LiveMergeControl(card: card, busy: questionBusy).id(card.id) }
                             if let card, card.hasQuestionWalkthrough {
                                 questionItemsActionBar
                             } else if let card, DecisionContract.ownsActions(card) {
@@ -6803,7 +6808,7 @@ private struct ThreadDetailSheet: View {
     private var decisionActionBar: some View {
         let isCompletionOrError = card?.kind == "completed" || question?.kind == "completed" || question?.kind == "session-error"
         let options = isCompletionOrError ? [] : filteredQuestionOptions
-        let extras = (card?.extraActions ?? []).filter { $0.op != "defer" && $0.op != "dismiss" && !$0.label.isEmpty }
+        let extras = (card?.extraActions ?? []).filter { $0.op != "defer" && $0.op != "dismiss" && !$0.label.isEmpty && card?.replacesMerge($0) != true }
         VStack(alignment: .leading, spacing: 8) {
             FlowLayout(spacing: 8) {
                 if isCompletionOrError {
@@ -6837,7 +6842,7 @@ private struct ThreadDetailSheet: View {
                         }
                     }
                 } else {
-                    if let card, isMergeOrCiCard, let primary = card.primaryAction, !primary.label.isEmpty {
+                    if let card, isMergeOrCiCard, let primary = card.primaryAction, !primary.label.isEmpty, !card.replacesMerge(primary) {
                         DeckPillButton(title: questionBusy ? "Working…" : primary.label, filled: true, enabled: !questionBusy) {
                             onCardPrimary(card, primary)
                         }
@@ -6923,7 +6928,7 @@ private struct ThreadDetailSheet: View {
                     onDefer()
                 }
             }
-            if choices.isEmpty {
+            if choices.isEmpty && !card.usesLiveMerge {
                 Text("No options were offered. Reply with your call, or choose Later.")
                     .font(.footnote).foregroundStyle(.secondary)
             }

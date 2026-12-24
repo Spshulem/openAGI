@@ -1,3 +1,4 @@
+import ActivityKit
 import SwiftUI
 import UIKit
 import UserNotifications
@@ -17,6 +18,7 @@ struct NotificationSettingsView: View {
     @AppStorage(PushRegistrar.previewsKey) private var previews = "private"
 
     @State private var authorization: UNAuthorizationStatus = .notDetermined
+    @State private var systemAllowsActivities = ActivityAuthorizationInfo().areActivitiesEnabled
     @State private var registration: PushRegistrationStatus?
     @State private var localStatus = PushRegistrar.localStatus()
     @State private var isLoading = false
@@ -77,12 +79,23 @@ struct NotificationSettingsView: View {
                     .onChange(of: approvalsEnabled) { _, _ in syncPreferences() }
                 Toggle("Verified outcome alerts", isOn: $outcomesEnabled)
                     .onChange(of: outcomesEnabled) { _, _ in syncPreferences() }
-                Toggle("Live Activity", isOn: $activitiesEnabled)
-                    .onChange(of: activitiesEnabled) { _, _ in syncPreferences() }
+                if !model.isOnPhone {
+                    Toggle("OpenAGI Live", isOn: systemAllowsActivities ? $activitiesEnabled : .constant(false))
+                        .disabled(!systemAllowsActivities)
+                        .accessibilityIdentifier("settings-live-activity")
+                        .onChange(of: activitiesEnabled) { _, _ in syncPreferences() }
+                }
             } header: {
                 Text("What can interrupt you")
             } footer: {
-                Text("Needs You and approval alerts offer actions. Message alerts open the conversation without showing chat text.")
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("Needs You and approval alerts offer actions. Message alerts open the conversation without showing chat text.")
+                    if !model.isOnPhone {
+                        Text(systemAllowsActivities
+                             ? "OpenAGI Live shows active sessions and CI on the Lock Screen and in the Dynamic Island."
+                             : "Turn on Live Activities in iOS Settings › Apps › OpenAGI to use OpenAGI Live.")
+                    }
+                }
             }
 
             Section {
@@ -111,6 +124,11 @@ struct NotificationSettingsView: View {
         .navigationTitle("Notifications")
         .navigationBarTitleDisplayMode(.inline)
         .task(id: scenePhase) { if scenePhase == .active { await refresh() } }
+        .task {
+            for await enabled in ActivityAuthorizationInfo().activityEnablementUpdates {
+                systemAllowsActivities = enabled
+            }
+        }
     }
 
     private var statusRow: some View {

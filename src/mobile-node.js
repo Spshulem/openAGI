@@ -214,6 +214,7 @@ const PATTERNS = [
   { method: "POST", re: new RegExp(`^/pending-actions/${ID}/approve$`) },
   { method: "POST", re: new RegExp(`^/pending-actions/${ID}/deny$`) },
   { method: "POST", re: new RegExp(`^/fleet/api/questions/${ID}(?:/answer)?$`) },
+  { method: "GET", re: /^\/fleet\/api\/cards\/[A-Za-z0-9:%_-]{1,160}\/merge-options$/ },
   { method: "POST", re: /^\/fleet\/api\/cards\/[A-Za-z0-9:%_-]{1,160}\/act$/ },
   { method: "POST", re: new RegExp(`^/fleet/api/active-work/${ID}/(?:act|verify)$`) },
   { method: "POST", re: new RegExp(`^/fleet/api/requests/${ID}/status$`) },

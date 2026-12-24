@@ -382,3 +382,33 @@ test("deploy clarity: strips raw markdown links, moves unavailable QA out of gre
   );
   assert.notEqual(verdict.ownerGate, "deploy_approval", "goal with 'no separate deployment' must never trigger deploy_approval");
 });
+
+test("decision view surfaces Tailscale video/audio URLs in evidence & media and cleans trailing list numbers", () => {
+  const view = buildDecisionView({
+    ctx: {
+      goal: "Peerfighter build 11 review",
+      status: "It hasn't run on a real iPhone yet. 3. OK to delete unused files? Watch https://mac.tailfc2f1c.ts.net:8791/flight11/reel.mp4 and listen to http://100.90.12.34:8791/boss-theme.m4a",
+      decision: "Ship build 11?"
+    },
+    options: ["Ship", "Hold"],
+    recommendation: "Watch reel first"
+  });
+
+  // No dangling "3." at the end of unverified sentences
+  assert.ok(view.status.unverified.some((s) => /real iPhone yet\.?$/i.test(s)), JSON.stringify(view.status.unverified));
+  assert.equal(view.status.unverified.some((s) => /\b3\.\s*$/.test(s)), false, JSON.stringify(view.status.unverified));
+
+  // Tailscale video and audio links surface in evidence with clear labels
+  assert.ok(
+    view.evidence.some((e) => e.url === "https://mac.tailfc2f1c.ts.net:8791/flight11/reel.mp4" && e.label === "Watch reel.mp4 (Tailscale)"),
+    JSON.stringify(view.evidence)
+  );
+  assert.ok(
+    view.evidence.some((e) => e.url === "http://100.90.12.34:8791/boss-theme.m4a" && e.label === "Listen to boss-theme.m4a (Tailscale)"),
+    JSON.stringify(view.evidence)
+  );
+
+  // And both are classified cleanly in media
+  assert.ok(view.media?.some((m) => m.kind === "video" && m.url.endsWith("/reel.mp4")), JSON.stringify(view.media));
+  assert.ok(view.media?.some((m) => m.kind === "audio" && m.url.endsWith("/boss-theme.m4a")), JSON.stringify(view.media));
+});

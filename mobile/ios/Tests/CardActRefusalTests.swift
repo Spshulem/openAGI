@@ -185,6 +185,35 @@ final class CardActRefusalTests: XCTestCase {
         XCTAssertFalse(note.text.contains("Nothing was merged"))
     }
 
+    func testLiveCardUsesExactTargetAndReplacesSnapshotActions() async throws {
+        let sha = String(repeating: "a", count: 40)
+        let wire = #"{"id":"fq_merge","kind":"merge_ready","mergeCandidate":true,"prRef":"org/app#42","headSha":"aaaaaaaaaa","primaryAction":{"op":"merge","label":"Merge PR"},"extraActions":[{"op":"merge_and_deploy","label":"Merge and deploy"}]}"#
+        var card = try JSONDecoder().decode(SupervisorCard.self, from: Data(wire.utf8))
+        XCTAssertTrue(card.usesLiveMerge)
+        XCTAssertTrue(NeedsYouActions(card: card).decisions.isEmpty, "the separate live control owns these actions")
+        XCTAssertFalse(card.replacesMerge("Hold merge"))
+        for mode in ["merge", "admin_merge"] {
+            let hub = client(status: 200, body: #"{"mode":"\#(mode)","headSha":"\#(sha)","baseRef":"main","prRef":"org/app#42"}"#)
+            let options = try await hub.fleetMergeOptions(id: card.id)
+            let target = try XCTUnwrap(options.expected(for: card))
+            XCTAssertEqual(target["prRef"] as? String, card.prRef)
+            XCTAssertEqual(target["headSha"] as? String, sha)
+            XCTAssertEqual(target["baseRef"] as? String, "main")
+            XCTAssertEqual(target["ordinaryOnly"] as? Bool, mode == "merge" ? true : nil)
+            XCTAssertEqual(target["reviewWaiver"] as? Bool, mode == "admin_merge" ? true : nil)
+            var changed = card
+            changed.headSha = "bbbbbbbbbb"
+            XCTAssertNil(options.expected(for: changed))
+            changed = card
+            changed.prRef = "org/app#43"
+            XCTAssertNil(options.expected(for: changed))
+        }
+        let blocked = try await client(status: 200, body: #"{"mode":null,"detail":"Checks are running."}"#).fleetMergeOptions(id: card.id)
+        XCTAssertNil(blocked.expected(for: card))
+        card.mergeCandidate = false
+        XCTAssertEqual(NeedsYouActions(card: card).decisions.first?.op, "merge")
+    }
+
     func testCachedAdminMergeFlagCannotInventAnAdminButton() {
         let view = SupervisorDecisionView(
             goal: .init(title: "Fix Loopit call privacy access", text: nil, unknown: false),

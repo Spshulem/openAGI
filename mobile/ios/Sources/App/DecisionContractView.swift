@@ -176,9 +176,9 @@ enum DecisionContract {
                 adminBypass: option.adminBypass
             ))
         }
-        // A cached adminMergeEligible bit cannot authorize a waiver.
-        // The paired phone has no owner-only admin preflight route.
+        // Merge options come only from the card's live inspection.
         // Stable: the recommended option leads, the rest keep the hub's order.
+        out.removeAll { card.replacesMerge($0.action) }
         return out.filter(\.recommended) + out.filter { !$0.recommended }
     }
 
@@ -229,6 +229,7 @@ enum DecisionContract {
                 adminBypass: false
             ))
         }
+        out.removeAll { card.replacesMerge($0.action) }
         return out.filter(\.recommended) + out.filter { !$0.recommended }
     }
 

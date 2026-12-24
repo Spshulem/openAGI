@@ -107,6 +107,7 @@ function makeSupervisor(t, { mode = "auto", delivery = "cli", runtime = null, de
 test("1a. isMainDataRoute always routes every /fleet/api/* path to main while rejecting traversal; mobile allowlist covers new client routes and keeps admin-merge owner-only", () => {
   for (const [method, route] of [
     ["POST", "/fleet/api/cards/fq_123/admin-merge"],
+    ["GET", "/fleet/api/cards/fq_123/merge-options"],
     ["POST", "/fleet/api/cards/fq_123/merge"],
     ["POST", "/fleet/api/questions/fq_123/answer"],
     ["GET", "/fleet/api/threads/paseo%3As1.a1/settings"],
@@ -255,7 +256,7 @@ test("1b. paired desktop worker proxies admin-merge, thread settings, question a
     ownerProxyToken: PROXY_TOKEN
   }, worker.dataDir);
 
-  const ownerHeaders = { authorization: `Bearer ${OWNER}`, "content-type": "application/json" };
+  const ownerHeaders = { authorization: `Bearer ${OWNER}`, "content-type": "application/json", "x-openagi-client": "openagi-mac" };
 
   // 1. POST /fleet/api/cards/:id/admin-merge proxies to main and returns main's 2-card state (not worker's 10!).
   const adminRes = await fetch(`${worker.url}/fleet/api/cards/${mainCard.id}/admin-merge`, {

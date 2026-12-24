@@ -11,10 +11,18 @@ import { trackHeldWrites, untrackHeldWrites } from "./held-writes.js";
 // A reopened or reworded item takes a new seq, so it is read again.
 //   status: "unseen" | "seen" | "acted" | "dismissed" | "error"
 
+export const MAX_OUTREACH_ITEMS = 2000;
+export const TERMINAL_RETENTION_MS = 14 * 24 * 60 * 60 * 1000;
+export const RESOLVED_REOPEN_RETENTION_MS = 7 * 24 * 60 * 60 * 1000;
+export const STALE_STALLED_TASK_MS = 14 * 24 * 60 * 60 * 1000;
+export const STALE_SEEN_INFO_MS = 30 * 24 * 60 * 60 * 1000;
+
 export class OutreachStore {
-  constructor({ dir, runtime } = {}) {
+  constructor({ dir, runtime, now = () => Date.now(), maxItems = MAX_OUTREACH_ITEMS } = {}) {
     this.dir = dir ?? path.join(resolveDataDir(), "outreach");
     this.runtime = runtime ?? null;
+    this.now = typeof now === "function" ? now : () => Date.now();
+    this.maxItems = Math.max(1, Number.isFinite(Number(maxItems)) ? Number(maxItems) : MAX_OUTREACH_ITEMS);
     ensureDir(this.dir);
     this.items = new Map();
     this.nextSeq = 1;
@@ -294,7 +302,71 @@ export class OutreachStore {
     this._emitHeldEvents();
   }
 
+  prune(nowMs = this.now()) {
+    let dismissed = 0;
+    let removed = 0;
+    const nowIsoStr = new Date(nowMs).toISOString();
+    const parseMs = (v) => {
+      if (!v) return NaN;
+      const ms = Date.parse(String(v));
+      return Number.isFinite(ms) ? ms : NaN;
+    };
+
+    for (const [id, item] of [...this.items.entries()]) {
+      if (!item) {
+        this.items.delete(id);
+        removed += 1;
+        continue;
+      }
+      const createdMs = parseMs(item.createdAt);
+      const isOpen = item.status === "unseen" || item.status === "seen";
+      if (isOpen && item.type === "stalled-task" && Number.isFinite(createdMs) && (nowMs - createdMs) > STALE_STALLED_TASK_MS) {
+        item.status = "dismissed";
+        item.decision = "expired";
+        item.needsDecision = false;
+        item.resolvedAt = nowIsoStr;
+        dismissed += 1;
+      }
+      if (item.status === "dismissed" || item.status === "acted" || item.status === "error") {
+        const refMs = parseMs(item.resolvedAt ?? item.createdAt);
+        const keepMs = item.status === "dismissed" && item.decision === "resolved"
+          ? Math.max(TERMINAL_RETENTION_MS, RESOLVED_REOPEN_RETENTION_MS)
+          : TERMINAL_RETENTION_MS;
+        if (Number.isFinite(refMs) && (nowMs - refMs) > keepMs) {
+          this.items.delete(id);
+          removed += 1;
+          continue;
+        }
+      }
+      if (item.status === "seen" && !item.needsDecision && item.type !== "skill" && Number.isFinite(createdMs) && (nowMs - createdMs) > STALE_SEEN_INFO_MS) {
+        this.items.delete(id);
+        removed += 1;
+      }
+    }
+
+    if (this.items.size > this.maxItems) {
+      const evictable = [];
+      for (const item of this.items.values()) {
+        const isOpenItem = item.status === "unseen" || item.status === "seen";
+        const protectedOpen = item.status === "unseen"
+          || (isOpenItem && (item.needsDecision || item.type === "skill"));
+        if (!protectedOpen) evictable.push(item);
+      }
+      evictable.sort((a, b) => (Number(a.seq) || 0) - (Number(b.seq) || 0));
+      let over = this.items.size - this.maxItems;
+      for (const item of evictable) {
+        if (over <= 0) break;
+        this.items.delete(item.id);
+        removed += 1;
+        over -= 1;
+      }
+    }
+
+    return { dismissed, removed };
+  }
+
   _writeSnapshot() {
+    if (this.items.size > this.maxItems) this.prune();
     writeJsonAtomic(path.join(this.dir, "snapshot.json"), {
       version: 1,
       writtenAt: nowIso(),
@@ -311,5 +383,7 @@ export class OutreachStore {
     if (!snap) return;
     for (const i of snap.items ?? []) this.items.set(i.id, i);
     this.nextSeq = snap.nextSeq ?? (this.items.size ? Math.max(...[...this.items.values()].map((i) => i.seq)) + 1 : 1);
+    const { dismissed, removed } = this.prune();
+    if (dismissed + removed > 0) this._writeSnapshot();
   }
 }

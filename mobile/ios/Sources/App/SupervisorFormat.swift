@@ -547,21 +547,22 @@ enum SupervisorFormat {
         )
     }
 
+    // Running, in CI and watched sessions: the hub's summary when it sent
+    // one, otherwise counted from the snapshot. The toolbar pill and the
+    // widgets share this so they never disagree.
+    static func activeCounts(_ state: FleetState) -> (running: Int, waitingCi: Int, total: Int) {
+        if let summary = state.activeSummary {
+            return (summary.running, summary.waitingCi, summary.total)
+        }
+        let threads = (state.snapshot?.threads ?? []).filter { $0.state != "excluded" && $0.state != "done" }
+        return (threads.filter { $0.state == "running" || $0.state == "local-verify" }.count,
+                threads.filter { $0.state == "waiting-ci" }.count,
+                threads.count)
+    }
+
     // Compact toolbar pill: "2 running · 1 CI", "3 watched", or "0 active".
     static func activePill(_ state: FleetState) -> String {
-        let running: Int
-        let waitingCi: Int
-        let total: Int
-        if let summary = state.activeSummary {
-            running = summary.running
-            waitingCi = summary.waitingCi
-            total = summary.total
-        } else {
-            let threads = (state.snapshot?.threads ?? []).filter { $0.state != "excluded" && $0.state != "done" }
-            running = threads.filter { $0.state == "running" || $0.state == "local-verify" }.count
-            waitingCi = threads.filter { $0.state == "waiting-ci" }.count
-            total = threads.count
-        }
+        let (running, waitingCi, total) = activeCounts(state)
         var parts: [String] = []
         if running > 0 { parts.append("\(running) running") }
         if waitingCi > 0 { parts.append("\(waitingCi) CI") }

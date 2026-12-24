@@ -330,7 +330,9 @@ struct InboxView: View {
             .accessibilityIdentifier("inbox-fleet-\(card.id)")
 
             FlowLayout(spacing: 8) {
-                if let primary = quickPrimaryAction(for: card) {
+                if card.usesLiveMerge {
+                    LiveMergeControl(card: card, busy: busy).id(card.id)
+                } else if let primary = quickPrimaryAction(for: card) {
                     Button {
                         if primary.isDirectAct {
                             Task { await quickActFleetCard(card, action: primary.action) }

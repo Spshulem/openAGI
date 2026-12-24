@@ -209,7 +209,8 @@ final class PushRegistrar {
     private func endOlderActivities() {
         let live = Activity<SupervisorActivityAttributes>.activities
             .filter { $0.activityState == .active || $0.activityState == .stale }
-        let ending = Set(Self.activityIDsToEnd(current: live.map(\.id), firstSeen: activityFirstSeen))
+        let ending = Set(Self.activityIDsToEnd(current: live.map(\.id), firstSeen: activityFirstSeen,
+                                               enabled: Self.preferences(defaults: defaults).activities))
         guard !ending.isEmpty else { return }
         Task { await Self.endActivities(ids: ending) }
     }
@@ -228,6 +229,8 @@ final class PushRegistrar {
     func sync() async {
         guard !Task.isCancelled else { return }
         if Credentials.load()?.isEmbedded == true { return }
+        // Dismiss locally even when the hub cannot receive the opt-out yet.
+        if !Self.preferences(defaults: defaults).activities { await Self.endActivities(ids: nil) }
         if let running = syncTask, running.isCancelled {
             await running.value
             await sync()
@@ -356,7 +359,7 @@ final class PushRegistrar {
         let oldActivityIDs = Set(current.retiringActivityIDs ?? [])
         // A failure here is retried on the next sync with the same pass.
         guard let result = try? await client.registerPush(pass: current.pass, key: key.base64URLEncodedString(),
-                                                         env: Self.env, activities: startToken != nil, alerts: alerts,
+                                                         env: Self.env, activities: preferences.activities && startToken != nil, alerts: alerts,
                                                          questions: preferences.alerts, messages: preferences.messages,
                                                          approvals: preferences.approvals, outcomes: preferences.outcomes,
                                                          previews: preferences.previews),
@@ -477,7 +480,8 @@ final class PushRegistrar {
 
     // Keeps the newest: first seen latest in this process, and among ones
     // this process never saw start, the last the system lists.
-    nonisolated static func activityIDsToEnd(current: [String], firstSeen: [String: Int]) -> [String] {
+    nonisolated static func activityIDsToEnd(current: [String], firstSeen: [String: Int], enabled: Bool = true) -> [String] {
+        guard enabled else { return current }
         guard current.count > 1 else { return [] }
         let ranked = current.enumerated().map { index, id in (id: id, rank: (firstSeen[id] ?? -1, index)) }
         guard let newest = ranked.max(by: { $0.rank < $1.rank }) else { return [] }

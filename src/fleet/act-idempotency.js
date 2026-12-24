@@ -35,7 +35,10 @@ export function actFingerprint(cardId, body = {}) {
   const skip = Array.isArray(body.skip) ? body.skip.map(String).sort() : null;
   const images = Array.isArray(body.images) ? body.images.map((img) => digest(String(img?.data ?? img ?? ""))) : null;
   return digest([String(cardId), String(body.op ?? "primary").toLowerCase(), body.value ?? null, items, skip, images,
-    body.confirmed === true, body.clarification ?? null, body.instructions ?? null]);
+    body.confirmed === true, body.clarification ?? null, body.instructions ?? null,
+    ...(body.expected?.ordinaryOnly || body.expected?.reviewWaiver
+      ? [body.expected.ordinaryOnly, body.expected.reviewWaiver, body.expected.prRef, body.expected.headSha, body.expected.baseRef]
+      : [])]);
 }
 
 function legacyCardRevision(card, question = null, { headSha = card?.headSha ?? null } = {}) {

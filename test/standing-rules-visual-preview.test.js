@@ -290,4 +290,88 @@ test("matchMissingPreviewBeforePublishAsk bounces publish/boost asks lacking pre
     ),
     null
   );
+
+  // Universal local-media review gate: bounces bare local media path review asks
+  // even when no standing rule is configured yet.
+  const peerfighterAsk = {
+    kind: "agent-ask",
+    title: "Peerfighter workspace: review reel, TestFlight, cleanup?",
+    body: "2. Ship build 11 to TestFlight? 3. OK to delete the old unused effect art and my temp test copy?",
+    askContext: "Watch `output/flight11/reel.mp4` (27 seconds, with sound). I can't hear the music, so you judge it.",
+    options: ["watch reel and report music", "ship build 11 to TestFlight", "delete old art and temp copy", "do all three"],
+    contextSnapshot: { paseoCwd: "/Users/shooby/Dev/peerfighter" }
+  };
+  const pfHit = matchMissingPreviewBeforePublishAsk(peerfighterAsk, { ownerRules: [] });
+  assert.ok(pfHit);
+  assert.equal(pfHit.reason, "unlinked-local-media-review");
+  assert.deepEqual(pfHit.localPaths, ["output/flight11/reel.mp4"]);
+  assert.match(pfHit.replyMessage, /output\/flight11\/reel\.mp4/);
+  assert.match(pfHit.replyMessage, /\/Users\/shooby\/Dev\/peerfighter/);
+  assert.match(pfHit.replyMessage, /Tailscale-accessible/);
+
+  // Same Peerfighter ask WITH a Tailscale .ts.net or 100.x.x.x link -> allowed through!
+  assert.equal(
+    matchMissingPreviewBeforePublishAsk(
+      { ...peerfighterAsk, body: `${peerfighterAsk.body} Preview: https://macbook.tailfc2f1c.ts.net:8791/reel.mp4` },
+      { ownerRules: [] }
+    ),
+    null
+  );
+  assert.equal(
+    matchMissingPreviewBeforePublishAsk(
+      { ...peerfighterAsk, body: `${peerfighterAsk.body} Preview: http://100.90.12.34:8791/reel.mp4` },
+      { ownerRules: [] }
+    ),
+    null
+  );
+
+  // Blind watch/listen ask with no path and no link -> bounced even with ownerRules: [].
+  const blindAsk = {
+    kind: "agent-ask",
+    title: "Listen to the new boss music and judge the mix before I ship?",
+    body: "Cannot hear audio from the terminal.",
+    options: ["Ship", "Hold"]
+  };
+  const blindHit = matchMissingPreviewBeforePublishAsk(blindAsk, { ownerRules: [] });
+  assert.ok(blindHit);
+  assert.equal(blindHit.reason, "unlinked-local-media-review");
+
+  // Standing rule also catches TestFlight/ship asks on store assets or videos.
+  const storeAssetAsk = {
+    kind: "agent-ask",
+    title: "Ship store assets to TestFlight?",
+    body: "All screenshots are ready to submit.",
+    options: ["Ship", "Hold"]
+  };
+  assert.equal(matchMissingPreviewBeforePublishAsk(storeAssetAsk, { ownerRules: rules })?.reason, "standing-rule-visual-preview-required");
+  assert.equal(matchMissingPreviewBeforePublishAsk(storeAssetAsk, { ownerRules: [] }), null);
+
+  // Never bounce raw tool-permission prompts (Bash/Edit Allow?), even if the
+  // project title says "launch" or the command path mentions a video folder.
+  assert.equal(
+    matchMissingPreviewBeforePublishAsk(
+      {
+        kind: "prompt",
+        title: "Bob on calls launch: allow Bash?",
+        body: "Run sed on '../../2026-12-14/video-v2/snaps/capture-f3.sh'",
+        options: ["Allow", "Deny"],
+        meta: { paseoPermissionId: "permission-123", paseoPermissionTool: "Bash" }
+      },
+      { ownerRules: rules }
+    ),
+    null
+  );
+  assert.equal(
+    matchMissingPreviewBeforePublishAsk(
+      {
+        kind: "agent-ask",
+        title: "Allow Bash?",
+        body: "Watch output/flight11/reel.mp4",
+        options: ["Allow", "Deny"],
+        meta: { paseoPermissionTool: "Bash" }
+      },
+      { ownerRules: rules }
+    ),
+    null
+  );
 });
