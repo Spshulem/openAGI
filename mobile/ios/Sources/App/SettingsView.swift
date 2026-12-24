@@ -131,6 +131,19 @@ struct SettingsView: View {
                         Button("Connect to a different server", systemImage: "server.rack", action: connectToServer)
                             .accessibilityIdentifier("settings-change-server")
                         if AppSession.shared.canRunOnPhone {
+                            Toggle(
+                                "Keep offline copy on this iPhone",
+                                isOn: Binding(
+                                    get: { OfflineCopy.shared.isEnabled },
+                                    set: { enabled in
+                                        OfflineCopy.shared.isEnabled = enabled
+                                        if enabled {
+                                            Task { await OfflineCopy.shared.sync(from: model.client, force: true) }
+                                        }
+                                    }
+                                )
+                            )
+                            .accessibilityIdentifier("settings-offline-copy-toggle")
                             Button(AppSession.shared.hasPhoneAgent ? "Use the agent on this iPhone" : "Try the agent on this iPhone", systemImage: "iphone") {
                                 dismiss()
                                 model.detach()

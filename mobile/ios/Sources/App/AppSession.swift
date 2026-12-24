@@ -157,7 +157,13 @@ final class AppSession {
         })
         // The embedded daemon keeps each page until its upload is accepted.
         // A failed upload therefore remains available on the phone for retry.
-        Task { await OfflineCopy.shared.sync(from: client, force: true) }
+        Task {
+            if OfflineCopy.shared.isEnabled {
+                await OfflineCopy.shared.sync(from: client, force: true)
+            } else {
+                _ = try? await OfflineCopy.shared.sendOfflineWork(to: client)
+            }
+        }
     }
 
     // The Mac is unreachable: continue on this iPhone with the offline copy.

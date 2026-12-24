@@ -68,7 +68,7 @@ final class EmbeddedDaemon {
         if case .failed(let message) = state { throw EmbeddedDaemonError.failed(message) }
         if let startTask { return try await startTask.value }
         state = .starting
-        let task = Task { try await Self.launch() }
+        let task = Task.detached(priority: .userInitiated) { try await Self.launch() }
         startTask = task
         do {
             let port = try await task.value
@@ -104,7 +104,7 @@ final class EmbeddedDaemon {
         return nil
     }
 
-    private static func launch() async throws -> Int {
+    nonisolated private static func launch() async throws -> Int {
         guard isBundled else { throw EmbeddedDaemonError.failed("This build doesn't include the on-phone runtime.") }
         guard let handle = dlopen(frameworkPath, RTLD_NOW), let symbol = dlsym(handle, "node_start") else {
             throw EmbeddedDaemonError.failed("Couldn't load the on-phone runtime: \(String(cString: dlerror()))")
@@ -117,9 +117,10 @@ final class EmbeddedDaemon {
         try FileManager.default.createDirectory(at: dataDir, withIntermediateDirectories: true)
         let port = isPortFree(defaultPort) ? defaultPort : freePort()
 
-        // Node reads its environment once, at start.
+        // Node reads its environment once, at start. Never mutate global HOME:
+        // OPENAGI_DATA_DIR already directs storage, and changing HOME races
+        // with Foundation/CFNetwork and corrupts NSHomeDirectory().
         setenv("OPENAGI_DATA_DIR", dataDir.path, 1)
-        setenv("HOME", dataDir.path, 1)
         setenv("OPENAGI_AUTH_TOKEN", secrets.ownerToken, 1)
         setenv("PORT", String(port), 1)
         setenv("OPENAGI_TIME_ZONE", TimeZone.current.identifier, 1)
@@ -140,7 +141,7 @@ final class EmbeddedDaemon {
         return port
     }
 
-    private static func waitForHealth(port: Int) async throws {
+    nonisolated private static func waitForHealth(port: Int) async throws {
         let url = URL(string: "http://127.0.0.1:\(port)/health")!
         let deadline = Date().addingTimeInterval(30)
         while Date() < deadline {

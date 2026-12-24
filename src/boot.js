@@ -109,6 +109,17 @@ export function installCrashGuards() {
     const err = reason instanceof Error ? reason : new Error(String(reason));
     console.error(`[openagi] unhandled rejection ${livenessNote()}: ${err.stack || err.message}`);
   });
+  if (isMobileProfile()) {
+    // Inside iOS/Android NodeMobile, calling process.exit(1) silently kills
+    // the entire native app process with no crash report. Log boundedly instead.
+    process.on("uncaughtException", createFatalUncaughtExceptionHandler({
+      write: (line) => {
+        try { fs.writeSync(2, line.replace("exiting for recovery", "host kept alive")); } catch { /* ignore */ }
+      },
+      exit: () => {}
+    }));
+    return;
+  }
   // Unlike a recoverable integration rejection, an uncaught synchronous
   // exception is fatal. Exit once and let launchd/systemd replace the process;
   // retaining a possibly corrupted event loop can leave a port-owning zombie.
@@ -140,6 +151,7 @@ function livenessNote() {
 
 function armStartupExitGuard() {
   bootPhase = "starting";
+  if (isMobileProfile()) return;
   if (startupExitGuardInstalled) return;
   startupExitGuardInstalled = true;
   process.on("exit", (code) => {
@@ -233,8 +245,10 @@ export async function startServer({ host, port } = {}) {
   };
   const onTerm = () => onSignal("SIGTERM");
   const onInt = () => onSignal("SIGINT");
-  process.once("SIGTERM", onTerm);
-  process.once("SIGINT", onInt);
+  if (!isMobileProfile()) {
+    process.once("SIGTERM", onTerm);
+    process.once("SIGINT", onInt);
+  }
   const stopParentWatch = isMobileProfile() ? () => {} : watchParent(() => onSignal("parent-exit"), { parent });
   app.close = async () => {
     stopDiscovery();
