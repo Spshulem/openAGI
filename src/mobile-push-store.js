@@ -169,7 +169,7 @@ export class MobilePushStore {
       // The relay's verdicts belong to the pass, not the request.
       renew: samePass ? prior.renew === true : false,
       noLiveActivity: samePass ? prior.noLiveActivity === true : false,
-      activity: samePass ? prior.activity ?? null : null
+      activity: samePass && activities !== false ? prior.activity ?? null : null
     };
     this.records.set(nodeId, record);
     this.save();
