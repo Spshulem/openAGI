@@ -1464,6 +1464,17 @@ function isExpensiveFlagshipCandidate(modelId, provider, flagshipModel) {
   return false;
 }
 
+// Older catalogs still advertise the retired family alias alongside real pins.
+const RETIRED_OPUS_5 = /^(?:anthropic\/|claude\/)?(?:claude[- /]?)?opus[- ]?5$/i;
+
+function availableOpus5(models) {
+  const releases = (Array.isArray(models) ? models : [])
+    .filter((m) => m?.isSelectable !== false)
+    .map((m) => String(m?.id ?? m).trim())
+    .filter((id) => /^claude-opus-5-(?:[5-9]|\d{2})$/.test(id));
+  return latestCatalogModel("anthropic", releases);
+}
+
 export function resolveSmartModelForTask({
   provider,
   explicitModel = null,
@@ -1481,9 +1492,13 @@ export function resolveSmartModelForTask({
   const cleanExplicit = typeof explicitModel === "string" && explicitModel.trim()
     ? clampText(explicitModel.trim(), 120)
     : null;
-  if (cleanExplicit) return cleanExplicit;
-
   const prov = String(provider ?? "").trim().toLowerCase() || "claude";
+  if (cleanExplicit) {
+    return prov === "claude" && RETIRED_OPUS_5.test(cleanExplicit)
+      ? availableOpus5(availableModels) ?? DEFAULT_PASEO_MODELS.claude
+      : cleanExplicit;
+  }
+
   // Only the requested family may use this policy. Provider pins and
   // unavailable providers are resolved by the caller before ranking.
   if (prov === taskProvider(prompt, title)) {
@@ -1507,10 +1522,9 @@ export function resolveSmartModelForTask({
 
   // An old host can advertise only 5.5. Do not inject a newer model
   // into its candidates just because it is now the install default.
-  const filteredAvailable = (Array.isArray(availableModels) ? availableModels : [])
+  const usableAvailable = (Array.isArray(availableModels) ? availableModels : [])
     .map((m) => (typeof m === "string" ? m.trim() : String(m?.id ?? "").trim()))
-    .filter((m) => m && !isNonCodingCandidateModel(m));
-  const usableAvailable = filteredAvailable.filter((m) => !/^claude[-/]?opus[- ]?5$/i.test(m));
+    .filter((m) => m && !isNonCodingCandidateModel(m) && !RETIRED_OPUS_5.test(m));
   const baseline = usableAvailable.length && !usableAvailable.includes(requestedBaseline)
     ? usableAvailable[0] : requestedBaseline;
 
@@ -1528,7 +1542,7 @@ export function resolveSmartModelForTask({
     return baseline;
   }
 
-  const candidates = [baseline, ...filteredAvailable.filter((m) => m.toLowerCase() !== baseline.toLowerCase())];
+  const candidates = [baseline, ...usableAvailable.filter((m) => m.toLowerCase() !== baseline.toLowerCase())];
   if (candidates.length <= 1) return baseline;
 
   const taskType = inferTaskType(prompt, title);
@@ -1788,6 +1802,11 @@ export async function resolvePaseoAgentConfig(api, cwd, {
           ...entries.filter((e) => ![primaryDefault, secondaryDefault].includes(String(e.provider ?? "").toLowerCase()))
         ];
 
+    if (selectionFamily === "claude" && RETIRED_OPUS_5.test(modelQuery)) {
+      const claude = entries.find((e) => e.provider === "claude");
+      if (!claude) throw new Error("Requested provider claude is unavailable on this host.");
+      modelQuery = availableOpus5(claude.models);
+    }
     // Versioned Opus requests must not fuzzy-match a different release.
     const pinnedOpus = modelQuery?.match(/^(?:claude[- ]?)?opus[- ]?(\d+)[.-](\d+)$/i);
     if (pinnedOpus) {
@@ -1812,6 +1831,7 @@ export async function resolvePaseoAgentConfig(api, cwd, {
           const mid = String(m?.id ?? "").trim();
           const mlabel = String(m?.label ?? "").trim();
           if (!mid || m.isSelectable === false || (pinnedOpus && mid !== modelQuery)) continue;
+          if (entry.provider === "claude" && RETIRED_OPUS_5.test(mid)) continue;
           const midLower = mid.toLowerCase();
           const labelLower = mlabel.toLowerCase();
           if (midLower === qLower || labelLower === qLower) {
