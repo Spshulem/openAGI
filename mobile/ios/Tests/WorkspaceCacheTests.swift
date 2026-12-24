@@ -186,4 +186,35 @@ final class WorkspaceCacheTests: XCTestCase {
         XCTAssertNil(app.workspace.tasks["user"])
         XCTAssertTrue(WorkspaceCache(credentials: credentials, directory: directory).load().tasks.isEmpty)
     }
+
+    func testWorkspaceCacheAsyncSaveAndLoadRoundTrip() async throws {
+        let cache = WorkspaceCache(credentials: credentials, directory: directory)
+        let tasks = try ProtocolDecoder.json.decode(TasksListResponse.self, from: fixture("tasks-list")).tasks
+        let snapshot = WorkspaceSnapshot(tasks: ["user": tasks], inboxFetchedAt: Date(timeIntervalSince1970: 1_700_000_000))
+        await cache.flushSave(snapshot)
+        let loaded = await cache.loadAsync()
+        XCTAssertEqual(loaded.snapshot.tasks["user"], tasks)
+        XCTAssertEqual(loaded.snapshot.inboxFetchedAt, Date(timeIntervalSince1970: 1_700_000_000))
+    }
+
+    func testWorkspaceCacheDebouncedSaveCoalescesWrites() async throws {
+        let cache = WorkspaceCache(credentials: credentials, directory: directory)
+        let first = WorkspaceSnapshot(inboxFetchedAt: Date(timeIntervalSince1970: 100))
+        let second = WorkspaceSnapshot(inboxFetchedAt: Date(timeIntervalSince1970: 200))
+        cache.scheduleSave(first, delay: .milliseconds(80))
+        cache.scheduleSave(second, delay: .milliseconds(80))
+        try await Task.sleep(for: .milliseconds(250))
+        let loaded = await cache.loadAsync()
+        XCTAssertEqual(loaded.snapshot.inboxFetchedAt, Date(timeIntervalSince1970: 200))
+    }
+
+    func testSupervisorDeckPresentationAndAutonomySignature() {
+        // Short/thin Duo screens always use native sheet review outside UI tests.
+        XCTAssertTrue(SupervisorDeckPresentation.shouldUseSheetReview(paneHeight: 620, isCompactWidth: false, isUITesting: false))
+        XCTAssertTrue(SupervisorDeckPresentation.shouldUseSheetReview(paneHeight: 900, isCompactWidth: true, isUITesting: false))
+        XCTAssertFalse(SupervisorDeckPresentation.shouldUseSheetReview(paneHeight: 900, isCompactWidth: false, isUITesting: false))
+        XCTAssertFalse(SupervisorDeckPresentation.shouldUseSheetReview(paneHeight: 620, isCompactWidth: true, isUITesting: true))
+
+        XCTAssertEqual(SupervisorAutonomyBannerState.signature(for: nil), "")
+    }
 }

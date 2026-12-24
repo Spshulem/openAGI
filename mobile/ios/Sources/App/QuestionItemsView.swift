@@ -1498,47 +1498,83 @@ struct SupervisorQuestionStepperDock: View {
 struct SupervisorAnsweredQuestionsSummaryCard: View {
     let summary: AnsweredQuestionsSummary
     let onDismiss: () -> Void
+    @State private var expanded = false
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            HStack(spacing: 6) {
-                Image(systemName: "questionmark.square")
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(Theme.muted)
-                Text("\(summary.pairs.count) question\(summary.pairs.count == 1 ? "" : "s")")
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(Theme.muted)
-                Spacer()
-                Text("Working")
-                    .font(.caption2.weight(.semibold))
-                    .foregroundStyle(Theme.live)
-                    .padding(.horizontal, 7)
-                    .padding(.vertical, 2)
-                    .background(Theme.live.opacity(0.12), in: Capsule())
+        VStack(alignment: .leading, spacing: expanded ? 8 : 0) {
+            HStack(spacing: 8) {
+                Button {
+                    withAnimation(.spring(duration: 0.2)) {
+                        expanded.toggle()
+                    }
+                } label: {
+                    HStack(spacing: 6) {
+                        Image(systemName: "checkmark.circle.fill")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(Theme.live)
+                        Text("\(summary.pairs.count) answered")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(Theme.ink)
+                            .lineLimit(1)
+                        Text("Working")
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(Theme.live)
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 2)
+                            .background(Theme.live.opacity(0.12), in: Capsule())
+                        Spacer(minLength: 4)
+                        Image(systemName: expanded ? "chevron.up" : "chevron.down")
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(Theme.muted)
+                    }
+                    .frame(minHeight: 34)
+                    .contentShape(.rect)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("\(summary.pairs.count) answered, Working. \(expanded ? "Hide" : "Show") details.")
+
                 Button(action: onDismiss) {
                     Image(systemName: "xmark")
                         .font(.caption2.weight(.semibold))
                         .foregroundStyle(Theme.muted)
-                        .frame(width: 24, height: 24)
+                        .frame(width: 32, height: 32)
+                        .contentShape(.rect)
                 }
                 .buttonStyle(.plain)
+                .accessibilityLabel("Dismiss answered summary")
             }
-            ForEach(summary.pairs) { pair in
-                VStack(alignment: .leading, spacing: 1) {
-                    Text(pair.question)
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(Theme.ink)
-                        .lineLimit(2)
-                    Text(pair.answer)
-                        .font(.caption)
-                        .foregroundStyle(Theme.muted)
-                        .lineLimit(2)
+
+            if expanded {
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 6) {
+                        ForEach(summary.pairs) { pair in
+                            VStack(alignment: .leading, spacing: 1) {
+                                Text(pair.question)
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundStyle(Theme.ink)
+                                    .lineLimit(2)
+                                Text(pair.answer)
+                                    .font(.caption)
+                                    .foregroundStyle(Theme.muted)
+                                    .lineLimit(2)
+                            }
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                        }
+                    }
                 }
+                .frame(maxHeight: 160)
+                .scrollBounceBehavior(.basedOnSize)
             }
         }
-        .padding(10)
-        .background(Theme.surface, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-        .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(Theme.edge, lineWidth: Theme.hairlineWidth))
+        .padding(.horizontal, 11)
+        .padding(.vertical, expanded ? 8 : 3)
+        .frame(maxWidth: ChatColumn.maxWidth)
+        .background(Theme.surface, in: RoundedRectangle(cornerRadius: expanded ? 14 : 20, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: expanded ? 14 : 20, style: .continuous)
+                .strokeBorder(Theme.edge.opacity(0.7), lineWidth: Theme.hairlineWidth)
+        )
+        .accessibilityElement(children: .contain)
         .accessibilityIdentifier("supervisor-answered-questions-summary")
     }
 }

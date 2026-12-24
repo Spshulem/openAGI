@@ -317,7 +317,7 @@ struct ConversationBrowser: View {
             }
         }
         .navigationTitle(showsWorkspaceChannels ? "Workspace" : "Conversations")
-        .searchable(text: $search, prompt: showsWorkspaceChannels ? "Search channels & threads" : "Search conversations")
+        .modifier(OptionalSidebarSearchable(enabled: !showsWorkspaceChannels, text: $search))
         .sheet(isPresented: $showingGlobalSearch) {
             MobileSearchSheet()
                 .environment(model)
@@ -1165,5 +1165,19 @@ struct ConversationBrowser: View {
         return records + [ConversationSummary(id: "main", thread: kind, title: kind == .agent ? "Shared agent chat" : "OpenAGI Supervisor",
                                     preview: chat.messages.last?.text ?? "Start a conversation", updatedAt: .distantPast,
                                     messageCount: chat.messages.count, readOnly: false)]
+    }
+}
+
+private struct OptionalSidebarSearchable: ViewModifier {
+    let enabled: Bool
+    @Binding var text: String
+
+    @ViewBuilder
+    func body(content: Content) -> some View {
+        if enabled {
+            content.searchable(text: $text, prompt: "Search conversations")
+        } else {
+            content
+        }
     }
 }
