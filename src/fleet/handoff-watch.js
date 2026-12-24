@@ -25,6 +25,7 @@ import { isWorkerFailure } from "./errors.js";
 export const HANDOFF_WATCHES_FILE = "handoff-watches.json";
 export const MAX_WATCHES = 120;
 export const WATCH_RETENTION_MS = 7 * 24 * 60 * 60_000;
+export const MAX_ACTIVE_WATCH_AGE_MS = 48 * 60 * 60_000;
 export const STALL_NUDGE_MS = 25 * 60_000;
 export const STALL_NUDGE_AFTER_MS = STALL_NUDGE_MS;
 export const STALL_REPORT_MS = 45 * 60_000;
@@ -326,9 +327,28 @@ export class HandoffWatchStore {
   }
 
   listActive() {
+    if (this._expireStaleActive()) this._save();
     return this.watches
       .filter((w) => w && (w.status === "awaiting_reply" || w.status === "iterating"))
       .map((w) => ({ ...w }));
+  }
+
+  _expireStaleActive(nowMs = this.now()) {
+    const activeCutoff = nowMs - MAX_ACTIVE_WATCH_AGE_MS;
+    const nowIso = toIso(nowMs);
+    let changed = false;
+    for (const w of this.watches) {
+      if (!w || (w.status !== "awaiting_reply" && w.status !== "iterating")) continue;
+      const stamp = Date.parse(w.updatedAt || w.sentAt || w.createdAt || "");
+      if (Number.isFinite(stamp) && stamp < activeCutoff) {
+        w.status = "expired";
+        w.closedReason = w.closedReason || "expired after 48h without reply";
+        w.closedAt = w.closedAt || nowIso;
+        w.updatedAt = nowIso;
+        changed = true;
+      }
+    }
+    return changed;
   }
 
   register({
@@ -462,6 +482,7 @@ export class HandoffWatchStore {
   }
 
   _prune(nowMs = this.now()) {
+    this._expireStaleActive(nowMs);
     const cutoff = nowMs - WATCH_RETENTION_MS;
     this.watches = this.watches.filter((w) => {
       if (!w) return false;

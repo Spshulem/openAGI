@@ -782,6 +782,7 @@ export function registerFleetTools(registry, supervisor, options = {}) {
       };
     } });
   if (typeof supervisor.actCard === "function") registry.register({ name: "fleet_act_card", source: SOURCE, needsConfirmation: true, supervisorAutoApprove: true,
+    confirmationRequired: (args) => String(args?.op ?? "").trim().toLowerCase() !== "open_chat",
     description: "Act on an open Supervisor decision card (from fleet_status cards or the owner's focused card) when the owner approves, ships, defers, asks to fix failing CI, or responds to a progressive preference card—including natural owner phrases like 'yeah, go for it', 'looks good, ship it', or 'hold off'. op 'defer' is Later: it snoozes the card, which comes back on its own (default 4 h; value may be hours or an ISO time, at most 7 days). op 'dismiss' closes it for good; use it only when the owner says to dismiss or drop it. Safe PR preflight runs live (verifies open, non-draft, expected head SHA, conflict-free, and green CI; never force-acts on drifted or failing PRs; when preferences.allowAdminMergeOnOwnerApproval is true, owner merge approvals automatically run safe --admin preflight to waive REVIEW_REQUIRED). If the owner explicitly asks for Admin Merge while preferences.allowAdminMergeOnOwnerApproval is false, call fleet_admin_merge instead of standard merge.",
     parameters: {
       type: "object",
@@ -801,7 +802,9 @@ export function registerFleetTools(registry, supervisor, options = {}) {
     approvalDedupeKey: (args, context) => `fleet-card:${digest([context?.sessionId ?? null, args.cardId, args.op, args.value ?? null])}`,
     summarize: (args) => `${args.actionLabel} on "${args.headline}" (${args.cardId})`,
     handler: async (args, context) => {
-      if (context?.__confirmed !== true) throw new Error("Explicit approval is required.");
+      if (String(args?.op ?? "").trim().toLowerCase() !== "open_chat" && context?.__confirmed !== true) {
+        throw new Error("Explicit approval is required.");
+      }
       const actorMeta = resolveFleetToolActor(context);
       const outcome = await supervisor.actCard(args.cardId, {
         op: args.op,

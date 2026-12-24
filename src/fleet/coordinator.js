@@ -296,7 +296,7 @@ async function fetchPaseoHostInventory(config, { includeArchived = false, factor
   if (!config?.paseo?.enabled) return { hosts: [], threads: [], emptyWorkspaces: [] };
   const inventoryConfig = {
     ...config,
-    paseo: { ...config.paseo, timeoutMs: Math.min(config.paseo.timeoutMs ?? 30_000, 30_000) }
+    paseo: { ...config.paseo, timeoutMs: Math.max(config.paseo?.timeoutMs ?? 30_000, 30_000) }
   };
   const selfIsLocal = isLocalPaseoUrl(inventoryConfig.paseo?.url);
   const useProjectCache = !factory;
@@ -328,7 +328,7 @@ async function fetchPaseoHostInventory(config, { includeArchived = false, factor
           const map = new Map();
           if (typeof api?.workspaces?.list !== "function") return map;
           try {
-            const wsRes = await raceTimeout(api.workspaces.list({ page: { limit: 200 } }), 8_000);
+            const wsRes = await raceTimeout(api.workspaces.list({ page: { limit: 200 } }), 20_000);
             for (const ws of wsRes?.entries ?? []) {
               if (!ws?.id) continue;
               const labels = Array.isArray(ws.labels)
@@ -428,7 +428,7 @@ async function fetchPaseoHostInventory(config, { includeArchived = false, factor
   }, factory);
 }
 
-export async function listWorkspaces(supervisor, { query = "", includeArchived = false, limit = 30, maxSessionsPerWorkspace = null, preferCache = false, live = null, liveTimeoutMs = 8000, factory } = {}) {
+export async function listWorkspaces(supervisor, { query = "", includeArchived = false, limit = 30, maxSessionsPerWorkspace = null, preferCache = false, live = null, liveTimeoutMs = 25_000, factory } = {}) {
   const maxWorkspaces = Math.min(60, Math.max(1, Number(limit) || 30));
   const byKey = new Map();
   const hostLabels = new Map();
