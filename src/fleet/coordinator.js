@@ -26,7 +26,7 @@ import { chooseRoute } from "./policy.js";
 import { readThreadConversation } from "./conversation.js";
 import { normalizePaseoImages, parseModelVersionScore, readHostModelUsageCounts, resolveDefaultPaseoModeId, selectBestPaseoModel, titlesMatchForFailover } from "./paseo-delivery.js";
 import { enforceCreatedPaseoSessionSettings } from "./paseo-settings.js";
-import { ownerStandingRules } from "../owner-guidance.js";
+import { appendStandingRulesToPrompt, ownerStandingRules } from "../owner-guidance.js";
 import { collectArchiveThreads } from "./search.js";
 import { hostApi, isLocalPaseoUrl, paseoThread, withPaseo } from "./sources/paseo.js";
 import { listCodingFleetThreads } from "./sources/coding.js";
@@ -3121,7 +3121,10 @@ export async function startNativeCodingSession(supervisor, {
   const effectiveProvider = provider ?? forkCtx?.inheritedProvider ?? null;
   const effectiveModel = model ?? forkCtx?.inheritedModel ?? null;
   const effectiveEffort = effort ?? forkCtx?.inheritedEffort ?? null;
-  const initialPrompt = forkCtx?.header ? `${forkCtx.header}\n${cleanPrompt}` : cleanPrompt;
+  const initialPrompt = appendStandingRulesToPrompt(
+    forkCtx?.header ? `${forkCtx.header}\n${cleanPrompt}` : cleanPrompt,
+    supervisor?.runtime?.memory ?? null
+  );
   const callerExplicitCwd = typeof cwd === "string" && cwd.trim() ? (cwd.trim().replace(/\/+$/, "") || "/") : null;
   const ownerPreferences = supervisor?.store?.preferences?.() ?? supervisor?.getState?.()?.preferences ?? null;
   const explicitHostNodeId = typeof hostNodeId === "string" && hostNodeId.trim()
@@ -3734,7 +3737,10 @@ async function startPaseoSessionDirect(supervisor, {
   const effectiveProvider = provider ?? forkCtx?.inheritedProvider ?? null;
   const effectiveModel = model ?? forkCtx?.inheritedModel ?? null;
   const effectiveEffort = effort ?? forkCtx?.inheritedEffort ?? null;
-  const initialPrompt = forkCtx?.header ? `${forkCtx.header}\n${cleanPrompt}` : cleanPrompt;
+  const initialPrompt = appendStandingRulesToPrompt(
+    forkCtx?.header ? `${forkCtx.header}\n${cleanPrompt}` : cleanPrompt,
+    supervisor?.runtime?.memory ?? null
+  );
   const callerExplicitServerId = typeof serverId === "string" && serverId.trim() ? serverId.trim() : null;
   const callerExplicitCwd = typeof cwd === "string" && cwd.trim() ? cwd.trim().replace(/\/+$/, "") : null;
   let explicitServerId = callerExplicitServerId;

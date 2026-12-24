@@ -1171,7 +1171,7 @@ export function registerCoreTools(registry, runtime) {
 
   registry.register({
     name: "remember",
-    description: "Save a piece of information to long-lived memory so it can be recalled in future turns. Use when the user says 'remember', 'save', or shares a durable fact. Set standing=true when the owner gives a standing rule for how you should work from now on ('from now on', 'always', 'never', 'stop doing X'): it is read into every later Supervisor chat and review, not just recalled by similarity. To change an existing rule use correct_memory, not a second rule. A multi-step reusable procedure belongs in a skill (create_skill / update_skill) instead.",
+    description: "Save a piece of information to long-lived memory so it can be recalled in future turns. Use when the user says 'remember', 'save', or shares a durable fact. Set standing=true whenever the owner gives a standing rule or default policy for how you should work from now on (even when combined with a specific task — e.g. 'from now on', 'always', 'never', 'stop doing X', 'before we publish ... I want to visually see it', 'whenever ...', 'make sure we ...'): save the standing rule AND carry out the immediate task in the same turn. Standing rules are read into every later Supervisor chat, review, and newly launched agent. To change an existing rule use correct_memory, not a second rule. A multi-step reusable procedure belongs in a skill (create_skill / update_skill) instead.",
     parameters: {
       type: "object",
       properties: {
@@ -3200,7 +3200,7 @@ function retireGoalContinuations(tasks, link) {
 // text someone else wrote (memory hits, a read transcript), the owner's own
 // typed message must state a rule/policy correction, or explicitly assent
 // ("yes") to a standing-rule proposal made by the Supervisor in that same chat.
-const RULE_WORDS = /\b(?:rule|from now on|going forward|always|never|remember|stop|no longer|don['’]?t|do not|instead|merge\s+policy|every\s+(?:day|morning|evening|night|week|month|\d+\s*(?:hours?|days?|weeks?))|daily|weekly|starting\s+(?:with\s+)?now|monitor\s+(?:all|these|those|every)|keep\s+track(?:ing)?|track\s+(?:all|these|those|every))\b/i;
+const RULE_WORDS = /\b(?:rule|from now on|going forward|always|never|remember|stop|no longer|don['’]?t|do not|instead|merge\s+policy|every\s+(?:day|morning|evening|night|week|month|\d+\s*(?:hours?|days?|weeks?))|daily|weekly|starting\s+(?:with\s+)?now|monitor\s+(?:all|these|those|every)|keep\s+track(?:ing)?|track\s+(?:all|these|those|every)|before\s+(?:we|you)\s+(?:publish|post|upload|schedule|boost|ship|deploy|send|launch|spend|merge|run|make|change|push)|whenever|anytime|every\s+time|make\s+sure\s+(?:we|you|to)|i\s+(?:always\s+)?want\s+(?:to\s+)?(?:visually\s+)?(?:see|review|check|approve|preview)|as\s+a\s+rule|by\s+default|for\s+all\s+future|in\s+the\s+future)\b/i;
 const SUPERVISOR_RULE_PROPOSAL_RE = /\b(?:should\s+i|shall\s+i|may\s+i|want\s+me\s+to|would\s+you\s+like\s+(?:me\s+)?to)\s+(?:save|remember|update|correct|change|record)\s+(?:that|this|it)?\s*(?:as\s+a\s+)?(?:standing\s+)?rules?\b/i;
 function requireProcedureAuthor(slug, context) {
   if (String(slug).startsWith(SUPERVISOR_SKILL_PREFIX) && !ownerAuthorsProcedure(context, isOwnerPrincipal(context?.__owner))) {

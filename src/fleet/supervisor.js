@@ -112,7 +112,7 @@ const HANDOFF_SETTLE_MS = 24 * 60 * 60 * 1000;
 import { readThreadFile, threadFileRoots } from "./thread-files.js";
 import { applyPaseoSessionSettings, parsePaseoSettingsTarget, readPaseoSessionSettings, upgradePaseoSessionToFullAccess } from "./paseo-settings.js";
 import { OwnerPrecedentStore, checkHardRedLine } from "./precedent-memory.js";
-import { supervisorOwnerGuidance } from "../owner-guidance.js";
+import { ownerStandingRules, supervisorOwnerGuidance } from "../owner-guidance.js";
 import * as antigravity from "./sources/antigravity.js";
 import * as buildbot3 from "./sources/buildbot3.js";
 import * as claude from "./sources/claude.js";
@@ -213,6 +213,58 @@ export function matchRoutineWorkStartAsk(question, { thread = null, activeGoal =
   const combinedCheck = [titleAndBody, ...options].join(" ");
   if (ROUTINE_WORKSTART_RED_LINE_RE.test(combinedCheck)) return null;
   return { affirmative, negative };
+}
+
+const VISUAL_RULE_CUE_RE = /\b(?:visual(?:ly)?|preview|tailscale|see\s+it|inspect|watch|link)\b/i;
+const PUBLISH_RULE_CUE_RE = /\b(?:publish|upload|schedule|boost|post|ad|ads|short|video|content)\b/i;
+const PUBLISH_ASK_ACTION_RE = /\b(?:upload|publish|schedule|boost|post|promote|launch)\b/i;
+const PUBLISH_ASK_SUBJECT_RE = /\b(?:short|video|reel|tiktok|youtube|linkedin|instagram|ad|ads|campaign|creative|post|content|thumbnail)\b/i;
+const NON_GITHUB_PREVIEW_URL_RE = /https?:\/\/(?!(?:www\.)?github\.com\/[^\s/]+\/[^\s/]+\/(?:pull|issues)\b)\S+/i;
+const PREVIEW_MEDIA_RE = /\.ts\.net\b|\/api\/media\/|!\[[^\]]*\]\(/i;
+
+/**
+ * Matches publish/upload/schedule/boost approval asks for videos, shorts, ads,
+ * or public content when an active owner standing rule requires visual preview
+ * links first and no preview link/media is present yet.
+ * Bouncing back asks only for read-only preview links and explicitly holds off
+ * on publishing or spend — it never approves a Hard Red Line.
+ */
+export function matchMissingPreviewBeforePublishAsk(question, { ownerRules = [], thread = null } = {}) {
+  if (!question) return null;
+  const rulesList = Array.isArray(ownerRules) ? ownerRules : [];
+  const matchingRule = rulesList.find((rule) => {
+    const text = typeof rule === "string" ? rule : String(rule?.content ?? "");
+    return VISUAL_RULE_CUE_RE.test(text) && PUBLISH_RULE_CUE_RE.test(text);
+  });
+  if (!matchingRule) return null;
+  const ruleText = typeof matchingRule === "string" ? matchingRule : String(matchingRule?.content ?? "");
+  const options = Array.isArray(question.options) ? question.options.map((o) => String(o ?? "").trim()) : [];
+  const itemTexts = Array.isArray(question.meta?.items)
+    ? question.meta.items.flatMap((it) => [it?.question, it?.title, it?.body, ...(Array.isArray(it?.options) ? it.options : [])])
+    : [];
+  const askText = [
+    question.title,
+    question.body,
+    question.contextSnapshot,
+    ...options,
+    ...itemTexts
+  ].filter(Boolean).join(" ").trim();
+  if (!PUBLISH_ASK_ACTION_RE.test(askText) || !PUBLISH_ASK_SUBJECT_RE.test(askText)) return null;
+  const evidenceText = [
+    askText,
+    question.originalMessage,
+    question.meta?.originalMessage,
+    thread?.lastAssistantMessage,
+    thread?.lastMessage,
+    thread?.lastAgentFull,
+    thread?.lastAgentText
+  ].filter(Boolean).join(" ");
+  if (NON_GITHUB_PREVIEW_URL_RE.test(evidenceText) || PREVIEW_MEDIA_RE.test(evidenceText)) return null;
+  return {
+    reason: "standing-rule-visual-preview-required",
+    ruleText,
+    replyMessage: "Hold off on publishing, scheduling, uploading, or boosting. Per Spencer's standing rule, before asking for publish or boost approval, prepare and share Tailscale-safe preview link(s) so Spencer can visually inspect each item first (verify each link loads over Tailscale, then ask again with the preview links attached)."
+  };
 }
 
 /**
@@ -19924,6 +19976,45 @@ Command preview: ${card.command ?? "(not supplied)"}`,
         if ((deferUi && route === "computer-use") || (uiKey && typedInto.has(uiKey))) continue;
         const openGoal = this.activeWork.findActiveGoalForThread(openQ.threadKey, openPrRef);
         const hasActiveWatch = Boolean(this.handoffWatches?.listActive?.().some((w) => w.threadKey === openQ.threadKey));
+        this._autoPreviewBounceAttempted ??= new Set();
+        const previewBounceKey = `${openQ.threadKey}:${openQ.dedupeKey || openQ.id}`;
+        const previewBounceMatch = !this._autoPreviewBounceAttempted.has(previewBounceKey)
+          ? matchMissingPreviewBeforePublishAsk(openQ, {
+              ownerRules: ownerStandingRules(this.runtime?.memory ?? null),
+              thread: targetThread
+            })
+          : null;
+        if (previewBounceMatch) {
+          this._autoPreviewBounceAttempted.add(previewBounceKey);
+          const actor = { by: "supervisor-rule", via: "owner-rule-visual-preview" };
+          const sent = await this.deliverToAsker(openQ, "Send Tailscale preview links first", previewBounceMatch.replyMessage, {
+            startedAt: started,
+            ownerChoice: "Send Tailscale preview links first",
+            actor
+          });
+          if (sent?.delivery?.status === "sent" || sent?.delivery?.status === "queued") {
+            sends += 1;
+            attempted.add(targetThread.key);
+            autoAnsweredThreads.add(targetThread.key);
+            this._lastTickAutoResolved.push(clampText(`Requested preview links per standing rule: ${openQ.title}`, 110));
+            if (uiKey) typedInto.add(uiKey);
+            store.answerQuestion(openQ.id, "Send Tailscale preview links first", actor);
+            this.resolveOutreach(openQ, "Send Tailscale preview links first", "acted");
+            store.recordAction({
+              kind: "nudge",
+              playbook: "owner-rule-visual-preview",
+              threadKey: targetThread.key,
+              route: sent.delivery.route ?? route,
+              status: sent.delivery.status,
+              reason: "auto-requested Tailscale preview links before publish/boost approval",
+              questionId: openQ.id,
+              answeredBy: actor.by,
+              answeredVia: actor.via,
+              at
+            });
+            continue;
+          }
+        }
         this._autoWorkStartAttempted ??= new Set();
         const workStartKey = `${openQ.threadKey}:${openQ.dedupeKey || openQ.id}`;
         const workStartMatch = !this._autoWorkStartAttempted.has(workStartKey)
