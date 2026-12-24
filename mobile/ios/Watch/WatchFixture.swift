@@ -75,8 +75,11 @@ enum WatchFixture {
         let stale = items.action(answering: items.items[0], with: "Yes", origin: .watch)
         outbox.enqueue(stale)
         outbox.apply(stale.id, state: .notSent(reason: "answered", detail: "Those questions were already answered. Nothing was sent."))
+        var snapshot = SupervisorWatchSnapshot(generatedAt: Date().addingTimeInterval(-120), hubReachable: true, cards: [merge, ask, items], catchUp: catchUp)
+        snapshot.glance = SupervisorGlance(needsYou: 2, running: 4, waitingCi: 1, blocked: 0, total: 8,
+                                           topDecision: merge.headline, observedAt: Date().addingTimeInterval(-120))
         store.loadFixture(
-            snapshot: SupervisorWatchSnapshot(generatedAt: Date().addingTimeInterval(-120), hubReachable: true, cards: [merge, ask, items], catchUp: catchUp),
+            snapshot: snapshot,
             outbox: outbox,
             transcripts: ["rec-fixture": .ready("What does that unblock?")])
         // The Supervisor's answer to the queued Watch message (Talk screen).
