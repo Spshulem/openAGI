@@ -106,6 +106,7 @@ import { checkPaseoReceipt, failoverPaseoSessionProvider, paseoAgentState, paseo
 import { localModels } from "../supervisor-catalog.js";
 import { cliModelCatalog } from "../cli-model-catalog.js";
 const HANDOFF_SETTLE_MS = 24 * 60 * 60 * 1000;
+import { readThreadFile, threadFileRoots } from "./thread-files.js";
 import { applyPaseoSessionSettings, parsePaseoSettingsTarget, readPaseoSessionSettings, upgradePaseoSessionToFullAccess } from "./paseo-settings.js";
 import { OwnerPrecedentStore, checkHardRedLine } from "./precedent-memory.js";
 import { supervisorOwnerGuidance } from "../owner-guidance.js";
@@ -11851,6 +11852,14 @@ Command preview: ${card.command ?? "(not supplied)"}`,
 
   async listWorkspaces(options = {}) {
     return listWorkspaces(this, { ...options, factory: options.factory ?? this.deps.paseoFactory });
+  }
+
+  // One file an agent linked in this thread, read on this computer from the
+  // thread's own workspace (see thread-files.js for what is refused).
+  readThreadFile(threadKey, requestedPath) {
+    const codingStore = this.runtime?.codingStore ?? this.runtime?.getCodingStore?.() ?? null;
+    const roots = threadFileRoots({ codingStore, threadKey, home: this.deps?.homeDir ?? os.homedir() });
+    return readThreadFile({ roots, requestedPath, home: this.deps?.homeDir ?? os.homedir() });
   }
 
   async readChatTranscript(options = {}) {
