@@ -40,4 +40,6 @@ The log holds keys, titles, states and times. It does not hold message text.
 
 In Chromium: the 7, 30 and 90 day views, project and repository filters, picking a bar, Show more, the breakdown tabs, light and dark, and 390 px width.
 
-Not checked: a scan on a live daemon, and a main server reading from a separate fleet computer over a real network. Both are covered by tests only.
+A preview on BuildBot3 ran one real scan with an isolated data folder, observe mode and read-only commands: Claude and Codex sessions plus GitHub, with Paseo and other sources off. It logged sessions and PRs without errors and sent nothing. A second server process then read that report over HTTP, and the headline counts matched the records behind them at 7, 30 and 90 days.
+
+Not checked: the installed service, Paseo sessions in a live scan, and the paired-computer connection itself (the preview used plain HTTP in its place).
