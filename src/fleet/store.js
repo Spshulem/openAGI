@@ -25,6 +25,8 @@ import { normalizeStallReviewFailures, normalizeStallReviewRuns, normalizeStallR
 // An agent's own question does not come back when that quiet time is over:
 // it stays closed until its session changes (changedSince).
 const QUESTION_TTL_MS = 24 * 60 * 60 * 1000;
+export const OWNER_DECISION_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+const OWNER_DECISION_KINDS = new Set(["agent-ask", "agent-card", "owner-step", "prompt", "ready"]);
 const COMPLETED_NOTICE_TTL_MS = 2 * 60 * 60 * 1000;
 // A ready/mergeAsk PR card closed for a specific (prRef, askedHead) stays
 // suppressed for 30 days unless a strictly newer head commit lands.
@@ -61,6 +63,9 @@ function questionTtlMs(question) {
   if (question?.kind === "work-blocker") return Infinity;
   if (question?.kind === "completed" && question?.pinned !== true) {
     return COMPLETED_NOTICE_TTL_MS;
+  }
+  if (OWNER_DECISION_KINDS.has(question?.kind)) {
+    return OWNER_DECISION_TTL_MS;
   }
   return QUESTION_TTL_MS;
 }

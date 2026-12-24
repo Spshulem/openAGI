@@ -1616,7 +1616,7 @@ export class RemoteFleetSupervisor {
     const fetchFresh = () => {
       const existing = this._requestsInFlight.get(cacheKey);
       if (existing) return existing;
-      const promise = this.request('GET', '/fleet/api/requests', { ...input, fast: true }, { timeoutMs: 10_000 })
+      const promise = this.request('GET', '/fleet/api/requests', { ...input, fast: true }, { timeoutMs: 25_000 })
         .then((body) => {
           this._requestsCache.set(cacheKey, { at: Date.now(), body });
           while (this._requestsCache.size > 12) {
@@ -1641,7 +1641,7 @@ export class RemoteFleetSupervisor {
       this._requestsInFlight.set(cacheKey, promise);
       return promise;
     };
-    if (cached && age < 15_000) return cached.body;
+    if (cached && age < 30_000) return cached.body;
     if (cached && age < 5 * 60_000) {
       fetchFresh().catch(() => {});
       return cached.body;
@@ -1650,7 +1650,7 @@ export class RemoteFleetSupervisor {
   }
   async getRequests(input = {}) {
     if (input?.fast === false) {
-      return this.request('GET', '/fleet/api/requests', input, { timeoutMs: 15_000 });
+      return this.request('GET', '/fleet/api/requests', input, { timeoutMs: 30_000 });
     }
     return this.getRequestsFast(input);
   }
