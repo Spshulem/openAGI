@@ -42,7 +42,7 @@ export function defaultPriorityModels() {
 
 // Only migrate saved defaults. A model on a specific session is a pin.
 export function migrateClaudeDefault(model) {
-  return /^(?:anthropic\/|claude\/)?(?:claude[- ]?)?opus[- ]?5[.-]5$/i.test(model)
+  return /^(?:anthropic\/|claude\/)?(?:claude[- ]?)?opus[- ]?5(?:[.-]5)?$/i.test(model)
     ? "claude-opus-5-6"
     : model;
 }

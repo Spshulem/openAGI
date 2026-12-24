@@ -19,6 +19,7 @@ const preferences = defaultPreferences({});
 test("installation and load balancer prefer Opus 5.6 and preserve 5.5", () => {
   assert.equal(DEFAULT_ANTHROPIC_MODEL, opus);
   assert.equal(normalizePreferences({ defaultModels: { claude: "Opus 5.5" } }).defaultModels.claude, opus);
+  assert.equal(normalizePreferences({ defaultModels: { claude: "claude-opus-5" } }).defaultModels.claude, opus);
   assert.equal(normalizePreferences({ providerPriority: ["claude/" + old] }).defaultModels.claude, opus);
   const catalog = cliModelCatalog("claude-cli", { env: {} });
   assert.equal(catalog.defaultModel, opus);
