@@ -133,7 +133,7 @@ function repoIndex(names) {
   };
 }
 
-function build({ log = null, sessionRows = [], usage = null, evidence = {}, days = 7, project = "", repo = "", now = Date.now() }) {
+function build({ log = null, sessionRows = [], usage = null, evidence = {}, running: runningKeys = [], days = 7, project = "", repo = "", now = Date.now() }) {
   const window = analyticsWindow(days, now);
   const inside = (at) => at !== null && at >= window.since && at <= now;
   const rows = (type) => log?.list(type) ?? [];
@@ -160,6 +160,7 @@ function build({ log = null, sessionRows = [], usage = null, evidence = {}, days
 
   const running = new Set();
   for (const row of evidence.snapshot?.threads ?? []) if (row?.agentStatus === "running") running.add(byKey.get(row.key)?.key ?? row.key);
+  for (const key of runningKeys) running.add(byKey.get(key)?.key ?? key);
 
   for (const session of sessions) Object.assign(session, place({ key: session.key }));
   const localTokens = [];
@@ -201,6 +202,13 @@ function build({ log = null, sessionRows = [], usage = null, evidence = {}, days
   // Every PR the Supervisor saw counts, whoever opened it. `linked` says a
   // session, card or goal here names it, so the rest are never credited.
   const ours = new Set([...linked.keys(), ...rows("card").map((row) => row.prRef), ...rows("goal").map((row) => row.prRef)]);
+  // The project the goals and cards about a PR name, when they agree.
+  const named = new Map();
+  for (const row of [...rows("goal"), ...rows("card")]) if (row.prRef && row.project) {
+    if (!named.has(row.prRef)) named.set(row.prRef, new Map());
+    named.get(row.prRef).set(row.project.toLowerCase(), row.project);
+  }
+  const projectOf = (ref) => (named.get(ref)?.size === 1 ? [...named.get(ref).values()][0] : null);
   lists.prs = [];
   for (const row of prRows.values()) {
     const work = (linked.get(row.id) ?? []);
@@ -217,7 +225,7 @@ function build({ log = null, sessionRows = [], usage = null, evidence = {}, days
     const openNow = row.state === "OPEN" && read !== null && now - read <= READ_WITHIN_MS;
     if (!openNow && ![opened, merged, closed, activity].some(inside)) continue;
     const session = (own.length ? own : work).toSorted((a, b) => b.last - a.last)[0] ?? null;
-    const where = place({ key: session?.key, ref: row.id });
+    const where = place({ key: session?.key, ref: row.id, project: session?.project ? null : projectOf(row.id) });
     if (!wanted(where)) continue;
     let outcome = { MERGED: "merged", CLOSED: "closed" }[row.state] ?? (row.state === "OPEN" ? "open" : "unknown");
     if (outcome === "open") {

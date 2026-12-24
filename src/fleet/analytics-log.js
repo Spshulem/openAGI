@@ -179,7 +179,7 @@ export class AnalyticsLog {
       project: word(question.project),
       status: word(question.status, 20),
       askedAt: iso(question.createdAt),
-      closedAt: open ? null : (iso(question.answeredAt) ?? iso(question.updatedAt)),
+      closedAt: open ? null : (iso(question.answeredAt) ?? iso(question.expiredAt) ?? iso(question.updatedAt)),
       by: open ? null : word(question.answeredBy, 40),
       deferredAt: [...deferred].slice(-20)
     });

@@ -148,6 +148,43 @@ test("a Claude reply that straddles the first pass counts only what it adds, eve
   assert.deepEqual([only.input, only.output, only.cacheRead], [0, 3, 0]);
 });
 
+test("a Codex total far behind the starting point is still the baseline", async (t) => {
+  const dir = tempDir(t);
+  const file = path.join(dir, ".codex/sessions/rollout-x.jsonl");
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  const noise = JSON.stringify({ type: "response_item", payload: { output: "x".repeat(700_000) } }) + "\n";
+  fs.writeFileSync(file, codexLine(100, 5, 100) + noise.repeat(4));
+  const meter = new TranscriptUsageMeter({ dir, claudeHome: path.join(dir, ".claude"), codexHome: path.join(dir, ".codex") });
+  await meter.collect();
+  fs.appendFileSync(file, codexLine(100, 5, 100));
+  await meter.collect();
+  assert.deepEqual(meter.report().rows, [], "a repeated total adds nothing");
+  fs.appendFileSync(file, codexLine(130, 7, 30));
+  await meter.collect();
+  assert.deepEqual(meter.report().rows.map((entry) => [entry.input, entry.output]), [[30, 2]]);
+});
+
+test("a restored expired card keeps the day it expired, and running covers sessions outside this scan's turn", (t) => {
+  const { input, summary } = report(t, {
+    sessionRows: [row("claude:a"), row("claude:b")],
+    state: { questions: [question("old", { status: "expired", createdAt: ago(20), expiredAt: ago(15), updatedAt: ago(0) })] }
+  });
+  assert.equal(summary.cards.expired, 0);
+  const evidence = { snapshot: { threads: [{ key: "claude:a", agentStatus: "running" }] } };
+  assert.equal(summarizeAnalytics({ ...input, evidence, running: ["claude:a", "claude:b"] }).sessions.running, 2);
+});
+
+test("a PR without a session takes the project its goals and cards agree on", (t) => {
+  const open = { state: "OPEN", createdAt: ago(1), updatedAt: ago(1), readAt: ago(0) };
+  const item = (id, pr, project) => ({ id, goal: id, state: "active", project, prRef: "acme/app#" + pr, createdAt: ago(1) });
+  const { input } = report(t, {
+    state: { lastPrReads: { "acme/app#1": open, "acme/app#2": open } },
+    items: [item("w1", 1, "Launch"), item("w2", 2, "Launch"), item("w3", 2, "Billing")]
+  });
+  const refs = (project) => analyticsItems({ ...input, project }, { type: "prs" }).items.map((pr) => pr.ref);
+  assert.deepEqual(refs("launch"), ["acme/app#1"], "two projects disagree about the second");
+});
+
 test("each number opens exactly the records behind it", (t) => {
   const day = (days) => ago(days).slice(0, 10);
   const spend = (days, session) => ({ day: day(days), session, model: "m", input: 1, output: 1, cacheRead: 0, cacheWrite: 0 });

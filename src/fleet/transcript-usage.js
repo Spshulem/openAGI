@@ -19,7 +19,6 @@ export const USAGE_FILE = "transcript-usage.json";
 export const USAGE_INTERVAL_MS = 10 * 60_000;
 const FIRST_PASS_DELAY_MS = 60_000;
 const CHUNK = 1024 * 1024;
-const TAIL = 256 * 1024;
 // Per file and pass; the rest waits for the next pass.
 const MAX_BYTES_PER_FILE = 64 * CHUNK;
 const FIELDS = ["input", "output", "cacheRead", "cacheWrite"];
@@ -136,26 +135,46 @@ export class TranscriptUsageMeter {
   }
 
   // Codex counts are running totals, and one Claude reply repeats its count
-  // on several lines: what was already used when counting began is in the
-  // lines just before. A line cut by the start is read whole from here on.
+  // on several lines: what was already used when counting began is on an
+  // earlier line, however much output follows it. A line cut by the start is
+  // read whole from here on.
   async _baseline(file, mark, tool) {
-    const from = Math.max(0, mark.at - TAIL);
     const handle = await fsp.open(file, "r");
+    const replies = [];
+    let total = null, model = null, cut = true, start = 0;
     try {
-      const buffer = Buffer.alloc(mark.at - from);
-      await handle.read(buffer, 0, buffer.length, from);
-      const whole = buffer.lastIndexOf(10) + 1;
-      if (whole > 0) mark.at = from + whole;
-      if (tool === "claude") mark.replies = [];
-      for (const line of buffer.subarray(0, whole).toString("utf8").split("\n")) {
-        let row;
-        try { row = JSON.parse(line); } catch { continue; }
-        if (tool === "claude") { if (row?.type === "assistant") this._reply(mark, row.message); continue; }
-        if (row?.type === "turn_context" && row.payload?.model) mark.model = String(row.payload.model).slice(0, 100);
-        const total = codexTotals(row?.payload?.info?.total_token_usage);
-        if (total) mark.total = total;
+      let position = mark.at;
+      let carry = Buffer.alloc(0);
+      while (position > 0 && !(tool === "codex" ? total : replies.length)) {
+        const chunk = Buffer.alloc(Math.min(position, CHUNK));
+        await handle.read(chunk, 0, chunk.length, position - chunk.length);
+        position -= chunk.length;
+        let block = Buffer.concat([chunk, carry]);
+        if (cut) {
+          const last = block.lastIndexOf(10);
+          if (last < 0) { carry = block; continue; }
+          cut = false;
+          start = position + last + 1;
+          block = block.subarray(0, last + 1);
+        }
+        // The first line may begin in the chunk before.
+        const head = position > 0 ? block.indexOf(10) + 1 : 0;
+        carry = block.subarray(0, head);
+        for (const line of block.subarray(head).toString("utf8").split("\n").reverse()) {
+          if (tool === "claude" ? !line.includes('"usage"') : !(line.includes('"token_count"') || line.includes('"turn_context"'))) continue;
+          let row;
+          try { row = JSON.parse(line); } catch { continue; }
+          if (tool === "claude") { if (row?.type === "assistant" && row.message?.usage) replies.unshift(row.message); continue; }
+          if (row?.type === "turn_context" && row.payload?.model) model ??= String(row.payload.model).slice(0, 100);
+          total ??= codexTotals(row?.payload?.info?.total_token_usage);
+        }
       }
     } finally { await handle.close(); }
+    mark.at = start;
+    if (tool === "claude") { mark.replies = []; for (const message of replies) this._reply(mark, message); return; }
+    // None anywhere before: nothing had been used yet.
+    mark.total = total ?? [0, 0, 0, 0];
+    if (model) mark.model = model;
   }
 
   // Whole lines only: a line still being written waits for the next pass.

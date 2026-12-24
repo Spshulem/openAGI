@@ -4769,6 +4769,8 @@ export class FleetSupervisor {
     }
     const input = {
       log: this.analyticsLog, usage: this.transcriptUsage.report(), evidence: this.activityEvidence(now), sessionRows,
+      // A large fleet is inspected in turns; the snapshot holds one turn's rows.
+      running: [...this.allDiscoveredThreads.values()].filter((thread) => thread.agentStatus === "running").map((thread) => thread.key),
       days, project, repo, now
     };
     return items ? analyticsItems(input, items) : summarizeAnalytics(input);
