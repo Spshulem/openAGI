@@ -180,8 +180,8 @@ export function cleanDecisionProse(text, { max = 600, dropRouting = true, keepLi
 
 function splitSentences(text) {
   return asText(text)
-    .split(/\n+|(?<=[.!?])\s+(?=[A-Z#(])/)
-    .map((s) => s.trim())
+    .split(/\n+|(?<=[.!?])\s+(?=(?:[A-Z#(]|\d+[.)]\s+\S))/)
+    .map((s) => s.replace(/\s+\d+[.)]\s*$/, "").trim())
     .filter(Boolean);
 }
 
@@ -566,8 +566,16 @@ export function buildDecisionView({ ctx = null, options = [], recommendation = n
   for (const s of (Array.isArray(ctx?.sources) ? ctx.sources : [])) {
     pushEvidence(s?.url, s?.label);
   }
-  // Surface clickable preview/deploy/screenshot links from status & agent text
-  // into Evidence (since raw markdown links are stripped from Status prose).
+  // Surface clickable preview/deploy/Tailscale/screenshot links from status &
+  // agent text into Evidence (since raw markdown links are stripped from Status prose).
+  const tailscaleEvidenceLabel = (rawUrl) => {
+    const clean = String(rawUrl ?? "").split(/[?#]/)[0];
+    const base = clean.split("/").filter(Boolean).pop() ?? "";
+    if (VIDEO_URL_EXT_RE.test(rawUrl)) return base ? `Watch ${base} (Tailscale)` : "Watch video (Tailscale)";
+    if (AUDIO_URL_EXT_RE.test(rawUrl)) return base ? `Listen to ${base} (Tailscale)` : "Listen to audio (Tailscale)";
+    if (IMAGE_URL_EXT_RE.test(rawUrl)) return base ? `View ${base} (Tailscale)` : "View image (Tailscale)";
+    return "Tailscale preview";
+  };
   for (const raw of [...agentTexts, ctx?.verified, ctx?.changed, ctx?.status]) {
     const str = asText(raw);
     if (!str) continue;
@@ -576,6 +584,9 @@ export function buildDecisionView({ ctx = null, options = [], recommendation = n
     }
     for (const m of str.matchAll(/https:\/\/[a-z0-9-]+\.(?:vercel\.app|buildbetter\.app|buildbetter\.internal)(?:\/[^\s)>"'`]*)?/gi)) {
       pushEvidence(m[0], /vercel\.app/i.test(m[0]) ? "Vercel preview" : "Live preview");
+    }
+    for (const m of str.matchAll(/https?:\/\/(?:[a-z0-9.-]+\.ts\.net|100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.\d{1,3}\.\d{1,3})(?::\d+)?(?:\/[^\s)>"'`]*)?/gi)) {
+      pushEvidence(m[0], tailscaleEvidenceLabel(m[0]));
     }
   }
 
@@ -586,6 +597,7 @@ export function buildDecisionView({ ctx = null, options = [], recommendation = n
 
 const IMAGE_URL_EXT_RE = /\.(?:png|jpe?g|webp|gif)(?:[?#].*)?$/i;
 const VIDEO_URL_EXT_RE = /\.(?:mp4|mov|webm|m4v)(?:[?#].*)?$/i;
+const AUDIO_URL_EXT_RE = /\.(?:mp3|wav|m4a|ogg|aac)(?:[?#].*)?$/i;
 const HUB_MEDIA_PATH_RE = /^\/api\/media\/med_[a-f0-9]{16,32}$/i;
 const GITHUB_ATTACHMENT_URL_RE = /^https:\/\/(?:github\.com\/user-attachments\/assets\/|private-user-images\.githubusercontent\.com\/)/i;
 
@@ -593,7 +605,7 @@ function isSupportedDecisionMediaUrl(url) {
   if (!url) return false;
   if (HUB_MEDIA_PATH_RE.test(url)) return true;
   if (!/^https?:\/\//i.test(url)) return false;
-  return IMAGE_URL_EXT_RE.test(url) || VIDEO_URL_EXT_RE.test(url) || GITHUB_ATTACHMENT_URL_RE.test(url);
+  return IMAGE_URL_EXT_RE.test(url) || VIDEO_URL_EXT_RE.test(url) || AUDIO_URL_EXT_RE.test(url) || GITHUB_ATTACHMENT_URL_RE.test(url);
 }
 
 function classifyMediaKind(label, url) {
@@ -602,6 +614,7 @@ function classifyMediaKind(label, url) {
   if (/\bafter\b|after[-_]|[-_]after\./i.test(hay)) return "after";
   if (/\bdiff\b/i.test(hay)) return "diff";
   if (VIDEO_URL_EXT_RE.test(String(url ?? ""))) return "video";
+  if (AUDIO_URL_EXT_RE.test(String(url ?? ""))) return "audio";
   return "screenshot";
 }
 
