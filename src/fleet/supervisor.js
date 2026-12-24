@@ -12047,7 +12047,45 @@ Command preview: ${card.command ?? "(not supplied)"}`,
     };
   }
 
+  // A coding chat that mirrors a live Paseo agent is only a copy: the Paseo
+  // import sync rewrites its binding and model from the agent on every pass.
+  // Its settings must be read from and written to that agent, or a change
+  // lands on the copy and is reverted by the next sync.
+  _linkedPaseoSettingsTarget(threadKey) {
+    const rawKey = String(threadKey ?? "").trim();
+    if (!rawKey.startsWith("coding:")) return null;
+    const cid = rawKey.slice("coding:".length).trim();
+    const codingStore = this.runtime?.codingStore ?? this.runtime?.getCodingStore?.() ?? null;
+    const chat = cid && codingStore?.getChat ? codingStore.getChat(cid) : null;
+    const binding = chat?.executionBinding ?? {};
+    if (String(binding.runner ?? "").toLowerCase() !== "paseo") return null;
+    const meta = chat.metadata ?? {};
+    let serverId = typeof meta.paseoServerId === "string" ? meta.paseoServerId.trim() : "";
+    let agentId = typeof meta.paseoAgentId === "string" ? meta.paseoAgentId.trim() : "";
+    const ref = typeof binding.externalRef === "string" ? binding.externalRef.trim() : "";
+    const dot = ref.indexOf(".");
+    if ((!serverId || !agentId) && dot > 0 && dot < ref.length - 1) {
+      serverId = ref.slice(0, dot);
+      agentId = ref.slice(dot + 1);
+    }
+    if (!serverId || !agentId) return null;
+    // The importer labels a node's own Paseo daemon with that node's OpenAGI
+    // id, not a Paseo server id. On this computer that daemon is the local one.
+    const chatHost = String(binding.hostNodeId ?? chat.hostNodeId ?? "local");
+    const runner = this.runtime?.codingDirectRunner ?? this.runtime?.getCodingDirectRunner?.();
+    const localNode = typeof runner?.localHostNodeId === "function" ? runner.localHostNodeId() : runner?.localHostNodeId;
+    if (serverId === chatHost && (chatHost === "local" || (localNode && chatHost === String(localNode)))) serverId = "local";
+    return { serverId, agentId };
+  }
+
   async paseoSessionSettings(threadKey, options = {}) {
+    const linked = this._linkedPaseoSettingsTarget(threadKey);
+    if (linked) {
+      return readPaseoSessionSettings(this.config, {
+        ...linked,
+        factory: options.factory ?? this.deps.paseoFactory
+      });
+    }
     const codingResult = this._codingSessionSettings(threadKey);
     if (codingResult) {
       const settings = codingResult.settings;
@@ -12077,6 +12115,14 @@ Command preview: ${card.command ?? "(not supplied)"}`,
   }
 
   async updatePaseoSessionSettings(threadKey, body = {}, options = {}) {
+    const linked = this._linkedPaseoSettingsTarget(threadKey);
+    if (linked) {
+      return applyPaseoSessionSettings(this.config, {
+        ...linked,
+        body,
+        factory: options.factory ?? this.deps.paseoFactory
+      });
+    }
     const codingResult = this._updateCodingSessionSettings(threadKey, body);
     if (codingResult) return codingResult;
     const target = parsePaseoSettingsTarget(threadKey);

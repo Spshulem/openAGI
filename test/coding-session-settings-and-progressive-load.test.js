@@ -139,3 +139,68 @@ test("readThreadConversation walks past dense tool events to fill progressive pa
   assert.equal(page2.messages[0].text, "Message 1");
   assert.equal(page2.messages[3].text, "Message 4");
 });
+
+test("a coding chat mirroring a live Paseo agent changes that agent, not the copy the sync overwrites", async (t) => {
+  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "openagi-linked-paseo-settings-"));
+  t.after(() => fs.rmSync(dataDir, { recursive: true, force: true }));
+  const codingStore = new CodingStore({ dataDir: path.join(dataDir, "coding") });
+  const proj = codingStore.upsertProject({ name: "openAGI", rootPath: "/home/dev/openAGI" });
+  const ws = codingStore.upsertWorkspace({ projectId: proj.projectId, path: "/home/dev/openAGI", hostNodeId: "node-1" });
+  // Shape written by the Paseo importer: no model in the binding, the agent's
+  // model on the chat, and the agent's ids in metadata.
+  const chat = codingStore.createChat({
+    projectId: proj.projectId,
+    workspaceId: ws.workspaceId,
+    hostNodeId: "node-1",
+    title: "Linked Paseo agent",
+    provider: "claude",
+    model: "claude-opus-5-5",
+    executionState: "linked_live",
+    // The importer labels this computer's Paseo daemon with its OpenAGI node id.
+    executionBinding: { mode: "linked_live", runner: "paseo", externalRef: "node-1.agent-1", hostNodeId: "node-1" },
+    metadata: { provider: "claude", modeId: "bypassPermissions", paseoServerId: "node-1", paseoAgentId: "agent-1" }
+  });
+
+  const agent = {
+    id: "agent-1", provider: "claude", cwd: "/home/dev/openAGI", model: "claude-opus-5-5",
+    thinkingOptionId: "medium", effectiveThinkingOptionId: "medium", status: "idle",
+    pendingPermissions: [], updatedAt: "2026-12-22T20:00:00Z", features: []
+  };
+  const calls = [];
+  const ref = {
+    current: () => agent,
+    refresh: async () => ({ agent }),
+    setModel: async (model) => { calls.push(["setModel", model]); agent.model = model; }
+  };
+  const paseoFactory = () => ({
+    hosts: { list: async () => ({ self: { serverId: "srv_local" }, hosts: [] }) },
+    providers: { snapshot: async () => ({ entries: [{ provider: "claude", status: "ready", models: [
+      { id: "claude-opus-5-5", label: "Claude Opus 5.5" }, { id: "claude-opus-5-6", label: "Claude Opus 5.6" }
+    ] }] }) },
+    agents: { ref: (id) => { calls.push(["ref", id]); return ref; } },
+    connect: async () => {}, close: async () => {}
+  });
+  const sup = new FleetSupervisor({
+    dataDir,
+    runtime: { codingStore, codingDirectRunner: { localHostNodeId: () => "node-1" } },
+    config: { paseo: { enabled: true, url: "ws://127.0.0.1:6767/ws" } },
+    deps: { paseoFactory }
+  });
+  const key = `coding:${chat.chatId}`;
+
+  const read = await sup.paseoSessionSettings(key);
+  assert.equal(read.ok, true, read.detail);
+  assert.equal(read.settings.current.model, "claude-opus-5-5");
+  assert.equal(read.settings.agentId, "agent-1");
+
+  const applied = await sup.updatePaseoSessionSettings(key, {
+    confirmed: true, targetFingerprint: read.settings.targetFingerprint, model: "claude-opus-5-6"
+  });
+  assert.equal(applied.ok, true, applied.detail);
+  assert.deepEqual(calls.filter(([name]) => name === "setModel"), [["setModel", "claude-opus-5-6"]]);
+  assert.ok(calls.some(([name, id]) => name === "ref" && id === "agent-1"));
+  assert.equal(applied.settings.current.model, "claude-opus-5-6");
+  // The import copy is left for the Paseo sync to refresh from the agent.
+  assert.equal(codingStore.getChat(chat.chatId).executionBinding.model, undefined);
+  assert.equal((await sup.paseoSessionSettings(key)).settings.current.model, "claude-opus-5-6");
+});
