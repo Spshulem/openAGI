@@ -185,6 +185,16 @@ test("a PR without a session takes the project its goals and cards agree on", (t
   assert.deepEqual(refs("launch"), ["acme/app#1"], "two projects disagree about the second");
 });
 
+test("the Supervisor's own answers are never the owner's, and a handoff counts when it was delivered", (t) => {
+  const { input, summary } = report(t, {
+    state: { questions: [question("q", { status: "answered", answeredBy: "supervisor-chat", answeredAt: ago(1) })] },
+    handoffs: [{ key: "h", threadKey: "claude:a", status: "delivered", createdAt: "2026-12-13T23:00:00.000Z", deliveredAt: "2026-12-14T01:00:00.000Z" }]
+  });
+  assert.deepEqual([summary.cards.answered, summary.cards.chat, summary.cards.auto], [0, 1, 0]);
+  assert.deepEqual([summary.handoffs.total, summary.handoffs.delivered], [0, 1]);
+  assert.equal(analyticsItems(input, { type: "handoffs", outcome: "delivered", by: "delivered" }).total, 1);
+});
+
 test("each number opens exactly the records behind it", (t) => {
   const day = (days) => ago(days).slice(0, 10);
   const spend = (days, session) => ({ day: day(days), session, model: "m", input: 1, output: 1, cacheRead: 0, cacheWrite: 0 });
@@ -245,7 +255,7 @@ test("windows are whole UTC days, and weeks for 90", () => {
 test("one chat listed by its host app and its CLI counts once, with the CLI's tokens", (t) => {
   const { summary } = report(t, {
     threads: [{ key: "paseo:srv.a", kind: "paseo", provider: "claude", model: "claude-test", meta: { serverId: "srv" } }],
-    sessionRows: [row("paseo:srv.a", { meta: { aliases: ["claude:x"], serverId: "srv" } }), row("claude:x"), row("codex:y", { provider: "codex-lb" })],
+    sessionRows: [row("paseo:srv.a", { meta: { aliases: ["claude:x"], serverId: "srv" } }), row("claude:x"), row("codex:y", { provider: "lb" })],
     usage: { startedAt: ago(9), lastPassAt: ago(0), rows: [{ day: ago(0).slice(0, 10), session: "claude:x", model: "claude-test", input: 1, output: 2, cacheRead: 3, cacheWrite: 4 }] }
   });
   assert.equal(summary.sessions.total, 2);
@@ -288,7 +298,7 @@ test("decision, nudge and goal counts match the rows behind them", (t) => {
     contracts: [{ threadKey: "claude:a", goal: "Ship it", goalDigest: "g", status: "verified_done", createdAt: ago(3), updatedAt: ago(1) },
       { threadKey: "claude:b", goal: "Wait", goalDigest: "h", status: "blocked_on_owner", createdAt: ago(3) }],
     items: [{ id: "w", goal: "Done?", state: "done", outcomeVerified: false, createdAt: ago(2) }],
-    handoffs: [{ key: "h", threadKey: "claude:a", status: "delivered", createdAt: ago(1) }]
+    handoffs: [{ key: "h", threadKey: "claude:a", status: "delivered", createdAt: ago(1), deliveredAt: ago(1) }]
   });
   const { cards, nudges, goals, handoffs } = summary;
   assert.deepEqual([cards.asked, cards.answered, cards.auto, cards.answeredUnknown, cards.deferred, cards.cleared, cards.open], [6, 1, 1, 1, 1, 1, 2]);

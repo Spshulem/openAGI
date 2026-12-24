@@ -292,9 +292,9 @@ export function mountAnalytics(root, fetchJson) {
     const card = (label, value, outcome) => [label, n(value), () => drill("cards", { outcome, by: outcome === "asked" ? "asked" : outcome === "open" || outcome === "deferred" ? "" : "closed", label, ...(outcome === "asked" ? { outcome: "" } : {}) })];
     return el("div", { class: "grid" },
       cards ? facts("Needs You cards", "Questions put to you, by how each one ended.", "cards", [
-        card("Asked", cards.asked, "asked"), card("Answered by you", cards.answered, "answered"), card("Answered by a standing rule", cards.auto, "auto"),
+        card("Asked", cards.asked, "asked"), card("Answered by you", cards.answered, "answered"), card("Answered by the Supervisor's chat", cards.chat, "chat"), card("Answered by a standing rule", cards.auto, "auto"),
         card("Deferred", cards.deferred, "deferred"), card("Dismissed", cards.dismissed, "dismissed"), card("Expired unanswered", cards.expired, "expired"),
-        card("Cleared by the Supervisor", cards.cleared, "cleared"), cards.answeredUnknown ? card("Answered, by whom not recorded", cards.answeredUnknown, "answered-unknown") : null, card("Still open", cards.open, "open")])
+        card("Cleared by the Supervisor", cards.cleared, "cleared"), cards.answeredUnknown ? card("Answered, not known by whom", cards.answeredUnknown, "answered-unknown") : null, card("Still open", cards.open, "open")])
         : facts("Needs You cards", null, "cards", []),
       facts("Action approvals", approvals ? "Tool calls that needed permission, from this server's receipts" + (approvals.oldestReceiptAt ? " (oldest: " + when(approvals.oldestReceiptAt) + ")." : ".") : "No approval receipts on this server.", null, approvals ? [
         ["Auto-approved", n(approvals.automatic)], ["Approved by you", n(approvals.manual)], ["Denied by you", n(approvals.denied)],
@@ -302,8 +302,8 @@ export function mountAnalytics(root, fetchJson) {
       nudges && handoffs ? facts("Nudges and handoffs", "Messages the Supervisor sent to agents, and work moved between them.", "nudges", [
         ["Nudges sent", n(nudges.sent), () => drill("nudges", { outcome: "sent", label: "Sent" })], ["Nudges queued", n(nudges.queued), () => drill("nudges", { outcome: "queued", label: "Queued" })],
         ["Nudges not delivered", n(nudges.blocked + nudges.failed), () => drill("nudges", { outcome: "undelivered", label: "Not delivered" })],
-        ["Your messages passed on", n(nudges.ownerMessages)], ["Handoffs", n(handoffs.total), () => drill("handoffs", { outcome: "handoff", label: "Handoffs" })],
-        ["Handoffs delivered", n(handoffs.delivered), () => drill("handoffs", { outcome: "delivered", label: "Delivered" })],
+        ["Your messages passed on", n(nudges.ownerMessages)], ["Handoffs", n(handoffs.total), () => drill("handoffs", { outcome: "handoff", by: "at", label: "Handoffs" })],
+        ["Handoffs delivered", n(handoffs.delivered), () => drill("handoffs", { outcome: "delivered", by: "delivered", label: "Delivered" })],
         ["Switched to another model or provider", n(handoffs.failovers), () => drill("handoffs", { outcome: "switched", label: "Switched" })]])
         : facts("Nudges and handoffs", null, "nudges", []),
       facts("Tokens and cost", cost && cost.filtered ? "OpenAGI's own calls are not split by project, so that line covers all projects." : "Coding-session tokens, and what OpenAGI's own model calls cost.", "tokens", [
@@ -346,7 +346,7 @@ export function mountAnalytics(root, fetchJson) {
   }
 
   const TYPES = [["sessions", "Sessions"], ["prs", "PRs"], ["cards", "Decisions"], ["nudges", "Nudges"], ["handoffs", "Handoffs"], ["goals", "Goals"]];
-  const LABEL = { merged: "Merged", closed: "Closed", open: "Open", stalled: "Stalled", "open-unknown": "Activity unknown", unknown: "State unknown", answered: "Answered", auto: "Answered by rule",
+  const LABEL = { merged: "Merged", closed: "Closed", open: "Open", stalled: "Stalled", "open-unknown": "Activity unknown", unknown: "State unknown", answered: "Answered", auto: "Answered by rule", chat: "Answered by the Supervisor",
     "answered-unknown": "Answered", deferred: "Deferred", dismissed: "Dismissed", expired: "Expired", cleared: "Cleared", verified: "Verified", unverified: "Done, not verified", waiting: "Waiting on you",
     blocked: "Blocked", dropped: "Replaced or dropped", active: "In progress", switched: "Switched", sent: "Sent", queued: "Queued", failed: "Failed", delivered: "Delivered" };
   const GOOD = ["merged", "verified", "answered", "sent", "delivered"], BAD = ["stalled", "blocked", "failed", "expired"], WAIT = ["waiting", "queued", "deferred"];

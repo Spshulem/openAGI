@@ -42,7 +42,7 @@ function addTokens(into, row) {
 // The tool a session ran in. Codex records which gateway served it ("openai",
 // a load balancer) as its provider; that is not a different agent.
 export function agentName(provider, kind) {
-  const raw = String(provider || kind || "").toLowerCase();
+  const raw = String(["codex", "claude", "antigravity"].includes(kind) ? kind : provider || kind || "").toLowerCase();
   if (/codex|^openai$/.test(raw)) return "Codex";
   if (/claude|anthropic/.test(raw)) return "Claude";
   if (raw === "antigravity") return "Antigravity";
@@ -247,7 +247,7 @@ function build({ log = null, sessionRows = [], usage = null, evidence = {}, runn
       asked: ms(row.askedAt), closed: ms(row.closedAt), deferred: deferred.length,
       at: ms(row.askedAt),
       outcome: row.status === "open" ? (deferred.length ? "deferred" : "open")
-        : row.status === "answered" ? (row.by === "owner" || row.by === "supervisor-chat" ? "answered" : row.by === "supervisor-rule" ? "auto" : "answered-unknown")
+        : row.status === "answered" ? ({ owner: "answered", "supervisor-chat": "chat", "supervisor-rule": "auto" }[row.by] ?? "answered-unknown")
         : row.status === "resolved" ? "cleared" : row.status };
   }).filter((row) => (inside(row.asked) || inside(row.closed) || row.deferred > 0) && wanted(row));
 
@@ -265,8 +265,8 @@ function build({ log = null, sessionRows = [], usage = null, evidence = {}, runn
     ...rows("failover").map((row) => ({ ...row, type: "failover", outcome: "switched" }))
   ].map((row) => ({
     id: row.id, type: row.type, threadKey: row.threadKey, title: byKey.get(row.threadKey)?.title ?? null, outcome: row.outcome,
-    from: row.from ?? null, to: row.to ?? null, at: ms(row.createdAt), ...place({ key: row.threadKey })
-  })).filter((row) => inside(row.at) && wanted(row));
+    from: row.from ?? null, to: row.to ?? null, at: ms(row.createdAt), delivered: row.outcome === "delivered" ? ms(row.deliveredAt) : null, ...place({ key: row.threadKey })
+  })).filter((row) => (inside(row.at) || inside(row.delivered)) && wanted(row));
 
   // A goal counts in the window when it was set, or changed status, in it, or
   // its session was active in it.
@@ -383,13 +383,13 @@ export function summarizeAnalytics(input) {
       createdBySupervisor: lists.sessions.filter((row) => row.createdBySupervisor).length,
       modelUnknown: lists.sessions.filter((row) => row.model === "Not recorded").length }),
     cards: has("cards", { asked: when(lists.cards, "asked").length, answered: closedIn.filter((row) => row.outcome === "answered").length,
-      auto: closedIn.filter((row) => row.outcome === "auto").length, answeredUnknown: closedIn.filter((row) => row.outcome === "answered-unknown").length,
+      chat: closedIn.filter((row) => row.outcome === "chat").length, auto: closedIn.filter((row) => row.outcome === "auto").length, answeredUnknown: closedIn.filter((row) => row.outcome === "answered-unknown").length,
       dismissed: closedIn.filter((row) => row.outcome === "dismissed").length, expired: closedIn.filter((row) => row.outcome === "expired").length,
       cleared: closedIn.filter((row) => row.outcome === "cleared").length, deferred: lists.cards.filter((row) => row.deferred > 0).length,
       open: lists.cards.filter((row) => row.outcome === "open" || row.outcome === "deferred").length }),
     nudges: has("nudges", { sent: 0, queued: 0, blocked: 0, failed: 0, ...countBy(nudges, "outcome"), ownerMessages: lists.nudges.filter((row) => row.owner && row.outcome === "sent").length }),
-    handoffs: has("handoffs", { total: lists.handoffs.filter((row) => row.type === "handoff").length,
-      delivered: lists.handoffs.filter((row) => row.outcome === "delivered").length, failovers: lists.handoffs.filter((row) => row.type === "failover").length }),
+    handoffs: has("handoffs", { total: when(lists.handoffs.filter((row) => row.type === "handoff"), "at").length,
+      delivered: when(lists.handoffs, "delivered").length, failovers: lists.handoffs.filter((row) => row.type === "failover").length }),
     goals: has("goals", { total: lists.goals.length, set: when(lists.goals, "created").length, active: goals.active ?? 0,
       verified: lists.goals.filter((row) => row.outcome === "verified" && inside(row.changed)).length,
       unverified: goals.unverified ?? 0, waiting: goals.waiting ?? 0, blocked: goals.blocked ?? 0, dropped: goals.dropped ?? 0 }),
@@ -421,7 +421,7 @@ function optionsFor(data) {
 
 // Which rows of a list a tile, bar or status names. The field a trend counts
 // by differs per chart, so a bar passes it (`by`).
-const BY = { sessions: ["at", "tokens"], prs: ["opened", "merged"], cards: ["asked", "closed"], nudges: ["at"], handoffs: ["at"], goals: ["changed", "created"] };
+const BY = { sessions: ["at", "tokens"], prs: ["opened", "merged"], cards: ["asked", "closed"], nudges: ["at"], handoffs: ["at", "delivered"], goals: ["changed", "created"] };
 
 export function analyticsItems(input, { type = "sessions", outcome = "", bucket = "", by = "", offset = 0, limit = ANALYTICS_PAGE } = {}) {
   const data = build(input);
@@ -442,7 +442,7 @@ export function analyticsItems(input, { type = "sessions", outcome = "", bucket 
   });
   return {
     type, total: rows.length, offset,
-    items: rows.slice(offset, offset + limit).map(({ last, days, opened, merged, asked, closed, created, changed, workspace, serverId, localHost, at, ...row }) => ({ ...row, at: iso(at) }))
+    items: rows.slice(offset, offset + limit).map(({ last, days, delivered, opened, merged, asked, closed, created, changed, workspace, serverId, localHost, at, ...row }) => ({ ...row, at: iso(at) }))
   };
 }
 
