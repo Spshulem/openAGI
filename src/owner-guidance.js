@@ -100,6 +100,35 @@ function rulesBlock(rules) {
   return renderedRules(rules).map((rule) => `- ${clip(rule.content, RULE_CHARS)}`);
 }
 
+const AGENT_STANDING_RULES_HEADER = "[Owner Standing Rules — follow these defaults; none authorizes merges, deploys, external sends, or spend without explicit approval]";
+
+export function formatStandingRulesForAgent(memory, { maxChars = 1_200 } = {}) {
+  let rules = [];
+  try {
+    rules = ownerStandingRules(memory);
+  } catch {
+    rules = [];
+  }
+  if (!rules.length) return "";
+  const lines = [AGENT_STANDING_RULES_HEADER];
+  let used = lines[0].length;
+  for (const rule of rules) {
+    const bullet = `- ${clip(rule.content, Math.min(RULE_CHARS, Math.max(80, maxChars - used - 3)))}`;
+    if (used + bullet.length + 1 > maxChars) break;
+    lines.push(bullet);
+    used += bullet.length + 1;
+  }
+  return lines.length > 1 ? lines.join("\n") : "";
+}
+
+export function appendStandingRulesToPrompt(prompt, memory, { maxChars = 1_200 } = {}) {
+  const base = String(prompt ?? "");
+  if (!base.trim() || base.includes("[Owner Standing Rules")) return base;
+  const block = formatStandingRulesForAgent(memory, { maxChars });
+  if (!block) return base;
+  return `${base}\n\n${block}`;
+}
+
 /// The text block for a Supervisor turn or review. "" when there is nothing.
 /// `includeIndex` lists every skill by name (chat turns can call read_skill;
 /// the background review cannot, so it gets only the procedures).
