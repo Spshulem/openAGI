@@ -392,7 +392,17 @@ const LOOK_ALIKE_LETTERS = new Map([
   // Armenian, and Latin letters of the phonetic alphabet.
   ..."\u0585o \u0578n \u057Du \u0570h \u0251a \u0261g \u0131i \u0192f".split(" ")
 ].map((pair) => [...pair]));
-const foldLookAlikes = (value) => [...String(value).normalize("NFKD").replace(/\p{M}/gu, "")].map((char) => LOOK_ALIKE_LETTERS.get(char) ?? char).join("");
+// Built at runtime: the embedded phone Node runtime is compiled without ICU
+// and rejects literal \p{...} regexes at parse time (crashing the iOS app).
+const COMBINING_MARKS_RE = (() => {
+  try { return new RegExp("\\p{M}", "gu"); }
+  catch { return /[\u0300-\u036f\u1ab0-\u1aff\u1dc0-\u1dff\u20d0-\u20ff\ufe20-\ufe2f]/g; }
+})();
+const foldLookAlikes = (value) => {
+  const text = String(value);
+  const normalized = typeof text.normalize === "function" ? text.normalize("NFKD") : text;
+  return [...normalized.replace(COMBINING_MARKS_RE, "")].map((char) => LOOK_ALIKE_LETTERS.get(char) ?? char).join("");
+};
 // A label's words with the digits and marks that read as its letters let
 // in: "0" for "o", and "1", "|" or "!" for "i" and "l".
 const loosely = (words) => words.replace(/[il]/g, "[il1|!]").replace(/o/g, "[o0]");

@@ -391,7 +391,13 @@ const givenBy = (action) => action?.answeredBy ?? action?.actor?.by ?? action?.b
 // A relayed answer the action log does not reach counts as the owner's own
 // specific words only when it is longer than this many words.
 const SPECIFIC_ANSWER_OVER_WORDS = 3;
-const wordsIn = (text) => (String(text ?? "").match(/[\p{L}\p{N}]+(?:['’-][\p{L}\p{N}]+)*/gu) ?? []).length;
+// Built at runtime: the embedded phone Node runtime is compiled without ICU
+// and rejects literal \p{...} regexes at parse time (crashing the iOS app).
+const WORD_TOKENS_RE = (() => {
+  try { return new RegExp("[\\p{L}\\p{N}]+(?:['’-][\\p{L}\\p{N}]+)*", "gu"); }
+  catch { return /[A-Za-z0-9\u0080-\uffff]+(?:['’-][A-Za-z0-9\u0080-\uffff]+)*/g; }
+})();
+const wordsIn = (text) => (String(text ?? "").match(WORD_TOKENS_RE) ?? []).length;
 
 // The logged send that put this message into the session: its journaled
 // hash is the hash of the message as delivered.
