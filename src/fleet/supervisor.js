@@ -2163,6 +2163,8 @@ export class FleetSupervisor {
     // every fleet tick can reconcile them without rereading unchanged logs.
     this._codingOwnerMessagesCache = new Map();
     this._fastRequestsCache = null;
+    this._hierarchyCache = new Map();
+    this._hierarchyInFlight = new Map();
     // Active Work inventory can take minutes across the imported fleet. Keep
     // it serialized, but do not make the live fleet scan wait for it: the
     // snapshot and its freshness are useful while the follow-through pass is
@@ -12487,7 +12489,40 @@ Command preview: ${card.command ?? "(not supplied)"}`,
   }
 
   async getHierarchy(options = {}) {
-    return buildFleetHierarchy(this, { ...options, factory: options.factory ?? this.deps.paseoFactory });
+    const force = options?.refresh === true || Boolean(options?.factory);
+    const key = JSON.stringify({
+      project: options?.project ?? null,
+      includeArchived: Boolean(options?.includeArchived),
+      limit: options?.limit ?? 40
+    });
+    const now = this.now();
+    if (!force) {
+      const cached = this._hierarchyCache.get(key);
+      if (cached && now - cached.at < 20_000) {
+        return cached.body;
+      }
+      const existing = this._hierarchyInFlight.get(key);
+      if (existing) return existing;
+    }
+    const promise = Promise.resolve().then(() =>
+      buildFleetHierarchy(this, { ...options, factory: options.factory ?? this.deps.paseoFactory })
+    ).then((body) => {
+      if (!force && body && typeof body === "object") {
+        this._hierarchyCache.set(key, { at: this.now(), body });
+        while (this._hierarchyCache.size > 12) {
+          const oldest = this._hierarchyCache.keys().next().value;
+          if (oldest === undefined) break;
+          this._hierarchyCache.delete(oldest);
+        }
+      }
+      return body;
+    }).finally(() => {
+      if (!force && this._hierarchyInFlight.get(key) === promise) {
+        this._hierarchyInFlight.delete(key);
+      }
+    });
+    if (!force) this._hierarchyInFlight.set(key, promise);
+    return promise;
   }
 
   ownerDecisionDeck(questions, snapshot, { onCardError } = {}) {
@@ -13055,6 +13090,8 @@ Command preview: ${card.command ?? "(not supplied)"}`,
   updateRequestStatus(id, { status, note = null, updatedBy = "owner" } = {}) {
     const override = this.requestsLedger.setStatus(id, { status, note, updatedBy, now: this.now() });
     this._fastRequestsCache = null;
+    this._hierarchyCache = new Map();
+    this._hierarchyInFlight = new Map();
     this.emitFleet("requests-updated");
     return { ok: true, id: override.id, override };
   }
@@ -13068,6 +13105,7 @@ Command preview: ${card.command ?? "(not supplied)"}`,
     if (typeof alias === "string" && alias.trim()) {
       this.store.setProjectAlias(alias, project.name);
     }
+    this._hierarchyCache?.clear();
     this.emitFleet("organization-updated");
     return { project, organization: this.store.organization() };
   }
@@ -13098,18 +13136,23 @@ Command preview: ${card.command ?? "(not supplied)"}`,
       }
       projects.push(project);
     }
+    this._hierarchyCache?.clear();
     this.emitFleet("organization-updated");
     return { projects, organization: this.store.organization() };
   }
 
   deleteProject(projectIdOrName) {
     const deleted = this.store.deleteProject(projectIdOrName);
-    if (deleted) this.emitFleet("organization-updated");
+    if (deleted) {
+      this._hierarchyCache?.clear();
+      this.emitFleet("organization-updated");
+    }
     return { deleted, organization: this.store.organization() };
   }
 
   organizeThread(threadKey, { project = null, theme = null } = {}) {
     const assignment = this.store.assignThread(threadKey, { project, theme });
+    this._hierarchyCache?.clear();
     this.emitFleet("organization-updated");
     return { assignment, organization: this.store.organization() };
   }
@@ -16911,6 +16954,7 @@ Command preview: ${card.command ?? "(not supplied)"}`,
       } catch { /* metering never breaks a scan */ }
     };
     store.recordSnapshot(snapshot);
+    this._hierarchyCache?.clear();
     try { this.recordAnalytics(); } catch { /* reporting never breaks a scan */ }
     // Capture current owner commitments even when nobody opens Requests.
     // Recovery reads the source receipts and never invokes a dispatch path.
