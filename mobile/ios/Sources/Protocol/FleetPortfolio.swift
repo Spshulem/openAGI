@@ -1362,6 +1362,38 @@ public struct FleetOwnerRequestTurn: Codable, Sendable, Equatable, Identifiable 
     }
 }
 
+public struct FleetOwnerRequestReceipt: Codable, Sendable, Equatable {
+    public struct Blocker: Codable, Sendable, Equatable {
+        public var who: String
+        public var what: String?
+
+        public init(who: String = "nobody", what: String? = nil) {
+            self.who = who
+            self.what = what
+        }
+    }
+
+    public var heardAt: String?
+    public var handedTo: String?
+    public var lastProof: String?
+    public var blocker: Blocker?
+    public var nextCheckAt: String?
+
+    public init(
+        heardAt: String? = nil,
+        handedTo: String? = nil,
+        lastProof: String? = nil,
+        blocker: Blocker? = nil,
+        nextCheckAt: String? = nil
+    ) {
+        self.heardAt = heardAt
+        self.handedTo = handedTo
+        self.lastProof = lastProof
+        self.blocker = blocker
+        self.nextCheckAt = nextCheckAt
+    }
+}
+
 public struct FleetOwnerRequest: Codable, Sendable, Equatable, Identifiable {
     public var id: String
     public var messageId: String?
@@ -1390,6 +1422,7 @@ public struct FleetOwnerRequest: Codable, Sendable, Equatable, Identifiable {
     public var mergedIds: [String]?
     public var closedBy: String?
     public var turns: [FleetOwnerRequestTurn]?
+    public var receipt: FleetOwnerRequestReceipt?
 
     public init(
         id: String,
@@ -1418,7 +1451,8 @@ public struct FleetOwnerRequest: Codable, Sendable, Equatable, Identifiable {
         threadRootId: String? = nil,
         mergedIds: [String]? = nil,
         closedBy: String? = nil,
-        turns: [FleetOwnerRequestTurn]? = nil
+        turns: [FleetOwnerRequestTurn]? = nil,
+        receipt: FleetOwnerRequestReceipt? = nil
     ) {
         self.id = id
         self.messageId = messageId
@@ -1447,13 +1481,14 @@ public struct FleetOwnerRequest: Codable, Sendable, Equatable, Identifiable {
         self.mergedIds = mergedIds
         self.closedBy = closedBy
         self.turns = turns
+        self.receipt = receipt
     }
 
     private enum CodingKeys: String, CodingKey {
         case id, messageId, requestId, summary, project, stage, status, statusReason
         case lastReply, threadKey, threadTitle, questionId, prRef, prUrl, handoffConfirmed
         case createdAt, updatedAt, suggestedActions, readyToVerify
-        case theme, turnCount, latestSummary, rootMessageId, threadRootId, mergedIds, closedBy, turns
+        case theme, turnCount, latestSummary, rootMessageId, threadRootId, mergedIds, closedBy, turns, receipt
     }
 
     private enum AliasKeys: String, CodingKey {
@@ -1562,6 +1597,7 @@ public struct FleetOwnerRequest: Codable, Sendable, Equatable, Identifiable {
         } else {
             turns = nil
         }
+        receipt = c.lenient(FleetOwnerRequestReceipt.self, .receipt)
     }
 
     public var effectiveThreadRootId: String? {
@@ -1586,10 +1622,18 @@ public struct FleetOwnerRequest: Codable, Sendable, Equatable, Identifiable {
         switch s {
         case "done", "100_done", "approved_done", "completed", "dismissed":
             return "done"
+        case "closed_without_proof":
+            return "closed_without_proof"
+        case "not_a_request":
+            return "not_a_request"
+        case "stalled", "stalled_idle":
+            return "stalled"
         case "moving_forward", "moving-forward", "running", "working", "in_progress", "in-progress", "waiting_ci", "waiting-ci":
             return "moving_forward"
-        default:
+        case "waiting_on_you", "waiting-on-you", "needs_you", "blocked":
             return "waiting_on_you"
+        default:
+            return "open"
         }
     }
 
@@ -1597,6 +1641,14 @@ public struct FleetOwnerRequest: Codable, Sendable, Equatable, Identifiable {
         if normalizedStage == "done" { return true }
         let st = status?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         return st == "done" || st == "completed" || st == "dismissed"
+    }
+
+    public var isClosedWithoutProof: Bool {
+        normalizedStage == "closed_without_proof"
+    }
+
+    public var isHiddenNoise: Bool {
+        normalizedStage == "not_a_request"
     }
 
     public var isDismissed: Bool {

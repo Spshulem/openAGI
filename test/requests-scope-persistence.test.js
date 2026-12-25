@@ -236,7 +236,7 @@ test("old closure heuristics cannot hide unresolved work after source rotation",
     { id: "owner-done", stage: "done", status: "done", closedBy: "owner_override", summary: "Verified by owner", updatedAt: at(-60_000) }
   ]);
   assert.deepEqual(new RequestsLedgerStore({ dataDir: dir }).reconcile({ now }).items.map(item => [item.id, item.stage]),
-    [["old-idle", "moving_forward"]]);
+    [["old-idle", "closed_without_proof"]]);
 });
 
 test("numbered independent asks are separate while dependent steps stay together", () => {

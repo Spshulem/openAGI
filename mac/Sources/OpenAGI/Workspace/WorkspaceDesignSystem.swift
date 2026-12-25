@@ -691,12 +691,18 @@ struct WorkspaceMarkdownBulletItem: Equatable, Hashable {
   let text: String
 }
 
+struct WorkspaceMarkdownNumberedItem: Equatable, Hashable {
+  let number: Int
+  let text: String
+}
+
 enum WorkspaceMarkdownBlock: Equatable, Hashable {
   case paragraph(String)
   case heading(level: Int, text: String)
   case bulletList([String])
   case nestedBulletList([WorkspaceMarkdownBulletItem])
   case numberedList([String])
+  case orderedList([WorkspaceMarkdownNumberedItem])
   case blockquote(String)
   case thematicBreak
   case table(headers: [String], rows: [[String]])
@@ -925,7 +931,7 @@ enum WorkspaceMarkdownParser {
     let lines = text.components(separatedBy: "\n")
     var paragraphLines: [String] = []
     var bulletItems: [WorkspaceMarkdownBulletItem] = []
-    var numberedItems: [String] = []
+    var numberedItems: [WorkspaceMarkdownNumberedItem] = []
     var pendingImages: [InlineVisualItem] = []
     var pendingListImages: [InlineVisualItem] = []
 
@@ -957,7 +963,12 @@ enum WorkspaceMarkdownParser {
         bulletItems.removeAll()
       }
       if !numberedItems.isEmpty {
-        blocks.append(.numberedList(numberedItems))
+        let isSequentialOneBased = numberedItems.enumerated().allSatisfy { idx, item in item.number == idx + 1 }
+        if isSequentialOneBased {
+          blocks.append(.numberedList(numberedItems.map(\.text)))
+        } else {
+          blocks.append(.orderedList(numberedItems))
+        }
         numberedItems.removeAll()
       }
       if !pendingListImages.isEmpty {
@@ -1060,18 +1071,18 @@ enum WorkspaceMarkdownParser {
         continue
       }
 
-      if let item = numberedItemText(line) {
+      if let item = numberedItem(line) {
         flushParagraph()
         flushImages()
         if !bulletItems.isEmpty { flushList() }
-        let extracted = extractInlineImages(from: item)
+        let extracted = extractInlineImages(from: item.text)
         if !extracted.images.isEmpty {
           if !extracted.cleanedText.isEmpty {
-            numberedItems.append(extracted.cleanedText)
+            numberedItems.append(WorkspaceMarkdownNumberedItem(number: item.number, text: extracted.cleanedText))
           }
           pendingListImages.append(contentsOf: extracted.images)
         } else {
-          numberedItems.append(item)
+          numberedItems.append(WorkspaceMarkdownNumberedItem(number: item.number, text: item.text))
         }
         index += 1
         continue
@@ -1079,7 +1090,10 @@ enum WorkspaceMarkdownParser {
 
       if line.isEmpty {
         flushParagraph()
-        flushList()
+        let keepOrderedList = !numberedItems.isEmpty && nextNonEmptyLineIsNumberedItem(lines, after: index)
+        if !keepOrderedList {
+          flushList()
+        }
         if !pendingImages.isEmpty && !nextNonEmptyLineIsImage(lines, after: index) {
           flushImages()
         }
@@ -1317,13 +1331,26 @@ enum WorkspaceMarkdownParser {
     return nil
   }
 
-  private static func numberedItemText(_ line: String) -> String? {
+  private static func nextNonEmptyLineIsNumberedItem(_ lines: [String], after index: Int) -> Bool {
+    var lookahead = index + 1
+    while lookahead < lines.count {
+      let trimmed = lines[lookahead].trimmingCharacters(in: .whitespaces)
+      if trimmed.isEmpty {
+        lookahead += 1
+        continue
+      }
+      return numberedItem(trimmed) != nil
+    }
+    return false
+  }
+
+  private static func numberedItem(_ line: String) -> (number: Int, text: String)? {
     guard let dot = line.firstIndex(of: ".") else { return nil }
     let prefix = line[line.startIndex..<dot]
-    guard !prefix.isEmpty, prefix.allSatisfy(\.isNumber) else { return nil }
+    guard !prefix.isEmpty, prefix.allSatisfy(\.isNumber), let number = Int(prefix) else { return nil }
     let afterDot = line.index(after: dot)
     guard afterDot < line.endIndex, line[afterDot] == " " else { return nil }
-    return String(line[line.index(after: afterDot)...])
+    return (number: number, text: String(line[line.index(after: afterDot)...]))
   }
 
   private static let inlineOptions = AttributedString.MarkdownParsingOptions(
@@ -1542,6 +1569,12 @@ struct WorkspaceMarkdownContent: View, Equatable {
       VStack(alignment: .leading, spacing: 6) {
         ForEach(Array(items.enumerated()), id: \.offset) { index, item in
           listRow(marker: "\(index + 1).", raw: item)
+        }
+      }
+    case let .orderedList(items):
+      VStack(alignment: .leading, spacing: 6) {
+        ForEach(Array(items.enumerated()), id: \.offset) { _, item in
+          listRow(marker: "\(item.number).", raw: item.text)
         }
       }
     case let .blockquote(raw):

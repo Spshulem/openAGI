@@ -243,10 +243,10 @@ test("Only in-scope evidence, an informational answer, or the owner closes a req
   assert.equal(byMsg("u_res_q").stage, "moving_forward", "resolved #needs-you question clears waiting_on_you");
   assert.equal(byMsg("u_res_q").questionId, null);
 
-  assert.equal(byMsg("u_stale").stage, "moving_forward");
+  assert.equal(byMsg("u_stale").stage, "stalled");
   assert.equal(byMsg("u_stale").closedBy, null);
 
-  assert.equal(byMsg("u_sup_old").stage, "moving_forward");
+  assert.equal(byMsg("u_sup_old").stage, "stalled");
   assert.equal(byMsg("u_sup_old").closedBy, null);
   assert.equal(byMsg("u_sup_new").stage, "done");
   assert.equal(byMsg("u_sup_new").closedBy, "auto_shipped");

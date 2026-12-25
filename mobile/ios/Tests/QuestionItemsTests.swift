@@ -362,4 +362,42 @@ final class QuestionItemsTests: XCTestCase {
         XCTAssertNil(model.draft(for: second), "a draft for a question now sent is cleared")
     }
 
+    func testNinePrItemsDecodeAndFormatMergeSelection() throws {
+        let entries: [[String: Any]] = (1201...1209).map { num in
+            if num == 1208 {
+                return ["ref": "acme/app#\(num)", "number": num, "status": "unavailable", "reason": "Details unavailable (not loaded yet)"]
+            }
+            return [
+                "ref": "acme/app#\(num)",
+                "number": num,
+                "repo": "acme/app",
+                "url": "https://github.com/acme/app/pull/\(num)",
+                "title": "Fix flow \(num)",
+                "userStory": "Users can finish flow \(num) cleanly.",
+                "storySource": "body",
+                "isDraft": num == 1205,
+                "ciState": num == 1205 ? "FAILURE" : "SUCCESS",
+                "status": "resolved"
+            ]
+        }
+        let obj: [String: Any] = [
+            "itemId": "q-prs",
+            "index": 2,
+            "question": "Merge these 9 fixes?",
+            "prs": entries
+        ]
+        let data = try JSONSerialization.data(withJSONObject: obj)
+        let item = try JSONDecoder().decode(SupervisorQuestionItem.self, from: data)
+        XCTAssertEqual(item.prs.count, 9)
+        XCTAssertFalse(item.prs[7].isResolved)
+        XCTAssertEqual(item.prs[4].isDraft, true)
+
+        let allResolved = Set(item.prs.filter(\.isResolved).map(\.ref))
+        XCTAssertTrue(QuestionItemPrDraftFormatter.draft(prs: item.prs, selectedRefs: allResolved).hasPrefix("Merge all 8 PRs:"))
+        var subset = allResolved
+        subset.remove("acme/app#1205")
+        XCTAssertTrue(QuestionItemPrDraftFormatter.draft(prs: item.prs, selectedRefs: subset).contains("(skip #1205)"))
+        XCTAssertEqual(QuestionItemPrDraftFormatter.draft(prs: item.prs, selectedRefs: []), "Do not merge any of these PRs")
+    }
+
 }

@@ -182,6 +182,11 @@ labels at all.
   opens the same approval detail the Inbox uses (Approve and Deny live
   there, with their full result handling). Only approvals created since the
   owner's latest message appear; the rest stay in the Inbox.
+- **Toolbar items (all screens, especially Duo).** Never use custom views
+  (`HStack`, badges, or pill containers) as toolbar items. Vertical sidebars
+  on Duo cover and inner landscape drop custom-view items below the composer.
+  Always use plain `Button("Title", systemImage: ...)` and carry counts in
+  the accessibility label and sheet title.
 - **Duo.** The cover screen keeps the composer on one line beside the
   trailing control rail (it splits onto two rows only at accessibility text
   sizes or under about 300 points). Unfolded like a book, the conversation

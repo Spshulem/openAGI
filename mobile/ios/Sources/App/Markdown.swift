@@ -23,6 +23,16 @@ public struct MarkdownListItem: Equatable, Sendable {
     }
 }
 
+public struct MarkdownNumberedItem: Equatable, Sendable {
+    public let number: Int
+    public let text: String
+
+    public init(number: Int, text: String) {
+        self.number = number
+        self.text = text
+    }
+}
+
 public enum MarkdownBlock: Equatable, Sendable {
     case paragraph(String)
     // "## Plan" -- models reach for headings to structure longer replies;
@@ -31,6 +41,7 @@ public enum MarkdownBlock: Equatable, Sendable {
     case bulletList([String])
     case nestedBulletList([MarkdownListItem])
     case numberedList([String])
+    case orderedList([MarkdownNumberedItem])
     case blockquote(String)
     case thematicBreak
     case table(headers: [String], rows: [[String]])
@@ -48,7 +59,7 @@ public enum MarkdownParser {
         let lines = SupervisorLink.verificationMarkdown(text).components(separatedBy: "\n")
         var paragraphLines: [String] = []
         var bulletItems: [MarkdownListItem] = []
-        var orderedItems: [String] = []
+        var orderedItems: [MarkdownNumberedItem] = []
         var listIsOrdered = false
         var pendingImages: [InlineVisualItem] = []
         var pendingListImages: [InlineVisualItem] = []
@@ -73,7 +84,12 @@ public enum MarkdownParser {
         func flushList() {
             if listIsOrdered {
                 if !orderedItems.isEmpty {
-                    blocks.append(.numberedList(orderedItems))
+                    let isSequentialOneBased = orderedItems.enumerated().allSatisfy { idx, item in item.number == idx + 1 }
+                    if isSequentialOneBased {
+                        blocks.append(.numberedList(orderedItems.map(\.text)))
+                    } else {
+                        blocks.append(.orderedList(orderedItems))
+                    }
                     orderedItems.removeAll()
                 }
             } else {
@@ -187,19 +203,19 @@ public enum MarkdownParser {
                 continue
             }
 
-            if let item = numberedItemText(line) {
+            if let item = numberedItem(line) {
                 flushParagraph()
                 flushImages()
                 if !listIsOrdered { flushList() }
                 listIsOrdered = true
-                let extracted = extractInlineImages(from: item)
+                let extracted = extractInlineImages(from: item.text)
                 if !extracted.images.isEmpty {
                     if !extracted.cleanedText.isEmpty {
-                        orderedItems.append(extracted.cleanedText)
+                        orderedItems.append(MarkdownNumberedItem(number: item.number, text: extracted.cleanedText))
                     }
                     pendingListImages.append(contentsOf: extracted.images)
                 } else {
-                    orderedItems.append(item)
+                    orderedItems.append(MarkdownNumberedItem(number: item.number, text: item.text))
                 }
                 index += 1
                 continue
@@ -207,7 +223,10 @@ public enum MarkdownParser {
 
             if line.isEmpty {
                 flushParagraph()
-                flushList()
+                let keepOrderedList = listIsOrdered && !orderedItems.isEmpty && nextNonEmptyLineIsNumberedItem(lines, after: index)
+                if !keepOrderedList {
+                    flushList()
+                }
                 if !pendingImages.isEmpty && !nextNonEmptyLineIsImage(lines, after: index) {
                     flushImages()
                 }
@@ -432,13 +451,26 @@ public enum MarkdownParser {
         return nil
     }
 
-    private static func numberedItemText(_ line: String) -> String? {
+    private static func nextNonEmptyLineIsNumberedItem(_ lines: [String], after index: Int) -> Bool {
+        var lookahead = index + 1
+        while lookahead < lines.count {
+            let trimmed = lines[lookahead].trimmingCharacters(in: .whitespaces)
+            if trimmed.isEmpty {
+                lookahead += 1
+                continue
+            }
+            return numberedItem(trimmed) != nil
+        }
+        return false
+    }
+
+    private static func numberedItem(_ line: String) -> (number: Int, text: String)? {
         guard let dot = line.firstIndex(of: ".") else { return nil }
         let prefix = line[line.startIndex..<dot]
-        guard !prefix.isEmpty, prefix.allSatisfy(\.isNumber) else { return nil }
+        guard !prefix.isEmpty, prefix.allSatisfy(\.isNumber), let number = Int(prefix) else { return nil }
         let afterDot = line.index(after: dot)
         guard afterDot < line.endIndex, line[afterDot] == " " else { return nil }
-        return String(line[line.index(after: afterDot)...])
+        return (number: number, text: String(line[line.index(after: afterDot)...]))
     }
 
     // Inline-only: bold, italic, inline code spans, and links. Never touches
@@ -645,6 +677,12 @@ struct MarkdownContent: View {
             VStack(alignment: .leading, spacing: 6) {
                 ForEach(Array(items.enumerated()), id: \.offset) { index, item in
                     listRow(marker: "\(index + 1).", raw: item, depth: 0)
+                }
+            }
+        case .orderedList(let items):
+            VStack(alignment: .leading, spacing: 6) {
+                ForEach(Array(items.enumerated()), id: \.offset) { _, item in
+                    listRow(marker: "\(item.number).", raw: item.text, depth: 0)
                 }
             }
         case .blockquote(let raw):

@@ -37,6 +37,19 @@ final class MarkdownParserTests: XCTestCase {
         XCTAssertEqual(blocks, [.numberedList(["first", "second"])])
     }
 
+    func testALooseNumberedListWithBlankLinesStaysSequential() {
+        let blocks = MarkdownParser.parse("1. first\n\n2. second\n\n3. third")
+        XCTAssertEqual(blocks, [.numberedList(["first", "second", "third"])])
+    }
+
+    func testANonOneBasedNumberedListPreservesOriginalNumbers() {
+        let blocks = MarkdownParser.parse("3. third\n4. fourth")
+        XCTAssertEqual(blocks, [.orderedList([
+            MarkdownNumberedItem(number: 3, text: "third"),
+            MarkdownNumberedItem(number: 4, text: "fourth")
+        ])])
+    }
+
     // A run of digits that isn't actually a list marker (no following
     // space, or not immediately after the dot) must not be misread as one.
     func testANumberFollowedByAWordIsNotAListItem() {

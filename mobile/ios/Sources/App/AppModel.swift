@@ -347,10 +347,14 @@ final class AppModel {
 
     var fleetNeedsYouCount: Int { ownerDecisions.count }
 
-    // Supervisor decisions own the badge once a fleet snapshot is available.
-    // Standalone inboxes still count local approvals and clarifications.
+    var visibleInboxFleetDecisionsCount: Int {
+        isOnPhone ? 0 : fleetNeedsYouCount
+    }
+
+    // Unified Inbox badge: always equals the exact rows shown in Inbox
+    // (visible fleet decisions + pending approvals + clarifications).
     var inboxBadgeCount: Int {
-        latestFleetState == nil || isOnPhone ? pendingActionsCount + clarificationsCount : fleetNeedsYouCount
+        visibleInboxFleetDecisionsCount + pendingActionsCount + clarificationsCount
     }
 
     init(credentials: Credentials, client: DaemonClient? = nil,

@@ -5,6 +5,7 @@ enum OwnerRequestFilter: String, CaseIterable, Identifiable, Equatable, Sendable
     case open = "All Open"
     case waitingOnYou = "Needs You"
     case movingForward = "With Supervisor"
+    case stalled = "Stalled"
     case done = "Done"
 
     var id: String { rawValue }
@@ -12,13 +13,15 @@ enum OwnerRequestFilter: String, CaseIterable, Identifiable, Equatable, Sendable
     func matches(_ req: FleetOwnerRequest) -> Bool {
         switch self {
         case .open:
-            return !req.isDone
+            return !req.isDone && !req.isClosedWithoutProof && !req.isHiddenNoise
         case .waitingOnYou:
-            return !req.isDone && req.normalizedStage == "waiting_on_you"
+            return !req.isDone && !req.isClosedWithoutProof && !req.isHiddenNoise && req.normalizedStage == "waiting_on_you"
         case .movingForward:
-            return !req.isDone && req.normalizedStage == "moving_forward"
+            return !req.isDone && !req.isClosedWithoutProof && !req.isHiddenNoise && req.normalizedStage == "moving_forward"
+        case .stalled:
+            return !req.isDone && !req.isClosedWithoutProof && !req.isHiddenNoise && req.normalizedStage == "stalled"
         case .done:
-            return req.isDone
+            return req.isDone || req.isClosedWithoutProof
         }
     }
 }
@@ -61,7 +64,9 @@ enum OwnerRequestWindow: Int, CaseIterable, Identifiable, Equatable, Sendable {
 
     func matches(_ req: FleetOwnerRequest, now: Date = Date()) -> Bool {
         if self == .all { return true }
-        if !req.isDone && req.normalizedStage == "waiting_on_you" && req.questionId != nil {
+        // Time window filters Done / Closed-without-proof rows ONLY.
+        // Open and stalled asks stay visible regardless of age.
+        if !req.isDone && !req.isClosedWithoutProof {
             return true
         }
         guard let raw = req.updatedAt ?? req.createdAt, !raw.isEmpty,
@@ -797,10 +802,15 @@ private struct OwnerRequestCardView: View {
         if request.isDismissed {
             return ("Dismissed", Theme.muted)
         }
+        if request.isClosedWithoutProof {
+            return ("Closed without proof", Theme.muted)
+        }
         if request.isDone {
             return ("Done", Color.green)
         }
         switch request.normalizedStage {
+        case "stalled":
+            return ("Stalled", Theme.caution)
         case "moving_forward":
             switch request.status?.lowercased() {
             case "retrying": return ("Handoff unverified", Theme.caution)
@@ -810,6 +820,8 @@ private struct OwnerRequestCardView: View {
             }
             if request.readyToVerify == true { return ("Verify result", accentPalette.color) }
             return ("In Progress", accentPalette.color)
+        case "open":
+            return ("Open", accentPalette.color)
         default:
             return ("Needs You", Theme.caution)
         }
@@ -882,7 +894,7 @@ private struct OwnerRequestCardView: View {
 
             Text(request.summary)
                 .font(.subheadline.weight(.medium))
-                .foregroundStyle(request.isDone ? Theme.muted : Theme.ink)
+                .foregroundStyle((request.isDone || request.isClosedWithoutProof) ? Theme.muted : Theme.ink)
                 .lineLimit(3)
                 .fixedSize(horizontal: false, vertical: true)
                 .contentShape(Rectangle())
@@ -891,6 +903,19 @@ private struct OwnerRequestCardView: View {
                         onOpenRequestThread()
                     }
                 }
+
+            if let lastProof = request.receipt?.lastProof?.trimmingCharacters(in: .whitespacesAndNewlines), !lastProof.isEmpty {
+                Text("Proof: \(lastProof)")
+                    .font(.caption)
+                    .foregroundStyle(Color.green)
+                    .fixedSize(horizontal: false, vertical: true)
+            } else if let blocker = request.receipt?.blocker?.what?.trimmingCharacters(in: .whitespacesAndNewlines), !blocker.isEmpty,
+                      !request.isDone && !request.isClosedWithoutProof {
+                Text(blocker)
+                    .font(.caption)
+                    .foregroundStyle(request.normalizedStage == "stalled" ? Theme.caution : Theme.muted)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
 
             if !showTurnsTimeline,
                request.resolvedTurnCount > 1,
@@ -964,7 +989,7 @@ private struct OwnerRequestCardView: View {
             }
             .frame(maxWidth: .infinity, alignment: .leading)
 
-            if let age {
+                if let age {
                 Text(age == "now" ? "now" : "\(age) ago")
                     .font(.caption2.monospacedDigit())
                     .foregroundStyle(Theme.muted)

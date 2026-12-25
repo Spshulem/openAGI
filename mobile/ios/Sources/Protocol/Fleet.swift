@@ -1522,6 +1522,82 @@ public struct SupervisorSuggestionPlan: Codable, Sendable, Equatable {
 
 // MARK: - Asks with several questions (card.questionItems, src/fleet/decision-items.js)
 
+public struct SupervisorQuestionItemPr: Codable, Sendable, Equatable, Identifiable {
+    public var ref: String
+    public var number: Int?
+    public var repo: String?
+    public var url: String?
+    public var title: String?
+    public var userStory: String?
+    public var storySource: String?
+    public var isDraft: Bool
+    public var ciState: String?
+    public var state: String?
+    public var status: String
+    public var reason: String?
+
+    public var id: String { ref }
+
+    public var isResolved: Bool { status.lowercased() == "resolved" }
+
+    public init(
+        ref: String,
+        number: Int? = nil,
+        repo: String? = nil,
+        url: String? = nil,
+        title: String? = nil,
+        userStory: String? = nil,
+        storySource: String? = nil,
+        isDraft: Bool = false,
+        ciState: String? = nil,
+        state: String? = nil,
+        status: String = "resolved",
+        reason: String? = nil
+    ) {
+        self.ref = ref
+        self.number = number
+        self.repo = repo
+        self.url = url
+        self.title = title
+        self.userStory = userStory
+        self.storySource = storySource
+        self.isDraft = isDraft
+        self.ciState = ciState
+        self.state = state
+        self.status = status
+        self.reason = reason
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case ref, number, repo, url, title, userStory, storySource, isDraft, ciState, state, status, reason
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        number = c.lenient(Int.self, .number)
+        repo = c.lenient(String.self, .repo)
+        let decodedRef = c.lenient(String.self, .ref)
+        if let decodedRef, !decodedRef.isEmpty {
+            ref = decodedRef
+        } else if let repo, let number {
+            ref = "\(repo)#\(number)"
+        } else if let number {
+            ref = "#\(number)"
+        } else {
+            ref = UUID().uuidString
+        }
+        url = c.lenient(String.self, .url)
+        title = c.lenient(String.self, .title)
+        userStory = c.lenient(String.self, .userStory)
+        storySource = c.lenient(String.self, .storySource)
+        isDraft = c.lenient(Bool.self, .isDraft) ?? false
+        ciState = c.lenient(String.self, .ciState)
+        state = c.lenient(String.self, .state)
+        status = c.lenient(String.self, .status) ?? "unavailable"
+        reason = c.lenient(String.self, .reason)
+    }
+}
+
 /// One of several independent questions in a single ask. Present only when
 /// an ask carries two or more; each is answered, skipped or retried on its
 /// own and never folded into a group reply.
@@ -1568,13 +1644,14 @@ public struct SupervisorQuestionItem: Codable, Sendable, Equatable, Identifiable
     public var freeText: Bool
     public var recommendation: String?
     public var unblocks: String?
+    public var prs: [SupervisorQuestionItemPr]
     public var state: State
 
     public var id: String { itemId }
 
     public init(itemId: String, index: Int, label: String? = nil, question: String, context: String? = nil,
                 choices: [String] = [], freeText: Bool = true, recommendation: String? = nil,
-                unblocks: String? = nil, state: State = State()) {
+                unblocks: String? = nil, prs: [SupervisorQuestionItemPr] = [], state: State = State()) {
         self.itemId = itemId
         self.index = index
         self.label = label
@@ -1584,11 +1661,12 @@ public struct SupervisorQuestionItem: Codable, Sendable, Equatable, Identifiable
         self.freeText = freeText
         self.recommendation = recommendation
         self.unblocks = unblocks
+        self.prs = prs
         self.state = state
     }
 
     private enum CodingKeys: String, CodingKey {
-        case itemId, index, label, question, context, choices, freeText, recommendation, unblocks, state
+        case itemId, index, label, question, context, choices, freeText, recommendation, unblocks, prs, state
     }
 
     public init(from decoder: Decoder) throws {
@@ -1603,6 +1681,7 @@ public struct SupervisorQuestionItem: Codable, Sendable, Equatable, Identifiable
         freeText = (c.lenient(Bool.self, .freeText) ?? true) || choices.isEmpty
         recommendation = c.lenient(String.self, .recommendation)
         unblocks = c.lenient(String.self, .unblocks)
+        prs = c.lenientList(SupervisorQuestionItemPr.self, .prs)
         state = c.lenient(State.self, .state) ?? State()
     }
 
