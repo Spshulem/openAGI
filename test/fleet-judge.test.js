@@ -408,6 +408,38 @@ test("the judge's Codex config reads every valid way to name the provider", () =
   assert.equal(judgeCodexConfig("model_provider = \"codex-lb\"\n[model_providers.other]\nx = 1\n"), null, "no table for the named provider");
 });
 
+test("the judge's Codex config infers the sole custom provider when top-level model_provider is commented out", () => {
+  const commented = [
+    'model = "gpt-6.3-astra"',
+    '# model_provider = "codex-lb"',
+    "",
+    "[mcp_servers.private]",
+    'url = "http://private"',
+    "",
+    "[model_providers.codex-lb]",
+    'name = "openai"',
+    'base_url = "http://lb.local:8318/v1"',
+    'env_key = "CODEX_LB_API_KEY"'
+  ].join("\n");
+  const minimal = judgeCodexConfig(commented);
+  assert.equal(codexModelProvider(commented), "codex-lb");
+  assert.ok(minimal);
+  assert.match(minimal, /^model_provider = "codex-lb"$/m);
+  assert.match(minimal, /^\[model_providers\.codex-lb\]$/m);
+  assert.match(minimal, /base_url = "http:\/\/lb\.local:8318\/v1"/);
+  assert.doesNotMatch(minimal, /mcp_servers/);
+
+  // Multiple providers without an explicit model_provider stay fail-closed.
+  const ambiguous = [
+    "[model_providers.one]",
+    'base_url = "http://one.local"',
+    "[model_providers.two]",
+    'base_url = "http://two.local"'
+  ].join("\n");
+  assert.equal(codexModelProvider(ambiguous), null);
+  assert.equal(judgeCodexConfig(ambiguous), null);
+});
+
 test("the judge's Codex config keeps a provider set with dotted keys or an inline table", () => {
   const head = ['model_provider = "codex-lb"', "", "[mcp_servers.x]", 'url = "u"', ""];
   const forms = {
