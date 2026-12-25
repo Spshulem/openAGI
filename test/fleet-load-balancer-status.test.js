@@ -442,6 +442,38 @@ test("collectLoadBalancerStatus degrades gracefully on an empty host without cli
   }
 });
 
+test("load balancer roster recognizes Gemini CLI OAuth and API-key credentials without retaining secrets", async (t) => {
+  clearLoadBalancerStatusCache();
+  const homeDir = makeTempHome(t);
+  const oauthSecret = "oauth-secret-must-not-escape";
+  const apiSecret = "AIzaSy-should-not-escape";
+  writeJson(path.join(homeDir, ".gemini", "antigravity-cli", "antigravity-oauth-token-unified"), {
+    token: { access_token: oauthSecret, refresh_token: "refresh-secret" },
+    auth_method: "consumer",
+    id_token_email: "gemini@example.test",
+    tier_display_name: "Google AI Ultra"
+  });
+
+  const result = await collectLoadBalancerStatus({
+    homeDir,
+    env: { GEMINI_API_KEY: apiSecret, PATH: "" },
+    listProcesses: async () => ({ claude: 0, codex: 0, antigravity: 0 }),
+    fetchImpl: async () => { throw new Error("no proxy configured"); }
+  });
+
+  const serialized = JSON.stringify(result);
+  assert.equal(serialized.includes(oauthSecret), false);
+  assert.equal(serialized.includes(apiSecret), false);
+  const antigravity = result.providers.find((provider) => provider.id === "antigravity");
+  assert.equal(antigravity.totalAccounts, 2);
+  assert.equal(antigravity.activeAccounts, 2);
+  assert.equal(antigravity.status, "healthy");
+  assert.deepEqual(antigravity.accounts.map(({ id, email, authMethod, tier }) => ({ id, email, authMethod, tier })), [
+    { id: "gemini-api-key", email: null, authMethod: "api-key", tier: undefined },
+    { id: "gemini-cli-oauth", email: "gemini@example.test", authMethod: "oauth", tier: "Google AI Ultra" }
+  ]);
+});
+
 test("load-balancer health does not wait for slow top-consumer attribution", async (t) => {
   clearLoadBalancerStatusCache();
   const homeDir = makeTempHome(t);

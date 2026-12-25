@@ -79,6 +79,7 @@ export function clearLoadBalancerStatusCache() {
 // never spawns or switches onto an already-exhausted provider.
 export async function readExhaustedLoadBalancerProviders({
   homeDir = os.homedir(),
+  env = process.env,
   now = Date.now(),
   forceRefresh = false
 } = {}) {
@@ -87,7 +88,7 @@ export async function readExhaustedLoadBalancerProviders({
     return [...cached.value];
   }
   const [authById, quotaGuard] = await Promise.all([
-    readCliproxyAuthMetadata(homeDir),
+    readCliproxyAuthMetadata(homeDir, env),
     readQuotaGuardState(homeDir)
   ]);
   const qgAccounts = isPlainObject(quotaGuard?.accounts) ? quotaGuard.accounts : {};
@@ -199,7 +200,10 @@ async function readJsonSafe(filePath) {
 
 // Read ONLY allowlisted safe metadata from ~/.config/cliproxy-native/auth/*.json
 // and ~/.config/cliproxy-native/*.json. Never reads or retains tokens/keys/cookies.
-async function readCliproxyAuthMetadata(homeDir) {
+// Gemini CLI/Antigravity keeps its OAuth receipt outside cliproxy-native. It is
+// still a load-balancer credential when the proxy is configured to serve the
+// Antigravity/Gemini family, so expose only its identity/tier metadata here.
+async function readCliproxyAuthMetadata(homeDir, env = process.env) {
   const rootDir = path.join(homeDir, ".config", "cliproxy-native");
   const authDir = path.join(rootDir, "auth");
   const byId = new Map();
@@ -236,6 +240,50 @@ async function readCliproxyAuthMetadata(homeDir) {
         lastRefresh: typeof raw.last_refresh === "string" && raw.last_refresh.trim() ? raw.last_refresh.trim() : null
       });
     }
+  }
+
+  const geminiTokenPaths = [
+    path.join(homeDir, ".gemini", "antigravity-cli", "antigravity-oauth-token-unified"),
+    path.join(homeDir, ".gemini", "oauth_creds.json")
+  ];
+  for (const tokenPath of geminiTokenPaths) {
+    const raw = await readJsonSafe(tokenPath);
+    if (!raw) continue;
+    const email = typeof raw.id_token_email === "string" && raw.id_token_email.trim()
+      ? raw.id_token_email.trim()
+      : (typeof raw.email === "string" && raw.email.trim() ? raw.email.trim() : null);
+    const tier = typeof raw.tier_display_name === "string" && raw.tier_display_name.trim()
+      ? raw.tier_display_name.trim()
+      : null;
+    byId.set("gemini-cli-oauth", {
+      id: "gemini-cli-oauth",
+      provider: "antigravity",
+      email,
+      organization: tier,
+      authMethod: "oauth",
+      tier,
+      disabled: false,
+      expired: null,
+      lastRefresh: null
+    });
+    break;
+  }
+
+  // Do not read or retain the key. Presence is enough to make the credential
+  // visible in the status roster; usage and quota remain unknown until the
+  // upstream proxy reports them.
+  if (["GEMINI_API_KEY", "GOOGLE_GEMINI_API_KEY"].some((key) => typeof env?.[key] === "string" && env[key].trim())) {
+    byId.set("gemini-api-key", {
+      id: "gemini-api-key",
+      provider: "antigravity",
+      email: null,
+      organization: null,
+      authMethod: "api-key",
+      tier: null,
+      disabled: false,
+      expired: null,
+      lastRefresh: null
+    });
   }
 
   return byId;
@@ -331,7 +379,9 @@ function buildAccountRecord(id, authMeta, qgAccount, ownedHold, now) {
     remainingPct,
     window: windowLabel,
     overageReason,
-    resetAt
+    resetAt,
+    ...(authMeta?.authMethod ? { authMethod: authMeta.authMethod } : {}),
+    ...(authMeta?.tier ? { tier: authMeta.tier } : {})
   };
 }
 
@@ -984,7 +1034,7 @@ export async function collectLoadBalancerStatus({
     activeProcesses,
     topConsumers
   ] = await Promise.all([
-    readCliproxyAuthMetadata(homeDir),
+    readCliproxyAuthMetadata(homeDir, env),
     readQuotaGuardState(homeDir),
     readClaudeSubagentModel(homeDir, env),
     probeProxyAvailableProviders({ env, fetchImpl, forceRefresh, now }),
