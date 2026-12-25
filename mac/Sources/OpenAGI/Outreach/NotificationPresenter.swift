@@ -29,7 +29,7 @@ final class NotificationPresenter {
         intentIdentifiers: [],
         options: [])
     }
-    UNUserNotificationCenter.current().setNotificationCategories([
+    UNUserNotificationCenter.current().setNotificationCategories(Set([
       cat("stalled-task", [("close", "Close it"), ("keep", "Keep"), ("snooze", "Snooze")]),
       cat("pending-action", [("do", "Do it"), ("dismiss", "Not now")]),
       cat("coding-approval", [("review", "Review instruction")]),
@@ -38,7 +38,7 @@ final class NotificationPresenter {
       cat("clarification", [("yes", "Yes"), ("no", "No"), ("in_progress", "In progress")]),
       cat("draft", [("approve", "Approve"), ("dismiss", "Dismiss")]),
       cat("digest", [("review", "Review")])
-    ])
+    ] + DesktopSmartNotifier.categories()))
   }
 
   // Quiet-hours-aware. Live decisions notify immediately; digests notify; other

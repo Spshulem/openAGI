@@ -644,13 +644,7 @@ final class SupervisorOnCall: ObservableObject {
   nonisolated static let notificationKey = "supervisorOnCallQuestion"
 
   private static func ping(_ question: FleetQuestion) {
-    let content = UNMutableNotificationContent()
-    content.title = "Supervisor · Needs You"
-    content.body = "A decision is ready for review."
-    content.sound = .default
-    content.userInfo = [notificationKey: question.id]
-    UNUserNotificationCenter.current().add(
-      UNNotificationRequest(identifier: "supervisor-on-call-\(question.id)", content: content, trigger: nil))
+    UNUserNotificationCenter.current().add(DesktopSmartNotifier.makeQuestionRequest(question))
   }
 
   func openDecision(_ id: String) async {

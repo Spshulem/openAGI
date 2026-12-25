@@ -202,6 +202,10 @@ final class SupervisorWindowController {
     navigation.requestedQuestionID = id
   }
 
+  func showSession(_ key: String) {
+    navigation.requestedSessionKey = key
+  }
+
   func showOnboarding() {
     navigation.requestedOnboarding = true
     show(channel: .general)

@@ -160,6 +160,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
       }
       return
     }
+    if DesktopSmartNotifier.isSmartNotificationResponse(response) {
+      Task { @MainActor in
+        _ = DesktopSmartNotifier.shared.handleAction(response)
+        completionHandler()
+      }
+      return
+    }
     if NotificationPresenter.isOutreachResponse(response) {
       Task { @MainActor in
         _ = NotificationPresenter.shared.handleAction(response)
