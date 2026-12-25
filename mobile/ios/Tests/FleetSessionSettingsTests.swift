@@ -178,13 +178,38 @@ final class FleetSessionSettingsTests: XCTestCase {
         for badKey in ["paseo:../escape", "unknown:abc", "codex:foo?bar=1"] {
             do {
                 _ = try await client().fleetThreadSettings(key: badKey)
-                XCTFail("Expected malformedResponse for \(badKey)")
+                XCTFail("Expected invalidThreadKey for \(badKey)")
             } catch let err as DaemonError {
-                XCTAssertEqual(err, .malformedResponse)
+                XCTAssertEqual(err, .invalidThreadKey)
             } catch {
                 XCTFail("Unexpected error: \(error)")
             }
         }
+    }
+
+    func testIsValidFleetThreadKeyMatchesServerContractIncludingCodingAndWorkbench() {
+        for valid in [
+            "coding:chat_01a276cf-b2a7-7000-a8c1-d507c6876d8a",
+            "workbench:wb_123",
+            "paseo:srv_abc.agent-1",
+            "codex:abc",
+            "claude:abc",
+            "conductor:abc",
+            "antigravity:abc"
+        ] {
+            XCTAssertTrue(DaemonClient.isValidFleetThreadKey(valid), "Expected valid: \(valid)")
+        }
+        for invalid in ["unknown:abc", "coding:bad/path", "paseo:../escape", "codex:foo?bar=1", ""] {
+            XCTAssertFalse(DaemonClient.isValidFleetThreadKey(invalid), "Expected invalid: \(invalid)")
+        }
+    }
+
+    func testDecodesRetryableCatalogErrorOnSessionSettings() throws {
+        let json = #"{"settings":{"status":"ready","catalogError":"Provider snapshot timed out.","retryable":true,"unavailable":{"model":"Couldn't load selectable models. Retry to try again."}}}"#
+        let decoded = try ProtocolDecoder.json.decode(FleetSessionSettingsResponse.self, from: Data(json.utf8))
+        let settings = try XCTUnwrap(decoded.settings)
+        XCTAssertEqual(settings.retryable, true)
+        XCTAssertEqual(settings.catalogError, "Provider snapshot timed out.")
     }
 
     func testCompactThreadRowPresentationProducesCrispTwoLineOutput() {

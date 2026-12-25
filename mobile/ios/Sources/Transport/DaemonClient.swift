@@ -24,6 +24,7 @@ public enum DaemonError: Error {
     case notFound
     case conflict
     case server(Int, String? = nil)
+    case invalidThreadKey
     case malformedResponse
     case transport(Error)
     // `POST /message` (and `/setup/test`) 503 with `{"error":"agent-host-
@@ -62,6 +63,7 @@ extension DaemonError: Equatable {
         case (.notFound, .notFound): return true
         case (.conflict, .conflict): return true
         case let (.server(a, _), .server(b, _)): return a == b
+        case (.invalidThreadKey, .invalidThreadKey): return true
         case (.malformedResponse, .malformedResponse): return true
         case (.transport, .transport): return true
         case (.agentHostDisabled, .agentHostDisabled), (.imagesUnsupported, .imagesUnsupported): return true
@@ -88,6 +90,8 @@ extension DaemonError: LocalizedError {
                 return clean
             }
             return "Server returned HTTP \(code)."
+        case .invalidThreadKey:
+            return "Can't open this thread."
         case .malformedResponse:
             return "The server returned an unexpected response."
         case .transport(let underlying):
@@ -949,7 +953,7 @@ public actor DaemonClient {
     public func fleetThreadDetail(key: String, limit: Int? = 30, before: String? = nil) async throws -> FleetThreadDetail {
         // One identity segment, never an arbitrary caller-supplied path.
         guard Self.isValidFleetThreadKey(key) else {
-            throw DaemonError.malformedResponse
+            throw DaemonError.invalidThreadKey
         }
         var queryItems: [URLQueryItem] = []
         if let limit {
@@ -959,11 +963,8 @@ public actor DaemonClient {
             queryItems.append(URLQueryItem(name: "before", value: before))
         }
         var request = try authorizedRequest(path: "/fleet/api/threads/\(key)", method: "GET", queryItems: queryItems)
-        // The open conversation refreshes itself. Do not queue a second
-        // long timeout in front of its cached tail or archive fallback.
-        let tail = before == nil && key.hasPrefix("coding:")
-        request.timeoutInterval = tail ? 20 : 25
-        let (data, _) = try await (tail ? perform(request) : performIdempotentGET(request))
+        request.timeoutInterval = 25
+        let (data, _) = try await performIdempotentGET(request)
         let detail = try Self.decodeJSON(FleetThreadDetailResponse.self, from: data).thread
         guard detail.key == key else { throw DaemonError.malformedResponse }
         return detail
@@ -971,12 +972,15 @@ public actor DaemonClient {
 
     public func fleetThreadSettings(key: String) async throws -> FleetSessionSettings {
         guard Self.isValidFleetThreadKey(key) else {
-            throw DaemonError.malformedResponse
+            throw DaemonError.invalidThreadKey
         }
-        let request = try authorizedRequest(path: "/fleet/api/threads/\(key)/settings", method: "GET")
-        let (data, _) = try await perform(request)
+        var request = try authorizedRequest(path: "/fleet/api/threads/\(key)/settings", method: "GET")
+        request.timeoutInterval = 30
+        let (data, _) = try await performIdempotentGET(request)
         let decoded = try Self.decodeJSON(FleetSessionSettingsResponse.self, from: data)
-        guard let settings = decoded.settings else { throw DaemonError.malformedResponse }
+        guard let settings = decoded.settings else {
+            throw DaemonError.server(503, decoded.detail ?? "Couldn't load session settings.")
+        }
         return settings
     }
 
@@ -984,7 +988,10 @@ public actor DaemonClient {
         key: String,
         update: FleetSessionSettingsUpdate
     ) async throws -> FleetSessionSettingsResponse {
-        guard Self.isValidFleetThreadKey(key), !update.isEmpty else {
+        guard Self.isValidFleetThreadKey(key) else {
+            throw DaemonError.invalidThreadKey
+        }
+        guard !update.isEmpty else {
             throw DaemonError.malformedResponse
         }
         var request = try authorizedRequest(path: "/fleet/api/threads/\(key)/settings", method: "POST")
@@ -1001,8 +1008,8 @@ public actor DaemonClient {
         return try Self.decodeJSON(FleetSessionSettingsResponse.self, from: data)
     }
 
-    private static func isValidFleetThreadKey(_ key: String) -> Bool {
-        key.range(of: #"^(codex|claude|conductor|antigravity|paseo):[A-Za-z0-9_.-]{1,120}$"#, options: .regularExpression) != nil
+    public static func isValidFleetThreadKey(_ key: String) -> Bool {
+        key.range(of: #"^(codex|claude|conductor|antigravity|paseo|workbench|coding):[A-Za-z0-9_.-]{1,120}$"#, options: .regularExpression) != nil
     }
 
     public func fleetState() async throws -> FleetState {
@@ -1353,8 +1360,8 @@ public actor DaemonClient {
     }
 
     public func fleetUnarchiveThread(key: String) async throws -> FleetCardActResult {
-        guard key.range(of: #"^(codex|claude|conductor|antigravity|paseo):[A-Za-z0-9_.-]{1,120}$"#, options: .regularExpression) != nil else {
-            throw DaemonError.malformedResponse
+        guard Self.isValidFleetThreadKey(key) else {
+            throw DaemonError.invalidThreadKey
         }
         var request = try authorizedRequest(path: "/fleet/api/threads/\(key)/unarchive", method: "POST")
         request.httpBody = Data("{}".utf8)
@@ -1599,8 +1606,8 @@ public actor DaemonClient {
     }
 
     public func fleetOrganizeThread(key: String, project: String?, theme: String?) async throws {
-        guard key.range(of: #"^(codex|claude|conductor|antigravity|paseo):[A-Za-z0-9_.-]{1,120}$"#, options: .regularExpression) != nil else {
-            throw DaemonError.malformedResponse
+        guard Self.isValidFleetThreadKey(key) else {
+            throw DaemonError.invalidThreadKey
         }
         var request = try authorizedRequest(path: "/fleet/api/threads/\(key)/organize", method: "POST")
         var body: [String: Any] = [:]

@@ -91,6 +91,7 @@ struct FleetConversationView: View {
     @State private var loadingSettings = false
     @State private var updatingSetting = false
     @State private var settingsNote: SupervisorFormat.Note?
+    @State private var settingsLoadError: String?
     @State private var settingsRequestID = UUID()
 
     @State private var replyText = ""
@@ -426,6 +427,7 @@ struct FleetConversationView: View {
             olderRequestID = UUID()
             loadingOlder = false
             settingsNote = nil
+            settingsLoadError = nil
             // Hydrate immediately from cache so reopening or switching tabs never blanks.
             model.visitThread(activeThread.key)
             detail = model.cachedThreadDetails[activeThread.key]
@@ -1091,142 +1093,178 @@ struct FleetConversationView: View {
     private var sessionSettingsSheet: some View {
         NavigationStack {
             List {
-                Section("Model") {
-                    let choices = sessionSettings?.supported.model.filter(\.selectable) ?? []
-                    let currentID = sessionSettings?.current.model
-                    let canEdit = !choices.isEmpty && (sessionSettings?.canMutate ?? false) && !updatingSetting
-                    if choices.isEmpty {
-                        Text(sessionSettings?.unavailable["model"] ?? "Model choices unavailable for this session.")
-                            .font(.footnote)
-                            .foregroundStyle(Theme.muted)
-                    } else {
-                        ForEach(choices) { choice in
-                            Button {
-                                Task {
-                                    await applySetting(
-                                        FleetSessionSettingsUpdate(
-                                            model: choice.id,
-                                            targetFingerprint: sessionSettings?.targetFingerprint
-                                        )
-                                    )
-                                }
-                            } label: {
-                                HStack {
-                                    Text(FleetSessionSettingsFormat.displayChoiceLabel(choice, kind: "model"))
-                                        .foregroundStyle(Theme.ink)
-                                    Spacer()
-                                    if choice.id == currentID {
-                                        Image(systemName: "checkmark")
-                                            .foregroundStyle(Theme.live)
-                                    }
-                                }
-                            }
-                            .disabled(!canEdit)
+                if loadingSettings && sessionSettings == nil {
+                    Section {
+                        HStack(spacing: 10) {
+                            ProgressView()
+                            Text("Loading session settings…")
+                                .font(.footnote)
+                                .foregroundStyle(Theme.muted)
                         }
                     }
-                }
-
-                Section("Reasoning Effort") {
-                    let choices = sessionSettings?.supported.reasoningEffort.filter(\.selectable) ?? []
-                    let currentID = sessionSettings?.current.reasoningEffort
-                    let canEdit = !choices.isEmpty && (sessionSettings?.canMutate ?? false) && !updatingSetting
-                    if choices.isEmpty {
-                        Text(sessionSettings?.unavailable["reasoningEffort"] ?? "Reasoning effort unavailable for this model.")
+                } else if let settingsLoadError, sessionSettings == nil {
+                    Section {
+                        Label(settingsLoadError, systemImage: "exclamationmark.triangle")
                             .font(.footnote)
-                            .foregroundStyle(Theme.muted)
-                    } else {
-                        ForEach(choices) { choice in
-                            Button {
-                                Task {
-                                    await applySetting(
-                                        FleetSessionSettingsUpdate(
-                                            reasoningEffort: choice.id,
-                                            targetFingerprint: sessionSettings?.targetFingerprint
-                                        )
-                                    )
+                            .foregroundStyle(Theme.alert)
+                        Button("Retry") {
+                            Task { await loadSettings() }
+                        }
+                        .accessibilityIdentifier("session-settings-retry")
+                    }
+                } else {
+                    if sessionSettings?.retryable == true || settingsLoadError != nil {
+                        Section {
+                            HStack(spacing: 10) {
+                                Text(sessionSettings?.catalogError ?? settingsLoadError ?? "Some choices couldn't load.")
+                                    .font(.footnote)
+                                    .foregroundStyle(Theme.muted)
+                                Spacer(minLength: 8)
+                                Button("Retry") {
+                                    Task { await loadSettings() }
                                 }
-                            } label: {
-                                HStack {
-                                    Text(FleetSessionSettingsFormat.displayChoiceLabel(choice, kind: "effort"))
-                                        .foregroundStyle(Theme.ink)
-                                    Spacer()
-                                    if choice.id == currentID {
-                                        Image(systemName: "checkmark")
-                                            .foregroundStyle(Theme.live)
-                                    }
-                                }
+                                .accessibilityIdentifier("session-settings-retry")
                             }
-                            .disabled(!canEdit)
                         }
                     }
-                }
 
-                Section("Speed") {
-                    let choices = sessionSettings?.supported.serviceTier.filter(\.selectable) ?? []
-                    let currentID = sessionSettings?.current.serviceTier
-                    let canEdit = !choices.isEmpty && (sessionSettings?.canMutate ?? false) && !updatingSetting
-                    if choices.isEmpty {
-                        Text(sessionSettings?.unavailable["serviceTier"] ?? "Speed choices unavailable for this session.")
-                            .font(.footnote)
-                            .foregroundStyle(Theme.muted)
-                    } else {
-                        ForEach(choices) { choice in
-                            Button {
-                                Task {
-                                    await applySetting(
-                                        FleetSessionSettingsUpdate(
-                                            serviceTier: choice.id,
-                                            targetFingerprint: sessionSettings?.targetFingerprint
+                    Section("Model") {
+                        let choices = sessionSettings?.supported.model.filter(\.selectable) ?? []
+                        let currentID = sessionSettings?.current.model
+                        let canEdit = !choices.isEmpty && (sessionSettings?.canMutate ?? false) && !updatingSetting
+                        if choices.isEmpty {
+                            Text(sessionSettings?.unavailable["model"] ?? "Model choices unavailable for this session.")
+                                .font(.footnote)
+                                .foregroundStyle(Theme.muted)
+                        } else {
+                            ForEach(choices) { choice in
+                                Button {
+                                    Task {
+                                        await applySetting(
+                                            FleetSessionSettingsUpdate(
+                                                model: choice.id,
+                                                targetFingerprint: sessionSettings?.targetFingerprint
+                                            )
                                         )
-                                    )
-                                }
-                            } label: {
-                                HStack {
-                                    Text(FleetSessionSettingsFormat.displayChoiceLabel(choice, kind: "serviceTier"))
-                                        .foregroundStyle(Theme.ink)
-                                    Spacer()
-                                    if choice.id == currentID {
-                                        Image(systemName: "checkmark")
-                                            .foregroundStyle(Theme.live)
+                                    }
+                                } label: {
+                                    HStack {
+                                        Text(FleetSessionSettingsFormat.displayChoiceLabel(choice, kind: "model"))
+                                            .foregroundStyle(Theme.ink)
+                                        Spacer()
+                                        if choice.id == currentID {
+                                            Image(systemName: "checkmark")
+                                                .foregroundStyle(Theme.live)
+                                        }
                                     }
                                 }
+                                .disabled(!canEdit)
                             }
-                            .disabled(!canEdit)
                         }
                     }
-                }
 
-                Section("Access Mode") {
-                    let choices = sessionSettings?.supported.permissions.filter(\.selectable) ?? []
-                    let currentID = sessionSettings?.current.permissions
-                    let canEdit = !choices.isEmpty && (sessionSettings?.canMutate ?? false) && !updatingSetting
-                    if choices.isEmpty {
-                        Text(sessionSettings?.unavailable["permissions"] ?? "Access mode unavailable for this session.")
-                            .font(.footnote)
-                            .foregroundStyle(Theme.muted)
-                    } else {
-                        ForEach(choices) { choice in
-                            Button {
-                                Task {
-                                    await applySetting(
-                                        FleetSessionSettingsUpdate(
-                                            permissions: choice.id,
-                                            targetFingerprint: sessionSettings?.targetFingerprint
+                    Section("Reasoning Effort") {
+                        let choices = sessionSettings?.supported.reasoningEffort.filter(\.selectable) ?? []
+                        let currentID = sessionSettings?.current.reasoningEffort
+                        let canEdit = !choices.isEmpty && (sessionSettings?.canMutate ?? false) && !updatingSetting
+                        if choices.isEmpty {
+                            Text(sessionSettings?.unavailable["reasoningEffort"] ?? "Reasoning effort unavailable for this model.")
+                                .font(.footnote)
+                                .foregroundStyle(Theme.muted)
+                        } else {
+                            ForEach(choices) { choice in
+                                Button {
+                                    Task {
+                                        await applySetting(
+                                            FleetSessionSettingsUpdate(
+                                                reasoningEffort: choice.id,
+                                                targetFingerprint: sessionSettings?.targetFingerprint
+                                            )
                                         )
-                                    )
-                                }
-                            } label: {
-                                HStack {
-                                    Text(FleetSessionSettingsFormat.displayChoiceLabel(choice, kind: "permissions"))
-                                        .foregroundStyle(Theme.ink)
-                                    Spacer()
-                                    if choice.id == currentID {
-                                        Image(systemName: "checkmark")
-                                            .foregroundStyle(Theme.live)
+                                    }
+                                } label: {
+                                    HStack {
+                                        Text(FleetSessionSettingsFormat.displayChoiceLabel(choice, kind: "effort"))
+                                            .foregroundStyle(Theme.ink)
+                                        Spacer()
+                                        if choice.id == currentID {
+                                            Image(systemName: "checkmark")
+                                                .foregroundStyle(Theme.live)
+                                        }
                                     }
                                 }
+                                .disabled(!canEdit)
                             }
-                            .disabled(!canEdit)
+                        }
+                    }
+
+                    Section("Speed") {
+                        let choices = sessionSettings?.supported.serviceTier.filter(\.selectable) ?? []
+                        let currentID = sessionSettings?.current.serviceTier
+                        let canEdit = !choices.isEmpty && (sessionSettings?.canMutate ?? false) && !updatingSetting
+                        if choices.isEmpty {
+                            Text(sessionSettings?.unavailable["serviceTier"] ?? "Speed choices unavailable for this session.")
+                                .font(.footnote)
+                                .foregroundStyle(Theme.muted)
+                        } else {
+                            ForEach(choices) { choice in
+                                Button {
+                                    Task {
+                                        await applySetting(
+                                            FleetSessionSettingsUpdate(
+                                                serviceTier: choice.id,
+                                                targetFingerprint: sessionSettings?.targetFingerprint
+                                            )
+                                        )
+                                    }
+                                } label: {
+                                    HStack {
+                                        Text(FleetSessionSettingsFormat.displayChoiceLabel(choice, kind: "serviceTier"))
+                                            .foregroundStyle(Theme.ink)
+                                        Spacer()
+                                        if choice.id == currentID {
+                                            Image(systemName: "checkmark")
+                                                .foregroundStyle(Theme.live)
+                                        }
+                                    }
+                                }
+                                .disabled(!canEdit)
+                            }
+                        }
+                    }
+
+                    Section("Access Mode") {
+                        let choices = sessionSettings?.supported.permissions.filter(\.selectable) ?? []
+                        let currentID = sessionSettings?.current.permissions
+                        let canEdit = !choices.isEmpty && (sessionSettings?.canMutate ?? false) && !updatingSetting
+                        if choices.isEmpty {
+                            Text(sessionSettings?.unavailable["permissions"] ?? "Access mode unavailable for this session.")
+                                .font(.footnote)
+                                .foregroundStyle(Theme.muted)
+                        } else {
+                            ForEach(choices) { choice in
+                                Button {
+                                    Task {
+                                        await applySetting(
+                                            FleetSessionSettingsUpdate(
+                                                permissions: choice.id,
+                                                targetFingerprint: sessionSettings?.targetFingerprint
+                                            )
+                                        )
+                                    }
+                                } label: {
+                                    HStack {
+                                        Text(FleetSessionSettingsFormat.displayChoiceLabel(choice, kind: "permissions"))
+                                            .foregroundStyle(Theme.ink)
+                                        Spacer()
+                                        if choice.id == currentID {
+                                            Image(systemName: "checkmark")
+                                                .foregroundStyle(Theme.live)
+                                        }
+                                    }
+                                }
+                                .disabled(!canEdit)
+                            }
                         }
                     }
                 }
@@ -1236,6 +1274,11 @@ struct FleetConversationView: View {
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) {
                     Button("Done") { showingSessionSettings = false }
+                }
+            }
+            .task {
+                if sessionSettings == nil && !loadingSettings {
+                    await loadSettings()
                 }
             }
         }
@@ -1516,16 +1559,22 @@ struct FleetConversationView: View {
         let req = UUID()
         settingsRequestID = req
         loadingSettings = true
+        settingsLoadError = nil
         defer { if settingsRequestID == req { loadingSettings = false } }
         do {
             let fresh = try await model.client.fleetThreadSettings(key: targetKey)
             try Task.checkCancellation()
             guard settingsRequestID == req, activeThread.key == targetKey else { return }
             sessionSettings = fresh
+            settingsLoadError = nil
             model.cachedThreadSettings[targetKey] = fresh
         } catch is CancellationError {
+        } catch let err as DaemonError {
+            guard settingsRequestID == req, activeThread.key == targetKey else { return }
+            settingsLoadError = SupervisorFormat.errorCopy(err).headline
         } catch {
-            // Silently degrade on hubs or sessions that don't expose Paseo settings.
+            guard settingsRequestID == req, activeThread.key == targetKey else { return }
+            settingsLoadError = "Couldn't load session settings."
         }
     }
 

@@ -365,6 +365,8 @@ enum SupervisorFormat {
             return ("Supervisor isn't open to this phone.", "Update OpenAGI on your main. If the other tabs fail too, re-pair in Settings.")
         case .conflict:
             return ("Already answered or changed. Nothing was sent.", "It was answered, resolved or replaced before this went out. Review the current decision.")
+        case .invalidThreadKey:
+            return ("Can't open this thread.", "This thread identifier isn't recognized. Refresh Supervisor and try again.")
         case .mainConnection(let issue):
             return ("Main connection needs attention.", issue.message)
         default:
@@ -398,6 +400,9 @@ enum SupervisorFormat {
         }
         if error == .conflict || error == .notFound {
             return Note(text: errorCopy(.conflict).headline, isAlert: false)
+        }
+        if error == .invalidThreadKey {
+            return Note(text: "Can't open this thread.", isAlert: true)
         }
         return Note(text: errorCopy(error).headline, isAlert: true)
     }

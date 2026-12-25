@@ -16515,8 +16515,15 @@ Command preview: ${card.command ?? "(not supplied)"}`,
     }
     for (const host of Array.isArray(offlineHosts) ? offlineHosts : []) if (host?.serverId && offline.has(host.serverId)) offline.set(host.serverId, host);
     for (const [id, host] of offline) {
-      const name = host?.label && host.label !== id ? `${host.label} (${id})` : id;
-      health.offline(`paseo-host:${id}`, { detail: `${name}: ${host?.status ? `host status ${host.status}` : "not reachable from this computer"}`, nextRetryAt: new Date(at + this.scanIntervalMs).toISOString(), at });
+      const rawLabel = String(host?.label ?? "").trim();
+      const cleanLabel = rawLabel && !/^srv_/i.test(rawLabel) && rawLabel !== id ? rawLabel : null;
+      const display = cleanLabel ?? "Coding host";
+      health.offline(`paseo-host:${id}`, {
+        label: cleanLabel,
+        detail: `${display}: ${host?.status ? `host status ${host.status}` : "not reachable from this computer"}`,
+        nextRetryAt: new Date(at + this.scanIntervalMs).toISOString(),
+        at
+      });
     }
     // A host this scan read keeps its last good check, so once it goes
     // offline its row says how old its chats are. A host neither read nor
@@ -16527,7 +16534,9 @@ Command preview: ${card.command ?? "(not supplied)"}`,
       for (const host of read) {
         if (!host?.serverId || offline.has(host.serverId)) continue;
         const source = `paseo-host:${host.serverId}`;
-        health.ok(source, { at, detail: host.label && host.label !== host.serverId ? `${host.label} (${host.serverId})` : host.serverId });
+        const rawLabel = String(host?.label ?? "").trim();
+        const cleanLabel = rawLabel && !/^srv_/i.test(rawLabel) && rawLabel !== host.serverId ? rawLabel : null;
+        health.ok(source, { at, label: cleanLabel, detail: cleanLabel ?? "Coding host" });
         freshSources.add(source);
       }
       const known = new Set([...offline.keys(), ...read.map((host) => host?.serverId).filter(Boolean)].map((id) => `paseo-host:${id}`));

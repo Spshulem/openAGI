@@ -962,3 +962,20 @@ test("upgradePaseoSessionToFullAccess upgrades a Codex agent mode from auto to f
   assert.equal(upgraded.modeId, "full-access");
   assert.deepEqual(calls, ["full-access"]);
 });
+
+test("catalog fetch failure reports retryable error instead of claiming provider did not expose models", async () => {
+  const fake = makeFactory();
+  const failingFactory = () => {
+    const api = fake.factory();
+    api.providers = {
+      snapshot: async () => { throw new Error("Paseo provider snapshot timed out."); }
+    };
+    return api;
+  };
+  const result = await readPaseoSessionSettings(CONFIG, { serverId: "host-1", agentId: "agent-1", factory: failingFactory });
+  assert.equal(result.ok, true);
+  assert.equal(result.settings.retryable, true);
+  assert.match(result.settings.catalogError, /timed out/i);
+  assert.match(result.settings.unavailable.model, /couldn't load selectable models/i);
+  assert.doesNotMatch(result.settings.unavailable.model, /did not expose selectable models/i);
+});

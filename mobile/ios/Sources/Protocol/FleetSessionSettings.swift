@@ -115,6 +115,8 @@ public struct FleetSessionSettings: Decodable, Sendable, Equatable {
     public var unavailable: [String: String]
     public var pendingPermissionCount: Int
     public var takesEffect: String?
+    public var catalogError: String?
+    public var retryable: Bool?
 
     public var isBusy: Bool { status.lowercased() == "busy" }
     public var hasPendingPermissions: Bool { status.lowercased() == "pending" || pendingPermissionCount > 0 }
@@ -131,7 +133,9 @@ public struct FleetSessionSettings: Decodable, Sendable, Equatable {
         supported: FleetSessionSettingsSupported = FleetSessionSettingsSupported(),
         unavailable: [String: String] = [:],
         pendingPermissionCount: Int = 0,
-        takesEffect: String? = nil
+        takesEffect: String? = nil,
+        catalogError: String? = nil,
+        retryable: Bool? = nil
     ) {
         self.status = status
         self.provider = provider
@@ -144,11 +148,14 @@ public struct FleetSessionSettings: Decodable, Sendable, Equatable {
         self.unavailable = unavailable
         self.pendingPermissionCount = pendingPermissionCount
         self.takesEffect = takesEffect
+        self.catalogError = catalogError
+        self.retryable = retryable
     }
 
     private enum CodingKeys: String, CodingKey {
         case status, provider, serverId, agentId, targetFingerprint, authoritative
         case current, supported, unavailable, pendingPermissionCount, takesEffect
+        case catalogError, retryable
     }
 
     public init(from decoder: Decoder) throws {
@@ -164,6 +171,8 @@ public struct FleetSessionSettings: Decodable, Sendable, Equatable {
         unavailable = c.lenient([String: String].self, .unavailable) ?? [:]
         pendingPermissionCount = c.lenient(Int.self, .pendingPermissionCount) ?? 0
         takesEffect = c.lenient(String.self, .takesEffect)
+        catalogError = c.lenient(String.self, .catalogError)
+        retryable = c.lenient(Bool.self, .retryable)
     }
 }
 
