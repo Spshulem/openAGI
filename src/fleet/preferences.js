@@ -153,6 +153,34 @@ const HARD_RED_LINE_CARD_OPS = new Set(["merge", "merge_and_deploy", "ship", "me
 const SAFE_ANSWER_QUESTION_KINDS = new Set(["agent-ask", "agent-card"]);
 const HARD_RED_LINE_QUESTION_ANSWERS = new Set(["restart", "delete", "clean safe now", "archive", "fix it", "merge", "deploy", "ship"]);
 const HARD_RED_LINE_ACTIVE_WORK_OPS = new Set(["propose_archive", "confirm_done", "delete"]);
+// Red-line topics judged against the RESOLVED question/card/option text, not
+// just the owner's bare answer word ("yes" to "merge #1201?" MUST still gate).
+export const RED_LINE_CARD_CONTEXT_RE = /\b(?:merg(?:e|es|ed|ing)|admin\s+merge|deploy(?:s|ed|ing|ment)?|releas(?:e|es|ed|ing)|publish(?:es|ed|ing)?|ship\s+(?:it|this|to\s+prod)|prod(?:uction)?\s+(?:push|cut|release|deploy)|spend(?:ing)?|paid|billing|credits?|purchas(?:e|es|ed|ing)|charge|invoice|subscription|pricing|top[- ]?up|grant\s+(?:mcp\s+|repo\s+|admin\s+)?access|permission(?:s)?|secret|credential|api\s*key|token|delet(?:e|es|ed|ing|ion)|destroy|wipe|drop\s+table|force[- ]push|send\s+(?:an?\s+)?(?:email|imessage|sms|text|message\s+to)|reply\s+to\s+(?:the\s+)?customer|external\s+send|post\s+publicly|submit\s+to\s+(?:the\s+)?(?:app\s+store|marketplace|slack))\b|--admin\b/i;
+
+// Owner-typed answer to a non-red-line agent-ask / agent-card with verified
+// resolved card context from prepareApprovalArgs. Fails closed (returns false)
+// whenever resolved context is missing, value was defaulted rather than typed,
+// or any part of the question/option/answer touches a red-line topic.
+export function isSafeResolvedCardAnswer(args) {
+  if (!args || typeof args !== "object") return false;
+  if (String(args.cardId ?? "").trim().toLowerCase().startsWith("pref:")) return false;
+  if (String(args.op ?? "").trim().toLowerCase() !== "answer") return false;
+  const resolved = args.__resolvedCard;
+  if (!resolved || typeof resolved !== "object") return false;
+  if (resolved.hasExplicitValue !== true) return false;
+  const answer = typeof args.value === "string" ? args.value.trim() : "";
+  if (!answer) return false;
+  const kind = typeof resolved.kind === "string" ? resolved.kind.trim().toLowerCase() : "";
+  if (!kind || !SAFE_ANSWER_QUESTION_KINDS.has(kind)) return false;
+  if (String(resolved.cardKind ?? "").trim().toLowerCase() === "merge_ready") return false;
+  if (resolved.mergeAsk === true || resolved.risky === true) return false;
+  if (HARD_RED_LINE_QUESTION_ANSWERS.has(answer.toLowerCase())) return false;
+  if (RED_LINE_CARD_CONTEXT_RE.test(answer)) return false;
+  const contextText = String(resolved.resolvedText ?? "").trim();
+  if (!contextText || RED_LINE_CARD_CONTEXT_RE.test(contextText)) return false;
+  return true;
+}
+
 const HARD_RED_LINE_TOOLS = new Set([
   "fleet_admin_merge",
   "fleet_preferences",
@@ -178,6 +206,8 @@ export function isHardRedLineAction(toolName, args = null) {
     if (args.mergeAsk === true || args.risky === true) return true;
     const answer = String(args.answer ?? "").trim().toLowerCase();
     if (HARD_RED_LINE_QUESTION_ANSWERS.has(answer)) return true;
+    const resolvedQText = String(args.__resolvedQuestion?.resolvedText ?? args.questionText ?? args.title ?? "").trim();
+    if (resolvedQText && RED_LINE_CARD_CONTEXT_RE.test(resolvedQText) && AFFIRMATIVE_ANSWERS.has(answer)) return true;
     if (Object.hasOwn(args, "questionKind")) {
       const kind = typeof args.questionKind === "string" ? args.questionKind.trim().toLowerCase() : "";
       if (!kind || !SAFE_ANSWER_QUESTION_KINDS.has(kind)) return true;
@@ -201,6 +231,7 @@ export function isHardRedLineAction(toolName, args = null) {
   if (toolName === "fleet_act_card" || toolName === "fleet_batch_cards") {
     const isPrefCard = (item) => String(item?.cardId ?? "").trim().toLowerCase().startsWith("pref:");
     if (isPrefCard(args)) return true;
+    if (toolName === "fleet_act_card" && isSafeResolvedCardAnswer(args)) return false;
     const op = String(args?.op ?? "").trim().toLowerCase();
     if (!op || HARD_RED_LINE_CARD_OPS.has(op) || !SAFE_CARD_TRIAGE_OPS.has(op)) return true;
     if (Array.isArray(args?.pinnedTargets)) {
@@ -224,6 +255,9 @@ const TOOL_TO_AUTO_APPROVE_CATEGORY = Object.freeze(
 export function autoApproveCategoryForTool(toolName, args = null) {
   if (typeof toolName !== "string" || !toolName) return null;
   if (isHardRedLineAction(toolName, args)) return null;
+  if (toolName === "fleet_act_card" && isSafeResolvedCardAnswer(args)) {
+    return "session_messaging";
+  }
   if (toolName === "fleet_dispatch_goal") {
     const pinnedAction = String(args?.pinnedAction ?? "").trim().toLowerCase();
     const mode = String(args?.mode ?? "").trim().toLowerCase();

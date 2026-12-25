@@ -1887,7 +1887,23 @@ export function buildSupervisorCard(
   }
   const storedRef = question.prRef ?? row?.pr?.ref ?? snap?.pr?.ref ?? thread?.prRefs?.[0] ?? null;
   const rawCandidatePrRef = prOnlyInRecoveryContext(question, storedRef) ? null : storedRef;
-  const fallbackRepo = row?.repo ?? thread?.repo ?? snap?.repo ?? parsePrRef(rawCandidatePrRef)?.repo ?? null;
+  const uniqueRepoForSlug = (rawName) => {
+    const slug = String(rawName ?? "").trim().toLowerCase();
+    if (!slug || slug.includes("/")) return null;
+    const matches = [...allKnownRepos].filter((repo) => {
+      const parts = String(repo ?? "").split("/");
+      return parts.length === 2 && parts[1].toLowerCase() === slug;
+    });
+    return matches.length === 1 ? matches[0] : null;
+  };
+  const fallbackRepo = row?.repo
+    ?? thread?.repo
+    ?? snap?.repo
+    ?? parsePrRef(rawCandidatePrRef)?.repo
+    ?? uniqueRepoForSlug(question.project)
+    ?? uniqueRepoForSlug(thread?.project)
+    ?? uniqueRepoForSlug(thread?.workspace)
+    ?? null;
   const explicitPrRef = extractExplicitQuestionPrRef(question, fallbackRepo, { knownRepos: allKnownRepos, knownPrRefs: allKnownPrRefs });
   const rawPrConflictsWithNamedRepo = Boolean(rawCandidatePrRef && hasConflictingNamedRepoPr(question, rawCandidatePrRef));
   const rawThreadPr = primaryKey ? prsByKey.get(primaryKey) : null;
@@ -2248,7 +2264,9 @@ export function buildSupervisorCard(
   // Questions saved with the ask (once answering started) win over a
   // re-parse of excerpts that may no longer hold the whole list. Backfill
   // inferred Yes/No choices onto legacy saved defs that stored choices: [].
-  const savedDefs = Array.isArray(question.meta?.questionItemDefs) && question.meta.questionItemDefs.length >= 2
+  const isReviewSavedDefs = question.meta?.questionItemDefsSource === "review";
+  const savedDefs = Array.isArray(question.meta?.questionItemDefs)
+    && (isReviewSavedDefs ? question.meta.questionItemDefs.length >= 1 : question.meta.questionItemDefs.length >= 2)
     ? question.meta.questionItemDefs.map((it) => {
         const cleanedCtx = it?.context && !isBoilerplateLeadIn(it.context) ? it.context : null;
         const choices = Array.isArray(it?.choices) && it.choices.length > 0 ? it.choices : inferChoices(it?.question ?? "");
@@ -2264,7 +2282,7 @@ export function buildSupervisorCard(
       : []));
   let questionItems = null;
   const hasStructuredCardItems = Boolean(structuredAgentCardItems && structuredAgentCardItems.length >= 1);
-  if (hasStructuredCardItems || (itemsEligible && parsedItems.length >= 2)) {
+  if (hasStructuredCardItems || (isReviewSavedDefs && savedDefs && savedDefs.length >= 1) || (itemsEligible && parsedItems.length >= 2)) {
     const main = (hasStructuredCardItems || savedDefs) ? null : mainDecisionItem(decisionContext, parsedItems);
     const totalQuestions = hasStructuredCardItems ? parsedItems.length : (savedDefs ? (question.meta?.questionItemsTotal ?? null) : (parsedItems.truncated ?? null));
     const { items: rawItems, summary } = withItemState(main ? [main, ...parsedItems] : parsedItems, question.meta?.itemAnswers ?? {}, { totalQuestions: totalQuestions ? totalQuestions + (main ? 1 : 0) : null });
@@ -2277,13 +2295,22 @@ export function buildSupervisorCard(
       const later = { ...LATER_ACTION };
       aligned = { primaryAction: review, secondaryAction: later, extraActions: [] };
       suggestedReplies = [];
-      decisionView.decision = {
-        question: summary.truncated
-          ? `${summary.totalQuestions} separate questions need your answers; the first ${summary.total} are here. Answer them one at a time, then reply in the chat for the rest.`
-          : `${summary.total} separate questions need your answers${main ? ", starting with the agent's main decision" : ""}. Answer them one at a time; any you skip stay open.`,
-        options: [],
-        unknown: false
-      };
+      const hasReviewedDecision = Boolean(question.reviewBrief?.decision && String(question.reviewBrief.decision).trim());
+      if (hasReviewedDecision) {
+        decisionView.decision = {
+          question: decisionView.decision?.question || String(question.reviewBrief.decision).trim(),
+          options: [],
+          unknown: false
+        };
+      } else {
+        decisionView.decision = {
+          question: summary.truncated
+            ? `${summary.totalQuestions} separate questions need your answers; the first ${summary.total} are here. Answer them one at a time, then reply in the chat for the rest.`
+            : `${summary.total} separate questions need your answers${main ? ", starting with the agent's main decision" : ""}. Answer them one at a time; any you skip stay open.`,
+          options: [],
+          unknown: false
+        };
+      }
       // Recommendations belong to each question; a card-level "approve the
       // recommended choices" is never an option or an answer.
       const recText = decisionView.recommendation?.why ?? "";
@@ -2313,7 +2340,7 @@ export function buildSupervisorCard(
   for (const field of ["context", "goal", "whatChanged", "whereItStands", "currentState", "decision", "details", "verified", "blocked"]) {
     if (typeof brief[field] === "string" && brief[field]) brief[field] = cleanDecisionProse(brief[field], { max: field === "details" ? 2400 : 1100, keepLines: true }) ?? brief[field];
   }
-  if (recommendation) recommendation = cleanDecisionProse(recommendation, { max: 240 }) ?? recommendation;
+  if (recommendation) recommendation = cleanDecisionProse(recommendation, { max: 600 }) ?? recommendation;
   // Boilerplate that would steer the owner to an admin bypass is not shown
   // as the recommendation.
   if (decisionView.recommendation.unknown && decisionView.decision.options.some((o) => o.adminBypass)) recommendation = null;

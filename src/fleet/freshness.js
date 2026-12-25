@@ -48,7 +48,7 @@ function hhmm(value) {
   return ms === null ? null : `${new Date(ms).toISOString().slice(11, 16)} UTC`;
 }
 
-const OPAQUE_SERVER_ID_RE = /^(?:paseo-host:)?srv_[A-Za-z0-9_-]+$/i;
+const OPAQUE_SERVER_ID_RE = /^(?:paseo[- ]host[:\s]+)?srv_[A-Za-z0-9_-]+$/i;
 
 function cleanHostLabel(raw) {
   const value = String(raw ?? "").trim();

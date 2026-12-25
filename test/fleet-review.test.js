@@ -635,6 +635,7 @@ test("the review's schema and verdict contract include optional executive brief 
             title: { type: "string" },
             options: { type: "array", items: { type: "string" } },
             duplicateOf: { type: "string" },
+            sameDecisionAs: { type: "string" },
             briefContext: { type: "string" },
             briefSummary: { type: "string" },
             briefDecision: { type: "string" },
@@ -651,7 +652,43 @@ test("the review's schema and verdict contract include optional executive brief 
               }
             },
             recommendation: { type: "string" },
-            suggestedReplies: { type: "array", items: { type: "string" } }
+            suggestedReplies: { type: "array", items: { type: "string" } },
+            items: {
+              type: "array",
+              items: {
+                type: "object",
+                properties: {
+                  header: { type: "string" },
+                  question: { type: "string" },
+                  whyPaused: { type: "string" },
+                  context: { type: "string" },
+                  options: {
+                    type: "array",
+                    items: {
+                      type: "object",
+                      properties: { label: { type: "string" }, consequence: { type: "string" } },
+                      required: ["label", "consequence"],
+                      additionalProperties: false
+                    }
+                  },
+                  recommendedOption: { type: "string" },
+                  recommendation: { type: "string" },
+                  unblocks: { type: "string" },
+                  allowFreeText: { type: "boolean" },
+                  prStories: {
+                    type: "array",
+                    items: {
+                      type: "object",
+                      properties: { ref: { type: "string" }, userStory: { type: "string" } },
+                      required: ["ref", "userStory"],
+                      additionalProperties: false
+                    }
+                  }
+                },
+                required: ["question"],
+                additionalProperties: false
+              }
+            }
           },
           required: ["id", "decision", "category", "reason"],
           additionalProperties: false
@@ -662,7 +699,19 @@ test("the review's schema and verdict contract include optional executive brief 
     additionalProperties: false
   });
   const item = REVIEW_SCHEMA_CODEX.properties.reviews.items;
-  assert.deepEqual(item.required, ["id", "decision", "category", "reason", "title", "options", "duplicateOf", "briefContext", "briefSummary", "briefDecision", "optionConsequences", "recommendation", "suggestedReplies"]);
+  assert.deepEqual(item.required, ["id", "decision", "category", "reason", "title", "options", "duplicateOf", "sameDecisionAs", "briefContext", "briefSummary", "briefDecision", "optionConsequences", "recommendation", "suggestedReplies", "items"]);
+  // Verify EVERY nested object in REVIEW_SCHEMA_CODEX satisfies Codex strict mode.
+  function assertCodexStrict(node, label = "root") {
+    if (!node || typeof node !== "object") return;
+    const types = Array.isArray(node.type) ? node.type : [node.type];
+    if (types.includes("object") && node.properties) {
+      assert.equal(node.additionalProperties, false, `${label} must set additionalProperties: false`);
+      assert.deepEqual(node.required, Object.keys(node.properties), `${label} must require every property`);
+      for (const [k, v] of Object.entries(node.properties)) assertCodexStrict(v, `${label}.${k}`);
+    }
+    if (types.includes("array") && node.items) assertCodexStrict(node.items, `${label}[]`);
+  }
+  assertCodexStrict(REVIEW_SCHEMA_CODEX);
   assert.deepEqual(item.properties.title, { type: ["string", "null"] });
   assert.deepEqual(item.properties.options, { type: ["array", "null"], items: { type: "string" } });
   assert.deepEqual(item.properties.optionConsequences, {
@@ -680,8 +729,8 @@ test("the review's schema and verdict contract include optional executive brief 
   // The same codex answer and Claude answer give the same verdicts.
   const questions = [question({ id: "fq_a" }), question({ id: "fq_b", threadKey: "codex:t2" })];
   const viaCodex = reviewRun({ codexOut: { reviews: [
-    { id: "fq_a", decision: "close", category: "stale", reason: "PR #7 merged", title: null, options: null, duplicateOf: null, briefContext: null, briefSummary: null, briefDecision: null, optionConsequences: null, recommendation: null, suggestedReplies: null },
-    { id: "fq_b", decision: "keep", category: "live", reason: "still blocked", title: null, options: null, duplicateOf: null, briefContext: "Auth migration", briefSummary: "Tests pass", briefDecision: "Merge?", optionConsequences: [{ option: "Merge", consequence: "Merges PR #7 to main." }], recommendation: "Safe to merge", suggestedReplies: ["Ship it", "Hold"] }
+    { id: "fq_a", decision: "close", category: "stale", reason: "PR #7 merged", title: null, options: null, duplicateOf: null, sameDecisionAs: null, briefContext: null, briefSummary: null, briefDecision: null, optionConsequences: null, recommendation: null, suggestedReplies: null, items: null },
+    { id: "fq_b", decision: "keep", category: "live", reason: "still blocked", title: null, options: null, duplicateOf: null, sameDecisionAs: null, briefContext: "Auth migration", briefSummary: "Tests pass", briefDecision: "Merge?", optionConsequences: [{ option: "Merge", consequence: "Merges PR #7 to main." }], recommendation: "Safe to merge", suggestedReplies: ["Ship it", "Hold"], items: null }
   ] } });
   const codexVerdicts = await reviewQuestions({ questions, now: NOW, runModel: createReviewRunner({ config: codexConfig(t), run: viaCodex.run, env: { PATH: "/usr/bin" } }) });
   const claudeVerdicts = await reviewQuestions({ questions, now: NOW, runModel: async () => ({ reviews: [
@@ -692,4 +741,138 @@ test("the review's schema and verdict contract include optional executive brief 
   assert.deepEqual(codexVerdicts.find((v) => v.id === "fq_b").brief.optionConsequences, [
     { option: "Merge", consequence: "Merges PR #7 to main." }
   ]);
+});
+
+test("reviewed items validate cleanliness, freeze IDs once answered, and sameDecisionAs skips approvals", async (t) => {
+  const { FleetStore } = await import("../src/fleet/store.js");
+  const { buildPrMetaLiteQuery, fetchPrMetaLite } = await import("../src/fleet/sources/github.js");
+  const q1 = question({
+    id: "fq_multi",
+    kind: "agent-ask",
+    body: "1. Which cache should we use?\n2. Should we keep retries?",
+    askContext: "1. Which cache should we use?\n2. Should we keep retries?",
+    prRef: null
+  });
+  const q2 = question({ id: "fq_dup_other", kind: "agent-ask", threadKey: "codex:t9", title: "Pick cache", body: "Which cache should we use?", prRef: null });
+
+  // Invalid items (duplicate option label) -> rejected safely (no items attached).
+  const badVerdicts = await reviewQuestions({
+    questions: [q1],
+    now: NOW,
+    runModel: async () => ({
+      reviews: [{
+        id: "fq_multi", decision: "keep", category: "live", reason: "needs choice",
+        items: [
+          { question: "Which cache should we use?", options: [{ label: "Redis", consequence: "fast" }, { label: "redis", consequence: "dup" }] },
+          { question: "Should we keep retries?", options: [{ label: "Yes", consequence: "safer" }] }
+        ]
+      }]
+    })
+  });
+  assert.equal(badVerdicts[0].items, undefined);
+
+  // Valid reviewed items + non-red-line sameDecisionAs.
+  const goodVerdicts = await reviewQuestions({
+    questions: [q1, q2],
+    now: NOW,
+    runModel: async () => ({
+      reviews: [
+        {
+          id: "fq_multi", decision: "keep", category: "live", reason: "needs choice",
+          items: [
+            { header: "Cache", question: "Which cache should we use?", options: [{ label: "Redis", consequence: "shared" }, { label: "Memory", consequence: "local" }], recommendedOption: "Redis", allowFreeText: true },
+            { header: "Retries", question: "Should we keep retries?", options: [{ label: "Yes", consequence: "safer" }, { label: "No", consequence: "faster fail" }], recommendedOption: "Yes", allowFreeText: true }
+          ]
+        },
+        { id: "fq_dup_other", decision: "keep", category: "live", reason: "same ask", sameDecisionAs: "fq_multi" }
+      ]
+    })
+  });
+  assert.equal(goodVerdicts[0].items.length, 2);
+  assert.equal(goodVerdicts[1].sameDecisionAs, "fq_multi");
+
+  // Freeze item IDs once any item is answered in FleetStore.recordReview.
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "fleet-rv-freeze-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const store = new FleetStore({ dir });
+  const saved = store.upsertQuestion({ dedupeKey: "ask:freeze", kind: "agent-ask", title: "Two questions", body: "1. A?\n2. B?", threadKey: "codex:t1" });
+  store.recordReview(saved.id, { items: goodVerdicts[0].items, reason: "ok", category: "live" });
+  const firstIds = store.question(saved.id).meta.questionItemDefs.map((i) => i.itemId);
+  assert.equal(firstIds.length, 2);
+  assert.equal(store.question(saved.id).meta.questionItemDefsSource, "review");
+  store.recordQuestionItemAnswers(saved.id, { [firstIds[0]]: { status: "delivered", answer: "Redis" } }, { now: NOW });
+  store.recordReview(saved.id, {
+    items: [{ header: "Changed", question: "Totally new question one?", choices: ["X"] }],
+    reason: "refresh",
+    category: "live"
+  });
+  assert.deepEqual(store.question(saved.id).meta.questionItemDefs.map((i) => i.itemId), firstIds, "item IDs must freeze once any item is answered");
+
+  // fetchPrMetaLite returns batched metadata without reviewThreads/comments.
+  const q = buildPrMetaLiteQuery([{ repo: "acme/app", number: 101 }, { repo: "acme/app", number: 102 }]);
+  assert.doesNotMatch(q, /reviewThreads|comments\(/);
+  const meta = await fetchPrMetaLite(
+    ["acme/app#101", "acme/app#102"],
+    { bins: { gh: "gh" } },
+    {
+      run: async () => ({
+        code: 0,
+        stdout: JSON.stringify({
+          data: {
+            rateLimit: { cost: 1, remaining: 4999, resetAt: "2026-12-26T00:00:00Z" },
+            r0: {
+              p101: { number: 101, title: "feat: login", body: "Users can sign in.", state: "OPEN", isDraft: false, url: "https://github.com/acme/app/pull/101", additions: 10, deletions: 2, changedFiles: 1, commits: { nodes: [{ commit: { statusCheckRollup: { state: "SUCCESS" } } }] } },
+              p102: { number: 102, title: "fix: typo", body: "", state: "OPEN", isDraft: true, url: "https://github.com/acme/app/pull/102", additions: 1, deletions: 1, changedFiles: 1, commits: { nodes: [{ commit: { statusCheckRollup: { state: "PENDING" } } }] } }
+            }
+          }
+        })
+      })
+    }
+  );
+  assert.equal(meta.get("acme/app#101").ciState, "SUCCESS");
+  assert.equal(meta.get("acme/app#102").isDraft, true);
+
+  // Single-item reviewed questionItemDefs survives recordQuestionItemAnswers.
+  const single = store.upsertQuestion({ dedupeKey: "ask:single-review", kind: "agent-ask", title: "Pick cache", body: "Which cache?", threadKey: "codex:t2" });
+  store.recordReview(single.id, {
+    items: [{ header: "Cache", question: "Which cache should we use?", choices: ["Redis", "Memory"], recommendation: "Redis" }],
+    reason: "single reviewed item",
+    category: "live"
+  });
+  const singleId = store.question(single.id).meta.questionItemDefs[0].itemId;
+  store.recordQuestionItemAnswers(single.id, { [singleId]: { status: "delivered", answer: "Redis" } }, { now: NOW });
+  assert.equal(store.question(single.id).meta.questionItemDefs.length, 1);
+  assert.equal(store.question(single.id).meta.questionItemDefs[0].itemId, singleId);
+
+  // cleanReviewedItems maps a unique "#101" prStories ref to canonical "acme/app#101".
+  const prQ = question({
+    id: "fq_pr_story",
+    kind: "agent-ask",
+    title: "Merge #101?",
+    body: "Should I merge #101?",
+    prRef: "acme/app#101"
+  });
+  const storyVerdicts = await reviewQuestions({
+    questions: [prQ],
+    now: NOW,
+    contextFor: () => ({
+      referencedPrs: [{ ref: "acme/app#101", title: "feat: login", bodySummary: "Users can sign in.", state: "OPEN", isDraft: false, ciState: "SUCCESS" }]
+    }),
+    runModel: async () => ({
+      reviews: [{
+        id: "fq_pr_story",
+        decision: "keep",
+        category: "live",
+        reason: "needs merge approval",
+        items: [{
+          header: "Merge",
+          question: "Should I merge #101?",
+          options: [{ label: "Yes", consequence: "merges login PR" }, { label: "No", consequence: "leaves open" }],
+          prStories: [{ ref: "#101", userStory: "Users can sign in." }]
+        }]
+      }]
+    })
+  });
+  assert.equal(storyVerdicts[0].items[0].prStories[0].ref, "acme/app#101");
+  assert.equal(storyVerdicts[0].items[0].prStories[0].userStory, "Users can sign in.");
 });

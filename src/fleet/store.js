@@ -1724,7 +1724,7 @@ export class FleetStore {
     return { ...question };
   }
 
-  recordReview(id, { title = null, options = null, fingerprint = null, reason = null, category = null, brief = null, recommendation = null, suggestedReplies = null, prEvidenceMissing = false } = {}) {
+  recordReview(id, { title = null, options = null, fingerprint = null, reason = null, category = null, brief = null, recommendation = null, suggestedReplies = null, items = null, sameDecisionAs = null, prEvidenceMissing = false } = {}) {
     const question = this._findQuestion(id);
     if (!question || question.status !== "open") return null;
     const now = iso(this.now());
@@ -1742,10 +1742,10 @@ export class FleetStore {
     const streak = fingerprint && fingerprint === question.reviewFingerprint ? (question.reviewStreak ?? 0) + 1 : 0;
     const nextBrief = (brief && typeof brief === "object") || recommendation || (Array.isArray(suggestedReplies) && suggestedReplies.length)
       ? {
-          context: brief?.context ? clampText(redactSecrets(brief.context), 600) : (question.reviewBrief?.context ?? null),
-          whatChanged: brief?.whatChanged ? clampText(redactSecrets(brief.whatChanged), 500) : (question.reviewBrief?.whatChanged ?? null),
-          decision: brief?.decision ? clampText(redactSecrets(brief.decision), 260) : (question.reviewBrief?.decision ?? null),
-          recommendation: recommendation ? cleanBriefField(recommendation, 420) : (question.reviewBrief?.recommendation ?? null),
+          context: brief?.context ? clampText(redactSecrets(brief.context), 1200) : (question.reviewBrief?.context ?? null),
+          whatChanged: brief?.whatChanged ? clampText(redactSecrets(brief.whatChanged), 1600) : (question.reviewBrief?.whatChanged ?? null),
+          decision: brief?.decision ? clampText(redactSecrets(brief.decision), 800) : (question.reviewBrief?.decision ?? null),
+          recommendation: recommendation ? cleanBriefField(recommendation, 600) : (question.reviewBrief?.recommendation ?? null),
           suggestedReplies: Array.isArray(suggestedReplies) && suggestedReplies.length
             ? suggestedReplies.slice(0, 4).map((item) => clampText(redactSecrets(item), 120)).filter(Boolean)
             : (question.reviewBrief?.suggestedReplies ?? []),
@@ -1754,13 +1754,49 @@ export class FleetStore {
                 optionConsequences: brief.optionConsequences
                   .filter((oc) => isObject(oc) && typeof oc.option === "string" && oc.option.trim() && typeof oc.consequence === "string" && oc.consequence.trim())
                   .slice(0, 5)
-                  .map((oc) => ({ option: clampText(redactSecrets(oc.option), 80), consequence: clampText(redactSecrets(oc.consequence), 240) }))
+                  .map((oc) => ({ option: clampText(redactSecrets(oc.option), 120), consequence: clampText(redactSecrets(oc.consequence), 400) }))
               }
             : (Array.isArray(question.reviewBrief?.optionConsequences) && question.reviewBrief.optionConsequences.length
                 ? { optionConsequences: question.reviewBrief.optionConsequences }
                 : {}))
         }
       : (question.reviewBrief ?? null);
+    // Freeze question item IDs once the owner has answered/skipped/queued any
+    // item so subsequent review refreshes never shift or lose partial answers.
+    const hasAnsweredItems = Object.values(question.meta?.itemAnswers ?? {}).some(
+      (entry) => entry && entry.status && entry.status !== "unanswered"
+    );
+    if (Array.isArray(items) && items.length > 0 && !hasAnsweredItems) {
+      question.meta ??= {};
+      question.meta.questionItemDefs = items.map((it, idx) => {
+        const index = Number.isFinite(Number(it?.index)) ? Number(it.index) : idx + 1;
+        const label = it?.label ?? it?.header ?? null;
+        const basis = String(label || it?.question || "").toLowerCase().replace(/[^a-z0-9]+/g, " ").trim().slice(0, 80);
+        const itemId = it?.itemId || `rv${index}-${shortHash(basis).slice(0, 8)}`;
+        return {
+          itemId,
+          index,
+          label,
+          header: label,
+          question: it.question,
+          whyPaused: it.whyPaused ?? null,
+          context: it.context ?? null,
+          choices: Array.isArray(it.choices) ? it.choices : [],
+          ...(Array.isArray(it.optionDetails) && it.optionDetails.length ? { optionDetails: it.optionDetails } : {}),
+          recommendedChoice: it.recommendedChoice ?? null,
+          recommendation: it.recommendation ?? null,
+          unblocks: it.unblocks ?? null,
+          freeText: it.freeText !== false,
+          ...(Array.isArray(it.prStories) && it.prStories.length ? { prStories: it.prStories } : {}),
+          source: "review"
+        };
+      });
+      question.meta.questionItemDefsSource = "review";
+      question.meta.questionItemsTotal = question.meta.questionItemDefs.length;
+    }
+    if (sameDecisionAs && sameDecisionAs !== id) {
+      question.sameDecisionAs = sameDecisionAs;
+    }
     Object.assign(question, {
       reviewedAt: now, reviewFingerprint: fingerprint, reviewReason: clampText(reason, 160) || null, reviewCategory: category ?? null,
       reviewDeferredAt: null,
@@ -1876,9 +1912,10 @@ export class FleetStore {
     }
     // The questions themselves are kept with the ask once answering starts:
     // the agent's full message may later be gone from the excerpts.
-    const keepDefs = Array.isArray(meta.questionItemDefs) && meta.questionItemDefs.length >= 2
+    const minDefs = meta.questionItemDefsSource === "review" ? 1 : 2;
+    const keepDefs = Array.isArray(meta.questionItemDefs) && meta.questionItemDefs.length >= minDefs
       ? meta.questionItemDefs
-      : (Array.isArray(defs) && defs.length >= 2 ? defs.slice(0, 25) : null);
+      : (Array.isArray(defs) && defs.length >= minDefs ? defs.slice(0, 25) : null);
     const keepTotal = Number.isFinite(meta.questionItemsTotal) ? meta.questionItemsTotal : (Number.isFinite(total) && total > 0 ? total : null);
     question.meta = { ...meta, itemAnswers: current, ...(keepDefs ? { questionItemDefs: keepDefs } : {}), ...(keepTotal ? { questionItemsTotal: keepTotal } : {}) };
     this._save();

@@ -15,7 +15,7 @@ export const MAX_QUESTION_ITEMS = 20;
 export const GROUP_OPTION_RE = /^\s*(?:answer\s+(?:all|every|each)(?:\s+(?:the|of\s+the))?\s+questions?|approve\s+(?:all\s+)?(?:the\s+)?recommend(?:ed|ations?)(?:\s+(?:choices|options|answers))?|accept\s+(?:all\s+)?(?:the\s+)?recommend(?:ed|ations?)(?:\s+choices)?|approve\s+all|resolve\s+all\s+(?:release\s+)?decisions)\s*$/i;
 
 const ITEM_START_RE = /^\s*(?:[-*•]\s*)?(\d{1,2})[.)]\s+(.*)$/;
-const LABEL_RE = /^\*\*([^*]{2,80}?)\s*:?\s*\*\*\s*:?\s*(.*)$|^([A-Z][^:?.!]{1,60}):\s+(.*)$/;
+const LABEL_RE = /^\*\*([^*?]{2,80}?):\*\*\s*(.*)$|^\*\*([^*?]{2,80}?)\*\*:\s*(.*)$|^([A-Z][^:?.!]{1,60}):\s+(.*)$/;
 const YES_NO_RE = /^(?:should|shall|is|are|do|does|did|can|could|may|will|would|must|has|have)\b/i;
 const IMPERATIVE_YES_NO_RE = /^(?:deploy|merge|publish|ship|release|send|push|delete|remove|drop|create|add|run|start|stop|approve|close|open|update|retry|restart|keep|use|enable|disable|switch|allow|proceed|continue|confirm|submit|apply|install|upgrade|migrate|revert|rollback|post|share|trigger|re-?run|rebuild|archive|unblock|pin|unpin|reset|clear)\b/i;
 const LEAD_IN_BOILERPLATE_RE = /^(?:nothing\s+has\s+merged\s+yet\.?|original\s+questions?(?:,\s*unchanged)?:?|questions?:?|decisions?\s+needed:?|please\s+answer:?|to\s+proceed:?)$/i;
@@ -40,6 +40,7 @@ export function isBoilerplateLeadIn(text) {
 function clean(text, max = 400) {
   const t = String(text ?? "")
     .replace(/\*\*([^*]+)\*\*/g, "$1")
+    .replace(/(^|\s)\*\*(?=\S)|(?<=\S)\*\*(?=\s|$|[:.,;?!])/g, "$1")
     .replace(/`([^`]+)`/g, "$1")
     .replace(/\s+/g, " ")
     .trim();
@@ -171,25 +172,27 @@ export function extractQuestionItems(text) {
     if (!nonBoilerplate || isBoilerplateLeadIn(nonBoilerplate)) continue;
     leadInLines.unshift(nonBoilerplate);
   }
-  const rawLeadIn = clean(leadInLines.join(" "), 220);
+  const rawLeadIn = clean(leadInLines.join(" "), 600);
   const leadInContext = rawLeadIn.length >= 20 && !isBoilerplateLeadIn(rawLeadIn) ? rawLeadIn : null;
   // More than the walkthrough can show: the list is marked truncated so
   // answering the shown questions never closes the ask.
   const truncated = list.length > MAX_QUESTION_ITEMS;
   const out = list.slice(0, MAX_QUESTION_ITEMS).map((it) => {
     const raw = it.body.trim();
-    // A bold prefix is a label only when question text follows it; a fully
-    // bolded question ("**Should we add Redis?**") is the question itself.
+    // A bold prefix is a label only when a colon marks it AND question text
+    // follows it; a bolded question stem ("**Should we add Redis?**") stays whole.
     const lm0 = LABEL_RE.exec(raw);
-    const lm = lm0 && String(lm0[2] ?? lm0[4] ?? "").trim() ? lm0 : null;
-    const label = lm ? clean(lm[1] ?? lm[3], 80).replace(/:$/, "") : null;
-    const rest = lm ? (lm[2] ?? lm[4] ?? "") : raw;
+    const rawLabel = lm0 ? (lm0[1] ?? lm0[3] ?? lm0[5] ?? "") : "";
+    const rawRest = lm0 ? (lm0[2] ?? lm0[4] ?? lm0[6] ?? "") : "";
+    const lm = lm0 && String(rawRest).trim() ? lm0 : null;
+    const label = lm ? clean(rawLabel, 80).replace(/:$/, "") : null;
+    const rest = lm ? rawRest : raw;
     const parts = sentences(rest);
     const questionParts = parts.filter((s) => /\?/.test(s));
-    const question = clean(questionParts.length ? questionParts.join(" ") : rest, 400);
-    const recommendation = clean(parts.find((s) => RECOMMEND_RE.test(s) && !/\?\s*$/.test(s)) ?? "", 240) || null;
-    const unblocks = clean(parts.find((s) => UNBLOCKS_RE.test(s) && !/\?\s*$/.test(s) && s !== recommendation) ?? "", 240) || null;
-    const ownContext = clean(parts.filter((s) => !/\?/.test(s) && s !== recommendation && s !== unblocks).join(" "), 300) || null;
+    const question = clean(questionParts.length ? questionParts.join(" ") : rest, 1200);
+    const recommendation = clean(parts.find((s) => RECOMMEND_RE.test(s) && !/\?\s*$/.test(s)) ?? "", 600) || null;
+    const unblocks = clean(parts.find((s) => UNBLOCKS_RE.test(s) && !/\?\s*$/.test(s) && s !== recommendation) ?? "", 600) || null;
+    const ownContext = clean(parts.filter((s) => !/\?/.test(s) && s !== recommendation && s !== unblocks).join(" "), 1200) || null;
     const qPrefix = question.toLowerCase().slice(0, 30);
     const context = ownContext || (leadInContext && (!qPrefix || !leadInContext.toLowerCase().includes(qPrefix)) ? leadInContext : null);
     return {
@@ -246,27 +249,62 @@ function combinesItems(question, options, items) {
 }
 
 export function mainDecisionItem(ctx, items = []) {
-  const question = clean(ctx?.decision ?? "", 400);
+  const question = clean(ctx?.decision ?? "", 1200);
   // A headline decision without listed options is still asked, in words.
   if (!ctx?.agentSupplied || !question) return null;
   const key = (t) => String(t ?? "").toLowerCase().replace(/[^a-z0-9]+/g, " ").trim().slice(0, 60);
   if (items.some((it) => key(it.question) && (key(it.question).includes(key(question).slice(0, 40)) || key(question).includes(key(it.question).slice(0, 40))))) return null;
+  // A headline that contains inline numbering "(1)...(2)..." or shares >=2
+  // distinctive terms with >=2 items simply restates the numbered questions.
+  if (items.length >= 2) {
+    if (/\(1\)[\s\S]{1,400}\(2\)/.test(question)) return null;
+    const qTerms = distinctive(question);
+    const coveredItems = items.filter((it) => {
+      const itTerms = distinctive(`${it.label ?? ""} ${it.question ?? ""}`);
+      let hits = 0;
+      for (const w of itTerms) {
+        if (qTerms.has(w)) hits += 1;
+        if (hits >= 2) return true;
+      }
+      return false;
+    }).length;
+    if (coveredItems >= 2) return null;
+  }
   // A headline that only combines the numbered questions ("520 or 630
   // credits/hour; report credits charged or waived") repeats them: the
   // separate questions, each answerable on its own, are what is shown.
   if (combinesItems(question, ctx.options, items)) return null;
+  const rawOptions = Array.isArray(ctx.options) ? ctx.options : [];
+  const labelCounts = new Map();
+  for (const o of rawOptions) {
+    const lbl = clean(o?.label ?? o, 140).toLowerCase();
+    if (lbl) labelCounts.set(lbl, (labelCounts.get(lbl) ?? 0) + 1);
+  }
+  const seenChoices = new Set();
+  const choices = [];
+  for (const o of rawOptions) {
+    const baseLabel = clean(o?.label ?? o, 140);
+    if (!baseLabel || GROUP_OPTION_RE.test(baseLabel) || /^(?:open thread|dismiss|later)$/i.test(baseLabel)) continue;
+    const consequence = typeof o === "object" && o?.consequence ? clean(o.consequence, 160) : "";
+    const finalLabel = (labelCounts.get(baseLabel.toLowerCase()) ?? 0) > 1 && consequence
+      ? clean(`${baseLabel}: ${consequence}`, 180)
+      : clean(baseLabel, 140);
+    const norm = finalLabel.toLowerCase();
+    if (seenChoices.has(norm)) continue;
+    seenChoices.add(norm);
+    choices.push(finalLabel);
+    if (choices.length >= 4) break;
+  }
   return {
     itemId: `main-${crypto.createHash("sha1").update(key(question)).digest("hex").slice(0, 8)}`,
     index: 0,
     label: "Main decision",
     question,
     context: null,
-    // Never the card's blanket or navigation options.
-    choices: (Array.isArray(ctx.options) ? ctx.options : []).map((o) => clean(o?.label ?? o, 80))
-      .filter((o) => o && !GROUP_OPTION_RE.test(o) && !/^(?:open thread|dismiss|later)$/i.test(o)).slice(0, 4),
+    choices,
     freeText: true,
-    recommendation: clean(String(ctx.recommendation ?? "").replace(/^recommend(?:ation)?:\s*/i, ""), 240) || null,
-    unblocks: clean(ctx.blocked ?? "", 240) || null
+    recommendation: clean(String(ctx.recommendation ?? "").replace(/^recommend(?:ation)?:\s*/i, ""), 600) || null,
+    unblocks: clean(ctx.blocked ?? "", 600) || null
   };
 }
 
@@ -401,59 +439,172 @@ function clampLinesPreservingBullets(text, max) {
   return out.join("\n");
 }
 
+// Collect all referenced PR tokens ("owner/repo#123" or bare "#123") across
+// one or more strings without duplicates. When allowUniqueNumberFallback is
+// false (the default for merge asks), bare numbers without defaultRepo are
+// never guessed from the catalog.
+export function extractReferencedPrTokens(texts, { defaultRepo = null, allowUniqueNumberFallback = false, prCatalog = null } = {}) {
+  const list = Array.isArray(texts) ? texts : [texts];
+  const { byRef, byNumber } = prCatalog ? buildPrCatalogIndex(prCatalog) : { byRef: new Map(), byNumber: new Map() };
+  const defaultRepoLower = typeof defaultRepo === "string" && defaultRepo.trim() ? defaultRepo.trim().toLowerCase() : null;
+  const seen = new Set();
+  const out = [];
+  for (const raw of list) {
+    const scanText = String(raw ?? "");
+    if (!scanText) continue;
+    PR_TOKEN_RE.lastIndex = 0;
+    let m;
+    while ((m = PR_TOKEN_RE.exec(scanText)) !== null) {
+      const explicitRepo = m[1] ? m[1] : null;
+      const num = m[2];
+      const key = explicitRepo ? `${explicitRepo.toLowerCase()}#${num}` : num;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      let repo = explicitRepo || defaultRepo || null;
+      let ref = repo ? `${repo}#${num}` : `#${num}`;
+      if (!explicitRepo && !defaultRepoLower && allowUniqueNumberFallback) {
+        const matches = byNumber.get(num) ?? [];
+        if (matches.length === 1) {
+          const matchRef = matches[0]?.ref ?? null;
+          if (matchRef) {
+            ref = matchRef;
+            repo = matchRef.split("#")[0] || null;
+          }
+        }
+      }
+      const catalogHit = repo ? (byRef.get(`${repo.toLowerCase()}#${num}`) ?? null) : null;
+      out.push({ key, ref, repo, number: Number(num), explicitRepo: Boolean(explicitRepo), resolved: Boolean(catalogHit) });
+    }
+  }
+  return out;
+}
+
 // Enrich question items that reference bare PR numbers (#12651, #12640, ...)
-// with plain-English PR titles, [DRAFT] flags, and 1-sentence Why summaries.
-export function enrichQuestionItemsWithPrContext(items, prCatalog, { defaultRepo = null } = {}) {
+// with structured per-PR metadata (title, draft/CI state, userStory strictly
+// from the PR body or reviewer) and readable context bullets. Never caps PRs
+// at 5, and never guesses a repo from a bare PR number on merge/action asks.
+export function enrichQuestionItemsWithPrContext(items, prCatalog, { defaultRepo = null, strictRepoForMergeAsks = true } = {}) {
   if (!Array.isArray(items) || !items.length) return Array.isArray(items) ? items : [];
   const { byRef, byNumber } = buildPrCatalogIndex(prCatalog);
   const defaultRepoLower = typeof defaultRepo === "string" && defaultRepo.trim() ? defaultRepo.trim().toLowerCase() : null;
   return items.map((item) => {
     const baseContext = item?.context && !isBoilerplateLeadIn(item.context) ? item.context : null;
     const scanText = [item?.label, item?.question].filter(Boolean).join(" ");
+    const isActionAsk = EXPLICIT_ACTION_ASK_RE.test(scanText);
+    const reviewStories = new Map();
+    for (const st of Array.isArray(item?.prStories) ? item.prStories : []) {
+      const sRef = String(st?.ref ?? "").trim().toLowerCase();
+      const sStory = clean(st?.userStory ?? "", 240);
+      if (sRef && sStory) reviewStories.set(sRef, sStory);
+    }
     const seenNums = new Set();
-    const resolved = [];
+    const entries = [];
     PR_TOKEN_RE.lastIndex = 0;
     let m;
     while ((m = PR_TOKEN_RE.exec(scanText)) !== null) {
-      const explicitRepo = m[1] ? m[1].toLowerCase() : null;
+      const explicitRepo = m[1] ? m[1] : null;
+      const explicitRepoLower = explicitRepo ? explicitRepo.toLowerCase() : null;
       const num = m[2];
-      const key = explicitRepo ? `${explicitRepo}#${num}` : num;
+      const key = explicitRepoLower ? `${explicitRepoLower}#${num}` : num;
       if (seenNums.has(key)) continue;
       seenNums.add(key);
       let pr = null;
-      if (explicitRepo) {
-        pr = byRef.get(`${explicitRepo}#${num}`) ?? null;
+      let repo = explicitRepo || defaultRepo || null;
+      let unavailableReason = null;
+      if (explicitRepoLower) {
+        pr = byRef.get(`${explicitRepoLower}#${num}`) ?? null;
+        if (!pr) unavailableReason = "Details unavailable (not loaded yet)";
+      } else if (defaultRepoLower) {
+        pr = byRef.get(`${defaultRepoLower}#${num}`) ?? null;
+        if (!pr) unavailableReason = "Details unavailable (not loaded yet)";
+      } else if (strictRepoForMergeAsks && isActionAsk) {
+        unavailableReason = "Details unavailable (repo unknown)";
       } else {
-        if (defaultRepoLower) pr = byRef.get(`${defaultRepoLower}#${num}`) ?? null;
-        if (!pr) {
-          const matches = byNumber.get(num) ?? [];
-          if (matches.length === 1) pr = matches[0];
+        const matches = byNumber.get(num) ?? [];
+        if (matches.length === 1) {
+          pr = matches[0];
+          const matchRef = typeof pr?.ref === "string" && pr.ref.includes("#") ? pr.ref : null;
+          if (matchRef) repo = matchRef.split("#")[0] || null;
+        } else {
+          unavailableReason = matches.length > 1
+            ? "Details unavailable (matches multiple repos)"
+            : "Details unavailable (repo unknown)";
         }
       }
-      if (pr && (pr.title || pr.bodySummary || pr.body)) resolved.push({ num, pr });
+      const ref = (pr?.ref && String(pr.ref).includes("#"))
+        ? pr.ref
+        : (repo ? `${repo}#${num}` : `#${num}`);
+      const prRepo = repo ?? (typeof pr?.repo === "string" && pr.repo ? pr.repo : null);
+      if (pr && (pr.title || pr.bodySummary || pr.body)) {
+        const isDraft = pr.isDraft === true || pr.draft === true;
+        const title = cleanPrTitleForContext(pr.title || `PR #${num}`);
+        const reviewStory = reviewStories.get(String(ref).toLowerCase()) ?? reviewStories.get(`#${num}`) ?? null;
+        const bodyStory = extractPrWhyForContext(pr, title);
+        const userStory = reviewStory || bodyStory || "No user story in the PR";
+        const storySource = reviewStory ? "review" : (bodyStory ? "body" : "missing");
+        const ciState = typeof pr.ciState === "string"
+          ? pr.ciState
+          : (typeof pr.ci?.state === "string" ? pr.ci.state : null);
+        const url = (typeof pr.url === "string" && /^https?:\/\//.test(pr.url))
+          ? pr.url
+          : (prRepo ? `https://github.com/${prRepo}/pull/${num}` : null);
+        entries.push({
+          ref,
+          number: Number(num),
+          repo: prRepo,
+          url,
+          title,
+          userStory,
+          storySource,
+          isDraft,
+          ciState,
+          state: typeof pr.state === "string" ? pr.state : null,
+          status: "resolved"
+        });
+      } else {
+        entries.push({
+          ref,
+          number: Number(num),
+          repo: prRepo,
+          url: prRepo ? `https://github.com/${prRepo}/pull/${num}` : null,
+          title: null,
+          userStory: null,
+          storySource: null,
+          isDraft: false,
+          ciState: null,
+          state: null,
+          status: "unavailable",
+          reason: unavailableReason || "Details unavailable"
+        });
+      }
     }
-    if (!resolved.length) {
+    if (!entries.length) {
       return baseContext === item?.context ? item : { ...item, context: baseContext };
     }
-    const maxBullets = 5;
-    const shown = resolved.slice(0, maxBullets);
-    const bullets = shown.map(({ num, pr }) => {
-      const isDraft = pr.isDraft === true || pr.draft === true;
-      const title = cleanPrTitleForContext(pr.title || `PR #${num}`);
-      const why = extractPrWhyForContext(pr, title);
-      return clean(`#${num}${isDraft ? " [DRAFT]" : ""}: ${title}${why ? ` — ${why}` : ""}`, 170);
+    const resolved = entries.filter((e) => e.status === "resolved");
+    if (!resolved.length && !(strictRepoForMergeAsks && isActionAsk)) {
+      return baseContext === item?.context ? item : { ...item, context: baseContext };
+    }
+    const bullets = entries.map((e) => {
+      if (e.status === "resolved") {
+        const story = e.userStory && e.userStory !== "No user story in the PR" ? ` — ${e.userStory}` : "";
+        return clean(`#${e.number}${e.isDraft ? " [DRAFT]" : ""}: ${e.title}${story}`, 260);
+      }
+      return clean(`#${e.number}: ${e.reason || "Details unavailable"}`, 160);
     });
-    if (resolved.length > maxBullets) {
-      bullets.push(`(+${resolved.length - maxBullets} more)`);
+    const prSummary = clampLinesPreservingBullets(bullets.join("\n"), 4000);
+    let nextContext = baseContext;
+    if (!nextContext) {
+      nextContext = prSummary;
+    } else if (resolved.length) {
+      const firstTitle = String(resolved[0].title || "").toLowerCase().slice(0, 24);
+      if (!firstTitle || !nextContext.toLowerCase().includes(firstTitle)) {
+        nextContext = clampLinesPreservingBullets(`${nextContext}\n${prSummary}`, 4500);
+      }
+    } else {
+      nextContext = clampLinesPreservingBullets(`${nextContext}\n${prSummary}`, 4500);
     }
-    const prSummary = clampLinesPreservingBullets(bullets.join("\n"), 850);
-    if (!baseContext) return { ...item, context: prSummary };
-    const firstTitle = cleanPrTitleForContext(shown[0].pr.title || "").toLowerCase().slice(0, 24);
-    if (firstTitle && baseContext.toLowerCase().includes(firstTitle)) {
-      return baseContext === item?.context ? item : { ...item, context: baseContext };
-    }
-    const merged = clampLinesPreservingBullets(`${baseContext}\n${prSummary}`, 950);
-    return { ...item, context: merged };
+    return { ...item, context: nextContext, prs: entries };
   });
 }
 

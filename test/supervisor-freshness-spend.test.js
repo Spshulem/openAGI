@@ -1196,6 +1196,26 @@ test("paseo host labels use human names and never leak opaque srv_ IDs", () => {
   };
   const legacy = buildFreshness(legacyState, { now: NOW, lastTickAt: new Date(NOW).toISOString(), scanIntervalMs: MIN });
   assert.equal(legacy.sources.find((s) => s.id === "paseo-host:srv_YPz-2GSDPtzJ").label, "BuildBot3");
+
+  // Mirrored snapshot carrying legacy label "Paseo host srv_YPz-2GSDPtzJ" still resolves to "BuildBot3".
+  const mirroredLegacy = {
+    status: "degraded",
+    staleAfterMs: 5 * MIN,
+    sources: [
+      { id: "supervisor", label: "Supervisor scan", status: "live", lastSuccessAt: new Date(NOW).toISOString() },
+      {
+        id: "paseo-host:srv_YPz-2GSDPtzJ",
+        label: "Paseo host srv_YPz-2GSDPtzJ",
+        status: "offline",
+        reason: FRESHNESS_REASONS.HOST_OFFLINE,
+        lastSuccessAt: new Date(NOW - 5 * MIN).toISOString(),
+        detail: "BuildBot3 (srv_YPz-2GSDPtzJ): host status offline"
+      }
+    ]
+  };
+  const reaged = ageFreshness(mirroredLegacy, { now: NOW });
+  assert.equal(reaged.sources.find((s) => s.id === "paseo-host:srv_YPz-2GSDPtzJ").label, "BuildBot3");
+  assert.doesNotMatch(reaged.banner.headline, /srv_/);
 });
 
 test("diagnosis model requests are metered, failed ones too, and wait while the budget is spent", async (t) => {

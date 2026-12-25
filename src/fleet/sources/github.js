@@ -583,6 +583,80 @@ export async function fetchPrStateLite(refs, config, { run = runCommand, unread 
   return out;
 }
 
+const META_LITE_BATCH_SIZE = 30;
+
+// Lightweight PR metadata for per-PR user stories on multi-PR merge cards:
+// omits reviewThreads/comments connections so GraphQL cost stays tiny.
+// NEVER store these entries in PrReadCache (missing fingerprints would trigger
+// full PR reads on every scan).
+export function buildPrMetaLiteQuery(refs) {
+  const byRepo = new Map();
+  for (const { repo, number } of refs) {
+    if (!byRepo.has(repo)) byRepo.set(repo, []);
+    byRepo.get(repo).push(number);
+  }
+  const repos = [...byRepo].map(([repo, numbers], index) => {
+    const [owner, name] = repo.split("/");
+    const pulls = numbers.map((number) =>
+      `p${number}: pullRequest(number:${number}){number title body state isDraft url additions deletions changedFiles commits(last:1){nodes{commit{statusCheckRollup{state}}}}}`
+    ).join(" ");
+    return `r${index}: repository(owner:"${owner}",name:"${name}"){ ${pulls} }`;
+  });
+  return `query { rateLimit{cost remaining resetAt}\n${repos.join("\n")} }`;
+}
+
+export async function fetchPrMetaLite(refs, config, { run = runCommand, unread = null, throttle = githubThrottle, caller = "scan:pr-meta-lite" } = {}) {
+  const out = new Map();
+  const parsed = uniqueRefs(refs);
+  for (let index = 0; index < parsed.length; index += META_LITE_BATCH_SIZE) {
+    const batch = parsed.slice(index, index + META_LITE_BATCH_SIZE);
+    const miss = (list) => { for (const ref of list) unread?.add(prRefKey(ref.repo, ref.number)); };
+    let result;
+    try {
+      result = await throttledGh(run, config.bins.gh, ["api", "graphql", "-f", `query=${buildPrMetaLiteQuery(batch)}`], { timeoutMs: GH_TIMEOUT_MS }, { throttle, caller });
+    } catch {
+      miss(batch);
+      continue;
+    }
+    const body = parseJson(result?.stdout);
+    const data = body?.data;
+    if (!data || typeof data !== "object") {
+      miss(batch);
+      continue;
+    }
+    const failed = failedAliases(body);
+    const aliases = new Map();
+    for (const ref of batch) if (!aliases.has(ref.repo)) aliases.set(ref.repo, `r${aliases.size}`);
+    for (const ref of batch) {
+      const repoNode = data[aliases.get(ref.repo)];
+      if (!repoNode || typeof repoNode !== "object") { miss([ref]); continue; }
+      const node = repoNode[`p${ref.number}`];
+      const key = prRefKey(ref.repo, ref.number);
+      if (!node || typeof node !== "object") {
+        if (failed.has("*") || failed.has(`${aliases.get(ref.repo)}.p${ref.number}`)) miss([ref]);
+        else out.set(key, null);
+        continue;
+      }
+      const rawBody = typeof node.body === "string" ? node.body.trim() : "";
+      out.set(key, {
+        ref: key,
+        repo: ref.repo,
+        number: node.number ?? ref.number,
+        url: typeof node.url === "string" && /^https?:\/\//.test(node.url) ? node.url : `https://github.com/${ref.repo}/pull/${ref.number}`,
+        title: typeof node.title === "string" ? redactSecrets(node.title).trim().slice(0, 200) : null,
+        bodySummary: rawBody ? redactSecrets(rawBody).slice(0, 600) : null,
+        state: node.state ?? null,
+        isDraft: Boolean(node.isDraft),
+        ciState: node.commits?.nodes?.[0]?.commit?.statusCheckRollup?.state ?? null,
+        additions: Number.isFinite(node.additions) ? node.additions : null,
+        deletions: Number.isFinite(node.deletions) ? node.deletions : null,
+        changedFiles: Number.isFinite(node.changedFiles) ? node.changedFiles : null
+      });
+    }
+  }
+  return out;
+}
+
 // The facts a PR's full read depends on that GitHub changes without a new
 // head or a PR update: state, draft, head, last update (comments, reviews,
 // pushes), merge state, review decision, the head's CI rollup and its

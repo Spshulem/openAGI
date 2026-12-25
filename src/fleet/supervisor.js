@@ -7,7 +7,7 @@
 // effects; hosted-interface calls start() on listen and stop() on close.
 
 import { HandoffBlobStore, INLINE_TEXT_MAX, MAX_HANDOFF_FILES, MAX_HANDOFF_REFS, MAX_OWNER_TEXT, filesFingerprint, isBlobId, isLongTextRef, longTextArtifact } from "./handoff-blobs.js";
-import { composeItemsReply, withItemState, questionItemsFor, GROUP_OPTION_RE } from "./decision-items.js";
+import { composeItemsReply, extractReferencedPrTokens, withItemState, questionItemsFor, GROUP_OPTION_RE } from "./decision-items.js";
 import path from "node:path";
 import fs from "node:fs";
 import { createHash, randomBytes } from "node:crypto";
@@ -2083,6 +2083,10 @@ export class FleetSupervisor {
     // ref -> the last read GitHub answered (any state), for fingerprints
     // only: an unread PR is unchanged evidence (reviewOpenQuestions).
     this.lastPrReads = new Map();
+    // Separate short-TTL cache for lightweight PR metadata (title/body/CI/draft)
+    // fetched for multi-PR merge cards. NEVER merged into PrReadCache or
+    // lastPrReads (entries without fingerprints would force full reads).
+    this.prMetaLiteCache = new Map();
     // ref -> when GitHub last answered for it; refs this scan left unread.
     this.prReadAt = new Map();
     this.unreadPrRefs = new Set();
@@ -5318,7 +5322,7 @@ Command preview: ${card.command ?? "(not supplied)"}`,
       now: this.now(),
       threadsByKey: new Map([...this.knownThreads, ...this.lastThreads]),
       prsByKey: this.lastPrs,
-      prCatalog: new Map([...(this.lastPrReads ?? []), ...(this.lastPrs ?? [])]),
+      prCatalog: new Map([...this._activePrMetaLiteEntries(), ...(this.lastPrReads ?? []), ...(this.lastPrs ?? [])]),
       knownRows: this.knownRows,
       blockingResolver,
       projectAliases,
@@ -12532,7 +12536,7 @@ Command preview: ${card.command ?? "(not supplied)"}`,
       now: this.now(),
       threadsByKey: new Map([...this.knownThreads, ...this.lastThreads]),
       prsByKey: this.lastPrs,
-      prCatalog: new Map([...(this.lastPrReads ?? []), ...(this.lastPrs ?? [])]),
+      prCatalog: new Map([...this._activePrMetaLiteEntries(), ...(this.lastPrReads ?? []), ...(this.lastPrs ?? [])]),
       knownRows: this.knownRows,
       projectAliases: this.store.projectAliases?.(),
       organizationProjects: organization.projects,
@@ -21172,8 +21176,10 @@ Command preview: ${card.command ?? "(not supplied)"}`,
       ...[...(fetchedPrs instanceof Map ? fetchedPrs : new Map())].filter(([ref, pr]) => ref && pr && !unreadPrs.has(ref)),
       ...items.filter((item) => item.pr?.ref).map((item) => [item.pr.ref, item.pr])
     ]);
+    await this._warmPrMetaLiteForQuestions(open, byKey, prs);
+    const reviewPrs = new Map([...this._activePrMetaLiteEntries(), ...prs]);
     const states = new Map(items.map((item) => [item.thread.key, item.classified]));
-    const scope = { threads: byKey, prs, states, limits: this.config.limits };
+    const scope = { threads: byKey, prs: reviewPrs, states, limits: this.config.limits };
     // The fingerprint reads a PR this scan could not read (GitHub paused, or
     // its thread left this capped scan) as its last good read: an unread PR
     // is unchanged evidence, not a change worth a model call.
@@ -21228,7 +21234,29 @@ Command preview: ${card.command ?? "(not supplied)"}`,
       let verdicts;
       try {
         const rest = [...others, ...ordered.filter((question) => !remaining.includes(question))];
-        verdicts = await reviewQuestions({ questions: remaining, others: rest, contextFor: (question) => reviewContext(question, scope), runModel: this.reviewRunner, now, ownerNotes: this.reviewOwnerNotes() });
+        verdicts = await reviewQuestions({
+          questions: remaining,
+          others: rest,
+          contextFor: (question) => {
+            const ctx = reviewContext(question, scope);
+            const refs = this._referencedPrRefsForQuestion(question, byKey);
+            const referencedPrs = refs
+              .map((ref) => reviewPrs.get(ref) ?? this.lastPrReads.get(ref) ?? null)
+              .filter(Boolean)
+              .map((pr) => ({
+                ref: pr.ref,
+                title: pr.title ?? null,
+                bodySummary: pr.bodySummary ?? null,
+                state: pr.state ?? null,
+                isDraft: Boolean(pr.isDraft),
+                ciState: pr.ciState ?? pr.ci?.state ?? null
+              }));
+            return referencedPrs.length ? { ...ctx, referencedPrs } : ctx;
+          },
+          runModel: this.reviewRunner,
+          now,
+          ownerNotes: this.reviewOwnerNotes()
+        });
         // The batch actually sent (capped), not the backlog; no call when none was sent.
         const sent = Number.isFinite(verdicts?.sent) ? verdicts.sent : Math.min(remaining.length, verdicts?.length ?? remaining.length);
         if (sent > 0) this.meterReviewAttempts(sent, true);
@@ -21251,6 +21279,77 @@ Command preview: ${card.command ?? "(not supplied)"}`,
     if (this.lastReview.failedAt === now) return unsettled;
     for (const question of pending) if (unreviewed(question) && !settled.has(question.id)) unsettled.add(question.id);
     return unsettled;
+  }
+
+  _activePrMetaLiteEntries(now = this.now()) {
+    const ttlMs = 15 * 60_000;
+    const out = [];
+    for (const [ref, entry] of this.prMetaLiteCache ?? []) {
+      if (!entry?.data || !Number.isFinite(entry.at) || now - entry.at > ttlMs) {
+        this.prMetaLiteCache.delete(ref);
+        continue;
+      }
+      out.push([ref, entry.data]);
+    }
+    return out;
+  }
+
+  _uniqueRepoForSlug(rawName) {
+    const slug = String(rawName ?? "").trim().toLowerCase();
+    if (!slug || slug.includes("/")) return null;
+    const matches = [...(this.knownRepoSlugs?.() ?? [])].filter((repo) => {
+      const parts = String(repo ?? "").split("/");
+      return parts.length === 2 && parts[1].toLowerCase() === slug;
+    });
+    return matches.length === 1 ? matches[0] : null;
+  }
+
+  _referencedPrRefsForQuestion(question, threadsByKey = this.lastThreads) {
+    const primaryKey = question?.threadKey ?? question?.threadKeys?.[0] ?? null;
+    const thread = primaryKey ? (threadsByKey?.get?.(primaryKey) ?? this.knownThreads?.get?.(primaryKey) ?? null) : null;
+    const defaultRepo = question?.repo
+      ?? thread?.repo
+      ?? parsePrRef(question?.prRef)?.repo
+      ?? this._uniqueRepoForSlug(question?.project)
+      ?? this._uniqueRepoForSlug(thread?.project)
+      ?? this._uniqueRepoForSlug(thread?.workspace)
+      ?? null;
+    const texts = [question?.title, question?.body, question?.askContext, question?.originalMessage].filter(Boolean);
+    return extractReferencedPrTokens(texts, { defaultRepo, allowUniqueNumberFallback: false })
+      .filter((t) => Boolean(t.repo))
+      .map((t) => `${t.repo}#${t.number}`);
+  }
+
+  async _warmPrMetaLiteForQuestions(questions, threadsByKey, livePrs = new Map()) {
+    const fetchFn = this.deps.fetchPrMetaLite ?? github.fetchPrMetaLite;
+    if (typeof fetchFn !== "function" || !this.config?.bins?.gh && !this.deps.fetchPrMetaLite) return;
+    const now = this.now();
+    const cached = new Map(this._activePrMetaLiteEntries(now));
+    const missing = new Set();
+    for (const q of questions ?? []) {
+      for (const ref of this._referencedPrRefsForQuestion(q, threadsByKey)) {
+        if (!livePrs.has(ref) && !this.lastPrReads.has(ref) && !cached.has(ref)) {
+          missing.add(ref);
+        }
+      }
+    }
+    if (!missing.size) return;
+    const refs = [...missing].slice(0, 60);
+    let timer;
+    try {
+      const result = await Promise.race([
+        fetchFn(refs, this.config, { throttle: this.githubThrottle, caller: "review:pr-meta-lite" }),
+        new Promise((_, reject) => {
+          timer = setTimeout(() => reject(new Error("pr-meta-lite timeout")), 5_000);
+        })
+      ]);
+      if (result instanceof Map) {
+        for (const [ref, meta] of result) {
+          if (ref && meta) this.prMetaLiteCache.set(ref, { at: now, data: meta });
+        }
+      }
+    } catch { /* slow or paused GitHub never blocks review or cards */ }
+    finally { clearTimeout(timer); }
   }
 
   applyReview(verdicts, fingerprints, withoutPrEvidence = new Set()) {
@@ -21289,6 +21388,8 @@ Command preview: ${card.command ?? "(not supplied)"}`,
         brief: verdict.brief ?? null,
         recommendation: verdict.recommendation ?? null,
         suggestedReplies: verdict.suggestedReplies ?? null,
+        items: verdict.items ?? null,
+        sameDecisionAs: verdict.sameDecisionAs ?? null,
         prEvidenceMissing: withoutPrEvidence.has(question.id)
       });
       decisions.push({ id: question.id, decision: "keep", category: "live", reason: verdict.reason, title: kept?.title ?? question.title });

@@ -3469,10 +3469,33 @@ function fleetCardTarget(supervisor, args = {}) {
   const resolvedOp = rawOp === "primary" || rawOp === "secondary"
     ? (actionObj?.op ?? "answer")
     : rawOp;
-  const resolvedValue = explicitValue
-    ?? (actionObj?.value != null ? String(actionObj.value).trim() : null)
-    ?? (resolvedOp === "merge" || resolvedOp === "ship" || resolvedOp === "merge_and_deploy" ? (card?.prRef ?? question?.prRef ?? null) : null)
-    ?? (resolvedOp === "answer" ? (question?.options ?? []).find((opt) => opt !== "dismiss") ?? null : null);
+  const resolvedValue = rawOp === "answer"
+    ? explicitValue
+    : (explicitValue
+      ?? (actionObj?.value != null ? String(actionObj.value).trim() : null)
+      ?? (resolvedOp === "merge" || resolvedOp === "ship" || resolvedOp === "merge_and_deploy" ? (card?.prRef ?? question?.prRef ?? null) : null)
+      ?? (resolvedOp === "answer" ? (question?.options ?? []).find((opt) => opt !== "dismiss") ?? null : null));
+  const resolvedCardKind = question?.kind ?? card?.kind ?? null;
+  const resolvedCardContext = [
+    card?.headline,
+    card?.decisionHeadline,
+    question?.title,
+    question?.body,
+    question?.reviewBrief?.decision,
+    question?.askContext,
+    ...(card?.questionItems ?? []).map((it) => it?.question),
+    actionObj?.label,
+    resolvedValue
+  ].filter(Boolean).join(" ").slice(0, 4000);
+  const resolvedCardMeta = {
+    kind: resolvedCardKind,
+    cardKind: card?.kind ?? null,
+    mergeAsk: Boolean(question?.mergeAsk || card?.mergeAsk),
+    risky: Boolean(question?.risky || card?.risky),
+    hasExplicitValue: Boolean(explicitValue),
+    hasPrRef: Boolean(card?.prRef ?? question?.prRef),
+    resolvedText: resolvedCardContext
+  };
   const adminWaiverEnabled = state.preferences?.allowAdminMergeOnOwnerApproval === true
     || state.preferences?.mergePolicy === "admin_when_owner_approves";
   const adminSuffix = adminWaiverEnabled ? " (admin review-waiver enabled)" : "";
@@ -3502,7 +3525,8 @@ function fleetCardTarget(supervisor, args = {}) {
     ...(args?.clarification ? { clarification: String(args.clarification).trim() } : {}),
     ...(args?.instructions ? { instructions: String(args.instructions).trim() } : {}),
     headline: clip(card?.headline ?? question?.title ?? cardId, 120),
-    actionLabel
+    actionLabel,
+    __resolvedCard: resolvedCardMeta
   };
 }
 
@@ -4099,7 +4123,10 @@ function fleetAnswerTarget(supervisor, args = {}) {
     title: clip(question.title, 120),
     questionKind: typeof question.kind === "string" ? question.kind : null,
     ...(question.mergeAsk ? { mergeAsk: true } : {}),
-    ...(question.risky ? { risky: true } : {})
+    ...(question.risky ? { risky: true } : {}),
+    __resolvedQuestion: {
+      resolvedText: [question.title, question.body, question.reviewBrief?.decision, question.askContext].filter(Boolean).join(" ").slice(0, 4000)
+    }
   };
 }
 

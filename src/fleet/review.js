@@ -15,6 +15,7 @@ import { fleetChildEnv, summariseRelayFailure } from "./executor.js";
 import { codexModelProvider, createLockedCodexExec, judgeCodexConfig, planReviewModel } from "./judge.js";
 import { ownerLabel } from "./policy.js";
 import { conflictsWithDecisionSource, decisionSource } from "./decision-context.js";
+import { GROUP_OPTION_RE, extractQuestionItems, inferChoices } from "./decision-items.js";
 
 export const REVIEW_CATEGORIES = Object.freeze(["live", "stale", "junk", "duplicate", "done-elsewhere"]);
 const CLOSE_CATEGORIES = new Set(["stale", "junk", "duplicate", "done-elsewhere"]);
@@ -36,15 +37,53 @@ const TITLE_MAX = 60;
 const OPTION_MAX = 40;
 const OPTIONS_MAX = 4;
 const REASON_MAX = 160;
-const BRIEF_CONTEXT_MAX = 220;
-const BRIEF_SUMMARY_MAX = 480;
-const BRIEF_DECISION_MAX = 240;
-const RECOMMENDATION_MAX = 180;
+const BRIEF_CONTEXT_MAX = 600;
+const BRIEF_SUMMARY_MAX = 1200;
+const BRIEF_DECISION_MAX = 600;
+const RECOMMENDATION_MAX = 400;
 const SUGGESTED_REPLY_MAX = 110;
 const SUGGESTED_REPLIES_MAX = 4;
 const OUTPUT_MAX_BYTES = 2 * 1024 * 1024;
 // Supervisor plumbing, not work: never related to anything.
 const NOT_RELATED = new Set(["self", "relay"]);
+
+const REVIEW_ITEM_OPTION_SCHEMA = Object.freeze({
+  type: "object",
+  properties: {
+    label: { type: "string" },
+    consequence: { type: "string" }
+  },
+  required: ["label", "consequence"],
+  additionalProperties: false
+});
+
+const REVIEW_ITEM_PR_STORY_SCHEMA = Object.freeze({
+  type: "object",
+  properties: {
+    ref: { type: "string" },
+    userStory: { type: "string" }
+  },
+  required: ["ref", "userStory"],
+  additionalProperties: false
+});
+
+const REVIEW_ITEM_SCHEMA = Object.freeze({
+  type: "object",
+  properties: {
+    header: { type: "string" },
+    question: { type: "string" },
+    whyPaused: { type: "string" },
+    context: { type: "string" },
+    options: { type: "array", items: REVIEW_ITEM_OPTION_SCHEMA },
+    recommendedOption: { type: "string" },
+    recommendation: { type: "string" },
+    unblocks: { type: "string" },
+    allowFreeText: { type: "boolean" },
+    prStories: { type: "array", items: REVIEW_ITEM_PR_STORY_SCHEMA }
+  },
+  required: ["question"],
+  additionalProperties: false
+});
 
 export const REVIEW_SCHEMA = Object.freeze({
   type: "object",
@@ -61,6 +100,7 @@ export const REVIEW_SCHEMA = Object.freeze({
           title: { type: "string" },
           options: { type: "array", items: { type: "string" } },
           duplicateOf: { type: "string" },
+          sameDecisionAs: { type: "string" },
           briefContext: { type: "string" },
           briefSummary: { type: "string" },
           briefDecision: { type: "string" },
@@ -77,7 +117,8 @@ export const REVIEW_SCHEMA = Object.freeze({
             }
           },
           recommendation: { type: "string" },
-          suggestedReplies: { type: "array", items: { type: "string" } }
+          suggestedReplies: { type: "array", items: { type: "string" } },
+          items: { type: "array", items: REVIEW_ITEM_SCHEMA }
         },
         required: ["id", "decision", "category", "reason"],
         additionalProperties: false
@@ -88,24 +129,37 @@ export const REVIEW_SCHEMA = Object.freeze({
   additionalProperties: false
 });
 
-// The same contract for codex --output-schema, whose strict mode wants every
-// property required: the optional ones may be null instead, and a null is
-// dropped again before the verdicts are read (codexReviews).
-const REVIEW_OPTIONAL = new Set(["title", "options", "duplicateOf", "briefContext", "briefSummary", "briefDecision", "optionConsequences", "recommendation", "suggestedReplies"]);
-export const REVIEW_SCHEMA_CODEX = Object.freeze({
-  ...REVIEW_SCHEMA,
-  properties: {
-    reviews: {
-      ...REVIEW_SCHEMA.properties.reviews,
-      items: {
-        ...REVIEW_SCHEMA.properties.reviews.items,
-        properties: Object.fromEntries(Object.entries(REVIEW_SCHEMA.properties.reviews.items.properties)
-          .map(([name, spec]) => [name, REVIEW_OPTIONAL.has(name) ? { ...spec, type: [spec.type, "null"] } : spec])),
-        required: Object.keys(REVIEW_SCHEMA.properties.reviews.items.properties)
+// Recursively convert an object schema to Codex strict mode: every property
+// listed in `required`, optional properties typed `[type, "null"]`, and
+// `additionalProperties: false`.
+function toCodexStrictSchema(node) {
+  if (!node || typeof node !== "object") return node;
+  if (node.type === "array" && node.items) {
+    return { ...node, items: toCodexStrictSchema(node.items) };
+  }
+  if (node.type === "object" && node.properties && typeof node.properties === "object") {
+    const req = new Set(Array.isArray(node.required) ? node.required : []);
+    const nextProps = {};
+    for (const [k, v] of Object.entries(node.properties)) {
+      const strictChild = toCodexStrictSchema(v);
+      if (req.has(k) || !strictChild?.type || Array.isArray(strictChild.type)) {
+        nextProps[k] = strictChild;
+      } else {
+        nextProps[k] = { ...strictChild, type: [strictChild.type, "null"] };
       }
     }
+    return {
+      ...node,
+      properties: nextProps,
+      required: Object.keys(nextProps),
+      additionalProperties: false
+    };
   }
-});
+  return node;
+}
+
+const REVIEW_OPTIONAL = new Set(["title", "options", "duplicateOf", "sameDecisionAs", "briefContext", "briefSummary", "briefDecision", "optionConsequences", "recommendation", "suggestedReplies", "items"]);
+export const REVIEW_SCHEMA_CODEX = Object.freeze(toCodexStrictSchema(REVIEW_SCHEMA));
 
 export const REVIEW_SYSTEM_PROMPT = [
   "You manage the OpenAGI fleet supervisor's own needs-you list: questions it raised for the owner about coding agent threads (Codex, Claude Code, Conductor).",
@@ -139,8 +193,10 @@ export const REVIEW_SYSTEM_PROMPT = [
   "- briefSummary (<= 460 chars): [2. Where It Is & 3. What to Know] Clearly separate what is already completed/verified from what is currently blocking the goal; never present paused/unapproved steps as done; never paste raw /home/... paths without describing what the file says.",
   "- briefDecision (<= 240 chars): Exact decision or choice needed from the owner right now, naming the concrete options and tradeoffs.",
   "- optionConsequences: For EVERY option, return { option, consequence } explaining in plain English what happens if the owner picks it, why it is needed, and its outcome/impact (no vague boilerplate).",
-  "- recommendation (<= 180 chars): [4. Default Recommendation] Always start with a concrete default call ('Recommend: Merge PR #350...', 'Recommend: Allow — read-only repo check...', 'Recommend: Hold merge until Mac QA...', 'Recommend: Option 1...'). Never write generic UI instructions like 'Reply below' or leave the owner guessing what you recommend.",
+  "- recommendation (<= 400 chars): [4. Default Recommendation] Always start with a concrete default call ('Recommend: Merge PR #350...', 'Recommend: Allow — read-only repo check...', 'Recommend: Hold merge until Mac QA...', 'Recommend: Option 1...'). Never write generic UI instructions like 'Reply below' or leave the owner guessing what you recommend.",
   "- suggestedReplies: 2 to 4 concrete, specific quick replies (each <= 100 chars) naming the action (never write vague 'Go ahead with your recommendation' without naming what it does).",
+  "- items (optional array): when an ask contains multiple independent questions (or needs clean standalone phrasing), return one structured item per question with { header, question, whyPaused, context, options: [{ label, consequence }], recommendedOption, recommendation, unblocks, allowFreeText, prStories: [{ ref, userStory }] }. Every question must start with a letter or digit, stand alone with zero stray '**', and have unique option labels (never duplicate prefixes like 'New issues' twice, never bulk options like 'Approve all'). When referencedPrs is present on the entry, write one prStories entry per referenced PR strictly from its title/body using the exact ref from referencedPrs (never invent a story; use 'No user story in the PR' when the body has none).",
+  "- sameDecisionAs (optional id): set to another open question id ONLY when a DIFFERENT thread asks the exact same non-red-line decision with matching options. Never set on merge, deploy, release, spend, access, delete, or permission approvals.",
   "reason: one short plain sentence with the audit evidence (times, PR state, which thread). Never close without one.",
   "",
   "Times are ISO UTC. lastUser.by says whether the last message in a thread came from the owner or from the supervisor.",
@@ -405,6 +461,111 @@ function cleanSuggestedReplies(replies) {
   return out.length > 0 ? out : null;
 }
 
+function cleanReviewedItems(rawItems, entry) {
+  if (!Array.isArray(rawItems) || rawItems.length === 0) return null;
+  const sourceText = String(entry?.originalMessage ?? entry?.askContext ?? entry?.body ?? "");
+  const numbered = sourceText ? extractQuestionItems(sourceText) : [];
+  if (numbered.length >= 2 && rawItems.length !== numbered.length) return null;
+  const allowedPrByLower = new Map();
+  const prNumberMatches = new Map();
+  for (const p of Array.isArray(entry?.referencedPrs) ? entry.referencedPrs : []) {
+    const canonical = String(p?.ref ?? "").trim();
+    if (!canonical) continue;
+    allowedPrByLower.set(canonical.toLowerCase(), canonical);
+    const numMatch = /#(\d+)$/.exec(canonical);
+    if (numMatch) {
+      const key = `#${numMatch[1]}`;
+      if (!prNumberMatches.has(key)) prNumberMatches.set(key, []);
+      prNumberMatches.get(key).push(canonical);
+    }
+  }
+  const uniquePrByNumber = new Map();
+  for (const [key, list] of prNumberMatches) {
+    if (list.length === 1) uniquePrByNumber.set(key, list[0]);
+  }
+  const cleaned = [];
+  for (let idx = 0; idx < rawItems.length; idx += 1) {
+    const raw = rawItems[idx];
+    if (!isObject(raw)) return null;
+    const question = text(raw.question, 1200);
+    if (!question || question.length < 8 || !/^[A-Za-z0-9]/.test(question) || question.includes("**")) {
+      return null;
+    }
+    const header = text(raw.header, 80);
+    if (header && header.includes("**")) return null;
+    const optionDetails = [];
+    const seenLabels = new Set();
+    if (Array.isArray(raw.options)) {
+      for (const opt of raw.options) {
+        if (!isObject(opt)) continue;
+        const label = text(opt.label, 120);
+        if (!label || GROUP_OPTION_RE.test(label) || label.includes("**")) continue;
+        const norm = label.toLowerCase();
+        if (seenLabels.has(norm)) return null;
+        seenLabels.add(norm);
+        const consequence = text(opt.consequence, 400) || null;
+        optionDetails.push({ label, consequence });
+      }
+    }
+    const choices = optionDetails.length > 0
+      ? optionDetails.map((o) => o.label)
+      : inferChoices(question);
+    const rawRec = text(raw.recommendedOption, 120);
+    const recommendedOption = rawRec
+      ? (choices.find((c) => c.toLowerCase() === rawRec.toLowerCase()) ?? null)
+      : null;
+    const prStories = [];
+    if (Array.isArray(raw.prStories) && allowedPrByLower.size > 0) {
+      const seenRefs = new Set();
+      for (const ps of raw.prStories) {
+        if (!isObject(ps)) continue;
+        const rawRef = String(ps.ref ?? "").trim();
+        const story = text(ps.userStory, 240);
+        if (!rawRef || !story) continue;
+        let canonicalRef = allowedPrByLower.get(rawRef.toLowerCase()) ?? null;
+        if (!canonicalRef && /^#?\d+$/.test(rawRef)) {
+          const normalizedNum = rawRef.startsWith("#") ? rawRef : `#${rawRef}`;
+          canonicalRef = uniquePrByNumber.get(normalizedNum) ?? null;
+        }
+        if (!canonicalRef) continue;
+        const seenKey = canonicalRef.toLowerCase();
+        if (seenRefs.has(seenKey)) continue;
+        seenRefs.add(seenKey);
+        prStories.push({ ref: canonicalRef, userStory: story });
+      }
+    }
+    cleaned.push({
+      index: idx + 1,
+      header: header || null,
+      label: header || null,
+      question,
+      whyPaused: text(raw.whyPaused, 400) || null,
+      context: text(raw.context, 1200) || null,
+      choices,
+      ...(optionDetails.length ? { optionDetails } : {}),
+      recommendedChoice: recommendedOption,
+      recommendation: text(raw.recommendation, 500) || null,
+      unblocks: text(raw.unblocks, 400) || null,
+      freeText: raw.allowFreeText !== false,
+      ...(prStories.length ? { prStories } : {})
+    });
+  }
+  return cleaned.length > 0 ? cleaned : null;
+}
+
+const SAME_DECISION_RED_LINE_RE = /\b(?:merg(?:e|es|ed|ing)|deploy(?:s|ed|ing|ment)?|releas(?:e|es|ed|ing)|publish|spend|billing|credits?|permission|access|secret|credential|token|delet(?:e|es|ed|ing))\b/i;
+
+function stripNulls(obj) {
+  if (Array.isArray(obj)) return obj.map(stripNulls);
+  if (!isObject(obj)) return obj;
+  const out = {};
+  for (const [k, v] of Object.entries(obj)) {
+    if (v === null) continue;
+    out[k] = stripNulls(v);
+  }
+  return out;
+}
+
 function cleanVerdict(raw, entry, ids) {
   const reason = text(raw.reason, REASON_MAX);
   const close = raw.decision === "close" && CLOSE_CATEGORIES.has(raw.category);
@@ -455,6 +616,15 @@ function cleanVerdict(raw, entry, ids) {
   }
   if (recommendation) verdict.recommendation = recommendation;
   if (suggestedReplies) verdict.suggestedReplies = suggestedReplies;
+  const reviewedItems = cleanReviewedItems(raw.items, entry);
+  if (reviewedItems) verdict.items = reviewedItems;
+  const sameAs = typeof raw.sameDecisionAs === "string" ? raw.sameDecisionAs.trim() : "";
+  const isApprovalOrRedLine = entry.kind === "ready" || entry.kind === "prompt"
+    || entry.isGoalGate === true
+    || SAME_DECISION_RED_LINE_RE.test(`${entry.title ?? ""} ${entry.body ?? ""}`);
+  if (sameAs && sameAs !== entry.id && ids.has(sameAs) && !isApprovalOrRedLine) {
+    verdict.sameDecisionAs = sameAs;
+  }
   // The other kinds' buttons carry meaning ("merged", "added") that a new
   // title could contradict.
   if (entry.kind !== "agent-ask") return verdict;
@@ -758,9 +928,7 @@ export function reviewProvider(config, read = fs.readFileSync) {
 function codexReviews(output) {
   if (!isObject(output) || !Array.isArray(output.reviews)) throw new Error("returned no verdicts");
   return {
-    reviews: output.reviews.map((raw) => (isObject(raw)
-      ? Object.fromEntries(Object.entries(raw).filter(([name, value]) => !(REVIEW_OPTIONAL.has(name) && value === null)))
-      : raw))
+    reviews: output.reviews.map((raw) => (isObject(raw) ? stripNulls(raw) : raw))
   };
 }
 
