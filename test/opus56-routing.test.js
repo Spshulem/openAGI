@@ -49,6 +49,27 @@ test("the retired unversioned Opus 5 alias is never selected", () => {
   assert.notEqual(staleOnly.model, "claude-opus-5");
 });
 
+test("a retired Opus session request cannot exact-match a stale catalog entry", async () => {
+  const retired = "claude-opus-5";
+  for (const [ids, expected] of [
+    [[retired, old, opus], opus],
+    [[retired, "claude-sonnet-5-6", old], old],
+    [[retired], opus],
+    [[], opus]
+  ]) {
+    const entry = { provider: "claude", status: "ready", models: ids.map((id) => ({ id })) };
+    const source = ids.length ? { providers: { snapshot: async () => ({ entries: [entry] }) } } : null;
+    for (const request of [{ model: retired }, { provider: "claude/" + retired }]) {
+      assert.equal(resolveNativeAgentSettings({ ...request, availableModels: ids }).model, expected);
+      const route = await resolvePaseoAgentConfig(source, "/tmp", request);
+      assert.equal(route.provider, "claude/" + expected);
+      assert.equal(route.model, expected);
+    }
+  }
+  const codexOnly = { providers: { snapshot: async () => ({ entries: entries.filter(e => e.provider === "codex") }) } };
+  await assert.rejects(resolvePaseoAgentConfig(codexOnly, "/tmp", { model: retired }), /claude is unavailable/);
+});
+
 test("native and Paseo route by deliverable, retain overrides, and skip exhausted accounts", async () => {
   for (const [request, expected] of [
     [{ prompt: "iOS visual QA for the new screenshots" }, opus],
