@@ -205,7 +205,18 @@ final class WorkspaceOnboardingViewModel: ObservableObject {
   /// Runtime used when the Supervisor starts a new coding session. Paseo is
   /// available for installs that already run the linked daemon; OpenAGI stays
   /// the safe default for a fresh host.
-  @Published var selectedAgentLocation: String = "openagi"
+  @Published private var runtimeOverride: String? {
+    didSet {
+      if oldValue != runtimeOverride { modelSaved = false; modelFeedback = nil }
+    }
+  }
+
+  // Lack of a choice means "leave the hub setting alone", even if setup
+  // status hasn't loaded yet. Native is already the default on a fresh hub.
+  var selectedAgentLocation: String? {
+    get { runtimeOverride ?? (isNewSetup ? "openagi" : nil) }
+    set { runtimeOverride = newValue }
+  }
   @Published var cliModelDrafts: [OnboardingModelProvider: String] = [:] {
     didSet { if oldValue != cliModelDrafts { modelSaved = false } }
   }
@@ -302,9 +313,9 @@ final class WorkspaceOnboardingViewModel: ObservableObject {
   func buildSetupPayload() -> [String: Any] {
     var body: [String: Any] = [
       "setupModel": true,
-      "OPENAGI_PROVIDER": selectedProvider.rawValue,
-      "OPENAGI_DEFAULT_AGENT_LOCATION": selectedAgentLocation
+      "OPENAGI_PROVIDER": selectedProvider.rawValue
     ]
+    if let runtimeOverride { body["OPENAGI_DEFAULT_AGENT_LOCATION"] = runtimeOverride }
     if isNewSetup || changedWordOfModel {
       body["OPENAGI_WORD_OF_MODEL"] = wordOfModelEnabled ? "1" : "0"
     }
@@ -612,6 +623,28 @@ final class WorkspaceOnboardingViewModel: ObservableObject {
 }
 
 /// Native 4-step Mac Onboarding & Auto-Import Wizard styled in Pure OLED Focus + Pure White.
+struct OnboardingRuntimePicker: View {
+  @ObservedObject var vm: WorkspaceOnboardingViewModel
+  @ObservedObject var appearance: WorkspaceAppearanceStore
+
+  var body: some View {
+    VStack(alignment: .leading, spacing: 6) {
+      Text("Default Runtime for New Coding Sessions")
+        .font(.system(size: 12, weight: .semibold))
+        .foregroundStyle(appearance.muted)
+      Picker("Default runtime", selection: $vm.selectedAgentLocation) {
+        if !vm.isNewSetup { Text("Keep current runtime").tag(nil as String?) }
+        Text("OpenAGI native (recommended)").tag("openagi" as String?)
+        Text("Paseo (linked coding daemon)").tag("paseo" as String?)
+      }
+      .pickerStyle(.segmented)
+      Text("Paseo must be installed and running on the coding host. Existing chats and imported history are unchanged.")
+        .font(.system(size: 10.5))
+        .foregroundStyle(appearance.muted)
+    }
+  }
+}
+
 struct WorkspaceOnboardingView: View {
   @ObservedObject var appearance: WorkspaceAppearanceStore = .shared
   @ObservedObject var codingClient: CodingWorkspaceClient = .shared
@@ -1085,19 +1118,7 @@ struct WorkspaceOnboardingView: View {
         }
       }
 
-      VStack(alignment: .leading, spacing: 6) {
-        Text("Default Runtime for New Coding Sessions")
-          .font(.system(size: 12, weight: .semibold))
-          .foregroundStyle(appearance.muted)
-        Picker("Default runtime", selection: $vm.selectedAgentLocation) {
-          Text("OpenAGI native (recommended)").tag("openagi")
-          Text("Paseo (linked coding daemon)").tag("paseo")
-        }
-        .pickerStyle(.segmented)
-        Text("Paseo must be installed and running on the coding host. Existing chats and imported history are unchanged.")
-          .font(.system(size: 10.5))
-          .foregroundStyle(appearance.muted)
-      }
+      OnboardingRuntimePicker(vm: vm, appearance: appearance)
 
       VStack(alignment: .leading, spacing: 10) {
         HStack {

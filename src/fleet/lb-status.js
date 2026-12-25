@@ -79,7 +79,6 @@ export function clearLoadBalancerStatusCache() {
 // never spawns or switches onto an already-exhausted provider.
 export async function readExhaustedLoadBalancerProviders({
   homeDir = os.homedir(),
-  env = process.env,
   now = Date.now(),
   forceRefresh = false
 } = {}) {
@@ -88,7 +87,7 @@ export async function readExhaustedLoadBalancerProviders({
     return [...cached.value];
   }
   const [authById, quotaGuard] = await Promise.all([
-    readCliproxyAuthMetadata(homeDir, env),
+    readCliproxyAuthMetadata(homeDir),
     readQuotaGuardState(homeDir)
   ]);
   const qgAccounts = isPlainObject(quotaGuard?.accounts) ? quotaGuard.accounts : {};
@@ -198,12 +197,8 @@ async function readJsonSafe(filePath) {
   }
 }
 
-// Read ONLY allowlisted safe metadata from ~/.config/cliproxy-native/auth/*.json
-// and ~/.config/cliproxy-native/*.json. Never reads or retains tokens/keys/cookies.
-// Gemini CLI/Antigravity keeps its OAuth receipt outside cliproxy-native. It is
-// still a load-balancer credential when the proxy is configured to serve the
-// Antigravity/Gemini family, so expose only its identity/tier metadata here.
-async function readCliproxyAuthMetadata(homeDir, env = process.env) {
+// Only accounts known to the proxy are evidence for routing and exhaustion.
+async function readCliproxyAuthMetadata(homeDir) {
   const rootDir = path.join(homeDir, ".config", "cliproxy-native");
   const authDir = path.join(rootDir, "auth");
   const byId = new Map();
@@ -242,6 +237,12 @@ async function readCliproxyAuthMetadata(homeDir, env = process.env) {
     }
   }
 
+  return byId;
+}
+
+// Local credentials are useful to display, but do not prove proxy capacity.
+async function readRosterAuthMetadata(homeDir, env) {
+  const byId = await readCliproxyAuthMetadata(homeDir);
   const geminiTokenPaths = [
     path.join(homeDir, ".gemini", "antigravity-cli", "antigravity-oauth-token-unified"),
     path.join(homeDir, ".gemini", "oauth_creds.json")
@@ -1034,7 +1035,7 @@ export async function collectLoadBalancerStatus({
     activeProcesses,
     topConsumers
   ] = await Promise.all([
-    readCliproxyAuthMetadata(homeDir, env),
+    readRosterAuthMetadata(homeDir, env),
     readQuotaGuardState(homeDir),
     readClaudeSubagentModel(homeDir, env),
     probeProxyAvailableProviders({ env, fetchImpl, forceRefresh, now }),

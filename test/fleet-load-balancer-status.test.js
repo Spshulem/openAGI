@@ -6,7 +6,8 @@ import os from "node:os";
 import path from "node:path";
 import {
   clearLoadBalancerStatusCache,
-  collectLoadBalancerStatus
+  collectLoadBalancerStatus,
+  readExhaustedLoadBalancerProviders
 } from "../src/fleet/lb-status.js";
 import { createFleetRoute } from "../src/fleet/routes.js";
 import { REMOTE_LOAD_BALANCER_TIMEOUT_MS, RemoteFleetSupervisor } from "../src/fleet/remote.js";
@@ -472,6 +473,24 @@ test("load balancer roster recognizes Gemini CLI OAuth and API-key credentials w
     { id: "gemini-api-key", email: null, authMethod: "api-key", tier: undefined },
     { id: "gemini-cli-oauth", email: "gemini@example.test", authMethod: "oauth", tier: "Google AI Ultra" }
   ]);
+});
+
+test("local Gemini credentials cannot clear a disabled or quota-held proxy pool", async (t) => {
+  const homeDir = makeTempHome(t);
+  const id = "antigravity-user.json";
+  const authPath = path.join(homeDir, ".config", "cliproxy-native", "auth", id);
+  const account = { type: "antigravity", email: "user@example.test" };
+  writeJson(path.join(homeDir, ".gemini", "oauth_creds.json"), { email: account.email });
+  writeJson(authPath, { ...account, disabled: true });
+  const read = () => readExhaustedLoadBalancerProviders({ homeDir, forceRefresh: true });
+  assert.deepEqual(await read(), ["antigravity"]);
+
+  writeJson(authPath, account);
+  const quotaPath = path.join(homeDir, ".local", "state", "cliproxy-native", "quota-guard.json");
+  writeJson(quotaPath, { accounts: { [id]: { guard_hold: { until: "2099-01-01T00:00:00Z" } } } });
+  assert.deepEqual(await read(), ["antigravity"]);
+  writeJson(quotaPath, {});
+  assert.deepEqual(await read(), []);
 });
 
 test("load-balancer health does not wait for slow top-consumer attribution", async (t) => {
