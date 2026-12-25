@@ -94,7 +94,7 @@ export class PendingActionStore {
     // passes an explicit positive ttlMs. Live-state validation on approve
     // decides whether the target thread/card/PR still needs the action.
     const hasExplicitTtl = ttlMs !== null && ttlMs !== undefined && Number.isFinite(Number(ttlMs)) && Number(ttlMs) > 0;
-    const explicitNoExpiry = !hasExplicitTtl;
+    const explicitNoExpiry = ttlMs === 0 || (cardMode === "chat" && !hasExplicitTtl);
     const effectiveTtlMs = hasExplicitTtl ? Number(ttlMs) : 0;
     const boundedDedupeKey = typeof dedupeKey === "string" && dedupeKey
       ? dedupeKey.slice(0, 500)

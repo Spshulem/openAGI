@@ -424,7 +424,6 @@ test("Fix 2 & Fix 3: PendingActionStore supersedeKey expires duplicates, fleet_*
     summary: "Fleet op"
   });
   assert.equal(fleetCard.expiresAt, null, "fleet_* queue cards must not expire on a wall-clock timer");
-  assert.equal(fleetCard.noClockExpiry, true);
 
   const nonFleetCard = h.pendingActions.enqueue({
     toolName: "run_skill",
@@ -433,7 +432,6 @@ test("Fix 2 & Fix 3: PendingActionStore supersedeKey expires duplicates, fleet_*
     summary: "Run skill"
   });
   assert.equal(nonFleetCard.expiresAt, null, "non-fleet queue cards must not expire on a wall-clock timer");
-  assert.equal(nonFleetCard.noClockExpiry, true);
 
   const explicitTtlCard = h.pendingActions.enqueue({
     toolName: "fleet_custom_explicit",

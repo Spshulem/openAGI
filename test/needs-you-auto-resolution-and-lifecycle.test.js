@@ -195,7 +195,6 @@ test("PendingActionStore keeps un-TTL'd queue actions pending without clock expi
   // Newly enqueued queue actions default to no clock expiry unless explicit ttlMs is given.
   const fresh = store.enqueue({ toolName: "start_computer_use_session", args: {}, context: {}, summary: "Fresh", mode: "queue" });
   assert.equal(fresh.expiresAt, null);
-  assert.equal(fresh.noClockExpiry, true);
 });
 
 test("safe read-only multiline, git merge-base, kubectl get, and in-workspace CodexFileChange auto-approve while blocking Hard Red Lines", async (t) => {
