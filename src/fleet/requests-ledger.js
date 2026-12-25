@@ -47,7 +47,7 @@ const MULTI_CONFIRM_REPLY_RE = new RegExp(
 const SCHEDULED_OR_SYSTEM_PREFIX_RE = /^(?:\[(?:scheduled|cron|proactive|system)\b|morning portfolio brief\b|midday portfolio brief\b|evening portfolio brief\b|daily 11-category\b|daily portfolio\b|weekly portfolio\b|give me a concise live portfolio status brief\b|audit all pinned and active projects\b)/i;
 const NON_OWNER_RELAY_RE = /^(?:UPDATE\s+FROM\s+SPENCER:|STATUS\s+NOTE:|You\s+are\s+working\s+in\s+isolated\s+worktree\b|You\s+are\s+building\b|Merge\s+command:|Open\s+PR\s+using\b|\[OpenAGI\b|Previous\s+conversation\s*\(reference\s+only|DECISION\s+CONTEXT\b|Answers\s+to\s+your\s+questions:\s*Loopit)/i;
 const SYNTHETIC_ENVELOPE_NOISE_RE = /(?:<paseo-message\b|<\/agent-response>|<chat-history-summary>|<command-name>|<local-command-|<cross-session-message\b)/i;
-export const SYNTHETIC_AGENT_DISPATCH_NOISE_RE = /^(?:\[Request\s+interrupted\s+by\s+user\b|\[Image:\s*(?:original\s+\d+x\d+|source:\s*\/)|UPDATE\s+FROM\s+SPENCER:|STATUS\s+NOTE:|You\s+are\s+(?:working|building|finishing|implementing|reviewing|fixing|auditing|testing|helping)\b|You\s+are\s+the\s+PR\s+sweep\s+orchestrator\b|Merge\s+command:|Open\s+PR\s+using\b|\[OpenAGI\b|Previous\s+conversation\s*\(reference\s+only|DECISION\s+CONTEXT\b|Paseo\s+change\s+request\s+update\s+for\b|Another\s+Claude\s+session\s+sent\s+a\s+message:|\[BuildBot\d+\s+verifier\b|Base\s+directory\s+for\s+this\s+skill:|First\s+read\s+(?:these\s+files\s+carefully|\/home\/dev\/)|Read\s+the\s+file\s+\/|Reply\s+with\s+the\s+(?:single\s+)?word\s+|Run\s+(?:`?\/home\/dev\/bin\/bb-|only\s+your\s+\/)|Verify\s+`?pwd`?,\s+`?git\s+branch\b|Check\s+(?:\/tmp\/|CI\s+result\s+for\s+.*\(background\s+task\b)|Orchestrator:|From\s+the\s+orchestrator\b|Coordinator:|Release\s+coordinator\s*\([0-9a-f-]{6,}\):|IMPORTANT\s*(?:from\s+coordinator|[—–-]\s*Codex\b)|Coordination\s+only:|Follow-up\s+from\s+agent\s+[0-9a-f-]{6,}\b|From\s+W\d+\s+agent\b|W\d+(?:\/W\d+)*\b(?:\s+(?:agent|report|role|staging|share|channel|empty-reply|check|fix|pr)\b|[:—–-]|\s*\([^)]+\):)|Agent\s+[0-9a-f-]{8,}\b|Could\s+not\s+observe\s+child\s+agent\b|The\s+following\s+is\s+the\s+Codex\s+agent\s+history\b|Owner\s+(?:\(Spencer\)\s*)?(?:request|directive|update|clarification|question|decision|note|message|instruction)\b|Read[- ]only(?:\s+(?:check|status\s+check|investigation|audit|visual\s+QA|verification|recovery|staging\s+QA)|;)|Safe\s+private\s+recovery\s+task\b|Spencer\s+(?:approved|asked|confirmed|said|requested|wants|directed)\b|Continue\s+(?:Spencer['’]s|the\s+interrupted)\b|New\s+(?:verification\/merge|desktop-app|follow-up)\s+(?:task|issue)\b|Goal\s*\(from\s+Spencer,\s*owner\b|Answers\s+to\s+your\s+questions:|ANSWER:\s+|Use\s+the\s+[A-Za-z0-9_.-]+\s+MCP\s+|create\s+a\s+fresh\s+branch\s+`?[^\s`]+`?\s+off\s+origin\/main\b|Ack\.|FIX\s+IN\s+#\d+|Fix:\s*PR\s+#\d+,\s*https:\/\/|Fix-main\s+#\d+|Fix\s+\d+\/\d+\b|Fix\s+the\s+(?:1\s+remaining|final)\s+Codex\s+P\d+\b|#\d+\s+(?:\([^)]+\),?\s*rebased|ready:|updated\s+with\b|is\s+ready\b)|BoB\s+list\s+payload:\s*PR\s+#\d+|The\s+no-queue\s+fallback\s+PR\s+is\s+ready|Almost\s+there\s+[—–-]\s*PR\s+#\d+\s+just\s+merged\b|Resetting\s+finished\s+cleanly\s+to\s+|Send\s+#\d+\s+when\s+its\s+certificate|Push\s+to\s+`?origin\s+|merge\s+(?:the\s+)?post-#\d+(?:\s+origin\/main\b)?|Review\s+path:\s*<|Update\/add\s+tests\s+in\s+packages\/|Yes,\s+this\s+session\s+cut\s+staging\/|#\s+Workflow\s+authoring\s+reference\b|amp_[0-9a-f]{12,}$|[a-z0-9._-]+@[A-Za-z0-9._-]+\s+[^\n]*[%$#]\s+)/i;
+export const SYNTHETIC_AGENT_DISPATCH_NOISE_RE = /^(?:\[Request\s+interrupted\s+by\s+user\b|\[Image:\s*(?:original\s+\d+x\d+|source:\s*\/)|UPDATE\s+FROM\s+SPENCER:|STATUS\s+NOTE:|You\s+are\s+(?:working|building|finishing|implementing|reviewing|fixing|auditing|testing|helping|generating\s+repo-local\s+AI-agent)\b|You\s+are\s+(?:the\s+(?:PR\s+sweep\s+orchestrator|on-call\s+monitor\s+for)|an\s+independent\s+evaluator\s+for)\b|This\s+is\s+the\s+migrated\s+Codex\s+automation\b|Confirm\s+with\s+['"`]?gh\s+pr\s+view\b|Start\s+with\s+mcp__[A-Za-z0-9_.-]+\b|Show\s+the\s+repository,\s+skill\s+name\s+and\s+useful\s+content\b|Merge\s+command:|Open\s+PR\s+using\b|\[OpenAGI\b|Previous\s+conversation\s*\(reference\s+only|DECISION\s+CONTEXT\b|Paseo\s+change\s+request\s+update\s+for\b|Another\s+Claude\s+session\s+sent\s+a\s+message:|\[BuildBot\d+\s+verifier\b|Base\s+directory\s+for\s+this\s+skill:|First\s+read\s+(?:these\s+files\s+carefully|\/home\/dev\/)|Read\s+the\s+file\s+\/|Reply\s+with\s+the\s+(?:single\s+)?word\s+|Run\s+(?:`?\/home\/dev\/bin\/bb-|only\s+your\s+\/)|Verify\s+`?pwd`?,\s+`?git\s+branch\b|Check\s+(?:\/tmp\/|CI\s+result\s+for\s+.*\(background\s+task\b)|Orchestrator:|From\s+the\s+orchestrator\b|Coordinator:|Release\s+coordinator\s*\([0-9a-f-]{6,}\):|IMPORTANT\s*(?:from\s+coordinator|[—–-]\s*Codex\b)|Coordination\s+only:|Follow-up\s+from\s+agent\s+[0-9a-f-]{6,}\b|From\s+W\d+\s+agent\b|W\d+(?:\/W\d+)*\b(?:\s+(?:agent|report|role|staging|share|channel|empty-reply|check|fix|pr)\b|[:—–-]|\s*\([^)]+\):)|Agent\s+[0-9a-f-]{8,}\b|Could\s+not\s+observe\s+child\s+agent\b|The\s+following\s+is\s+the\s+Codex\s+agent\s+history\b|Owner\s+(?:\(Spencer\)\s*)?(?:request|directive|update|clarification|question|decision|note|message|instruction)\b|Read[- ]only(?:\s+(?:check|status\s+check|investigation|audit|visual\s+QA|verification|recovery|staging\s+QA)|;)|Safe\s+private\s+recovery\s+task\b|Spencer\s+(?:approved|asked|confirmed|said|requested|wants|directed)\b|Continue\s+(?:Spencer['’]s|the\s+interrupted)\b|New\s+(?:verification\/merge|desktop-app|follow-up)\s+(?:task|issue)\b|Goal\s*\(from\s+Spencer,\s*owner\b|Answers\s+to\s+your\s+questions:|ANSWER:\s+|Use\s+the\s+[A-Za-z0-9_.-]+\s+MCP\s+|create\s+a\s+fresh\s+branch\s+`?[^\s`]+`?\s+off\s+origin\/main\b|Ack\.|FIX\s+IN\s+#\d+|Fix:\s*PR\s+#\d+,\s*https:\/\/|Fix-main\s+#\d+|Fix\s+\d+\/\d+\b|Fix\s+the\s+(?:1\s+remaining|final)\s+Codex\s+P\d+\b|#\d+\s+(?:\([^)]+\),?\s*rebased|ready:|updated\s+with\b|is\s+ready\b)|BoB\s+list\s+payload:\s*PR\s+#\d+|The\s+no-queue\s+fallback\s+PR\s+is\s+ready|Almost\s+there\s+[—–-]\s*PR\s+#\d+\s+just\s+merged\b|Resetting\s+finished\s+cleanly\s+to\s+|Send\s+#\d+\s+when\s+its\s+certificate|Push\s+to\s+`?origin\s+|merge\s+(?:the\s+)?post-#\d+(?:\s+origin\/main\b)?|Review\s+path:\s*<|Update\/add\s+tests\s+in\s+packages\/|Yes,\s+this\s+session\s+cut\s+staging\/|#\s+Workflow\s+authoring\s+reference\b|amp_[0-9a-f]{12,}$|[a-z0-9._-]+@[A-Za-z0-9._-]+\s+[^\n]*[%$#]\s+)/i;
 
 export function isSyntheticAgentDispatchNoise(text) {
   const s = String(text ?? "").trim();
@@ -2834,19 +2834,65 @@ export class RequestsLedgerStore {
       this.filePath = null;
     }
     this._memory = { version: 1, overrides: {}, captured: {} };
+    this._diskCache = null;
+  }
+
+  _readFromDisk() {
+    let stat = null;
+    try {
+      stat = fs.statSync(this.filePath);
+    } catch {
+      this._diskCache = null;
+      return null;
+    }
+    const cached = this._diskCache;
+    if (
+      cached
+      && cached.mtimeMs === stat.mtimeMs
+      && cached.size === stat.size
+      && cached.ino === stat.ino
+    ) {
+      return cached.doc;
+    }
+    let text = null;
+    let raw = null;
+    try {
+      text = fs.readFileSync(this.filePath, "utf8");
+      raw = JSON.parse(text);
+    } catch {
+      raw = null;
+    }
+    if (!raw || typeof raw !== "object") {
+      this._diskCache = null;
+      return null;
+    }
+    const doc = {
+      version: 1,
+      retired: Array.isArray(raw.retired) ? raw.retired : [],
+      overrides: raw.overrides && typeof raw.overrides === "object" && !Array.isArray(raw.overrides) ? raw.overrides : {},
+      captured: raw.captured && typeof raw.captured === "object" && !Array.isArray(raw.captured) ? raw.captured : {}
+    };
+    this._diskCache = {
+      mtimeMs: stat.mtimeMs,
+      size: stat.size,
+      ino: stat.ino,
+      doc,
+      text
+    };
+    return doc;
   }
 
   _read() {
     if (!this.filePath) return this._memory;
-    const raw = readJsonFile(this.filePath, null);
-    if (!raw || typeof raw !== "object") {
+    const base = this._readFromDisk();
+    if (!base) {
       return { version: 1, overrides: {}, captured: {} };
     }
     return {
       version: 1,
-      retired: Array.isArray(raw.retired) ? raw.retired : [],
-      overrides: raw.overrides && typeof raw.overrides === "object" && !Array.isArray(raw.overrides) ? { ...raw.overrides } : {},
-      captured: raw.captured && typeof raw.captured === "object" && !Array.isArray(raw.captured) ? { ...raw.captured } : {}
+      retired: Array.isArray(base.retired) ? [...base.retired] : [],
+      overrides: base.overrides ? { ...base.overrides } : {},
+      captured: base.captured ? { ...base.captured } : {}
     };
   }
 
@@ -2858,10 +2904,31 @@ export class RequestsLedgerStore {
     // not written again: every intake rewrote the whole multi-MB file, also
     // when nothing in it changed (rows retired again as they were added).
     const text = `${JSON.stringify(doc, null, 2)}\n`;
+    const cached = this._diskCache;
+    if (cached && cached.text === text) {
+      try {
+        const stat = fs.statSync(this.filePath);
+        if (stat.mtimeMs === cached.mtimeMs && stat.size === cached.size && stat.ino === cached.ino) {
+          return;
+        }
+      } catch { /* file removed or unreadable: fall through and write */ }
+    }
     let current = null;
     try { current = fs.readFileSync(this.filePath, "utf8"); } catch { /* missing or unreadable: written */ }
-    if (current === text) return;
+    if (current === text) {
+      try {
+        const stat = fs.statSync(this.filePath);
+        this._diskCache = { mtimeMs: stat.mtimeMs, size: stat.size, ino: stat.ino, doc, text };
+      } catch { /* ignore stat error */ }
+      return;
+    }
     writeTextAtomic(this.filePath, text);
+    try {
+      const stat = fs.statSync(this.filePath);
+      this._diskCache = { mtimeMs: stat.mtimeMs, size: stat.size, ino: stat.ino, doc, text };
+    } catch {
+      this._diskCache = null;
+    }
   }
 
   // Fill only missing receipts. No dispatch, approvals or outcome inference
@@ -2941,7 +3008,7 @@ export class RequestsLedgerStore {
   }
 
   scrubHistory(scrub) {
-    const doc = this._read();
+    const doc = structuredClone(this._read());
     // Scrub text copies and evidence, not request keys, states or identities.
     const clean = row => {
       for (const key of ["text", "summary", "latestSummary", "replySummary", "lastReply", "statusReason", "acceptanceCriteria", "note"]) {
