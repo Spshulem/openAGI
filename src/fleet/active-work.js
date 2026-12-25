@@ -2322,6 +2322,7 @@ export class ActiveWorkManager {
       for (let i = 0; i < rawItems.length; i += 1) {
         const raw = rawItems[i];
         const g = cached.guards[i];
+        const liveThread = g.ownerThreadKey ? lastThreads?.get(g.ownerThreadKey) : undefined;
         if (
           raw !== g.raw
           || raw.updatedAt !== g.updatedAt
@@ -2338,7 +2339,14 @@ export class ActiveWorkManager {
           || raw.lastMeaningfulProgressAt !== g.lastMeaningfulProgressAt
           || raw.decisionsVerdict !== g.decisionsVerdict
           || raw.untrustedSignals !== g.untrustedSignals
-          || (g.ownerThreadKey && lastThreads?.get(g.ownerThreadKey) !== g.threadObj)
+          || liveThread !== g.threadObj
+          || (liveThread && (
+            liveThread.agentStatus !== g.threadAgentStatus
+            || liveThread.state !== g.threadState
+            || liveThread.live !== g.threadLive
+            || liveThread.archived !== g.threadArchived
+            || liveThread.lastActivityAt !== g.threadLastActivityAt
+          ))
         ) {
           clean = false;
           break;
@@ -2361,6 +2369,7 @@ export class ActiveWorkManager {
       projected[i] = this._projectItem(item, { nowMs, sessionsByKey, prsByRef });
       rawById.set(item.id, item);
       const ownerThreadKey = item.owner?.threadKey ?? null;
+      const threadObj = ownerThreadKey ? lastThreads?.get(ownerThreadKey) : undefined;
       guards[i] = {
         raw: item,
         updatedAt: item.updatedAt,
@@ -2377,7 +2386,12 @@ export class ActiveWorkManager {
         lastMeaningfulProgressAt: item.lastMeaningfulProgressAt,
         decisionsVerdict: item.decisionsVerdict,
         untrustedSignals: item.untrustedSignals,
-        threadObj: ownerThreadKey ? lastThreads?.get(ownerThreadKey) : undefined
+        threadObj,
+        threadAgentStatus: threadObj?.agentStatus,
+        threadState: threadObj?.state,
+        threadLive: threadObj?.live,
+        threadArchived: threadObj?.archived,
+        threadLastActivityAt: threadObj?.lastActivityAt
       };
       const snoozeMs = parseIsoMs(item.snoozedUntil);
       if (snoozeMs !== null && snoozeMs > nowMs && snoozeMs < earliestExpiryMs) {
