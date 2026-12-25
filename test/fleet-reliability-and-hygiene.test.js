@@ -10,6 +10,7 @@ import { normalizeAskBody } from "../src/fleet/supervisor.js";
 import { FleetStore, OWNER_DECISION_TTL_MS } from "../src/fleet/store.js";
 import { FleetSupervisor } from "../src/fleet/supervisor.js";
 import { resolveFleetConfig } from "../src/fleet/contracts.js";
+import { RemoteFleetSupervisor } from "../src/fleet/remote.js";
 import { GoalContractStore, STALE_ACTIVE_CONTRACT_AGE_MS } from "../src/fleet/goal-contract.js";
 import { ActiveWorkManager, resolveCanonicalProjectName } from "../src/fleet/active-work.js";
 import { registerFleetTools } from "../src/fleet/tools.js";
@@ -332,4 +333,96 @@ test("FleetSupervisor.getRequestsFast caches the full unfiltered 90-day result a
   const wide = sup.getRequestsFast({ windowDays: 90 });
   assert.equal(reconcileCalls, 1, "subsequent 90d unfiltered call must hit cache");
   assert.equal(wide.items.length, 2);
+});
+
+test("FleetSupervisor.getHierarchy caches within 20s and bypasses cache on refresh=true", async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "openagi-hier-cache-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  let now = Date.parse("2026-12-25T01:00:00Z");
+  const sup = new FleetSupervisor({
+    dataDir: dir,
+    now: () => now,
+    runtime: { codingStore: { listAllChats: () => [], readAllEvents: () => [] } },
+    config: { paseo: { enabled: false } }
+  });
+  const [h1, h2] = await Promise.all([sup.getHierarchy({ limit: 40 }), sup.getHierarchy({ limit: 40 })]);
+  assert.ok(h1 && typeof h1 === "object");
+  assert.equal(h1, h2, "concurrent calls share one cached hierarchy");
+  assert.equal(sup._hierarchyCache.size, 1);
+  now += 10_000;
+  const h3 = await sup.getHierarchy({ limit: 40 });
+  assert.equal(h3, h1, "cached hierarchy returned within 20s");
+  sup.upsertProject({ name: "TestProj" });
+  assert.equal(sup._hierarchyCache.size, 0, "project mutation clears hierarchy cache");
+  const h4 = await sup.getHierarchy({ limit: 40, refresh: true });
+  assert.notEqual(h4, h1, "refresh=true bypasses cache");
+});
+
+test("RemoteFleetSupervisor.getHierarchy and getActiveWork dedupe, fall back on error, and invalidate on mutations", async () => {
+  let hierCalls = 0;
+  let awCalls = 0;
+  let failReads = false;
+  let releaseHier;
+  const hierGate = new Promise((r) => { releaseHier = r; });
+  let releaseAw;
+  const awGate = new Promise((r) => { releaseAw = r; });
+
+  const remote = new RemoteFleetSupervisor({
+    baseUrl: "http://127.0.0.1:43210",
+    authToken: "test-token",
+    nodeId: "node_test"
+  });
+  remote.request = async (method, reqPath) => {
+    if (method === "GET" && reqPath === "/fleet/api/hierarchy") {
+      hierCalls += 1;
+      if (hierCalls === 1) await hierGate;
+      if (failReads) throw new Error("timeout");
+      return { projects: [{ name: "openAGI" }] };
+    }
+    if (method === "GET" && reqPath === "/fleet/api/active-work") {
+      awCalls += 1;
+      if (awCalls === 1) await awGate;
+      if (failReads) throw new Error("timeout");
+      return { items: [{ id: "tw_1" }] };
+    }
+    if (method === "POST" && reqPath === "/fleet/api/active-work") {
+      return { ok: true, id: "tw_2" };
+    }
+    if (method === "POST" && reqPath.endsWith("/act")) {
+      return { result: { ok: true } };
+    }
+    throw new Error(`unexpected ${method} ${reqPath}`);
+  };
+
+  const hp1 = remote.getHierarchy({ limit: 40 });
+  const hp2 = remote.getHierarchy({ limit: 40 });
+  assert.equal(hierCalls, 1);
+  releaseHier();
+  const [hr1, hr2] = await Promise.all([hp1, hp2]);
+  assert.equal(hr1.projects.length, 1);
+  assert.equal(hr2.projects.length, 1);
+
+  const ap1 = remote.getActiveWork({ limit: 60 });
+  const ap2 = remote.getActiveWork({ limit: 60 });
+  assert.equal(awCalls, 1);
+  releaseAw();
+  const [ar1, ar2] = await Promise.all([ap1, ap2]);
+  assert.equal(ar1.items.length, 1);
+  assert.equal(ar2.items.length, 1);
+
+  // Force stale entries and fail reads -> returns cached fallback
+  [...remote._hierarchyCache.values()][0].at = Date.now() - 10 * 60_000;
+  [...remote._activeWorkCache.values()][0].at = Date.now() - 10 * 60_000;
+  failReads = true;
+  assert.equal((await remote.getHierarchy({ limit: 40 })).projects.length, 1);
+  assert.equal((await remote.getActiveWork({ limit: 60 })).items.length, 1);
+
+  // Mutations clear _activeWorkCache
+  await remote.trackWork({ goal: "New goal" });
+  assert.equal(remote._activeWorkCache.size, 0);
+  failReads = false;
+  await remote.getActiveWork({ limit: 60 });
+  assert.equal(remote._activeWorkCache.size, 1);
+  await remote.actActiveWork("tw_1", { op: "snooze", hours: 4 });
+  assert.equal(remote._activeWorkCache.size, 0);
 });

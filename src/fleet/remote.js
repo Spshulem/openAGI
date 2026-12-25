@@ -444,6 +444,9 @@ export class RemoteFleetSupervisor {
     this.answerNotes = new Map();
     this._lastStateSyncAt = 0;
     this._hierarchyCache = new Map();
+    this._hierarchyInFlight = new Map();
+    this._activeWorkCache = new Map();
+    this._activeWorkInFlight = new Map();
     this._portfolioCache = new Map();
     this._portfolioInFlight = new Map();
     this._orgCache = null;
@@ -1022,6 +1025,7 @@ export class RemoteFleetSupervisor {
   }
   async tick() {
     this._hierarchyCache.clear();
+    this._activeWorkCache.clear();
     this._portfolioCache.clear();
     this._orgCache = null;
     this._lbCache = null;
@@ -1536,21 +1540,42 @@ export class RemoteFleetSupervisor {
     const now = Date.now();
     const cached = this._hierarchyCache.get(key);
     const age = cached ? (now - cached.at) : Infinity;
-    if (!force && cached && age < 15_000) {
+    if (!force && cached && age < 30_000) {
       return cached.body;
     }
-    const fetchFresh = () => this.request('GET', '/fleet/api/hierarchy', input).then((body) => {
-      if (body && typeof body === 'object') {
-        this._hierarchyCache.set(key, { at: Date.now(), body });
-        while (this._hierarchyCache.size > 16) {
-          const oldest = this._hierarchyCache.keys().next().value;
-          if (oldest === undefined) break;
-          this._hierarchyCache.delete(oldest);
-        }
+    const fetchFresh = () => {
+      if (!force) {
+        const existing = this._hierarchyInFlight.get(key);
+        if (existing) return existing;
       }
-      return body;
-    });
-    if (!force && cached && age < 60_000) {
+      const promise = this.request('GET', '/fleet/api/hierarchy', input)
+        .then((body) => {
+          if (body && typeof body === 'object') {
+            this._hierarchyCache.set(key, { at: Date.now(), body });
+            while (this._hierarchyCache.size > 16) {
+              const oldest = this._hierarchyCache.keys().next().value;
+              if (oldest === undefined) break;
+              this._hierarchyCache.delete(oldest);
+            }
+          }
+          return body;
+        })
+        .catch((err) => {
+          const fallback = this._hierarchyCache.get(key);
+          if (!force && fallback && (Date.now() - fallback.at) < 15 * 60_000) {
+            return fallback.body;
+          }
+          throw err;
+        })
+        .finally(() => {
+          if (this._hierarchyInFlight.get(key) === promise) {
+            this._hierarchyInFlight.delete(key);
+          }
+        });
+      if (!force) this._hierarchyInFlight.set(key, promise);
+      return promise;
+    };
+    if (!force && cached && age < 5 * 60_000) {
       fetchFresh().catch(() => {});
       return cached.body;
     }
@@ -1701,6 +1726,7 @@ export class RemoteFleetSupervisor {
     const out = await this.request('POST', '/fleet/api/projects', input);
     if (out?.organization) this.state.organization = out.organization;
     this._hierarchyCache.clear();
+    this._activeWorkCache.clear();
     this._portfolioCache.clear();
     this._orgCache = null;
     return { project: out?.project ?? null, organization: out?.organization ?? this.state.organization ?? null };
@@ -1709,6 +1735,7 @@ export class RemoteFleetSupervisor {
     const out = await this.request('POST', '/fleet/api/projects', { projects });
     if (out?.organization) this.state.organization = out.organization;
     this._hierarchyCache.clear();
+    this._activeWorkCache.clear();
     this._portfolioCache.clear();
     this._orgCache = null;
     return { projects: Array.isArray(out?.projects) ? out.projects : [], organization: out?.organization ?? this.state.organization ?? null };
@@ -1717,6 +1744,7 @@ export class RemoteFleetSupervisor {
     const out = await this.request('DELETE', `/fleet/api/projects/${encodeURIComponent(projectId)}`);
     if (out?.organization) this.state.organization = out.organization;
     this._hierarchyCache.clear();
+    this._activeWorkCache.clear();
     this._portfolioCache.clear();
     this._orgCache = null;
     return { deleted: Boolean(out?.deleted), organization: out?.organization ?? this.state.organization ?? null };
@@ -1725,6 +1753,7 @@ export class RemoteFleetSupervisor {
     const out = await this.request('POST', `/fleet/api/threads/${encodeURIComponent(threadKey)}/organize`, input);
     if (out?.organization) this.state.organization = out.organization;
     this._hierarchyCache.clear();
+    this._activeWorkCache.clear();
     this._portfolioCache.clear();
     this._orgCache = null;
     return { assignment: out?.assignment ?? null, organization: out?.organization ?? this.state.organization ?? null };
@@ -1753,6 +1782,7 @@ export class RemoteFleetSupervisor {
   // result ({ accomplished, continueRequired, item, ... }) as the local
   // ActiveWorkManager.verifyGoalProgress, run on the owning Fleet computer.
   async verifyGoalProgress({ id, evidenceSummary = '', cursor = null, ownerConfirmedDone = false } = {}) {
+    this._activeWorkCache.clear();
     const cleanId = String(id ?? '').trim();
     if (!cleanId) throw new Error('Pass the tracked goal id.');
     const body = {
@@ -1797,20 +1827,82 @@ export class RemoteFleetSupervisor {
   async inspectRepoStatus(input = {}) { return this.request('GET', '/fleet/api/repo-status', input); }
   async startPaseoSession(input = {}) { return (await this.request('POST', '/fleet/api/sessions/start', input)).session ?? null; }
   async claimTask(input = {}) { return await this.request('POST', '/fleet/api/tasks/claim', input); }
-  async getActiveWork(input = {}) { return this.request('GET', '/fleet/api/active-work', input); }
+  async getActiveWork(input = {}) {
+    const hasCursor = Boolean(input?.verifiedSince || input?.verifiedAfterId);
+    if (hasCursor) {
+      return this.request('GET', '/fleet/api/active-work', input);
+    }
+    const cacheKey = JSON.stringify({
+      project: typeof input?.project === 'string' ? input.project.trim().toLowerCase() : null,
+      theme: typeof input?.theme === 'string' ? input.theme.trim().toLowerCase() : null,
+      includeSnoozed: Boolean(input?.includeSnoozed),
+      includeDone: Boolean(input?.includeDone),
+      verifiedOnly: Boolean(input?.verifiedOnly),
+      offset: Number.isInteger(input?.offset) ? input.offset : 0,
+      limit: Number.isInteger(input?.limit) ? input.limit : null
+    });
+    const now = Date.now();
+    const cached = this._activeWorkCache.get(cacheKey);
+    const age = cached ? (now - cached.at) : Infinity;
+    const fetchFresh = () => {
+      const existing = this._activeWorkInFlight.get(cacheKey);
+      if (existing) return existing;
+      const promise = this.request('GET', '/fleet/api/active-work', input)
+        .then((body) => {
+          if (body && typeof body === 'object') {
+            this._activeWorkCache.set(cacheKey, { at: Date.now(), body });
+            while (this._activeWorkCache.size > 12) {
+              const oldest = this._activeWorkCache.keys().next().value;
+              if (oldest === undefined) break;
+              this._activeWorkCache.delete(oldest);
+            }
+          }
+          return body;
+        })
+        .catch((err) => {
+          const fallback = this._activeWorkCache.get(cacheKey);
+          if (fallback && (Date.now() - fallback.at) < 15 * 60_000) {
+            return fallback.body;
+          }
+          throw err;
+        })
+        .finally(() => {
+          if (this._activeWorkInFlight.get(cacheKey) === promise) {
+            this._activeWorkInFlight.delete(cacheKey);
+          }
+        });
+      this._activeWorkInFlight.set(cacheKey, promise);
+      return promise;
+    };
+    if (cached && age < 15_000) {
+      return cached.body;
+    }
+    if (cached && age < 60_000) {
+      fetchFresh().catch(() => {});
+      return cached.body;
+    }
+    return fetchFresh();
+  }
   async catchUpActions(input = {}) {
     const { state: _state, ...rest } = await this.request('GET', '/fleet/api/catch-up/actions', input);
     return rest;
   }
   async trackWork(input = {}) {
     const { state: _state, activeWork: _aw, ...rest } = await this.request('POST', '/fleet/api/active-work', input);
+    this._activeWorkCache.clear();
     return rest;
   }
-  async scanActiveWork(input = {}) { return (await this.request('POST', '/fleet/api/active-work/scan', input)).pass ?? null; }
+  async scanActiveWork(input = {}) {
+    const pass = (await this.request('POST', '/fleet/api/active-work/scan', input)).pass ?? null;
+    this._activeWorkCache.clear();
+    return pass;
+  }
   async scheduleActiveWorkRecheck(id, input = {}) { return this.actActiveWork(id, { ...input, op: 'schedule_recheck' }); }
   async actActiveWork(id, input = {}) {
     try {
-      return (await this.request('POST', `/fleet/api/active-work/${encodeURIComponent(id)}/act`, input)).result ?? null;
+      const result = (await this.request('POST', `/fleet/api/active-work/${encodeURIComponent(id)}/act`, input)).result ?? null;
+      this._activeWorkCache.clear();
+      return result;
     } catch (error) {
       if (error.status === 404 && !error.unsupportedRoute) return null;
       throw error;
