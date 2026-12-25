@@ -246,7 +246,11 @@ struct ApprovalDetailView: View {
         resultIsError = true
         if let daemon = error as? DaemonError {
             resultMessage = ApprovalError.message(for: daemon)
-            if daemon == .notFound || daemon == .conflict || daemon == .server(410) {
+            let isTerminal: Bool = switch daemon {
+            case .notFound, .conflict, .server(410, _): true
+            default: false
+            }
+            if isTerminal {
                 decisionConsumed = true
                 await onDecided()
                 return
@@ -357,7 +361,9 @@ enum ApprovalError {
         case .unauthorized: return "Needs re-pairing — revoke and pair again in Settings."
         case .notFound: return "This item is gone — someone else may have already decided it."
         case .conflict: return "Already decided — probably from another device."
-        case .server(410, _): return "This request expired. Ask your agent for a new request."
+        case .server(410, let detail):
+            let clean = detail?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            return clean.isEmpty ? "This request is no longer needed — nothing ran." : clean
         case .mainConnection(let issue): return issue.message
         default: return "Can't reach OpenAGI."
         }

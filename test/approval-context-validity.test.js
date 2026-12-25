@@ -329,25 +329,25 @@ test("fleet_act_card approval survives 48 hours when nothing moved", async (t) =
   assert.equal(h.calls.acted[0].cardId, "fq_sales");
 });
 
-test("fleet_act_card retires and reraises when agent replies; retires without reraise when card closes", async (t) => {
+test("fleet_act_card still runs when open after an agent reply; retires cleanly when closed", async (t) => {
   const now = { value: Date.parse("2026-12-20T10:00:00.000Z") };
   const h = setupRichFleet(t, { now });
   const first = await h.runtime.tools.invoke("fleet_act_card", { cardId: "fq_sales", op: "primary" }, { sessionId: "sup" });
   h.rows[0].lastAgentAt = new Date(now.value + 120_000).toISOString();
   now.value += 30 * 60_000;
-  const moved = await executeApprovedAction(h.runtime, first.result.actionId);
-  assert.equal(moved.status, 410);
-  assert.match(moved.body.error, /new agent reply/i);
-  assert.ok(moved.body.reraised?.code);
-  assert.equal(h.calls.acted.length, 0);
+  const ran = await executeApprovedAction(h.runtime, first.result.actionId);
+  assert.equal(ran.status, 200);
+  assert.equal(h.calls.acted.length, 1);
 
-  // Closing the card retires the fresh approval without re-raising.
+  // Closing the card retires a pending approval cleanly without re-raising.
+  const second = await h.runtime.tools.invoke("fleet_act_card", { cardId: "fq_sales", op: "primary" }, { sessionId: "sup" });
   h.cards.splice(0, 1);
   h.questions[0].status = "resolved";
-  const closed = await executeApprovedAction(h.runtime, moved.body.reraised.actionId);
+  const closed = await executeApprovedAction(h.runtime, second.result.actionId);
   assert.equal(closed.status, 410);
   assert.match(closed.body.error, /no longer open/i);
   assert.equal(closed.body.reraised, undefined);
+  assert.equal(h.calls.acted.length, 1);
 });
 
 test("fleet_act_card merge approval detects changed PR head SHA and already-merged PRs", async (t) => {
@@ -370,17 +370,16 @@ test("fleet_act_card merge approval detects changed PR head SHA and already-merg
   assert.equal(already.body.reraised, undefined);
 });
 
-test("fleet_send_message retires and reraises when the agent posts a new reply", async (t) => {
+test("fleet_send_message still sends on approve after an agent posts a reply if the thread is still alive", async (t) => {
   const now = { value: Date.parse("2026-12-20T10:00:00.000Z") };
   const h = setupRichFleet(t, { now });
   const queued = await h.runtime.tools.invoke("fleet_send_message", { key: "paseo:s.sales", message: "Ship it" }, { sessionId: "sup" });
   h.rows[0].lastAgentAt = new Date(now.value + 90_000).toISOString();
   now.value += 30 * 60_000;
   const res = await executeApprovedAction(h.runtime, queued.result.actionId);
-  assert.equal(res.status, 410);
-  assert.match(res.body.error, /posted a new reply/i);
-  assert.ok(res.body.reraised?.code);
-  assert.equal(h.calls.sent.length, 0);
+  assert.equal(res.status, 200);
+  assert.equal(h.calls.sent.length, 1);
+  assert.equal(h.calls.sent[0].message, "Ship it");
 });
 
 test("fleet_click survives 12 hours when stateId is unchanged and retires when stateId changes", async (t) => {

@@ -89,18 +89,13 @@ export class PendingActionStore {
   // owner's own instruction ran. Every card gets a short spoken code.
   enqueue({ toolName, args, context, summary, reason, dedupeKey, supersedeKey = null, ttlMs = null, announce = true, mode = "queue", confirmCode = true, ownerIntent = null, autoApproveCategory = null, approvalSource = null, _reuse = true }) {
     const cardMode = ["queue", "chat", "owner"].includes(mode) ? mode : "queue";
-    const defaultFleetQueueTtlMs = 2 * 60 * 60 * 1000;
-    const defaultQueueTtlMs = 7 * 24 * 60 * 60 * 1000;
-    const maxTtlMs = cardMode === "queue" ? defaultQueueTtlMs : 24 * 60 * 60 * 1000;
-    const isFleetTool = typeof toolName === "string" && toolName.startsWith("fleet_");
-    const explicitNoExpiry = ttlMs === 0 || (cardMode === "chat" && (ttlMs === null || ttlMs === undefined));
-    const effectiveTtlMs = explicitNoExpiry
-      ? 0
-      : (ttlMs === null || ttlMs === undefined)
-        ? (cardMode === "queue"
-          ? (isFleetTool ? defaultFleetQueueTtlMs : defaultQueueTtlMs)
-          : null)
-        : ttlMs;
+    const maxTtlMs = 7 * 24 * 60 * 60 * 1000;
+    // Pending approvals do not expire on a wall-clock timer unless a caller
+    // passes an explicit positive ttlMs. Live-state validation on approve
+    // decides whether the target thread/card/PR still needs the action.
+    const hasExplicitTtl = ttlMs !== null && ttlMs !== undefined && Number.isFinite(Number(ttlMs)) && Number(ttlMs) > 0;
+    const explicitNoExpiry = ttlMs === 0 || (cardMode === "chat" && !hasExplicitTtl);
+    const effectiveTtlMs = hasExplicitTtl ? Number(ttlMs) : 0;
     const boundedDedupeKey = typeof dedupeKey === "string" && dedupeKey
       ? dedupeKey.slice(0, 500)
       : cardMode === "chat" ? argsDigest(toolName, args, context?.sessionId) : null;
@@ -464,18 +459,11 @@ export class PendingActionStore {
   _expirePending() {
     const atMs = this.now();
     const decidedAt = new Date(atMs).toISOString();
-    const legacyQueueMaxAgeMs = 7 * 24 * 60 * 60 * 1000;
     for (const action of this.actions.values()) {
       if (action.status !== "pending") continue;
-      if (action.noClockExpiry === true && !action.expiresAt) continue;
-      let expired = false;
-      if (action.expiresAt) {
-        const expiresAt = Date.parse(action.expiresAt);
-        expired = Number.isFinite(expiresAt) && atMs >= expiresAt;
-      } else if (action.mode === "queue" || !action.mode) {
-        const anchor = Date.parse(action.raisedAt ?? action.createdAt ?? "");
-        expired = Number.isFinite(anchor) && (atMs - anchor) >= legacyQueueMaxAgeMs;
-      }
+      if (!action.expiresAt) continue;
+      const expiresAt = Date.parse(action.expiresAt);
+      const expired = Number.isFinite(expiresAt) && atMs >= expiresAt;
       if (!expired) continue;
       action.status = "expired";
       this.ownerIntents.delete(action.id);

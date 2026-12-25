@@ -32,7 +32,9 @@ function mintApprovalActor(by, via = null) {
 export async function executeApprovedAction(runtime, id, { decidedBy = "user", claimedBy = decidedBy, continuation = null, signal = null, owner = null, actor = null, scrubSecrets = null } = {}) {
   let action = runtime.pendingActions?.get?.(id) ?? null;
   if (!action) return { status: 404, body: { error: "unknown pending action" } };
-  if (action.status === "expired") return { status: 410, body: { error: "approval expired; request it again" } };
+  if (action.status === "expired") {
+    return { status: 410, body: { error: action.error || "This approval is no longer needed; nothing ran." } };
+  }
   if (action.status === "approved" && action.error == null
       && action.toolName === "start_computer_use_session") {
     const resumed = continuation?.(action, { ok: true }, { resetFailed: true }) ?? null;
