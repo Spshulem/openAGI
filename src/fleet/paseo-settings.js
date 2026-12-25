@@ -151,10 +151,12 @@ function providerChoices(snapshot, agent) {
   return { modelChoices, effortOptions };
 }
 
-export function summarizePaseoSettings(agent, { serverId, providerSnapshot = null, mutation = null } = {}) {
+export function summarizePaseoSettings(agent, { serverId, providerSnapshot = null, mutation = null, catalogError = null } = {}) {
   const permission = findPermissionFeature(agent);
   const serviceTier = findServiceTierFeature(agent);
   const { modelChoices, effortOptions } = providerChoices(providerSnapshot, agent);
+  const hasSelectableModel = modelChoices.some((item) => item.selectable !== false);
+  const hasSelectableEffort = effortOptions.some((item) => item.selectable !== false);
   const busy = Boolean(agent?.activeTurn) || BUSY_STATUSES.has(agent?.status);
   const pending = Array.isArray(agent?.pendingPermissions) && agent.pendingPermissions.length > 0;
   const supported = {
@@ -170,8 +172,16 @@ export function summarizePaseoSettings(agent, { serverId, providerSnapshot = nul
     serviceTier: serviceTier?.value ?? null
   };
   const unavailable = {};
-  if (!modelChoices.length) unavailable.model = "The Paseo host did not expose selectable models for this provider.";
-  if (!effortOptions.length) unavailable.reasoningEffort = "This provider/model did not expose reasoning-effort choices.";
+  if (catalogError && !hasSelectableModel) {
+    unavailable.model = `Couldn't load selectable models from the Paseo host (${catalogError}). Retry to try again.`;
+  } else if (!modelChoices.length) {
+    unavailable.model = "The Paseo host did not expose selectable models for this provider.";
+  }
+  if (catalogError && !hasSelectableEffort) {
+    unavailable.reasoningEffort = `Couldn't load reasoning-effort choices from the Paseo host (${catalogError}). Retry to try again.`;
+  } else if (!effortOptions.length) {
+    unavailable.reasoningEffort = "This provider/model did not expose reasoning-effort choices.";
+  }
   if (!permission) unavailable.permissions = "This provider did not expose a per-session permission control.";
   if (!serviceTier) unavailable.serviceTier = "This provider did not expose a per-session speed tier control.";
   if (mutation) {
@@ -191,6 +201,7 @@ export function summarizePaseoSettings(agent, { serverId, providerSnapshot = nul
     current,
     supported,
     unavailable,
+    ...(catalogError ? { catalogError, retryable: true } : {}),
     pendingPermissionCount: Array.isArray(agent?.pendingPermissions) ? agent.pendingPermissions.length : 0,
     activeTurn: agent?.activeTurn ? { turnId: clean(agent.activeTurn.turnId), startedAt: agent.activeTurn.startedAt ?? null } : null,
     takesEffect: busy ? "Changes are available after the active turn finishes; no restart is performed." : "The next turn uses the confirmed settings."
@@ -237,6 +248,7 @@ async function readWithApi(api, serverId, agentId) {
   const { ref, agent } = await refreshedTarget(api, agentId);
   if (!agent || String(agent.id) !== String(agentId)) return { ok: false, status: "wrong-target", detail: "Paseo returned a different session than requested." };
   let providerSnapshot = null;
+  let catalogError = null;
   try {
     if (typeof api?.providers?.snapshot === "function") {
       providerSnapshot = await withBoundedTimeout(
@@ -262,7 +274,9 @@ async function readWithApi(api, serverId, agentId) {
       );
       providerSnapshot = { entries: [{ provider: providerFamily(agent.provider), models: models?.models ?? models?.entries ?? [] }] };
     }
-  } catch { /* choices remain explicitly unavailable */ }
+  } catch (err) {
+    catalogError = clampText(String(err?.message ?? "Provider model catalog request failed."), 200);
+  }
   const atomic = typeof ref?.applyConfig === "function"
     || typeof api?.agents?.applyConfig === "function"
     || typeof api?.applyAgentConfig === "function";
@@ -276,7 +290,7 @@ async function readWithApi(api, serverId, agentId) {
       : (atomic || typeof ref?.setFeature === "function" || typeof api?.agents?.setFeature === "function" || typeof api?.setAgentFeature === "function" || typeof ref?.setOptions === "function"),
     serviceTier: atomic || typeof ref?.setOptions === "function" || typeof ref?.setFeature === "function" || typeof api?.agents?.setFeature === "function" || typeof api?.setAgentFeature === "function"
   };
-  return { ok: true, ref, agent, providerSnapshot, settings: summarizePaseoSettings(agent, { serverId, providerSnapshot, mutation }) };
+  return { ok: true, ref, agent, providerSnapshot, settings: summarizePaseoSettings(agent, { serverId, providerSnapshot, mutation, catalogError }) };
 }
 
 export async function readPaseoSessionSettings(config, { serverId, agentId, factory } = {}) {

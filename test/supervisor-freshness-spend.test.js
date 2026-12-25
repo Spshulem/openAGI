@@ -359,7 +359,7 @@ test("each pause reason stays distinct, and one source pausing never marks anoth
   assert.equal(by.supervisor.status, "live");
   assert.equal(new Set(fresh.banner.lines).size, 4);
   assert.deepEqual(fresh.banner.reasons.sort(), ["github-quota", "host-offline", "model-budget", "source-error"]);
-  assert.match(fresh.banner.lines.find((l) => /Paseo host/.test(l)), /offline/);
+  assert.match(fresh.banner.lines.find((l) => /mac-mini/.test(l)), /offline/);
   // Old evidence is not live: with no scan for a while, every source reads stale.
   const later = buildFreshness(state, { now: now + 30 * MIN, lastTickAt: new Date(now).toISOString(), scanIntervalMs: MIN });
   assert.equal(later.status, "stale");
@@ -1153,9 +1153,49 @@ test("a Paseo host that goes offline keeps its last good check, so its banner li
   const host = fresh.sources.find((s) => s.id === "paseo-host:srv_b");
   assert.equal(host.status, "offline");
   assert.equal(host.lastSuccessAt, new Date(NOW).toISOString(), "its last successful read");
-  const line = fresh.banner.lines.find((l) => /Paseo host/.test(l));
+  const line = fresh.banner.lines.find((l) => /mac-mini/.test(l));
   assert.match(line, /last good check 12:00 UTC/);
   assert.doesNotMatch(line, /no successful check yet/);
+});
+
+test("paseo host labels use human names and never leak opaque srv_ IDs", () => {
+  const state = {};
+  const health = new SourceHealth({ state, now: () => NOW });
+  health.offline("paseo-host:srv_YPz-2GSDPtzJ", { label: "BuildBot3", detail: "BuildBot3: host status offline" });
+  const named = buildFreshness(state, { now: NOW, lastTickAt: new Date(NOW).toISOString(), scanIntervalMs: MIN });
+  const host = named.sources.find((s) => s.id === "paseo-host:srv_YPz-2GSDPtzJ");
+  assert.equal(host.label, "BuildBot3");
+  assert.equal(named.banner.headline, "BuildBot3 is offline. Other sources are live.");
+  assert.doesNotMatch(JSON.stringify({ label: host.label, headline: named.banner.headline, lines: named.banner.lines }), /srv_/);
+
+  // Subsequent offline tick without label preserves the previously learned label.
+  health.offline("paseo-host:srv_YPz-2GSDPtzJ", { detail: "not reachable from this computer" });
+  const kept = buildFreshness(state, { now: NOW, lastTickAt: new Date(NOW).toISOString(), scanIntervalMs: MIN });
+  assert.equal(kept.sources.find((s) => s.id === "paseo-host:srv_YPz-2GSDPtzJ").label, "BuildBot3");
+
+  // Re-aging preserves the human label too.
+  const aged = ageFreshness(kept, { now: NOW + 10 * MIN });
+  assert.equal(aged.sources.find((s) => s.id === "paseo-host:srv_YPz-2GSDPtzJ").label, "BuildBot3");
+
+  // No label at all -> generic human fallback, never raw srv_ ID.
+  const unknownState = {};
+  const unknownHealth = new SourceHealth({ state: unknownState, now: () => NOW });
+  unknownHealth.offline("paseo-host:srv_xyz123", { detail: "not reachable from this computer" });
+  const unknown = buildFreshness(unknownState, { now: NOW, lastTickAt: new Date(NOW).toISOString(), scanIntervalMs: MIN });
+  assert.equal(unknown.sources.find((s) => s.id === "paseo-host:srv_xyz123").label, "A coding host");
+  assert.doesNotMatch(unknown.banner.headline, /srv_/);
+
+  // Persisted legacy detail "BuildBot3 (srv_YPz-2GSDPtzJ): host status offline" still extracts the human label.
+  const legacyState = {
+    "paseo-host:srv_YPz-2GSDPtzJ": {
+      status: "offline",
+      reason: FRESHNESS_REASONS.HOST_OFFLINE,
+      detail: "BuildBot3 (srv_YPz-2GSDPtzJ): host status offline",
+      lastSuccessAt: new Date(NOW - 5 * MIN).toISOString()
+    }
+  };
+  const legacy = buildFreshness(legacyState, { now: NOW, lastTickAt: new Date(NOW).toISOString(), scanIntervalMs: MIN });
+  assert.equal(legacy.sources.find((s) => s.id === "paseo-host:srv_YPz-2GSDPtzJ").label, "BuildBot3");
 });
 
 test("diagnosis model requests are metered, failed ones too, and wait while the budget is spent", async (t) => {

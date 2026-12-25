@@ -48,9 +48,34 @@ function hhmm(value) {
   return ms === null ? null : `${new Date(ms).toISOString().slice(11, 16)} UTC`;
 }
 
-export function labelFor(source) {
+const OPAQUE_SERVER_ID_RE = /^(?:paseo-host:)?srv_[A-Za-z0-9_-]+$/i;
+
+function cleanHostLabel(raw) {
+  const value = String(raw ?? "").trim();
+  if (!value || OPAQUE_SERVER_ID_RE.test(value)) return null;
+  return value.slice(0, 80);
+}
+
+export function labelFor(source, entry = null) {
   if (LABELS[source]) return LABELS[source];
-  if (String(source).startsWith("paseo-host:")) return `Paseo host ${String(source).slice("paseo-host:".length)}`;
+  if (String(source).startsWith("paseo-host:")) {
+    const stored = cleanHostLabel(entry?.label);
+    if (stored) return stored;
+    const detail = String(entry?.detail ?? "").trim();
+    const match = /^([^(:]+?)\s*\(srv_[^)]+\)/i.exec(detail);
+    if (match?.[1]) {
+      const extracted = cleanHostLabel(match[1]);
+      if (extracted) return extracted;
+    }
+    if (detail) {
+      const prefix = /^([^:]+):\s*(?:host status|not reachable)/i.exec(detail);
+      if (prefix?.[1]) {
+        const extracted = cleanHostLabel(prefix[1]);
+        if (extracted && extracted.toLowerCase() !== "coding host") return extracted;
+      }
+    }
+    return "A coding host";
+  }
   return String(source);
 }
 
@@ -69,8 +94,10 @@ export class SourceHealth {
   // staleAfterMs: this source's own window when its policy reads less often
   // than every scan (GitHub PRs behind the PR read cache); never shorter
   // than the scan's.
-  ok(source, { at = this.now(), nextRetryAt = null, detail = null, staleAfterMs = null } = {}) {
+  ok(source, { at = this.now(), nextRetryAt = null, detail = null, label = null, staleAfterMs = null } = {}) {
     const entry = this.entry(source);
+    const cleanLabel = cleanHostLabel(label);
+    if (cleanLabel) entry.label = cleanLabel;
     entry.staleAfterMs = Number.isFinite(staleAfterMs) && staleAfterMs > 0 ? staleAfterMs : null;
     entry.lastAttemptAt = iso(at);
     entry.lastSuccessAt = iso(at);
@@ -85,8 +112,10 @@ export class SourceHealth {
 
   // paused / offline / error. A pause is not a failure: its streak is kept
   // apart so a quota hold never reads as a broken source.
-  notLive(source, { status, reason, detail = null, nextRetryAt = null, at = this.now() }) {
+  notLive(source, { status, reason, detail = null, label = null, nextRetryAt = null, at = this.now() }) {
     const entry = this.entry(source);
+    const cleanLabel = cleanHostLabel(label);
+    if (cleanLabel) entry.label = cleanLabel;
     const changed = entry.status !== status || entry.reason !== reason;
     entry.lastAttemptAt = iso(at);
     entry.status = status;
@@ -145,7 +174,7 @@ export function buildFreshness(health, { now = Date.now(), lastTickAt = null, sc
     }
     sources.push({
       id,
-      label: labelFor(id),
+      label: labelFor(id, entry),
       status,
       reason,
       live: status === "live",
@@ -271,6 +300,7 @@ export function ageFreshness(freshness, { now = Date.now(), unreachable = null }
     health[source.id] = {
       status: source.status === "stale" && source.reason === FRESHNESS_REASONS.SCAN_STALE ? "live" : source.status,
       reason: source.status === "stale" && source.reason === FRESHNESS_REASONS.SCAN_STALE ? null : source.reason,
+      label: cleanHostLabel(source.label),
       lastSuccessAt: source.lastSuccessAt ?? null,
       lastAttemptAt: source.lastAttemptAt ?? null,
       nextRetryAt: source.nextRetryAt ?? null,

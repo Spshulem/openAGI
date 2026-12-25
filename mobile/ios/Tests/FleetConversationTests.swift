@@ -44,9 +44,14 @@ final class FleetConversationTests: XCTestCase {
             (HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!,
              Data(#"{"thread":{"key":"codex:other"}}"#.utf8))
         }
-        for key in ["codex:chosen", "codex:../other", "codex:a?query=other", "unrecognized:a", "paseo:../other", "paseo:a?query=other", "paseo:host.agent"] {
+        for key in ["codex:chosen", "paseo:host.agent"] {
             do { _ = try await client().fleetThreadDetail(key: key); XCTFail("Must reject \(key)") }
             catch let error as DaemonError { XCTAssertEqual(error, .malformedResponse) }
+            catch { XCTFail("Unexpected error: \(error)") }
+        }
+        for key in ["codex:../other", "codex:a?query=other", "unrecognized:a", "paseo:../other", "paseo:a?query=other"] {
+            do { _ = try await client().fleetThreadDetail(key: key); XCTFail("Must reject \(key)") }
+            catch let error as DaemonError { XCTAssertEqual(error, .invalidThreadKey) }
             catch { XCTFail("Unexpected error: \(error)") }
         }
     }

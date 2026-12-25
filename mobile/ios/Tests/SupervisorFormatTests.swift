@@ -396,4 +396,11 @@ final class SupervisorFormatTests: XCTestCase {
         XCTAssertEqual(specific.localizedDescription, "Transcript reading is not available.")
         XCTAssertFalse(specific.localizedDescription.contains("DaemonError"))
     }
+
+    func testInvalidThreadKeyErrorCopyNeverBlamesReachability() {
+        let copy = SupervisorFormat.errorCopy(.invalidThreadKey)
+        XCTAssertEqual(copy.headline, "Can't open this thread.")
+        XCTAssertFalse(copy.headline.lowercased().contains("reach openagi"))
+        XCTAssertEqual(SupervisorFormat.failureNote(.invalidThreadKey).text, "Can't open this thread.")
+    }
 }
