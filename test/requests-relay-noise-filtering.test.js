@@ -67,7 +67,14 @@ test("noise filters reject agent relays, Paseo XML, skill prompts, Supervisor ec
     "Send #12377 when its certificate passes.",
     "Push to `origin fix/qa-success-close-loop-releases-gaps`.",
     "merge the post-#10520 `origin/main` cleanly.",
-    "shooby@Spencers-MacBook-Pro-4 ~ % grep -Fq 'AAAAC3Nza' ~/.ssh/authorized_keys"
+    "shooby@Spencers-MacBook-Pro-4 ~ % grep -Fq 'AAAAC3Nza' ~/.ssh/authorized_keys",
+    "You are the on-call monitor for a Linux build host, check queue depth.",
+    "Confirm with 'gh pr view 123 -R acme/app' before closing.",
+    "Start with mcp__demo_staging__readme, list_skills and summarize.",
+    "Show the repository, skill name and useful content prompt.",
+    "This is the migrated Codex automation \"Daily sales call digest\".",
+    "You are an independent evaluator for repo-local AI-agent skill candidates.",
+    "You are generating repo-local AI-agent skill proposals for acme/app."
   ];
 
   for (const sample of syntheticSamples) {

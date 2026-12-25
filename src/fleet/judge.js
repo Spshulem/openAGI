@@ -397,15 +397,50 @@ function activeCodexSettings(text) {
 }
 
 export function codexModelProvider(text) {
-  return activeCodexSettings(text).model_provider ?? null;
+  const explicit = activeCodexSettings(text).model_provider ?? null;
+  if (explicit) return explicit;
+  const defined = definedModelProviders(String(text ?? "").split(/\r?\n/));
+  return defined.size === 1 ? [...defined][0] : null;
+}
+
+function definedModelProviders(lines) {
+  const names = new Set();
+  let table = [];
+  for (const raw of lines) {
+    const header = tomlHeader(raw);
+    if (header) {
+      const array = raw.trim().startsWith("[[");
+      table = array ? null : header;
+      if (!array && header.length >= 2 && header[0] === "model_providers" && header[1]) {
+        names.add(header[1]);
+      }
+      continue;
+    }
+    const key = table && tomlKey(raw);
+    if (!key || key.rest[0] !== "=") continue;
+    const full = [...table, ...key.parts];
+    if (full.length >= 2 && full[0] === "model_providers" && full[1]) {
+      names.add(full[1]);
+    }
+  }
+  return names;
 }
 
 export function judgeCodexConfig(text) {
   const lines = String(text ?? "").split(/\r?\n/);
   const settings = activeCodexSettings(text);
-  const provider = settings.model_provider;
-  const top = ["model_provider", "model_catalog_json"].filter((name) => settings[name]).map((name) => `${name} = ${JSON.stringify(settings[name])}`);
+  let provider = settings.model_provider;
+  if (!provider) {
+    // When top-level `model_provider` is intentionally commented out (e.g. so
+    // desktop ChatGPT uses its direct account while CLI wrappers pass
+    // `-c model_provider=...`), fall back to the sole defined custom provider.
+    // Multiple providers with no explicit selection still fail closed (null).
+    const defined = definedModelProviders(lines);
+    if (defined.size === 1) [provider] = defined;
+  }
   if (!provider) return null;
+  const top = [`model_provider = ${JSON.stringify(provider)}`];
+  if (settings.model_catalog_json) top.push(`model_catalog_json = ${JSON.stringify(settings.model_catalog_json)}`);
   // The provider's table and any of its sub-tables (http_headers), headers
   // written back in one plain form. A provider set with dotted keys
   // (model_providers.p.base_url = ...) or an inline table (p = { ... }),
