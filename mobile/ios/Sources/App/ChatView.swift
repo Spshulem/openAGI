@@ -1605,6 +1605,8 @@ enum ChatErrorCopy {
                 return "The server returned error \(status): \(clean). Check the conversation before sending again."
             }
             return "The server returned error \(status). Check the conversation before sending again."
+        case .invalidThreadKey:
+            return "Can't open this thread. Refresh Supervisor and try again."
         case .malformedResponse:
             return "The server returned an unexpected chat response. Check its OpenAGI version, then refresh the conversation."
         case .unreachableHost, .transport:
