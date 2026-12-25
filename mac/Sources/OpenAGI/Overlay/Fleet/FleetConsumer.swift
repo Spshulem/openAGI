@@ -2563,6 +2563,9 @@ final class FleetConsumer: ObservableObject {
     available = hasSupervisor || OverlayState.shared.tab == .supervisor
     OverlayState.shared.pruneFleetContext(openIDs: open)
     OverlayState.shared.pruneVoiceContext(openIDs: open, threadKeys: keys)
+    if NSClassFromString("XCTestCase") == nil {
+      DesktopSmartNotifier.shared.observeFleetUpdate(questions: questions, cardBriefs: cardBriefs)
+    }
     if state.running { recheckWhileRunning() }
   }
 

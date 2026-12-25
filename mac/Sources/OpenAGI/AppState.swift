@@ -630,13 +630,17 @@ final class AppState: ObservableObject {
     }
     if event == "pending-action" {
       // Agent queued something that needs approval (gated tool). Reconcile the
-      // durable queue and post a native notification without auto-popping or
-      // expanding the floating Quick Ask overlay uninvited.
+      // durable queue and post an actionable native notification (Approve /
+      // Deny / Review) that routes to the native Supervisor Workspace.
       let summary = parseField(data, "summary") ?? "Agent action awaiting approval"
       let actionId = parseField(data, "id") ?? ""
-      let pathPart = actionId.isEmpty ? "/?tab=chat" : "/?tab=chat&pending=\(urlEncode(actionId))"
+      let toolName = parseField(data, "toolName")
       Task { await PendingApprovalConsumer.shared.refresh() }
-      notify(title: "🤖 Agent wants to: \(summary)", body: "Tap to approve or deny.", path: pathPart)
+      if !actionId.isEmpty {
+        DesktopSmartNotifier.shared.notifyApproval(id: actionId, summary: summary, toolName: toolName)
+      } else {
+        notify(title: "Approval needed", body: summary, path: "/?tab=chat")
+      }
     }
     if event == "pending-action-resolved" {
       Task { await PendingApprovalConsumer.shared.refresh() }
