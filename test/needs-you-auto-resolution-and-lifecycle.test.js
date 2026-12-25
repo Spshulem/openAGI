@@ -152,38 +152,50 @@ test("natural owner triage directives and non-destructive card dismiss never ask
   }
 });
 
-test("PendingActionStore expires ancient un-TTL'd queue actions after 7 days", (t) => {
+test("PendingActionStore keeps un-TTL'd queue actions pending without clock expiry, while honoring explicit expiresAt", (t) => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pending-ttl-"));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   const augMs = Date.parse("2026-08-16T06:20:41.000Z");
   const decMs = Date.parse("2026-12-04T19:30:00.000Z");
 
-  // Write a legacy snapshot with a queue action that has expiresAt: null from August.
+  // Un-TTL'd queue actions stay pending for live-state checks on approve;
+  // only records with an explicit expiresAt in the past expire on the clock.
   fs.writeFileSync(path.join(dir, "snapshot.json"), JSON.stringify({
     version: 1,
     writtenAt: new Date(augMs).toISOString(),
     actions: [{
-      id: "act_ancient_aug",
+      id: "act_unttld",
       toolName: "start_computer_use_session",
       args: {},
       context: { sessionId: "autopilot:agent-pulse" },
-      summary: "Ancient August card",
+      summary: "No-clock-expiry card",
       mode: "queue",
       status: "pending",
       createdAt: new Date(augMs).toISOString(),
       raisedAt: new Date(augMs).toISOString(),
       expiresAt: null
+    }, {
+      id: "act_explicit_ttl",
+      toolName: "start_computer_use_session",
+      args: {},
+      context: { sessionId: "autopilot:agent-pulse" },
+      summary: "Explicit TTL card",
+      mode: "queue",
+      status: "pending",
+      createdAt: new Date(augMs).toISOString(),
+      raisedAt: new Date(augMs).toISOString(),
+      expiresAt: new Date(augMs + 60_000).toISOString()
     }]
   }));
 
   const store = new PendingActionStore({ dir, now: () => decMs });
-  assert.equal(store.list({ status: "pending" }).length, 0);
-  assert.equal(store.get("act_ancient_aug")?.status, "expired");
+  assert.equal(store.get("act_unttld")?.status, "pending");
+  assert.equal(store.get("act_explicit_ttl")?.status, "expired");
 
-  // Newly enqueued queue actions receive a bounded 7-day expiresAt automatically.
+  // Newly enqueued queue actions default to no clock expiry unless explicit ttlMs is given.
   const fresh = store.enqueue({ toolName: "start_computer_use_session", args: {}, context: {}, summary: "Fresh", mode: "queue" });
-  assert.ok(fresh.expiresAt, "queue action must get a bounded expiresAt");
-  assert.equal(Date.parse(fresh.expiresAt) - decMs, 7 * 24 * 60 * 60 * 1000);
+  assert.equal(fresh.expiresAt, null);
+  assert.equal(fresh.noClockExpiry, true);
 });
 
 test("safe read-only multiline, git merge-base, kubectl get, and in-workspace CodexFileChange auto-approve while blocking Hard Red Lines", async (t) => {

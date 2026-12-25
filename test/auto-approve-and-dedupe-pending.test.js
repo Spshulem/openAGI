@@ -416,14 +416,15 @@ test("Fix 2 & Fix 3: PendingActionStore supersedeKey expires duplicates, fleet_*
     }
   });
 
-  // 1. Default queue TTL: fleet_* -> 2h, non-fleet -> 7d, explicit ttlMs respected.
+  // 1. Default queue TTL: no clock expiry unless an explicit positive ttlMs is passed.
   const fleetCard = h.pendingActions.enqueue({
     toolName: "fleet_custom_op",
     args: { a: 1 },
     context: { sessionId: "cron:1" },
     summary: "Fleet op"
   });
-  assert.equal(Date.parse(fleetCard.expiresAt) - clock, 2 * 60 * 60 * 1000, "fleet_* default queue TTL must be 2h");
+  assert.equal(fleetCard.expiresAt, null, "fleet_* queue cards must not expire on a wall-clock timer");
+  assert.equal(fleetCard.noClockExpiry, true);
 
   const nonFleetCard = h.pendingActions.enqueue({
     toolName: "run_skill",
@@ -431,7 +432,8 @@ test("Fix 2 & Fix 3: PendingActionStore supersedeKey expires duplicates, fleet_*
     context: { sessionId: "cron:1" },
     summary: "Run skill"
   });
-  assert.equal(Date.parse(nonFleetCard.expiresAt) - clock, 7 * 24 * 60 * 60 * 1000, "non-fleet default queue TTL stays 7d");
+  assert.equal(nonFleetCard.expiresAt, null, "non-fleet queue cards must not expire on a wall-clock timer");
+  assert.equal(nonFleetCard.noClockExpiry, true);
 
   const explicitTtlCard = h.pendingActions.enqueue({
     toolName: "fleet_custom_explicit",

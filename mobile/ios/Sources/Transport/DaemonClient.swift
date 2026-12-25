@@ -392,7 +392,11 @@ public actor DaemonClient {
     // made the Inbox's `!outcome.ok` branch unreachable and reported a failed
     // tool as "Can't reach OpenAGI". Android's `approveAction` does the same.
     public func approvePendingAction(id: String) async throws -> ApprovalOutcome {
-        let request = try authorizedRequest(path: "/pending-actions/\(id)/approve", method: "POST")
+        var request = try authorizedRequest(path: "/pending-actions/\(id)/approve", method: "POST")
+        // Approved fleet sends/merges can take 30-60s to confirm over remote Paseo
+        // hosts; the default 12s GET timeout caused false "Couldn't confirm" errors
+        // even when the server succeeded seconds later.
+        request.timeoutInterval = 120
         let (data, response) = try await Self.networkCall(request, session: session)
         if (response as? HTTPURLResponse)?.statusCode == 400 {
             return try Self.decodeJSON(ApprovalOutcome.self, from: data)
@@ -403,6 +407,7 @@ public actor DaemonClient {
 
     public func denyPendingAction(id: String, reason: String?) async throws -> DenyOutcome {
         var request = try authorizedRequest(path: "/pending-actions/\(id)/deny", method: "POST")
+        request.timeoutInterval = 30
         request.httpBody = try JSONSerialization.data(withJSONObject: reason.map { ["reason": $0] } ?? [:])
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         let (data, _) = try await perform(request)

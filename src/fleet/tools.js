@@ -3224,9 +3224,9 @@ async function fleetSendStillValid(supervisor, args, action) {
   if (moved?.kind === "owner") {
     return { reason: `${clip(args?.name || args?.key, 80)} has new messages from you since this was asked, so it was not sent.`, reraise: true };
   }
-  if (moved?.kind === "agent") {
-    return { reason: `${clip(args?.name || args?.key, 80)} posted a new reply since this was asked, so it was not sent.`, reraise: true };
-  }
+  // If the thread is still alive and only the agent posted an update while the
+  // approval waited, the owner's explicit approve tap should still send it
+  // instead of expiring the card and forcing a duplicate confirmation.
   return null;
 }
 
@@ -3257,9 +3257,6 @@ function fleetCardStillValid(supervisor, args, action) {
   const askedAt = Date.parse(action?.raisedAt ?? action?.createdAt ?? "");
   if (!["defer", "dismiss"].includes(op) && threadKey && Number.isFinite(askedAt)) {
     const moved = checkThreadMoved(supervisor, state, threadKey, askedAt);
-    if (moved?.kind === "agent") {
-      return { reason: `${clip(args?.headline || threadKey, 80)} has a new agent reply since this was asked, so nothing ran.`, reraise: true };
-    }
     if (moved?.kind === "owner") {
       return { reason: `${clip(args?.headline || threadKey, 80)} has new messages from you since this was asked, so nothing ran.`, reraise: true };
     }
@@ -3277,9 +3274,6 @@ function fleetQuestionStillValid(supervisor, args, action) {
   const askedAt = Date.parse(action?.raisedAt ?? action?.createdAt ?? "");
   if (liveQ.threadKey && Number.isFinite(askedAt)) {
     const moved = checkThreadMoved(supervisor, state, liveQ.threadKey, askedAt);
-    if (moved?.kind === "agent") {
-      return { reason: `"${clip(args?.title || id, 80)}" has a new agent reply since this was asked, so nothing ran.`, reraise: true };
-    }
     if (moved?.kind === "owner") {
       return { reason: `"${clip(args?.title || id, 80)}" has new messages from you since this was asked, so nothing ran.`, reraise: true };
     }
@@ -3315,7 +3309,7 @@ function fleetBatchCardsStillValid(supervisor, args, action) {
       }
     }
     if (!["defer", "dismiss"].includes(String(target.op ?? "").trim().toLowerCase()) && threadKey && Number.isFinite(askedAt)) {
-      if (checkThreadMoved(supervisor, state, threadKey, askedAt)) {
+      if (checkThreadMoved(supervisor, state, threadKey, askedAt)?.kind === "owner") {
         moved.push(clip(target.headline || threadKey, 48));
       }
     }
