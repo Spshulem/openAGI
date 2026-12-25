@@ -13,8 +13,8 @@ const APNS_ORIGIN_RE = /^(https:\/\/[^/]+\.push\.apple\.com(?::\d+)?)\//;
 const APNS_TIMEOUT_MS = 10_000;
 const MAX_READ_BYTES = 16 * 1024;
 const LIMIT_WINDOW_MS = 60_000;
-const SEND_LIMIT = 10;
-const REGISTER_LIMIT = 3;
+const SEND_LIMIT = 30;
+const REGISTER_LIMIT = 5;
 const PRUNE_EVERY_MS = 5 * 60_000;
 
 function createInMemoryRateLimiter(limit, windowMs = LIMIT_WINDOW_MS) {
@@ -177,6 +177,12 @@ export function createApnsHttp2Fetch(fallbackFetch = globalThis.fetch) {
 }
 
 function readNodeRequestBody(req, maxBytes = MAX_READ_BYTES) {
+  if (req.body !== undefined && req.body !== null) {
+    if (Buffer.isBuffer(req.body)) return Promise.resolve(req.body.subarray(0, maxBytes));
+    if (typeof req.body === "string") return Promise.resolve(Buffer.from(req.body, "utf8").subarray(0, maxBytes));
+    if (req.body instanceof Uint8Array) return Promise.resolve(Buffer.from(req.body).subarray(0, maxBytes));
+    return Promise.resolve(Buffer.from(JSON.stringify(req.body), "utf8").subarray(0, maxBytes));
+  }
   return new Promise((resolve, reject) => {
     const chunks = [];
     let total = 0;
@@ -195,17 +201,27 @@ function readNodeRequestBody(req, maxBytes = MAX_READ_BYTES) {
 }
 
 function clientIp(req) {
-  const flyIp = req.headers["fly-client-ip"];
-  if (typeof flyIp === "string" && flyIp.trim()) return flyIp.trim();
-  const xff = req.headers["x-forwarded-for"];
-  if (typeof xff === "string" && xff.trim()) return xff.split(",")[0].trim();
+  for (const key of ["fly-client-ip", "x-vercel-forwarded-for", "x-forwarded-for", "x-real-ip"]) {
+    const val = req.headers?.[key];
+    if (typeof val === "string" && val.trim()) return val.split(",")[0].trim();
+  }
   return req.socket?.remoteAddress || "unknown";
 }
 
-export function createNodeRelayServer({
+function resolveRequestUrl(rawUrl) {
+  const parsed = new URL(rawUrl || "/", "http://localhost");
+  if (parsed.pathname === "/api/relay" && parsed.searchParams.has("__path")) {
+    const rewritten = parsed.searchParams.get("__path") || "/";
+    parsed.searchParams.delete("__path");
+    const cleanPath = rewritten.startsWith("/") ? rewritten : `/${rewritten}`;
+    const qs = parsed.searchParams.toString();
+    return `http://localhost${cleanPath}${qs ? `?${qs}` : ""}`;
+  }
+  return parsed.toString();
+}
+
+export function createNodeRelayHandler({
   env = process.env,
-  port = Number(process.env.PORT) || 8080,
-  host = "0.0.0.0",
   apnsFetch = null,
 } = {}) {
   const prevFetch = globalThis.fetch;
@@ -228,18 +244,18 @@ export function createNodeRelayServer({
     REVOKED: env.REVOKED ?? createInMemoryRevokedStore(),
   };
 
-  const server = http.createServer(async (req, res) => {
+  const handler = async (req, res) => {
     try {
       const method = String(req.method || "GET").toUpperCase();
       const headers = new Headers();
-      for (const [k, v] of Object.entries(req.headers)) {
+      for (const [k, v] of Object.entries(req.headers || {})) {
         if (v === undefined) continue;
         headers.set(k, Array.isArray(v) ? v.join(", ") : String(v));
       }
       headers.set("cf-connecting-ip", clientIp(req));
       const hasBody = method !== "GET" && method !== "HEAD";
       const body = hasBody ? await readNodeRequestBody(req) : undefined;
-      const webReq = new Request(`http://localhost${req.url || "/"}`, {
+      const webReq = new Request(resolveRequestUrl(req.url), {
         method,
         headers,
         ...(hasBody ? { body } : {}),
@@ -257,7 +273,26 @@ export function createNodeRelayServer({
       res.setHeader("cache-control", "no-store");
       res.end(JSON.stringify({ error: "internal" }));
     }
-  });
+  };
+
+  const close = () => {
+    installedH2Fetch?.closeAll?.();
+    if (globalThis.fetch === installedH2Fetch || globalThis.fetch === apnsFetch) {
+      globalThis.fetch = prevFetch;
+    }
+  };
+
+  return { handler, relayEnv, close };
+}
+
+export function createNodeRelayServer({
+  env = process.env,
+  port = Number(process.env.PORT) || 8080,
+  host = "0.0.0.0",
+  apnsFetch = null,
+} = {}) {
+  const { handler, relayEnv, close: closeHandler } = createNodeRelayHandler({ env, apnsFetch });
+  const server = http.createServer(handler);
 
   const start = () => new Promise((resolve, reject) => {
     server.once("error", reject);
@@ -265,10 +300,7 @@ export function createNodeRelayServer({
   });
 
   const close = () => new Promise((resolve) => {
-    installedH2Fetch?.closeAll?.();
-    if (globalThis.fetch === installedH2Fetch || globalThis.fetch === apnsFetch) {
-      globalThis.fetch = prevFetch;
-    }
+    closeHandler();
     server.close(() => resolve());
   });
 
