@@ -694,7 +694,7 @@ struct PairingView: View {
             return ("Can't reach OpenAGI.", PairingConnectionFailure.detail(for: cause, server: server))
         case .mainConnection(let issue):
             return ("Main connection needs attention", issue.message)
-        case .notFound, .server, .malformedResponse, .agentHostDisabled, .imagesUnsupported, .invalidImages:
+        case .notFound, .server, .malformedResponse, .invalidThreadKey, .agentHostDisabled, .imagesUnsupported, .invalidImages:
             return ("Pairing failed.", "Try again.")
         }
     }
