@@ -835,6 +835,8 @@ export class ActiveWorkManager {
     this.config = config ?? {};
     this.deps = deps ?? {};
     this._now = now;
+    this.mutationVersion = 0;
+    this._projectionCache = null;
     this.state = this._load();
   }
 
@@ -878,6 +880,8 @@ export class ActiveWorkManager {
   }
 
   _save() {
+    this.mutationVersion += 1;
+    this._projectionCache = null;
     if (this._batchDepth > 0) {
       this._batchDirty = true;
       return;
@@ -1215,7 +1219,9 @@ export class ActiveWorkManager {
     const currentStep = cleanText(
       input.currentStep !== undefined
         ? input.currentStep
-        : (currentStepExplicit ? existing?.currentStep : input.progressSummary ?? existing?.lastMeaningfulProgress?.summary ?? "Queued for owner work"),
+        : (currentStepExplicit
+            ? existing?.currentStep
+            : (input.progressSummary ?? existing?.currentStep ?? existing?.lastMeaningfulProgress?.summary ?? "Queued for owner work")),
       300
     );
     const nextMilestoneExplicit = input.nextMilestone !== undefined
@@ -1294,9 +1300,14 @@ export class ActiveWorkManager {
         nextState = "active";
       }
 
+      const hasExplicitProject = typeof input.project === "string" && Boolean(input.project.trim());
+      const effectiveProject = hasExplicitProject
+        ? project
+        : (existing.project && existing.project !== "General" ? existing.project : project);
+
       item = {
         ...existing,
-        project,
+        project: effectiveProject,
         kind: workKind,
         responsibilities,
         hostScope,
@@ -1368,6 +1379,23 @@ export class ActiveWorkManager {
         ...(input.awaitingFollowup !== undefined ? { awaitingFollowup: Boolean(input.awaitingFollowup), awaitingFollowupSource: null } : {}),
         updatedAt: nowIso
       };
+      if (input.skipIfUnchanged === true) {
+        const { updatedAt: _prevUpdatedAt, ...prevComparable } = existing;
+        const { updatedAt: _nextUpdatedAt, ...nextComparable } = item;
+        if (JSON.stringify(prevComparable) === JSON.stringify(nextComparable)) {
+          return {
+            item: this._projectItem(existing, {
+              nowMs,
+              sessionsByKey,
+              prsByRef
+            }),
+            created: false,
+            deduped: true,
+            unchanged: true,
+            ...(rejectedPermissions.length ? { rejectedPermissions } : {})
+          };
+        }
+      }
       this.state.items = this.state.items.map((it) => (it.id === existing.id ? item : it));
     } else {
       created = true;
@@ -2262,13 +2290,130 @@ export class ActiveWorkManager {
     return choices;
   }
 
+  _getProjectedItems(nowMs) {
+    const sup = this.supervisor;
+    const rawItems = this.state.items;
+    const storeMutationVersion = this.store?.mutationVersion ?? 0;
+    const storeSnapshot = this.store?.snapshot ?? null;
+    const lastThreads = sup?.lastThreads ?? null;
+    const lastThreadsSize = lastThreads?.size ?? 0;
+    const knownThreadsSize = sup?.knownThreads?.size ?? 0;
+    const lastPrs = sup?.lastPrs ?? null;
+    const lastPrsSize = lastPrs?.size ?? 0;
+
+    const cached = this._projectionCache;
+    if (
+      cached
+      && nowMs >= cached.atMs
+      && nowMs - cached.atMs < 10_000
+      && nowMs < cached.earliestExpiryMs
+      && cached.mutationVersion === this.mutationVersion
+      && cached.storeMutationVersion === storeMutationVersion
+      && cached.storeSnapshot === storeSnapshot
+      && cached.lastThreads === lastThreads
+      && cached.lastThreadsSize === lastThreadsSize
+      && cached.knownThreadsSize === knownThreadsSize
+      && cached.lastPrs === lastPrs
+      && cached.lastPrsSize === lastPrsSize
+      && cached.itemsRef === rawItems
+      && cached.guards.length === rawItems.length
+    ) {
+      let clean = true;
+      for (let i = 0; i < rawItems.length; i += 1) {
+        const raw = rawItems[i];
+        const g = cached.guards[i];
+        if (
+          raw !== g.raw
+          || raw.updatedAt !== g.updatedAt
+          || raw.state !== g.state
+          || raw.outcomeVerified !== g.outcomeVerified
+          || raw.archivedAt !== g.archivedAt
+          || raw.awaitingFollowup !== g.awaitingFollowup
+          || raw.snoozedUntil !== g.snoozedUntil
+          || raw.blocker !== g.blocker
+          || raw.owner?.threadKey !== g.ownerThreadKey
+          || raw.prRef !== g.prRef
+          || raw.remainingCount !== g.remainingCount
+          || raw.goal !== g.goal
+          || raw.lastMeaningfulProgressAt !== g.lastMeaningfulProgressAt
+          || raw.decisionsVerdict !== g.decisionsVerdict
+          || raw.untrustedSignals !== g.untrustedSignals
+          || (g.ownerThreadKey && lastThreads?.get(g.ownerThreadKey) !== g.threadObj)
+        ) {
+          clean = false;
+          break;
+        }
+      }
+      if (clean) {
+        return { projected: cached.projected, rawById: cached.rawById };
+      }
+    }
+
+    const { byKey: sessionsByKey } = this._knownSessionsByKey();
+    const prsByRef = this._livePrMap();
+    const projected = new Array(rawItems.length);
+    const rawById = new Map();
+    const guards = new Array(rawItems.length);
+    let earliestExpiryMs = Infinity;
+
+    for (let i = 0; i < rawItems.length; i += 1) {
+      const item = rawItems[i];
+      projected[i] = this._projectItem(item, { nowMs, sessionsByKey, prsByRef });
+      rawById.set(item.id, item);
+      const ownerThreadKey = item.owner?.threadKey ?? null;
+      guards[i] = {
+        raw: item,
+        updatedAt: item.updatedAt,
+        state: item.state,
+        outcomeVerified: item.outcomeVerified,
+        archivedAt: item.archivedAt,
+        awaitingFollowup: item.awaitingFollowup,
+        snoozedUntil: item.snoozedUntil,
+        blocker: item.blocker,
+        ownerThreadKey,
+        prRef: item.prRef,
+        remainingCount: item.remainingCount,
+        goal: item.goal,
+        lastMeaningfulProgressAt: item.lastMeaningfulProgressAt,
+        decisionsVerdict: item.decisionsVerdict,
+        untrustedSignals: item.untrustedSignals,
+        threadObj: ownerThreadKey ? lastThreads?.get(ownerThreadKey) : undefined
+      };
+      const snoozeMs = parseIsoMs(item.snoozedUntil);
+      if (snoozeMs !== null && snoozeMs > nowMs && snoozeMs < earliestExpiryMs) {
+        earliestExpiryMs = snoozeMs;
+      }
+      const progressMs = parseIsoMs(item.lastMeaningfulProgress?.at ?? item.lastMeaningfulProgressAt ?? item.createdAt);
+      const staleMs = progressMs !== null ? progressMs + (item.cadence?.staleAfterHours ?? 24) * HOUR_MS : null;
+      if (staleMs !== null && staleMs > nowMs && staleMs < earliestExpiryMs) {
+        earliestExpiryMs = staleMs;
+      }
+    }
+
+    this._projectionCache = {
+      atMs: nowMs,
+      earliestExpiryMs,
+      mutationVersion: this.mutationVersion,
+      storeMutationVersion,
+      storeSnapshot,
+      lastThreads,
+      lastThreadsSize,
+      knownThreadsSize,
+      lastPrs,
+      lastPrsSize,
+      itemsRef: rawItems,
+      guards,
+      projected,
+      rawById
+    };
+    return { projected, rawById };
+  }
+
   // Every tracked item, projected, with no display limit: for aggregate
   // counts that must not stop at a page size.
   projectAllItems() {
     const nowMs = this.now();
-    const { byKey: sessionsByKey } = this._knownSessionsByKey();
-    const prsByRef = this._livePrMap();
-    return this.state.items.map((item) => this._projectItem(item, { nowMs, sessionsByKey, prsByRef }));
+    return [...this._getProjectedItems(nowMs).projected];
   }
 
   // Strictly read-only ranked Active Work / Follow-through digest.
@@ -2298,12 +2443,7 @@ export class ActiveWorkManager {
     const safeOffset = Math.max(0, Number.isInteger(offset) ? offset : (Number.isFinite(Number(offset)) ? Math.floor(Number(offset)) : 0));
     const maxItems = Math.max(1, Math.min(200, Number(limit) || 50));
 
-    const { byKey: sessionsByKey } = this._knownSessionsByKey();
-    const prsByRef = this._livePrMap();
-
-    const allProjected = this.state.items.map((item) =>
-      this._projectItem(item, { nowMs, sessionsByKey, prsByRef })
-    );
+    const { projected: allProjected, rawById } = this._getProjectedItems(nowMs);
 
     const scoped = allProjected.filter((item) => {
       if (filterProjectSlug && slugKey(item.project) !== filterProjectSlug) return false;
@@ -2352,11 +2492,11 @@ export class ActiveWorkManager {
     // Active Work digest, and gives the hub a stable mark for updates.
     const prompts = scoped
       .filter((it) => {
-        const raw = this.state.items.find((candidate) => candidate.id === it.id);
+        const raw = rawById.get(it.id);
         return Boolean(raw?.outreachId && it.actionable && raw.lastPromptedMark);
       })
       .map((it) => {
-        const raw = this.state.items.find((candidate) => candidate.id === it.id);
+        const raw = rawById.get(it.id);
         // The same four-part copy the local outreach item carries, so a hosted
         // hub mirrors the full context rather than an older one-line summary.
         const { title, summary } = this._followUpOutreachCopy(it);

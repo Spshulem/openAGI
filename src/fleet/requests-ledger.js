@@ -2834,19 +2834,65 @@ export class RequestsLedgerStore {
       this.filePath = null;
     }
     this._memory = { version: 1, overrides: {}, captured: {} };
+    this._diskCache = null;
+  }
+
+  _readFromDisk() {
+    let stat = null;
+    try {
+      stat = fs.statSync(this.filePath);
+    } catch {
+      this._diskCache = null;
+      return null;
+    }
+    const cached = this._diskCache;
+    if (
+      cached
+      && cached.mtimeMs === stat.mtimeMs
+      && cached.size === stat.size
+      && cached.ino === stat.ino
+    ) {
+      return cached.doc;
+    }
+    let text = null;
+    let raw = null;
+    try {
+      text = fs.readFileSync(this.filePath, "utf8");
+      raw = JSON.parse(text);
+    } catch {
+      raw = null;
+    }
+    if (!raw || typeof raw !== "object") {
+      this._diskCache = null;
+      return null;
+    }
+    const doc = {
+      version: 1,
+      retired: Array.isArray(raw.retired) ? raw.retired : [],
+      overrides: raw.overrides && typeof raw.overrides === "object" && !Array.isArray(raw.overrides) ? raw.overrides : {},
+      captured: raw.captured && typeof raw.captured === "object" && !Array.isArray(raw.captured) ? raw.captured : {}
+    };
+    this._diskCache = {
+      mtimeMs: stat.mtimeMs,
+      size: stat.size,
+      ino: stat.ino,
+      doc,
+      text
+    };
+    return doc;
   }
 
   _read() {
     if (!this.filePath) return this._memory;
-    const raw = readJsonFile(this.filePath, null);
-    if (!raw || typeof raw !== "object") {
+    const base = this._readFromDisk();
+    if (!base) {
       return { version: 1, overrides: {}, captured: {} };
     }
     return {
       version: 1,
-      retired: Array.isArray(raw.retired) ? raw.retired : [],
-      overrides: raw.overrides && typeof raw.overrides === "object" && !Array.isArray(raw.overrides) ? { ...raw.overrides } : {},
-      captured: raw.captured && typeof raw.captured === "object" && !Array.isArray(raw.captured) ? { ...raw.captured } : {}
+      retired: Array.isArray(base.retired) ? [...base.retired] : [],
+      overrides: base.overrides ? { ...base.overrides } : {},
+      captured: base.captured ? { ...base.captured } : {}
     };
   }
 
@@ -2858,10 +2904,31 @@ export class RequestsLedgerStore {
     // not written again: every intake rewrote the whole multi-MB file, also
     // when nothing in it changed (rows retired again as they were added).
     const text = `${JSON.stringify(doc, null, 2)}\n`;
+    const cached = this._diskCache;
+    if (cached && cached.text === text) {
+      try {
+        const stat = fs.statSync(this.filePath);
+        if (stat.mtimeMs === cached.mtimeMs && stat.size === cached.size && stat.ino === cached.ino) {
+          return;
+        }
+      } catch { /* file removed or unreadable: fall through and write */ }
+    }
     let current = null;
     try { current = fs.readFileSync(this.filePath, "utf8"); } catch { /* missing or unreadable: written */ }
-    if (current === text) return;
+    if (current === text) {
+      try {
+        const stat = fs.statSync(this.filePath);
+        this._diskCache = { mtimeMs: stat.mtimeMs, size: stat.size, ino: stat.ino, doc, text };
+      } catch { /* ignore stat error */ }
+      return;
+    }
     writeTextAtomic(this.filePath, text);
+    try {
+      const stat = fs.statSync(this.filePath);
+      this._diskCache = { mtimeMs: stat.mtimeMs, size: stat.size, ino: stat.ino, doc, text };
+    } catch {
+      this._diskCache = null;
+    }
   }
 
   // Fill only missing receipts. No dispatch, approvals or outcome inference
@@ -2941,7 +3008,7 @@ export class RequestsLedgerStore {
   }
 
   scrubHistory(scrub) {
-    const doc = this._read();
+    const doc = structuredClone(this._read());
     // Scrub text copies and evidence, not request keys, states or identities.
     const clean = row => {
       for (const key of ["text", "summary", "latestSummary", "replySummary", "lastReply", "statusReason", "acceptanceCriteria", "note"]) {
