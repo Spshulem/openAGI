@@ -7,10 +7,16 @@ supervisor remains an optional compatibility adapter.
 
 ## Fresh-install setup (macOS and Linux)
 
-1. Install OpenAGI and the official Claude Code or Codex CLI. Use your own
+1. Install OpenAGI and the official Claude Code or Codex CLI. If you use Paseo
+   as the Supervisor runtime, install its headless daemon too with
+   `npm install -g @getpaseo/cli`, then start it with `paseo` on the coding host.
+   Use your own
    provider account: `claude auth login` or `codex login`. OpenAGI finds executables
    on its absolute PATH entries and standard user/package-manager locations.
    A CLI being found does not prove authentication; the first approved run does.
+   In `/setup` choose **Paseo (linked coding daemon)** under the default runtime
+   for new coding sessions when that daemon is available. OpenAGI native remains
+   the fresh-install default.
 2. Open **More → Coding Agents → Setup and provider requirements**. Enter the
    absolute paths of existing Git project folders, one per line, then choose
    **Replace folders and enable**. Entering paths replaces the entire selected

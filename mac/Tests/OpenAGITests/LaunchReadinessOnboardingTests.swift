@@ -1,3 +1,4 @@
+import SwiftUI
 import Foundation
 import XCTest
 @testable import OpenAGI
@@ -15,11 +16,13 @@ final class LaunchReadinessOnboardingTests: XCTestCase {
     )
     vm.selectedMode = .fleetSupervisor
     vm.selectedProvider = .claudeCli
+    vm.selectedAgentLocation = "paseo"
     vm.wordOfModelEnabled = true
 
     let payload = vm.buildSetupPayload()
     XCTAssertEqual(payload["setupModel"] as? Bool, true)
     XCTAssertEqual(payload["OPENAGI_PROVIDER"] as? String, "claude-cli")
+    XCTAssertEqual(payload["OPENAGI_DEFAULT_AGENT_LOCATION"] as? String, "paseo")
     XCTAssertEqual(payload["OPENAGI_WORD_OF_MODEL"] as? String, "1")
     XCTAssertEqual(payload["OPENAGI_FLEET_SUPERVISOR"] as? String, "1")
     XCTAssertEqual(payload["OPENAGI_FLEET_PASEO"] as? String, "1")
@@ -40,6 +43,41 @@ final class LaunchReadinessOnboardingTests: XCTestCase {
     XCTAssertNil(personalPayload["OPENAGI_FLEET_SUPERVISOR"])
     XCTAssertNil(personalPayload["OPENAGI_FLEET_PASEO"])
     XCTAssertNil(personalPayload["OPENAGI_OWNER_NAME"])
+  }
+
+  func testFleetRuntimeEditsRequireAnotherSaveAndUntouchedSettingsArePreserved() {
+    let vm = WorkspaceOnboardingViewModel(baseURL: URL(string: "http://127.0.0.1")!, tokenProvider: { nil })
+    let field = "OPENAGI_DEFAULT_AGENT_LOCATION"
+    XCTAssertEqual(vm.selectedAgentLocation, "openagi")
+    vm.isNewSetup = false
+    vm.selectedProvider = .codexCli
+    XCTAssertNil(vm.selectedAgentLocation)
+    XCTAssertNil(vm.buildSetupPayload()[field])
+
+    for choice in ["paseo", "openagi"] {
+      vm.modelSaved = true
+      vm.selectedAgentLocation = choice
+      XCTAssertFalse(vm.modelSaved)
+      XCTAssertEqual(vm.buildSetupPayload()[field] as? String, choice)
+    }
+    vm.selectedAgentLocation = nil
+    XCTAssertNil(vm.buildSetupPayload()[field])
+  }
+
+  func testFleetRuntimePickerOnExistingInstallSnapshot() throws {
+    guard let dir = ProcessInfo.processInfo.environment["OPENAGI_UI_SNAPSHOT_DIR"] else {
+      throw XCTSkip("Set OPENAGI_UI_SNAPSHOT_DIR to capture the runtime picker.")
+    }
+    let output = URL(fileURLWithPath: dir, isDirectory: true)
+    try FileManager.default.createDirectory(at: output, withIntermediateDirectories: true)
+    let vm = WorkspaceOnboardingViewModel(baseURL: URL(string: "http://127.0.0.1")!, tokenProvider: { nil })
+    vm.isNewSetup = false
+    let name = "mac-onboarding-runtime"
+    try WorkspaceSnapshotRenderer.render(
+      OnboardingRuntimePicker(vm: vm, appearance: .shared).padding(24),
+      appearance: .aqua, size: NSSize(width: 660, height: 180), directory: output, name: name
+    )
+    XCTAssertTrue(FileManager.default.fileExists(atPath: output.appendingPathComponent(name + ".png").path))
   }
 
   // MARK: - 2. Zero-API-key CLI / Subscription / Local provider payloads & CLI login commands

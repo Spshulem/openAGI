@@ -45,7 +45,7 @@ const WIZARD_FIELDS = [
   "OPENAGI_PUBLIC_URL",
   "OPENAGI_DAILY_USD_LIMIT", "OPENAGI_TIMEZONE",
   "OPENAGI_OWNER_NAME",
-  "OPENAGI_FLEET_SUPERVISOR", "OPENAGI_FLEET_PASEO",
+  "OPENAGI_FLEET_SUPERVISOR", "OPENAGI_FLEET_PASEO", "OPENAGI_DEFAULT_AGENT_LOCATION",
   "OPENAGI_FLEET_MODE", "OPENAGI_SUPERVISOR_AUTO_APPROVE",
   "OPENAGI_SUPERVISOR_AUTO_SLICES", "OPENAGI_SUPERVISOR_CADENCE", "OPENAGI_SUPERVISOR_NUDGES",
   "OPENAGI_WORD_OF_MODEL",
@@ -204,6 +204,11 @@ export function renderAdvancedWizard({ proposedToken, existingEnv = {}, existing
     : (["none", "propose_only", "resume_owner"].includes(String(existingEnv.OPENAGI_SUPERVISOR_NUDGES ?? "").trim().toLowerCase())
       ? String(existingEnv.OPENAGI_SUPERVISOR_NUDGES).trim().toLowerCase()
       : (hasExistingInstall ? "propose_only" : "resume_owner"));
+  const savedAgentLocation = typeof savedPrefs?.defaultAgentLocation === "string" ? savedPrefs.defaultAgentLocation.trim().toLowerCase() : "";
+  const envAgentLocation = String(existingEnv.OPENAGI_DEFAULT_AGENT_LOCATION ?? "").trim().toLowerCase();
+  const initialAgentLocation = ["openagi", "paseo"].includes(savedAgentLocation)
+    ? savedAgentLocation
+    : (["openagi", "paseo"].includes(envAgentLocation) ? envAgentLocation : "openagi");
   const rawExistingVoice = String(existingEnv.OPENAGI_VOICE ?? "").trim().toLowerCase();
   const initialVoice = rawExistingVoice === ""
     ? (hasExistingInstall ? "0" : "1")
@@ -481,6 +486,12 @@ export function renderAdvancedWizard({ proposedToken, existingEnv = {}, existing
       <h2>8 / 8 · autonomy, voice &amp; spending</h2>
       <h3>Supervisor autonomy</h3>
       <p>Pick how much routine work OpenAGI progresses automatically. <strong>Hard Red Lines</strong> (PR merges, production deploys, external customer sends, spend changes, destructive deletes, and credentials) always wait for your explicit approval.</p>
+      <label style="margin-top:12px;">Default runtime for new coding sessions (<code>OPENAGI_DEFAULT_AGENT_LOCATION</code>)</label>
+      <select name="OPENAGI_DEFAULT_AGENT_LOCATION" id="defaultAgentLocationSelect">
+        <option value="openagi" ${initialAgentLocation === "openagi" ? "selected" : ""}>OpenAGI native (recommended)</option>
+        <option value="paseo" ${initialAgentLocation === "paseo" ? "selected" : ""}>Paseo (linked coding daemon)</option>
+      </select>
+      <p class="sub">Paseo must be installed and running on the coding host. Existing chats and imported history are unchanged.</p>
       <div class="actions" style="justify-content:flex-start; margin: 0 0 12px;">
         <button type="button" class="secondary" id="presetRecommended">Use Recommended setup</button>
         <button type="button" class="secondary" id="presetConservative">Use Conservative (ask-first)</button>
