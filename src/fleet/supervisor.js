@@ -42,7 +42,7 @@ import { AnalyticsLog, ANALYTICS_RETENTION_MS } from "./analytics-log.js";
 import { TranscriptUsageMeter } from "./transcript-usage.js";
 import { analyticsItems, summarizeAnalytics } from "./analytics.js";
 import { DEVICE_MESSAGE, DEVICE_RETRY, deviceStep, latestTurn, sessionOutcome } from "./session-outcomes.js";
-import { questionHasVerifiedOwnerBlocker, buildCatchUpSummary, summaryCards, buildOwnerDecision, buildSupervisorDeck, computeBlockingImpact, deriveActorLabel, deriveBoardLabels, deriveCardProject, deriveSubchannel, extractExplicitQuestionPrRef, extractExplicitQuestionPrRefs, hasConflictingNamedRepoPr, isReviewerWork, needsOwnerDecision, noticeHoldScope, ownerInterruptionTier, prOnlyInRecoveryContext, resolveCanonicalCardProject } from "./cards.js";
+import { questionHasVerifiedOwnerBlocker, buildCatchUpSummary, summaryCards, buildOwnerDecision, buildSupervisorDeck, computeBlockingImpact, deriveActorLabel, deriveBoardLabels, deriveCardProject, deriveSubchannel, extractExplicitQuestionPrRef, extractExplicitQuestionPrRefs, hasConflictingNamedRepoPr, isReviewerWork, isSameDecisionGroupable, needsOwnerDecision, normalizedOptionSignature, noticeHoldScope, ownerInterruptionTier, prOnlyInRecoveryContext, resolveCanonicalCardProject } from "./cards.js";
 import { ADMIN_MERGE_WAIVER, executeAdminMerge, executeOrdinaryCardMerge, executeSafePrMerge, preflightAdminMerge } from "./intent-resolver.js";
 import { MergeAttempts, mergeAttemptKey } from "./merge-attempts.js";
 import { HANDOFF_RETRY_MS, HandoffQueue, handoffStaleReason } from "./handoff-queue.js";
@@ -365,6 +365,7 @@ export function buildProactiveDecisionCards({ openQ = null, thread = null, label
     if (opts.length > 0) {
       return normalizeDecisionCards([{
         id: `q-${shortHash(String(openQ.id || openQ.dedupeKey || openQ.title || cleanLabel))}`,
+        ...(openQ.id ? { questionId: String(openQ.id) } : {}),
         title: clampText(redactSecrets(String(openQ.title || cleanLabel)), 120),
         summary: openQ.body ? clampText(redactSecrets(String(openQ.body)), 320) : undefined,
         kind: "choice",
@@ -15897,6 +15898,18 @@ Command preview: ${card.command ?? "(not supplied)"}`,
           ...result
         };
       }
+      const targets = this._resolveSameDecisionGroupTargets(question, card);
+      if (targets.length > 1) {
+        return this._fanOutGroupedCardAction(targets, {
+          effectiveOp: "reply",
+          replyText,
+          deadlineAt,
+          fallbackThreadKey: card?.threadKey ?? null,
+          actor: cardAnswerActor,
+          hasImages,
+          images
+        });
+      }
       const result = await this.answerWithCustomText(question.id, replyText, {
         deadlineAt,
         fallbackThreadKey: card?.threadKey ?? null,
@@ -15915,6 +15928,16 @@ Command preview: ${card.command ?? "(not supplied)"}`,
 
     const answerOption = effectiveValue ?? (question.options ?? []).find((opt) => opt !== "dismiss") ?? null;
     if (!answerOption) return { ok: false, kind: "answer", status: "blocked", detail: "No answer option available." };
+    const targets = this._resolveSameDecisionGroupTargets(question, card);
+    if (targets.length > 1) {
+      return this._fanOutGroupedCardAction(targets, {
+        effectiveOp: "answer",
+        answerOption,
+        deadlineAt,
+        clarification,
+        actor: cardAnswerActor
+      });
+    }
     const result = await this.answerQuestion(question.id, answerOption, { deadlineAt, clarification, actor: cardAnswerActor });
     if (!result) return { ok: false, kind: "answer", status: "closed", detail: "Question already closed." };
     return {
@@ -15923,6 +15946,85 @@ Command preview: ${card.command ?? "(not supplied)"}`,
       status: result.delivery?.status ?? "done",
       detail: result.delivery?.detail ?? null,
       ...result
+    };
+  }
+
+  _resolveSameDecisionGroupTargets(question, card) {
+    if (!question || !isSameDecisionGroupable(card ?? question, question)) return [question];
+    const baseSig = normalizedOptionSignature(card ?? question, question);
+    if (!baseSig) return [question];
+    const open = this.store.openQuestions();
+    const rootId = (typeof question.sameDecisionAs === "string" && question.sameDecisionAs.trim()) || question.id;
+    const seenThreads = new Set(question.threadKey ? [question.threadKey] : []);
+    const targets = [question];
+    for (const q of open) {
+      if (!q?.id || q.id === question.id) continue;
+      const qSame = typeof q.sameDecisionAs === "string" ? q.sameDecisionAs.trim() : "";
+      const linked = qSame === question.id || q.id === rootId || (qSame && qSame === rootId);
+      if (!linked) continue;
+      if (!isSameDecisionGroupable(q, q)) continue;
+      if (normalizedOptionSignature(q, q) !== baseSig) continue;
+      if (!q.threadKey || seenThreads.has(q.threadKey)) continue;
+      seenThreads.add(q.threadKey);
+      targets.push(q);
+    }
+    return targets;
+  }
+
+  async _fanOutGroupedCardAction(targets, { effectiveOp, answerOption = null, replyText = null, deadlineAt = null, clarification = null, fallbackThreadKey = null, actor = OWNER_ACTOR, hasImages = false, images = null } = {}) {
+    const groupedResults = [];
+    for (const q of targets) {
+      const thread = q.threadKey ? (this.lastThreads.get(q.threadKey) ?? this.knownThreads.get(q.threadKey) ?? null) : null;
+      const title = cleanSessionLabel(thread?.title || thread?.workspace || q.title || q.threadKey || q.id, q.id, 60);
+      try {
+        const res = effectiveOp === "reply"
+          ? await this.answerWithCustomText(q.id, replyText, {
+              deadlineAt,
+              fallbackThreadKey: q.threadKey ?? fallbackThreadKey ?? null,
+              actor,
+              ...(hasImages ? { images } : {})
+            })
+          : await this.answerQuestion(q.id, answerOption, { deadlineAt, clarification, actor });
+        const ok = Boolean(res) && (res.ok ?? (!res.delivery || ["sent", "queued"].includes(res.delivery.status)));
+        groupedResults.push({
+          questionId: q.id,
+          threadKey: q.threadKey ?? null,
+          title,
+          ok,
+          status: res?.status ?? res?.delivery?.status ?? (ok ? "sent" : "failed"),
+          detail: res?.detail ?? res?.delivery?.detail ?? (res ? null : "Question already closed.")
+        });
+      } catch (error) {
+        groupedResults.push({
+          questionId: q.id,
+          threadKey: q.threadKey ?? null,
+          title,
+          ok: false,
+          status: "failed",
+          detail: clampText(redactSecrets(error?.message ?? String(error)), 160)
+        });
+      }
+    }
+    const failedTargets = groupedResults.filter((r) => !r.ok);
+    const okCount = groupedResults.length - failedTargets.length;
+    if (failedTargets.length === 0) {
+      return {
+        ok: true,
+        kind: effectiveOp,
+        status: "sent",
+        groupedResults,
+        detail: `Delivered to ${targets.length} threads.`
+      };
+    }
+    const failedTitles = failedTargets.map((r) => r.title);
+    return {
+      ok: false,
+      partialFailure: true,
+      kind: effectiveOp,
+      status: "partial",
+      groupedResults,
+      failedTargets,
+      detail: `Delivered to ${okCount} of ${targets.length} threads; failed on: ${failedTitles.join(", ")}.`
     };
   }
 

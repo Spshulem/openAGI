@@ -87,7 +87,7 @@ export class SourceHealth {
   }
 
   entry(source) {
-    this.state[source] ??= { lastSuccessAt: null, lastAttemptAt: null, status: "unknown", reason: null, detail: null, nextRetryAt: null, failures: 0, since: null };
+    this.state[source] ??= { lastSuccessAt: null, lastAttemptAt: null, status: "unknown", reason: null, detail: null, nextRetryAt: null, failures: 0, consecutiveNotLive: 0, since: null };
     return this.state[source];
   }
 
@@ -106,6 +106,7 @@ export class SourceHealth {
     entry.detail = detail;
     entry.nextRetryAt = nextRetryAt;
     entry.failures = 0;
+    entry.consecutiveNotLive = 0;
     entry.since = null;
     return entry;
   }
@@ -122,6 +123,7 @@ export class SourceHealth {
     entry.reason = reason;
     entry.detail = detail ? String(detail).slice(0, 240) : null;
     entry.nextRetryAt = nextRetryAt;
+    entry.consecutiveNotLive = (entry.consecutiveNotLive ?? 0) + 1;
     if (status === "error") entry.failures = (entry.failures ?? 0) + 1;
     if (changed || !entry.since) entry.since = iso(at);
     return entry;
@@ -184,6 +186,7 @@ export function buildFreshness(health, { now = Date.now(), lastTickAt = null, sc
       // Its own window, so a mirror that re-ages these rows (ageFreshness)
       // judges it the same way.
       ...(Number.isFinite(entry.staleAfterMs) ? { staleAfterMs: entry.staleAfterMs } : {}),
+      consecutiveNotLive: Number.isFinite(entry.consecutiveNotLive) ? entry.consecutiveNotLive : (status === "live" ? 0 : 1),
       since: status === "live" ? null : entry.since ?? null,
       detail: status === "live" ? null : entry.detail ?? null
     });
@@ -211,6 +214,12 @@ export function buildFreshness(health, { now = Date.now(), lastTickAt = null, sc
   const order = { paused: 0, offline: 1, error: 2, stale: 3, unknown: 4, live: 5 };
   sources.sort((a, b) => (order[a.status] ?? 9) - (order[b.status] ?? 9) || a.id.localeCompare(b.id));
   const notLive = sources.filter((s) => !s.live && s.status !== "unknown");
+  const debouncedDegraded = notLive.filter((s) =>
+    s.id === "supervisor"
+    || s.id === "fleet-computer"
+    || s.status === "paused"
+    || (s.consecutiveNotLive ?? 1) >= 2
+  );
   const status = notLive.length === 0 ? "live" : scanStale ? "stale" : "degraded";
   return {
     at: iso(now),
@@ -219,7 +228,26 @@ export function buildFreshness(health, { now = Date.now(), lastTickAt = null, sc
     evidenceAsOf: lastTickAt ?? null,
     staleAfterMs,
     sources,
-    banner: notLive.length ? bannerFor(notLive, { scanStale, lastTickAt }) : null
+    banner: notLive.length ? bannerFor(notLive, { scanStale, lastTickAt }) : null,
+    health: {
+      state: scanStale ? "stopped" : (debouncedDegraded.length > 0 ? "degraded" : "ok"),
+      stoppedScanning: scanStale,
+      stoppedHeadline: scanStale
+        ? `List may be out of date · last checked ${hhmm(lastTickAt) ?? "never"}`
+        : null,
+      degradedSources: debouncedDegraded
+        .filter((s) => s.id !== "supervisor")
+        .map((s) => ({
+          id: s.id,
+          label: s.label,
+          status: s.status,
+          reason: s.reason,
+          line: sourceLine(s),
+          lastSuccessAt: s.lastSuccessAt,
+          nextRetryAt: s.nextRetryAt,
+          since: s.since
+        }))
+    }
   };
 }
 
@@ -306,11 +334,12 @@ export function ageFreshness(freshness, { now = Date.now(), unreachable = null }
       nextRetryAt: source.nextRetryAt ?? null,
       since: source.since ?? null,
       detail: source.detail ?? null,
+      consecutiveNotLive: Number.isFinite(source.consecutiveNotLive) ? source.consecutiveNotLive : (source.status === "live" ? 0 : 1),
       staleAfterMs: Number.isFinite(source.staleAfterMs) ? source.staleAfterMs : null
     };
   }
   if (unreachable) {
-    health["fleet-computer"] = { status: "offline", reason: FRESHNESS_REASONS.HOST_OFFLINE, lastSuccessAt: lastTickAt, lastAttemptAt: new Date(now).toISOString(), nextRetryAt: null, since: null, detail: String(unreachable).slice(0, 200) };
+    health["fleet-computer"] = { status: "offline", reason: FRESHNESS_REASONS.HOST_OFFLINE, lastSuccessAt: lastTickAt, lastAttemptAt: new Date(now).toISOString(), nextRetryAt: null, since: null, consecutiveNotLive: 2, detail: String(unreachable).slice(0, 200) };
   }
   const intervalMs = Math.max(60_000, Math.round((freshness.staleAfterMs ?? 300_000) / 3));
   return buildFreshness(health, { now, lastTickAt, scanIntervalMs: intervalMs, enabled: freshness.sources.some((s) => s.id === "supervisor") });
