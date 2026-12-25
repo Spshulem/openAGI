@@ -12884,6 +12884,8 @@ Command preview: ${card.command ?? "(not supplied)"}`,
           try {
             this.activeWork.trackWork({
               id: exactRequestWork.id,
+              skipIfUnchanged: true,
+              ...(request.project && request.project !== "General" ? { project: request.project } : {}),
               goal: scopeText,
               doneCriteria: receiptRequired
                 ? "Direct external outcome receipt, destination and readback verified against the exact request scope."
