@@ -247,6 +247,7 @@ function prose(value, max = 400) {
     // Emphasis pairs only: "__cache__" in a path or "rm -rf **/build" is
     // command text the owner must see unchanged.
     .replace(/[\s\S]*/, (all) => stripEmphasis(all))
+    .replace(/(^|\s)\*\*(?=\S)|(?<=\S)\*\*(?=\s|$|[:.,;?!])/g, "$1")
     .replace(/\n{2,}/g, "\n")
     .trim();
   const cleaned = stripInternalIds(redactSecrets(raw)).replace(/\n/g, " ").replace(/\s{2,}/g, " ").trim();
@@ -336,7 +337,7 @@ export function parseAgentSuppliedContext(text) {
   for (const field of ["decision", "recommendation"]) {
     if (out[field] && statesNoDecision(out[field])) delete out[field];
   }
-  const options = (out.options ?? [])
+  const parsedOptions = (out.options ?? [])
     .filter((entry) => !statesNoDecision(entry))
     .map((entry) => {
       const parts = /^(.{1,80}?)(?:\s+(?:—|–|-|→|=>)|\s*:)\s+(.+)$/.exec(entry);
@@ -345,6 +346,17 @@ export function parseAgentSuppliedContext(text) {
         : { label: prose(entry, 240), consequence: null };
     })
     .filter((opt) => opt.label);
+  const labelCounts = new Map();
+  for (const opt of parsedOptions) {
+    const k = opt.label.toLowerCase();
+    labelCounts.set(k, (labelCounts.get(k) ?? 0) + 1);
+  }
+  const options = parsedOptions.map((opt) => {
+    if ((labelCounts.get(opt.label.toLowerCase()) ?? 0) > 1 && opt.consequence) {
+      return { label: prose(`${opt.label}: ${opt.consequence}`, 180) ?? opt.label, consequence: null };
+    }
+    return opt;
+  });
   const result = {
     goal: prose(out.goal, 600),
     assignment: prose(out.assignment, 600),

@@ -80,6 +80,13 @@ export function resolveApprovalTtlMs(tool, args) {
   return tool?.approvalTtlMs === 0 ? 0 : (tool?.approvalTtlMs ?? null);
 }
 
+function stripInternalApprovalArgs(args) {
+  if (!args || typeof args !== "object" || Array.isArray(args)) return args;
+  if (!Object.hasOwn(args, "__resolvedCard") && !Object.hasOwn(args, "__resolvedQuestion")) return args;
+  const { __resolvedCard: _rc, __resolvedQuestion: _rq, ...clean } = args;
+  return clean;
+}
+
 export class ToolRegistry {
   constructor() {
     this.tools = new Map();
@@ -359,7 +366,7 @@ export class ToolRegistry {
     // queue UNLESS context.__confirmed is true (which the approve endpoint
     // sets after a human OKs the action). Scrutiny 'ask' turns extend this
     // to EVERY side-effecting tool, not just the always-gated ones.
-    let invocationArgs = args ?? {};
+    let invocationArgs = stripInternalApprovalArgs(args ?? {});
     if (tool.needsConfirmation && !context?.__confirmed && tool.prepareApprovalArgs) {
       try {
         invocationArgs = await tool.prepareApprovalArgs(invocationArgs, context ?? {});
@@ -389,7 +396,7 @@ export class ToolRegistry {
       }
       const action = this.pendingActions.enqueue({
         toolName: name,
-        args: invocationArgs,
+        args: stripInternalApprovalArgs(invocationArgs),
         context,
         summary,
         reason: context.__reason ?? null,
@@ -417,6 +424,7 @@ export class ToolRegistry {
   }
 
   async runHandler(tool, args, context) {
+    args = stripInternalApprovalArgs(args);
     // Checked again here, at the last moment: an owner check or approval
     // step awaited since invoke() looked, and a stop may have landed then.
     if (context?.signal?.aborted) return { ok: false, error: "Request cancelled; tool was not run." };
@@ -485,7 +493,7 @@ export class ToolRegistry {
     const chatKey = dedupeKey ?? argsDigest(tool.name, args, context.sessionId);
     const claim = this.pendingActions.recordOwnerApproved({
       toolName: tool.name,
-      args,
+      args: stripInternalApprovalArgs(args),
       context,
       summary,
       reason: context.__reason ?? (context.scheduledJobName ? `owner schedule: ${context.scheduledJobName}` : "owner schedule"),
@@ -786,7 +794,7 @@ export class ToolRegistry {
     const chatKey = dedupeKey ?? argsDigest(tool.name, args, context.sessionId);
     if (tainted || insist) {
       const action = this.pendingActions.enqueue({
-        toolName: tool.name, args, context, summary, reason: context.__reason ?? null,
+        toolName: tool.name, args: stripInternalApprovalArgs(args), context, summary, reason: context.__reason ?? null,
         dedupeKey: chatKey, supersedeKey, ttlMs, announce: false, mode: "chat", ownerIntent: turn.intent ?? null
       });
       const what = spokenSummary(summary ?? action.summary);
@@ -813,7 +821,7 @@ export class ToolRegistry {
     const approvalSource = isNonDestructiveOwnerBookkeeping || ((directiveMatch || autoCategoryUntainted) && !conversationalCover && !sessionPivotConfirmed)
       ? "automatic" : "owner";
     const claim = this.pendingActions.recordOwnerApproved({
-      toolName: tool.name, args, context, summary, reason: context.__reason ?? null,
+      toolName: tool.name, args: stripInternalApprovalArgs(args), context, summary, reason: context.__reason ?? null,
       dedupeKey: chatKey, approvedBy, approvalSource,
       ...(recordedCategory ? { autoApproveCategory: recordedCategory } : {})
     });

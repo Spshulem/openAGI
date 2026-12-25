@@ -10,7 +10,7 @@ import path from "node:path";
 import test from "node:test";
 import { buildSupervisorCard } from "../src/fleet/cards.js";
 import { resolveFleetConfig } from "../src/fleet/contracts.js";
-import { composeItemsReply, extractQuestionItems, GROUP_OPTION_RE, enrichQuestionItemsWithPrContext, isBoilerplateLeadIn, ANSWERS_ONLY_NOTE, SCOPED_ANSWERS_NOTE } from "../src/fleet/decision-items.js";
+import { composeItemsReply, extractQuestionItems, mainDecisionItem, GROUP_OPTION_RE, enrichQuestionItemsWithPrContext, isBoilerplateLeadIn, ANSWERS_ONLY_NOTE, SCOPED_ANSWERS_NOTE } from "../src/fleet/decision-items.js";
 import { FleetSupervisor } from "../src/fleet/supervisor.js";
 
 const NOW = Date.parse("2026-11-27T18:00:00Z");
@@ -706,7 +706,9 @@ test("dangling unchanged-questions boilerplate is stripped from lead-in context 
   ]);
 
   const card = buildSupervisorCard(groupedQuestion({
-    title: "bilbao workspace: approve merges and release?",
+    title: "acme workspace: approve merges and release?",
+    prRef: null,
+    contextSnapshot: { repo: "buildbetter-app/buildbetter" },
     meta: {
       questionItemDefs: [
         { itemId: "q1-five", index: 1, label: null, question: "Merge #12651, #12640, #12641, #12654 and #12658, in that order?", context: "The other five questions are unchanged:", choices: ["Yes", "No"], freeText: true },
@@ -723,13 +725,84 @@ test("dangling unchanged-questions boilerplate is stripped from lead-in context 
   assert.match(q1Ctx, /#12654 \[DRAFT\]:.*Gmail read deadline/i);
   assert.match(q1Ctx, /#12658 \[DRAFT\]:.*unread mail/i);
   assert.match(card.questionItems[1].context, /#12666: Record sent draft counts/);
+  assert.equal(card.questionItems[0].prs.length, 5);
+  assert.equal(card.questionItems[0].prs[0].storySource, "body");
 
-  // Explicit enrichQuestionItemsWithPrContext caps at 5 bullets with (+N more)
+  // No 5-PR cap when repo is known: all 6 PRs appear in item.prs and context.
   const many = enrichQuestionItemsWithPrContext(
     [{ itemId: "q1", index: 1, question: "Merge #12651, #12640, #12641, #12654, #12658 and #12666?", context: null }],
-    prCatalog
+    prCatalog,
+    { defaultRepo: "buildbetter-app/buildbetter" }
   );
-  assert.match(many[0].context, /\(\+1 more\)/);
+  assert.equal(many[0].prs.length, 6);
+  assert.doesNotMatch(many[0].context, /\(\+\d+ more\)/);
+  assert.match(many[0].context, /#12666: Record sent draft counts/);
+
+  // Strict repo safety: on a merge ask with NO defaultRepo, never guess repo from bare PR number.
+  const unguessed = enrichQuestionItemsWithPrContext(
+    [{ itemId: "q1", index: 1, question: "Merge #12651, #12640?", context: null }],
+    prCatalog,
+    { defaultRepo: null }
+  );
+  assert.equal(unguessed[0].prs.length, 2);
+  assert.equal(unguessed[0].prs[0].status, "unavailable");
+  assert.match(unguessed[0].prs[0].reason, /repo unknown/i);
+});
+
+test("bold question stem without colon is never stripped, stray ** removed, duplicate options disambiguated, and 9-PR merge asks return all 9 stories", async () => {
+  const { parseAgentSuppliedContext } = await import("../src/fleet/decision-context.js");
+  const ask = [
+    "1. **Should I fix the 7 new issues before merging?**",
+    "2. **May I mark the 15 fixed comments resolved**, 8 on sales-svc and 7 on worker-svc?",
+    "3. **Should the sample email material stay in the private sales-svc repo?**"
+  ].join("\n");
+  const items = extractQuestionItems(ask);
+  assert.equal(items.length, 3);
+  for (const it of items) {
+    assert.match(it.question, /^[A-Za-z0-9]/, `question must not start with punctuation: ${it.question}`);
+    assert.doesNotMatch(it.question, /\*\*/);
+  }
+  assert.match(items[1].question, /^May I mark the 15 fixed comments resolved/i);
+
+  const ctxBlock = [
+    "DECISION CONTEXT:",
+    "Decision: Choose (1) new issues, (2) fixed comments, and (3) private data.",
+    "Options:",
+    "- New issues: fix now (adds 1 review round)",
+    "- New issues: open follow-up issue",
+    "- Fixed comments: close all 15",
+    "- Fixed comments: leave open for manual check",
+    "Verified: sales-svc:** all earlier review comments are fixed."
+  ].join("\n");
+  const parsed = parseAgentSuppliedContext(ctxBlock);
+  assert.doesNotMatch(parsed.verified, /\*\*/);
+  const optLabels = parsed.options.map((o) => o.label);
+  assert.equal(new Set(optLabels.map((l) => l.toLowerCase())).size, 4, `expected 4 distinct options, got ${JSON.stringify(optLabels)}`);
+  assert.equal(mainDecisionItem({ ...parsed, agentSupplied: true }, items), null, "must drop redundant Main decision restating items");
+
+  // 9-PR merge ask with known repo: all 9 returned, empty body -> explicit 'No user story in the PR'.
+  const nineCatalog = new Map();
+  for (let n = 1201; n <= 1209; n += 1) {
+    nineCatalog.set(`acme/app#${n}`, {
+      ref: `acme/app#${n}`,
+      number: n,
+      title: `feat: change ${n}`,
+      bodySummary: n === 1205 ? "" : `Users can now complete flow ${n} in one tap.`,
+      isDraft: false,
+      ciState: "SUCCESS",
+      state: "OPEN"
+    });
+  }
+  const nine = enrichQuestionItemsWithPrContext(
+    [{ itemId: "q2", index: 2, question: "Merge #1201, #1202, #1203, #1204, #1205, #1206, #1207, #1208 and #1209, one at a time?", context: null }],
+    nineCatalog,
+    { defaultRepo: "acme/app" }
+  );
+  assert.equal(nine[0].prs.length, 9);
+  assert.equal(nine[0].prs[4].userStory, "No user story in the PR");
+  assert.equal(nine[0].prs[4].storySource, "missing");
+  assert.match(nine[0].prs[0].userStory, /Users can now complete flow 1201/);
+  assert.equal(nine[0].prs[0].storySource, "body");
 });
 
 test("composeItemsReply scopes approval notes when owner answers Yes to merge/deploy questions", () => {
