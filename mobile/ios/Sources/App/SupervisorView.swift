@@ -449,12 +449,8 @@ struct SupervisorView: View {
                     // the system under the composer on the Duo, so Requests
                     // now sits with the other trailing actions everywhere.
                     ToolbarItemGroup(placement: .topBarLeading) {
-                        Button {
+                        Button(model.workspaceChannel == .projects ? "Back to Supervisor" : "Projects", systemImage: "folder") {
                             model.workspaceChannel = (model.workspaceChannel == .projects) ? .general : .projects
-                        } label: {
-                            Image(systemName: "folder")
-                                .font(.system(size: Theme.iconSize, weight: .regular))
-                                .foregroundStyle(model.workspaceChannel == .projects ? Theme.ink : Theme.muted)
                         }
                         .accessibilityLabel(model.workspaceChannel == .projects ? "Back to Supervisor" : "Projects")
                         .accessibilityIdentifier("supervisor-projects-toolbar-button")
@@ -1428,18 +1424,8 @@ struct SupervisorView: View {
 
     private var requestsToolbarButton: some View {
         let openCount = OwnerRequestBadgeCount.open(model.latestFleetRequests?.requests ?? [], windowRaw: requestsWindowRaw)
-        return Button {
+        return Button("Requests", systemImage: "checklist") {
             activeSheet = .requests
-        } label: {
-            HStack(spacing: 3) {
-                Image(systemName: "checklist")
-                    .font(.system(size: Theme.iconSize, weight: .regular))
-                if openCount > 0 {
-                    Text("\(openCount)")
-                        .font(.caption2.weight(.bold).monospacedDigit())
-                }
-            }
-            .foregroundStyle(openCount > 0 ? Theme.caution : Theme.muted)
         }
         .accessibilityLabel(openCount > 0 ? "Requests, \(openCount) open" : "Requests")
         .accessibilityIdentifier("supervisor-requests-toolbar-button")
@@ -1447,26 +1433,8 @@ struct SupervisorView: View {
 
     private var activeSessionsPill: some View {
         let label = state.map(SupervisorFormat.activePill) ?? (loadError != nil ? "Offline" : "Loading…")
-        let isLive = (state?.running == true) || scanning || (state?.activeSummary?.running ?? 0) > 0
-        return Button {
+        return Button("Sessions", systemImage: "terminal") {
             model.workspaceChannel = (model.workspaceChannel == .sessions) ? .general : .sessions
-        } label: {
-            HStack(spacing: 6) {
-                Circle()
-                    .fill(lastLoadFailed ? Theme.alert : (isLive ? Color.green : Theme.muted))
-                    .frame(width: 7, height: 7)
-                // It opens Sessions, so it reads as navigation, not status.
-                if horizontalSizeClass == .compact {
-                    Image(systemName: "terminal")
-                        .font(.system(size: Theme.iconSize, weight: .medium))
-                } else {
-                    Text(isSidebarVisible ? label : "Sessions · \(label)")
-                        .font(Theme.Typography.caption.weight(.medium))
-                        .lineLimit(1)
-                }
-            }
-            .frame(minHeight: 44)
-            .contentShape(.rect)
         }
         .accessibilityLabel("Sessions, \(label)")
         .accessibilityHint("Opens your coding sessions")

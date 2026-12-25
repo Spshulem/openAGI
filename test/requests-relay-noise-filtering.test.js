@@ -196,8 +196,9 @@ test("rehydrated captured rows close stale >72h unthreaded zombies and answered 
   const { items } = new RequestsLedgerStore({ dataDir }).reconcile({ messages: [], now: NOW });
   const byId = new Map(items.map((r) => [r.id, r]));
 
-  assert.equal(byId.get("req_zombie").stage, "done");
-  assert.equal(byId.get("req_zombie").closedBy, "auto_reconciled_stale");
+  assert.equal(byId.get("req_zombie").stage, "stalled");
+  assert.equal(byId.get("req_zombie").closedBy, null);
+  assert.ok(byId.get("req_zombie").receipt?.blocker?.what, "stalled request must name its blocker");
 
   assert.equal(byId.get("req_status_answered").stage, "done");
   assert.equal(byId.get("req_status_answered").closedBy, "auto_answered");
@@ -343,8 +344,9 @@ test("reconcile avoids bogus post- PR refs and auto-closes >72h unthreaded rows 
   const { items } = new RequestsLedgerStore({ dataDir }).reconcile({ messages: [], state, now: NOW });
   const byId = new Map(items.map((r) => [r.id, r]));
 
-  assert.equal(byId.get("req_stale_pr").stage, "done");
-  assert.equal(byId.get("req_stale_pr").closedBy, "auto_reconciled_stale");
+  assert.equal(byId.get("req_stale_pr").stage, "stalled");
+  assert.equal(byId.get("req_stale_pr").closedBy, null);
+  assert.ok(byId.get("req_stale_pr").receipt?.blocker?.what, "stalled request must name its blocker");
   assert.notEqual(byId.get("req_open_pr").stage, "done");
   assert.notEqual(byId.get("req_bogus_post").prRef, "post-#10520");
 });

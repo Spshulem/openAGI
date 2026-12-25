@@ -97,8 +97,9 @@ test("buildOwnerRequestsLedger auto-closes answered status queries, >72h unthrea
     assert.equal(statusReq.stage, "done", `status query should auto-close, got ${statusReq.stage}/${statusReq.status}`);
   }
   if (zombieReq) {
-    assert.equal(zombieReq.stage, "done", `>72h unthreaded zombie should auto-reconcile, got ${zombieReq.stage}/${zombieReq.status}`);
-    assert.equal(zombieReq.closedBy, "auto_reconciled_stale");
+    assert.equal(zombieReq.stage, "stalled", `>72h unthreaded zombie should stay open as stalled, got ${zombieReq.stage}/${zombieReq.status}`);
+    assert.equal(zombieReq.closedBy, null);
+    assert.ok(zombieReq.receipt?.blocker?.what, "stalled request must name a blocker");
   }
 });
 

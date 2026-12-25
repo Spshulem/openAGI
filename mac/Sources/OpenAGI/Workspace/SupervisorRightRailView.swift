@@ -22,6 +22,7 @@ enum OwnerRequestFilter: String, CaseIterable, Identifiable, Equatable, Sendable
   case open
   case waitingOnYou
   case movingForward
+  case stalled
   case done
 
   var id: String { rawValue }
@@ -31,6 +32,7 @@ enum OwnerRequestFilter: String, CaseIterable, Identifiable, Equatable, Sendable
     case .open: return "All Open"
     case .waitingOnYou: return "Needs You"
     case .movingForward: return "With Supervisor"
+    case .stalled: return "Stalled"
     case .done: return "Done"
     }
   }
@@ -38,13 +40,15 @@ enum OwnerRequestFilter: String, CaseIterable, Identifiable, Equatable, Sendable
   func matches(_ req: FleetOwnerRequest) -> Bool {
     switch self {
     case .open:
-      return !req.isDone
+      return !req.isDone && !req.isClosedWithoutProof && !req.isHiddenNoise
     case .waitingOnYou:
-      return !req.isDone && req.normalizedStage == "waiting_on_you"
+      return !req.isDone && !req.isClosedWithoutProof && !req.isHiddenNoise && req.normalizedStage == "waiting_on_you"
     case .movingForward:
-      return !req.isDone && req.normalizedStage == "moving_forward"
+      return !req.isDone && !req.isClosedWithoutProof && !req.isHiddenNoise && req.normalizedStage == "moving_forward"
+    case .stalled:
+      return !req.isDone && !req.isClosedWithoutProof && !req.isHiddenNoise && req.normalizedStage == "stalled"
     case .done:
-      return req.isDone
+      return req.isDone || req.isClosedWithoutProof
     }
   }
 }
@@ -73,7 +77,9 @@ enum OwnerRequestWindow: Int, CaseIterable, Identifiable, Equatable, Sendable {
 
   func matches(_ req: FleetOwnerRequest, now: Date = Date()) -> Bool {
     if self == .all { return true }
-    if !req.isDone && req.normalizedStage == "waiting_on_you" && req.questionId != nil {
+    // Time window filters Done / Closed-without-proof rows ONLY.
+    // Open and stalled asks stay visible regardless of age.
+    if !req.isDone && !req.isClosedWithoutProof {
       return true
     }
     guard let raw = req.updatedAt ?? req.createdAt, !raw.isEmpty,
@@ -890,11 +896,16 @@ private struct OwnerRequestRowCard: View {
   }
 
   private var stagePresentation: (label: String, color: Color) {
+    if req.isClosedWithoutProof {
+      return ("Closed without proof", appearance.muted)
+    }
     if req.isDone {
       let isDismissed = req.status?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "dismissed"
       return (isDismissed ? "Dismissed" : "Done", isDismissed ? appearance.muted : Color.green.opacity(0.75))
     }
     switch req.normalizedStage {
+    case "stalled":
+      return ("Stalled", appearance.caution)
     case "moving_forward":
       switch req.status?.lowercased() {
       case "retrying": return ("Handoff unverified", appearance.caution)
@@ -904,6 +915,8 @@ private struct OwnerRequestRowCard: View {
       }
       if req.readyToVerify == true { return ("Verify result", appearance.accent) }
       return ("In Progress", appearance.accent)
+    case "open":
+      return ("Open", appearance.accent)
     default:
       return ("Needs You", appearance.caution)
     }

@@ -576,6 +576,9 @@ struct QuestionItemFullRow: View {
                         .foregroundStyle(Theme.ink.opacity(0.9))
                         .fixedSize(horizontal: false, vertical: true)
                 }
+                if !item.prs.isEmpty {
+                    QuestionItemPrListView(prs: item.prs, editable: false, onDraftSelection: nil)
+                }
                 if let answer = item.state.answer, item.state.status != "unanswered" && item.state.status != "skipped" {
                     Text("\(Text("Your answer:").fontWeight(.semibold)) \(answer)")
                         .font(.footnote)
@@ -717,6 +720,134 @@ private struct NoteText: View {
     }
 }
 
+// MARK: - Per-PR User Stories & Checkboxes
+
+enum QuestionItemPrDraftFormatter {
+    static func label(for pr: SupervisorQuestionItemPr) -> String {
+        if let n = pr.number { return "#\(n)" }
+        return pr.ref
+    }
+
+    static func draft(prs: [SupervisorQuestionItemPr], selectedRefs: Set<String>) -> String {
+        let resolved = prs.filter(\.isResolved)
+        let picked = resolved.filter { selectedRefs.contains($0.ref) }
+        let skipped = resolved.filter { !selectedRefs.contains($0.ref) }
+        if picked.isEmpty {
+            return "Do not merge any of these PRs"
+        }
+        let pickedLabels = picked.map(label(for:)).joined(separator: ", ")
+        if skipped.isEmpty {
+            return "Merge all \(picked.count) PRs: \(pickedLabels)"
+        }
+        let skippedLabels = skipped.map(label(for:)).joined(separator: ", ")
+        return "Merge \(pickedLabels) (skip \(skippedLabels))"
+    }
+}
+
+struct QuestionItemPrListView: View {
+    let prs: [SupervisorQuestionItemPr]
+    let editable: Bool
+    let onDraftSelection: ((String) -> Void)?
+
+    @State private var selectedRefs: Set<String> = []
+    @State private var initialized = false
+
+    private var resolvedCount: Int { prs.filter(\.isResolved).count }
+    private var selectedResolvedCount: Int { prs.filter { $0.isResolved && selectedRefs.contains($0.ref) }.count }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            ForEach(prs) { pr in
+                row(pr)
+            }
+            if editable, resolvedCount > 0, let onDraftSelection {
+                HStack(spacing: 8) {
+                    Button("Merge \(selectedResolvedCount)") {
+                        onDraftSelection(QuestionItemPrDraftFormatter.draft(prs: prs, selectedRefs: selectedRefs))
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .font(.footnote.weight(.semibold))
+                    .disabled(selectedResolvedCount == 0)
+                    .accessibilityIdentifier("question-item-pr-merge-selected")
+
+                    Button("None") {
+                        selectedRefs.removeAll()
+                        onDraftSelection(QuestionItemPrDraftFormatter.draft(prs: prs, selectedRefs: []))
+                    }
+                    .buttonStyle(.bordered)
+                    .font(.footnote.weight(.semibold))
+                    .accessibilityIdentifier("question-item-pr-merge-none")
+                }
+            }
+        }
+        .onAppear {
+            guard !initialized else { return }
+            initialized = true
+            selectedRefs = Set(prs.filter(\.isResolved).map(\.ref))
+        }
+    }
+
+    @ViewBuilder
+    private func row(_ pr: SupervisorQuestionItemPr) -> some View {
+        let checked = selectedRefs.contains(pr.ref)
+        HStack(alignment: .top, spacing: 8) {
+            if editable && pr.isResolved {
+                Button {
+                    if checked { selectedRefs.remove(pr.ref) } else { selectedRefs.insert(pr.ref) }
+                } label: {
+                    Image(systemName: checked ? "checkmark.square.fill" : "square")
+                        .font(.body)
+                        .foregroundStyle(checked ? Theme.live : Theme.muted)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(checked ? "Deselect \(QuestionItemPrDraftFormatter.label(for: pr))" : "Select \(QuestionItemPrDraftFormatter.label(for: pr))")
+            } else {
+                Image(systemName: pr.isResolved ? "checkmark.square" : "questionmark.square")
+                    .font(.body)
+                    .foregroundStyle(Theme.muted)
+            }
+            VStack(alignment: .leading, spacing: 2) {
+                HStack(alignment: .firstTextBaseline, spacing: 6) {
+                    Text(QuestionItemPrDraftFormatter.label(for: pr))
+                        .font(.footnote.weight(.bold).monospacedDigit())
+                        .foregroundStyle(Theme.ink)
+                    if pr.isResolved, let title = pr.title, !title.isEmpty {
+                        Text(title)
+                            .font(.footnote.weight(.medium))
+                            .foregroundStyle(Theme.ink)
+                            .fixedSize(horizontal: false, vertical: true)
+                    } else {
+                        Text(pr.reason ?? "Details unavailable")
+                            .font(.footnote)
+                            .foregroundStyle(Theme.muted)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    if pr.isDraft {
+                        Text("DRAFT")
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(Theme.caution)
+                    }
+                    if let ci = pr.ciState?.uppercased(), !ci.isEmpty {
+                        Text(ci == "SUCCESS" ? "CI ✓" : (ci == "FAILURE" || ci == "ERROR" ? "CI ✗" : "CI …"))
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(ci == "SUCCESS" ? Color.green : (ci == "FAILURE" || ci == "ERROR" ? Theme.alert : Theme.muted))
+                    }
+                }
+                if pr.isResolved, let story = pr.userStory, !story.isEmpty {
+                    Text(story)
+                        .font(.caption)
+                        .foregroundStyle(Theme.muted)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                if let urlStr = pr.url, let url = URL(string: urlStr) {
+                    Link("Open on GitHub", destination: url)
+                        .font(.caption.weight(.medium))
+                }
+            }
+        }
+    }
+}
+
 // MARK: - Walkthrough sheet
 
 /// One question per page. A tapped choice or typed text is a draft; only
@@ -830,6 +961,16 @@ struct QuestionWalkthroughSheet: View {
                     .foregroundStyle(Theme.ink.opacity(0.9))
                     .fixedSize(horizontal: false, vertical: true)
                     .accessibilityIdentifier("question-walkthrough-unblocks")
+            }
+
+            if !item.prs.isEmpty {
+                QuestionItemPrListView(
+                    prs: item.prs,
+                    editable: editable && !model.sending,
+                    onDraftSelection: editable ? { draftText in
+                        model.setText(draftText, for: item.itemId)
+                    } : nil
+                )
             }
 
             stateBanner(item, draft: draft)

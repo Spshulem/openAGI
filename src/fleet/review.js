@@ -132,7 +132,7 @@ export const REVIEW_SCHEMA = Object.freeze({
 // Recursively convert an object schema to Codex strict mode: every property
 // listed in `required`, optional properties typed `[type, "null"]`, and
 // `additionalProperties: false`.
-function toCodexStrictSchema(node) {
+export function toCodexStrictSchema(node) {
   if (!node || typeof node !== "object") return node;
   if (node.type === "array" && node.items) {
     return { ...node, items: toCodexStrictSchema(node.items) };
@@ -555,7 +555,7 @@ function cleanReviewedItems(rawItems, entry) {
 
 const SAME_DECISION_RED_LINE_RE = /\b(?:merg(?:e|es|ed|ing)|deploy(?:s|ed|ing|ment)?|releas(?:e|es|ed|ing)|publish|spend|billing|credits?|permission|access|secret|credential|token|delet(?:e|es|ed|ing))\b/i;
 
-function stripNulls(obj) {
+export function stripNulls(obj) {
   if (Array.isArray(obj)) return obj.map(stripNulls);
   if (!isObject(obj)) return obj;
   const out = {};
@@ -930,6 +930,75 @@ function codexReviews(output) {
   return {
     reviews: output.reviews.map((raw) => (isObject(raw) ? stripNulls(raw) : raw))
   };
+}
+
+export function createStructuredModelRunner({
+  config,
+  run = runCommand,
+  env = process.env,
+  now = Date.now,
+  read = fs.readFileSync,
+  codexModel = null,
+  claudeModel = null,
+  tempPrefix = "openagi-structured-",
+  codexTimeoutMs = DEFAULT_REVIEW_CODEX_TIMEOUT_MS,
+  codexSchema = null
+} = {}) {
+  const planOnly = env?.OPENAGI_DIRECT_CODEX_CHATGPT_ONLY === "1";
+  const provider = planOnly ? "codex" : reviewProvider(config, read);
+  const resolvedClaudeModel = claudeModel ?? DEFAULT_REVIEW_MODEL;
+  const resolvedCodexModel = planOnly ? planReviewModel(config, env)
+    : provider === "codex" ? (codexModel ?? DEFAULT_REVIEW_CODEX_MODEL) : null;
+  const runClaude = createClaudeReview({ config, run, env, model: resolvedClaudeModel });
+  const codex = resolvedCodexModel ? createLockedCodexExec({ config, run, env, now, tempPrefix }) : null;
+
+  async function runModel({ system, prompt, schema }) {
+    let fallbackReason = null;
+    const attempts = [];
+    runModel.lastAttempts = attempts;
+    if (codex) {
+      const attempt = { provider: "codex", model: resolvedCodexModel, ok: false };
+      attempts.push(attempt);
+      try {
+        const strictSchema = codexSchema ?? toCodexStrictSchema(schema);
+        const raw = await codex({
+          prompt: `${system}\n\n${prompt}`,
+          schema: strictSchema,
+          model: resolvedCodexModel,
+          timeoutMs: codexTimeoutMs,
+          stdin: true
+        });
+        const output = isObject(raw) ? stripNulls(raw) : raw;
+        attempt.ok = true;
+        runModel.lastRun = { provider: "codex", model: resolvedCodexModel, fallbackReason: null };
+        return output;
+      } catch (error) {
+        if (planOnly) {
+          runModel.lastRun = null;
+          throw error;
+        }
+        fallbackReason = text(`codex: ${error?.message ?? String(error)}`, 160);
+      }
+    }
+    const fallback = { provider: "claude", model: resolvedClaudeModel, ok: false };
+    attempts.push(fallback);
+    try {
+      const output = await runClaude({ system, prompt, schema });
+      fallback.ok = true;
+      runModel.lastRun = { provider: "claude", model: resolvedClaudeModel, fallbackReason };
+      return output;
+    } catch (error) {
+      runModel.lastRun = null;
+      if (!fallbackReason) throw error;
+      throw new Error(`${fallbackReason}; claude fallback: ${error?.message ?? String(error)}`);
+    }
+  }
+  runModel.provider = provider;
+  runModel.model = resolvedCodexModel ?? resolvedClaudeModel;
+  runModel.fallbackModel = resolvedCodexModel && !planOnly ? resolvedClaudeModel : null;
+  runModel.lastRun = null;
+  runModel.lastAttempts = [];
+  return runModel;
 }
 
 // The reviewer shares the nudge judge's tool-free Codex runner. ChatGPT-only

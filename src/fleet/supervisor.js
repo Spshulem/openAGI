@@ -33,6 +33,7 @@ import { classifyErrorText } from "./errors.js";
 import { BUNDLED_PLAYBOOKS_DIR, loadOwnerNotes, loadPlaybooks, renderTemplate, userPlaybooksDir } from "./playbooks.js";
 import { agentAskKey, asksToMergePr, chooseRoute, classifyDeliveryFailure, decideInfra, decideThread, dedupeDecisions, deliveryFailureLabel, infraHealth, ownerActiveUntil, ownerDrivenUntil, ownerLabel, repeatsLastSend, sharedBlocker } from "./policy.js";
 import { REVIEW_MAX_QUESTIONS, createReviewRunner, questionPrRefs, reviewContext, reviewFingerprint, reviewQuestions } from "./review.js";
+import { createRequestTriageRunner, triageOwnerRequest } from "./request-triage.js";
 import { StorageManager } from "./storage.js";
 import { FleetStore, answerActorForInitiator, clearedShown, formatSnoozeEnd, isQuestionSnoozed, questionLinksOf, snoozeUntilFor } from "./store.js";
 import { SuggestionManager, createDiagnoseModels, diagnoseDue, runDiagnosis } from "./suggestions.js";
@@ -12720,6 +12721,37 @@ Command preview: ${card.command ?? "(not supplied)"}`,
   get requestsLedger() {
     this._requestsLedger ??= new RequestsLedgerStore({ dataDir: this.dataDir });
     return this._requestsLedger;
+  }
+
+  get requestTriageRunner() {
+    if (this._requestTriageRunner !== undefined) return this._requestTriageRunner;
+    if (this.deps?.requestTriageRunner) {
+      this._requestTriageRunner = this.deps.requestTriageRunner;
+      return this._requestTriageRunner;
+    }
+    if (process.env.OPENAGI_FLEET_REQUEST_TRIAGE === "0") {
+      this._requestTriageRunner = null;
+      return null;
+    }
+    this._requestTriageRunner = createRequestTriageRunner({ config: this.config });
+    return this._requestTriageRunner;
+  }
+
+  // Non-blocking triage of up to 3 newly-open untriaged requests per cycle.
+  // Fails open (never closes or throws) when the model is absent or slow.
+  async triageUntriagedRequests(ledgerItems = [], { now = this.now(), maxPerCycle = 3 } = {}) {
+    const runner = this.requestTriageRunner;
+    if (typeof runner !== "function" || !Array.isArray(ledgerItems) || !ledgerItems.length) return 0;
+    const openItems = ledgerItems.filter((r) => r?.id && r.stage !== "done" && r.stage !== "closed_without_proof" && r.stage !== "not_a_request");
+    const candidates = openItems.filter((r) => !r.triage && !r.ownerOverride).slice(0, maxPerCycle);
+    let triaged = 0;
+    for (const req of candidates) {
+      const verdict = await triageOwnerRequest({ request: req, existingOpen: openItems, runModel: runner });
+      if (!verdict) continue;
+      this.requestsLedger.recordTriage(req.id, verdict, { now });
+      triaged += 1;
+    }
+    return triaged;
   }
 
   getSupervisorChatMessages() {

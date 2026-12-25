@@ -1085,6 +1085,80 @@ struct FleetQuestionItemState: Decodable, Equatable {
 /// One question of an ask that carries several: its own words, its choices
 /// (or free text), the agent's recommendation and what answering unblocks.
 /// The recommendation is text only: it is never a preselected answer.
+struct FleetQuestionItemPr: Decodable, Equatable, Identifiable {
+  let ref: String
+  var number: Int? = nil
+  var repo: String? = nil
+  var url: String? = nil
+  var title: String? = nil
+  var userStory: String? = nil
+  var storySource: String? = nil
+  var isDraft: Bool = false
+  var ciState: String? = nil
+  var state: String? = nil
+  var status: String = "resolved"
+  var reason: String? = nil
+
+  var id: String { ref }
+  var isResolved: Bool { status.lowercased() == "resolved" }
+
+  enum CodingKeys: String, CodingKey {
+    case ref, number, repo, url, title, userStory, storySource, isDraft, ciState, state, status, reason
+  }
+
+  init(
+    ref: String,
+    number: Int? = nil,
+    repo: String? = nil,
+    url: String? = nil,
+    title: String? = nil,
+    userStory: String? = nil,
+    storySource: String? = nil,
+    isDraft: Bool = false,
+    ciState: String? = nil,
+    state: String? = nil,
+    status: String = "resolved",
+    reason: String? = nil
+  ) {
+    self.ref = ref
+    self.number = number
+    self.repo = repo
+    self.url = url
+    self.title = title
+    self.userStory = userStory
+    self.storySource = storySource
+    self.isDraft = isDraft
+    self.ciState = ciState
+    self.state = state
+    self.status = status
+    self.reason = reason
+  }
+
+  init(from decoder: Decoder) throws {
+    let c = try decoder.container(keyedBy: CodingKeys.self)
+    number = (try? c.decodeIfPresent(Int.self, forKey: .number)) ?? nil
+    repo = FleetQuestionItem.text(c, .repo)
+    if let rawRef = FleetQuestionItem.text(c, .ref) {
+      ref = rawRef
+    } else if let repo, let number {
+      ref = "\(repo)#\(number)"
+    } else if let number {
+      ref = "#\(number)"
+    } else {
+      ref = UUID().uuidString
+    }
+    url = FleetQuestionItem.text(c, .url)
+    title = FleetQuestionItem.text(c, .title)
+    userStory = FleetQuestionItem.text(c, .userStory)
+    storySource = FleetQuestionItem.text(c, .storySource)
+    isDraft = ((try? c.decodeIfPresent(Bool.self, forKey: .isDraft)) ?? nil) ?? false
+    ciState = FleetQuestionItem.text(c, .ciState)
+    state = FleetQuestionItem.text(c, .state)
+    status = FleetQuestionItem.text(c, .status) ?? "unavailable"
+    reason = FleetQuestionItem.text(c, .reason)
+  }
+}
+
 struct FleetQuestionItem: Decodable, Equatable, Identifiable {
   let itemId: String
   /// 0 is the agent's own headline decision ("Main decision").
@@ -1097,14 +1171,16 @@ struct FleetQuestionItem: Decodable, Equatable, Identifiable {
   var multiSelect: Bool = false
   var recommendation: String? = nil
   var unblocks: String? = nil
+  var prs: [FleetQuestionItemPr] = []
   var state = FleetQuestionItemState()
 
   var id: String { itemId }
 
-  enum CodingKeys: String, CodingKey { case itemId, index, label, question, context, choices, freeText, multiSelect, recommendation, unblocks, state }
+  enum CodingKeys: String, CodingKey { case itemId, index, label, question, context, choices, freeText, multiSelect, recommendation, unblocks, prs, state }
 
   init(itemId: String, index: Int = 0, label: String? = nil, question: String, context: String? = nil,
        choices: [String] = [], freeText: Bool = true, multiSelect: Bool = false, recommendation: String? = nil, unblocks: String? = nil,
+       prs: [FleetQuestionItemPr] = [],
        state: FleetQuestionItemState = FleetQuestionItemState()) {
     self.itemId = itemId
     self.index = index
@@ -1116,6 +1192,7 @@ struct FleetQuestionItem: Decodable, Equatable, Identifiable {
     self.multiSelect = multiSelect
     self.recommendation = recommendation
     self.unblocks = unblocks
+    self.prs = prs
     self.state = state
   }
 
@@ -1143,6 +1220,7 @@ struct FleetQuestionItem: Decodable, Equatable, Identifiable {
     multiSelect = ((try? c.decodeIfPresent(Bool.self, forKey: .multiSelect)) ?? nil) ?? false
     recommendation = Self.text(c, .recommendation)
     unblocks = Self.text(c, .unblocks)
+    prs = ((try? c.decodeIfPresent([Lossy<FleetQuestionItemPr>].self, forKey: .prs)) ?? []).compactMap(\.value)
     state = ((try? c.decodeIfPresent(FleetQuestionItemState.self, forKey: .state)) ?? nil) ?? FleetQuestionItemState()
   }
 
@@ -3193,6 +3271,19 @@ struct FleetOwnerRequestTurn: Codable, Equatable, Identifiable, Sendable {
   }
 }
 
+struct FleetOwnerRequestReceipt: Codable, Equatable, Sendable {
+  struct Blocker: Codable, Equatable, Sendable {
+    var who: String
+    var what: String?
+  }
+
+  var heardAt: String?
+  var handedTo: String?
+  var lastProof: String?
+  var blocker: Blocker?
+  var nextCheckAt: String?
+}
+
 /// One owner request tracked in the Hub Requests Ledger.
 struct FleetOwnerRequest: Codable, Equatable, Identifiable, Sendable {
   let id: String
@@ -3221,12 +3312,13 @@ struct FleetOwnerRequest: Codable, Equatable, Identifiable, Sendable {
   let mergedIds: [String]?
   let closedBy: String?
   let turns: [FleetOwnerRequestTurn]?
+  var receipt: FleetOwnerRequestReceipt? = nil
 
   enum CodingKeys: String, CodingKey {
     case id, messageId, requestId, summary, project, stage, status, statusReason
     case threadKey, prRef, prUrl, createdAt, updatedAt
     case questionId, handoffConfirmed, lastReply, suggestedActions, readyToVerify
-    case theme, turnCount, latestSummary, rootMessageId, threadRootId, mergedIds, closedBy, turns
+    case theme, turnCount, latestSummary, rootMessageId, threadRootId, mergedIds, closedBy, turns, receipt
   }
 
   private enum AltKeys: String, CodingKey {
@@ -3260,7 +3352,8 @@ struct FleetOwnerRequest: Codable, Equatable, Identifiable, Sendable {
     threadRootId: String? = nil,
     mergedIds: [String]? = nil,
     closedBy: String? = nil,
-    turns: [FleetOwnerRequestTurn]? = nil
+    turns: [FleetOwnerRequestTurn]? = nil,
+    receipt: FleetOwnerRequestReceipt? = nil
   ) {
     self.id = id
     self.messageId = messageId
@@ -3288,6 +3381,7 @@ struct FleetOwnerRequest: Codable, Equatable, Identifiable, Sendable {
     self.mergedIds = mergedIds
     self.closedBy = closedBy
     self.turns = turns
+    self.receipt = receipt
   }
 
   init(from decoder: Decoder) throws {
@@ -3377,6 +3471,7 @@ struct FleetOwnerRequest: Codable, Equatable, Identifiable, Sendable {
     } else {
       turns = nil
     }
+    receipt = (try? c.decodeIfPresent(FleetOwnerRequestReceipt.self, forKey: .receipt)) ?? nil
   }
 
   private static func clean(_ raw: String?) -> String? {
@@ -3404,10 +3499,18 @@ struct FleetOwnerRequest: Codable, Equatable, Identifiable, Sendable {
     switch s {
     case "done", "100_done", "approved_done", "completed", "dismissed":
       return "done"
+    case "closed_without_proof":
+      return "closed_without_proof"
+    case "not_a_request":
+      return "not_a_request"
+    case "stalled", "stalled_idle":
+      return "stalled"
     case "moving_forward", "moving-forward", "running", "working", "in_progress", "in-progress", "waiting_ci", "waiting-ci":
       return "moving_forward"
-    default:
+    case "waiting_on_you", "waiting-on-you", "needs_you", "blocked":
       return "waiting_on_you"
+    default:
+      return "open"
     }
   }
 
@@ -3415,6 +3518,14 @@ struct FleetOwnerRequest: Codable, Equatable, Identifiable, Sendable {
     if normalizedStage == "done" { return true }
     let st = status?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
     return st == "done" || st == "completed" || st == "dismissed"
+  }
+
+  var isClosedWithoutProof: Bool {
+    normalizedStage == "closed_without_proof"
+  }
+
+  var isHiddenNoise: Bool {
+    normalizedStage == "not_a_request"
   }
 
   var shortPrRef: String? {

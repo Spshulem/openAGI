@@ -356,6 +356,14 @@ final class FleetOverlayTests: XCTestCase {
     XCTAssertEqual(blocks[3], .numberedList(["First step", "Second step"]))
     XCTAssertEqual(blocks[4], .codeBlock(language: "swift", code: "print(\"ok\")"))
 
+    let loose = WorkspaceMarkdownParser.parse("1. first\n\n2. second\n\n3. third")
+    XCTAssertEqual(loose, [.numberedList(["first", "second", "third"])])
+    let offsetList = WorkspaceMarkdownParser.parse("3. third\n4. fourth")
+    XCTAssertEqual(offsetList, [.orderedList([
+      WorkspaceMarkdownNumberedItem(number: 3, text: "third"),
+      WorkspaceMarkdownNumberedItem(number: 4, text: "fourth")
+    ])])
+
     XCTAssertEqual(MacModelOption.displayName(for: "gpt-6.2-sol"), "GPT-6.2 Sol")
     XCTAssertEqual(MacModelOption.displayName(for: "custom-model"), "Custom Model")
     XCTAssertEqual(MacModelOption.displayName(for: nil), "Model")

@@ -35,8 +35,76 @@ export const REQUEST_STATUS_VALUES = Object.freeze([
   "reopen",
   "open",
   "waiting_on_you",
-  "moving_forward"
+  "moving_forward",
+  "stalled",
+  "not_a_request"
 ]);
+
+export const SILENT_CLOSE_REASONS = Object.freeze([
+  "auto_reconciled_stale",
+  "auto_thread_settled",
+  "auto_thread_done",
+  "auto_superseded",
+  "auto_verified_stale"
+]);
+const SILENT_CLOSE_REASON_SET = new Set(SILENT_CLOSE_REASONS);
+
+function buildRequestReceipt({
+  createdAt = null,
+  threadKey = null,
+  threadTitle = null,
+  matchedThread = null,
+  matchedActiveWork = null,
+  stage = "moving_forward",
+  status = "moving_forward",
+  statusReason = null,
+  deliveryUncertain = false,
+  acceptanceEvidence = null,
+  nextCheckAt = null
+} = {}) {
+  const threadState = String(matchedThread?.state ?? "").toLowerCase();
+  let lastProof = null;
+  if (acceptanceEvidence?.kind === "pr_merge" && acceptanceEvidence.ref) {
+    lastProof = `PR ${acceptanceEvidence.ref} merged`;
+  } else if (acceptanceEvidence?.kind === "verified_goal") {
+    lastProof = matchedActiveWork?.verifiedOutcome
+      ? clampText(redactSecrets(matchedActiveWork.verifiedOutcome), 180)
+      : "Active Work goal verified";
+  } else if (acceptanceEvidence?.kind === "reported_verification") {
+    lastProof = clampText(redactSecrets(acceptanceEvidence.summary ?? "Verified directly"), 180);
+  }
+  let who = "nobody";
+  let what = null;
+  if (stage === "done" || stage === "closed_without_proof" || stage === "not_a_request") {
+    who = "nobody";
+    what = null;
+  } else if (stage === "waiting_on_you") {
+    who = "owner";
+    what = statusReason ? clampText(redactSecrets(statusReason), 180) : "Waiting on your answer";
+  } else if (deliveryUncertain || status === "retrying") {
+    who = "supervisor";
+    what = statusReason ? clampText(redactSecrets(statusReason), 180) : "Supervisor needs to retry or verify handoff";
+  } else if (stage === "stalled") {
+    who = threadKey ? "agent" : "supervisor";
+    what = statusReason ? clampText(redactSecrets(statusReason), 180) : "Stalled — needs follow-up or close-out";
+  } else if (status === "unblocking") {
+    who = threadKey ? "agent" : "supervisor";
+    what = statusReason ? clampText(redactSecrets(statusReason), 180) : "Unblocking snag";
+  } else if (threadState === "running" || threadState === "waiting-ci") {
+    who = "nobody";
+    what = null;
+  } else {
+    who = threadKey ? "agent" : "supervisor";
+    what = statusReason ? clampText(redactSecrets(statusReason), 180) : null;
+  }
+  return {
+    heardAt: createdAt ?? null,
+    handedTo: threadKey ? (threadTitle || threadKey) : null,
+    lastProof,
+    blocker: { who, what },
+    nextCheckAt: nextCheckAt ?? null
+  };
+}
 
 const NOISE_ONLY_RE = /^(?:yes|no|y|n|ok|okay|k|yep|yup|nope|sure|thanks|thank you|thx|got it|sounds good|continue|keep going|go ahead|try again|try now|retry|retry please|do it|ship it|approve|approved|cancel|stop|nevermind|never mind|get this moving|you can do both[\w\s']{0,30})(?:\s+\d{1,6})?[.!?]*$/i;
 const CONFIRM_VERB_PART = "(?:yes|no|y|n|ok|okay|k|yep|yup|nope|approve|approved|skip|skipped|done|dismiss|dismissed)";
@@ -1680,7 +1748,7 @@ function evaluateLifecycle({
   const reqAgeMs = reqCreatedMs !== null ? Math.max(0, effectiveNowMs - reqCreatedMs) : 0;
   const threadLastMs = toMs(matchedThread?.lastActivityAt ?? matchedThread?.lastAgentAt ?? null);
   const threadIdleMs = threadLastMs !== null ? Math.max(0, effectiveNowMs - threadLastMs) : 0;
-  const unthreadedAndUnbound = !matchedThread && !threadKey && !prIsActive && questionId == null && !effectiveReplyNeedsOwner && !overrideStatus && !requiresArtifactReceipt(affirmativeScope);
+  const unthreadedAndUnbound = !matchedThread && !threadKey && !prIsActive && questionId == null && !effectiveReplyNeedsOwner && !overrideStatus;
   const threadSettledCleanly = Boolean(
     matchedThread
     && (
@@ -1709,6 +1777,11 @@ function evaluateLifecycle({
     status = "dismissed";
     closedBy = "owner_override";
     statusReason = override.note ? clampText(redactSecrets(override.note), 160) : "Dismissed by owner";
+  } else if (overrideStatus === "not_a_request") {
+    stage = "not_a_request";
+    status = "not_a_request";
+    closedBy = "owner_not_a_request";
+    statusReason = override.note ? clampText(redactSecrets(override.note), 160) : "Hidden as not a request";
   } else if (overrideStatus === "moving_forward") {
     stage = "moving_forward";
     status = "moving_forward";
@@ -1749,15 +1822,15 @@ function evaluateLifecycle({
     closedBy = "auto_shipped";
     statusReason = "Supervisor reported direct verification of the requested outcome";
   } else if (threadSettledCleanly) {
-    stage = "done";
-    status = "done";
-    closedBy = "auto_thread_settled";
-    statusReason = "Linked session settled with no open blocker";
+    stage = "stalled";
+    status = "stalled";
+    closedBy = null;
+    statusReason = "Linked session ended with no proof of completion — verify or confirm Done";
   } else if (unthreadedAndUnbound && !preserveOngoingWork && reqAgeMs > STALE_UNTHREADED_CLOSE_MS) {
-    stage = "done";
-    status = "done";
-    closedBy = "auto_reconciled_stale";
-    statusReason = "Auto-reconciled: no linked active session or open decision after 72h";
+    stage = "stalled";
+    status = "stalled";
+    closedBy = null;
+    statusReason = "No active session linked after 72h — stalled, needs follow-up or close-out";
   } else if (deliveryUncertain) {
     stage = "moving_forward";
     status = "unblocking";
@@ -1793,8 +1866,8 @@ function evaluateLifecycle({
     status = "unblocking";
     statusReason = clampText(`Agent snagged — Supervisor unblocking: ${redactSecrets(matchedThread.reason || matchedThread.state)}`, 160);
   } else if (threadIdleTooLong) {
-    stage = "moving_forward";
-    status = "stalled_idle";
+    stage = "stalled";
+    status = "stalled";
     statusReason = "Linked session idle >24h — needs nudge or close-out";
   } else if (REPLY_HANDED_OFF_RE.test(effectiveReplyText)) {
     stage = "moving_forward";
@@ -2340,9 +2413,24 @@ export function buildOwnerRequestsLedger({
         createdAt: entry.createdAt,
         replySummary: lastReply
       }],
-      stage: lifecycle.stage,
-      status: lifecycle.status,
-      closedBy: lifecycle.closedBy,
+      stage: !override && saved?.stage === "closed_without_proof"
+        ? "closed_without_proof"
+        : (!override && (saved?.stage === "not_a_request" || saved?.triage?.isRequest === false)
+          ? "not_a_request"
+          : lifecycle.stage),
+      status: !override && saved?.stage === "closed_without_proof"
+        ? "closed_without_proof"
+        : (!override && (saved?.stage === "not_a_request" || saved?.triage?.isRequest === false)
+          ? "not_a_request"
+          : lifecycle.status),
+      closedBy: !override && saved?.stage === "closed_without_proof"
+        ? (saved.closedBy ?? null)
+        : (!override && (saved?.stage === "not_a_request" || saved?.triage?.isRequest === false)
+          ? (saved.closedBy ?? "triage_not_a_request")
+          : lifecycle.closedBy),
+      ...(saved?.closedWithoutProofFrom ? { closedWithoutProofFrom: saved.closedWithoutProofFrom } : {}),
+      ...(saved?.migratedAt ? { migratedAt: saved.migratedAt } : {}),
+      ...(saved?.triage ? { triage: saved.triage } : {}),
       acceptanceEvidence: lifecycle.acceptanceEvidence,
       statusReason: lifecycle.statusReason,
       lastReply,
@@ -2391,7 +2479,7 @@ export function buildOwnerRequestsLedger({
     // A hold is a display disposition, not an outcome. The owner can lift
     // it long after the original turn leaves the conversation window.
     const checkControl = Boolean(cap.ownerDirective && ownerDirective);
-    if (!checkControl && !legacyUnproven && !changedAcceptance && cap.stage === "done" && (toMs(cap.updatedAt) ?? 0) < cutoffMs && (!override || ["done", "dismissed"].includes(override.status))) continue;
+    if (!checkControl && !legacyUnproven && !changedAcceptance && (cap.stage === "done" || cap.stage === "closed_without_proof") && (toMs(cap.updatedAt) ?? 0) < cutoffMs && (!override || ["done", "dismissed"].includes(override.status))) continue;
     for (const child of ids) recoveredChildIds.add(child);
     const scopeTurns = cap.scopeTurns?.length ? cap.scopeTurns : [{ id: cap.id, text: cap.text ?? cap.summary ?? "", at: cap.createdAt }];
     const entry = { text: scopeTurns.at(-1)?.text ?? "", createdAt: cap.scopeUpdatedAt ?? cap.createdAt, replyText: cap.lastReply ?? "", ownerConfirmedAfter: cap.ownerConfirmedAfter === true, isSplit: cap.isSplit === true, conversationKey: cap.conversationKey ?? "devices:supervisor:main" };
@@ -2406,8 +2494,31 @@ export function buildOwnerRequestsLedger({
     const questionId = openQuestions.find(q => q.id === cap.questionId
       || (matchedActiveWork?.id && q.kind === "work-blocker" && q.meta?.workId === matchedActiveWork.id)
       || (sourceThreadKey && q.threadKey === sourceThreadKey))?.id ?? null;
-    const refresh = checkControl || override || cap.stage !== "done" || legacyUnproven || changedAcceptance;
-    const lifecycle = refresh ? evaluateLifecycle({
+    const preservedClosedWithoutProof = cap.stage === "closed_without_proof" && !override;
+    const preservedNotARequest = (cap.stage === "not_a_request" || cap.triage?.isRequest === false) && !override;
+    const refresh = !preservedClosedWithoutProof && !preservedNotARequest
+      && (checkControl || override || cap.stage !== "done" || legacyUnproven || changedAcceptance);
+    const lifecycle = preservedClosedWithoutProof
+      ? {
+          stage: "closed_without_proof",
+          status: "closed_without_proof",
+          closedBy: cap.closedBy ?? null,
+          statusReason: cap.statusReason ?? "Previously closed without proof — review under Done if still needed",
+          readyToVerify: false,
+          deliveryUncertain: false,
+          acceptanceEvidence: null
+        }
+      : preservedNotARequest
+        ? {
+            stage: "not_a_request",
+            status: "not_a_request",
+            closedBy: cap.closedBy ?? "triage_not_a_request",
+            statusReason: cap.statusReason ?? "Hidden as not a request",
+            readyToVerify: false,
+            deliveryUncertain: false,
+            acceptanceEvidence: null
+          }
+        : refresh ? evaluateLifecycle({
       entry, prRef: cap.prRef, prIsActive: isPrActiveInFleet(cap.prRef), matchedThread,
       threadKey: sourceThreadKey ?? cap.threadKey ?? null,
       matchedActiveWork, questionId,
@@ -2633,19 +2744,46 @@ export function buildOwnerRequestsLedger({
         });
       }
     }
-    const checkSource = !multiple && item.recoveredFromSource && !item.handoffConfirmed && !item.closedBy;
-    const suggestedActions = control ? [] : buildSuggestedActions({
-      stage: item.stage,
-      status: item.status,
-      questionId: item.questionId,
-      handoffConfirmed: item.handoffConfirmed,
-      summary: item.summary,
-      project: item.project,
-      prRef: item.prRef,
+    const checkSource = !multiple && item.recoveredFromSource && !item.handoffConfirmed && !item.closedBy
+      && item.stage !== "closed_without_proof" && item.stage !== "not_a_request";
+    const finalStage = closed ? "done" : item.stage;
+    const finalStatus = closed ? (control.kind === "hold" ? "dismissed" : "done") : item.status;
+    const finalClosedBy = closed ? `owner_${control.kind}` : (item.closedBy ?? null);
+    const finalStatusReason = control ? directiveReason(control.kind) : checkSource
+      ? "Request recorded. Verify existing work before any retry." : item.statusReason;
+    const finalAcceptanceEvidence = closed ? null : item.acceptanceEvidence ?? null;
+    const activeWorkMatch = item.stage !== "done" && item.stage !== "closed_without_proof" && item.stage !== "not_a_request"
+      && !control && item._matchedActiveWork
+      && exactScopeMatches(item.scopeTurns?.at(-1)?.text, item._matchedActiveWork)
+      ? item._matchedActiveWork : null;
+    const receipt = buildRequestReceipt({
+      createdAt: item.createdAt,
       threadKey: item.threadKey,
-      deliveryUncertain: Boolean(checkSource || item.deliveryUncertain),
-      dispatchKnown: Boolean(item._sourceThreadKey)
+      threadTitle: item.threadTitle,
+      matchedThread: item._matchedThread,
+      matchedActiveWork: item._matchedActiveWork,
+      stage: finalStage,
+      status: finalStatus,
+      statusReason: finalStatusReason,
+      deliveryUncertain: closed ? false : item.deliveryUncertain,
+      acceptanceEvidence: finalAcceptanceEvidence,
+      nextCheckAt: activeWorkMatch?.nextCheckAt ?? item.nextCheckAt ?? null
     });
+    const triageMeta = item.triage && typeof item.triage === "object" ? item.triage : null;
+    const suggestedActions = control ? [] : (finalStage === "not_a_request" || finalStage === "closed_without_proof"
+      ? []
+      : buildSuggestedActions({
+          stage: item.stage,
+          status: item.status,
+          questionId: item.questionId,
+          handoffConfirmed: item.handoffConfirmed,
+          summary: item.summary,
+          project: item.project,
+          prRef: item.prRef,
+          threadKey: item.threadKey,
+          deliveryUncertain: Boolean(checkSource || item.deliveryUncertain),
+          dispatchKnown: Boolean(item._sourceThreadKey)
+        }));
     const out = {
       id: item.id,
       ...(checkSource ? { recoveredFromSource: true } : {}),
@@ -2678,17 +2816,24 @@ export function buildOwnerRequestsLedger({
       turnCount: item.turnCount,
       mergedIds: item.mergedIds,
       turns: item.turns,
-      stage: closed ? "done" : item.stage,
-      status: closed ? (control.kind === "hold" ? "dismissed" : "done") : item.status,
-      closedBy: closed ? `owner_${control.kind}` : (item.closedBy ?? null),
-      statusReason: control ? directiveReason(control.kind) : checkSource
-        ? "Request recorded. Verify existing work before any retry." : item.statusReason,
+      stage: finalStage,
+      status: finalStatus,
+      closedBy: finalClosedBy,
+      ...(item.closedWithoutProofFrom ? { closedWithoutProofFrom: item.closedWithoutProofFrom } : {}),
+      ...(item.migratedAt ? { migratedAt: item.migratedAt } : {}),
+      statusReason: finalStatusReason,
       ...(control ? { ownerDirective: control.kind } : {}),
-      acceptanceEvidence: closed ? null : item.acceptanceEvidence ?? null,
-      ...(item.stage !== "done" && !control && item._matchedActiveWork
-        && exactScopeMatches(item.scopeTurns?.at(-1)?.text, item._matchedActiveWork)
-        ? { nextCheckAt: item._matchedActiveWork.nextCheckAt ?? null,
-            acceptanceCriteria: clampText(redactSecrets(item._matchedActiveWork.acceptanceCriteria ?? ""), 500) }
+      acceptanceEvidence: finalAcceptanceEvidence,
+      receipt,
+      ...(triageMeta ? {
+        triage: triageMeta,
+        ...(triageMeta.outcome ? { outcome: triageMeta.outcome } : {}),
+        ...(triageMeta.doneWhen ? { doneWhen: triageMeta.doneWhen } : {}),
+        ...(typeof triageMeta.recurring === "boolean" ? { recurring: triageMeta.recurring } : {})
+      } : {}),
+      ...(activeWorkMatch
+        ? { nextCheckAt: activeWorkMatch.nextCheckAt ?? null,
+            acceptanceCriteria: clampText(redactSecrets(activeWorkMatch.acceptanceCriteria ?? ""), 500) }
         : {}),
       suggestedActions,
       lastReply: item.lastReply,
@@ -2700,32 +2845,37 @@ export function buildOwnerRequestsLedger({
   // Sort newest-first
   derived.sort((a, b) => (toMs(b.updatedAt) ?? toMs(b.createdAt) ?? 0) - (toMs(a.updatedAt) ?? toMs(a.createdAt) ?? 0));
 
-  // When caller explicitly requests a time-window view (e.g. Today / 7 Days),
-  // filter `counts`, `byProject`, and `items` to that window while keeping
-  // unresolved items in `derived` / `captured` so rotation never loses work.
+  // Hide `not_a_request` from default views (still recoverable via statusFilter="not_a_request").
+  // Time window filters Done / Closed-without-proof rows ONLY — open and stalled
+  // asks stay visible regardless of age (4, 10, 30+ days).
+  const visibleDerived = derived.filter((r) => r.stage !== "not_a_request");
   const windowScopedDerived = filterByWindow
-    ? derived.filter((r) => {
+    ? visibleDerived.filter((r) => {
+        if (r.stage !== "done" && r.stage !== "closed_without_proof") return true;
         const ts = toMs(r.updatedAt) ?? toMs(r.createdAt) ?? null;
         if (ts === null) return true;
         if (ts >= cutoffMs) return true;
         if (r.ownerOverride && ["reopen", "open", "waiting_on_you"].includes(String(r.ownerOverride.status ?? "").toLowerCase())) return true;
-        if (r.stage === "waiting_on_you" && r.questionId) return true;
         return false;
       })
-    : derived;
+    : visibleDerived;
 
   const waitingOnYouCount = windowScopedDerived.filter((r) => r.stage === "waiting_on_you").length;
   const movingForwardCount = windowScopedDerived.filter((r) => r.stage === "moving_forward").length;
+  const stalledCount = windowScopedDerived.filter((r) => r.stage === "stalled").length;
+  const closedWithoutProofCount = windowScopedDerived.filter((r) => r.stage === "closed_without_proof").length;
   const autoClosedCount = windowScopedDerived.filter((r) => r.stage === "done" && typeof r.closedBy === "string" && r.closedBy.startsWith("auto_")).length;
   const turnsConsolidated = Math.max(0, ordered.length - living.length);
   const counts = {
     total: windowScopedDerived.length,
-    open: waitingOnYouCount + movingForwardCount,
+    open: waitingOnYouCount + movingForwardCount + stalledCount,
     waitingOnYou: waitingOnYouCount,
     movingForward: movingForwardCount,
+    stalled: stalledCount,
     done: windowScopedDerived.filter((r) => r.stage === "done" && r.status !== "dismissed").length,
+    closedWithoutProof: closedWithoutProofCount,
     dismissed: windowScopedDerived.filter((r) => r.status === "dismissed").length,
-    blocked: windowScopedDerived.filter((r) => r.status === "blocked" || r.status === "retrying" || r.status === "unblocking").length,
+    blocked: windowScopedDerived.filter((r) => r.status === "blocked" || r.status === "retrying" || r.status === "unblocking" || r.stage === "stalled").length,
     retrying: windowScopedDerived.filter((r) => r.status === "retrying").length,
     unblocking: windowScopedDerived.filter((r) => r.status === "unblocking").length,
     readyToVerify: windowScopedDerived.filter((r) => r.readyToVerify).length,
@@ -2748,6 +2898,7 @@ export function buildOwnerRequestsLedger({
         open: 0,
         waitingOnYou: 0,
         movingForward: 0,
+        stalled: 0,
         done: 0,
         _themeCounts: new Map(),
         latestUpdatedAt: null
@@ -2759,6 +2910,9 @@ export function buildOwnerRequestsLedger({
       bucket.open += 1;
     } else if (r.stage === "moving_forward") {
       bucket.movingForward += 1;
+      bucket.open += 1;
+    } else if (r.stage === "stalled") {
+      bucket.stalled += 1;
       bucket.open += 1;
     } else if (r.stage === "done") {
       bucket.done += 1;
@@ -2796,11 +2950,22 @@ export function buildOwnerRequestsLedger({
 
   if (typeof recordCaptured === "function") recordCaptured(derived);
 
-  let filtered = windowScopedDerived;
-  if (normStatus && normStatus !== "all") {
+  let filtered = normStatus === "not_a_request"
+    ? derived.filter((r) => r.stage === "not_a_request")
+    : windowScopedDerived;
+  if (normStatus && normStatus !== "all" && normStatus !== "not_a_request") {
     filtered = filtered.filter((r) => {
-      if (normStatus === "open" || normStatus === "active") return r.stage !== "done";
-      if (normStatus === "blocked") return r.status === "blocked" || r.status === "retrying" || r.status === "unblocking";
+      if (normStatus === "open" || normStatus === "active") {
+        return r.stage !== "done" && r.stage !== "closed_without_proof" && r.stage !== "not_a_request";
+      }
+      if (normStatus === "done") {
+        return r.stage === "done" || r.stage === "closed_without_proof";
+      }
+      if (normStatus === "stalled") return r.stage === "stalled";
+      if (normStatus === "closed_without_proof") return r.stage === "closed_without_proof";
+      if (normStatus === "blocked") {
+        return r.status === "blocked" || r.status === "retrying" || r.status === "unblocking" || r.stage === "stalled";
+      }
       return r.stage === normStatus || r.status === normStatus;
     });
   }
@@ -2833,7 +2998,7 @@ export class RequestsLedgerStore {
     } else {
       this.filePath = null;
     }
-    this._memory = { version: 1, overrides: {}, captured: {} };
+    this._memory = { version: 1, overrides: {}, captured: {}, migrations: {} };
     this._diskCache = null;
   }
 
@@ -2870,7 +3035,8 @@ export class RequestsLedgerStore {
       version: 1,
       retired: Array.isArray(raw.retired) ? raw.retired : [],
       overrides: raw.overrides && typeof raw.overrides === "object" && !Array.isArray(raw.overrides) ? raw.overrides : {},
-      captured: raw.captured && typeof raw.captured === "object" && !Array.isArray(raw.captured) ? raw.captured : {}
+      captured: raw.captured && typeof raw.captured === "object" && !Array.isArray(raw.captured) ? raw.captured : {},
+      migrations: raw.migrations && typeof raw.migrations === "object" && !Array.isArray(raw.migrations) ? raw.migrations : {}
     };
     this._diskCache = {
       mtimeMs: stat.mtimeMs,
@@ -2886,13 +3052,14 @@ export class RequestsLedgerStore {
     if (!this.filePath) return this._memory;
     const base = this._readFromDisk();
     if (!base) {
-      return { version: 1, overrides: {}, captured: {} };
+      return { version: 1, overrides: {}, captured: {}, migrations: {} };
     }
     return {
       version: 1,
       retired: Array.isArray(base.retired) ? [...base.retired] : [],
       overrides: base.overrides ? { ...base.overrides } : {},
-      captured: base.captured ? { ...base.captured } : {}
+      captured: base.captured ? { ...base.captured } : {},
+      migrations: base.migrations ? { ...base.migrations } : {}
     };
   }
 
@@ -3061,7 +3228,79 @@ export class RequestsLedgerStore {
     return out;
   }
 
+  // One-time idempotent migration: move legacy silent Done closures
+  // (auto_reconciled_stale, auto_thread_settled, etc.) into
+  // `closed_without_proof` under Done — never into Inbox or Open, and never
+  // touching rows explicitly closed/dismissed by the owner.
+  migrateSilentCloses({ now = Date.now() } = {}) {
+    const doc = this._read();
+    if (doc.migrations?.silentClosesToClosedWithoutProof === 1) {
+      return { migrated: 0, alreadyRan: true, backupPath: null };
+    }
+    const targets = [];
+    for (const [key, row] of Object.entries(doc.captured ?? {})) {
+      if (!row || typeof row !== "object") continue;
+      if (row.stage !== "done" || !SILENT_CLOSE_REASON_SET.has(row.closedBy)) continue;
+      const ids = Array.isArray(row.mergedIds) && row.mergedIds.length ? row.mergedIds : [row.id ?? key];
+      const ownerOverride = resolveBestOverride(ids, doc.overrides ?? {});
+      if (ownerOverride && ["done", "dismissed"].includes(ownerOverride.status)) continue;
+      targets.push(key);
+    }
+    let backupPath = null;
+    if (this.filePath && targets.length > 0 && fs.existsSync(this.filePath)) {
+      const candidate = `${this.filePath}.pre-honest-migration.bak.json`;
+      if (!fs.existsSync(candidate)) {
+        fs.copyFileSync(this.filePath, candidate);
+      }
+      backupPath = candidate;
+    }
+    const migratedAt = new Date(typeof now === "number" ? now : Date.now()).toISOString();
+    for (const key of targets) {
+      const row = doc.captured[key];
+      doc.captured[key] = {
+        ...row,
+        stage: "closed_without_proof",
+        status: "closed_without_proof",
+        closedWithoutProofFrom: row.closedBy,
+        statusReason: "Previously closed without proof — review under Done if still needed",
+        migratedAt
+      };
+    }
+    doc.migrations = { ...(doc.migrations ?? {}), silentClosesToClosedWithoutProof: 1 };
+    this._write(doc);
+    return { migrated: targets.length, alreadyRan: false, backupPath };
+  }
+
+  recordTriage(id, verdict, { now = Date.now() } = {}) {
+    const cleanId = String(id ?? "").trim();
+    if (!cleanId || !verdict || typeof verdict !== "object") return null;
+    const doc = this._read();
+    const prev = doc.captured?.[cleanId];
+    if (!prev || typeof prev !== "object") return null;
+    const at = new Date(typeof now === "number" ? now : Date.now()).toISOString();
+    const triage = {
+      isRequest: verdict.isRequest === true,
+      outcome: typeof verdict.outcome === "string" ? verdict.outcome : null,
+      doneWhen: typeof verdict.doneWhen === "string" ? verdict.doneWhen : null,
+      recurring: verdict.recurring === true,
+      sameAs: typeof verdict.sameAs === "string" ? verdict.sameAs : null,
+      at
+    };
+    const next = { ...prev, triage };
+    if (triage.isRequest === false && !doc.overrides?.[cleanId]) {
+      next.stage = "not_a_request";
+      next.status = "not_a_request";
+      next.closedBy = "triage_not_a_request";
+      next.statusReason = "Hidden as not a request";
+      next.updatedAt = at;
+    }
+    doc.captured[cleanId] = next;
+    this._write(doc);
+    return next;
+  }
+
   reconcile(options = {}) {
+    this.migrateSilentCloses({ now: options.now ?? Date.now() });
     const { overrides, captured } = this._read();
     return buildOwnerRequestsLedger({
       ...options, overrides, captured, recordCaptured: items => this.recordCaptured(items)
