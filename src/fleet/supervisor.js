@@ -15477,10 +15477,10 @@ Command preview: ${card.command ?? "(not supplied)"}`,
       : normalizedOp === "primary"
         ? card?.primaryAction
         : (card?.extraActions ?? []).find((a) => a.op === normalizedOp && (value == null || a.value === value)) ?? null;
-    const effectiveOp = normalizedOp === "primary" || normalizedOp === "secondary"
+    let effectiveOp = normalizedOp === "primary" || normalizedOp === "secondary"
       ? (resolvedAction?.op ?? "answer")
       : normalizedOp;
-    const effectiveValue = value ?? resolvedAction?.value ?? null;
+    let effectiveValue = value ?? resolvedAction?.value ?? null;
 
     // Admin Merge is never a card action: no agent tool, batch, or relayed
     // answer reaches it. Only the owner's own admin-merge route does.
@@ -15502,7 +15502,34 @@ Command preview: ${card.command ?? "(not supplied)"}`,
       if (effectiveOp === "answer_items") {
         return this.answerQuestionItems(question, card, { items, skip, deadlineAt, actor: cardAnswerActor });
       }
-    } else if (effectiveOp === "answer_items" || effectiveOp === "review_items") {
+    } else if (effectiveOp === "answer_items") {
+      // Single-question agent-cards (e.g. Paseo 1-question prompts) carry
+      // meta.itemId / meta.items(1), so mobile clients may submit via
+      // answer_items with a single answered item (or a skip). Route that
+      // cleanly to the single-question answer/reply/defer path instead of
+      // rejecting with "This card has a single question."
+      const answeredItems = (Array.isArray(items) ? items : [])
+        .map((entry) => ({
+          itemId: entry?.itemId ?? entry?.id ?? null,
+          answer: typeof entry?.answer === "string"
+            ? entry.answer.trim()
+            : (typeof entry?.value === "string" ? entry.value.trim() : "")
+        }))
+        .filter((entry) => entry.answer);
+      const skippedIds = Array.isArray(skip) ? skip.filter((sid) => typeof sid === "string" && sid.trim()) : [];
+      if (answeredItems.length === 1 && skippedIds.length === 0) {
+        const singleAnswer = answeredItems[0].answer;
+        const lowerSingle = singleAnswer.toLowerCase();
+        const matchesOption = (question.options ?? []).some((opt) => String(opt ?? "").trim().toLowerCase() === lowerSingle);
+        effectiveOp = (matchesOption || lowerSingle === "dismiss") ? "answer" : "reply";
+        effectiveValue = singleAnswer;
+      } else if (answeredItems.length === 0 && skippedIds.length > 0) {
+        effectiveOp = "defer";
+        effectiveValue = "later";
+      } else {
+        return { ok: false, kind: effectiveOp, status: "blocked", detail: "This card has a single question." };
+      }
+    } else if (effectiveOp === "review_items") {
       return { ok: false, kind: effectiveOp, status: "blocked", detail: "This card has a single question." };
     }
 
