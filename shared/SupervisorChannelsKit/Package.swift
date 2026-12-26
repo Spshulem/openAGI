@@ -6,7 +6,8 @@ let package = Package(
     platforms: [
         .macOS(.v13),
         .iOS(.v17),
-        .watchOS(.v10)
+        .watchOS(.v10),
+        .visionOS(.v1)
     ],
     products: [
         .library(

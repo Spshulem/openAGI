@@ -1,0 +1,80 @@
+name: OpenAGIVision
+options:
+  bundleIdPrefix: sh.openagi
+  deploymentTarget:
+    visionOS: "2.0"
+  createIntermediateGroups: true
+settings:
+  base:
+    SWIFT_VERSION: "6.0"
+    MARKETING_VERSION: "0.1.0"
+    CURRENT_PROJECT_VERSION: "1"
+    DEVELOPMENT_TEAM: ""
+    # Ad-hoc signing, as in mobile/ios: the Keychain needs a signed process.
+    CODE_SIGNING_ALLOWED: "YES"
+    CODE_SIGN_IDENTITY: "-"
+    CODE_SIGNING_REQUIRED: "YES"
+    # Same id as the iPhone app, so both can share one App Store record.
+    OPENAGI_BUNDLE_ID: com.spencershulem.openagi
+packages:
+  SupervisorChannelsKit:
+    path: ../../shared/SupervisorChannelsKit
+targets:
+  OpenAGIVision:
+    type: application
+    platform: visionOS
+    sources:
+      - path: Sources
+      # The iPhone app's client code, compiled in place (never copied).
+      - path: ../ios/Sources/Protocol
+        excludes: [SupervisorActivityAttributes.swift]
+      - path: ../ios/Sources/Store
+        excludes: [WidgetState.swift]
+      - path: ../ios/Sources/Transport
+      - path: ../ios/Sources/PrivacyInfo.xcprivacy
+        buildPhase: resources
+      - path: ../ios/Sources/App/ChatDictation.swift
+      - path: ../ios/Sources/App/DecisionContract.swift
+      - path: ../ios/Sources/App/EventStreamController.swift
+      - path: ../ios/Sources/App/MobileSearchRanking.swift
+      - path: ../ios/Sources/UI/RelativeTime.swift
+      - path: ../ios/Sources/App/ServerDiscovery.swift
+      - path: ../ios/Sources/App/TailscaleServerAddress.swift
+      - path: ../ios/Sources/App/SupervisorFormat.swift
+      - path: ../ios/Sources/App/SupervisorWatchCards.swift
+    info:
+      path: Sources/Info.plist
+      properties:
+        CFBundleDisplayName: OpenAGI
+        CFBundleShortVersionString: $(MARKETING_VERSION)
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
+        ITSAppUsesNonExemptEncryption: false
+        UIApplicationSceneManifest:
+          UIApplicationSupportsMultipleScenes: true
+          UISceneConfigurations: {}
+        CFBundleURLTypes:
+          - CFBundleURLName: sh.openagi.pair
+            CFBundleURLSchemes: [openagi]
+        NSAppTransportSecurity:
+          NSAllowsLocalNetworking: true
+          NSExceptionDomains:
+            ts.net:
+              NSIncludesSubdomains: true
+              NSExceptionAllowsInsecureHTTPLoads: true
+        NSLocalNetworkUsageDescription: OpenAGI finds and connects to your OpenAGI servers on your local network.
+        NSMicrophoneUsageDescription: OpenAGI uses your microphone when you choose Talk, to turn what you say into a message.
+        NSSpeechRecognitionUsageDescription: OpenAGI turns your speech into text on this Apple Vision Pro. Audio is not sent to your agent or a cloud transcription service.
+        NSBonjourServices: ["_openagi._tcp"]
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: $(OPENAGI_BUNDLE_ID)
+        PRODUCT_NAME: OpenAGI
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        TARGETED_DEVICE_FAMILY: "7"
+    dependencies:
+      - package: SupervisorChannelsKit
+schemes:
+  OpenAGIVision:
+    build:
+      targets:
+        OpenAGIVision: all

@@ -1,0 +1,304 @@
+import Foundation
+import SupervisorChannelsKit
+
+/// One option the owner can pick, merged from the card's actions (what is
+/// sent) and the contract's options (label, consequence, flags).
+struct DecisionChoice: Equatable, Identifiable {
+    let action: SupervisorCardAction
+    let label: String
+    let consequence: String?
+    let recommended: Bool
+    let adminBypass: Bool
+
+    var id: String { "\(action.op):\(DecisionContract.identity(action.value ?? label))" }
+
+    /// What VoiceOver reads after the label, and what UI tests assert on.
+    var accessibilityValue: String {
+        [recommended ? "Recommended" : nil, adminBypass ? DecisionContract.bypassCaption : nil]
+            .compactMap { $0 }
+            .joined(separator: ", ")
+    }
+}
+
+enum DecisionContract {
+    static let notStated = "Not stated"
+    static let bypassCaption = "Admin bypass — skips required review"
+
+    /// Lowercased, trimmed, without the hub's "(admin bypass)" suffix: how
+    /// two spellings of one option are recognised as the same option.
+    static func normalized(_ text: String?) -> String {
+        cleanLabel(text ?? "").lowercased()
+    }
+
+    /// Exact identity of an answer: trimmed, without the "(admin bypass)"
+    /// suffix, case kept ("delete Feature" and "delete feature" differ).
+    static func identity(_ text: String?) -> String {
+        cleanLabel(text ?? "").replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression)
+    }
+
+    static func cleanLabel(_ label: String) -> String {
+        label
+            .replacingOccurrences(of: #"\s*\(admin bypass\)\s*$"#, with: "", options: [.regularExpression, .caseInsensitive])
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    /// Operations that do more than record an answer (guarded merges, CI
+    /// fixes, preferences) or that the app handles locally. A card carrying
+    /// one keeps the hub's own buttons and their handlers; the contract
+    /// still shows its four sections above them.
+    static let executableOps: Set<String> = ["merge", "merge_and_deploy", "fix_ci", "preference", "set_preference", "watch_ci"]
+    static let localOptions: Set<String> = ["answer question", "review plan"]
+    /// Operations of an ask with several questions: opening the walkthrough
+    /// and sending item answers. Never a decision button of their own.
+    static let walkthroughOps: Set<String> = ["review_items", "answer_items"]
+    static let specializedKinds: Set<String> = ["ready", "merge_ready", "pr_ready", "ci_failed", "preference", "suggestion", "completed"]
+
+    /// Whether the contract's option buttons replace the card's buttons:
+    /// only for plain answer decisions. Specialized cards (PR ready, CI
+    /// failing, suggestions with "Answer question" / "Review plan",
+    /// completions) keep the hub's executable actions untouched.
+    static func ownsActions(_ card: SupervisorCard) -> Bool {
+        guard card.decisionView != nil else { return false }
+        // Several questions in one ask are answered one by one in the
+        // walkthrough (QuestionItemsView), never through option buttons.
+        if card.questionItems.count >= 2 { return false }
+        if [card.primaryAction, card.secondaryAction].compactMap({ $0 }).contains(where: { walkthroughOps.contains($0.op.lowercased()) }) { return false }
+        if specializedKinds.contains((card.kind ?? "").lowercased()) { return false }
+        let actions = [card.primaryAction, card.secondaryAction].compactMap { $0 } + card.extraActions
+        if card.primaryAction?.op.lowercased() == "open_chat" { return false }
+        for action in actions {
+            if executableOps.contains(action.op.lowercased()) { return false }
+            if localOptions.contains(normalized(action.label)) || localOptions.contains(normalized(action.value)) { return false }
+        }
+        if card.options.contains(where: { localOptions.contains(normalized($0)) }) { return false }
+        return true
+    }
+
+    /// The hub's own actions as choice buttons, unchanged (operation, value,
+    /// handler), for specialized cards on the decision screen.
+    /// `recommendation`: the decision's recommended option, matched exactly
+    /// (by value or label, never by similar wording), so the hub's
+    /// recommendation is marked here too.
+    static func passthrough(_ actions: [SupervisorCardAction],
+                            recommendation: SupervisorDecisionView.Recommendation? = nil) -> [DecisionChoice] {
+        var seen = Set<String>()
+        let recommendedKeys: Set<String> = {
+            guard let recommendation, !recommendation.unknown else { return [] }
+            return Set([recommendation.option, recommendation.label].compactMap { $0 }.map(identity).filter { !$0.isEmpty })
+        }()
+        let choices: [DecisionChoice] = actions.compactMap { action in
+            let key = "\(action.op.lowercased()):\(identity(action.value ?? action.label))"
+            guard !action.label.isEmpty, !walkthroughOps.contains(action.op.lowercased()),
+                  seen.insert(key).inserted else { return nil }
+            let named = !recommendedKeys.isEmpty
+                && (recommendedKeys.contains(identity(action.label)) || recommendedKeys.contains(identity(action.value)))
+            return DecisionChoice(action: action, label: cleanLabel(action.label), consequence: nil,
+                                  recommended: action.recommended || named, adminBypass: action.adminBypass)
+        }
+        // The recommended option leads, as on every other decision.
+        return choices.filter(\.recommended) + choices.filter { !$0.recommended }
+    }
+
+    /// The decision's options in the order they are offered: the hub's
+    /// recommended option first, every option once. Empty without a
+    /// decisionView, or for a specialized card (the caller keeps its
+    /// previous buttons).
+    static func choices(for card: SupervisorCard) -> [DecisionChoice] {
+        guard let view = card.decisionView, ownsActions(card) else { return [] }
+        let options = view.decision.options
+        let recommendedKey = view.recommendation.unknown ? "" : identity(view.recommendation.option ?? view.recommendation.label)
+        func matches(_ option: SupervisorDecisionView.Option, _ action: SupervisorCardAction) -> Bool {
+            let keys = [identity(option.value), identity(option.label)]
+            return keys.contains(identity(action.value)) || keys.contains(identity(action.label))
+        }
+        func isRecommendedKey(_ keys: [String]) -> Bool {
+            !recommendedKey.isEmpty && keys.contains(recommendedKey)
+        }
+
+        var out: [DecisionChoice] = []
+        var seen = Set<String>()
+        let actions = ([card.primaryAction, card.secondaryAction].compactMap { $0 } + card.extraActions).filter { action in
+            let op = action.op.lowercased()
+            let value = normalized(action.value)  // case-insensitive only for the fixed words below
+            return !action.label.isEmpty
+                && !["defer", "dismiss", "open_chat", "reply"].contains(op)
+                && !walkthroughOps.contains(op)
+                && !["dismiss", "later", "open thread"].contains(value)
+        }
+        for action in actions {
+            let option = options.first { matches($0, action) }
+            let label = option?.label ?? cleanLabel(action.label)
+            // An operation other than a plain answer is its own choice even
+            // when it shares a target (Merge PR / Merge & Deploy on one PR).
+            let op = action.op.lowercased()
+            let scope = op == "answer" ? "" : "\(op):"
+            let keys = [identity(label), identity(action.value), identity(option?.value)]
+                .filter { !$0.isEmpty }
+                .map { scope + $0 }
+            guard !keys.isEmpty, keys.allSatisfy({ !seen.contains($0) }) else { continue }
+            seen.formUnion(keys)
+            let recommended = action.recommended || option?.recommended == true || isRecommendedKey(keys)
+            let bypass = action.adminBypass || option?.adminBypass == true
+            let reqInput = action.requiresInput ?? option?.requiresInput
+            let prompt = action.inputPrompt ?? option?.inputPrompt
+            let placeholder = action.inputPlaceholder ?? option?.inputPlaceholder
+            out.append(DecisionChoice(
+                action: SupervisorCardAction(op: action.op, label: label, value: action.value ?? option?.value,
+                                             destructive: action.destructive, recommended: recommended, adminBypass: bypass,
+                                             requiresInput: reqInput, inputPrompt: prompt, inputPlaceholder: placeholder),
+                label: label,
+                consequence: clean(option?.consequence),
+                recommended: recommended,
+                adminBypass: bypass
+            ))
+        }
+        // Options the hub did not turn into a button are still answers.
+        for option in options {
+            let keys = [identity(option.label), identity(option.value)].filter { !$0.isEmpty }
+            guard !keys.isEmpty, keys.allSatisfy({ !seen.contains($0) }) else { continue }
+            seen.formUnion(keys)
+            let recommended = option.recommended || isRecommendedKey(keys)
+            out.append(DecisionChoice(
+                action: SupervisorCardAction(op: "answer", label: option.label, value: option.value,
+                                             recommended: recommended, adminBypass: option.adminBypass,
+                                             requiresInput: option.requiresInput, inputPrompt: option.inputPrompt,
+                                             inputPlaceholder: option.inputPlaceholder),
+                label: option.label,
+                consequence: clean(option.consequence),
+                recommended: recommended,
+                adminBypass: option.adminBypass
+            ))
+        }
+        // Merge options come only from the card's live inspection.
+        // Stable: the recommended option leads, the rest keep the hub's order.
+        out.removeAll { card.replacesMerge($0.action) }
+        return out.filter(\.recommended) + out.filter { !$0.recommended }
+    }
+
+    /// Choices for display inside `DecisionContractView` (Goal / Status /
+    /// Decision / Recommendation). Uses `choices(for:)` when the contract owns
+    /// the card's buttons, and falls back to the card's own real options on
+    /// specialized cards (e.g. a `ci_failed` card that still asks an owner
+    /// question with concrete options) so the UI never prints "No options were
+    /// offered" right above the option buttons.
+    static func displayChoices(for card: SupervisorCard) -> [DecisionChoice] {
+        let owned = choices(for: card)
+        if !owned.isEmpty { return owned }
+        guard let view = card.decisionView else { return [] }
+        let ignored: Set<String> = ["dismiss", "later", "open thread", "got it", "view chat"]
+        var out: [DecisionChoice] = []
+        var seen = Set<String>()
+        let recommendedKey = view.recommendation.unknown ? "" : identity(view.recommendation.option ?? view.recommendation.label)
+        for option in view.decision.options {
+            let norm = normalized(option.value)
+            let normLabel = normalized(option.label)
+            guard !ignored.contains(norm), !ignored.contains(normLabel) else { continue }
+            let key = identity(option.value.isEmpty ? option.label : option.value)
+            guard !key.isEmpty, seen.insert(key).inserted else { continue }
+            let recommended = option.recommended || (!recommendedKey.isEmpty && (recommendedKey == key || recommendedKey == identity(option.label)))
+            out.append(DecisionChoice(
+                action: SupervisorCardAction(op: "answer", label: option.label, value: option.value,
+                                             recommended: recommended, adminBypass: option.adminBypass,
+                                             requiresInput: option.requiresInput, inputPrompt: option.inputPrompt,
+                                             inputPlaceholder: option.inputPlaceholder),
+                label: option.label,
+                consequence: clean(option.consequence),
+                recommended: recommended,
+                adminBypass: option.adminBypass
+            ))
+        }
+        for raw in card.options {
+            let trimmed = cleanLabel(raw)
+            let norm = normalized(trimmed)
+            guard !trimmed.isEmpty, !ignored.contains(norm) else { continue }
+            let key = identity(trimmed)
+            guard !key.isEmpty, seen.insert(key).inserted else { continue }
+            let recommended = !recommendedKey.isEmpty && recommendedKey == key
+            out.append(DecisionChoice(
+                action: SupervisorCardAction(op: "answer", label: trimmed, value: trimmed, recommended: recommended),
+                label: trimmed,
+                consequence: nil,
+                recommended: recommended,
+                adminBypass: false
+            ))
+        }
+        out.removeAll { card.replacesMerge($0.action) }
+        return out.filter(\.recommended) + out.filter { !$0.recommended }
+    }
+
+    /// Quick replies that are not a copy of an option and carry no bypass
+    /// text. An option is offered once, as its button.
+    static func quickReplies(for card: SupervisorCard) -> [String] {
+        var taken = Set(card.options.map { normalized($0) })
+        for action in [card.primaryAction, card.secondaryAction].compactMap({ $0 }) + card.extraActions {
+            taken.insert(normalized(action.label))
+            taken.insert(normalized(action.value))
+        }
+        for option in card.decisionView?.decision.options ?? [] {
+            taken.insert(normalized(option.label))
+            taken.insert(normalized(option.value))
+        }
+        let recommendationUnknown = card.decisionView?.recommendation.unknown == true
+        var seen = Set<String>()
+        return card.suggestedReplies.filter { reply in
+            let key = normalized(reply)
+            guard !key.isEmpty, !taken.contains(key), seen.insert(key).inserted else { return false }
+            if key.contains("bypass") || key.contains("admin rights") { return false }
+            // "Proceed with the recommended option" means nothing without one.
+            if recommendationUnknown && key.contains("recommend") { return false }
+            return true
+        }
+    }
+
+    /// Display text without raw Markdown tables, emphasis markers or internal
+    /// routing ids. File paths stay: a permission prompt's command (e.g.
+    /// "rm -rf /tmp/build") is the decision itself. The hub already cleans the contract; this
+    /// keeps a stray one off the phone. Nil when nothing readable is left.
+    static func clean(_ text: String?) -> String? {
+        guard let text else { return nil }
+        // Only real table structure is dropped (a row framed by pipes, or a
+        // "|---|" separator); shell operators such as "a || b" are kept.
+        let lines = text.components(separatedBy: .newlines).filter { line in
+            line.range(of: #"^\s*\|.*\|\s*\.?\s*$"#, options: .regularExpression) == nil
+                && line.range(of: #"^\s*\|?\s*:?-{3,}"#, options: .regularExpression) == nil
+        }
+        let cleaned = lines.joined(separator: " ")
+            // Emphasis pairs only: "rm -rf **/build" stays as written.
+            .replacingOccurrences(of: #"\*\*(?=\S)([^*\n]*?\S)\*\*(?!\*)"#, with: "$1", options: .regularExpression)
+            .replacingOccurrences(of: #"\b(?:paseo|codex|claude):[^\s,;)]+"#, with: "", options: .regularExpression)
+            .replacingOccurrences(of: #"\b(?:srv|wks|fq)_[A-Za-z0-9._-]+"#, with: "", options: .regularExpression)
+            .replacingOccurrences(of: #"\s{2,}"#, with: " ", options: .regularExpression)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return cleaned.isEmpty ? nil : cleaned
+    }
+
+    /// The `unknowns` entries for one section, by their "Section:" prefix.
+    static func unknowns(_ view: SupervisorDecisionView, in section: Section) -> [String] {
+        view.unknowns.filter { entry in
+            let prefix = entry.split(separator: ":", maxSplits: 1).first.map { $0.lowercased() } ?? ""
+            return section.prefixes.contains(prefix.trimmingCharacters(in: .whitespaces))
+        }
+    }
+
+    enum Section {
+        case goal, status, decision, recommendation
+
+        var title: String {
+            switch self {
+            case .goal: return "Goal"
+            case .status: return "Status"
+            case .decision: return "Decision"
+            case .recommendation: return "Recommendation"
+            }
+        }
+
+        fileprivate var prefixes: Set<String> {
+            switch self {
+            case .goal: return ["goal"]
+            case .status: return ["status", "done", "blocked", "unverified", "pr", "prs"]
+            case .decision: return ["decision", "options", "option"]
+            case .recommendation: return ["recommendation"]
+            }
+        }
+    }
+}
