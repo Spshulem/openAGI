@@ -1,7 +1,7 @@
 import { z } from 'zod'
 import type { KeyValueStorage } from '../storage/recovery-store'
 
-export type HomeMode = 'talk' | 'lifelog' | 'supervisor'
+export type HomeMode = 'unified' | 'talk' | 'lifelog' | 'supervisor'
 export type ConversationThread = 'agent' | 'supervisor'
 const ConsentSchema = z.object({ id: z.string().min(1).max(200), grantedAt: z.number().finite().nullable().default(null), until: z.number().finite().nullable().default(null) })
 export type SavedConsent = z.infer<typeof ConsentSchema>
@@ -16,9 +16,9 @@ const StateSchema = z.object({
   interfaceStyle: z.enum(['focused', 'classic']).default('focused'),
   savedDraft: z.string().max(4000).default(''),
   pendingRequest: z.object({ id: z.string().max(80), conversationId: z.string().uuid(), continuation: z.string().max(200).nullable(), text: z.string().max(4000).nullable(), origin: z.string().url(), thread: z.enum(['agent', 'supervisor']).nullable().default(null) }).nullable().default(null),
-  // The one home setting: Talk (mic off at home), Lifelog (always listening
-  // with consent) or Supervisor (fleet questions and status).
-  homeMode: z.enum(['talk', 'lifelog', 'supervisor']).default('talk'),
+  // Unified Glance Deck combines Talk, Supervisor pings/cards, and optional
+  // consented Lifelog/Live Cues on one home; legacy modes remain selectable.
+  homeMode: z.enum(['unified', 'talk', 'lifelog', 'supervisor']).default('unified'),
   // The owner's standing recording consent, given once on the phone and kept
   // until they uncheck it, delete memory, or unpair.
   recordingConsent: z.boolean().default(false),
@@ -57,7 +57,7 @@ function empty(nodeId: string = crypto.randomUUID(), preferences?: Pick<OpenAGIS
     transcriptVisible: preferences?.transcriptVisible ?? false, liveCuesEnabled: false, lastAgentOrigin: preferences?.lastAgentOrigin ?? null,
     version: 2, nodeId, nodeToken: null, node: null, conversationId: null,
     continuation: null, interfaceStyle: 'focused', savedDraft: '', pendingRequest: null,
-    homeMode: preferences?.homeMode ?? 'talk', recordingConsent: false, lifelogConsent: null,
+    homeMode: preferences?.homeMode ?? 'unified', recordingConsent: false, lifelogConsent: null,
     wakePhrase: preferences?.wakePhrase ?? 'open agi',
     speechModel: preferences?.speechModel ?? 'openai-buffered',
     speechTransport: preferences?.speechTransport ?? 'relay',

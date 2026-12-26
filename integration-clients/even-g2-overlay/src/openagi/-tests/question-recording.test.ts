@@ -67,6 +67,7 @@ it('defaults older pairings to auto-send and persists explicit confirmation pref
 
 it('returns from an answer to Ask and browses Recent on glasses without changing the conversation', async () => {
   const { app, store, renderer, audio } = await fixture()
+  await app.configureHomeMode('talk')
   const conversation = store.snapshot().conversationId
   await store.remember('First question', 'First answer')
   await store.remember('Second question', 'Second answer')
@@ -211,7 +212,7 @@ it('keeps a draft in its original conversation until discarded or sent', async (
   await app.startAsk(); receive(new Uint8Array(32000)); await app.finishAsk()
   await app.newConversation(); await app.configureHomeMode('lifelog')
   expect(store.snapshot().conversationId).toBe(id)
-  expect(store.snapshot().homeMode).toBe('talk')
+  expect(store.snapshot().homeMode).toBe('unified')
   await app.rerecordDraft(); receive(new Uint8Array(32000)); await app.finishAsk(); await app.sendDraft()
   expect(ask).toHaveBeenCalledOnce()
   await app.systemExit()
@@ -267,6 +268,7 @@ it('streams tool history without stealing answer pages and confirms cancellation
 
 it('keeps supervisor replies out of the agent chat and its Recent list', async () => {
   const { app, store, set, renderer } = await fixture()
+  await app.configureHomeMode('talk')
   try {
     await store.remember('Agent question', 'Agent answer')
     const agentChat = store.snapshot().conversationId

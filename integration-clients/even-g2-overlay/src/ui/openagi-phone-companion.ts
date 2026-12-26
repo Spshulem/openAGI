@@ -123,6 +123,7 @@ export class OpenAGIPhoneCompanion {
           <section id="supervisor-walkthrough" class="ambient"><h2>Needs You walkthrough</h2><p id="supervisor-walkthrough-status">Start a shared walkthrough of the live Supervisor cards. The current card is identified on main before any action.</p><div class="walkthrough-controls"><button id="start-supervisor-walkthrough">Start / refresh</button><button data-walkthrough="back">Back</button><button data-walkthrough="next">Next</button><button data-walkthrough="skip">Skip</button><button data-walkthrough="pause">Pause</button><button data-walkthrough="resume">Resume</button></div></section>
           <section id="mode-picker" class="ambient"><h2>Glasses mode</h2>
             <div class="mode-options" role="radiogroup" aria-label="Glasses mode">
+              <label><input type="radio" name="home-mode" value="unified"> <span><strong>Unified · recommended</strong> · one glance deck with Talk, Supervisor pings, Needs You, and optional Lifelog &amp; Live Cues.</span></label>
               <label><input type="radio" name="home-mode" value="talk"> <span><strong>Talk</strong> · tap the glasses to talk to your agent, tap again to send. Microphone off otherwise.</span></label>
               <label><input type="radio" name="home-mode" value="lifelog"> <span><strong>Lifelog</strong> · always listening while Agents is open on the glasses; keeps your conversations on your main. Tap still talks to the agent.</span></label>
               <label><input type="radio" name="home-mode" value="supervisor"> <span><strong>Supervisor</strong> · answer the supervisor's questions with one tap, see thread status, and talk to the supervisor. Pings for new questions.</span></label>
@@ -543,7 +544,7 @@ function injectStyles(): void {
     @media(hover:hover){button.recent-answer:hover{background:#1b2b21;border-color:#6d967b}}button.recent-answer:active{background:#243b2c;border-color:#8bd6a8}
     #answer-preview:not(:empty){border-top:1px solid #364d3e;padding-top:18px;margin-top:4px;font-size:14px;line-height:1.65;white-space:pre-wrap}#answer-preview:empty{display:none}
     @media(max-width:360px){.shell{padding:20px 14px}.ambient{padding:16px}button{padding:12px;font-size:14px}}
-    [data-home-mode]:not([data-home-mode="lifelog"]) .lifelog-only{display:none!important}
+    [data-home-mode]:not([data-home-mode="lifelog"]):not([data-home-mode="unified"]) .lifelog-only{display:none!important}
     #mode-picker{grid-column:1/-1}.mode-options{display:grid;gap:10px}.mode-options label{display:flex;gap:12px;align-items:flex-start;padding:12px;border:1px solid #30443a;border-radius:12px;cursor:pointer}.mode-options label:has(input:checked){border-color:#54f59c;background:#17241d}.mode-options input{margin-top:4px;width:20px;height:20px;flex-shrink:0}
     button.secondary{grid-column:1/-1;background:transparent;color:#dde5e0;border-color:#41564b}footer{font-size:12px;text-align:center;padding:10px 24px}code{word-break:break-all;color:#d9eee2}`
   style.textContent += experienceStyles
