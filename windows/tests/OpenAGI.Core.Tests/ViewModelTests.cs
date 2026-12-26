@@ -360,7 +360,6 @@ public class ViewModelTests
         {
             try { _queue.Add((d, state)); }
             catch (InvalidOperationException) { }
-            catch (ObjectDisposedException) { }
         }
 
         public Task RunAsync(Func<Task> work)
