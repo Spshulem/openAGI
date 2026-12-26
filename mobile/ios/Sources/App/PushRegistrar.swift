@@ -308,10 +308,12 @@ final class PushRegistrar {
             }
             guard let deviceToken, var signature else { return }
             let fresh: String
+            let activityMode: String?
             var retryActivityAfter: Date?
             do {
                 let registration = try await relay.registerForAlerts(deviceToken: deviceToken, startToken: startToken, activityToken: activityToken, env: Self.env)
                 fresh = registration.pass
+                activityMode = registration.activityMode
                 if startToken != nil && !registration.activities {
                     startToken = nil
                     signature = Self.signature(deviceToken: deviceToken, startToken: nil, activityToken: activityToken, env: Self.env, relay: relay.base)
@@ -327,7 +329,7 @@ final class PushRegistrar {
                 return
             }
             // The replaced pass waits until the daemon holds the new one.
-            current = .init(pass: fresh, signature: signature, mintedAt: Date(), retire: replacing)
+            current = .init(pass: fresh, signature: signature, mintedAt: Date(), retire: replacing, activityMode: activityMode)
             current.retryActivityAfter = retryActivityAfter
             // Saved before the daemon step, so a failed POST retries with it.
             // Not durable means the next run mints yet another channel, so the
@@ -362,10 +364,11 @@ final class PushRegistrar {
         let oldActivityIDs = Set(current.retiringActivityIDs ?? [])
         // A failure here is retried on the next sync with the same pass.
         guard let result = try? await client.registerPush(pass: current.pass, key: key.base64URLEncodedString(),
-                                                         env: Self.env, activities: preferences.activities && startToken != nil, alerts: alerts,
+                                                         env: Self.env, activities: preferences.activities && (startToken != nil || activityToken != nil), alerts: alerts,
                                                          questions: preferences.alerts, messages: preferences.messages,
                                                          approvals: preferences.approvals, outcomes: preferences.outcomes,
-                                                         previews: preferences.previews),
+                                                         previews: preferences.previews,
+                                                         activityMode: preferences.activities ? current.activityMode : nil),
               stillCurrent()
         else {
             if stillCurrent() { defaults.set("The hub did not accept this phone’s registration.", forKey: Keys.syncError) }
@@ -616,17 +619,21 @@ extension SupervisorActivityPlaintext {
         for thread in threads {
             guard seen.insert(thread.key).inserted else { continue }
             let rawState = (thread.state ?? thread.agentStatus ?? "").lowercased()
+            let rawWatchGroup = thread.watch?.group?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
             let group: String
-            if questionByThread[thread.key] != nil || rawState == "needs-input" || rawState == "waiting-user" {
-                group = "you"
-            } else if rawState == "blocked" || rawState == "error" || rawState == "failed" || !thread.blockers.isEmpty {
-                group = "blocked"
-            } else if rawState == "running" || rawState == "working" || rawState == "busy" {
-                group = "working"
-            } else if rawState.hasPrefix("waiting") || rawState == "review" {
-                group = "waiting"
+            if let rawWatchGroup, !rawWatchGroup.isEmpty {
+                switch rawWatchGroup {
+                case "you", "blocked", "working", "waiting":
+                    group = rawWatchGroup
+                case "push", "quiet":
+                    continue
+                default:
+                    guard let fallback = fallbackActivityGroup(rawState: rawState, hasQuestion: questionByThread[thread.key] != nil, hasBlockers: !thread.blockers.isEmpty) else { continue }
+                    group = fallback
+                }
             } else {
-                continue
+                guard let fallback = fallbackActivityGroup(rawState: rawState, hasQuestion: questionByThread[thread.key] != nil, hasBlockers: !thread.blockers.isEmpty) else { continue }
+                group = fallback
             }
             switch group {
             case "you": counts.you += 1
@@ -644,12 +651,12 @@ extension SupervisorActivityPlaintext {
             let q = questionByThread[thread.key]
             let step: String?
             if group == "you" {
-                step = (q?.decisionHeadline ?? q?.title).map { String($0.prefix(70)) }
+                step = (q?.decisionHeadline ?? q?.title ?? thread.watch?.waitingOn).map { String($0.prefix(70)) }
             } else if group == "working" {
                 let candidate = thread.lastTool.map { "Tool: \($0)" } ?? thread.pr?.title ?? thread.branch ?? thread.reason
                 step = candidate.map { String($0.prefix(70)) } ?? "Working"
             } else if group == "blocked" {
-                step = (thread.reason ?? thread.blockers.first).map { String($0.prefix(70)) }
+                step = (thread.reason ?? thread.blockers.first ?? thread.watch?.waitingOn).map { String($0.prefix(70)) }
             } else if let prRef = thread.pr?.ref, !prRef.isEmpty {
                 let failing = thread.pr?.ci?.failing.count ?? 0
                 let pending = thread.pr?.ci?.pending.count ?? 0
@@ -663,9 +670,9 @@ extension SupervisorActivityPlaintext {
                     step = "Waiting on \(prRef)"
                 }
             } else {
-                step = thread.reason.map { String($0.prefix(70)) }
+                step = (thread.watch?.waitingOn ?? thread.reason).map { String($0.prefix(70)) }
             }
-            let sinceDate = thread.runningSince ?? thread.lastActivityAt
+            let sinceDate = thread.watch?.since ?? thread.runningSince ?? thread.lastActivityAt
             rows.append(Row(
                 key: thread.key,
                 title: String(title.prefix(60)),
@@ -714,6 +721,23 @@ extension SupervisorActivityPlaintext {
             topThreadKey: lead?.key
         )
     }
+
+    private static func fallbackActivityGroup(rawState: String, hasQuestion: Bool, hasBlockers: Bool) -> String? {
+        if rawState == "excluded" { return nil }
+        if hasQuestion || rawState == "needs-input" || rawState == "waiting-user" || rawState == "needs-human" || rawState == "ready-needs-human" {
+            return "you"
+        }
+        if rawState == "infra-blocked" || rawState == "blocked" || rawState == "error" || rawState == "failed" || hasBlockers {
+            return "blocked"
+        }
+        if rawState == "running" || rawState == "working" || rawState == "busy" {
+            return "working"
+        }
+        if rawState.hasPrefix("waiting") || rawState == "review" {
+            return "waiting"
+        }
+        return nil
+    }
 }
 
 // The current relay pass and the registration it came from, in the keychain
@@ -729,14 +753,16 @@ enum PushPassStore {
         var retire: String?
         var retryActivityAfter: Date?
         var retiringActivityIDs: [String]?
+        var activityMode: String?
 
         init(pass: String, signature: String, mintedAt: Date? = nil, retire: String? = nil,
-             retiringActivityIDs: [String]? = nil) {
+             retiringActivityIDs: [String]? = nil, activityMode: String? = nil) {
             self.pass = pass
             self.signature = signature
             self.mintedAt = mintedAt
             self.retire = retire
             self.retiringActivityIDs = retiringActivityIDs
+            self.activityMode = activityMode
         }
     }
 

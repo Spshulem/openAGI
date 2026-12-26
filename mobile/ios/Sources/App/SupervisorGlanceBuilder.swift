@@ -18,12 +18,24 @@ enum SupervisorGlanceBuilder {
             observedAt: state.snapshot?.at ?? now)
     }
 
-    /// Store the glance for widgets and reload them when it changed.
-    static func publish(_ state: FleetState, decisions: [SupervisorCard]) {
-        let snapshot = glance(from: state, decisions: decisions)
-        Task.detached(priority: .utility) {
-            if SupervisorGlanceFile.save(snapshot) {
-                WidgetReload.reloadGlance()
+    private static let publishQueue = DispatchQueue(label: "sh.openagi.supervisor-glance.publish", qos: .utility)
+
+    /// Store the glance for widgets in strict publication order and reload them when it changed.
+    static func publish(
+        _ state: FleetState,
+        decisions: [SupervisorCard],
+        to url: URL = SupervisorGlanceFile.url,
+        now: Date = Date(),
+        save: @escaping @Sendable (SupervisorGlance, URL, Date, UInt64) -> Bool = { glance, url, now, sequence in
+            SupervisorGlanceFile.save(glance, to: url, now: now, sequence: sequence)
+        },
+        onReload: @escaping @Sendable () -> Void = { WidgetReload.reloadGlance() }
+    ) {
+        let snapshot = glance(from: state, decisions: decisions, now: now)
+        let sequence = SupervisorGlanceFile.nextSequence()
+        publishQueue.async {
+            if save(snapshot, url, now, sequence) {
+                onReload()
             }
         }
     }

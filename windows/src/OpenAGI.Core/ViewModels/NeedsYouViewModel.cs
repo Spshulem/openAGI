@@ -72,6 +72,12 @@ public sealed class NeedsYouViewModel(Func<IHubClient?> client) : ObservableObje
         && a.ThreadKey == b.ThreadKey
         && a.Risky == b.Risky
         && a.CanReply == b.CanReply
+        && a.Card?.Id == b.Card?.Id
+        && a.Card?.Revision == b.Card?.Revision
+        && a.Card?.QuestionId == b.Card?.QuestionId
+        && a.Card?.PrRef == b.Card?.PrRef
+        && a.Card?.PrUrl == b.Card?.PrUrl
+        && a.Question?.Id == b.Question?.Id
         && a.Choices.SequenceEqual(b.Choices)
         && a.SuggestedReplies.SequenceEqual(b.SuggestedReplies);
 

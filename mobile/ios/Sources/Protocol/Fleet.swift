@@ -489,6 +489,36 @@ public enum FleetThreadLiveEvent: Sendable, Equatable {
     }
 }
 
+public struct FleetWatch: Codable, Sendable, Equatable {
+    public var group: String?
+    public var since: Date?
+    public var runningSince: Date?
+    public var waitSince: Date?
+    public var waitingOn: String?
+
+    public init(group: String? = nil, since: Date? = nil, runningSince: Date? = nil,
+                waitSince: Date? = nil, waitingOn: String? = nil) {
+        self.group = group
+        self.since = since
+        self.runningSince = runningSince
+        self.waitSince = waitSince
+        self.waitingOn = waitingOn
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case group, since, runningSince, waitSince, waitingOn
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        group = c.lenient(String.self, .group)
+        since = c.lenient(Date.self, .since)
+        runningSince = c.lenient(Date.self, .runningSince)
+        waitSince = c.lenient(Date.self, .waitSince)
+        waitingOn = c.lenient(String.self, .waitingOn)
+    }
+}
+
 public struct FleetThread: Codable, Sendable, Equatable, Identifiable {
     public var key: String
     public var kind: String?
@@ -505,6 +535,7 @@ public struct FleetThread: Codable, Sendable, Equatable, Identifiable {
     public var reason: String?
     public var blockers: [String]
     public var pr: FleetPR?
+    public var watch: FleetWatch?
     public var lastActivityAt: Date?
     public var runningSince: Date?
     public var lastTool: String?
@@ -526,7 +557,8 @@ public struct FleetThread: Codable, Sendable, Equatable, Identifiable {
                 runningSince: Date? = nil, lastTool: String? = nil,
                 lastAgentText: String? = nil, error: FleetThreadError? = nil, live: Bool = false,
                 decision: FleetDecision? = nil, nextCheckAt: Date? = nil, watchdog: FleetWatchdog? = nil,
-                actorLabel: String? = nil, subchannel: String? = nil, labels: [String] = []) {
+                actorLabel: String? = nil, subchannel: String? = nil, labels: [String] = [],
+                watch: FleetWatch? = nil) {
         self.key = key
         self.kind = kind
         self.title = title
@@ -540,6 +572,7 @@ public struct FleetThread: Codable, Sendable, Equatable, Identifiable {
         self.reason = reason
         self.blockers = blockers
         self.pr = pr
+        self.watch = watch
         self.lastActivityAt = lastActivityAt
         self.runningSince = runningSince
         self.lastTool = lastTool
@@ -555,7 +588,7 @@ public struct FleetThread: Codable, Sendable, Equatable, Identifiable {
     }
 
     private enum CodingKeys: String, CodingKey {
-        case key, kind, title, project, workspace, repo, branch, agentStatus, state, health, reason, blockers, pr
+        case key, kind, title, project, workspace, repo, branch, agentStatus, state, health, reason, blockers, pr, watch
         case lastActivityAt, runningSince, lastTool, lastAgentText, error, live, decision
         case nextCheckAt, watchdog, actorLabel, subchannel, labels
     }
@@ -575,6 +608,7 @@ public struct FleetThread: Codable, Sendable, Equatable, Identifiable {
         reason = c.lenient(String.self, .reason)
         blockers = c.lenientList(String.self, .blockers)
         pr = c.lenient(FleetPR.self, .pr)
+        watch = c.lenient(FleetWatch.self, .watch)
         lastActivityAt = c.lenient(Date.self, .lastActivityAt)
         runningSince = c.lenient(Date.self, .runningSince)
         lastTool = c.lenient(String.self, .lastTool)

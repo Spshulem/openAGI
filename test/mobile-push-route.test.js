@@ -111,6 +111,19 @@ test("a paired phone can read delivery status without receiving secrets", async 
   assert.equal("pass" in body, false);
   assert.equal("key" in body, false);
   assert.equal(records().length, 1);
+
+  const badMode = await phone.call("/mobile/push", { method: "POST", body: { ...REGISTRATION, activityMode: "carrier" } });
+  assert.equal(badMode.status, 400);
+
+  const direct = await phone.call("/mobile/push", { method: "POST", body: { ...REGISTRATION, activityMode: "direct" } });
+  assert.equal(direct.status, 200);
+  const directStatus = await (await phone.call("/mobile/push/status")).json();
+  assert.equal(directStatus.activityMode, "direct");
+  assert.equal(records()[0].activityMode, "direct");
+
+  // Same-pass re-POST omitting activityMode keeps the stored mode.
+  await phone.call("/mobile/push", { method: "POST", body: REGISTRATION });
+  assert.equal((await (await phone.call("/mobile/push/status")).json()).activityMode, "direct");
 });
 
 test("a paired phone stores, replaces and deletes its own registration (0600)", async (t) => {

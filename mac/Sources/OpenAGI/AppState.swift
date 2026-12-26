@@ -1081,17 +1081,6 @@ final class AppState: ObservableObject {
     return nil
   }
 
-  /// Open the dashboard's chat tab ON a specific server-side session.
-  ///
-  /// Deep-linking the session id (rather than replaying the question and answer
-  /// through the URL) is what makes the handoff lossless: the dashboard refetches
-  /// GET /sessions/:id, so the full history comes across, an answer of any length
-  /// survives (a URL would not hold a 6KB reply), and the screenContext attached
-  /// to the turn is still on the message for the chat tab to show.
-  ///
-  /// Without an id we do NOT pretend: the plain chat tab opens, same as before.
-  /// That path is only reachable if the daemon answered 200 without naming a
-  /// session, which today it never does.
   func openWorkspacePath(_ path: String) {
     let lower = path.lowercased()
     if lower.contains("setup") {
@@ -1111,8 +1100,30 @@ final class AppState: ObservableObject {
     }
   }
 
+  /// Open the dashboard's chat tab ON a specific server-side session.
+  ///
+  /// Deep-linking the session id (rather than replaying the question and answer
+  /// through the URL) is what makes the handoff lossless: the dashboard refetches
+  /// GET /sessions/:id, so the full history comes across, an answer of any length
+  /// survives (a URL would not hold a 6KB reply), and the screenContext attached
+  /// to the turn is still on the message for the chat tab to show.
+  ///
+  /// Without an id we do NOT pretend: the plain chat tab opens, same as before.
+  /// That path is only reachable if the daemon answered 200 without naming a
+  /// session, which today it never does.
+  nonisolated static func chatSessionPath(_ sessionId: String?, requestId: String? = nil) -> String {
+    guard let id = sessionId?.trimmingCharacters(in: .whitespacesAndNewlines), !id.isEmpty else {
+      return "/?tab=chat"
+    }
+    var path = "/?tab=chat&session=" + queryValueEncoded(id)
+    if let requestId = requestId?.trimmingCharacters(in: .whitespacesAndNewlines), !requestId.isEmpty {
+      path += "&request=" + queryValueEncoded(requestId)
+    }
+    return path
+  }
+
   func openChatSession(_ sessionId: String?, requestId: String? = nil) {
-    SupervisorWindowController.shared.show(channel: .general)
+    openDashboard(path: Self.chatSessionPath(sessionId, requestId: requestId))
   }
 
   /// Percent-encode a string being spliced in as a query-parameter VALUE.

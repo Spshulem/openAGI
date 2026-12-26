@@ -29,6 +29,7 @@ import { decodePushKey } from "./mobile-push-envelope.js";
 // `outcomesNotified` the Active Work ids already alerted.
 export const PUSH_PASS_MAX = 2000;
 export const PUSH_ENVS = Object.freeze(["sandbox", "production"]);
+export const PUSH_ACTIVITY_MODES = Object.freeze(["broadcast", "direct"]);
 
 const FILE_VERSION = 1;
 
@@ -36,13 +37,16 @@ const FILE_VERSION = 1;
 /// { ok: false, error }, never throws.
 export function validatePushRegistration(body) {
   if (!body || typeof body !== "object" || Array.isArray(body)) return { ok: false, error: "body must be an object" };
-  const { pass, key, env, activities, alerts, questions, messages, approvals, outcomes, previews } = body;
+  const { pass, key, env, activities, activityMode, alerts, questions, messages, approvals, outcomes, previews } = body;
   if (typeof pass !== "string" || !pass.startsWith("p1.") || pass.length > PUSH_PASS_MAX) {
     return { ok: false, error: `pass must start with "p1." and be at most ${PUSH_PASS_MAX} chars` };
   }
   if (!decodePushKey(key)) return { ok: false, error: "key must be base64url of exactly 32 bytes" };
   if (!PUSH_ENVS.includes(env)) return { ok: false, error: `env must be one of ${PUSH_ENVS.join(", ")}` };
   if (activities !== undefined && typeof activities !== "boolean") return { ok: false, error: "activities must be a boolean" };
+  if (activityMode !== undefined && activityMode !== null && !PUSH_ACTIVITY_MODES.includes(activityMode)) {
+    return { ok: false, error: `activityMode must be one of ${PUSH_ACTIVITY_MODES.join(", ")}` };
+  }
   if (alerts !== undefined && typeof alerts !== "boolean") return { ok: false, error: "alerts must be a boolean" };
   if (questions !== undefined && typeof questions !== "boolean") return { ok: false, error: "questions must be a boolean" };
   if (messages !== undefined && typeof messages !== "boolean") return { ok: false, error: "messages must be a boolean" };
@@ -51,7 +55,22 @@ export function validatePushRegistration(body) {
   if (previews !== undefined && !["private", "full"].includes(previews)) return { ok: false, error: 'previews must be "private" or "full"' };
   // Default to full E2EE previews so unlocked devices and Notification Center
   // show actionable context while iOS handles Lock Screen redaction natively.
-  return { ok: true, value: { pass, key, env, activities: activities !== false, alerts: alerts !== false, questions: questions !== false, messages: messages === true, approvals: approvals === true, outcomes: outcomes === true, previews: previews === "private" ? "private" : "full" } };
+  return {
+    ok: true,
+    value: {
+      pass,
+      key,
+      env,
+      activities: activities !== false,
+      ...(PUSH_ACTIVITY_MODES.includes(activityMode) ? { activityMode } : {}),
+      alerts: alerts !== false,
+      questions: questions !== false,
+      messages: messages === true,
+      approvals: approvals === true,
+      outcomes: outcomes === true,
+      previews: previews === "private" ? "private" : "full"
+    }
+  };
 }
 
 const copy = (record) => ({
@@ -81,6 +100,7 @@ export class MobilePushStore {
         updatedAt: typeof record.updatedAt === "string" ? record.updatedAt : null,
         notified: Array.isArray(record.notified) ? record.notified.filter((id) => typeof id === "string") : [],
         activities: record.activities !== false,
+        activityMode: PUSH_ACTIVITY_MODES.includes(record.activityMode) ? record.activityMode : null,
         alerts: record.alerts !== false,
         questions: record.questions !== false,
         messages: record.messages === true,
@@ -128,6 +148,7 @@ export class MobilePushStore {
       approvals: record.approvals === true,
       outcomes: record.outcomes === true,
       activities: record.activities !== false,
+      ...(record.activityMode ? { activityMode: record.activityMode } : {}),
       previews: record.previews === "full" ? "full" : "private",
       renew: record.renew === true,
       noLiveActivity: record.noLiveActivity === true,
@@ -140,7 +161,7 @@ export class MobilePushStore {
   /// the same pass keeps its activity state, a new pass is a new push-to-start
   /// token whose activity is not ours to update. The notified ids carry over
   /// either way: it is the same phone, which already saw those alerts.
-  put(nodeId, { pass, key, env, activities = true, alerts = true, questions = true, messages = false, approvals = false, outcomes = false, previews = "full" }) {
+  put(nodeId, { pass, key, env, activities = true, activityMode = null, alerts = true, questions = true, messages = false, approvals = false, outcomes = false, previews = "full" }) {
     const prior = this.records.get(nodeId);
     const rejection = this.rejections.get(nodeId);
     if (rejection?.passDigest === passDigest(pass)) return { renew: true };
@@ -159,6 +180,7 @@ export class MobilePushStore {
       outcomesThroughId: outcomes === true ? (prior?.outcomesThroughId ?? "") : "",
       delivery: samePass && prior?.delivery ? copyDelivery(prior.delivery) : emptyDelivery(),
       activities: activities !== false,
+      activityMode: PUSH_ACTIVITY_MODES.includes(activityMode) ? activityMode : (samePass ? prior?.activityMode ?? null : null),
       alerts: alerts !== false,
       questions: questions !== false,
       messages: messages === true,

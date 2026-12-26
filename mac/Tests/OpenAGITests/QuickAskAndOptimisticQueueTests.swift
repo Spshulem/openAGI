@@ -163,4 +163,37 @@ final class QuickAskAndOptimisticQueueTests: XCTestCase {
     OverlayController.shared.show()
     XCTAssertNotEqual(OverlayController.shared.panel?.isVisible, true, "show() must remain a no-op when Quick Ask is disabled")
   }
+
+  func testChatSessionPathPreservesSessionAndRequestIds() {
+    XCTAssertEqual(
+      AppState.chatSessionPath(AppState.overlayTasksSessionId, requestId: "ask_123"),
+      "/?tab=chat&session=overlay:user:main&request=ask_123"
+    )
+    XCTAssertEqual(
+      AppState.chatSessionPath(AppState.overlaySupervisorSessionId, requestId: "ask_456"),
+      "/?tab=chat&session=overlay:supervisor:main&request=ask_456"
+    )
+    XCTAssertEqual(
+      AppState.chatSessionPath(AppState.overlayTasksSessionId, requestId: nil),
+      "/?tab=chat&session=overlay:user:main"
+    )
+    XCTAssertEqual(
+      AppState.chatSessionPath(AppState.overlayTasksSessionId, requestId: "   "),
+      "/?tab=chat&session=overlay:user:main"
+    )
+    XCTAssertEqual(AppState.chatSessionPath(nil, requestId: "ask_123"), "/?tab=chat")
+    XCTAssertEqual(AppState.chatSessionPath("   ", requestId: "ask_123"), "/?tab=chat")
+
+    let trickySession = "overlay:a&b=c+d#e?f;g:main"
+    let trickyRequest = "ask&1=2+3#4?5;6"
+    let path = AppState.chatSessionPath(trickySession, requestId: trickyRequest)
+    XCTAssertFalse(path.contains("+"), "literal '+' must be percent-encoded so URLSearchParams does not decode it as a space")
+    XCTAssertFalse(path.contains("#"), "literal '#' must be percent-encoded so it does not truncate the query into a fragment")
+    let comps = URLComponents(string: "http://127.0.0.1:43210" + path)
+    let items = Dictionary(uniqueKeysWithValues: (comps?.queryItems ?? []).map { ($0.name, $0.value ?? "") })
+    XCTAssertEqual(items["tab"], "chat")
+    XCTAssertEqual(items["session"], trickySession)
+    XCTAssertEqual(items["request"], trickyRequest)
+    XCTAssertEqual(comps?.queryItems?.count, 3)
+  }
 }
