@@ -142,13 +142,14 @@ const hostUsageCache = new WeakMap();
 const HOST_USAGE_TTL_MS = 5 * 60_000;
 
 export function parseModelVersionScore(modelId, provider = "") {
-  const raw = String(modelId ?? "").toLowerCase();
+  const raw = String(modelId ?? "").toLowerCase().replace(/-\d{8}(?=$|[^0-9])/g, "");
   const prov = String(provider ?? "").toLowerCase();
   let major = 0;
   let minor = 0;
-  const claudeVer = /(?:opus|sonnet|haiku|fable)-(\d+)(?:[.-](\d+))?/.exec(raw);
-  const gptVer = /gpt-(\d+)(?:[.-](\d+))?/.exec(raw);
-  const geminiVer = /gemini-(\d+)(?:[.-](\d+))?/.exec(raw);
+  const claudeVer = /(?:opus|sonnet|haiku|fable)-(\d{1,2})(?:[.-](\d{1,2}))?(?!\d)/.exec(raw)
+    ?? /claude-(\d{1,2})(?:[.-](\d{1,2}))?-(?:opus|sonnet|haiku)/.exec(raw);
+  const gptVer = /gpt-(\d{1,2})(?:[.-](\d{1,2}))?(?!\d)/.exec(raw);
+  const geminiVer = /gemini-(\d{1,2})(?:[.-](\d{1,2}))?(?!\d)/.exec(raw);
   const match = claudeVer || gptVer || geminiVer;
   if (match) {
     major = Number(match[1]) || 0;
@@ -219,12 +220,12 @@ export function selectBestPaseoModel(providerEntry, { usageCounts = null, prefer
     const id = String(m.id).toLowerCase();
     if (/^claude[-/]?opus[- ]?5$/.test(id)) return false;
     if (hasGen55PlusClaude) {
-      if (/(?:opus|sonnet|haiku)-4\b/.test(id)) return false;
+      if (/^claude-3(?:[.-]|$)|(?:opus|sonnet|haiku)-[34]\b/.test(id)) return false;
       const m5 = /(?:opus|sonnet|haiku)-5(?:[-.](\d+))?(?:\[|$|-)/.exec(id);
       if (m5 && (m5[1] === undefined || Number(m5[1]) < 5)) return false;
       return true;
     }
-    return !hasGen5PlusClaude || !/(?:opus|sonnet|haiku)-4\b/.test(id);
+    return !hasGen5PlusClaude || !/^claude-3(?:[.-]|$)|(?:opus|sonnet|haiku)-[34]\b/.test(id);
   });
   const excluded = new Set((Array.isArray(excludeModelIds) ? excludeModelIds : [excludeModelIds])
     .map((id) => String(id ?? "").trim().toLowerCase()).filter(Boolean));

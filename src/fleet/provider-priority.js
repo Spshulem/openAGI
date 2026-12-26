@@ -41,8 +41,9 @@ export function defaultPriorityModels() {
 }
 
 function parseSemverPair(modelId) {
-  const s = String(modelId ?? "").toLowerCase();
-  const m = /(?:opus|sonnet|haiku|fable|gpt|gemini)-(\d+)(?:[.-](\d+))?/.exec(s);
+  const s = String(modelId ?? "").toLowerCase().replace(/-\d{8}(?=$|[^0-9])/g, "");
+  const m = /(?:opus|sonnet|haiku|fable|gpt|gemini)-(\d{1,2})(?:[.-](\d{1,2}))?(?!\d)/.exec(s)
+    ?? /claude-(\d{1,2})(?:[.-](\d{1,2}))?-(?:opus|sonnet|haiku)/.exec(s);
   if (!m) return null;
   return [Number(m[1]) || 0, Number(m[2]) || 0];
 }
