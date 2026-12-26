@@ -69,7 +69,7 @@ const SAFE_READONLY_BINS = new Set([
 
 const DANGEROUS_ENV_VARS = /^(?:PATH|LD_[A-Z0-9_]*|DYLD_[A-Z0-9_]*|NODE_OPTIONS|BASH_ENV|ENV|PROMPT_COMMAND|GIT_SSH_COMMAND|GIT_EXEC_PATH|GIT_EXTERNAL_DIFF|PYTHONPATH|RUBYOPT|PERL5OPT)=/i;
 
-const SENSITIVE_COMMAND_PATHS = /(?:(?:^|[\s"'=/])(?:\.ssh\/|\.kube\/|\.aws\/|\/etc\/(?:shadow|sudoers)\b|\/proc\/[^\s"'/]+\/environ\b)|(?:^|[\s"'=/])(?:[A-Za-z0-9_.-]*\.env(?:\.[A-Za-z0-9_.-]+)?|id_rsa|id_ed25519|id_ecdsa|id_dsa|credentials\.json|auth\.json|keychain|secrets?\b|\.npmrc|\.netrc|\.pypirc|[A-Za-z0-9_.-]+\.(?:pem|key|p12|p8|mobileprovision))(?:$|[\s"'/]))/i;
+const SENSITIVE_COMMAND_PATHS = /(?:(?:^|[\s"'=/])(?:\.ssh|\.kube|\.aws)(?:$|[\s"'/])|(?:^|[\s"'=/])(?:\/etc\/(?:shadow|sudoers)\b|\/proc\/[^\s"'/]+\/environ\b)|(?:^|[\s"'=/])(?:[A-Za-z0-9_.-]*\.env(?:\.[A-Za-z0-9_.-]+)?|id_rsa|id_ed25519|id_ecdsa|id_dsa|credentials\.json|auth\.json|keychain|secrets?\b|\.npmrc|\.netrc|\.pypirc|[A-Za-z0-9_.-]+\.(?:pem|key|p12|p8|mobileprovision))(?:$|[\s"'/]))/i;
 
 // Deterministic fail-closed screen that MUST pass before a non-allowlisted
 // `CodexBash` command is ever evaluated by `/v1/decisions` for read-only safety.
@@ -224,9 +224,15 @@ function hasUnquotedShellHazard(input) {
       continue;
     }
     // An unquoted backslash makes the next character literal in bash
-    // (\' is a quote character, not an opening quote). The parsers here do
-    // not model that, so such commands are never approved by rule.
-    if (ch === "\\") return true;
+    // (\' is a quote character, not an opening quote). Only allow escaped
+    // grouping parens `\(` and `\)` for read-only `find` predicates.
+    if (ch === "\\") {
+      if ((input[i + 1] === "(" || input[i + 1] === ")")) {
+        i += 1;
+        continue;
+      }
+      return true;
+    }
     if (ch === "'" || ch === "\"") {
       quote = ch;
       continue;
@@ -701,7 +707,7 @@ function isAllowedReadOnlySegment(cmd, args) {
     return scripts.length > 0 && scripts.every(isPrintOnlySedScript);
   }
   if (cmd === "find") {
-    if (args.some((a) => /^-(?:delete|exec|execdir|ok|okdir|fls|fprint|fprint0|fprintf)$/i.test(a))) return false;
+    if (args.some((a) => /^(?:-(?:delete|exec|execdir|ok|okdir|fls|fprint|fprint0|fprintf)|--(?:delete|exec\S*))$/i.test(a))) return false;
     return true;
   }
   if (cmd === "git") {

@@ -18501,12 +18501,16 @@ Command preview: ${card.command ?? "(not supplied)"}`,
     if (hasOpenCapAsk) return null;
     const thread = target ?? this.lastThreads?.get?.(threadKey) ?? this.knownThreads?.get?.(threadKey) ?? { key: threadKey };
     const label = threadLabel(thread);
+    const rawTitle = String(thread?.title ?? "").trim();
+    const displayLabel = rawTitle && rawTitle.toLowerCase() !== String(label ?? "").toLowerCase()
+      ? `${label} · ${clampText(rawTitle, 56)}`
+      : label;
     return this.store.upsertQuestion({
       dedupeKey: capDedupeKey,
       kind: "stuck",
       threadKey,
       prRef: thread?.prRefs?.[0] ?? null,
-      title: `${label}: paused auto-nudges (${count}/${maxPerDay} in 24h)`,
+      title: `${displayLabel}: paused auto-nudges (${count}/${maxPerDay} in 24h)`,
       body: `Auto-nudges paused after ${count}/${maxPerDay} attempts in the last 24h. Resume to reset the daily cap, or mute this thread for 24h.`,
       options: ["resume", "mute 24h"],
       playbook: playbook ?? null,
@@ -19943,11 +19947,12 @@ Command preview: ${card.command ?? "(not supplied)"}`,
         meta: project ? { ...fields.meta, projectPriority: project.priority } : fields.meta, askedHead: askPr?.headOid ?? (fields.prRef ? prs.get(fields.prRef)?.headOid ?? null : null) ?? fields.askedHead ?? null, contextSnapshot });
       asked.add(question.dedupeKey);
       if (!question.suppressed && question.status === "open" && fields.threadKey
-          && ["agent-ask", "agent-card", "prompt", "ready", "work-blocker"].includes(fields.kind)) {
+          && ["agent-ask", "agent-card", "prompt", "ready", "work-blocker", "completed", "owner-step"].includes(fields.kind)) {
+        const isOutcomeKind = ["completed", "owner-step"].includes(fields.kind);
         for (const stale of store.openQuestions()) {
           if (stale.id !== question.id && stale.threadKey === fields.threadKey
               && ["completed", "owner-step"].includes(stale.kind)) {
-            store.resolveQuestion(stale.id, "superseded by active decision");
+            store.resolveQuestion(stale.id, isOutcomeKind ? "superseded by newer thread outcome" : "superseded by active decision");
             this.resolveOutreach(stale, "resolved", "dismissed");
           }
         }

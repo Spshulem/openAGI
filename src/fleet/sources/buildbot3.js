@@ -13,6 +13,7 @@ const PROBE_TIMEOUT_MS = 40_000;
 // still returning the current model list.
 const LB_TIMEOUT_MS = 80_000;
 const WATCHED_TIMERS = Object.freeze(["lb-health", "lb-guard", "bb-ci-warm"]);
+const MODERN_BB3_TIMERS = Object.freeze(["openagi-watchdog", "bb-prune", "bb3-prod-aws-expire"]);
 // "( |$)" keeps bb-verify-sweep and bb-verify-docker.py out of the run list.
 const TOOL = /bin\/bb-(quick|verify)(?=\s|$)/;
 
@@ -131,7 +132,11 @@ export function parseTimersDead(text) {
   const lines = source.split("\n");
   // A failed systemctl (no user bus) says nothing about the timers.
   if (!/\btimers? listed\b/i.test(source) && !lines.some((line) => /\.timer\b/.test(line))) return [];
-  return WATCHED_TIMERS.filter((name) => {
+  const hasTimer = (name) => lines.some((row) => row.trim().split(/\s+/).includes(`${name}.timer`));
+  const anyLegacy = WATCHED_TIMERS.some(hasTimer);
+  const installedModern = MODERN_BB3_TIMERS.filter(hasTimer);
+  const watchList = !anyLegacy && installedModern.length > 0 ? installedModern : WATCHED_TIMERS;
+  return watchList.filter((name) => {
     const line = lines.find((row) => row.trim().split(/\s+/).includes(`${name}.timer`));
     return !line || /^(-|n\/a)$/.test(line.trim().split(/\s+/)[0]);
   });
