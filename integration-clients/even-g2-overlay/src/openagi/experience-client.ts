@@ -2,7 +2,7 @@ import type { ConversationThread, OpenAGIStore } from './store'
 import type { AskProgress, OpenAGIAskResult } from './api-client'
 import { OpenAGIApiError } from './config'
 
-export interface G2Capabilities { protocol: number; recovery: boolean; history: boolean; mainRole: string; speech: { transcriptionConfigured: boolean; liveTranscriptionConfigured: boolean } }
+export interface G2Capabilities { protocol: number; recovery: boolean; history: boolean; liveEvents?: boolean; mainRole: string; speech: { transcriptionConfigured: boolean; liveTranscriptionConfigured: boolean } }
 export interface G2Conversation { continuation: string; title: string; preview: string; at: string }
 export interface G2History { conversations?: G2Conversation[]; messages?: { role: string; text: string; at: string }[]; nextOffset?: number | null; archivedOnMain?: boolean }
 export interface RequestReceipt { id: string; state: 'accepted' | 'working' | 'completed' | 'cancelled' | 'unconfirmed'; revision: number; stage?: string; tool?: string; question?: string; text?: string; message?: string; result?: OpenAGIAskResult; events?: { seq: number; stage: string; tool?: string }[] }

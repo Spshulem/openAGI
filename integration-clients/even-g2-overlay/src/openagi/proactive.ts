@@ -65,12 +65,45 @@ export class G2ProactiveClient {
   private uploading = false
   private running = false
   private foreground = true
+  private liveEventsEnabled = false
+  private eventsController: AbortController | null = null
+  private eventsRetryTimer: ReturnType<typeof setTimeout> | null = null
+  private eventsBackoffIndex = 0
   private hidden(): boolean { return !this.foreground }
+  setLiveEventsEnabled(enabled: boolean): void {
+    if (this.liveEventsEnabled === enabled) return
+    this.liveEventsEnabled = enabled
+    if (!enabled) this.stopLiveEvents()
+    else if (this.running && this.foreground) this.startLiveEvents()
+  }
+  private stopLiveEvents(): void {
+    if (this.eventsRetryTimer) { clearTimeout(this.eventsRetryTimer); this.eventsRetryTimer = null }
+    this.eventsController?.abort()
+    this.eventsController = null
+  }
+  private startLiveEvents(): void {
+    if (!this.running || !this.foreground || !this.liveEventsEnabled || typeof this.api.openEventsStream !== 'function') return
+    if (this.eventsController) return
+    const controller = new AbortController()
+    this.eventsController = controller
+    const delays = [5_000, 15_000, 60_000]
+    void this.api.openEventsStream(controller.signal, event => {
+      this.eventsBackoffIndex = 0
+      if (event.event === 'update' && this.running && this.foreground) void this.refresh()
+    }).catch(() => undefined).finally(() => {
+      if (this.eventsController === controller) this.eventsController = null
+      if (!controller.signal.aborted && this.running && this.foreground && this.liveEventsEnabled && !this.eventsRetryTimer) {
+        const delay = delays[Math.min(this.eventsBackoffIndex, delays.length - 1)]
+        this.eventsBackoffIndex++
+        this.eventsRetryTimer = setTimeout(() => { this.eventsRetryTimer = null; this.startLiveEvents() }, delay)
+      }
+    })
+  }
   setForeground(active: boolean): void {
     if (this.foreground === active) return
     this.foreground = active
-    if (!active) { this.suspendMemory(); this.controller.abort(); this.controller = new AbortController() }
-    else if (this.running) void this.refresh()
+    if (!active) { this.suspendMemory(); this.stopLiveEvents(); this.controller.abort(); this.controller = new AbortController() }
+    else if (this.running) { void this.refresh(); this.startLiveEvents() }
   }
   // The phone screen does not gate anything; becoming visible just refreshes.
   private visibility = (): void => { if (document.visibilityState !== 'hidden' && this.running && !this.hidden()) void this.refresh() }
@@ -104,11 +137,12 @@ export class G2ProactiveClient {
     this.running = true; this.controller = new AbortController()
     document.addEventListener('visibilitychange', this.visibility)
     void this.refresh()
+    this.startLiveEvents()
     this.timer = setInterval(() => { if (!this.hidden()) void this.refresh() }, 60_000)
   }
   /** Local teardown only: never revokes consent on main. */
   stop(): void {
-    this.running = false; this.suspendMemory(); this.consent = null; this.controller.abort()
+    this.running = false; this.suspendMemory(); this.stopLiveEvents(); this.consent = null; this.controller.abort()
     if (this.timer) clearInterval(this.timer)
     this.timer = null; document.removeEventListener('visibilitychange', this.visibility)
     this.items = []; this.view.inbox?.([])

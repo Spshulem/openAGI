@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { EventEmitter } from "node:events";
 import { G2Proactive } from "../src/g2-proactive.js";
 import { OutreachStore } from "../src/outreach-store.js";
 import { NodeRegistry } from "../src/node-registry.js";
@@ -687,4 +688,78 @@ test("G2 v2 enriches cards, fans out safe sameDecisionAs groups, and gates Hard 
   assert.equal(res.fannedOutCount, 2);
   assert.equal(res.autoAdvance, true);
   assert.deepEqual(answered, [{ qid: "fq_safe_1", ans: "Compact" }, { qid: "fq_safe_2", ans: "Compact" }]);
+});
+
+test("GET /nodes/g2/events enforces G2 scope, streams snapshot + coalesced updates, cleans up listeners, and capabilities reports liveEvents", async (t) => {
+  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "g2-events-"));
+  const registry = new NodeRegistry({ dir: path.join(dataDir, "nodes") });
+  const g2Id = "g2-events-node", g2Token = "e".repeat(43);
+  const otherId = "other-node", otherToken = "o".repeat(43);
+  registry.enroll(g2Id, g2Token, { platform: "even_g2" });
+  registry.enroll(otherId, otherToken, { platform: "openagi" });
+  const runtime = createDurableRuntime({ dataDir });
+  runtime.events = new EventEmitter();
+  const app = createHostedInterface(runtime, {
+    dataDir, port: 0, authToken: "test-owner", nodeRegistry: registry,
+    channels: { g2: { status: () => ({}) }, start() {}, stop() {}, status: () => ({}) }
+  });
+  t.after(async () => { await app.close(); await runtime.observations?.close?.(); fs.rmSync(dataDir, { recursive: true, force: true }); });
+  const { url } = await app.listen();
+
+  // Rejects unauthenticated, owner token, and non-G2 node credentials.
+  for (const cred of [null, "wrong", "test-owner", otherToken]) {
+    const res = await fetch(`${url}/nodes/g2/events`, { headers: { ...(cred ? { authorization: `Bearer ${cred}` } : {}) } });
+    assert.ok([401, 403].includes(res.status), `Expected 401/403, got ${res.status}`);
+  }
+
+  // Capabilities advertises liveEvents: true.
+  const capRes = await fetch(`${url}/nodes/g2/experience`, {
+    method: "POST",
+    headers: { "content-type": "application/json", authorization: `Bearer ${g2Token}`, origin: "null" },
+    body: JSON.stringify({ op: "capabilities" })
+  });
+  assert.equal(capRes.status, 200);
+  const cap = await capRes.json();
+  assert.equal(cap.liveEvents, true);
+
+  // Authenticated G2 node receives snapshot + single coalesced update for burst events.
+  const baseFleet = runtime.events.listenerCount("fleet");
+  const baseOutreach = runtime.events.listenerCount("outreach");
+  const ac = new AbortController();
+  const sseRes = await fetch(`${url}/nodes/g2/events`, {
+    headers: { accept: "text/event-stream", authorization: `Bearer ${g2Token}`, origin: "null" },
+    signal: ac.signal
+  });
+  assert.equal(sseRes.status, 200);
+  assert.match(sseRes.headers.get("content-type") ?? "", /text\/event-stream/);
+  const reader = sseRes.body.getReader();
+  const decoder = new TextDecoder();
+  let buf = "";
+  const readUntil = async (needle) => {
+    while (!buf.includes(needle)) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buf += decoder.decode(value, { stream: true });
+    }
+    return buf;
+  };
+  await readUntil("event: snapshot");
+  assert.equal(runtime.events.listenerCount("fleet"), baseFleet + 1);
+  assert.equal(runtime.events.listenerCount("outreach"), baseOutreach + 1);
+  // Emit a burst of events; debounce should coalesce them into one update frame.
+  runtime.events.emit("fleet", { ok: true });
+  runtime.events.emit("fleet", { ok: true });
+  runtime.events.emit("outreach", { ok: true });
+  await readUntil("event: update");
+  const updates = buf.match(/event: update/g) ?? [];
+  assert.equal(updates.length, 1);
+
+  ac.abort();
+  await reader.cancel().catch(() => {});
+  // Give Node's close event a tick to clean up listeners.
+  for (let i = 0; i < 20 && runtime.events.listenerCount("fleet") > baseFleet; i++) {
+    await new Promise(r => setTimeout(r, 20));
+  }
+  assert.equal(runtime.events.listenerCount("fleet"), baseFleet);
+  assert.equal(runtime.events.listenerCount("outreach"), baseOutreach);
 });

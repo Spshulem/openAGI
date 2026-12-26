@@ -1760,11 +1760,12 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
       const pathname = url.pathname;
       if (["/message", "/events", "/health", "/setup/test"].includes(pathname)) logRoute = pathname;
       const method = req.method;
-      const nodeScopedRoute = method === "POST" && [
+      const nodeScopedRoute = (method === "POST" && [
         "/nodes/heartbeat", "/nodes/control/poll", "/nodes/control/result", "/nodes/revoke",
         "/nodes/history/poll", "/nodes/history/result",
         "/nodes/capture-memory", "/nodes/g2/experience", "/nodes/g2/chat/completions", "/nodes/g2/cues", "/nodes/g2/ask", "/nodes/g2/listen", "/nodes/g2/speech-token", "/nodes/g2/proactive"
-      ].includes(pathname)
+      ].includes(pathname))
+        || (method === "GET" && pathname === "/nodes/g2/events")
         || isNodeReconnectRequestRoute(method, pathname)
         || isNodeReconnectNodeRoute(method, pathname);
       const sharedHistoryRoute = method === "GET" && (sharedHistoryThread(pathname) !== null || sharedTurnsThread(pathname) !== null);
@@ -1781,14 +1782,14 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
       // the G2 voice routes; all generic node/control routes still require
       // the explicit X-OpenAGI-Node-ID header.
       const tokenOnlyG2Enrollment = !headerNodeId
-        && ["/nodes/g2/experience", "/nodes/g2/chat/completions", "/nodes/g2/cues", "/nodes/g2/ask", "/nodes/g2/listen", "/nodes/g2/speech-token", "/nodes/g2/proactive"].includes(pathname)
+        && ["/nodes/g2/experience", "/nodes/g2/chat/completions", "/nodes/g2/cues", "/nodes/g2/ask", "/nodes/g2/listen", "/nodes/g2/speech-token", "/nodes/g2/proactive", "/nodes/g2/events"].includes(pathname)
         ? nodeRegistry.enrollmentForToken(scopedBearer)
         : null;
       const requestNodeId = headerNodeId ?? tokenOnlyG2Enrollment?.nodeId ?? null;
       const requestEnrollment = tokenOnlyG2Enrollment
         ?? (requestNodeId ? nodeRegistry.enrollment(requestNodeId) : null);
       const g2NodeRouteAllowed = requestEnrollment?.platform !== EVEN_G2_PLATFORM
-        || ["/nodes/heartbeat", "/nodes/revoke", "/nodes/g2/experience", "/nodes/g2/chat/completions", "/nodes/g2/cues", "/nodes/g2/ask", "/nodes/g2/listen", "/nodes/g2/speech-token", "/nodes/g2/proactive"].includes(pathname)
+        || ["/nodes/heartbeat", "/nodes/revoke", "/nodes/g2/experience", "/nodes/g2/chat/completions", "/nodes/g2/cues", "/nodes/g2/ask", "/nodes/g2/listen", "/nodes/g2/speech-token", "/nodes/g2/proactive", "/nodes/g2/events"].includes(pathname)
         || sharedHistoryRoute;
       // A mobile credential is accepted on its enumerated allowlist and
       // nowhere else. Same shape as g2NodeRouteAllowed: platforms other than
@@ -1839,7 +1840,7 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
       // normal auth gate below still runs; this does not make the route public.
       const authenticatedG2CrossOrigin = requestEnrollment?.platform === EVEN_G2_PLATFORM
         && nodeScopedAuth
-        && ["/nodes/heartbeat", "/nodes/revoke", "/nodes/g2/experience", "/nodes/g2/chat/completions", "/nodes/g2/cues", "/nodes/g2/ask", "/nodes/g2/listen", "/nodes/g2/speech-token", "/nodes/g2/proactive"].includes(pathname);
+        && ["/nodes/heartbeat", "/nodes/revoke", "/nodes/g2/experience", "/nodes/g2/chat/completions", "/nodes/g2/cues", "/nodes/g2/ask", "/nodes/g2/listen", "/nodes/g2/speech-token", "/nodes/g2/proactive", "/nodes/g2/events"].includes(pathname);
 
       // Setup wizard. Available always (so you can re-run /setup to change keys),
       // but on first run it bypasses the auth gate since no token exists yet.
@@ -3587,6 +3588,64 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
         }
         return sendHtml(res, 200, renderG2ConnectPage({ mainOrigin }));
       }
+      if (method === "GET" && pathname === "/nodes/g2/events") {
+        if (!nodeScopedAuth || requestEnrollment?.platform !== EVEN_G2_PLATFORM) return sendG2NodeJson(res, 403, { error: "forbidden_node" });
+        res.writeHead(200, {
+          "content-type": "text/event-stream; charset=utf-8",
+          "cache-control": "no-cache, no-transform",
+          connection: "keep-alive",
+          "x-accel-buffering": "no"
+        });
+        res.flushHeaders?.();
+        const sendEvent = (event, payload) => {
+          if (res.writableEnded || res.destroyed) return;
+          try { res.write(`event: ${event}\ndata: ${JSON.stringify(payload)}\n\n`); } catch { /* closing */ }
+        };
+        try {
+          const n = g2Proactive.node(requestNodeId);
+          sendEvent("snapshot", { items: g2Proactive.feed(n), quiet: g2Proactive.quiet(n) });
+        } catch {
+          sendEvent("snapshot", { items: [], quiet: false });
+        }
+        const buses = [...new Set([runtime?.events, events].filter(Boolean))];
+        let debounceTimer = null;
+        let lastReason = "fleet";
+        let closed = false;
+        const scheduleUpdate = (reason) => {
+          if (closed) return;
+          lastReason = reason;
+          if (debounceTimer) return;
+          debounceTimer = setTimeout(() => {
+            debounceTimer = null;
+            sendEvent("update", { reason: lastReason, at: Date.now() });
+          }, 250);
+          debounceTimer.unref?.();
+        };
+        const onFleet = () => scheduleUpdate("fleet");
+        const onOutreach = () => scheduleUpdate("outreach");
+        for (const bus of buses) {
+          bus.on?.("fleet", onFleet);
+          bus.on?.("outreach", onOutreach);
+        }
+        const keepalive = setInterval(() => {
+          if (res.writableEnded || res.destroyed) return;
+          try { res.write(": keepalive\n\n"); } catch { /* closing */ }
+        }, 25_000);
+        keepalive.unref?.();
+        const cleanup = () => {
+          if (closed) return;
+          closed = true;
+          clearInterval(keepalive);
+          if (debounceTimer) { clearTimeout(debounceTimer); debounceTimer = null; }
+          for (const bus of buses) {
+            try { bus.off?.("fleet", onFleet); } catch { /* ignore */ }
+            try { bus.off?.("outreach", onOutreach); } catch { /* ignore */ }
+          }
+        };
+        req.once("close", cleanup);
+        res.once("close", cleanup);
+        return;
+      }
       if (method === "GET" && pathname === "/g2/proactive") {
         res.setHeader("Cache-Control", "no-store"); return sendHtml(res, 200, g2ProactivePage);
       }
@@ -3623,7 +3682,7 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
           if (!body || typeof body !== "object" || Array.isArray(body) || !Object.hasOwn(fields, body.op)
             || Object.keys(body).some(k => !fields[body.op].includes(k))) return sendG2NodeJson(res, 400, { error: "unsupported_experience_fields" });
           if (body.op === "capabilities") return sendG2NodeJson(res, 200, {
-            protocol: 1, recovery: true, history: true, mainRole: readNodeConfig(dataDir)?.remote ? "node" : "main",
+            protocol: 1, recovery: true, history: true, liveEvents: true, mainRole: readNodeConfig(dataDir)?.remote ? "node" : "main",
             speech: channels.g2.status(), recoveryHours: 24, voice: voiceEnabled(),
             computer: "Requires a connected computer and explicit approval on main.",
             coding: "Only sessions shared by connected coding hosts are accessible; listing does not grant control."
@@ -7374,14 +7433,15 @@ function isG2NodeCorsRoute(pathname) {
     "/nodes/g2/experience",
     "/nodes/g2/listen",
     "/nodes/g2/speech-token",
-    "/nodes/g2/proactive"
+    "/nodes/g2/proactive",
+    "/nodes/g2/events"
   ].includes(pathname);
 }
 
 function applyG2NodeCorsHeaders(res) {
   const headers = {
     "access-control-allow-origin": "*",
-    "access-control-allow-methods": "POST, OPTIONS",
+    "access-control-allow-methods": "GET, POST, OPTIONS",
     "access-control-allow-headers": "Authorization, Content-Type, X-OpenAGI-Node-ID",
     "access-control-max-age": "600",
     "cache-control": "no-store",
