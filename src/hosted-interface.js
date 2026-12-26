@@ -6792,9 +6792,11 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
                 const identity = readOrCreateIdentity(dataDir);
                 const scopedToken = await ensureScopedNodeToken(saved, identity);
                 if (closing) return;
+                const capabilities = await localNodeCapabilities({ force: true }).catch(() => []);
+                if (closing) return;
                 const ctrl = new AbortController();
                 const heartbeatTimeoutMs = Math.max(1_000, Math.min(30_000,
-                  Number(options.heartbeatTimeoutMs) || 15_000));
+                  Number(options.heartbeatTimeoutMs) || 20_000));
                 const timer = setTimeout(() => ctrl.abort(), heartbeatTimeoutMs);
                 try {
                   const res = await (options.nodeControlFetch ?? globalThis.fetch)(`${pairing.remote}/nodes/heartbeat`, {
@@ -6814,7 +6816,7 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
                       version: heartbeatBuild.version ?? PACKAGE_VERSION,
                       build: heartbeatBuild.build,
                       buildSource: heartbeatBuild.buildSource,
-                      capabilities: await localNodeCapabilities({ force: true }).catch(() => [])
+                      capabilities
                     }),
                     redirect: "manual",
                     signal: ctrl.signal

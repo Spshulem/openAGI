@@ -3232,6 +3232,30 @@ export class ActiveWorkManager {
               updatedAt: mergedIso ?? prevPr?.updatedAt ?? null
             });
           }
+          const openRefSet = new Set(
+            (status?.openPrs ?? []).map((pr) => String(pr?.ref ?? "").toLowerCase()).filter(Boolean)
+          );
+          const mergedRefSet = new Set(
+            (status?.recentlyMerged ?? []).map((pr) => String(pr?.ref ?? "").toLowerCase()).filter(Boolean)
+          );
+          const repoSlugLower = String(repoSlug).toLowerCase();
+          const completeOpenScan = Array.isArray(status?.openPrs) && status.openPrs.length < 15;
+          for (const it of this.state.items) {
+            if (!it || it.archivedAt || it.status === "archived" || it.state === "done") continue;
+            if (it.pinned === true || it.kind === "goal" || it.owner?.threadKey) continue;
+            const dk = String(it.dedupeKey ?? "").toLowerCase();
+            if (!dk.startsWith("pr:")) continue;
+            const ref = String(it.prRef ?? dk.slice(3)).toLowerCase();
+            if (!ref.startsWith(`${repoSlugLower}#`)) continue;
+            if (openRefSet.has(ref)) continue;
+            if (!completeOpenScan && !mergedRefSet.has(ref)) continue;
+            it.status = "archived";
+            it.state = "done";
+            it.archivedAt = nowIso;
+            it.archivedReason = "orphan_pr_settled";
+            it.blocker = null;
+            it.updatedAt = nowIso;
+          }
         } catch {
           // Repo preflight is best-effort and never aborts the inventory pass.
         }
@@ -3297,6 +3321,18 @@ export class ActiveWorkManager {
       );
       const checkDue = workCheckDue(item, nowMs);
       const prRef = item.prRef ?? (item.evidenceLinks ?? []).find((l) => l.kind === "pr")?.ref ?? session?.prRefs?.find((r) => parsePrRef(r)) ?? null;
+      if (item.kind === "goal" && !item.prRef && prRef && session?.prRefs?.some((r) => String(r).toLowerCase() === String(prRef).toLowerCase())) {
+        item.prRef = prRef;
+        item.evidenceLinks = mergeEvidenceLinks(item.evidenceLinks, [{
+          kind: "pr",
+          ref: prRef,
+          state: prsByRef.get(prRef.toLowerCase())?.state ?? "OPEN",
+          observedAt: nowIso,
+          updatedAt: nowIso,
+          trusted: true
+        }], nowIso);
+        item.updatedAt = nowIso;
+      }
       const observedSession = checkDue && session && currentThreads?.has(session.key)
         && parseIsoMs(snapshot?.at) >= parseIsoMs(item.nextCheckAt)
         && observedWorkSession(snapshot, session.key);
