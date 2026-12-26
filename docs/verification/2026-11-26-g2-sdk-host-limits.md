@@ -161,3 +161,13 @@ G2 + phone, recording the Even app, firmware and SDK versions shown in Settings:
 | Quiet display + new Supervisor card | Display wakes once for a new actionable card, not for an old or repeated one | Not run |
 | Consent on glasses | Swipe down → Give recording consent → confirm starts listening; Stop withdraws | Not run |
 | Static clock | Updates once a minute, no flicker, no Listening banner | Not run |
+
+## 5-minute physical G2 checklist (v0.0.192 / @openagi/even-g2 0.6.1)
+
+1. **Unified Glance Deck & 4-container HUD (30s):** Confirm fresh/unified Home shows header, body, static `HH:MM` clock, and footer cleanly on 576×288 green monochrome with no clipped lines or rebuild flicker.
+2. **Direct Needs You deck (45s):** Swipe up on Home → Card 1 opens immediately (no list→detail→action drill-down). Confirm `SAME DECISION (N)` header and up to 3 `•` PR story bullets render clearly.
+3. **Safe 1-tap vs Hard Red Line (60s):** Tap a safe non-red-line choice/defer → executes in 1 tap and auto-advances to the next card. Tap a merge/deploy/release/send/spend/delete/access card → MUST stop at `inbox-confirm` and never auto-confirm or bulk fan-out.
+4. **Persistent Supervisor ping (45s):** Trigger a Supervisor question ping while idle → verify it stays visible past 4.5s; Tap opens the pinged card directly (never launches mic); Swipe down dismisses it.
+5. **Conversational Live Cue (45s):** With Lifelog consented, verify an unexpanded cue stays visible ~90s, expanded `cueDetail` never auto-vanishes, and last-page Tap/Hold seeds follow-up voice context.
+6. **Live SSE refresh (45s):** Resolve or add a card on Mac/phone → verify the glasses deck refreshes immediately via `GET /nodes/g2/events` (no 60s wait). Leave the plugin foreground → confirm SSE drops cleanly and falls back to 60s polling if blocked.
+7. **Native "Hey Even" cap & root exit (30s):** Ask a verbose question via native Even AI → verify reply caps cleanly around ~460 chars (+ `Say "more" for details.`) without dropping approval notices. Double-tap root Home → confirm `shutDownPageContainer(1)` exit dialog opens.

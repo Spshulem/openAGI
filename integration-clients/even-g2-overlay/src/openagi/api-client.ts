@@ -53,6 +53,43 @@ export class OpenAGIApiClient {
   proactive(body: object, signal?: AbortSignal): Promise<G2LifelogPage & { items?: InboxItem[]; settings?: ProactiveSettings; consent?: MainConsent | null; quiet?: boolean; notify?: boolean }> {
     return this.json('/nodes/g2/proactive', { method: 'POST', body: JSON.stringify(body), signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(10_000)]) : AbortSignal.timeout(10_000) })
   }
+  async openEventsStream(signal: AbortSignal, onEvent: (event: { event: string; data: string }) => void): Promise<void> {
+    const credential = this.requireCredential()
+    const origin = this.validatedOrigin()
+    const headers = new Headers({ Accept: 'text/event-stream', Authorization: `Bearer ${credential.nodeToken}` })
+    if (credential.nodeId) headers.set('X-OpenAGI-Node-ID', credential.nodeId)
+    const response = await this.fetchImpl(`${origin}/nodes/g2/events`, {
+      method: 'GET',
+      headers,
+      redirect: 'error',
+      signal,
+    })
+    if (!response.ok) throw new OpenAGIApiError(`http_${response.status}`, response.status, userMessage(response.status))
+    const reader = response.body?.getReader()
+    if (!reader) throw new Error('Event stream body unavailable.')
+    const decoder = new TextDecoder()
+    let buffer = ''
+    try {
+      while (!signal.aborted) {
+        const { done, value } = await reader.read()
+        if (done) break
+        buffer += decoder.decode(value, { stream: true })
+        if (buffer.length > 524_288) throw new Error('Event stream exceeded buffer limit.')
+        let sep: number
+        while ((sep = buffer.indexOf('\n\n')) >= 0) {
+          const rawFrame = buffer.slice(0, sep); buffer = buffer.slice(sep + 2)
+          let eventName = 'message'
+          const dataLines: string[] = []
+          for (const line of rawFrame.split(/\r?\n/)) {
+            if (!line || line.startsWith(':')) continue
+            if (line.startsWith('event:')) eventName = line.slice(6).trim()
+            else if (line.startsWith('data:')) dataLines.push(line.slice(5).trimStart())
+          }
+          if (dataLines.length) onEvent({ event: eventName, data: dataLines.join('\n') })
+        }
+      }
+    } finally { await reader.cancel().catch(() => undefined) }
+  }
   private readonly fetchImpl: Fetch
   constructor(
     private readonly config: OpenAGIConfig,

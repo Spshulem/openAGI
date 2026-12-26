@@ -154,8 +154,15 @@ export class OpenAGIG2App {
     await this.store.update({ interfaceStyle: style }); this.phone.interfaceStyle?.(style)
   }
   private async checkExperience(): Promise<void> {
-    try { this.phone.readiness?.(await this.api.configureExperience?.(this.store) ?? null) }
-    catch (error) { this.phone.readiness?.(null, `Main readiness could not be checked: ${safeOpenAGIError(error)}`) }
+    try {
+      const capabilities = await this.api.configureExperience?.(this.store) ?? null
+      this.proactive.setLiveEventsEnabled(capabilities?.liveEvents === true)
+      this.phone.readiness?.(capabilities)
+    }
+    catch (error) {
+      this.proactive.setLiveEventsEnabled(false)
+      this.phone.readiness?.(null, `Main readiness could not be checked: ${safeOpenAGIError(error)}`)
+    }
   }
   async readHistory(continuation?: string, offset = 0, query = ''): Promise<void> {
     this.phone.historyStatus?.('Loading from main…')

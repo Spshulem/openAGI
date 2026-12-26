@@ -197,3 +197,41 @@ it("answer outcomes: an older hub's bare failure is unconfirmed, and offline ret
   expect(await f.client.answer('question:mock', 'No', 'req-4')).toMatchObject({ outcome: 'unreachable', retry: true })
   expect(f.api.proactive).toHaveBeenCalledWith(expect.objectContaining({ op: 'answer', id: 'question:mock', answer: 'No', requestId: 'req-4' }), expect.anything())
 })
+
+it('foreground SSE stream triggers immediate refresh, aborts on background/stop, and backs off on errors', async () => {
+  vi.useFakeTimers()
+  const f = fixture()
+  let emitEvent: ((ev: { event: string; data: string }) => void) | null = null
+  let aborted = false
+  let rejectStream: ((err: Error) => void) | null = null
+  const openEventsStream = vi.fn((signal: AbortSignal, onEvent: (ev: { event: string; data: string }) => void) => {
+    emitEvent = onEvent
+    signal.addEventListener('abort', () => { aborted = true }, { once: true })
+    return new Promise<void>((_resolve, reject) => { rejectStream = reject })
+  })
+  ;(f.api as unknown as { openEventsStream: typeof openEventsStream }).openEventsStream = openEventsStream
+  f.client.setLiveEventsEnabled(true)
+  f.client.start()
+  await vi.advanceTimersByTimeAsync(1)
+  expect(openEventsStream).toHaveBeenCalledTimes(1)
+  const callsAfterBoot = f.api.proactive.mock.calls.filter(c => c[0].op === 'feed').length
+
+  emitEvent!({ event: 'update', data: '{"reason":"fleet"}' })
+  await vi.advanceTimersByTimeAsync(1)
+  expect(f.api.proactive.mock.calls.filter(c => c[0].op === 'feed').length).toBeGreaterThan(callsAfterBoot)
+
+  // Disconnect triggers 5s backoff reconnect.
+  rejectStream!(new Error('dropped'))
+  await vi.advanceTimersByTimeAsync(4_900)
+  expect(openEventsStream).toHaveBeenCalledTimes(1)
+  await vi.advanceTimersByTimeAsync(200)
+  expect(openEventsStream).toHaveBeenCalledTimes(2)
+
+  // Background aborts immediately and does not reconnect.
+  f.client.setForeground(false)
+  expect(aborted).toBe(true)
+  await vi.advanceTimersByTimeAsync(60_000)
+  expect(openEventsStream).toHaveBeenCalledTimes(2)
+
+  f.client.stop()
+})
