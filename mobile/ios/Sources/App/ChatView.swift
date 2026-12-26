@@ -836,17 +836,9 @@ struct ChatConversationView: View {
                 } : nil,
                 onOpenThread: openThisThread
             )
-            .simultaneousGesture(
-                DragGesture(minimumDistance: 36, coordinateSpace: .local)
-                    .onEnded { drag in
-                        guard let replyToThisMessage,
-                              drag.startLocation.x > 28,
-                              drag.translation.width > 64,
-                              abs(drag.translation.height) < 36 else { return }
-                        UIImpactFeedbackGenerator(style: .light).impactOccurred()
-                        replyToThisMessage()
-                    }
-            )
+            .swipeLeftToRightToReply(isEnabled: replyToThisMessage != nil) {
+                replyToThisMessage?()
+            }
             // Keep a single, stable child per lazy row as the keyboard
             // closes and the Supervisor deck reclaims vertical space.
             if replyCount > 0, let openThisThread {
@@ -2437,5 +2429,110 @@ private struct ChatBudgetExceededBar: View {
         case .nothingToResend:
             note = ("There’s no message to resend.", true)
         }
+    }
+}
+
+/// Pure geometry helper for iMessage/Slack-style left-to-right swipe-to-reply.
+/// Keeps the left 28pt edge clear for system interactive pop/back gestures and
+/// ignores mostly vertical drags so `ScrollView` scrolling stays fluid.
+enum SwipeToReplyGestureMath {
+    static let edgeExclusionWidth: CGFloat = 28
+    static let triggerThreshold: CGFloat = 56
+    static let maxVisualOffset: CGFloat = 68
+
+    static func visualOffset(startX: CGFloat, translation: CGSize) -> CGFloat {
+        guard startX > edgeExclusionWidth,
+              translation.width > 8,
+              translation.width > abs(translation.height) * 1.35 else {
+            return 0
+        }
+        let excess = max(0, translation.width - triggerThreshold)
+        return min(maxVisualOffset, min(translation.width, triggerThreshold) + excess * 0.25)
+    }
+
+    static func shouldTrigger(startX: CGFloat, translation: CGSize) -> Bool {
+        startX > edgeExclusionWidth
+            && translation.width >= triggerThreshold
+            && abs(translation.height) < 44
+            && translation.width > abs(translation.height) * 1.35
+    }
+}
+
+/// Interactive left-to-right swipe-to-reply modifier with live bubble slide,
+/// leading circular reply-arrow indicator, and threshold haptic feedback.
+struct SwipeLeftToRightReplyModifier: ViewModifier {
+    let isEnabled: Bool
+    let onTrigger: () -> Void
+
+    @Environment(\.themeAccentPalette) private var accentPalette
+    @State private var dragOffset: CGFloat = 0
+    @State private var crossedThreshold = false
+
+    func body(content: Content) -> some View {
+        let progress = min(1, dragOffset / SwipeToReplyGestureMath.triggerThreshold)
+        ZStack(alignment: .leading) {
+            if isEnabled && dragOffset > 2 {
+                Image(systemName: "arrowshape.turn.up.left.fill")
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(crossedThreshold ? Color.white : accentPalette.color)
+                    .frame(width: 28, height: 28)
+                    .background(
+                        crossedThreshold ? accentPalette.color : accentPalette.color.opacity(0.16),
+                        in: Circle()
+                    )
+                    .scaleEffect(0.75 + 0.3 * progress)
+                    .opacity(Double(progress))
+                    .padding(.leading, 4)
+                    .allowsHitTesting(false)
+            }
+
+            content
+                .offset(x: dragOffset)
+        }
+        .simultaneousGesture(
+            DragGesture(minimumDistance: 24, coordinateSpace: .local)
+                .onChanged { drag in
+                    guard isEnabled else { return }
+                    let next = SwipeToReplyGestureMath.visualOffset(
+                        startX: drag.startLocation.x,
+                        translation: drag.translation
+                    )
+                    let nowCrossed = SwipeToReplyGestureMath.shouldTrigger(
+                        startX: drag.startLocation.x,
+                        translation: drag.translation
+                    )
+                    if nowCrossed && !crossedThreshold {
+                        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                    }
+                    crossedThreshold = nowCrossed
+                    dragOffset = next
+                }
+                .onEnded { drag in
+                    let shouldFire = isEnabled && (
+                        crossedThreshold
+                        || SwipeToReplyGestureMath.shouldTrigger(
+                            startX: drag.startLocation.x,
+                            translation: drag.translation
+                        )
+                    )
+                    let didHaptic = crossedThreshold
+                    withAnimation(.spring(response: 0.24, dampingFraction: 0.82)) {
+                        dragOffset = 0
+                    }
+                    crossedThreshold = false
+                    if shouldFire {
+                        if !didHaptic {
+                            UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                        }
+                        onTrigger()
+                    }
+                }
+        )
+    }
+}
+
+extension View {
+    func swipeLeftToRightToReply(isEnabled: Bool, onTrigger: @escaping () -> Void) -> some View {
+        modifier(SwipeLeftToRightReplyModifier(isEnabled: isEnabled, onTrigger: onTrigger))
     }
 }

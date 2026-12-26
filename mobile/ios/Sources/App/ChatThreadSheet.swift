@@ -35,6 +35,7 @@ struct ChatThreadSheet: View {
 
     @State private var draft = ""
     @State private var alsoSendToMain = false
+    @State private var replyTargetMessage: ChatMessage?
     @State private var dictation = ChatDictation()
     @State private var selectedAttachment: ChatAttachment?
     @FocusState private var composerFocused: Bool
@@ -317,6 +318,10 @@ struct ChatThreadSheet: View {
             }
 
             MessageBubbleRow(message: msg, showsActions: !msg.isStreaming && msg.role == .assistant)
+                .swipeLeftToRightToReply(isEnabled: !conversation.isReadOnly) {
+                    replyTargetMessage = msg
+                    composerFocused = true
+                }
 
             if conversation.thread == .supervisor,
                msg.role == .assistant,
@@ -386,6 +391,35 @@ struct ChatThreadSheet: View {
                 Text(error)
                     .font(.caption)
                     .foregroundStyle(.red)
+            }
+            if let target = replyTargetMessage {
+                HStack(spacing: 8) {
+                    RoundedRectangle(cornerRadius: 1.5, style: .continuous)
+                        .fill(accentPalette.color)
+                        .frame(width: 3, height: 24)
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text(target.role == .user ? "Replying to your message" : "Replying to Supervisor")
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(accentPalette.color)
+                        Text(ChatThreadIndex.compactSnippet(target.text, maxLength: 68))
+                            .font(.caption)
+                            .foregroundStyle(Theme.muted)
+                            .lineLimit(1)
+                    }
+                    Spacer(minLength: 4)
+                    Button {
+                        replyTargetMessage = nil
+                    } label: {
+                        Image(systemName: "xmark.circle.fill")
+                            .font(.footnote)
+                            .foregroundStyle(Theme.muted)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Clear reply target")
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 6)
+                .background(Theme.surface, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
             }
             HStack(spacing: 8) {
                 Button {
@@ -468,7 +502,8 @@ struct ChatThreadSheet: View {
         let text = draft.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty else { return }
         draft = ""
-        let targetID = lastServerMessageId
+        let targetID = replyTargetMessage?.serverID ?? lastServerMessageId
+        replyTargetMessage = nil
         let sendInThreadOnly = !alsoSendToMain
         Task {
             await conversation.send(
