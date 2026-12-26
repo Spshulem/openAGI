@@ -1712,3 +1712,27 @@ test("a separate decisions URL never inherits a private chat credential", async 
   assert.equal(verdicts.get("codex:a").action, "error");
   assert.equal(attempts, 0);
 });
+
+test("private resume checks allow private proxy model-list probes longer than 2s", async () => {
+  const env = { OPENAI_BASE_URL: "http://127.0.0.1:8318/v1", CODEX_LB_API_KEY: "pool-key" };
+  const fetchImpl = async (url, init) => {
+    if (url.endsWith("/models")) {
+      await new Promise((resolve, reject) => {
+        const timer = setTimeout(resolve, 2150);
+        init.signal?.addEventListener("abort", () => {
+          clearTimeout(timer);
+          reject(init.signal.reason ?? new Error("aborted"));
+        }, { once: true });
+      });
+      return Response.json({ data: [{ id: "gpt-6-luna", owned_by: "openai" }] });
+    }
+    return Response.json({
+      status: "completed",
+      output: [{ type: "message", role: "assistant", content: [{ type: "output_text", text: '{"c0_keep_alive":0.9,"c0_needs_owner":0.1}' }] }]
+    });
+  };
+  const config = resolveFleetConfig({ ...env, OPENAGI_DECISIONS_TIMEOUT_MS: "10000" });
+  const gate = createDecisionsKeepAliveGate({ config, env, fetchImpl });
+  const verdicts = await gate.evaluateBatch([{ thread: { key: "claude:slow-proxy" }, decision: { playbook: "resume" } }]);
+  assert.equal(verdicts.get("claude:slow-proxy").action, "send");
+});
