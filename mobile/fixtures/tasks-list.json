@@ -22,7 +22,9 @@
       "updatedAt": "2026-09-24T05:31:34.778Z",
       "completedAt": null,
       "completedVia": null,
-      "resultSummary": null
+      "resultSummary": null,
+      "triageCategory": "today_errand",
+      "triageReason": "Personal task"
     },
     {
       "id": "task_d736413480614ea7",
@@ -46,7 +48,9 @@
       "updatedAt": "2026-09-24T05:31:34.798Z",
       "completedAt": null,
       "completedVia": null,
-      "resultSummary": null
+      "resultSummary": null,
+      "triageCategory": "today_errand",
+      "triageReason": "Personal task"
     },
     {
       "id": "task_fae45a0dec2245ce",
@@ -70,7 +74,9 @@
       "updatedAt": "2026-09-24T05:31:34.788Z",
       "completedAt": null,
       "completedVia": null,
-      "resultSummary": null
+      "resultSummary": null,
+      "triageCategory": "today_errand",
+      "triageReason": "Personal task"
     },
     {
       "id": "task_f1830d36b2c24040",
@@ -94,7 +100,9 @@
       "updatedAt": "2026-09-24T05:31:34.824Z",
       "completedAt": null,
       "completedVia": null,
-      "resultSummary": null
+      "resultSummary": null,
+      "triageCategory": "today_errand",
+      "triageReason": "Personal task"
     },
     {
       "id": "task_5f51dcd2aa414b7f",
@@ -118,7 +126,9 @@
       "updatedAt": "2026-09-24T05:31:34.814Z",
       "completedAt": null,
       "completedVia": null,
-      "resultSummary": null
+      "resultSummary": null,
+      "triageCategory": "today_errand",
+      "triageReason": "Personal task"
     }
   ],
   "stats": {
