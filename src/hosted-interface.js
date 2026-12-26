@@ -143,6 +143,8 @@ import {
 } from "./integrations/g2-channel.js";
 import { DELEGATED_ENROLLMENT_CODE_TTL_MS, NodeEnrollmentCodes } from "./node-enrollment.js";
 import { MOBILE_PLATFORM, MOBILE_CAPABILITIES, boundedMobileNodeName, isMobileRouteAllowed } from "./mobile-node.js";
+import { classifyUserTasks } from "./task-triage.js";
+import { THREAD_KIND_PATTERN } from "./fleet/contracts.js";
 import { MEDIA_ID_RE } from "./media-store.js";
 import {
   NodeReconnectManager,
@@ -3065,7 +3067,8 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
           conversationCatalog: true,
           catchUp: true,
           cardActGuards: true,
-          outcomeAlerts: true
+          outcomeAlerts: true,
+          threadLiveStream: true
         });
       }
       if (method === "GET" && pathname === "/brief/today") {
@@ -5047,6 +5050,245 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
         if (method !== "GET") return sendJson(res, 405, { error: "Use GET." });
         return sendJson(res, 200, readAccountabilityReport(dataDir));
       }
+      const threadLiveMatch = method === "GET"
+        ? /^\/fleet\/api\/threads\/([^/]+)\/live$/.exec(pathname)
+        : null;
+      if (threadLiveMatch) {
+        let threadKey = "";
+        try {
+          threadKey = decodeURIComponent(threadLiveMatch[1]).trim();
+        } catch {
+          return sendJson(res, 400, { error: "Invalid thread key." });
+        }
+        const validThreadRe = new RegExp(`^(?:${THREAD_KIND_PATTERN}):[A-Za-z0-9_.-]{1,120}$`);
+        if (!validThreadRe.test(threadKey)) {
+          return sendJson(res, 400, { error: "Pass a valid thread key from the fleet state." });
+        }
+        const supervisor = runtime.fleetSupervisor;
+        if (!supervisor || (typeof supervisor.threadDetail !== "function" && typeof supervisor.threadConversation !== "function")) {
+          return sendJson(res, 503, { error: "Thread live stream is not available." });
+        }
+        const rawAfterSeq = url.searchParams.get("afterSeq");
+        const afterSeq = (rawAfterSeq !== null && rawAfterSeq !== "" && /^\d+$/.test(rawAfterSeq))
+          ? Number(rawAfterSeq)
+          : null;
+        const rawLimit = url.searchParams.get("limit");
+        const limit = (rawLimit !== null && rawLimit !== "" && /^\d+$/.test(rawLimit))
+          ? Math.min(200, Math.max(1, Number(rawLimit)))
+          : 40;
+
+        res.writeHead(200, {
+          "Content-Type": "text/event-stream; charset=utf-8",
+          "Cache-Control": "no-cache, no-transform",
+          Connection: "keep-alive",
+          "X-Accel-Buffering": "no"
+        });
+        res.flushHeaders?.();
+
+        let closed = false;
+        const writeEvent = (eventName, payload) => {
+          if (closed || res.writableEnded || res.destroyed) return;
+          try {
+            res.write(`event: ${eventName}\ndata: ${JSON.stringify(payload)}\n\n`);
+          } catch {
+            cleanup();
+          }
+        };
+
+        // Resolve coding:<chatId> <-> paseo:<externalId> provenance aliases so
+        // subscribers receive live coding-event frames under either key.
+        const codingStore = runtime.codingStore ?? runtime.getCodingStore?.() ?? null;
+        const matchChatIds = new Set();
+        const matchExternalIds = new Set();
+        const matchThreadKeys = new Set([threadKey]);
+        if (threadKey.startsWith("coding:")) {
+          const cid = threadKey.slice("coding:".length);
+          matchChatIds.add(cid);
+          const ext = codingStore?.getChat?.(cid)?.executionBinding?.externalRef;
+          if (ext) {
+            matchExternalIds.add(String(ext));
+            matchThreadKeys.add(`paseo:${ext}`);
+          }
+        } else if (threadKey.startsWith("paseo:")) {
+          const ext = threadKey.slice("paseo:".length);
+          matchExternalIds.add(ext);
+          const cid = codingStore?.resolveProvenance?.("paseo", undefined, ext) ?? null;
+          if (cid) {
+            matchChatIds.add(String(cid));
+            matchThreadKeys.add(`coding:${cid}`);
+          }
+        }
+
+        let lastSentSeq = afterSeq;
+        const seenIds = new Set();
+        let lastStatus = null;
+        let pollTimer = null;
+        let heartbeatTimer = null;
+        let pollInFlight = false;
+
+        const recordSeen = (msg) => {
+          if (!msg || typeof msg !== "object") return false;
+          if (Number.isInteger(msg.seq)) {
+            if (lastSentSeq !== null && msg.seq <= lastSentSeq) return false;
+            lastSentSeq = msg.seq;
+          }
+          if (msg.id) {
+            if (seenIds.has(msg.id)) return false;
+            seenIds.add(msg.id);
+            if (seenIds.size > 600) {
+              const first = seenIds.values().next().value;
+              if (first !== undefined) seenIds.delete(first);
+            }
+          }
+          return true;
+        };
+
+        const matchesCodingEvent = (data) => {
+          if (!data || typeof data !== "object") return false;
+          if (data.threadKey && matchThreadKeys.has(String(data.threadKey))) return true;
+          if (data.chatId && matchChatIds.has(String(data.chatId))) return true;
+          if (data.externalId && matchExternalIds.has(String(data.externalId))) return true;
+          return false;
+        };
+
+        const onCodingEvent = (data) => {
+          if (!matchesCodingEvent(data)) return;
+          const ts = data.ts ?? new Date().toISOString();
+          if (data.type === "delta" || data.op === "delta") {
+            const text = typeof data.text === "string"
+              ? data.text
+              : (typeof data.delta === "string" ? data.delta : (typeof data.delta?.text === "string" ? data.delta.text : ""));
+            if (text) writeEvent("delta", { threadKey, text, ts });
+            return;
+          }
+          if (data.type === "tool_step") {
+            writeEvent("tool_step", {
+              threadKey,
+              toolName: data.toolName ?? "tool",
+              target: data.target ?? "",
+              status: data.status ?? "running",
+              callId: data.callId ?? null,
+              ts
+            });
+            return;
+          }
+          if (data.type === "message" && data.event && typeof data.event === "object") {
+            const ev = data.event;
+            const msg = {
+              id: Number.isInteger(ev.seq) ? `seq:${ev.seq}` : String(ev.eventId ?? ev.id ?? `evt:${Date.now()}`),
+              ...(Number.isInteger(ev.seq) ? { seq: ev.seq } : {}),
+              role: ev.role === "user" ? "user" : "assistant",
+              text: String(ev.text ?? ""),
+              at: ev.ts ?? ev.at ?? ts
+            };
+            if (msg.text && recordSeen(msg)) {
+              writeEvent("message", { threadKey, message: msg });
+            }
+            return;
+          }
+          if (data.op === "turn_settled" || data.type === "state") {
+            const status = data.status ?? (data.op === "turn_settled" ? "idle" : null);
+            if (status) {
+              lastStatus = status;
+              writeEvent("state", { threadKey, status, activeTurn: data.activeTurn ?? null, ts });
+            }
+          }
+        };
+
+        const cleanup = () => {
+          if (closed) return;
+          closed = true;
+          (runtime.events ?? events).off("coding-event", onCodingEvent);
+          if (pollTimer) { clearInterval(pollTimer); pollTimer = null; }
+          if (heartbeatTimer) { clearInterval(heartbeatTimer); heartbeatTimer = null; }
+        };
+        req.on("close", cleanup);
+        res.on("close", cleanup);
+
+        // Emit initial snapshot (filtered by afterSeq when reconnecting).
+        try {
+          const detail = typeof supervisor.threadDetail === "function"
+            ? await supervisor.threadDetail(threadKey, { limit })
+            : null;
+          const conv = detail?.conversation?.messages
+            ? detail.conversation
+            : (typeof supervisor.threadConversation === "function"
+                ? await supervisor.threadConversation(threadKey, { limit, timeoutMs: 8_000 })
+                : null);
+          const allMsgs = Array.isArray(conv?.messages) ? conv.messages : [];
+          const msgs = afterSeq !== null
+            ? allMsgs.filter((m) => !Number.isInteger(m?.seq) || m.seq > afterSeq)
+            : allMsgs;
+          for (const m of allMsgs) {
+            if (Number.isInteger(m?.seq) && (lastSentSeq === null || m.seq > lastSentSeq)) {
+              lastSentSeq = m.seq;
+            }
+            if (m?.id) seenIds.add(m.id);
+          }
+          lastStatus = detail?.status ?? detail?.state ?? null;
+          writeEvent("snapshot", {
+            threadKey,
+            status: lastStatus,
+            activeTurn: detail?.activeTurn ?? null,
+            messages: msgs,
+            hasOlder: Boolean(conv?.hasOlder),
+            oldestMessageId: conv?.oldestMessageId ?? null,
+            ts: new Date().toISOString()
+          });
+        } catch {
+          writeEvent("snapshot", {
+            threadKey,
+            status: null,
+            messages: [],
+            hasOlder: false,
+            oldestMessageId: null,
+            ts: new Date().toISOString()
+          });
+        }
+
+        if (closed) return;
+        (runtime.events ?? events).on("coding-event", onCodingEvent);
+
+        // Poll bridge for remote/non-coding threads whose live events don't fire locally.
+        if (matchChatIds.size === 0 || typeof supervisor.threadConversation === "function") {
+          pollTimer = setInterval(async () => {
+            if (closed || pollInFlight) return;
+            if (matchChatIds.size > 0 && !supervisor.isRemote) return;
+            pollInFlight = true;
+            try {
+              const detail = typeof supervisor.threadDetail === "function"
+                ? await supervisor.threadDetail(threadKey, { limit })
+                : null;
+              const conv = detail?.conversation?.messages
+                ? detail.conversation
+                : (typeof supervisor.threadConversation === "function"
+                    ? await supervisor.threadConversation(threadKey, { limit, timeoutMs: 6_000 })
+                    : null);
+              const nextStatus = detail?.status ?? detail?.state ?? null;
+              if (nextStatus && nextStatus !== lastStatus) {
+                lastStatus = nextStatus;
+                writeEvent("state", { threadKey, status: nextStatus, activeTurn: detail?.activeTurn ?? null, ts: new Date().toISOString() });
+              }
+              for (const m of Array.isArray(conv?.messages) ? conv.messages : []) {
+                if (recordSeen(m)) {
+                  writeEvent("message", { threadKey, message: m });
+                }
+              }
+            } catch {
+              // Transient poll failure: keep stream open and retry next tick.
+            } finally {
+              pollInFlight = false;
+            }
+          }, 2500);
+          pollTimer.unref?.();
+        }
+
+        heartbeatTimer = setInterval(() => {
+          writeEvent("heartbeat", { threadKey, ts: new Date().toISOString() });
+        }, 15_000);
+        heartbeatTimer.unref?.();
+        return;
+      }
       if (pathname.startsWith("/fleet/api/")) {
         res.setHeader("Cache-Control", "no-store");
         const acceptsImages = method === "POST" && (
@@ -5634,8 +5876,14 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
         const bucket = url.searchParams.get("bucket") || undefined;
         const status = url.searchParams.get("status") || undefined;
         const limit = url.searchParams.get("limit") ? Number(url.searchParams.get("limit")) : undefined;
+        const rawTasks = runtime.tasks.list({ queue, bucket, status, limit });
+        const userTasks = rawTasks.filter((t) => t.queue === "user");
+        const triagedMap = new Map(
+          (await classifyUserTasks(userTasks)).map((t) => [t.id, { triageCategory: t.triageCategory, triageReason: t.triageReason }])
+        );
+        const tasks = rawTasks.map((t) => triagedMap.has(t.id) ? { ...t, ...triagedMap.get(t.id) } : t);
         return sendJson(res, 200, {
-          tasks: runtime.tasks.list({ queue, bucket, status, limit }),
+          tasks,
           stats: runtime.tasks.stats()
         });
       }
@@ -5656,6 +5904,22 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
         if (!runtime.clarifications?.list) return sendJson(res, 503, { error: "no clarification store" });
         const status = url.searchParams.get("status");
         return sendJson(res, 200, runtime.clarifications.list({ status: status === "null" ? null : (status ?? "pending") }));
+      }
+      if (method === "GET" && pathname === "/tasks/agent-cleanup") {
+        if (!runtime.tasks?.staleAgentTasks) return sendJson(res, 503, { error: "no task store" });
+        const maxAgeDays = Math.max(1, Math.min(365, Number(url.searchParams.get("maxAgeDays")) || 7));
+        const tasks = runtime.tasks.staleAgentTasks({ maxAgeDays });
+        return sendJson(res, 200, { count: tasks.length, maxAgeDays, tasks });
+      }
+      if (method === "POST" && pathname === "/tasks/agent-cleanup") {
+        if (!runtime.tasks?.clearAgentTasks) return sendJson(res, 503, { error: "no task store" });
+        const body = await readJson(req);
+        if (body?.confirmed !== true) {
+          return sendJson(res, 403, { error: "An explicit owner confirmation is required." });
+        }
+        const ids = Array.isArray(body?.ids) ? body.ids : [];
+        const result = runtime.tasks.clearAgentTasks(ids, { reason: body?.reason ?? "owner_cleanup_review" });
+        return sendJson(res, 200, { ok: true, ...result });
       }
       if (method === "GET" && pathname.match(/^\/tasks\/[^/]+$/)) {
         if (!runtime.tasks?.get) return sendJson(res, 503, { error: "no task store" });

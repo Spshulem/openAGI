@@ -813,6 +813,45 @@ export class TaskStore {
     return out;
   }
 
+  // Pending/stale agent-queue tasks eligible for a one-time owner cleanup review.
+  // Never includes actively leased tasks or tasks with open drafts.
+  staleAgentTasks({ maxAgeDays = 7, now = this.clock() } = {}) {
+    const days = Math.max(1, Number(maxAgeDays) || 7);
+    const cutoff = now - days * 86_400_000;
+    const openDrafts = this._openDraftTaskIds();
+    return [...this.tasks.values()]
+      .filter((t) => t.queue === "agent")
+      .filter((t) => !["completed", "cancelled"].includes(t.status))
+      .filter((t) => !this._leaseIsLive(t, now))
+      .filter((t) => !openDrafts.has(t.id))
+      .filter((t) => {
+        const ref = Date.parse(t.updatedAt ?? t.createdAt ?? "");
+        return Number.isFinite(ref) && ref < cutoff;
+      })
+      .sort((a, b) => (a.updatedAt ?? a.createdAt ?? "").localeCompare(b.updatedAt ?? b.createdAt ?? ""));
+  }
+
+  // Cancels only the explicitly named agent-queue task IDs (recoverable in JSONL).
+  // Refuses user-queue IDs and actively leased tasks.
+  clearAgentTasks(ids, { reason = "owner_cleanup_review", now = this.clock() } = {}) {
+    const targetIds = Array.isArray(ids) ? [...new Set(ids.map((id) => String(id ?? "").trim()).filter(Boolean))] : [];
+    const clearedIds = [];
+    const skippedIds = [];
+    for (const id of targetIds) {
+      const task = this.tasks.get(id);
+      if (!task || task.queue !== "agent" || ["completed", "cancelled"].includes(task.status) || this._leaseIsLive(task, now)) {
+        skippedIds.push(id);
+        continue;
+      }
+      this.update(id, {
+        status: "cancelled",
+        resultSummary: String(reason || "owner_cleanup_review").slice(0, 160)
+      });
+      clearedIds.push(id);
+    }
+    return { clearedIds, skippedIds, clearedCount: clearedIds.length };
+  }
+
   // Roll up summary stats for dashboards / health.
   stats() {
     const out = {

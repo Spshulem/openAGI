@@ -678,6 +678,8 @@ export async function readThreadConversation(thread, config, options = {}) {
           if (text.length < clean.length) anyTextTruncated = true;
           passMapped.push({
             id: Number.isInteger(ev.seq) ? `seq:${ev.seq}` : String(ev.eventId ?? `idx:${pass}:${passMapped.length}`),
+            ...(Number.isInteger(ev.seq) ? { seq: ev.seq } : {}),
+            ...(ev.sourceEventKey ? { _sourceEventKey: String(ev.sourceEventKey) } : {}),
             role: options?.requireLive && ev.type === "error" ? "error" : ev.role === "user" ? "user" : "assistant",
             text,
             at: toIso(ev.ts ?? ev.at)
@@ -692,8 +694,32 @@ export async function readThreadConversation(thread, config, options = {}) {
         cursorBeforeSeq = firstSeq;
       }
 
-      const selected = mapped.length > effectiveLimit ? mapped.slice(-effectiveLimit) : mapped;
-      const slicedExtra = mapped.length > effectiveLimit;
+      // Dedupe identical persisted rows within a 60s window while keeping strict ascending seq order.
+      const seenKeys = new Set();
+      const recentNorm = [];
+      const deduped = [];
+      const ordered = mapped.every((m) => Number.isInteger(m.seq))
+        ? [...mapped].sort((a, b) => a.seq - b.seq)
+        : mapped;
+      for (const msg of ordered) {
+        if (msg._sourceEventKey) {
+          if (seenKeys.has(msg._sourceEventKey)) continue;
+          seenKeys.add(msg._sourceEventKey);
+        }
+        const norm = String(msg.text ?? "").replace(/\s+/g, " ").trim().toLowerCase();
+        const tsMs = Date.parse(msg.at ?? "");
+        const dup = norm && recentNorm.some((prev) =>
+          prev.role === msg.role
+          && prev.norm === norm
+          && (Number.isFinite(tsMs) && Number.isFinite(prev.tsMs) ? Math.abs(tsMs - prev.tsMs) <= 60_000 : false)
+        );
+        if (dup) continue;
+        if (norm) recentNorm.push({ role: msg.role, norm, tsMs });
+        const { _sourceEventKey, ...cleanMsg } = msg;
+        deduped.push(cleanMsg);
+      }
+      const selected = deduped.length > effectiveLimit ? deduped.slice(-effectiveLimit) : deduped;
+      const slicedExtra = deduped.length > effectiveLimit;
       const hasOlder = Boolean(hasMoreEvents || slicedExtra);
       const chatMeta = typeof codingStore.getChat === "function" ? codingStore.getChat(chatId) : null;
       const totalCount = Math.max(Number(chatMeta?.eventCount ?? 0) || 0, selected.length);

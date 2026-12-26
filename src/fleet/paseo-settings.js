@@ -9,6 +9,47 @@ const PERMISSION_WORDS = /permission|approval|sandbox|tool.?policy/i;
 const BUSY_STATUSES = new Set(["running", "initializing"]);
 const SETTINGS_TOTAL_TIMEOUT_MS = 25_000;
 const SETTINGS_STEP_TIMEOUT_MS = 12_000;
+const PROVIDER_CATALOG_TTL_MS = 5 * 60 * 1000;
+const PROVIDER_CATALOG_MAX_ENTRIES = 200;
+const DEFAULT_CATALOG_CACHE_SCOPE = {};
+const PROVIDER_CATALOG_CACHES = new WeakMap();
+
+function catalogCacheForFactory(factory) {
+  const scope = typeof factory === "function" ? factory : DEFAULT_CATALOG_CACHE_SCOPE;
+  let cache = PROVIDER_CATALOG_CACHES.get(scope);
+  if (!cache) {
+    cache = new Map();
+    PROVIDER_CATALOG_CACHES.set(scope, cache);
+  }
+  return cache;
+}
+
+export function clearPaseoProviderCatalogCache(factory = null) {
+  catalogCacheForFactory(factory).clear();
+}
+
+function catalogCacheKey(serverId, agent) {
+  return `${clean(serverId) || "local"}|${clean(agent?.cwd, 400) || ""}|${providerFamily(agent?.provider).toLowerCase()}`;
+}
+
+function readCachedProviderCatalog(cache, key, now = Date.now()) {
+  const entry = cache.get(key);
+  if (!entry) return null;
+  if (now - entry.cachedAt >= PROVIDER_CATALOG_TTL_MS) {
+    cache.delete(key);
+    return null;
+  }
+  return entry.snapshot;
+}
+
+function writeCachedProviderCatalog(cache, key, snapshot, provider, now = Date.now()) {
+  if (!providerModelCatalog(snapshot, provider).length) return;
+  if (cache.size >= PROVIDER_CATALOG_MAX_ENTRIES) {
+    const oldestKey = cache.keys().next().value;
+    if (oldestKey !== undefined) cache.delete(oldestKey);
+  }
+  cache.set(key, { snapshot, cachedAt: now });
+}
 
 async function withBoundedTimeout(promise, ms, message) {
   let timer;
@@ -244,38 +285,45 @@ async function refreshedTarget(api, agentId) {
   return { ref, agent: result?.agent ?? ref.current?.() ?? null };
 }
 
-async function readWithApi(api, serverId, agentId) {
+async function readWithApi(api, serverId, agentId, { bypassCatalogCache = false, catalogCache = null } = {}) {
   const { ref, agent } = await refreshedTarget(api, agentId);
   if (!agent || String(agent.id) !== String(agentId)) return { ok: false, status: "wrong-target", detail: "Paseo returned a different session than requested." };
-  let providerSnapshot = null;
+  const cache = catalogCache ?? catalogCacheForFactory(null);
+  const cacheKey = catalogCacheKey(serverId, agent);
+  let providerSnapshot = bypassCatalogCache ? null : readCachedProviderCatalog(cache, cacheKey);
   let catalogError = null;
-  try {
-    if (typeof api?.providers?.snapshot === "function") {
-      providerSnapshot = await withBoundedTimeout(
-        api.providers.snapshot({ cwd: agent.cwd }),
-        SETTINGS_STEP_TIMEOUT_MS,
-        "Paseo provider snapshot timed out."
-      );
+  if (!providerSnapshot) {
+    try {
+      if (typeof api?.providers?.snapshot === "function") {
+        providerSnapshot = await withBoundedTimeout(
+          api.providers.snapshot({ cwd: agent.cwd }),
+          SETTINGS_STEP_TIMEOUT_MS,
+          "Paseo provider snapshot timed out."
+        );
+      }
+      if ((!providerSnapshot || !Array.isArray(providerSnapshot.entries) || providerSnapshot.entries.length === 0)
+        && typeof api?.providers?.waitForReady === "function") {
+        providerSnapshot = await withBoundedTimeout(
+          api.providers.waitForReady({ cwd: agent.cwd, timeoutMs: SETTINGS_STEP_TIMEOUT_MS }),
+          SETTINGS_STEP_TIMEOUT_MS + 500,
+          "Paseo provider catalog wait timed out."
+        );
+      }
+      if ((!providerSnapshot || !Array.isArray(providerSnapshot.entries) || providerSnapshot.entries.length === 0)
+        && typeof api?.providers?.listModels === "function") {
+        const models = await withBoundedTimeout(
+          api.providers.listModels(providerFamily(agent.provider), { cwd: agent.cwd }),
+          SETTINGS_STEP_TIMEOUT_MS,
+          "Paseo provider model list timed out."
+        );
+        providerSnapshot = { entries: [{ provider: providerFamily(agent.provider), models: models?.models ?? models?.entries ?? [] }] };
+      }
+      if (providerSnapshot) {
+        writeCachedProviderCatalog(cache, cacheKey, providerSnapshot, agent.provider);
+      }
+    } catch (err) {
+      catalogError = clampText(String(err?.message ?? "Provider model catalog request failed."), 200);
     }
-    if ((!providerSnapshot || !Array.isArray(providerSnapshot.entries) || providerSnapshot.entries.length === 0)
-      && typeof api?.providers?.waitForReady === "function") {
-      providerSnapshot = await withBoundedTimeout(
-        api.providers.waitForReady({ cwd: agent.cwd, timeoutMs: SETTINGS_STEP_TIMEOUT_MS }),
-        SETTINGS_STEP_TIMEOUT_MS + 500,
-        "Paseo provider catalog wait timed out."
-      );
-    }
-    if ((!providerSnapshot || !Array.isArray(providerSnapshot.entries) || providerSnapshot.entries.length === 0)
-      && typeof api?.providers?.listModels === "function") {
-      const models = await withBoundedTimeout(
-        api.providers.listModels(providerFamily(agent.provider), { cwd: agent.cwd }),
-        SETTINGS_STEP_TIMEOUT_MS,
-        "Paseo provider model list timed out."
-      );
-      providerSnapshot = { entries: [{ provider: providerFamily(agent.provider), models: models?.models ?? models?.entries ?? [] }] };
-    }
-  } catch (err) {
-    catalogError = clampText(String(err?.message ?? "Provider model catalog request failed."), 200);
   }
   const atomic = typeof ref?.applyConfig === "function"
     || typeof api?.agents?.applyConfig === "function"
@@ -296,10 +344,11 @@ async function readWithApi(api, serverId, agentId) {
 export async function readPaseoSessionSettings(config, { serverId, agentId, factory } = {}) {
   if (!config?.paseo?.enabled) return { ok: false, status: "unavailable", detail: "Paseo is not configured." };
   if (!serverId || !agentId) return { ok: false, status: "wrong-target", detail: "Choose one exact Paseo session." };
+  const catalogCache = catalogCacheForFactory(factory);
   try {
     return await withPaseo(boundedSettingsConfig(config), async (client) => {
       const api = await withBoundedTimeout(hostApi(client, serverId), SETTINGS_STEP_TIMEOUT_MS, "Paseo host lookup timed out.");
-      return readWithApi(api, serverId, agentId);
+      return readWithApi(api, serverId, agentId, { catalogCache });
     }, factory);
   } catch (error) {
     return {
@@ -386,10 +435,11 @@ export async function applyPaseoSessionSettings(config, { serverId, agentId, bod
   if (!config?.paseo?.enabled) return { ok: false, status: "unavailable", detail: "Paseo is not configured." };
   const requested = requestedPatch(body);
   if (!Object.keys(requested).length) return { ok: false, status: "invalid", detail: "Choose a model, reasoning effort, speed tier, or permission setting." };
+  const catalogCache = catalogCacheForFactory(factory);
   try {
   return await withPaseo(boundedSettingsConfig(config), async (client) => {
     const api = await withBoundedTimeout(hostApi(client, serverId), SETTINGS_STEP_TIMEOUT_MS, "Paseo host lookup timed out.");
-    const before = await readWithApi(api, serverId, agentId);
+    const before = await readWithApi(api, serverId, agentId, { catalogCache });
     if (!before.ok) return before;
     if (body.targetFingerprint && body.targetFingerprint !== before.settings.targetFingerprint) return { ok: false, status: "stale-target", detail: "The session changed since it was read. Refresh before changing settings." };
     if (before.settings.status === "pending") return { ok: false, status: "pending", settings: before.settings, detail: "A pending permission request must be answered in its card; settings cannot clear or approve it." };
@@ -409,7 +459,10 @@ export async function applyPaseoSessionSettings(config, { serverId, agentId, bod
       };
     }
     const errors = validatePatch(patch, validationSettings);
-    if (errors.length) return { ok: false, status: "unsupported", settings: before.settings, detail: errors.join(" ") };
+    if (errors.length) {
+      catalogCache.delete(catalogCacheKey(serverId, before.agent));
+      return { ok: false, status: "unsupported", settings: before.settings, detail: errors.join(" ") };
+    }
     const permission = findPermissionFeature(before.agent);
     const serviceTier = findServiceTierFeature(before.agent);
     try {
@@ -419,9 +472,10 @@ export async function applyPaseoSessionSettings(config, { serverId, agentId, bod
         serviceTierWrite: serviceTier?.write ?? null
       });
     } catch (error) {
+      catalogCache.delete(catalogCacheKey(serverId, before.agent));
       return { ok: false, status: "failed", settings: before.settings, detail: clampText(String(error?.message ?? "Paseo rejected the settings change."), 240) };
     }
-    const after = await readWithApi(api, serverId, agentId);
+    const after = await readWithApi(api, serverId, agentId, { catalogCache });
     if (!after.ok) return { ok: false, status: "unconfirmed", detail: "Paseo accepted a settings request but the target could not be read back." };
     const mismatch = Object.entries(patch).find(([name, value]) => after.settings.current?.[name] !== value);
     if (mismatch) return { ok: false, status: "unconfirmed", settings: after.settings, detail: `Paseo did not confirm the requested ${mismatch[0]} setting.` };
