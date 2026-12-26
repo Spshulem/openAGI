@@ -15,7 +15,7 @@
 // `missing`, so the caller can ask the owning agent for it before surfacing the
 // ask, or label the gap honestly if the agent cannot be reached.
 
-import { iconsToWords, stripEmphasis } from "./decision-view.js";
+import { iconsToWords, stripEmphasis, stripHandoffPreamble } from "./decision-view.js";
 import { isServiceTurn } from "./goal-contract.js";
 import { clampText, parsePrRef, redactSecrets } from "./contracts.js";
 
@@ -1201,16 +1201,16 @@ export function buildDecisionContext({
 
   // 1. Goal + what this is.
   const rawGoalFromTracked = activeGoal?.goal && !isDecisionBoilerplate(activeGoal.goal)
-    ? prose(activeGoal.goal, 600) : null;
+    ? prose(stripHandoffPreamble(activeGoal.goal), 900) : null;
   const lowSignalTrackedGoal = rawGoalFromTracked
     ? isLowSignalGoal(rawGoalFromTracked, { sessionTitle, project })
     : false;
   const goalFromTracked = lowSignalTrackedGoal ? null : rawGoalFromTracked;
   const rawStoryFromPr = prUserStory(prMeta?.rawBody ?? prMeta?.bodySummary);
   const storyFromPr = rawStoryFromPr && !/^@[a-z0-9_-]{2,39}[,:\s]/i.test(rawStoryFromPr.trim()) ? rawStoryFromPr : null;
-  const substantiveFirstReq = req.first && !isLowSignalGoal(req.first, { sessionTitle, project }) ? req.first : null;
+  const substantiveFirstReq = req.first && !isLowSignalGoal(req.first, { sessionTitle, project }) ? prose(stripHandoffPreamble(req.first), 900) : null;
   const substantiveReviewContext = reviewBrief?.context && !/^you asked/i.test(String(reviewBrief.context)) && !isDecisionBoilerplate(reviewBrief.context) && !isLowSignalGoal(reviewBrief.context, { sessionTitle, project })
-    ? prose(reviewBrief.context, 600)
+    ? prose(stripHandoffPreamble(reviewBrief.context), 900)
     : null;
   const prGoalLine = prName && prTitle && !isLowSignalGoal(prTitle) ? `${prName}: ${prTitle}` : null;
   const operationalFallbackGoal = ["stuck", "owner-step", "deliver", "suggestion", "work-blocker"].includes(String(question?.kind ?? ""))

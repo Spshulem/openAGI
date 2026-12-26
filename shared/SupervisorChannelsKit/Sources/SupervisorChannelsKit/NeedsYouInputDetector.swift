@@ -50,6 +50,26 @@ public enum NeedsYouInputDetector {
         "input",
         "fill in",
         "answer question",
+        "i'll provide",
+        "i’ll provide",
+        "i will provide",
+        "i'll share",
+        "i’ll share",
+        "i will share",
+        "i'll send",
+        "i’ll send",
+        "i will send",
+        "i'll paste",
+        "i’ll paste",
+        "i will paste",
+        "i'll enter",
+        "i’ll enter",
+        "i will enter",
+        "i'll supply",
+        "i’ll supply",
+        "i will supply",
+        "let me provide",
+        "let me share",
     ]
 
     /// Returns `true` when `explicitFlag == true`, OR when the trimmed label
@@ -100,6 +120,9 @@ public enum NeedsYouInputDetector {
             .joined(separator: " ")
             .lowercased()
 
+        if combined.contains("file path") || combined.contains("local file") || combined.contains("path") {
+            return "Type local file path (e.g. ~/Movies/clip.mp4)…"
+        }
         if combined.contains("domain") || combined.contains("hostname") || combined.contains("subdomain") {
             return "Type domain (e.g. share.buildbetter.app)…"
         }

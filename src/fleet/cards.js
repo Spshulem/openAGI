@@ -1310,10 +1310,6 @@ function buildRecommendation(question, row, prRef, prefs, prMeta = null, thread 
       const isHoldAlt = altLabel && /\b(?:hold|wait|later|defer|pause|skip|no|decline|keep|stop|cancel)\b/i.test(altLabel);
       return `Recommend: "${primaryLabel}" to resolve ${concreteBlockerSnippet}${altLabel ? (isHoldAlt ? `, or choose "${altLabel}" to hold` : `, or choose "${altLabel}" instead`) : ""}.`;
     }
-    if (altLabel) {
-      return `Recommend: "${primaryLabel}" to move forward now, or "${altLabel}" to take the alternative path.`;
-    }
-    return `Recommend: "${primaryLabel}" to unblock and continue this task.`;
   }
   if (concreteBlockerSnippet) {
     return `Recommend: Unblock ${concreteBlockerSnippet} so the session can continue.`;
@@ -1386,7 +1382,9 @@ function buildDecisionBrief(question, row, { kind, headline = "", sessionTitle =
     fallbackWhatChanged = [header, cleanAgent].filter(Boolean).join("\n\n");
   } else if (agentSummary) {
     fallbackWhatChanged = clampTailLines(cleanBriefProse(agentSummary), 520);
-  } else if (question.body && !isMechanicalReadyBody(question.body) && question.kind !== "agent-card") {
+  } else if (question.askContext && cleanBriefProse(question.askContext)) {
+    fallbackWhatChanged = clampTailLines(cleanBriefProse(question.askContext), 520);
+  } else if (question.body && !isMechanicalReadyBody(question.body)) {
     fallbackWhatChanged = clampTextLines(cleanBriefProse(question.body), 480);
   }
   if (permPrefix) {
@@ -1646,7 +1644,7 @@ function buildSummary(question, row, { headline = "", prMeta = null, agentSummar
   return clampText(redactSecrets(withHint || row?.reason || "Waiting for your decision."), 460);
 }
 
-const SIGN_IN_ASK_RE = /\b(?:sign[- ]?in|log[- ]?in|sso|credentials?|2fa|re-?auth(?:enticat\w*)?)\b/i;
+const SIGN_IN_ASK_RE = /\b(?:sign[- ]?in|log[- ]?in|sso|credentials?|2fa|re-?auth(?:enticat\w*)?|captcha|recaptcha|cloudflare|passkey|human\s+verification|paseo\s+browser|browser\s+tabs?|signed-in\s+session|verify[^.\n]{0,40}dashboard)\b/i;
 
 export function extractSignInMeta(question, row) {
   const blob = [question?.title, question?.body, question?.askContext, row?.lastAgentFull, row?.lastAgentText]
@@ -1660,20 +1658,38 @@ export function extractSignInMeta(question, row) {
   const isAwsSso = /\baws\s+sso|buildbetterprodoperator|awsapps\.com\b/i.test(blob);
   const isYouTubeStudio = /\byoutube\s+studio|studio\.youtube\.com|studio\s+access|@buildbetterai\b/i.test(blob);
   const isAppStoreConnect = /\bapp\s+store\s+connect|appstoreconnect\.apple\.com\b/i.test(blob);
+  const isSlackApps = /\bslack\b[^.\n]{0,60}\b(?:marketplace|app|submission|recaptcha|captcha|dashboard|api\.slack\.com)\b|\bapi\.slack\.com\b/i.test(blob);
+  const isOpenAI = /\bopenai\b[^.\n]{0,60}\b(?:auth|cloudflare|verification|dashboard|platform\.openai\.com)\b|\bplatform\.openai\.com\b/i.test(blob);
+  const isAnthropic = /\banthropic\b[^.\n]{0,60}\b(?:auth|cloudflare|verification|dashboard|console\.anthropic\.com)\b|\bconsole\.anthropic\.com\b/i.test(blob);
+  const isGoodreads = /\bgoodreads\b/i.test(blob);
+  const isZoomMarketplace = /\bzoom\b[^.\n]{0,60}\b(?:marketplace|declaration|review|app)\b|\bmarketplace\.zoom\.us\b/i.test(blob);
   const defaultUrl = isPlayConsole
     ? "https://play.google.com/console"
-    : (isYouTubeStudio ? "https://studio.youtube.com" : (isAppStoreConnect ? "https://appstoreconnect.apple.com" : null));
+    : (isYouTubeStudio ? "https://studio.youtube.com"
+      : (isAppStoreConnect ? "https://appstoreconnect.apple.com"
+        : (isSlackApps ? "https://api.slack.com/apps"
+          : (isOpenAI ? "https://platform.openai.com"
+            : (isAnthropic ? "https://console.anthropic.com"
+              : (isGoodreads ? "https://www.goodreads.com/ap/signin"
+                : (isZoomMarketplace ? "https://marketplace.zoom.us" : null)))))));
   const url = urlMatch ? urlMatch[0].replace(/[.,;!?]+$/, "") : defaultUrl;
   const ssoCode = ssoCodeMatch ? ssoCodeMatch[1] : null;
   const email = emailMatch ? emailMatch[1] : null;
   const host = /\bbuildbot\s*3\b/i.test(blob) ? "buildbot3" : (/\bchrome\b/i.test(blob) ? "Chrome on your Mac" : (/\bsafari\b/i.test(blob) ? "Safari on your Mac" : null));
-  if (!url && !ssoCode && !email && !host && !isPlayConsole && !isAwsSso && !isYouTubeStudio && !isAppStoreConnect) return null;
+  if (!url && !ssoCode && !email && !host && !isPlayConsole && !isAwsSso && !isYouTubeStudio && !isAppStoreConnect && !isSlackApps && !isOpenAI && !isAnthropic && !isGoodreads && !isZoomMarketplace) return null;
+  const requiresBrowserTakeover = /\b(?:sign[- ]?in|log[- ]?in|captcha|recaptcha|cloudflare|passkey|human\s+verification|2fa|re-?auth|paseo\s+browser|browser\s+tabs?|signed-in\s+session|verify[^.\n]{0,40}dashboard)\b/i.test(blob);
   const label = isPlayConsole
     ? "Open Google Play Console"
     : (isAwsSso
         ? `Open AWS SSO${ssoCode ? ` (${ssoCode})` : ""}`
-        : (isYouTubeStudio ? "Open YouTube Studio" : (isAppStoreConnect ? "Open App Store Connect" : "Open sign-in page")));
-  return { url, ssoCode, email, host, isPlayConsole, isAwsSso, isYouTubeStudio, isAppStoreConnect, label };
+        : (isYouTubeStudio ? "Open YouTube Studio"
+          : (isAppStoreConnect ? "Open App Store Connect"
+            : (isSlackApps ? "Open Slack Apps"
+              : (isOpenAI ? "Open OpenAI Console"
+                : (isAnthropic ? "Open Anthropic Console"
+                  : (isGoodreads ? "Open Goodreads Sign-in"
+                    : (isZoomMarketplace ? "Open Zoom Marketplace" : "Open sign-in page"))))))));
+  return { url, ssoCode, email, host, isPlayConsole, isAwsSso, isYouTubeStudio, isAppStoreConnect, requiresBrowserTakeover, label };
 }
 
 function buildSignInActionHint(question, row) {
@@ -2437,7 +2453,17 @@ export function buildSupervisorCard(
         ssoCode: meta.ssoCode ?? null,
         email: meta.email ?? null,
         host: meta.host ?? null,
-        label: meta.label ?? "Open sign-in page"
+        label: meta.label ?? "Open sign-in page",
+        requiresBrowserTakeover: Boolean(meta.requiresBrowserTakeover)
+      };
+    })(),
+    browserTakeover: (() => {
+      const meta = extractSignInMeta(question, row);
+      if (!meta || !meta.requiresBrowserTakeover) return null;
+      return {
+        url: meta.url ?? null,
+        label: meta.label ?? "Take Over Browser",
+        requiresBrowserTakeover: true
       };
     })(),
     openChat,

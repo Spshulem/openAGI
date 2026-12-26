@@ -58,6 +58,8 @@ import { PaseoStreamBridge } from "./coding/paseo-stream.js";
 import { CODING_DIRECT_CAPABILITY_ID, DirectRunnerManager, createCodingDirectCapability } from "./coding/direct-runner/index.js";
 import { CodingAuthBroker } from "./coding/auth-broker.js";
 import { BrowserSessionBroker } from "./coding/browser/broker.js";
+import { SteelCdpAdapter } from "./coding/browser/steel-adapter.js";
+import { validateUpstreamBrowserUrl } from "./coding/browser/relay.js";
 import { attachCodingBrowserRelay } from "./coding/browser/relay.js";
 import { createHubProactiveGuard, isProactiveSupervisorText, latestProactiveMessageAtMs } from "./fleet/proactive-gate.js";
 import { CHECKIN_JOB_ID, CHECKIN_JOB_KIND, CHECKIN_JOB_NAME, CHECKIN_JOB_TASK } from "./fleet/checkin-compose.js";
@@ -449,11 +451,36 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
     }
     return codingAuthBroker;
   };
+  const getBrowserUpstream = () => {
+    const env = options.env ?? process.env;
+    const rawUrl = env.OPENAGI_BROWSER_UPSTREAM_URL;
+    if (!rawUrl) return null;
+    const origin = validateUpstreamBrowserUrl(rawUrl);
+    if (!origin) return null;
+    return {
+      origin,
+      token: env.OPENAGI_BROWSER_UPSTREAM_TOKEN || null
+    };
+  };
   const getCodingBrowserBroker = () => {
     if (!codingBrowserBroker) {
+      const env = options.env ?? process.env;
+      const steelBaseUrl = env.OPENAGI_STEEL_BASE_URL || null;
+      let steelAdapter = options.codingBrowserOptions?.steelAdapter ?? null;
+      if (!steelAdapter && steelBaseUrl) {
+        try {
+          steelAdapter = new SteelCdpAdapter({
+            baseUrl: steelBaseUrl,
+            allowPrivateLan: env.OPENAGI_STEEL_ALLOW_PRIVATE_LAN === "1"
+          });
+        } catch (err) {
+          logOperationalEvent("coding-steel-adapter-invalid", { component: "browser", reason: err?.code ?? "invalid_config" }, "warn");
+        }
+      }
       codingBrowserBroker = new BrowserSessionBroker({
         dataDir,
         leaseManager: getCodingLeases(),
+        ...(steelAdapter ? { steelAdapter } : {}),
         ...(options.codingBrowserOptions ?? {}),
         onEvent: (ev, payload) => events.emit(ev, payload)
       });
@@ -5064,6 +5091,46 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
       }
       if (pathname.startsWith("/coding/api/")) {
         res.setHeader("Cache-Control", "no-store");
+        if (pathname.startsWith("/coding/api/browser/")) {
+          const upstream = getBrowserUpstream();
+          if (upstream) {
+            try {
+              const targetUrl = `${upstream.origin}${req.url}`;
+              const headers = {};
+              if (req.headers["content-type"]) headers["content-type"] = req.headers["content-type"];
+              if (req.headers.accept) headers.accept = req.headers.accept;
+              if (upstream.token) headers.authorization = `Bearer ${upstream.token}`;
+              let bodyBuf = undefined;
+              if (method !== "GET" && method !== "HEAD") {
+                const chunks = [];
+                let total = 0;
+                for await (const chunk of req) {
+                  total += chunk.length;
+                  if (total > 256 * 1024) {
+                    return sendJson(res, 413, { error: "Request body too large." });
+                  }
+                  chunks.push(chunk);
+                }
+                bodyBuf = chunks.length ? Buffer.concat(chunks) : undefined;
+              }
+              const upstreamRes = await fetch(targetUrl, {
+                method,
+                headers,
+                body: bodyBuf,
+                redirect: "manual"
+              });
+              const outBuf = Buffer.from(await upstreamRes.arrayBuffer());
+              const outHeaders = { "cache-control": "no-store" };
+              const ct = upstreamRes.headers.get("content-type");
+              if (ct) outHeaders["content-type"] = ct;
+              res.writeHead(upstreamRes.status, outHeaders);
+              res.end(outBuf);
+              return;
+            } catch (err) {
+              return sendJson(res, 502, { error: "upstream_browser_unreachable", detail: String(err?.message ?? "fetch failed").slice(0, 120) });
+            }
+          }
+        }
         const codingActor = resolveRequestActor();
         const codingPrincipalSpec = (mobileNodeRoute && nodeScopedAuth && requestNodeId)
           ? { via: "phone", nodeId: requestNodeId }
@@ -6633,7 +6700,11 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
   const codingBrowserRelay = attachCodingBrowserRelay({
     getBroker: () => getCodingBrowserBroker(),
     nodeRegistry,
-    getAuthToken
+    getAuthToken,
+    upstream: () => {
+      const up = getBrowserUpstream();
+      return up ? { baseUrl: up.origin, token: up.token } : null;
+    }
   });
   const speechRelay = attachG2SpeechRelay(server, { nodeRegistry, getChannel: () => channels?.g2, upgrades: mobileProfile ? [...mobileRefusedUpgrades(), deviceModelRelay, codingBrowserRelay] : [voiceRelay, deviceModelRelay, codingBrowserRelay] });
   const app = {

@@ -54,7 +54,7 @@ export function iconsToWords(text) {
     .replace(/(^|[\s|(:])⚠\uFE0F?(?=\s*(?:$|[|,;.)]))/gmu, "$1warning")
     .replace(/[✅✔☑❌✖✗⚠]\uFE0F?\s*/gu, "");
 }
-const GENERIC_REC_RE = /\bif the caveats above look right\b|\bpick another option\b|\breply below\b|\bopen details\b|^\s*(?:recommend:\s*)?session finished\b/i;
+const GENERIC_REC_RE = /\bif the caveats above look right\b|\bpick another option\b|\breply below\b|\bopen details\b|^\s*(?:recommend:\s*)?session finished\b|^\s*(?:recommend:\s*)?review the latest context on\b|\bto\s+move\s+forward\s+now,\s+or\b|\bto\s+take\s+the\s+alternative\s+path\b|\bto\s+unblock\s+and\s+continue\s+this\s+task\b/i;
 const WAITS_FOR_REVIEW_RE = /\b(?:wait|after\s+(?:review|approval)|once\s+(?:reviewed|approved)|when\s+(?:reviewed|approved)|teammate|reviewer|stop\s+at)\b/i;
 const STOP_WORDS = new Set(["the", "and", "for", "with", "both", "then", "now", "this", "that", "them", "its", "all", "a", "an", "to", "of", "on", "or", "it"]);
 
@@ -324,10 +324,12 @@ export const ADMIN_BYPASS_NOTE = "Admin bypass: merges without the required revi
 // Detects open-ended / meta-verb placeholder action labels that ask the owner
 // to supply information instead of naming a concrete choice (e.g. "Choose a
 // domain", "Name Studio owner", "Identify TikTok owner", "Provide API key",
-// "Answer question"). Concrete action choices ("Approve both", "Merge #11295",
-// "Wait for CI", "Review #449", "Open thread") always return false.
+// "Answer question", "I'll provide a local file path"). Concrete action choices
+// ("Approve both", "Merge #11295", "Wait for CI", "Review #449", "Open thread")
+// always return false.
 const INPUT_SEEKING_EXACT_RE = /^(?:answer(?:\s+(?:the\s+|this\s+)?questions?)?|reply(?:\s+(?:below|here|with\s+(?:your\s+)?(?:answer|details?|instructions?|guidance|choice|value)))?|type(?:\s+(?:your\s+)?(?:answer|response|reply|value|here))?|custom(?:\s+(?:answer|reply|input|value))?|other)$/i;
 const INPUT_SEEKING_META_VERB_RE = /^(?:choose|pick|select|name|identify|provide|enter|specify|supply|share|tell|give|explain|describe|clarify|decide)\b(?:\s+(.+))?$/i;
+const INPUT_SEEKING_FIRST_PERSON_RE = /^(?:i['’]ll|i\s+will|let\s+me)\s+(?:provide|share|give|send|paste|enter|upload|supply|specify|name|type)\b/i;
 const INPUT_SEEKING_DEFER_EXCEPTION_RE = /^decide\s+(?:later|tomorrow|next\s+\w+)$/i;
 
 export function isInputSeekingActionLabel(label) {
@@ -339,11 +341,13 @@ export function isInputSeekingActionLabel(label) {
   if (!clean) return false;
   if (INPUT_SEEKING_DEFER_EXCEPTION_RE.test(clean)) return false;
   if (INPUT_SEEKING_EXACT_RE.test(clean)) return true;
+  if (INPUT_SEEKING_FIRST_PERSON_RE.test(clean)) return true;
   return INPUT_SEEKING_META_VERB_RE.test(clean);
 }
 
 export function buildInputPlaceholderForAction(label) {
   const clean = asText(label).trim();
+  if (/\b(?:file\s+path|local\s+file|local\s+path|path)\b/i.test(clean)) return "e.g. ~/Movies/clip.mp4 or /path/to/file";
   if (/\bdomain\b/i.test(clean)) return "e.g. app.example.com";
   if (/\b(?:url|link|endpoint)\b/i.test(clean)) return "https://…";
   if (/\b(?:owner|reviewer|assignee|contact|person|lead)\b/i.test(clean)) return "Name or @handle…";
@@ -351,6 +355,24 @@ export function buildInputPlaceholderForAction(label) {
   if (/\bemail\b/i.test(clean)) return "name@company.com";
   if (/\b(?:key|token|secret|password|credential)\b/i.test(clean)) return "Enter value…";
   return "Type your answer…";
+}
+
+export function stripHandoffPreamble(text) {
+  const raw = asText(text).trim();
+  if (!raw) return "";
+  let cleaned = raw
+    // Drop trailing internal handoff checklists ("### Start here (do NOT redo...) ...").
+    .replace(/\s*#{2,}\s*Start\s+here\b[\s\S]*$/i, "")
+    .replace(/\s*Read\s+[\w./-]+\.md\b[\s\S]*$/i, "")
+    .trim();
+  // Rewrite "You are taking over the <X> production from paused Claude agent (...)"
+  // into plain owner-facing "<X> production".
+  const takeoverMatch = /^You\s+are\s+taking\s+over\s+(?:the\s+)?(.+?)\s+from\s+(?:a\s+|the\s+)?(?:paused|previous|old|rate-limited)\s+(?:Claude|Codex|OpenAI|Anthropic|Paseo|agent)\b[^.]*\.?/i.exec(cleaned);
+  if (takeoverMatch?.[1]) {
+    const rest = cleaned.slice(takeoverMatch[0].length).trim();
+    cleaned = rest ? `${takeoverMatch[1].trim()}. ${rest}` : takeoverMatch[1].trim();
+  }
+  return cleaned.replace(/\s+/g, " ").trim();
 }
 
 export function buildInputPromptForAction(label, { headline = null, decisionQuestion = null, decisionFact = null, askContext = null } = {}) {
@@ -415,15 +437,15 @@ export function buildDecisionView({ ctx = null, options = [], recommendation = n
     const m = QUALIFIED_PR_RE.exec(String(prContext?.ref ?? prRef ?? ""));
     return m ? `PR #${m[2]}` : null;
   })();
-  const rawGoalText = cleanDecisionProse(ctx?.goal, { max: 420 })
-    || cleanDecisionProse(ctx?.assignment, { max: 420 })
+  const rawGoalText = cleanDecisionProse(stripHandoffPreamble(ctx?.goal), { max: 900 })
+    || cleanDecisionProse(stripHandoffPreamble(ctx?.assignment), { max: 900 })
     || (prTitleClean ? `${prNumLabel ? `${prNumLabel}: ` : ""}${prTitleClean}` : null);
   const goalMentionsPr = Boolean(prNumLabel && new RegExp(`#${prNumLabel.replace(/^PR #/, "")}\\b`).test(rawGoalText ?? ""));
   const prSuffix = prTitleClean
     ? (prNumLabel && !goalMentionsPr ? `${prNumLabel}: ${prTitleClean}` : prTitleClean)
     : null;
   const goalText = rawGoalText && prSuffix && !rawGoalText.toLowerCase().includes(prTitleClean.toLowerCase().slice(0, 24))
-    ? clamp(`${rawGoalText.replace(/[.!?]+$/, "")} (${prSuffix}).`, 420)
+    ? clamp(`${rawGoalText.replace(/[.!?]+$/, "")} (${prSuffix}).`, 900)
     : rawGoalText;
   const name = cleanDecisionProse(ctx?.itemName || itemName, { max: 140 });
   const goal = { title: name || null, text: goalText || null, unknown: !goalText };
@@ -478,20 +500,39 @@ export function buildDecisionView({ ctx = null, options = [], recommendation = n
       done.unshift(changeSummary);
     }
   }
+  // 3. Decision: exact choice, each option with its consequence.
+  // The decision is shown as the source states it: a permission prompt's
+  // command and paths are the decision, not routing.
+  const question = cleanDecisionProse(ctx?.decision, { max: 1400, dropRouting: false });
+
+  // When explicit status fields are empty, salvage up to 2 concrete factual
+  // sentences from the owning agent's prose (excluding the question itself)
+  // so cards show real context instead of leaving Status empty.
+  if (!done.length && !blockedList.length && !prs.length) {
+    const qPrefix = (question ?? "").toLowerCase().slice(0, 36);
+    const salvaged = uniq([...agentSentences]
+      .filter((s) => s.length >= 16 && s.length <= 320)
+      .filter((s) => !INTERNAL_SUPERVISOR_STATUS_RE.test(s) && !TRUNCATED_FRAGMENT_RE.test(s) && !isDanglingOrOptionNote(s) && !isPrRow(s))
+      .filter((s) => !UNVERIFIED_RE.test(s) && !mereVerdict.test(s))
+      .filter((s) => !qPrefix || !s.toLowerCase().startsWith(qPrefix)))
+      .slice(0, 2);
+    for (const s of salvaged) {
+      if (BLOCKED_RE.test(s) || isFailure(s)) {
+        if (blockedList.length < 3) blockedList.push(s);
+      } else {
+        done.push(s);
+      }
+    }
+  }
   const doneCapped = done.slice(0, 4);
   const status = {
-    done: doneCapped.map((s) => clamp(s, 480)),
-    blocked: blockedList.map((s) => clamp(s, 480)),
-    unverified: unverified.map((s) => clamp(s, 480)),
+    done: doneCapped.map((s) => clamp(s, 600)),
+    blocked: blockedList.map((s) => clamp(s, 600)),
+    unverified: unverified.map((s) => clamp(s, 600)),
     prs,
     unknown: !doneCapped.length && !blockedList.length && !unverified.length && !prs.length
   };
   if (!doneCapped.length) unknowns.push("Done: nothing confirmed as done in the source");
-
-  // 3. Decision: exact choice, each option with its consequence.
-  // The decision is shown as the source states it: a permission prompt's
-  // command and paths are the decision, not routing.
-  const question = cleanDecisionProse(ctx?.decision, { max: 500, dropRouting: false });
   const decisionText = [ctx?.decision, ...agentTexts].map(asText).join(" ");
   const ctxOptions = Array.isArray(ctx?.options) ? ctx.options : [];
   const rawOptions = (options.length ? options : ctxOptions.map((o) => o.label))

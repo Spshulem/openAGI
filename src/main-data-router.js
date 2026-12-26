@@ -78,6 +78,10 @@ export function mainDataTimeout(method, pathname, timeoutMs = 15_000) {
 export function routeMainData(req, res, url, { pairing, identity, ownerAuthenticated, ownerBearerAuthenticated = false,
   localActor = null, allowInsecureRemote = false, timeoutMs = 15_000, fleetHost = false } = {}) {
   if (!pairing?.remote || !isMainDataRoute(req.method, url.pathname, url.searchParams)) return false;
+  // Local browser broker hosted on a fleetHost (e.g. Distiller -> BuildBot3):
+  // when main proxies /coding/api/browser/* with this host's own owner bearer
+  // token, handle it locally instead of looping back to main or refusing worker-only-node.
+  if (fleetHost && ownerBearerAuthenticated && url.pathname.startsWith("/coding/api/browser/")) return false;
   if (req.headers["x-openagi-main-hop"]) {
     failure(res, 508, "main-routing-loop", "This worker's main connection loops back to another worker.");
     return true;

@@ -503,12 +503,11 @@ struct SupervisorView: View {
                 )
             }
             .navigationDestination(for: NeedsYouRoute.self) { route in
-                let card = (cards + updateCards).first { $0.id == route.cardID }
-                NeedsYouDetailView(
-                    card: card,
-                    isBusy: inFlightCardIDs.contains(route.cardID),
-                    showsTitle: true,
-                    actionCompleted: completedDecisionID == route.cardID,
+                NeedsYouRouteStepperView(
+                    initialCardID: route.cardID,
+                    cards: cards + updateCards,
+                    inFlightCardIDs: inFlightCardIDs,
+                    completedDecisionID: completedDecisionID,
                     onAct: { target, action in handleOrConfirmCardAction(target, action: action) },
                     onReplyInChat: { target in
                         focusCard(target.id)
@@ -3744,11 +3743,41 @@ private struct BoardNeedsYouStage: View {
     @ViewBuilder
     private func row(_ card: SupervisorCard, reason: String?, isWide: Bool, isUpdate: Bool = false) -> some View {
         let label = NeedsYouRowLabel(card: card, reason: reason, isUpdate: isUpdate)
-        Group {
-            if isWide {
-                label.tag(card.id)
-            } else {
-                NavigationLink(value: NeedsYouRoute(cardID: card.id)) { label }
+        let quickChoices: [DecisionChoice] = {
+            guard !isUpdate, !card.hasQuestionWalkthrough, card.kind != "completed", !card.usesLiveMerge else { return [] }
+            let raw = DecisionContract.ownsActions(card)
+                ? DecisionContract.choices(for: card)
+                : DecisionContract.passthrough(NeedsYouActions(card: card).decisions, recommendation: card.decisionView?.recommendation)
+            return Array(raw.filter { !$0.adminBypass && !$0.action.destructive && !$0.action.needsCustomInput && !$0.label.isEmpty }.prefix(2))
+        }()
+        VStack(alignment: .leading, spacing: 6) {
+            Group {
+                if isWide {
+                    label.tag(card.id)
+                } else {
+                    NavigationLink(value: NeedsYouRoute(cardID: card.id)) { label }
+                }
+            }
+            if !quickChoices.isEmpty {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 6) {
+                        ForEach(quickChoices) { choice in
+                            Button {
+                                onAct(card, choice.action)
+                            } label: {
+                                Text(choice.label)
+                                    .font(.caption.weight(choice.recommended ? .semibold : .medium))
+                                    .lineLimit(1)
+                                    .padding(.horizontal, 10)
+                                    .padding(.vertical, 5)
+                                    .background(choice.recommended ? Theme.live : Theme.surfaceFill, in: Capsule())
+                                    .foregroundStyle(choice.recommended ? Color.white : Theme.ink)
+                            }
+                            .buttonStyle(.borderless)
+                            .disabled(inFlightCardIDs.contains(card.id))
+                        }
+                    }
+                }
             }
         }
         .swipeActions(edge: .trailing, allowsFullSwipe: false) {
@@ -3788,6 +3817,76 @@ private struct BoardNeedsYouStage: View {
         let ids = cards.map(\.id) + updates.map(\.id)
         if let selectedCardID, ids.contains(selectedCardID) { return }
         selectedCardID = cards.first?.id
+    }
+}
+
+private struct NeedsYouRouteStepperView: View {
+    let initialCardID: String
+    let cards: [SupervisorCard]
+    let inFlightCardIDs: Set<String>
+    let completedDecisionID: String?
+    let onAct: (SupervisorCard, SupervisorCardAction) -> Void
+    let onReplyInChat: (SupervisorCard) -> Void
+    let onOpenContext: (SupervisorCard) -> Void
+    let onOpenAgentChat: (SupervisorCard) -> Void
+
+    @State private var activeCardID: String?
+
+    private var currentID: String {
+        activeCardID ?? initialCardID
+    }
+
+    private var activeCard: SupervisorCard? {
+        cards.first(where: { $0.id == currentID })
+    }
+
+    private var currentIndex: Int? {
+        cards.firstIndex(where: { $0.id == currentID })
+    }
+
+    private func nextID(after id: String) -> String? {
+        guard let idx = cards.firstIndex(where: { $0.id == id }) else {
+            return cards.first?.id
+        }
+        if idx + 1 < cards.count { return cards[idx + 1].id }
+        if idx > 0 { return cards[idx - 1].id }
+        return nil
+    }
+
+    var body: some View {
+        let idx = currentIndex
+        let stepCaption = idx.map { "\($0 + 1)/\(cards.count)" }
+        let onPrev: (() -> Void)? = idx.flatMap { i in i > 0 ? { activeCardID = cards[i - 1].id } : nil }
+        let onNext: (() -> Void)? = idx.flatMap { i in i + 1 < cards.count ? { activeCardID = cards[i + 1].id } : nil }
+
+        NeedsYouDetailView(
+            card: activeCard,
+            isBusy: inFlightCardIDs.contains(currentID),
+            showsTitle: true,
+            actionCompleted: activeCard == nil && completedDecisionID == currentID,
+            onAct: { target, action in
+                let upcoming = nextID(after: target.id)
+                onAct(target, action)
+                if let upcoming {
+                    activeCardID = upcoming
+                }
+            },
+            onReplyInChat: onReplyInChat,
+            onOpenContext: onOpenContext,
+            onOpenAgentChat: onOpenAgentChat,
+            stepCaption: stepCaption,
+            onStepPrevious: onPrev,
+            onStepNext: onNext
+        )
+        .onAppear {
+            if activeCardID == nil {
+                activeCardID = initialCardID
+            }
+        }
+        .onChange(of: cards.map(\.id)) { _, ids in
+            guard let id = activeCardID, !ids.contains(id) else { return }
+            activeCardID = ids.first
+        }
     }
 }
 
