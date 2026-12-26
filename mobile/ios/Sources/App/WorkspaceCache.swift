@@ -104,17 +104,27 @@ struct WorkspaceCache: Sendable {
             try? Self.writeSnapshot(snapshot, to: file)
             return
         }
+        let seq = sequenceBox.nextSnapshot()
         Task(priority: .utility) {
-            await writer.scheduleSave(snapshot, delay: delay)
+            await writer.scheduleSave(snapshot, sequence: seq, delay: delay)
         }
     }
+
+    private var recentFile: URL { file.deletingPathExtension().appendingPathExtension("recents.json") }
 
     /// Writes immediately on a background actor without blocking `@MainActor`.
     func flushSave(_ snapshot: WorkspaceSnapshot) async {
         await writer.saveNow(snapshot)
     }
 
-    private var recentFile: URL { file.deletingPathExtension().appendingPathExtension("recents.json") }
+    private final class SequenceBox: @unchecked Sendable {
+        private let lock = NSLock()
+        private var snapshotSeq: UInt64 = 0
+        private var recentsSeq: UInt64 = 0
+        func nextSnapshot() -> UInt64 { lock.lock(); defer { lock.unlock() }; snapshotSeq &+= 1; return snapshotSeq }
+        func nextRecents() -> UInt64 { lock.lock(); defer { lock.unlock() }; recentsSeq &+= 1; return recentsSeq }
+    }
+    private let sequenceBox = SequenceBox()
 
     struct RecentChat: Codable, Sendable {
         var key: String
@@ -185,6 +195,7 @@ private actor WorkspaceCacheWriter {
     private let file: URL
     private let recentFile: URL
     private var pendingSnapshot: WorkspaceSnapshot?
+    private var latestSnapshotSeq: UInt64 = 0
     private var snapshotTask: Task<Void, Never>?
     private var pendingRecents: [WorkspaceCache.RecentChat]?
     private var recentsTask: Task<Void, Never>?
@@ -201,7 +212,9 @@ private actor WorkspaceCacheWriter {
         )
     }
 
-    func scheduleSave(_ snapshot: WorkspaceSnapshot, delay: Duration) {
+    func scheduleSave(_ snapshot: WorkspaceSnapshot, sequence: UInt64, delay: Duration) {
+        guard sequence >= latestSnapshotSeq else { return }
+        latestSnapshotSeq = sequence
         pendingSnapshot = snapshot
         snapshotTask?.cancel()
         snapshotTask = Task { [weak self] in

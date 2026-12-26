@@ -315,7 +315,7 @@ async function handleRegister(request, env) {
   const ip = request.headers.get("cf-connecting-ip") || "unknown";
   if (!(await rateLimit(env.REGISTER_LIMITER, `register:${ip}`))) throw new HttpError(429, "rate_limited");
   const body = await readJsonBody(request);
-  const { deviceToken, startToken, env: apnsEnv } = body;
+  const { deviceToken, startToken, activityToken, env: apnsEnv } = body;
   if (typeof deviceToken !== "string" || !HEX_TOKEN.test(deviceToken) || deviceToken.length % 2) {
     throw new HttpError(400, "invalid_deviceToken");
   }
@@ -323,23 +323,38 @@ async function handleRegister(request, env) {
   if (hasStart && (typeof startToken !== "string" || !HEX_TOKEN.test(startToken) || startToken.length % 2)) {
     throw new HttpError(400, "invalid_startToken");
   }
+  const hasActivityToken = activityToken !== undefined && activityToken !== null;
+  if (hasActivityToken && (typeof activityToken !== "string" || !HEX_TOKEN.test(activityToken) || activityToken.length % 2)) {
+    throw new HttpError(400, "invalid_activityToken");
+  }
   if (!ENVS.has(apnsEnv)) throw new HttpError(400, "invalid_env");
 
   await passKey(env); // fail before touching APNs if misconfigured
   const claims = { d: deviceToken.toLowerCase() };
+  if (hasActivityToken) {
+    claims.a = activityToken.toLowerCase();
+  }
   if (hasStart) {
-    // Live Activity support: one broadcast channel per registration.
+    // Live Activity support: prefer a broadcast channel when supported; if
+    // Broadcast Push fails while a direct per-activity token is provided,
+    // keep the direct token so port-443 Live Activity updates still work.
     const jwt = await apnsJwt(env);
     const r = await apnsFetch(
       `${manageHost(apnsEnv)}/1/apps/${bundleId(env)}/channels`,
       { authorization: `bearer ${jwt}`, "content-type": "application/json" },
       { "message-storage-policy": 1, "push-type": "LiveActivity" },
     );
-    if (r.network) throw new HttpError(502, "apns_unreachable");
-    const channelId = r.ok ? r.headers.get("apns-channel-id") : null;
-    if (!channelId) throw new HttpError(502, r.reason ? `channel_${r.reason}` : "channel_create_failed");
-    claims.s = startToken.toLowerCase();
-    claims.ch = channelId;
+    if (r.network) {
+      if (!hasActivityToken) throw new HttpError(502, "apns_unreachable");
+    } else {
+      const channelId = r.ok ? r.headers.get("apns-channel-id") : null;
+      if (channelId) {
+        claims.s = startToken.toLowerCase();
+        claims.ch = channelId;
+      } else if (!hasActivityToken) {
+        throw new HttpError(502, r.reason ? `channel_${r.reason}` : "channel_create_failed");
+      }
+    }
   }
 
   const iat = Math.floor(clock() / 1000);
@@ -414,7 +429,8 @@ function buildRequest(env, p, s, nowSec, jwt) {
       payload: { aps },
     };
   }
-  // activity-update / activity-end: broadcast on the channel.
+  // activity-update / activity-end: broadcast channel when present, or
+  // direct per-activity push token over standard port 443 APNs.
   const aps = {
     timestamp: nowSec,
     event: s.type === "activity-end" ? "end" : "update",
@@ -422,15 +438,27 @@ function buildRequest(env, p, s, nowSec, jwt) {
   };
   if (s.staleAt !== undefined) aps["stale-date"] = s.staleAt;
   if (s.dismissAt !== undefined) aps["dismissal-date"] = s.dismissAt;
+  if (p.ch) {
+    return {
+      url: `${broadcastHost(p.env)}/4/broadcasts/apps/${bid}`,
+      headers: {
+        ...base,
+        "apns-channel-id": p.ch,
+        // Required on broadcasts; the channel stores the most recent message.
+        "apns-expiration": String(nowSec + BROADCAST_TTL_S),
+        "apns-push-type": "liveactivity",
+        "apns-priority": String(s.priority || 5),
+      },
+      payload: { aps },
+    };
+  }
   return {
-    url: `${broadcastHost(p.env)}/4/broadcasts/apps/${bid}`,
+    url: `${apnsHost(p.env)}/3/device/${p.a}`,
     headers: {
       ...base,
-      "apns-channel-id": p.ch,
-      // Required on broadcasts; the channel stores the most recent message.
-      "apns-expiration": String(nowSec + BROADCAST_TTL_S),
+      "apns-topic": `${bid}.push-type.liveactivity`,
       "apns-push-type": "liveactivity",
-      "apns-priority": String(s.priority || 5),
+      "apns-priority": String(s.priority || 10),
     },
     payload: { aps },
   };
@@ -445,7 +473,10 @@ async function handleSend(request, env) {
     throw new HttpError(429, "rate_limited");
   }
   const s = validateSend(body);
-  if (s.type !== "alert" && !p.ch) throw new HttpError(400, "no_live_activity");
+  if (s.type === "activity-start" && (!p.ch || !p.s)) throw new HttpError(400, "no_live_activity");
+  if ((s.type === "activity-update" || s.type === "activity-end") && !p.ch && !p.a) {
+    throw new HttpError(400, "no_live_activity");
+  }
   const jwt = await apnsJwt(env);
   const req = buildRequest(env, p, s, Math.floor(clock() / 1000), jwt);
   const r = await apnsFetch(req.url, req.headers, req.payload);

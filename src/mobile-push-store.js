@@ -49,9 +49,9 @@ export function validatePushRegistration(body) {
   if (approvals !== undefined && typeof approvals !== "boolean") return { ok: false, error: "approvals must be a boolean" };
   if (outcomes !== undefined && typeof outcomes !== "boolean") return { ok: false, error: "outcomes must be a boolean" };
   if (previews !== undefined && !["private", "full"].includes(previews)) return { ok: false, error: 'previews must be "private" or "full"' };
-  // Lock-screen privacy: card text, custom options and approval summaries leave the
-  // main only when the owner chose full previews on that phone.
-  return { ok: true, value: { pass, key, env, activities: activities !== false, alerts: alerts !== false, questions: questions !== false, messages: messages === true, approvals: approvals === true, outcomes: outcomes === true, previews: previews === "full" ? "full" : "private" } };
+  // Default to full E2EE previews so unlocked devices and Notification Center
+  // show actionable context while iOS handles Lock Screen redaction natively.
+  return { ok: true, value: { pass, key, env, activities: activities !== false, alerts: alerts !== false, questions: questions !== false, messages: messages === true, approvals: approvals === true, outcomes: outcomes === true, previews: previews === "private" ? "private" : "full" } };
 }
 
 const copy = (record) => ({
@@ -87,7 +87,7 @@ export class MobilePushStore {
         pendingMessage: record.messages && record.alerts && typeof record.pendingMessage === "string" ? record.pendingMessage : null,
         lastMessage: typeof record.lastMessage === "string" ? record.lastMessage : null,
         approvals: record.approvals === true,
-        previews: record.previews === "full" ? "full" : "private",
+        previews: record.previews === "private" ? "private" : "full",
         approvalsNotified: Array.isArray(record.approvalsNotified) ? record.approvalsNotified.filter((id) => typeof id === "string") : [],
         outcomes: record.outcomes === true,
         outcomesSince: Number.isFinite(Date.parse(record.outcomesSince ?? "")) ? record.outcomesSince : null,
@@ -140,7 +140,7 @@ export class MobilePushStore {
   /// the same pass keeps its activity state, a new pass is a new push-to-start
   /// token whose activity is not ours to update. The notified ids carry over
   /// either way: it is the same phone, which already saw those alerts.
-  put(nodeId, { pass, key, env, activities = true, alerts = true, questions = true, messages = false, approvals = false, outcomes = false, previews = "private" }) {
+  put(nodeId, { pass, key, env, activities = true, alerts = true, questions = true, messages = false, approvals = false, outcomes = false, previews = "full" }) {
     const prior = this.records.get(nodeId);
     const rejection = this.rejections.get(nodeId);
     if (rejection?.passDigest === passDigest(pass)) return { renew: true };
@@ -165,7 +165,7 @@ export class MobilePushStore {
       pendingMessage: messages && alerts ? prior?.pendingMessage ?? null : null,
       lastMessage: prior?.lastMessage ?? null,
       approvals: approvals === true,
-      previews: previews === "full" ? "full" : "private",
+      previews: previews === "private" ? "private" : "full",
       // The relay's verdicts belong to the pass, not the request.
       renew: samePass ? prior.renew === true : false,
       noLiveActivity: samePass ? prior.noLiveActivity === true : false,

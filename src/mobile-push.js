@@ -74,6 +74,42 @@ const sinceMs = (row) => (row.since ? Date.parse(row.since) : -Infinity);
 /// Counts are disjoint session counts, not a count of questions.
 export function buildActivity(state, now = new Date()) {
   const threads = Array.isArray(state?.snapshot?.threads) ? state.snapshot.threads : [];
+  const questions = Array.isArray(state?.questions) ? state.questions : [];
+  const cards = Array.isArray(state?.cards) ? state.cards : [];
+  const questionByThread = new Map();
+  for (const q of questions) {
+    if (!q || q.status !== "open" && q.status !== undefined) continue;
+    if (q.needsYou === false) continue;
+    const keys = Array.isArray(q.threadKeys) && q.threadKeys.length ? q.threadKeys : (q.threadKey ? [q.threadKey] : []);
+    for (const tk of keys) {
+      if (tk && !questionByThread.has(tk)) questionByThread.set(tk, q);
+    }
+  }
+  const cardByThread = new Map();
+  for (const c of cards) {
+    if (!c || c.needsYou === false) continue;
+    const keys = Array.isArray(c.threadKeys) && c.threadKeys.length ? c.threadKeys : (c.threadKey ? [c.threadKey] : []);
+    for (const tk of keys) {
+      if (tk && !cardByThread.has(tk)) cardByThread.set(tk, c);
+    }
+  }
+  const cleanLabel = (raw, max) => {
+    if (typeof raw !== "string") return "";
+    const trimmed = raw.replace(/\s+/g, " ").trim();
+    return trimmed ? capText(trimmed, max) : "";
+  };
+  const projectLabel = (thread) => {
+    const raw = thread?.project || thread?.repo || thread?.workspace || "";
+    if (typeof raw !== "string") return "";
+    const clean = raw.replace(/^#/, "").trim();
+    if (!clean) return "";
+    return capText(clean.includes("/") ? clean.split("/").pop() : clean, 32);
+  };
+  const harnessLabel = (thread) => {
+    const raw = thread?.harness || thread?.source || thread?.provider || thread?.kind || "";
+    return typeof raw === "string" && raw.trim() ? capText(raw.trim().toLowerCase(), 16) : null;
+  };
+
   // `ci`: of the waiting sessions, those waiting on CI (not a fifth group).
   const counts = { you: 0, working: 0, waiting: 0, blocked: 0, ci: 0 };
   const rows = [];
@@ -87,14 +123,53 @@ export function buildActivity(state, now = new Date()) {
     counts[group] += 1;
     if (group === "waiting" && (thread.state === "waiting-ci" || String(thread.pr?.ci?.state).toLowerCase() === "pending")) counts.ci += 1;
     const title = (typeof thread.title === "string" ? thread.title.trim() : "") || key || "Untitled";
-    const reason = thread.watch.waitingOn || (group === "blocked" ? thread.reason || thread.blockers?.[0] : null);
-    const waitingOn = typeof reason === "string" ? reason.trim() : "";
+    const q = questionByThread.get(key) ?? null;
+    const card = cardByThread.get(key) ?? null;
+    const project = projectLabel(thread) || cleanLabel(q?.project ?? card?.project, 32) || null;
+    const harness = harnessLabel(thread);
+    const prNumber = Number.isFinite(Number(thread?.pr?.number)) ? Number(thread.pr.number) : null;
+    const ciChecks = thread?.pr?.ci;
+    const progressTotal = Number.isFinite(Number(ciChecks?.total)) && Number(ciChecks.total) > 0
+      ? Number(ciChecks.total)
+      : (Number.isFinite(Number(thread?.progressTotal)) && Number(thread.progressTotal) > 0 ? Number(thread.progressTotal) : null);
+    const progressDone = progressTotal !== null
+      ? Math.max(0, Math.min(progressTotal, Number(ciChecks?.passed ?? thread?.progressDone ?? 0) || 0))
+      : null;
+
+    let step = "";
+    if (group === "you") {
+      step = cleanLabel(card?.decisionHeadline || q?.decisionHeadline || card?.headline || q?.title, 70)
+        || cleanLabel(thread.watch.waitingOn, 70);
+    } else if (group === "working") {
+      const toolLabel = typeof thread?.currentTool === "string" ? thread.currentTool : (thread?.lastTool ? `Tool: ${thread.lastTool}` : "");
+      step = cleanLabel(thread?.currentStep || thread?.activeGoal || toolLabel || thread?.pr?.title || thread?.branch || thread?.reason, 70)
+        || (prNumber ? `Working on PR #${prNumber}` : "Working");
+    } else if (group === "blocked") {
+      step = cleanLabel(thread.reason || thread.blockers?.[0] || thread.watch.waitingOn, 70);
+    } else if (group === "waiting") {
+      if (prNumber && progressTotal !== null) {
+        step = `PR #${prNumber} · checks ${progressDone}/${progressTotal}`;
+      } else if (prNumber) {
+        const ciState = typeof ciChecks?.state === "string" ? ciChecks.state.toLowerCase() : "";
+        step = ciState ? `PR #${prNumber} · CI ${ciState}` : `Waiting on PR #${prNumber}`;
+      } else {
+        step = cleanLabel(thread.watch.waitingOn || thread.reason, 70);
+      }
+    }
+    const baseWaiting = typeof thread.watch.waitingOn === "string" ? thread.watch.waitingOn.trim() : "";
+    const waitingOn = baseWaiting ? capText(baseWaiting, WAITING_ON_MAX) : (step ? capText(step, WAITING_ON_MAX) : null);
+    const questionId = (group === "you" && typeof (q?.id ?? card?.questionId) === "string") ? (q?.id ?? card?.questionId) : null;
     rows.push({
       key,
       title: capText(title, ROW_TITLE_MAX),
       group,
       waitingOn: waitingOn ? capText(waitingOn, WAITING_ON_MAX) : null,
-      since: isoOrNull(thread.watch.since)
+      since: isoOrNull(thread.watch.since),
+      ...(project ? { project } : {}),
+      ...(step ? { step } : {}),
+      ...(harness ? { harness } : {}),
+      ...(questionId ? { questionId } : {}),
+      ...(progressTotal !== null ? { progressDone, progressTotal } : {})
     });
   }
   rows.sort((a, b) => {
@@ -104,8 +179,23 @@ export function buildActivity(state, now = new Date()) {
     const y = sinceMs(b);
     return x === y ? 0 : y > x ? 1 : -1;
   });
+  const topRows = rows.slice(0, ROWS_MAX);
+  const lead = topRows[0] ?? null;
+  const leadProject = lead?.project ? ` · ${lead.project}` : "";
+  const headline = counts.you > 0
+    ? capText(`${counts.you} need${counts.you === 1 ? "s" : ""} you${leadProject}`, 56)
+    : counts.blocked > 0
+      ? capText(`${counts.blocked} blocked${leadProject}`, 56)
+      : counts.working > 0
+        ? capText(`${counts.working} working${leadProject}`, 56)
+        : counts.waiting > 0
+          ? capText(`${counts.waiting} waiting${leadProject}`, 56)
+          : "Agent sessions";
   return {
-    at: now.toISOString(), counts, rows: rows.slice(0, ROWS_MAX),
+    at: now.toISOString(), counts, rows: topRows,
+    headline,
+    ...(lead?.questionId ? { topQuestionId: lead.questionId } : {}),
+    ...(lead?.key ? { topThreadKey: lead.key } : {}),
     // Sending a push does not mean the underlying scan is fresh.
     observedAt: isoOrNull(state?.snapshot?.at) ?? isoOrNull(state?.lastTickAt),
     // An unreachable Paseo host is not a sourceErrors entry: its prefix is
@@ -152,7 +242,7 @@ const OUTCOMES_WINDOW = 60;
 /// relay is unchanged). `outcome: true` and the "outcome:" id tell a new app
 /// to show it with no buttons and open the catch-up; an older app would show
 /// a plain alert, but older apps never register outcomes: true.
-export function buildOutcomeAlert(item, { previews = "private" } = {}) {
+export function buildOutcomeAlert(item, { previews = "full" } = {}) {
   const questionId = `${OUTCOME_PREFIX}${item.id}`;
   if (previews !== "full") return { questionId, ...PRIVATE_OUTCOME, options: [], threadKey: null, canReply: false, private: true, outcome: true };
   const goal = typeof item.goal === "string" ? item.goal.trim() : "";
@@ -172,7 +262,7 @@ export const PRIVATE_APPROVAL = "An action is waiting for your approval. Open Op
 
 /// Private previews omit card text, custom options and thread context.
 /// The id still opens the exact item.
-export function buildAlert(question, { previews = "private", approvals = false } = {}) {
+export function buildAlert(question, { previews = "full", approvals = false } = {}) {
   if (previews !== "full") {
     // Only fixed permission vocabulary, never arbitrary labels or broader
     // grants. The phone confirms the exact choice against the live card.
@@ -181,11 +271,18 @@ export function buildAlert(question, { previews = "private", approvals = false }
       ? alertOptions(question.options.filter(option => typeof option === "string" && /^(allow|allow once|approve|deny)$/i.test(option))) : [];
     return { questionId: question.id, ...PRIVATE_ALERT, options, threadKey: null, canReply: false, private: true };
   }
-  const title = typeof question?.title === "string" ? question.title.trim() : "";
-  const body = typeof question?.body === "string" ? question.body.trim() : "";
+  const clean = (raw) => typeof raw === "string" ? raw.replace(/\s+/g, " ").trim() : "";
+  const rawTitle = clean(question?.decisionHeadline) || clean(question?.title);
+  const project = clean(question?.project).replace(/^#/, "");
+  const prRef = clean(question?.prRef);
+  const prefix = [project, prRef].filter(Boolean).join(" · ");
+  const title = prefix && rawTitle && !rawTitle.toLowerCase().includes(prefix.toLowerCase())
+    ? `${prefix} — ${rawTitle}`
+    : (rawTitle || prefix || ALERT_FALLBACK_TITLE);
+  const body = clean(question?.decisionFact) || clean(question?.body);
   return {
     questionId: question.id,
-    title: capText(title || ALERT_FALLBACK_TITLE, ALERT_TITLE_MAX),
+    title: capText(title, ALERT_TITLE_MAX),
     body: capText(body, ALERT_BODY_MAX),
     options: alertOptions(question.options),
     threadKey: typeof question.threadKey === "string" ? question.threadKey : null,
@@ -202,7 +299,7 @@ export function approvalNeedsOwner(action) {
 /// The approval plaintext (kind "approval"). The phone shows it with Approve
 /// and Deny, and both go through the same authenticated approve/deny routes
 /// as its Inbox; nothing in here authorizes anything.
-export function buildApproval(action, { previews = "private" } = {}) {
+export function buildApproval(action, { previews = "full" } = {}) {
   const summary = typeof action?.summary === "string" ? action.summary.trim() : "";
   const tool = typeof action?.toolName === "string" && action.toolName ? action.toolName : "a tool";
   return {
@@ -237,6 +334,24 @@ export class MobilePush {
     this.supervisor = supervisor;
     this.pendingActions = pendingActions;
     this.events = events;
+    this.chatStore = chatStore;
+    this.messagePreview = (messageId) => {
+      if (!this.chatStore || typeof messageId !== "string") return null;
+      const parts = messageId.split(":");
+      const targetMsgId = parts.at(-1);
+      const sessionId = parts.length > 1 ? parts.slice(0, -1).join(":") : "devices:supervisor:main";
+      const session = this.chatStore.getSession?.(sessionId) ?? this.chatStore.getSession?.("devices:supervisor:main");
+      const msg = Array.isArray(session?.messages)
+        ? [...session.messages].reverse().find((m) => m && m.id === targetMsgId) ?? [...session.messages].reverse().find((m) => m && m.role === "assistant")
+        : null;
+      if (!msg || typeof msg.content !== "string") return null;
+      const cleanBody = msg.content.replace(/\s+/g, " ").trim();
+      if (!cleanBody) return null;
+      const rawTitle = typeof session?.metadata?.title === "string" && session.metadata.title.trim()
+        ? session.metadata.title.trim()
+        : "Supervisor";
+      return { title: rawTitle, body: cleanBody, threadKey: null };
+    };
     this.relayUrl = String(relayUrl || PUSH_RELAY_DEFAULT).replace(/\/+$/, "");
     this.fetch = fetch;
     this.now = now;
@@ -433,8 +548,21 @@ export class MobilePush {
       if (asks.stop) continue;
       const message = this.store.get(registration.nodeId)?.pendingMessage;
       if (message && registration.messages && registration.alerts) {
-        const plain = { questionId: message, title: "OpenAGI", body: "A message is waiting for you.",
-          options: [], threadKey: null, canReply: false };
+        let msgTitle = "OpenAGI";
+        let msgBody = "A message is waiting for you.";
+        let msgThreadKey = null;
+        if (registration.previews === "full" && typeof this.messagePreview === "function") {
+          try {
+            const preview = this.messagePreview(message);
+            if (preview && typeof preview === "object") {
+              if (typeof preview.title === "string" && preview.title.trim()) msgTitle = capText(preview.title.trim(), ALERT_TITLE_MAX);
+              if (typeof preview.body === "string" && preview.body.trim()) msgBody = capText(preview.body.trim(), ALERT_BODY_MAX);
+              if (typeof preview.threadKey === "string" && preview.threadKey.trim()) msgThreadKey = preview.threadKey.trim();
+            }
+          } catch { /* fallback to generic message copy */ }
+        }
+        const plain = { questionId: message, title: msgTitle, body: msgBody,
+          options: [], threadKey: msgThreadKey, canReply: Boolean(msgThreadKey) };
         const result = await this.send(registration, { type: "alert",
           sealed: sealPushEnvelope(registration.key, "alert", plain), collapseId: "message:" + message.split(":").at(-1) });
         if (!isCurrent()) continue;
@@ -766,6 +894,17 @@ export class MobilePush {
   sendActivity(registration, type, activity, extra) {
     let plain = activity;
     let sealed = sealPushEnvelope(registration.key, "activity", plain);
+    if (sealed.length > SEALED_MAX) {
+      // Shed optional verbose fields first so all rows still fit inside APNs 4 KB budget.
+      plain = {
+        ...plain,
+        rows: plain.rows.map(({ key, title, group, waitingOn, since, questionId }) => ({
+          key, title, group, waitingOn: waitingOn ? capText(waitingOn, WAITING_ON_MAX) : null, since,
+          ...(questionId ? { questionId } : {})
+        }))
+      };
+      sealed = sealPushEnvelope(registration.key, "activity", plain);
+    }
     while (sealed.length > SEALED_MAX && plain.rows.length) {
       plain = { ...plain, rows: plain.rows.slice(0, -1) };
       sealed = sealPushEnvelope(registration.key, "activity", plain);
@@ -773,7 +912,7 @@ export class MobilePush {
     return this.send(registration, { type, sealed, ...extra });
   }
 
-  sealAlert(key, question, previews = "private", approvals = false) {
+  sealAlert(key, question, previews = "full", approvals = false) {
     const plain = buildAlert(question, { previews, approvals });
     const sealed = sealPushEnvelope(key, "alert", plain);
     // Title and body are capped; only many long options can overflow. The
@@ -781,7 +920,7 @@ export class MobilePush {
     return sealed.length > SEALED_MAX ? sealPushEnvelope(key, "alert", { ...plain, options: [] }) : sealed;
   }
 
-  sealApproval(key, action, previews = "private") {
+  sealApproval(key, action, previews = "full") {
     return sealPushEnvelope(key, "approval", buildApproval(action, { previews }));
   }
 

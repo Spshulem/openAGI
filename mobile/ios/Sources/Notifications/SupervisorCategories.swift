@@ -45,7 +45,13 @@ enum SupervisorCategories {
         }
         actions.append(UNNotificationAction(identifier: SupervisorPushContent.dismissAction,
                                             title: SupervisorPushContent.dismissTitle, options: [.authenticationRequired, .foreground]))
-        return UNNotificationCategory(identifier: alert.categoryIdentifier, actions: actions, intentIdentifiers: [])
+        return UNNotificationCategory(
+            identifier: alert.categoryIdentifier,
+            actions: actions,
+            intentIdentifiers: [],
+            hiddenPreviewsBodyPlaceholder: "OpenAGI needs you",
+            options: [.hiddenPreviewsShowTitle]
+        )
     }
 
     // Approve and Deny on a pending action. Fixed titles, so one category
@@ -57,7 +63,7 @@ enum SupervisorCategories {
                                  title: ApprovalPushContent.approveTitle, options: [.authenticationRequired]),
             UNNotificationAction(identifier: ApprovalPushContent.denyAction,
                                  title: ApprovalPushContent.denyTitle, options: [.authenticationRequired, .destructive])
-        ], intentIdentifiers: [])
+        ], intentIdentifiers: [], hiddenPreviewsBodyPlaceholder: "Approval waiting in OpenAGI", options: [.hiddenPreviewsShowTitle])
     }
 
     // Everything that is not a per-question `sq.*` category is kept as is.

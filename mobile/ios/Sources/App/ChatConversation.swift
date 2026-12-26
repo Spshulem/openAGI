@@ -76,11 +76,11 @@ final class ChatConversation {
     var queuedSubmissions: [QueuedChatSubmission] { queue.items }
     // What of the queue was last written to disk (messages main has not
     // taken yet; see ChatHistoryStore.saveQueued).
-    private var savedQueued: [SavedQueuedMessage] = []
+    @ObservationIgnored private var savedQueued: [SavedQueuedMessage] = []
     // Full images of sent turns main has not confirmed yet (see
     // SavedSendingImages), and what of them was last written.
     private var sendingImages: [SavedSendingImages] = []
-    private var savedSending: [SavedSendingImages] = []
+    @ObservationIgnored private var savedSending: [SavedSendingImages] = []
     var editingQueuedID: UUID? { queue.editingID }
     // The open queued-message editor's text. Saving never sends.
     var queuedEditDraft = ""
@@ -148,7 +148,7 @@ final class ChatConversation {
     private(set) var loadingThreadRoots: Set<String> = []
     // Recent turns' focus, by turn id, for Retry and resends (kept across
     // relaunch with the draft; bounded).
-    private var turnFocus: [ChatComposerState.TurnFocus] = []
+    @ObservationIgnored private var turnFocus: [ChatComposerState.TurnFocus] = []
     private(set) var composerFocusRequest = 0
     private(set) var composerRevision = 0
     private(set) var historyStatus: HistoryStatus = .unknown
@@ -163,26 +163,26 @@ final class ChatConversation {
     private let legacyConversationKey: String?
     // Responses can land out of order; one older than the last applied
     // refresh must not replace it.
-    private var refreshIssued = 0
-    private var refreshApplied = 0
-    private var activeRefreshes = 0
-    private var didLoadOlder = false
-    private var forgotten = false
+    @ObservationIgnored private var refreshIssued = 0
+    @ObservationIgnored private var refreshApplied = 0
+    @ObservationIgnored private var activeRefreshes = 0
+    @ObservationIgnored private var didLoadOlder = false
+    @ObservationIgnored private var forgotten = false
     // Finds replies whose stream was lost (see ChatTurnRecovery) while the
     // app is active. Polls history; never holds a stream in the background.
-    private var recoveryTask: Task<Void, Never>?
-    private var recoveryToken = UUID()
-    private var lastPage: ConversationPage?
+    @ObservationIgnored private var recoveryTask: Task<Void, Never>?
+    @ObservationIgnored private var recoveryToken = UUID()
+    @ObservationIgnored private var lastPage: ConversationPage?
     /// The last history read main answered, and since when it has not.
     private(set) var lastSyncAt: Date?
     private(set) var offlineSince: Date?
     // The reply whose `/message` stream is open now, and how to close it.
-    private var openStream: (replyID: UUID, close: @Sendable () -> Void)?
+    @ObservationIgnored private var openStream: (replyID: UUID, close: @Sendable () -> Void)?
     // The reply streaming now and its turn id (nil when main can't know it),
     // the one Send Now interrupts.
-    private var runningReply: (replyID: UUID, requestID: String?)?
+    @ObservationIgnored private var runningReply: (replyID: UUID, requestID: String?)?
     // Between `enterBackground` and the next `resume`.
-    private var isAway = false
+    @ObservationIgnored private var isAway = false
 
     init(thread: ConversationThread, client: DaemonClient, store: ChatHistoryStore, nodeID: String,
          conversationID: String = "main", isReadOnly: Bool = false, preferences: UserDefaults = .standard) {
@@ -1039,24 +1039,55 @@ final class ChatConversation {
             relay.onTermination = { _ in pump.cancel() }
             openStream = (replyID, { relay.finish() })
             defer { if openStream?.replyID == replyID { openStream = nil } }
+            // Coalesce high-frequency streaming deltas (~50ms cadence) so SwiftUI
+            // re-layouts and Markdown re-parses stay bounded while keeping first
+            // token instantaneous.
+            var pendingDelta = ""
+            var pendingDeltaReset = false
+            var lastDeltaFlush = ContinuousClock.now - .milliseconds(100)
+            func flushPendingDelta(into idx: Int) {
+                guard !pendingDelta.isEmpty || pendingDeltaReset else { return }
+                if pendingDeltaReset {
+                    messages[idx].text = pendingDelta
+                    pendingDeltaReset = false
+                } else {
+                    messages[idx].text += pendingDelta
+                }
+                pendingDelta = ""
+                lastDeltaFlush = ContinuousClock.now
+            }
+            defer {
+                if (!pendingDelta.isEmpty || pendingDeltaReset),
+                   let idx = messages.firstIndex(where: { $0.id == replyID }) {
+                    flushPendingDelta(into: idx)
+                }
+            }
             for try await event in events {
                 guard let index = messages.firstIndex(where: { $0.id == replyID }) else { continue }
                 switch event {
                 case .delta(let frame):
                     // Text means main is running the turn, whatever frames
                     // came before it.
-                    messages[index].accepted = true
+                    if !messages[index].accepted { messages[index].accepted = true }
                     // Accepted after the app left: let go now, as
                     // enterBackground does, rather than suspend on it.
-                    if isAway { relay.finish() }
+                    if isAway {
+                        flushPendingDelta(into: index)
+                        relay.finish()
+                    }
                     // The working line stays under the text received so far
                     // until `final` (DESIGN.md); tokens don't clear it.
                     if frame.reset {
-                        messages[index].text = frame.text
+                        pendingDelta = frame.text
+                        pendingDeltaReset = true
                     } else {
-                        messages[index].text += frame.text
+                        pendingDelta += frame.text
+                    }
+                    if ContinuousClock.now - lastDeltaFlush >= .milliseconds(50) {
+                        flushPendingDelta(into: index)
                     }
                 case .final(let frame):
+                    flushPendingDelta(into: index)
                     sawTerminalFrame = true
                     if let reply = frame.reply, !reply.isEmpty {
                         messages[index].text = reply
@@ -1075,6 +1106,7 @@ final class ChatConversation {
                     messages[index].isStreaming = false
                     messages[index].activity = nil
                 case .failure(let frame):
+                    flushPendingDelta(into: index)
                     sawTerminalFrame = true
                     if frame.code == "stopped" {
                         // Send Now stopped it: not a fault, nothing to retry.
@@ -1092,6 +1124,7 @@ final class ChatConversation {
                         )
                     }
                 case .status(let frame):
+                    flushPendingDelta(into: index)
                     if messages[index].isStreaming, let label = frame.activityLabel {
                         messages[index].activity = label
                     }
@@ -1216,7 +1249,7 @@ final class ChatConversation {
     // running (in case /events is down): keep checking while active.
     // Also while history can't be read (so "retrying" is true) and while
     // main runs a turn here (so the status line follows it if /events drops).
-    private var needsPolling: Bool {
+    var needsPolling: Bool {
         messages.contains(where: { $0.isDetached || ChatTurnRecovery.checksReceipt($0) }) || (hubQueueAvailable && (!queue.isEmpty || hubRunning != nil || !hubParallelRunning.isEmpty || !removeAfterUpload.isEmpty))
             || offlineSince != nil || !(lastPage?.inFlight ?? []).isEmpty
     }

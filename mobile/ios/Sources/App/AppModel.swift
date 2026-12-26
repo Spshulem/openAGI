@@ -58,6 +58,8 @@ final class AppModel {
     private(set) var snapshot: Snapshot?
     private(set) var lastOutcome: RefreshOutcome?
     private(set) var isRefreshingToday = false
+    @ObservationIgnored private var lastRefreshDataAt: Date?
+    @ObservationIgnored private var lastSeenReconnectCount = 0
     private(set) var completingTaskIDs: Set<String> = []
     private(set) var workspace: WorkspaceSnapshot
     private(set) var tasksErrors: [String: String] = [:]
@@ -111,6 +113,11 @@ final class AppModel {
             persistFleetSnapshot(state: latestFleetState, hierarchy: latestFleetHierarchy, fetchedAt: Date())
             // Widgets and complications show the same Needs You count the app does.
             publishSupervisorGlance()
+            if let latestFleetState, !credentials.isEmbedded {
+                Task { @MainActor in
+                    await PushRegistrar.shared.syncLocalLiveActivity(from: latestFleetState)
+                }
+            }
         }
     }
     var latestFleetHierarchy: FleetHierarchyResponse? = nil {
@@ -464,6 +471,7 @@ final class AppModel {
     // Refresh the observable model as well as disk, and invalidate both lists.
     func refreshData() async {
         guard isActive else { return }
+        lastRefreshDataAt = Date()
         bumpTasksGeneration()
         workspace.inboxFetchedAt = nil
         inboxGeneration += 1
@@ -807,7 +815,7 @@ final class AppModel {
                     workspace.tasks[key] = tasks
                     workspace.tasksFetchedAt[key] = generation == tasksGeneration ? Date() : nil
                     tasksErrors[key] = nil
-                    await workspaceCache.flushSave(workspace)
+                    workspaceCache.scheduleSave(workspace)
                 } catch {
                     guard isActive, !Task.isCancelled else { return }
                     workspace.tasksFetchedAt[key] = nil
@@ -837,7 +845,7 @@ final class AppModel {
                 guard isActive, !Task.isCancelled else { return }
                 workspace.inboxFetchedAt = pendingActionsError == nil && clarificationsError == nil
                     && generation == inboxGeneration ? Date() : nil
-                await workspaceCache.flushSave(workspace)
+                workspaceCache.scheduleSave(workspace)
             } while isActive && !Task.isCancelled && generation != inboxGeneration
         }
         inboxRefresh = running
@@ -949,8 +957,16 @@ final class AppModel {
         case .fleet:
             fleetGeneration += 1
         case .hello:
-            // A (re)connected stream may have missed updates while it was down.
-            Task { await refreshData() }
+            // A (re)connected stream may have missed updates while it was down,
+            // but skip a redundant full refresh if one just ran within 5s and
+            // this is the initial hello rather than a reconnect.
+            let reconnects = streamReconnectCount
+            let isReconnect = reconnects > lastSeenReconnectCount
+            lastSeenReconnectCount = reconnects
+            let recentlyRefreshed = lastRefreshDataAt.map { Date().timeIntervalSince($0) < 5 } ?? false
+            if isReconnect || !recentlyRefreshed {
+                Task { await refreshData() }
+            }
             Task { await conversations.refreshOpenChats() }
         case .unknown:
             break

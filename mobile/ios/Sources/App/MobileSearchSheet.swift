@@ -89,12 +89,7 @@ enum MobileSearchRanking {
 
     static func parseISODate(_ raw: String?) -> Date? {
         guard let raw = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else { return nil }
-        let fractional = ISO8601DateFormatter()
-        fractional.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        if let date = fractional.date(from: raw) { return date }
-        let standard = ISO8601DateFormatter()
-        standard.formatOptions = [.withInternetDateTime]
-        return standard.date(from: raw)
+        return CachedISO8601Parser.parse(raw, allowDateOnly: true)
     }
 
     static func relevanceTier(query: String, primary: String, secondary: [String?] = [], deepText: String? = nil) -> Int? {
@@ -521,7 +516,8 @@ struct MobileSearchSheet: View {
 
     private var threadsByKey: [String: FleetThread] {
         Dictionary(
-            uniqueKeysWithValues: (model.latestFleetState?.snapshot?.threads ?? []).map { ($0.key, $0) }
+            (model.latestFleetState?.snapshot?.threads ?? []).map { ($0.key, $0) },
+            uniquingKeysWith: { first, _ in first }
         )
     }
 
@@ -533,8 +529,9 @@ struct MobileSearchSheet: View {
             snapshot: model.snapshot,
             workspaceTasks: model.workspace.tasks
         )
+        let lookup = threadsByKey
         let fleetMapped = trimmedQuery.isEmpty ? [] : remoteFleetHits.map {
-            MobileSearchRanking.fromFleetHit($0, threadsByKey: threadsByKey, query: trimmedQuery)
+            MobileSearchRanking.fromFleetHit($0, threadsByKey: lookup, query: trimmedQuery)
         }
         let codingMapped = trimmedQuery.isEmpty ? [] : remoteCodingHits.map {
             MobileSearchRanking.fromCodingHit($0, query: trimmedQuery)
@@ -604,7 +601,7 @@ struct MobileSearchSheet: View {
                     isSearchingRemote = false
                     return
                 }
-                try? await Task.sleep(for: .milliseconds(150))
+                try? await Task.sleep(for: .milliseconds(250))
                 guard !Task.isCancelled else { return }
                 isSearchingRemote = true
                 defer { isSearchingRemote = false }

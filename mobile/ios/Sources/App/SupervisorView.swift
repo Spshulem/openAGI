@@ -565,9 +565,13 @@ struct SupervisorView: View {
         }
         .task {
             while !Task.isCancelled {
-                try? await Task.sleep(for: .seconds(state?.running == true ? 5 : 25))
+                // Rely on SSE fleet updates when connected; poll only as a 30s fallback.
+                let interval = model.isStreamConnected ? 30 : (state?.running == true ? 10 : 25)
+                try? await Task.sleep(for: .seconds(interval))
                 if Task.isCancelled { break }
-                await refresh()
+                if !model.isStreamConnected || state?.running == true {
+                    await refresh()
+                }
             }
         }
         .onChange(of: displayedCards.map(\.id)) { previous, _ in

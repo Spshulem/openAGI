@@ -111,16 +111,45 @@ public struct SupervisorActivityPlaintext: Codable, Sendable, Equatable {
         public var group: String
         public var waitingOn: String?
         public var since: String?
+        public var project: String?
+        public var step: String?
+        public var harness: String?
+        public var questionId: String?
+        public var progressDone: Int?
+        public var progressTotal: Int?
 
         public var id: String { key }
         public var sinceDate: Date? { since.flatMap(PushDates.parse) }
+        public var detailLine: String? {
+            if let s = step?.trimmingCharacters(in: .whitespacesAndNewlines), !s.isEmpty { return s }
+            if let w = waitingOn?.trimmingCharacters(in: .whitespacesAndNewlines), !w.isEmpty { return w }
+            return nil
+        }
 
-        public init(key: String, title: String, group: String, waitingOn: String? = nil, since: String? = nil) {
+        public init(
+            key: String,
+            title: String,
+            group: String,
+            waitingOn: String? = nil,
+            since: String? = nil,
+            project: String? = nil,
+            step: String? = nil,
+            harness: String? = nil,
+            questionId: String? = nil,
+            progressDone: Int? = nil,
+            progressTotal: Int? = nil
+        ) {
             self.key = key
             self.title = title
             self.group = group
             self.waitingOn = waitingOn
             self.since = since
+            self.project = project
+            self.step = step
+            self.harness = harness
+            self.questionId = questionId
+            self.progressDone = progressDone
+            self.progressTotal = progressTotal
         }
     }
 
@@ -129,19 +158,44 @@ public struct SupervisorActivityPlaintext: Codable, Sendable, Equatable {
     public var rows: [Row]
     public var observedAt: String?
     public var partial: Bool
+    public var headline: String?
+    public var topQuestionId: String?
+    public var topThreadKey: String?
 
     public var atDate: Date? { at.flatMap(PushDates.parse) }
     public var observedDate: Date? { observedAt.flatMap(PushDates.parse) }
 
-    public init(at: String? = nil, counts: Counts = Counts(), rows: [Row] = [], observedAt: String? = nil, partial: Bool = false) {
+    public var displayHeadline: String {
+        if let h = headline?.trimmingCharacters(in: .whitespacesAndNewlines), !h.isEmpty { return h }
+        if let project = rows.first?.project, !project.isEmpty {
+            return "\(project) · \(countsLine)"
+        }
+        return countsLine.isEmpty ? "Agent sessions" : countsLine
+    }
+
+    public init(
+        at: String? = nil,
+        counts: Counts = Counts(),
+        rows: [Row] = [],
+        observedAt: String? = nil,
+        partial: Bool = false,
+        headline: String? = nil,
+        topQuestionId: String? = nil,
+        topThreadKey: String? = nil
+    ) {
         self.at = at
         self.counts = counts
         self.rows = rows
         self.observedAt = observedAt ?? at
         self.partial = partial
+        self.headline = headline
+        self.topQuestionId = topQuestionId
+        self.topThreadKey = topThreadKey
     }
 
-    private enum CodingKeys: String, CodingKey { case at, counts, rows, observedAt, partial }
+    private enum CodingKeys: String, CodingKey {
+        case at, counts, rows, observedAt, partial, headline, topQuestionId, topThreadKey
+    }
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -152,6 +206,9 @@ public struct SupervisorActivityPlaintext: Codable, Sendable, Equatable {
         // means no source scan exists, rather than a fresh observation.
         observedAt = c.contains(.observedAt) ? (try? c.decodeIfPresent(String.self, forKey: .observedAt)) : at
         partial = (try? c.decodeIfPresent(Bool.self, forKey: .partial)) ?? false
+        headline = try? c.decodeIfPresent(String.self, forKey: .headline)
+        topQuestionId = try? c.decodeIfPresent(String.self, forKey: .topQuestionId)
+        topThreadKey = try? c.decodeIfPresent(String.self, forKey: .topThreadKey)
     }
 }
 
@@ -242,13 +299,23 @@ public struct ApprovalAlertPlaintext: Codable, Sendable, Equatable {
 }
 
 enum PushDates {
+    private static let lock = NSLock()
+    nonisolated(unsafe) private static let fractional: ISO8601DateFormatter = {
+        let f = ISO8601DateFormatter()
+        f.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        return f
+    }()
+    nonisolated(unsafe) private static let plain: ISO8601DateFormatter = {
+        let f = ISO8601DateFormatter()
+        f.formatOptions = [.withInternetDateTime]
+        return f
+    }()
+
     static func parse(_ raw: String) -> Date? {
-        let fractional = ISO8601DateFormatter()
-        fractional.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        if let date = fractional.date(from: raw) { return date }
-        let plain = ISO8601DateFormatter()
-        plain.formatOptions = [.withInternetDateTime]
-        return plain.date(from: raw)
+        guard !raw.isEmpty else { return nil }
+        lock.lock()
+        defer { lock.unlock() }
+        return fractional.date(from: raw) ?? plain.date(from: raw)
     }
 }
 

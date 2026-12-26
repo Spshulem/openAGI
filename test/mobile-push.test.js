@@ -104,11 +104,11 @@ test("activity rows: active groups only, you → working → waiting, newest fir
     }
   };
   const activity = buildActivity(state, new Date(T0));
-  assert.deepEqual(Object.keys(activity), ["at", "counts", "rows", "observedAt", "partial"]);
+  assert.deepEqual(Object.keys(activity), ["at", "counts", "rows", "headline", "topThreadKey", "observedAt", "partial"]);
   assert.equal(activity.at, "2026-10-15T12:00:00.000Z");
   assert.deepEqual(activity.counts, { you: 1, working: 3, waiting: 2, blocked: 0, ci: 0 });
   assert.deepEqual(activity.rows.map((r) => r.key), ["codex:y", "codex:k2", "codex:k1"]);
-  assert.deepEqual(activity.rows[0], { key: "codex:y", title: "T codex:y", group: "you", waitingOn: "your answer", since: "2026-10-15T11:58:00.000Z" });
+  assert.deepEqual(activity.rows[0], { key: "codex:y", title: "T codex:y", group: "you", waitingOn: "your answer", since: "2026-10-15T11:58:00.000Z", step: "your answer" });
 
   const all = buildActivity({ snapshot: { threads: [state.snapshot.threads[7], thread("codex:w2", "waiting")] } }, new Date(T0));
   const long = all.rows.find((r) => r.key === "codex:long");
@@ -821,22 +821,51 @@ test("an unreachable Paseo host marks the activity partial even when every sourc
   assert.equal(buildActivity({ snapshot: { ...snapshot, unknownPrefixes: [] } }, new Date(T0)).partial, false);
 });
 
-test("a phone registered with default settings gets one private alert per new question, then none for repeats", async (t) => {
-  const h = harness(t, { questions: [question("fq1", { title: "Merge acme/payroll #42?", body: "Salary table migration ready." })] });
+test("a phone registered with default settings gets one rich alert per new question, then none for repeats", async (t) => {
+  const h = harness(t, { questions: [question("fq1", { title: "Merge acme/payroll #42?", body: "Salary table migration ready.", project: "payroll", prRef: "PR #42", decisionFact: "Migration checks passed." })] });
   h.store.put(NODE, { pass: "p1.pass-one", key: h.key, env: "sandbox" });
   await h.push.flush();
   const alerts = h.sent.filter((s) => s.type === "alert");
   assert.equal(alerts.length, 1);
   const plain = h.open(alerts[0]);
   assert.equal(plain.questionId, "fq1");
-  assert.equal(plain.title, "Supervisor needs you");
-  assert.doesNotMatch(JSON.stringify(plain), /payroll|Salary|codex:a|yes|no"/);
+  assert.match(plain.title, /payroll.*PR #42/);
+  assert.equal(plain.body, "Migration checks passed.");
   // The same open question never alerts twice; a new one does.
   await h.push.flush();
   assert.equal(h.sent.filter((s) => s.type === "alert").length, 1);
   h.state.questions.push(question("fq2"));
   await h.push.flush();
   assert.deepEqual(h.sent.filter((s) => s.type === "alert").map((a) => a.collapseId), ["fq1", "fq2"]);
+});
+
+test("buildActivity includes rich project, step, harness, progress, headline, and top deep-link metadata", () => {
+  const activity = buildActivity({
+    snapshot: {
+      at: new Date(T0).toISOString(),
+      threads: [
+        {
+          key: "codex:live1",
+          title: "Fix push notifications",
+          project: "openagi",
+          harness: "codex",
+          currentStep: "Running simulator tests",
+          pr: { ref: "PR #88", ci: { state: "pending", passed: 2, total: 5, failing: [], pending: ["ios"] } },
+          watch: { group: "you", since: new Date(T0 - 60_000).toISOString(), waitingOn: "Approve deploy" }
+        }
+      ]
+    },
+    questions: [{ id: "q-88", threadKey: "codex:live1", decisionHeadline: "Approve deploy for PR #88" }]
+  }, new Date(T0));
+  assert.equal(activity.counts.you, 1);
+  assert.equal(activity.topQuestionId, "q-88");
+  assert.equal(activity.topThreadKey, "codex:live1");
+  assert.match(activity.headline, /1 needs you · openagi/);
+  assert.equal(activity.rows[0].project, "openagi");
+  assert.equal(activity.rows[0].harness, "codex");
+  assert.equal(activity.rows[0].questionId, "q-88");
+  assert.equal(activity.rows[0].progressDone, 2);
+  assert.equal(activity.rows[0].progressTotal, 5);
 });
 
 test("a long native approval ID fits the APNs header without changing the answer target", async t => {
@@ -902,7 +931,7 @@ test("new Supervisor messages coalesce privately and never echo user turns or du
     h.events.emit("conversation.updated", { thread: "supervisor", conversationId: "main", messageId: row.id });
   };
   const phone = h.store.get(NODE);
-  h.store.put(NODE, { ...phone, messages: true, questions: false });
+  h.store.put(NODE, { ...phone, messages: true, questions: false, previews: "private" });
   await append({ role: "user", id: "echo" });
   await append({ role: "assistant", id: "decision", metadata: { decisionCards: [{}] } });
   await h.advance(3000);

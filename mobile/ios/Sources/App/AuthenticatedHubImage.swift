@@ -1,3 +1,4 @@
+import ImageIO
 import SwiftUI
 import UIKit
 
@@ -133,13 +134,13 @@ final class HubImageLoader {
         let task = Task<UIImage?, Never> {
             do {
                 let (data, response) = try await urlSession.data(for: request)
-                guard let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
+                guard let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode),
+                      !data.isEmpty else {
                     return nil
                 }
-                guard !data.isEmpty, let image = UIImage(data: data) else {
-                    return nil
-                }
-                return image
+                return await Task.detached(priority: .userInitiated) {
+                    Self.decodeDownsampledImage(data: data, maxPixelSize: 1200)
+                }.value
             } catch {
                 return nil
             }
@@ -152,6 +153,24 @@ final class HubImageLoader {
             cache.setObject(result, forKey: key as NSString, cost: cost)
         }
         return result
+    }
+
+    nonisolated private static func decodeDownsampledImage(data: Data, maxPixelSize: Int) -> UIImage? {
+        let sourceOptions: [CFString: Any] = [kCGImageSourceShouldCache: false]
+        if let source = CGImageSourceCreateWithData(data as CFData, sourceOptions as CFDictionary) {
+            let thumbOptions: [CFString: Any] = [
+                kCGImageSourceCreateThumbnailFromImageAlways: true,
+                kCGImageSourceShouldCacheImmediately: true,
+                kCGImageSourceCreateThumbnailWithTransform: true,
+                kCGImageSourceThumbnailMaxPixelSize: maxPixelSize
+            ]
+            if let cgImage = CGImageSourceCreateThumbnailAtIndex(source, 0, thumbOptions as CFDictionary) {
+                let image = UIImage(cgImage: cgImage)
+                return image.preparingForDisplay() ?? image
+            }
+        }
+        guard let image = UIImage(data: data) else { return nil }
+        return image.preparingForDisplay() ?? image
     }
 }
 

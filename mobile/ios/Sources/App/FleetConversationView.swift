@@ -1511,16 +1511,10 @@ struct FleetConversationView: View {
         guard let res = try? await model.client.codingChatEvents(chatId: chatId, beforeSeq: beforeSeq, limit: 50) else {
             return nil
         }
-        let fractionalFormatter = ISO8601DateFormatter()
-        fractionalFormatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        let standardFormatter = ISO8601DateFormatter()
-        standardFormatter.formatOptions = [.withInternetDateTime]
         let mapped: [FleetConversationMessage] = res.events.compactMap { ev in
             let text = ev.text.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !text.isEmpty else { return nil }
-            let parsedDate: Date? = ev.ts.flatMap { raw in
-                fractionalFormatter.date(from: raw) ?? standardFormatter.date(from: raw)
-            }
+            let parsedDate: Date? = ev.ts.flatMap { CachedISO8601Parser.parse($0) }
             return FleetConversationMessage(
                 id: ev.eventId,
                 role: ev.role,
