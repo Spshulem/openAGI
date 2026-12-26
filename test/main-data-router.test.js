@@ -565,3 +565,49 @@ test("Mac supervisor workspace /message payload passes main's worker proxy allow
   assert.equal(userTurn?.attachments?.[0]?.id, "img_test123");
   assert.equal(userTurn?.attachments?.[0]?.thumbnail, sampleJpeg);
 });
+
+test("proxied /mobile/mirror preserves gzip encoding, Vary, content-based ETag, and 304", async (t) => {
+  const { main, worker } = await pair(t);
+  const { gunzipSync } = await import("node:zlib");
+  const pad = "mirror-word-".repeat(60);
+  const mems = Array.from({ length: 40 }, (_, i) =>
+    main.runtime.memory.remember({ content: `mirror item ${i} A ${pad}`, tags: ["mirror"], source: "user" }, { tier: "long" })
+  );
+  const mem = mems[0];
+  const rawReq = (headers = {}) => new Promise((resolve, reject) => {
+    const req = http.request(`${worker.url}/mobile/mirror`, {
+      method: "GET",
+      headers: { ...auth(PHONE), ...headers }
+    }, (res) => {
+      const chunks = [];
+      res.on("data", (c) => chunks.push(c));
+      res.on("end", () => resolve({ status: res.statusCode, headers: res.headers, body: Buffer.concat(chunks) }));
+    });
+    req.on("error", reject);
+    req.end();
+  });
+
+  const first = await rawReq({ "accept-encoding": "gzip" });
+  assert.equal(first.status, 200);
+  assert.equal(first.headers["x-openagi-data-source"], "main");
+  assert.equal(first.headers["content-encoding"], "gzip");
+  assert.equal(first.headers.vary, "Accept-Encoding");
+  assert.match(first.headers.etag ?? "", /^W\/"mirror-[0-9a-f]{32}"$/);
+  assert.equal(first.body.length, Number(first.headers["content-length"]));
+  const parsed1 = JSON.parse(gunzipSync(first.body).toString("utf8"));
+  assert.equal(parsed1.source.cursor, first.headers.etag.slice('W/"mirror-'.length, -1));
+  assert.ok(first.body.length < 5_000, `expected gzip payload <5KB, got ${first.body.length}`);
+
+  const notMod = await rawReq({ "accept-encoding": "gzip", "if-none-match": `"other", ${first.headers.etag}` });
+  assert.equal(notMod.status, 304);
+  assert.equal(notMod.headers.etag, first.headers.etag);
+  assert.equal(notMod.headers["content-encoding"], undefined);
+
+  // Content edit with identical memory count MUST produce a different ETag.
+  main.runtime.memory.items.delete(mem.id);
+  main.runtime.memory.remember({ content: `mirror item 0 B ${pad}`, tags: ["mirror"], source: "user" }, { tier: "long" });
+  const second = await rawReq({ "accept-encoding": "gzip", "if-none-match": first.headers.etag });
+  assert.equal(second.status, 200);
+  assert.notEqual(second.headers.etag, first.headers.etag);
+  assert.equal(second.headers["content-encoding"], "gzip");
+});
