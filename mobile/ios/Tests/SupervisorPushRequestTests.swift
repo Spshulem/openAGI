@@ -343,7 +343,7 @@ final class SupervisorPushRequestTests: XCTestCase {
         XCTAssertEqual(sent["questions"] as? Bool, true, "Needs You is independently enabled")
         XCTAssertEqual(sent["approvals"] as? Bool, true, "this build acts on approval alerts")
         XCTAssertEqual(sent["outcomes"] as? Bool, true, "this build shows verified-outcome alerts")
-        XCTAssertEqual(sent["previews"] as? String, "private")
+        XCTAssertEqual(sent["previews"] as? String, "full")
         XCTAssertEqual(sent["messages"] as? Bool, true)
         XCTAssertEqual(sent.count, 10)
 
@@ -385,14 +385,17 @@ final class SupervisorPushRequestTests: XCTestCase {
     }
 
     @MainActor
-    func testNotificationPreferencesDefaultToActionablePrivateDelivery() {
+    func testNotificationPreferencesDefaultToActionableFullDelivery() {
         let defaults = UserDefaults(suiteName: "push-preferences-\(UUID().uuidString)")!
         let preferences = PushRegistrar.preferences(defaults: defaults)
         XCTAssertTrue(preferences.alerts)
         XCTAssertTrue(preferences.approvals)
         XCTAssertTrue(preferences.outcomes)
         XCTAssertTrue(preferences.activities)
-        XCTAssertEqual(preferences.previews, "private")
+        XCTAssertEqual(preferences.previews, "full")
+
+        defaults.set("private", forKey: PushRegistrar.previewsKey)
+        XCTAssertEqual(PushRegistrar.preferences(defaults: defaults).previews, "private")
     }
 
     func testRelayURLOverride() {

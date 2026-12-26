@@ -93,7 +93,7 @@ final class PushRegistrar {
     static let previewsKey = "notifications.previews"
 
     static func preferences(defaults: UserDefaults = .standard) -> (alerts: Bool, messages: Bool, approvals: Bool, outcomes: Bool, activities: Bool, previews: String) {
-        let previews = defaults.string(forKey: previewsKey) == "full" ? "full" : "private"
+        let previews = defaults.string(forKey: previewsKey) == "private" ? "private" : "full"
         return (
             defaults.object(forKey: alertsEnabledKey) as? Bool ?? true,
             defaults.object(forKey: messagesEnabledKey) as? Bool ?? true,
