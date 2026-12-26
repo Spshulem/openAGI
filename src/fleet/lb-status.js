@@ -11,7 +11,7 @@ import path from "node:path";
 import readline from "node:readline";
 import { promisify } from "node:util";
 import { clampText, redactSecrets, toIso } from "./contracts.js";
-import { clearProxyHealthCache, probeProxyAvailableProviders, proxyCacheKey } from "./proxy-health.js";
+import { clearProxyHealthCache, isPrivateProxyUrl, probeProxyAvailableProviders, proxyCacheKey } from "./proxy-health.js";
 
 const execFileAsync = promisify(execFile);
 
@@ -262,18 +262,32 @@ function normalizeProxyOrigin(rawUrl) {
   }
 }
 
+function resolveRemoteManagementOrigin(env, baseUrl) {
+  const explicit = baseUrl ?? env?.OPENAGI_FLEET_LB_URL;
+  if (typeof explicit === "string" && explicit.trim()) {
+    return normalizeProxyOrigin(explicit);
+  }
+  for (const candidate of [env?.ANTHROPIC_BASE_URL, env?.OPENAI_BASE_URL]) {
+    if (isPrivateProxyUrl(candidate)) {
+      return normalizeProxyOrigin(candidate);
+    }
+  }
+  return "";
+}
+
 // Fetch strictly allowlisted safe account metadata from a remote CLIProxyAPI
 // management endpoint (e.g. EC2 load balancer) when a management key is
 // configured. Never retains tokens, cookies, or secrets.
 async function readRemoteCliproxyAuthMetadata({ env, fetchImpl, baseUrl }) {
   const mgmtKey = resolveRemoteManagementKey(env);
-  const origin = normalizeProxyOrigin(baseUrl ?? env?.OPENAGI_FLEET_LB_URL ?? env?.OPENAI_BASE_URL ?? env?.ANTHROPIC_BASE_URL);
+  const origin = resolveRemoteManagementOrigin(env, baseUrl);
   if (!mgmtKey || !origin || typeof fetchImpl !== "function") return null;
 
   let res;
   try {
     res = await fetchImpl(`${origin}/v0/management/auth-files`, {
       method: "GET",
+      redirect: "error",
       headers: {
         Authorization: `Bearer ${mgmtKey}`,
         Accept: "application/json"
@@ -304,6 +318,7 @@ async function readRemoteCliproxyAuthMetadata({ env, fetchImpl, baseUrl }) {
     const unavailable = raw.unavailable === true || raw.status === "error" || raw.status === "quota_held";
     byId.set(id, {
       id,
+      source: "remote",
       provider,
       email: typeof raw.email === "string" && raw.email.trim() ? raw.email.trim() : null,
       organization: typeof raw.organization_name === "string" && raw.organization_name.trim()
@@ -1148,11 +1163,13 @@ export async function collectLoadBalancerStatus({
 
   const accountsByProvider = { claude: [], codex: [], antigravity: [] };
   for (const id of [...accountIds].sort()) {
+    const authMeta = authById.get(id) ?? null;
+    const isRemoteAuth = authMeta?.source === "remote";
     const record = buildAccountRecord(
       id,
-      authById.get(id) ?? null,
-      qgAccounts[id] ?? null,
-      qgHolds[id] ?? null,
+      authMeta,
+      isRemoteAuth ? null : (qgAccounts[id] ?? null),
+      isRemoteAuth ? null : (qgHolds[id] ?? null),
       now
     );
     if (record && accountsByProvider[record.provider]) {
