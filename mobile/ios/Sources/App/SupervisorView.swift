@@ -70,11 +70,6 @@ struct SupervisorView: View {
     @State private var activeLabelFilters: Set<String> = []
     @State private var selectedMessage: UUID?
     @State private var browserThread: ConversationThread = .supervisor
-    // UI tests and fleet store captures start expanded so decision cards are
-    // immediately visible; pass --ui-deck-collapsed to start collapsed.
-    @State private var isDeckExpanded: Bool = (ProcessInfo.processInfo.arguments.contains("--ui-testing")
-        || ProcessInfo.processInfo.arguments.contains("--store-fleet"))
-        && !ProcessInfo.processInfo.arguments.contains("--ui-deck-collapsed")
     @State private var inFlightCardIDs: Set<String> = []
     @State private var toastBanner: SupervisorToast? = nil
     @State private var toastDismissTask: Task<Void, Never>? = nil
@@ -96,7 +91,6 @@ struct SupervisorView: View {
     @AppStorage("supervisor.dismissedCatchUpSummary") private var dismissedCatchUpSummary = ""
     @AppStorage("supervisor.dismissedAutonomySignature") private var dismissedAutonomySignature = ""
     @AppStorage(OwnerRequestBadgeCount.windowStorageKey) private var requestsWindowRaw: Int = OwnerRequestWindow.week.rawValue
-    @State private var showingReviewSheet = false
     @State private var showingQuickTaskBar = false
     @State private var quickTaskTitle = ""
     @State private var creatingQuickTask = false
@@ -154,7 +148,6 @@ struct SupervisorView: View {
     @State private var reviewItemsStart: QuestionWalkthroughStart?
     @State private var reviewDraftsVersion = 0
     @State private var deckAnswerRequest: NeedsYouAnswerComposerRequest?
-    @State private var dismissedStepperCardIDs: Set<String> = []
     @State private var answeredQuestionsSummary: AnsweredQuestionsSummary?
     @State private var activeSheet: SupervisorSheet?
     @State private var budgetStatus: BudgetStatus?
@@ -470,6 +463,12 @@ struct SupervisorView: View {
                         .keyboardShortcut("k", modifiers: .command)
                         .accessibilityIdentifier("open-mobile-search")
                     }
+                    QuietHealthDotButton(
+                        presentation: QuietHealthEvaluator.presentation(
+                            fleetState: state,
+                            hubUnreachable: hostUnreachable
+                        )
+                    )
                     if !isUITesting {
                         requestsToolbarButton
                     }
@@ -907,9 +906,6 @@ struct SupervisorView: View {
         .sheet(item: $reviewItemsStart, onDismiss: { reviewDraftsVersion += 1 }) { start in
             QuestionWalkthroughSheet(card: start.card, startItemID: start.itemID,
                                      liveItems: (cards + updateCards).first { $0.id == start.card.id }?.questionItems)
-        }
-        .sheet(isPresented: $showingReviewSheet) {
-            reviewDockSheet
         }
         // Item answers sent from any walkthrough or list come back here, so
         // the deck, the decision screen and the Thread sheet update at once.
@@ -1361,13 +1357,17 @@ struct SupervisorView: View {
     }
 
     private func focusCard(_ id: String) {
+        if !model.isOnPhone {
+            model.requestedInboxCardID = id
+            model.selectedTab = .inbox
+            return
+        }
         if !navPath.isEmpty {
             navPath = NavigationPath()
         }
         model.workspaceChannel = .general
         selectedProjectChannel = nil
         selectedSubchannel = nil
-        isDeckExpanded = true
         deckFocus.focus(cardID: id)
         applyFocus()
     }
@@ -2222,7 +2222,7 @@ struct SupervisorView: View {
                 }
 
                 if !availableLabels.isEmpty,
-                   (model.workspaceChannel == .needsYou || isDeckExpanded) {
+                   model.workspaceChannel == .needsYou {
                     BoardLabelChipsRow(labels: availableLabels, activeFilters: $activeLabelFilters)
                         .padding(.horizontal, Theme.gutter)
                         .padding(.bottom, 4)
@@ -2766,25 +2766,10 @@ struct SupervisorView: View {
 
     // MARK: - Pinned Decision Card Deck Above Composer
 
-    private var activeStepperCard: SupervisorCard? {
-        displayedCards.first { card in
-            !card.questionItems.isEmpty
-                && !dismissedStepperCardIDs.contains(card.id)
-                && card.questionItems.contains { $0.state.isOpen }
-        }
-    }
-
     @ViewBuilder
     private func deckAccessory(composerFocused: Bool, pulse: SupervisorChatPulseBar?, paneSize: CGSize) -> some View {
-        let stepperCard = activeStepperCard
-        let useSheetReview = SupervisorDeckPresentation.shouldUseSheetReview(
-            paneHeight: paneSize.height,
-            isCompactWidth: horizontalSizeClass == .compact,
-            isUITesting: isUITesting
-        )
-        let activeReviewCard = stepperCard ?? currentCard
-        let showCollapsedBar = !composerFocused && activeReviewCard != nil && (useSheetReview || (!isDeckExpanded && stepperCard == nil))
-        VStack(spacing: 3) {
+        let count = model.isOnPhone ? displayedCards.count : model.inboxBadgeCount
+        VStack(spacing: 4) {
             if showingQuickTaskBar && !composerFocused {
                 quickTaskComposerBar
                     .padding(.horizontal, 12)
@@ -2795,76 +2780,53 @@ struct SupervisorView: View {
                 }
                 .padding(.horizontal, 10)
             }
-            if showCollapsedBar, let card = activeReviewCard {
-                collapsedDeckBar(
-                    card: card,
-                    count: displayedCards.count,
-                    pulse: pulse,
-                    opensSheet: useSheetReview
-                )
-                .padding(.horizontal, 8)
-            } else if let stepperCard, !composerFocused, !useSheetReview {
-                SupervisorQuestionStepperDock(
-                    card: stepperCard,
-                    onDismiss: {
-                        dismissedStepperCardIDs.insert(stepperCard.id)
-                    },
-                    onSubmitted: { summary in
-                        answeredQuestionsSummary = summary
-                    },
-                    onOpenDetails: {
-                        navPath.append(NeedsYouRoute(cardID: stepperCard.id))
-                    },
-                    onDismissCard: {
-                        dismissedStepperCardIDs.insert(stepperCard.id)
-                        Task {
-                            await act(stepperCard, action: SupervisorCardAction(op: "dismiss", label: "Dismiss", value: "dismiss"))
-                        }
+            if !composerFocused && count > 0 {
+                let firstCard = currentCard
+                Button {
+                    if let firstCard {
+                        model.requestedInboxCardID = firstCard.id
                     }
-                )
-                .id(stepperCard.id)
+                    model.selectedTab = .inbox
+                } label: {
+                    HStack(spacing: 8) {
+                        Circle()
+                            .fill(firstCard?.risky == true || firstCard?.kind == "ci_failed" ? Theme.caution : Theme.live)
+                            .frame(width: 7, height: 7)
+                        Text(count == 1 ? "1 needs you" : "\(count) need you")
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(Theme.ink)
+                            .fixedSize()
+                        if let headline = (firstCard?.decisionHeadline ?? firstCard?.headline)?.trimmingCharacters(in: .whitespacesAndNewlines),
+                           !headline.isEmpty {
+                            Text(headline)
+                                .font(.caption)
+                                .foregroundStyle(Theme.muted)
+                                .lineLimit(1)
+                        }
+                        Spacer(minLength: 4)
+                        HStack(spacing: 3) {
+                            Text("Inbox")
+                            Image(systemName: "chevron.right")
+                                .font(.caption2.weight(.semibold))
+                        }
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(Theme.live)
+                        .fixedSize()
+                    }
+                    .padding(.horizontal, 12)
+                    .frame(minHeight: 44)
+                    .background(Theme.surface, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 12, style: .continuous)
+                            .strokeBorder(Theme.edge, lineWidth: Theme.hairlineWidth)
+                    )
+                    .contentShape(.rect)
+                }
+                .buttonStyle(.plain)
                 .padding(.horizontal, 10)
-            } else if let card = currentCard, !composerFocused, isDeckExpanded, !useSheetReview {
-                SupervisorCardDeckView(
-                    cards: displayedCards,
-                    draftsVersion: reviewDraftsVersion,
-                    onRequestAnswer: { deckAnswerRequest = $0 },
-                    index: clampedCardIndex,
-                    focusedCardID: conversation.focusedCardID,
-                    busyCardID: busyCardID ?? busyQuestionID,
-                    onSelectIndex: { newIndex in
-                        let ids = displayedCards.map(\.id)
-                        guard !ids.isEmpty else { return }
-                        deckFocus.select(ids[min(max(0, newIndex), ids.count - 1)])
-                        applyFocus()
-                    },
-                    onCollapse: {
-                        withAnimation(.spring(duration: 0.22)) {
-                            isDeckExpanded = false
-                        }
-                    },
-                    onOpenAll: {
-                        model.workspaceChannel = .needsYou
-                    },
-                    onOpenDecision: { navPath.append(NeedsYouRoute(cardID: $0.id)) },
-                    onOpenContext: { target in openContext(for: target) },
-                    onReplyInChat: { target in
-                        deckFocus.focus(cardID: target.id)
-                        applyFocus()
-                        conversation.requestComposerFocus()
-                    },
-                    onClearFocus: { _ in
-                        deckFocus.clearFocus()
-                        applyFocus()
-                    },
-                    onAct: { target, action in
-                        handleOrConfirmCardAction(target, action: action)
-                    }
-                )
-                .padding(.horizontal, 12)
-                .transition(.move(edge: .bottom).combined(with: .opacity))
+                .accessibilityIdentifier("supervisor-inbox-pointer-bar")
             }
-            if !showCollapsedBar { pulse }
+            pulse
             if recipient.kind != .general || droppedCardTitle != nil {
                 SupervisorRecipientLine(
                     recipient: recipient,
@@ -2880,189 +2842,8 @@ struct SupervisorView: View {
                 .padding(.horizontal, 12)
             }
         }
-        .animation(.spring(duration: 0.22), value: isDeckExpanded)
     }
 
-    private var reviewDockSheet: some View {
-        NavigationStack {
-            ScrollView {
-                VStack(spacing: 12) {
-                    if let stepperCard = activeStepperCard {
-                        SupervisorQuestionStepperDock(
-                            card: stepperCard,
-                            onDismiss: {
-                                showingReviewSheet = false
-                            },
-                            onSubmitted: { summary in
-                                answeredQuestionsSummary = summary
-                                showingReviewSheet = false
-                            },
-                            onOpenDetails: {
-                                showingReviewSheet = false
-                                navPath.append(NeedsYouRoute(cardID: stepperCard.id))
-                            },
-                            onDismissCard: {
-                                dismissedStepperCardIDs.insert(stepperCard.id)
-                                showingReviewSheet = false
-                                Task {
-                                    await act(stepperCard, action: SupervisorCardAction(op: "dismiss", label: "Dismiss", value: "dismiss"))
-                                }
-                            }
-                        )
-                        .id(stepperCard.id)
-                    } else if currentCard != nil {
-                        SupervisorCardDeckView(
-                            cards: displayedCards,
-                            draftsVersion: reviewDraftsVersion,
-                            onRequestAnswer: { req in
-                                showingReviewSheet = false
-                                deckAnswerRequest = req
-                            },
-                            index: clampedCardIndex,
-                            focusedCardID: conversation.focusedCardID,
-                            busyCardID: busyCardID ?? busyQuestionID,
-                            onSelectIndex: { newIndex in
-                                let ids = displayedCards.map(\.id)
-                                guard !ids.isEmpty else { return }
-                                deckFocus.select(ids[min(max(0, newIndex), ids.count - 1)])
-                                applyFocus()
-                            },
-                            onCollapse: {
-                                showingReviewSheet = false
-                            },
-                            onOpenAll: {
-                                showingReviewSheet = false
-                                model.workspaceChannel = .needsYou
-                            },
-                            onOpenDecision: { card in
-                                showingReviewSheet = false
-                                navPath.append(NeedsYouRoute(cardID: card.id))
-                            },
-                            onOpenContext: { target in
-                                showingReviewSheet = false
-                                openContext(for: target)
-                            },
-                            onReplyInChat: { target in
-                                showingReviewSheet = false
-                                deckFocus.focus(cardID: target.id)
-                                applyFocus()
-                                conversation.requestComposerFocus()
-                            },
-                            onClearFocus: { _ in
-                                deckFocus.clearFocus()
-                                applyFocus()
-                            },
-                            onAct: { target, action in
-                                handleOrConfirmCardAction(target, action: action)
-                            }
-                        )
-                    } else {
-                        ContentUnavailableView(
-                            "All caught up",
-                            systemImage: "checkmark.circle",
-                            description: Text("No decisions are waiting on you right now.")
-                        )
-                    }
-                }
-                .padding(.horizontal, 14)
-                .padding(.vertical, 12)
-            }
-            .background(Theme.canvas)
-            .navigationTitle(displayedCards.isEmpty ? "Review" : "Review (\(displayedCards.count))")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                if displayedCards.count > 1 {
-                    ToolbarItem(placement: .topBarLeading) {
-                        Button("All") {
-                            showingReviewSheet = false
-                            model.workspaceChannel = .needsYou
-                        }
-                    }
-                }
-                ToolbarItem(placement: .confirmationAction) {
-                    Button("Done") { showingReviewSheet = false }
-                }
-            }
-        }
-        .presentationDetents([.medium, .large])
-        .presentationDragIndicator(.visible)
-        .environment(model)
-        .environment(\.questionItemsResultHandler, QuestionItemsResultHandler { result in
-            acceptQuestionItemsResult(result)
-        })
-    }
-
-    private func collapsedDeckBar(card: SupervisorCard, count: Int, pulse: SupervisorChatPulseBar?, opensSheet: Bool = false) -> some View {
-        let headline = card.decisionHeadline ?? card.headline
-        return HStack(spacing: 4) {
-            Button {
-                if opensSheet {
-                    showingReviewSheet = true
-                } else {
-                    withAnimation(.spring(duration: 0.22)) {
-                        isDeckExpanded = true
-                    }
-                }
-            } label: {
-                HStack(spacing: 6) {
-                    Circle()
-                        .fill(card.risky || card.kind == "ci_failed" ? Theme.caution : Theme.live)
-                        .frame(width: 7, height: 7)
-                    ViewThatFits(in: .horizontal) {
-                        HStack(spacing: 6) {
-                            Text("\(count) waiting").fixedSize()
-                            Text(headline).foregroundStyle(Theme.muted).lineLimit(1)
-                                .frame(minWidth: 96, idealWidth: 96, maxWidth: .infinity, alignment: .leading)
-                        }
-                        Text("\(count) waiting").fixedSize()
-                        Text("\(count) waiting").dynamicTypeSize(...DynamicTypeSize.large).fixedSize()
-                        Text("\(count)").monospacedDigit()
-                    }
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    HStack(spacing: 3) {
-                        Text("Review")
-                        Image(systemName: "chevron.up").font(.caption2.bold())
-                    }
-                    .foregroundStyle(Color(uiColor: .systemBackground))
-                    .padding(.horizontal, 9).padding(.vertical, 5)
-                    .background(Theme.ink, in: Capsule())
-                    .fixedSize()
-                }
-                .font(.caption.weight(.semibold))
-                .foregroundStyle(Theme.ink)
-                .frame(minHeight: 44)
-                .contentShape(.rect)
-            }
-            .buttonStyle(.plain)
-            .accessibilityLabel("Review \(count) waiting decisions. \(headline)")
-            .accessibilityHint(card.decisionFact ?? "Show decision details")
-            .accessibilityIdentifier("supervisor-expand-deck")
-
-            if count > 1 {
-                Button {
-                    model.workspaceChannel = .needsYou
-                } label: {
-                    Text("All").frame(minWidth: 44, minHeight: 44).contentShape(.rect)
-                }
-                .font(.caption.weight(.semibold))
-                .foregroundStyle(Theme.live)
-                .buttonStyle(.plain)
-                .accessibilityLabel("All decisions")
-                .accessibilityIdentifier("supervisor-all-decisions")
-            }
-            if let pulse { pulse.compact }
-        }
-        .dynamicTypeSize(...DynamicTypeSize.xxxLarge)
-        .padding(.leading, 11)
-        .padding(.trailing, 6)
-        .frame(maxWidth: ChatColumn.maxWidth)
-        .background(Theme.surface, in: Capsule())
-        .overlay(Capsule().strokeBorder(Theme.edge.opacity(0.6), lineWidth: 1))
-        // Contain the children: an identifier on a plain stack is copied onto
-        // every child, which hid the Review button's own identifier.
-        .accessibilityElement(children: .contain)
-        .accessibilityIdentifier("supervisor-collapsed-deck-bar")
-    }
 
     private var quickTaskComposerBar: some View {
         HStack(spacing: 8) {
@@ -3743,424 +3524,6 @@ struct SupervisorView: View {
             statusNote = SupervisorFormat.failureNote(error)
         } catch {
             statusNote = .init(text: "Can't reach OpenAGI.", isAlert: true)
-        }
-    }
-}
-
-// MARK: - Claude Duet Decision Card Deck
-
-private struct SupervisorCardDeckView: View {
-    let cards: [SupervisorCard]
-    let draftsVersion: Int
-    let onRequestAnswer: (NeedsYouAnswerComposerRequest) -> Void
-    let index: Int
-    let focusedCardID: String?
-    let busyCardID: String?
-    let onSelectIndex: (Int) -> Void
-    let onCollapse: () -> Void
-    let onOpenAll: () -> Void
-    let onOpenDecision: (SupervisorCard) -> Void
-    let onOpenContext: (SupervisorCard) -> Void
-    let onReplyInChat: (SupervisorCard) -> Void
-    let onClearFocus: (SupervisorCard) -> Void
-    let onAct: (SupervisorCard, SupervisorCardAction) -> Void
-
-    private var card: SupervisorCard { cards[index] }
-    private var isBusy: Bool { busyCardID == card.id }
-    private var hasThreadContext: Bool {
-        card.threadKey != nil || !card.threadKeys.isEmpty
-    }
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            // Give metadata its own row, independent of the paging controls.
-            FlowLayout(spacing: 6) {
-                let isFailureBadge = card.kind == "ci_failed" || ["FAILURE", "ERROR"].contains(card.ciState?.uppercased() ?? "")
-                Text((card.kindLabel ?? "Needs you").uppercased())
-                    .font(.caption.weight(.bold))
-                    .foregroundStyle(isFailureBadge ? Theme.alert : (card.risky ? Theme.caution : Theme.live))
-                    .fixedSize(horizontal: false, vertical: true)
-                let projBadge = SupervisorChannelGrouping.normalizeProject(
-                    explicit: card.project,
-                    repo: card.repo,
-                    workspace: card.workspace
-                )
-                if projBadge != "general" {
-                    Text("#\(projBadge)")
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(Theme.muted)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-            }
-            HStack(spacing: 6) {
-                if cards.count > 1 {
-                    Text("· \(index + 1)/\(cards.count)")
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(Theme.muted)
-                        .monospacedDigit()
-                        .fixedSize()
-                }
-
-                Spacer(minLength: 4)
-
-                if cards.count > 1 {
-                    HStack(spacing: 0) {
-                        Button {
-                            onSelectIndex(index - 1)
-                        } label: {
-                            Image(systemName: "chevron.left")
-                                .font(.callout.weight(.semibold))
-                                .frame(width: 44, height: 44)
-                                .contentShape(Rectangle())
-                        }
-                        .disabled(index == 0)
-                        .opacity(index == 0 ? 0.35 : 1)
-                        .accessibilityLabel("Previous decision")
-
-                        Button {
-                            onSelectIndex(index + 1)
-                        } label: {
-                            Image(systemName: "chevron.right")
-                                .font(.callout.weight(.semibold))
-                                .frame(width: 44, height: 44)
-                                .contentShape(Rectangle())
-                        }
-                        .disabled(index >= cards.count - 1)
-                        .opacity(index >= cards.count - 1 ? 0.35 : 1)
-                        .accessibilityLabel("Next decision")
-                    }
-                    .buttonStyle(.plain)
-                    .foregroundStyle(Theme.ink)
-                }
-
-                // One menu for putting the card away: Hide only folds the
-                // deck on this phone, Later snoozes it, Dismiss (confirmed)
-                // closes it for good.
-                Menu {
-                    Button("Hide cards", systemImage: "chevron.down") {
-                        onCollapse()
-                    }
-                    .accessibilityIdentifier("supervisor-collapse-deck")
-                    if cards.count > 1 {
-                        Button("See all \(cards.count) decisions", systemImage: "list.bullet") {
-                            onOpenAll()
-                        }
-                        .accessibilityIdentifier("supervisor-open-all")
-                    }
-                    if CardFollowUp.isPreference(card) {
-                        Divider()
-                        let keep = CardFollowUp.keep(for: card)
-                        Button(keep.label, systemImage: "hand.raised") {
-                            onAct(card, keep)
-                        }
-                        .disabled(isBusy)
-                        .accessibilityIdentifier("supervisor-card-keep-\(card.id)")
-                    } else if !CardFollowUp.isNotice(card) {
-                        Divider()
-                        Button("Later", systemImage: "clock") {
-                            onAct(card, CardFollowUp.later)
-                        }
-                        .disabled(isBusy)
-                        .accessibilityIdentifier("supervisor-card-later-\(card.id)")
-                        Button("Dismiss…", systemImage: "xmark.circle", role: .destructive) {
-                            onAct(card, CardFollowUp.dismiss)
-                        }
-                        .disabled(isBusy)
-                        .accessibilityIdentifier("supervisor-dismiss-card-\(card.id)")
-                    }
-                } label: {
-                    Image(systemName: "ellipsis.circle")
-                        .font(.body)
-                        .foregroundStyle(Theme.muted)
-                        .frame(width: 44, height: 44)
-                        .contentShape(Rectangle())
-                }
-                .accessibilityLabel("More for this decision")
-                .accessibilityIdentifier("supervisor-card-more")
-            }
-
-            Button { onOpenDecision(card) } label: {
-                VStack(alignment: .leading, spacing: 5) {
-                    Text(card.decisionHeadline ?? card.headline)
-                        .font(.subheadline.weight(.semibold))
-                        .foregroundStyle(Theme.ink)
-                        .fixedSize(horizontal: false, vertical: true)
-                    if card.hasQuestionWalkthrough {
-                        let _ = draftsVersion
-                        QuestionItemsCompactList(
-                            card: card,
-                            drafts: QuestionItemsDraftStore.shared.drafts(questionID: card.questionId ?? card.id, items: card.questionItems)
-                        )
-                    } else if let preview = card.decisionView?.goal.text ?? card.brief?.context ?? card.decisionFact ?? card.summary {
-                        Text(preview)
-                            .font(.footnote)
-                            .foregroundStyle(Theme.muted)
-                            .lineLimit(3)
-                            .fixedSize(horizontal: false, vertical: true)
-                    }
-                    Label("View decision", systemImage: "chevron.right")
-                        .font(.footnote.weight(.semibold))
-                        .foregroundStyle(Theme.live)
-                }
-                .multilineTextAlignment(.leading)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .accessibilityIdentifier("supervisor-question-context-\(card.questionId ?? card.id)")
-
-            // An option is offered once, as its button: when the decision
-            // contract owns concrete choice buttons, omit separate quick-reply
-            // pills so the card never stacks two competing approve/hold rows.
-            let quickReplies = DecisionContract.quickReplies(for: card)
-            let contractHasChoices = card.decisionView != nil && DecisionContract.ownsActions(card) && !DecisionContract.choices(for: card).isEmpty
-            if card.canReply, !quickReplies.isEmpty, !contractHasChoices, !card.hasQuestionWalkthrough, card.kind != "preference", card.kind != "merge_ready", card.kind != "pr_ready" {
-                ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 6) {
-                        ForEach(Array(quickReplies.prefix(3).enumerated()), id: \.offset) { _, quickReply in
-                            Button {
-                                onAct(card, SupervisorCardAction(op: "reply", label: quickReply, value: quickReply))
-                            } label: {
-                                Text(quickReply)
-                                    .font(Theme.Typography.caption)
-                                    .foregroundStyle(Theme.ink)
-                                    .lineLimit(1)
-                                    .padding(.horizontal, 10)
-                                    .padding(.vertical, 6)
-                                    .background(Theme.canvas, in: Capsule())
-                                    .overlay(Capsule().strokeBorder(Theme.edge.opacity(0.6), lineWidth: 1))
-                            }
-                            .buttonStyle(.plain)
-                            .disabled(isBusy)
-                        }
-                    }
-                }
-            }
-
-            // Action bar
-            cardActions
-        }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 12)
-        .frame(maxWidth: ChatColumn.maxWidth, alignment: .leading)
-        .background(Theme.surface, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: 20, style: .continuous)
-                .strokeBorder(Theme.edge.opacity(0.6), lineWidth: 1)
-        )
-        .contentShape(Rectangle())
-        // The swipe takes priority over the card's buttons and body once a
-        // finger moves 24 pt, so it works from anywhere on the card (the
-        // headline is a button). A tap never starts a drag, so buttons still
-        // tap; a simultaneous gesture let the headline's tap fire on every
-        // swipe and open the thread.
-        .highPriorityGesture(
-            DragGesture(minimumDistance: 24, coordinateSpace: .local)
-                .onEnded { value in
-                    // Decision choices have their own horizontal scroll surface.
-                    // Keep card paging off for those cards so a swipe toward an
-                    // offscreen answer cannot advance to a different decision.
-                    guard cards.count > 1,
-                          DecisionContract.choices(for: card).isEmpty,
-                          abs(value.translation.width) > abs(value.translation.height) * 1.2 else { return }
-                    if value.translation.width < -28, index < cards.count - 1 {
-                        onSelectIndex(index + 1)
-                    } else if value.translation.width > 28, index > 0 {
-                        onSelectIndex(index - 1)
-                    }
-                },
-            including: DecisionContract.choices(for: card).isEmpty ? .all : .subviews
-        )
-        .accessibilityElement(children: .contain)
-        .accessibilityIdentifier("supervisor-card-deck")
-    }
-
-    @ViewBuilder
-    private var cardActions: some View {
-        let isCompletionOrOpenCard = card.kind == "completed" || card.primaryAction?.op == "open_chat"
-        if card.usesLiveMerge { LiveMergeControl(card: card, busy: isBusy).id(card.id) }
-        if card.hasQuestionWalkthrough {
-            questionItemsCardActions
-        } else if DecisionContract.ownsActions(card) && !isCompletionOrOpenCard {
-            contractCardActions
-        } else {
-            legacyCardActions
-        }
-    }
-
-    /// An ask with several questions: "Review N questions" opens the
-    /// walkthrough (it sends nothing), then Details and Later. No group
-    /// answer, and no button that applies the recommendations.
-    private var questionItemsCardActions: some View {
-        return HStack(spacing: 8) {
-            DeckPillButton(title: QuestionItemsText.reviewLabel(card.questionItemsCounts), filled: true, enabled: !isBusy) {
-                onAct(card, SupervisorCardAction(op: "review_items", label: QuestionItemsText.reviewLabel(card.questionItemsCounts)))
-            }
-            .accessibilityIdentifier("supervisor-card-review-items-\(card.id)")
-            if hasThreadContext {
-                DeckPillButton(title: "Details", filled: false, enabled: true) {
-                    onOpenContext(card)
-                }
-                .accessibilityIdentifier("supervisor-card-review-\(card.id)")
-            }
-            Spacer(minLength: 0)
-            DeckPillButton(title: "Later", filled: false, enabled: !isBusy) {
-                onAct(card, CardFollowUp.later)
-            }
-            .accessibilityIdentifier("supervisor-card-secondary-\(card.id)")
-        }
-    }
-
-    /// Buttons under the decision contract: each option once (the
-    /// recommended one filled and tagged, a bypass captioned), then Reply,
-    /// Details and Dismiss. Reply opens the Supervisor composer empty.
-    private var contractCardActions: some View {
-        let choices = DecisionContract.choices(for: card)
-        return VStack(alignment: .leading, spacing: 8) {
-            if !choices.isEmpty {
-                // Long decision labels must remain readable without making the
-                // card taller than the iPhone chat viewport. Keep each choice
-                // at its intrinsic width and let the owner pan horizontally.
-                ScrollView(.horizontal, showsIndicators: true) {
-                    HStack(spacing: 8) {
-                        ForEach(Array(choices.enumerated()), id: \.element.id) { index, choice in
-                            DecisionChoiceButton(
-                                choice: choice,
-                                enabled: !isBusy,
-                                horizontallyScrollable: true
-                            ) {
-                                if choice.action.needsCustomInput {
-                                    onRequestAnswer(NeedsYouAnswerComposerRequest(card: card, action: choice.action))
-                                } else {
-                                    onAct(card, choice.action)
-                                }
-                            }
-                            .accessibilityIdentifier("supervisor-card-choice-\(index)")
-                        }
-                    }
-                    .padding(.vertical, 2)
-                }
-                .accessibilityIdentifier("supervisor-card-choice-strip")
-            }
-            HStack(spacing: 8) {
-                if card.canReply || hasThreadContext {
-                    DeckPillButton(title: "Reply", filled: false, enabled: !isBusy) {
-                        onReplyInChat(card)
-                    }
-                    .accessibilityIdentifier("supervisor-card-reply-\(card.id)")
-                }
-                if hasThreadContext {
-                    DeckPillButton(title: "Details", filled: false, enabled: true) {
-                        onOpenContext(card)
-                    }
-                    .accessibilityIdentifier("supervisor-card-review-\(card.id)")
-                }
-                Spacer(minLength: 0)
-                // Dismiss lives in the card's More menu and is confirmed.
-                DeckPillButton(title: "Later", filled: false, enabled: !isBusy) {
-                    onAct(card, CardFollowUp.later)
-                }
-                .accessibilityIdentifier("supervisor-card-secondary-\(card.id)")
-            }
-        }
-    }
-
-    /// The card's own secondary action, labelled for what it does: Later
-    /// snoozes; a real dismiss says so and is confirmed before it is sent.
-    private var secondaryButton: some View {
-        let secondary = card.secondaryAction.flatMap { card.replacesMerge($0) ? nil : $0 } ?? CardFollowUp.later
-        let isDismiss = CardFollowUp.isDismiss(secondary)
-        let title = CardFollowUp.isLater(secondary) ? "Later" : (isDismiss ? "Dismiss…" : secondary.label)
-        return DeckPillButton(title: title, filled: false, enabled: !isBusy) {
-            onAct(card, CardFollowUp.isLater(secondary) ? CardFollowUp.later : secondary)
-        }
-        .accessibilityIdentifier("supervisor-card-secondary-\(card.id)")
-    }
-
-    @ViewBuilder
-    private var legacyCardActions: some View {
-        let isCompletionOrOpenCard = card.kind == "completed" || card.primaryAction?.op == "open_chat"
-        let isExplicitActionCard = card.kind == "merge_ready" || card.kind == "pr_ready"
-            || card.kind == "ci_failed" || card.kind == "preference"
-            || card.primaryAction?.op == "merge" || card.primaryAction?.op == "fix_ci"
-            || card.primaryAction?.op == "preference" || card.primaryAction?.op == "set_preference"
-
-        FlowLayout(spacing: 8) {
-            if isCompletionOrOpenCard, hasThreadContext {
-                DeckPillButton(title: card.primaryAction?.label ?? "View Chat", filled: true, enabled: !isBusy) {
-                    onOpenContext(card)
-                }
-                .accessibilityIdentifier("supervisor-card-review-\(card.id)")
-
-                if card.canReply {
-                    DeckPillButton(title: "Reply", filled: false, enabled: !isBusy) {
-                        onReplyInChat(card)
-                    }
-                    .accessibilityIdentifier("supervisor-card-reply-\(card.id)")
-                }
-
-                // A notice: clearing it loses nothing, so it is one tap.
-                DeckPillButton(title: "Done", filled: false, enabled: !isBusy) {
-                    onAct(card, SupervisorCardAction(op: "dismiss", label: "Done", value: "dismiss"))
-                }
-                .accessibilityIdentifier("supervisor-card-secondary-\(card.id)")
-            } else if isExplicitActionCard, let primary = card.primaryAction, !primary.label.isEmpty {
-                if !card.replacesMerge(primary) {
-                    DeckPillButton(title: busyCardID == card.id ? "Working…" : primary.label, filled: true, enabled: !isBusy) {
-                        onAct(card, primary)
-                    }
-                    .accessibilityIdentifier("supervisor-card-primary-\(card.id)")
-                }
-
-                let extra = card.extraActions.first(where: { $0.op != "defer" && $0.op != "dismiss" && !$0.label.isEmpty && !card.replacesMerge($0) })
-                if let extra {
-                    DeckPillButton(title: extra.label, filled: false, enabled: !isBusy) {
-                        onAct(card, extra)
-                    }
-                    .accessibilityIdentifier("supervisor-card-extra-\(card.id)")
-                }
-
-                if card.kind != "preference" {
-                    DeckPillButton(title: "Reply", filled: false, enabled: !isBusy) {
-                        onReplyInChat(card)
-                    }
-                    .accessibilityIdentifier("supervisor-card-reply-\(card.id)")
-                }
-
-                secondaryButton
-            } else if hasThreadContext {
-                // Thread-backed agent decision: keep raw ambiguous "yes"/"no"
-                // inside the Duet detail sheet after reading thread activity,
-                // or let the owner reply naturally in the chat composer.
-                DeckPillButton(title: "Review & decide", filled: true, enabled: !isBusy) {
-                    onOpenContext(card)
-                }
-                .accessibilityIdentifier("supervisor-card-review-\(card.id)")
-
-                DeckPillButton(title: "Reply in chat", filled: false, enabled: !isBusy) {
-                    onReplyInChat(card)
-                }
-                .accessibilityIdentifier("supervisor-card-reply-\(card.id)")
-
-                secondaryButton
-            } else {
-                // Fleet-wide question without a specific thread
-                ForEach(Array(card.options.filter { !card.replacesMerge($0) }.prefix(2).enumerated()), id: \.offset) { idx, option in
-                    DeckPillButton(title: option, filled: idx == 0, enabled: !isBusy) {
-                        if option == "Answer question" {
-                            onReplyInChat(card)
-                        } else if option == "Review plan", card.plan != nil {
-                            onOpenDecision(card)
-                        } else if NeedsYouInputDetector.requiresCustomInput(label: option) {
-                            let action = SupervisorCardAction(op: "answer", label: option, value: option)
-                            onRequestAnswer(NeedsYouAnswerComposerRequest(card: card, action: action))
-                        } else {
-                            onAct(card, SupervisorCardAction(op: "answer", label: option, value: option))
-                        }
-                    }
-                }
-                secondaryButton
-            }
         }
     }
 }
@@ -7022,17 +6385,6 @@ struct FlowLayout: Layout {
         }
         if !current.indices.isEmpty { rows.append(current) }
         return rows
-    }
-}
-
-/// Pure helpers for deciding whether Supervisor review cards open in a native
-/// sheet (short/thin Duo screens) and how autonomy banners track dismissal.
-enum SupervisorDeckPresentation {
-    static let inlineReviewMinHeight: CGFloat = 780
-
-    static func shouldUseSheetReview(paneHeight: CGFloat, isCompactWidth: Bool, isUITesting: Bool) -> Bool {
-        guard !isUITesting else { return false }
-        return isCompactWidth || paneHeight < inlineReviewMinHeight
     }
 }
 

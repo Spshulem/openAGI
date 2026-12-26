@@ -88,6 +88,7 @@ final class AppModel {
     var selectedTab: AppTab = .today
     var requestedChatThread: ConversationThread? = nil
     var requestedFocusCardID: String? = nil
+    var requestedInboxCardID: String? = nil
     var requestedOpenContextCardID: String? = nil
     var requestedOpenThreadKey: String? = nil
     struct DirectConversationPreview: Equatable {

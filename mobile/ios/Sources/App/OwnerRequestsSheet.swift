@@ -353,78 +353,29 @@ struct OwnerRequestsSheet: View {
                             .listRowBackground(Color.clear)
                             .listRowSeparator(.hidden)
                     }
+                } else if selectedFilter == .done {
+                    let verifiedDone = visible.filter { !$0.isClosedWithoutProof }
+                    let closedWithoutProof = visible.filter { $0.isClosedWithoutProof }
+                    if !verifiedDone.isEmpty {
+                        ForEach(groupedRequests(verifiedDone)) { section in
+                            requestSectionView(section, isFirst: section.id == groupedRequests(verifiedDone).first?.id)
+                        }
+                    }
+                    if !closedWithoutProof.isEmpty {
+                        let cwpSection = OwnerRequestGroupSection(
+                            id: "closed-without-proof",
+                            title: "Closed without proof",
+                            isProjectGroup: false,
+                            isGeneral: false,
+                            waitingOnYouCount: 0,
+                            items: closedWithoutProof
+                        )
+                        requestSectionView(cwpSection, isFirst: verifiedDone.isEmpty)
+                    }
                 } else {
                     let sections = groupedRequests(visible)
                     ForEach(sections) { section in
-                        Section {
-                            if !collapsedSections.contains(section.id) {
-                                ForEach(section.items) { req in
-                                    let isUpdating = model.updatingRequestIDs.contains(req.id)
-                                    OwnerRequestCardView(
-                                        request: req,
-                                        isGroupedByProject: section.isProjectGroup,
-                                        isUpdating: isUpdating,
-                                        onSendToSupervisor: { prompt in
-                                            sendToSupervisor(prompt)
-                                        },
-                                        onUpdateStatus: { status in
-                                            Task { @MainActor in
-                                                _ = await model.updateRequestStatus(id: req.id, status: status)
-                                            }
-                                        },
-                                        onOpenThread: { threadKey in
-                                            openThread(threadKey)
-                                        },
-                                        onOpenRequestThread: onOpenRequestThread.map { handler in
-                                            {
-                                                dismiss()
-                                                handler(req)
-                                            }
-                                        },
-                                        onReplyToRequest: onReplyToRequest.map { handler in
-                                            { text in
-                                                handler(req, text)
-                                            }
-                                        },
-                                        onJumpInSupervisor: { messageID in
-                                            jumpInSupervisor(messageID: messageID)
-                                        }
-                                    )
-                                    .listRowInsets(EdgeInsets(top: 5, leading: Theme.gutter, bottom: 5, trailing: Theme.gutter))
-                                    .listRowBackground(Color.clear)
-                                    .listRowSeparator(.hidden)
-                                    .swipeActions(edge: .leading, allowsFullSwipe: true) {
-                                        if req.isDone {
-                                            Button("Reopen", systemImage: "arrow.uturn.backward") {
-                                                Task { @MainActor in
-                                                    _ = await model.updateRequestStatus(id: req.id, status: "open")
-                                                }
-                                            }
-                                            .tint(accentPalette.color)
-                                        } else {
-                                            Button("Done", systemImage: "checkmark") {
-                                                Task { @MainActor in
-                                                    _ = await model.updateRequestStatus(id: req.id, status: "done")
-                                                }
-                                            }
-                                            .tint(.green)
-                                        }
-                                    }
-                                    .swipeActions(edge: .trailing, allowsFullSwipe: false) {
-                                        if !req.isDone {
-                                            Button("Dismiss", systemImage: "xmark", role: .destructive) {
-                                                Task { @MainActor in
-                                                    _ = await model.updateRequestStatus(id: req.id, status: "dismissed")
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        } header: {
-                            sectionHeader(section, isFirst: section.id == sections.first?.id)
-                                .textCase(nil)
-                        }
+                        requestSectionView(section, isFirst: section.id == sections.first?.id)
                     }
                 }
             }
@@ -735,6 +686,84 @@ struct OwnerRequestsSheet: View {
         )
     }
 
+    @ViewBuilder
+    private func requestSectionView(_ section: OwnerRequestGroupSection, isFirst: Bool) -> some View {
+        Section {
+            if !collapsedSections.contains(section.id) {
+                ForEach(section.items) { req in
+                    let isUpdating = model.updatingRequestIDs.contains(req.id)
+                    OwnerRequestCardView(
+                        request: req,
+                        isGroupedByProject: section.isProjectGroup,
+                        isUpdating: isUpdating,
+                        onSendToSupervisor: { prompt in
+                            sendToSupervisor(prompt)
+                        },
+                        onUpdateStatus: { status in
+                            Task { @MainActor in
+                                _ = await model.updateRequestStatus(id: req.id, status: status)
+                            }
+                        },
+                        onOpenThread: { threadKey in
+                            openThread(threadKey)
+                        },
+                        onOpenRequestThread: onOpenRequestThread.map { handler in
+                            {
+                                dismiss()
+                                handler(req)
+                            }
+                        },
+                        onReplyToRequest: onReplyToRequest.map { handler in
+                            { text in
+                                handler(req, text)
+                            }
+                        },
+                        onJumpInSupervisor: { messageID in
+                            jumpInSupervisor(messageID: messageID)
+                        },
+                        onOpenInbox: { qid in
+                            dismiss()
+                            model.requestedInboxCardID = qid
+                            model.selectedTab = .inbox
+                        }
+                    )
+                    .listRowInsets(EdgeInsets(top: 5, leading: Theme.gutter, bottom: 5, trailing: Theme.gutter))
+                    .listRowBackground(Color.clear)
+                    .listRowSeparator(.hidden)
+                    .swipeActions(edge: .leading, allowsFullSwipe: true) {
+                        if req.isDone || req.isClosedWithoutProof {
+                            Button("Reopen", systemImage: "arrow.uturn.backward") {
+                                Task { @MainActor in
+                                    _ = await model.updateRequestStatus(id: req.id, status: "open")
+                                }
+                            }
+                            .tint(accentPalette.color)
+                        } else {
+                            Button("Done", systemImage: "checkmark") {
+                                Task { @MainActor in
+                                    _ = await model.updateRequestStatus(id: req.id, status: "done")
+                                }
+                            }
+                            .tint(.green)
+                        }
+                    }
+                    .swipeActions(edge: .trailing, allowsFullSwipe: false) {
+                        if !req.isDone && !req.isClosedWithoutProof {
+                            Button("Drop", systemImage: "xmark", role: .destructive) {
+                                Task { @MainActor in
+                                    _ = await model.updateRequestStatus(id: req.id, status: "dismissed")
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        } header: {
+            sectionHeader(section, isFirst: isFirst)
+                .textCase(nil)
+        }
+    }
+
     private func sendToSupervisor(_ prompt: String) {
         let trimmed = prompt.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
@@ -788,6 +817,7 @@ private struct OwnerRequestCardView: View {
     var onOpenRequestThread: (() -> Void)? = nil
     var onReplyToRequest: ((String) -> Void)? = nil
     let onJumpInSupervisor: (String?) -> Void
+    var onOpenInbox: ((String?) -> Void)? = nil
 
     @Environment(\.themeSurfaceSchema) private var surfaceSchema
     @Environment(\.themeAccentPalette) private var accentPalette
@@ -904,17 +934,24 @@ private struct OwnerRequestCardView: View {
                     }
                 }
 
-            if let lastProof = request.receipt?.lastProof?.trimmingCharacters(in: .whitespacesAndNewlines), !lastProof.isEmpty {
-                Text("Proof: \(lastProof)")
-                    .font(.caption)
-                    .foregroundStyle(Color.green)
-                    .fixedSize(horizontal: false, vertical: true)
-            } else if let blocker = request.receipt?.blocker?.what?.trimmingCharacters(in: .whitespacesAndNewlines), !blocker.isEmpty,
-                      !request.isDone && !request.isClosedWithoutProof {
-                Text(blocker)
-                    .font(.caption)
-                    .foregroundStyle(request.normalizedStage == "stalled" ? Theme.caution : Theme.muted)
-                    .fixedSize(horizontal: false, vertical: true)
+            if let receipt = request.receipt {
+                receiptView(receipt)
+            }
+            if !request.isDone && !request.isClosedWithoutProof && request.normalizedStage == "waiting_on_you",
+               let onOpenInbox {
+                Button {
+                    onOpenInbox(request.questionId)
+                } label: {
+                    HStack(spacing: 4) {
+                        Text("Waiting on you → Open in Inbox")
+                        Image(systemName: "chevron.right")
+                            .font(.caption2.weight(.semibold))
+                    }
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(Theme.caution)
+                }
+                .buttonStyle(.borderless)
+                .accessibilityIdentifier("owner-request-open-inbox-\(request.id)")
             }
 
             if !showTurnsTimeline,
@@ -945,7 +982,23 @@ private struct OwnerRequestCardView: View {
                 lastReplySection(reply)
             }
 
-            if !request.isDone {
+            if request.isClosedWithoutProof {
+                HStack(spacing: 8) {
+                    Text("Closed without proof")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(Theme.caution)
+                    Spacer()
+                    Button {
+                        onUpdateStatus("open")
+                    } label: {
+                        Label("Reopen", systemImage: "arrow.uturn.backward")
+                            .font(.caption.weight(.semibold))
+                    }
+                    .buttonStyle(.bordered)
+                    .disabled(isUpdating)
+                    .accessibilityIdentifier("owner-request-reopen-\(request.id)")
+                }
+            } else if !request.isDone {
                 compactActionRow
             } else {
                 HStack {
@@ -980,6 +1033,49 @@ private struct OwnerRequestCardView: View {
     // its pane: on a half-width Duo window a single fixed-size row (stage +
     // turns + PR + age) was wider than the column and pushed the card off
     // screen. The age stays pinned to the trailing edge of the first line.
+    @ViewBuilder
+    private func receiptView(_ receipt: FleetOwnerRequestReceipt) -> some View {
+        let trailParts: [String] = {
+            var parts: [String] = []
+            if let heard = receipt.heardAt?.trimmingCharacters(in: .whitespacesAndNewlines), !heard.isEmpty {
+                parts.append("Heard ✓ \(requestRelativeAge(heard))")
+            }
+            if let handed = receipt.handedTo?.trimmingCharacters(in: .whitespacesAndNewlines), !handed.isEmpty {
+                parts.append("Handed to \(handed) ✓")
+            }
+            if let proof = receipt.lastProof?.trimmingCharacters(in: .whitespacesAndNewlines), !proof.isEmpty {
+                parts.append("Last proof: \(proof)")
+            }
+            return parts
+        }()
+        VStack(alignment: .leading, spacing: 3) {
+            if !trailParts.isEmpty {
+                Text(trailParts.joined(separator: " · "))
+                    .font(.caption2)
+                    .foregroundStyle(Theme.muted)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            if let blocker = receipt.blocker, !request.isDone && !request.isClosedWithoutProof {
+                let who = blocker.who.trimmingCharacters(in: .whitespacesAndNewlines)
+                let what = blocker.what?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                if !what.isEmpty || (!who.isEmpty && who != "nobody") {
+                    let whoText = who.isEmpty ? "Blocker" : who.capitalized
+                    let line = what.isEmpty ? "Blocked by: \(whoText)" : "Blocked by: \(whoText) — \(what)"
+                    Text(line)
+                        .font(.caption)
+                        .foregroundStyle(request.normalizedStage == "stalled" ? Theme.caution : Theme.muted)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            if let nextCheck = receipt.nextCheckAt?.trimmingCharacters(in: .whitespacesAndNewlines), !nextCheck.isEmpty,
+               !request.isDone && !request.isClosedWithoutProof {
+                Text("Next check: \(requestRelativeAge(nextCheck))")
+                    .font(.caption2)
+                    .foregroundStyle(Theme.muted)
+            }
+        }
+    }
+
     private var headerRow: some View {
         let age = requestRelativeAge(request.updatedAt ?? request.createdAt)
 

@@ -365,6 +365,11 @@ struct ChatThreadSheet: View {
                                     onDismiss()
                                     onOpenAgentThread?(match)
                                 }
+                            },
+                            onOpenInInbox: { qid in
+                                onDismiss()
+                                model.requestedInboxCardID = qid
+                                model.selectedTab = .inbox
                             }
                         )
                     }

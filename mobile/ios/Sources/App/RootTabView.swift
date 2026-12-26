@@ -166,8 +166,10 @@ struct RootTabView: View {
         }
         .onChange(of: PushRouter.shared.wantsSupervisor, initial: true) { _, wants in
             guard wants else { return }
-            if let qid = PushRouter.shared.pendingQuestionID {
+            let routedQuestionID = PushRouter.shared.pendingQuestionID
+            if let qid = routedQuestionID {
                 model.requestedFocusCardID = qid
+                model.requestedInboxCardID = qid
                 model.requestedOpenContextCardID = qid
                 PushRouter.shared.pendingQuestionID = nil
             }
@@ -176,8 +178,12 @@ struct RootTabView: View {
                 PushRouter.shared.pendingThreadKey = nil
             }
             model.bumpFleetGeneration()
-            model.requestedChatThread = .supervisor
-            model.selectedTab = .chat
+            if routedQuestionID != nil && !model.isOnPhone {
+                model.selectedTab = .inbox
+            } else {
+                model.requestedChatThread = .supervisor
+                model.selectedTab = .chat
+            }
             PushRouter.shared.wantsSupervisor = false
         }
         .onChange(of: model.selectedTab, initial: true) { _, nextTab in

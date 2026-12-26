@@ -1,4 +1,5 @@
 import Foundation
+import SupervisorChannelsKit
 
 // GET /fleet/api/state and the mutations that return it -- the fleet
 // supervisor's view of every coding thread it watches (src/fleet/supervisor.js
@@ -119,21 +120,56 @@ public struct SupervisorFreshness: Codable, Sendable, Equatable {
         }
     }
 
+    public struct Health: Codable, Sendable, Equatable {
+        public var state: String
+        public var stoppedScanning: Bool
+        public var stoppedHeadline: String?
+        public var degradedSources: [InboxHealthSource]
+
+        public init(
+            state: String = "ok",
+            stoppedScanning: Bool = false,
+            stoppedHeadline: String? = nil,
+            degradedSources: [InboxHealthSource] = []
+        ) {
+            self.state = state
+            self.stoppedScanning = stoppedScanning
+            self.stoppedHeadline = stoppedHeadline
+            self.degradedSources = degradedSources
+        }
+
+        private enum CodingKeys: String, CodingKey {
+            case state, stoppedScanning, stoppedHeadline, degradedSources
+        }
+
+        public init(from decoder: Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            state = c.lenient(String.self, .state) ?? "ok"
+            stoppedScanning = c.lenient(Bool.self, .stoppedScanning) ?? (state == "stopped")
+            stoppedHeadline = c.lenient(String.self, .stoppedHeadline)
+            degradedSources = c.lenientList(InboxHealthSource.self, .degradedSources)
+        }
+    }
+
     /// "live", "degraded" or "stale".
     public var status: String
     public var banner: Banner?
+    /// Debounced health object from PR 2a+ hubs. Nil from older hubs.
+    public var health: Health?
 
-    public init(status: String = "live", banner: Banner? = nil) {
+    public init(status: String = "live", banner: Banner? = nil, health: Health? = nil) {
         self.status = status
         self.banner = banner
+        self.health = health
     }
 
-    private enum CodingKeys: String, CodingKey { case status, banner }
+    private enum CodingKeys: String, CodingKey { case status, banner, health }
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         status = c.lenient(String.self, .status) ?? "live"
         banner = c.lenient(Banner.self, .banner).flatMap { $0.headline.isEmpty ? nil : $0 }
+        health = c.lenient(Health.self, .health)
     }
 }
 
@@ -1746,6 +1782,30 @@ public struct SupervisorQuestionItemAnswer: Sendable, Equatable {
     }
 }
 
+public struct SupervisorCardGroupedThread: Codable, Sendable, Equatable {
+    public var questionId: String?
+    public var threadKey: String?
+    public var title: String?
+    public var project: String?
+
+    public init(questionId: String? = nil, threadKey: String? = nil, title: String? = nil, project: String? = nil) {
+        self.questionId = questionId
+        self.threadKey = threadKey
+        self.title = title
+        self.project = project
+    }
+
+    private enum CodingKeys: String, CodingKey { case questionId, threadKey, title, project }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        questionId = c.lenient(String.self, .questionId)
+        threadKey = c.lenient(String.self, .threadKey)
+        title = c.lenient(String.self, .title)
+        project = c.lenient(String.self, .project)
+    }
+}
+
 public struct SupervisorCard: Codable, Sendable, Equatable, Identifiable {
     public var id: String
     // The hub's name for the decision this card asks (it changes with a new
@@ -1777,6 +1837,10 @@ public struct SupervisorCard: Codable, Sendable, Equatable, Identifiable {
     public var recommendation: String?
     public var threadKey: String?
     public var threadKeys: [String]
+    public var groupedQuestionIds: [String] = []
+    public var groupedThreadKeys: [String] = []
+    public var groupedThreads: [SupervisorCardGroupedThread] = []
+    public var groupedCount: Int = 0
     public var repo: String?
     public var branch: String?
     public var workspace: String?
@@ -1844,7 +1908,11 @@ public struct SupervisorCard: Codable, Sendable, Equatable, Identifiable {
                 subchannel: String? = nil, labels: [String] = [],
                 decisionView: SupervisorDecisionView? = nil, askType: String? = nil,
                 questionItems: [SupervisorQuestionItem] = [],
-                questionItemsSummary: SupervisorQuestionItemsSummary? = nil) {
+                questionItemsSummary: SupervisorQuestionItemsSummary? = nil,
+                groupedQuestionIds: [String] = [],
+                groupedThreadKeys: [String] = [],
+                groupedThreads: [SupervisorCardGroupedThread] = [],
+                groupedCount: Int = 0) {
         self.id = id
         self.questionId = questionId
         self.adminMergeEligible = adminMergeEligible
@@ -1899,6 +1967,10 @@ public struct SupervisorCard: Codable, Sendable, Equatable, Identifiable {
         self.askType = askType
         self.questionItems = questionItems
         self.questionItemsSummary = questionItemsSummary
+        self.groupedQuestionIds = groupedQuestionIds
+        self.groupedThreadKeys = groupedThreadKeys
+        self.groupedThreads = groupedThreads
+        self.groupedCount = groupedCount
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -1908,6 +1980,7 @@ public struct SupervisorCard: Codable, Sendable, Equatable, Identifiable {
         case prContext, recentMessages, timeline, resources, openChat, project, plan
         case blockingCount, blockingSummary, actorLabel, subchannel, labels, decisionView
         case askType, questionItems, questionItemsSummary
+        case groupedQuestionIds, groupedThreadKeys, groupedThreads, groupedCount
         case revision
     }
 
@@ -1973,6 +2046,11 @@ public struct SupervisorCard: Codable, Sendable, Equatable, Identifiable {
             .filter { !$0.itemId.isEmpty && !$0.question.isEmpty }
             .sorted { $0.index < $1.index }
         questionItemsSummary = c.lenient(SupervisorQuestionItemsSummary.self, .questionItemsSummary)
+        groupedQuestionIds = c.lenientList(String.self, .groupedQuestionIds)
+        groupedThreadKeys = c.lenientList(String.self, .groupedThreadKeys)
+        groupedThreads = c.lenientList(SupervisorCardGroupedThread.self, .groupedThreads)
+        let decodedGroupedCount = c.lenient(Int.self, .groupedCount) ?? 0
+        groupedCount = max(decodedGroupedCount, groupedQuestionIds.count, groupedThreads.count)
     }
 }
 
@@ -2151,6 +2229,37 @@ public struct SupervisorActiveSummary: Codable, Sendable, Equatable {
     }
 }
 
+public struct FleetCardActTargetResult: Codable, Sendable, Equatable {
+    public var questionId: String?
+    public var threadKey: String?
+    public var title: String
+    public var ok: Bool
+    public var status: String?
+    public var detail: String?
+
+    public init(questionId: String? = nil, threadKey: String? = nil, title: String = "",
+                ok: Bool = false, status: String? = nil, detail: String? = nil) {
+        self.questionId = questionId
+        self.threadKey = threadKey
+        self.title = title
+        self.ok = ok
+        self.status = status
+        self.detail = detail
+    }
+
+    private enum CodingKeys: String, CodingKey { case questionId, threadKey, title, ok, status, detail }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        questionId = c.lenient(String.self, .questionId)
+        threadKey = c.lenient(String.self, .threadKey)
+        title = c.lenient(String.self, .title) ?? threadKey ?? questionId ?? "Thread"
+        ok = c.lenient(Bool.self, .ok) ?? false
+        status = c.lenient(String.self, .status)
+        detail = c.lenient(String.self, .detail)
+    }
+}
+
 public struct FleetCardActResult: Decodable, Sendable, Equatable {
     public var ok: Bool
     public var status: String?
@@ -2167,10 +2276,16 @@ public struct FleetCardActResult: Decodable, Sendable, Equatable {
     /// A halted merge: "policy", "refused" or "transient" (it did not merge),
     /// or "unknown" (GitHub could not confirm; it may have merged).
     public var haltClass: String?
+    public var partialFailure: Bool = false
+    public var failedTargets: [FleetCardActTargetResult] = []
+    public var groupedResults: [FleetCardActTargetResult] = []
 
     public init(ok: Bool = false, status: String? = nil, reason: String? = nil, message: String? = nil,
                 delivery: FleetDelivery? = nil, state: FleetState? = nil, kind: String? = nil,
-                items: [SupervisorQuestionItem] = [], outcome: String? = nil) {
+                items: [SupervisorQuestionItem] = [], outcome: String? = nil,
+                partialFailure: Bool = false,
+                failedTargets: [FleetCardActTargetResult] = [],
+                groupedResults: [FleetCardActTargetResult] = []) {
         self.ok = ok
         self.status = status
         self.reason = reason
@@ -2180,13 +2295,19 @@ public struct FleetCardActResult: Decodable, Sendable, Equatable {
         self.kind = kind
         self.items = items
         self.outcome = outcome
+        self.partialFailure = partialFailure
+        self.failedTargets = failedTargets
+        self.groupedResults = groupedResults
     }
 
     private static let failureStatuses: Set<String> = [
         "halted", "merge_blocked", "ci_failed", "sha_changed", "not_mergeable", "blocked", "failed", "closed"
     ]
 
-    private enum CodingKeys: String, CodingKey { case result, ok, status, reason, detail, message, delivery, state, kind, items, outcome, haltClass }
+    private enum CodingKeys: String, CodingKey {
+        case result, ok, status, reason, detail, message, delivery, state, kind, items, outcome, haltClass
+        case partialFailure, failedTargets, groupedResults
+    }
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -2207,6 +2328,11 @@ public struct FleetCardActResult: Decodable, Sendable, Equatable {
             .filter { !$0.itemId.isEmpty }
         outcome = inner?.lenient(String.self, .outcome) ?? c.lenient(String.self, .outcome) ?? delivery?.outcome
         haltClass = inner?.lenient(String.self, .haltClass) ?? c.lenient(String.self, .haltClass)
+        partialFailure = inner?.lenient(Bool.self, .partialFailure) ?? c.lenient(Bool.self, .partialFailure) ?? false
+        let innerFailed = inner?.lenientList(FleetCardActTargetResult.self, .failedTargets) ?? []
+        failedTargets = innerFailed.isEmpty ? c.lenientList(FleetCardActTargetResult.self, .failedTargets) : innerFailed
+        let innerGrouped = inner?.lenientList(FleetCardActTargetResult.self, .groupedResults) ?? []
+        groupedResults = innerGrouped.isEmpty ? c.lenientList(FleetCardActTargetResult.self, .groupedResults) : innerGrouped
         ok = decodedOk ?? !(decodedStatus.map { Self.failureStatuses.contains($0) } ?? false)
     }
 }

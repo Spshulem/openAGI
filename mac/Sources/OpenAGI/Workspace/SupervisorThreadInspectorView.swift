@@ -471,6 +471,20 @@ struct SupervisorThreadInspectorView: View {
             .foregroundStyle(WorkspaceTheme.ink)
             .textSelection(.enabled)
             .fixedSize(horizontal: false, vertical: true)
+          if let groupedLabel = card.flatMap({
+            InboxGroupedThreadsLabel.format(
+              count: $0.groupedCount,
+              titles: $0.groupedThreads.compactMap(\.title)
+            )
+          }) {
+            Label("Answer applies to \(groupedLabel)", systemImage: "arrow.triangle.branch")
+              .font(.caption.weight(.semibold))
+              .foregroundStyle(WorkspaceTheme.live)
+              .padding(.horizontal, 8)
+              .padding(.vertical, 3)
+              .background(WorkspaceTheme.live.opacity(0.12), in: Capsule())
+              .accessibilityIdentifier("inbox-detail-grouped-threads")
+          }
           if let meta = questionMeta(q) {
             Text(meta)
               .font(.caption)

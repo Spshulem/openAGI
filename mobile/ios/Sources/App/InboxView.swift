@@ -1,3 +1,4 @@
+import SupervisorChannelsKit
 import SwiftUI
 
 private enum InboxFilterTab: String, CaseIterable, Identifiable {
@@ -9,16 +10,32 @@ private enum InboxFilterTab: String, CaseIterable, Identifiable {
     var id: String { rawValue }
 }
 
+private enum InboxSelection: Hashable {
+    case decision(String)
+    case approval(String)
+    case question(String)
+}
+
+/// One Inbox (PR 2b):
+/// - Workbench-style master-detail `NavigationSplitView` respecting Duo fold geometry.
+/// - Tapping ANY row (decision, approval, or clarification) opens detail inline
+///   and NEVER switches tabs.
+/// - Quiet header warning appears ONLY when `stoppedScanning == true`
+///   ("List may be out of date"). Degraded coding hosts live in the health dot popover.
 struct InboxView: View {
     @Environment(AppModel.self) private var model
     @Environment(\.themeSurfaceSchema) private var surfaceSchema
     @Environment(\.themeAccentPalette) private var accentPalette
-
+    @Environment(\.layoutDirection) private var layoutDirection
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
 
     @State private var busyActionIDs: Set<String> = []
     @State private var actionBanner: String?
+    @State private var partialDeliveryWarnings: [String: String] = [:]
     @State private var selectedFilter: InboxFilterTab = .all
+    @State private var selection: InboxSelection?
     @State private var showingSearch = false
+    @State private var contextCard: SupervisorCard?
 
     private var pendingActions: [PendingAction] {
         var seen = Set<String>()
@@ -35,12 +52,12 @@ struct InboxView: View {
     private var hasLoaded: Bool { model.workspace.pendingActions != nil && model.workspace.clarifications != nil }
     private var isUITesting: Bool { ProcessInfo.processInfo.arguments.contains("--ui-testing") }
 
-    private var totalInboxCount: Int {
-        visibleFleetCards.count + pendingActions.count + clarifications.count
-    }
-
     private var visibleFleetCards: [SupervisorCard] {
         model.isOnPhone ? [] : model.ownerDecisions
+    }
+
+    private var totalInboxCount: Int {
+        visibleFleetCards.count + pendingActions.count + clarifications.count
     }
 
     private var showDecisions: Bool {
@@ -55,6 +72,14 @@ struct InboxView: View {
         selectedFilter == .all || selectedFilter == .questions
     }
 
+    private var healthPresentation: InboxHealthPresentation {
+        QuietHealthEvaluator.presentation(
+            fleetState: model.latestFleetState,
+            hubUnreachable: !model.isSynced,
+            hubUnreachableLine: nil
+        )
+    }
+
     private func count(for filter: InboxFilterTab) -> Int {
         switch filter {
         case .all: return totalInboxCount
@@ -64,130 +89,308 @@ struct InboxView: View {
         }
     }
 
+    private var orderedSelections: [InboxSelection] {
+        var list: [InboxSelection] = []
+        if showDecisions {
+            list.append(contentsOf: visibleFleetCards.map { .decision($0.id) })
+        }
+        if showApprovals {
+            list.append(contentsOf: pendingActions.map { .approval($0.id) })
+        }
+        if showQuestions {
+            list.append(contentsOf: clarifications.map { .question($0.id) })
+        }
+        return list
+    }
+
     var body: some View {
         let _ = surfaceSchema
         let _ = accentPalette
-        NavigationStack {
-            List {
-                if !model.isSynced { Section { AgentConnectionRow() } }
+        let rtl = layoutDirection == .rightToLeft
+        GeometryReader { geometry in
+            let fold = DuoLayout.division(in: geometry, layoutDirection: layoutDirection)
+            let foldSidebarWidth = ChatBookPages.sidebarWidth(
+                division: fold,
+                size: geometry.size,
+                rightToLeft: rtl
+            )
+            let isSplitWide = horizontalSizeClass == .regular || foldSidebarWidth != nil
 
-                if !isUITesting && (totalInboxCount > 0 || !visibleFleetCards.isEmpty) {
-                    Section {
-                        filterChipsBar
-                            .listRowInsets(EdgeInsets(top: 4, leading: Theme.gutter, bottom: 4, trailing: Theme.gutter))
-                            .listRowBackground(Color.clear)
-                            .listRowSeparator(.hidden)
-                    }
-                }
-
-                if let actionBanner {
-                    Section {
-                        HStack(spacing: 8) {
-                            Text(actionBanner)
-                                .font(.footnote.weight(.medium))
-                                .foregroundStyle(accentPalette.color)
-                            Spacer()
-                            Button {
-                                self.actionBanner = nil
-                            } label: {
-                                Image(systemName: "xmark")
-                                    .font(.caption2.weight(.semibold))
-                                    .foregroundStyle(Theme.muted)
-                            }
-                            .buttonStyle(.borderless)
-                        }
-                    }
-                }
-
-                if !hasLoaded && isLoading && visibleFleetCards.isEmpty {
-                    ProgressView("Loading inbox…").frame(maxWidth: .infinity)
-                }
-
-                if showDecisions && !visibleFleetCards.isEmpty {
-                    Section("Decisions (\(visibleFleetCards.count))") {
-                        ForEach(visibleFleetCards) { card in
-                            fleetCardRow(card)
-                                .swipeActions(edge: .trailing, allowsFullSwipe: true) {
-                                    Button("Dismiss", systemImage: "xmark.circle") {
-                                        Task { await dismissFleetCard(card) }
-                                    }
-                                    .tint(.secondary)
-                                    .disabled(busyActionIDs.contains(card.id))
-                                }
-                        }
-                    }
-                }
-
-                if isEverythingEmpty {
-                    ContentUnavailableView(
-                        "Nothing waiting on you",
-                        systemImage: "tray",
-                        description: Text("Approvals, coding decisions, and questions from your connected agents appear here.")
+            NavigationSplitView {
+                listPane
+                    .navigationSplitViewColumnWidth(
+                        min: foldSidebarWidth ?? 280,
+                        ideal: foldSidebarWidth ?? 340,
+                        max: foldSidebarWidth ?? 420
                     )
-                    .accessibilityIdentifier("inbox-empty")
-                }
-
-                if showApprovals && (!pendingActions.isEmpty || pendingActionsError != nil) {
-                    Section("Approvals (\(pendingActions.count))") {
-                        if let pendingActionsError { errorRow(pendingActionsError) }
-                        ForEach(pendingActions) { action in
-                            approvalRow(action)
-                                .swipeActions(edge: .leading, allowsFullSwipe: false) {
-                                    if action.status == "pending" {
-                                        Button("Approve", systemImage: "checkmark") {
-                                            Task { await quickDecide(action, approve: true) }
-                                        }
-                                        .tint(Theme.live)
-                                        .disabled(busyActionIDs.contains(action.id))
-                                    }
-                                }
-                                .swipeActions(edge: .trailing, allowsFullSwipe: false) {
-                                    if action.status == "pending" {
-                                        Button("Deny", systemImage: "xmark", role: .destructive) {
-                                            Task { await quickDecide(action, approve: false) }
-                                        }
-                                        .disabled(busyActionIDs.contains(action.id))
-                                    }
-                                }
-                        }
-                    }
-                }
-
-                if showQuestions && (!clarifications.isEmpty || clarificationsError != nil) {
-                    Section("Questions (\(clarifications.count))") {
-                        if let clarificationsError { errorRow(clarificationsError) }
-                        ForEach(clarifications) { clarification in
-                            NavigationLink {
-                                ClarificationDetailView(
-                                    clarification: clarification,
-                                    onAnswered: {
-                                        model.bumpInboxGeneration()
-                                        await load(force: true)
-                                    }
-                                )
-                            } label: {
-                                inboxRow(title: clarification.question, secondary: "About one of your tasks")
-                            }
-                            .accessibilityIdentifier("inbox-question-\(clarification.id)")
-                        }
-                    }
-                }
+            } detail: {
+                detailPane
             }
-            .navigationTitle(isUITesting ? "Inbox" : (totalInboxCount > 0 ? "Needs You (\(totalInboxCount))" : "Needs You"))
-            .toolbar {
-                WorkspaceChatToolbar()
-                ToolbarItem(placement: .topBarTrailing) {
-                    Button("Search", systemImage: "magnifyingglass") { showingSearch = true }
-                        .keyboardShortcut("k", modifiers: .command)
-                        .accessibilityIdentifier("open-mobile-search")
+            .navigationSplitViewStyle(.balanced)
+            .onChange(of: model.requestedInboxCardID, initial: true) { _, targetID in
+                guard let targetID, !targetID.isEmpty else { return }
+                if let card = visibleFleetCards.first(where: { $0.id == targetID || $0.questionId == targetID }) {
+                    selection = .decision(card.id)
+                } else {
+                    selection = .decision(targetID)
+                }
+                model.requestedInboxCardID = nil
+            }
+            .onChange(of: orderedSelections, initial: true) { _, newOrder in
+                if isSplitWide, selection == nil, let first = newOrder.first {
+                    selection = first
                 }
             }
             .sheet(isPresented: $showingSearch) {
                 MobileSearchSheet()
                     .environment(model)
             }
-            .refreshable { await load(force: true) }
+            .sheet(item: $contextCard) { card in
+                if let threadKey = card.threadKey ?? card.threadKeys.first {
+                    let thread = model.latestFleetState?.snapshot?.threads.first(where: { $0.key == threadKey })
+                        ?? FleetThread(key: threadKey, title: card.sessionTitle ?? card.headline)
+                    NavigationStack {
+                        FleetConversationSheet(thread: thread)
+                    }
+                    .environment(model)
+                }
+            }
+            .environment(\.questionItemsResultHandler, QuestionItemsResultHandler { result in
+                let note = SupervisorFormat.cardActNote(result)
+                actionBanner = note.text
+                if let fresh = result.state {
+                    model.acceptFleetState(fresh)
+                }
+                model.bumpFleetGeneration()
+                if !result.partialFailure,
+                   !result.items.isEmpty,
+                   result.items.allSatisfy({ $0.state.isSent }),
+                   case let .decision(cardID)? = selection {
+                    advanceSelection(past: .decision(cardID))
+                }
+            })
             .task(id: "\(model.inboxGeneration)-\(model.fleetGeneration)") { await load() }
+        }
+    }
+
+    private var listPane: some View {
+        List(selection: $selection) {
+            if let stoppedWarning = healthPresentation.inboxHeaderWarning {
+                Section {
+                    Label(stoppedWarning, systemImage: "exclamationmark.triangle.fill")
+                        .font(.footnote.weight(.medium))
+                        .foregroundStyle(Theme.alert)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .accessibilityIdentifier("inbox-stopped-scanning-warning")
+                }
+            }
+
+            if !model.isSynced {
+                Section { AgentConnectionRow() }
+            }
+
+            if !isUITesting && (totalInboxCount > 0 || !visibleFleetCards.isEmpty) {
+                Section {
+                    filterChipsBar
+                        .listRowInsets(EdgeInsets(top: 4, leading: Theme.gutter, bottom: 4, trailing: Theme.gutter))
+                        .listRowBackground(Color.clear)
+                        .listRowSeparator(.hidden)
+                }
+            }
+
+            if let actionBanner {
+                Section {
+                    HStack(spacing: 8) {
+                        Text(actionBanner)
+                            .font(.footnote.weight(.medium))
+                            .foregroundStyle(accentPalette.color)
+                            .fixedSize(horizontal: false, vertical: true)
+                        Spacer()
+                        Button {
+                            self.actionBanner = nil
+                        } label: {
+                            Image(systemName: "xmark")
+                                .font(.caption2.weight(.semibold))
+                                .foregroundStyle(Theme.muted)
+                        }
+                        .buttonStyle(.borderless)
+                        .accessibilityLabel("Dismiss notice")
+                    }
+                }
+            }
+
+            if !hasLoaded && isLoading && visibleFleetCards.isEmpty {
+                ProgressView("Loading inbox…").frame(maxWidth: .infinity)
+            }
+
+            if showDecisions && !visibleFleetCards.isEmpty {
+                Section("Decisions (\(visibleFleetCards.count))") {
+                    ForEach(visibleFleetCards) { card in
+                        fleetCardRow(card)
+                            .tag(InboxSelection.decision(card.id))
+                            .swipeActions(edge: .trailing, allowsFullSwipe: true) {
+                                Button("Dismiss", systemImage: "xmark.circle") {
+                                    Task { await dismissFleetCard(card) }
+                                }
+                                .tint(.secondary)
+                                .disabled(busyActionIDs.contains(card.id))
+                            }
+                    }
+                }
+            }
+
+            if isEverythingEmpty {
+                ContentUnavailableView(
+                    "Nothing waiting on you",
+                    systemImage: "tray",
+                    description: Text("Approvals, coding decisions, and questions from your connected agents appear here.")
+                )
+                .accessibilityIdentifier("inbox-empty")
+            }
+
+            if showApprovals && (!pendingActions.isEmpty || pendingActionsError != nil) {
+                Section("Approvals (\(pendingActions.count))") {
+                    if let pendingActionsError { errorRow(pendingActionsError) }
+                    ForEach(pendingActions) { action in
+                        approvalRow(action)
+                            .tag(InboxSelection.approval(action.id))
+                            .swipeActions(edge: .leading, allowsFullSwipe: false) {
+                                if action.status == "pending" {
+                                    Button("Approve", systemImage: "checkmark") {
+                                        Task { await quickDecide(action, approve: true) }
+                                    }
+                                    .tint(Theme.live)
+                                    .disabled(busyActionIDs.contains(action.id))
+                                }
+                            }
+                            .swipeActions(edge: .trailing, allowsFullSwipe: false) {
+                                if action.status == "pending" {
+                                    Button("Deny", systemImage: "xmark", role: .destructive) {
+                                        Task { await quickDecide(action, approve: false) }
+                                    }
+                                    .disabled(busyActionIDs.contains(action.id))
+                                }
+                            }
+                    }
+                }
+            }
+
+            if showQuestions && (!clarifications.isEmpty || clarificationsError != nil) {
+                Section("Questions (\(clarifications.count))") {
+                    if let clarificationsError { errorRow(clarificationsError) }
+                    ForEach(clarifications) { clarification in
+                        Button {
+                            selection = .question(clarification.id)
+                        } label: {
+                            inboxRow(title: clarification.question, secondary: "About one of your tasks")
+                                .contentShape(.rect)
+                        }
+                        .buttonStyle(.plain)
+                        .tag(InboxSelection.question(clarification.id))
+                        .accessibilityIdentifier("inbox-question-\(clarification.id)")
+                    }
+                }
+            }
+        }
+        .navigationTitle(totalInboxCount > 0 ? "Inbox (\(totalInboxCount))" : "Inbox")
+        .toolbar {
+            WorkspaceChatToolbar()
+            ToolbarItem(placement: .topBarTrailing) {
+                QuietHealthDotButton(presentation: healthPresentation)
+            }
+            ToolbarItem(placement: .topBarTrailing) {
+                Button("Search", systemImage: "magnifyingglass") { showingSearch = true }
+                    .keyboardShortcut("k", modifiers: .command)
+                    .accessibilityIdentifier("open-mobile-search")
+            }
+        }
+        .refreshable { await load(force: true) }
+    }
+
+    @ViewBuilder
+    private var detailPane: some View {
+        switch selection {
+        case let .decision(cardID):
+            let card = visibleFleetCards.first(where: { $0.id == cardID || $0.questionId == cardID })
+            NeedsYouDetailView(
+                card: card,
+                isBusy: card.map { busyActionIDs.contains($0.id) } ?? false,
+                showsTitle: true,
+                partialDeliveryWarning: card.flatMap { partialDeliveryWarnings[$0.id] },
+                onAct: { target, action in
+                    Task { await quickActFleetCard(target, action: action) }
+                },
+                onReplyInChat: { target in
+                    model.requestedFocusCardID = target.id
+                    model.requestedOpenContextCardID = target.id
+                    model.requestedOpenThreadKey = target.threadKey ?? target.threadKeys.first
+                    model.requestedChatThread = .supervisor
+                    model.selectedTab = .chat
+                },
+                onOpenContext: { target in
+                    if target.threadKey != nil || !target.threadKeys.isEmpty {
+                        contextCard = target
+                    }
+                },
+                onOpenAgentChat: { target in
+                    if let tk = target.threadKey ?? target.threadKeys.first {
+                        openAgentChat(for: tk)
+                    }
+                }
+            )
+            .id(cardID)
+        case let .approval(actionID):
+            if let action = pendingActions.first(where: { $0.id == actionID }) {
+                ApprovalDetailView(
+                    action: action,
+                    onDecided: {
+                        advanceSelection(past: .approval(actionID))
+                        model.bumpInboxGeneration()
+                        await load(force: true)
+                    }
+                )
+                .id(actionID)
+            } else {
+                ContentUnavailableView("Already handled", systemImage: "checkmark.circle")
+            }
+        case let .question(clarificationID):
+            if let clarification = clarifications.first(where: { $0.id == clarificationID }) {
+                ClarificationDetailView(
+                    clarification: clarification,
+                    onAnswered: {
+                        advanceSelection(past: .question(clarificationID))
+                        model.bumpInboxGeneration()
+                        await load(force: true)
+                    }
+                )
+                .id(clarificationID)
+            } else {
+                ContentUnavailableView("Already answered", systemImage: "checkmark.circle")
+            }
+        case nil:
+            ContentUnavailableView(
+                totalInboxCount == 0 ? "Inbox clear" : "Select an item",
+                systemImage: totalInboxCount == 0 ? "checkmark.circle" : "tray",
+                description: Text(totalInboxCount == 0
+                    ? "Everything waiting on you has been handled."
+                    : "Pick a decision, approval, or question to review and respond.")
+            )
+            .accessibilityIdentifier("inbox-detail-empty")
+        }
+    }
+
+    private func advanceSelection(past handled: InboxSelection) {
+        let items = orderedSelections
+        guard let idx = items.firstIndex(of: handled) else {
+            selection = items.first
+            return
+        }
+        if idx + 1 < items.count {
+            selection = items[idx + 1]
+        } else if idx > 0 {
+            selection = items[idx - 1]
+        } else {
+            selection = nil
         }
     }
 
@@ -238,21 +441,17 @@ struct InboxView: View {
         let busy = busyActionIDs.contains(action.id)
 
         return VStack(alignment: .leading, spacing: 8) {
-            NavigationLink {
-                ApprovalDetailView(
-                    action: action,
-                    onDecided: {
-                        model.bumpInboxGeneration()
-                        await load(force: true)
-                    }
-                )
+            Button {
+                selection = .approval(action.id)
             } label: {
                 inboxRow(
                     title: action.displayTitle,
                     secondary: meta,
                     busy: busy
                 )
+                .contentShape(.rect)
             }
+            .buttonStyle(.plain)
             .accessibilityIdentifier("inbox-approval-\(action.id)")
 
             if action.status == "pending" && !isUITesting {
@@ -305,148 +504,39 @@ struct InboxView: View {
             .filter { !$0.isEmpty }
             .joined(separator: " · ")
 
-        return VStack(alignment: .leading, spacing: 8) {
-            Button {
-                openFleetCard(card)
-            } label: {
-                VStack(alignment: .leading, spacing: 4) {
-                    inboxRow(
-                        title: card.decisionHeadline ?? card.headline,
-                        secondary: meta.isEmpty ? "Needs your decision" : meta,
-                        busy: busy
-                    )
-                    if let summary = (card.summary ?? card.agentSummary)?.trimmingCharacters(in: .whitespacesAndNewlines),
-                       !summary.isEmpty {
-                        Text(summary)
-                            .font(.caption)
-                            .foregroundStyle(Theme.muted)
-                            .lineLimit(2)
-                            .multilineTextAlignment(.leading)
-                    }
+        return Button {
+            selection = .decision(card.id)
+        } label: {
+            VStack(alignment: .leading, spacing: 5) {
+                inboxRow(
+                    title: card.decisionHeadline ?? card.headline,
+                    secondary: meta.isEmpty ? "Needs your decision" : meta,
+                    busy: busy
+                )
+                if let groupedLabel = InboxGroupedThreadsLabel.format(
+                    count: card.groupedCount,
+                    titles: card.groupedThreads.compactMap(\.title)
+                ) {
+                    Label(groupedLabel, systemImage: "arrow.triangle.branch")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(Theme.live)
+                        .lineLimit(1)
+                        .accessibilityIdentifier("inbox-grouped-pill-\(card.id)")
                 }
-                .contentShape(.rect)
-            }
-            .buttonStyle(.borderless)
-            .accessibilityIdentifier("inbox-fleet-\(card.id)")
-
-            FlowLayout(spacing: 8) {
-                if card.usesLiveMerge {
-                    LiveMergeControl(card: card, busy: busy).id(card.id)
-                } else if let primary = quickPrimaryAction(for: card) {
-                    Button {
-                        if primary.isDirectAct {
-                            Task { await quickActFleetCard(card, action: primary.action) }
-                        } else {
-                            openFleetCard(card)
-                        }
-                    } label: {
-                        Label(primary.label, systemImage: primary.symbol)
-                            .font(.caption.weight(.semibold))
-                            .lineLimit(2)
-                            .multilineTextAlignment(.leading)
-                            .foregroundStyle(accentPalette.onAccentColor)
-                            .padding(.horizontal, 13)
-                            .padding(.vertical, 8)
-                            .frame(minHeight: 36)
-                            .background(accentPalette.color, in: Capsule())
-                    }
-                    .buttonStyle(.borderless)
-                    .accessibilityIdentifier("inbox-primary-\(card.id)")
-                    .disabled(busy)
-                } else {
-                    Button {
-                        openFleetCard(card)
-                    } label: {
-                        Label("Reply", systemImage: "arrow.turn.down.right")
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(Theme.ink)
-                            .padding(.horizontal, 12)
-                            .padding(.vertical, 8)
-                            .frame(minHeight: 36)
-                            .background(Theme.surfaceFill, in: Capsule())
-                            .overlay(Capsule().strokeBorder(Theme.edge, lineWidth: Theme.hairlineWidth))
-                    }
-                    .buttonStyle(.borderless)
-                    .disabled(busy)
-                }
-
-                if let threadKey = card.threadKey ?? card.threadKeys.first, !threadKey.isEmpty {
-                    Button {
-                        openAgentChat(for: threadKey)
-                    } label: {
-                        Label("Open Chat", systemImage: "bubble.left.and.text.bubble.right")
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(Theme.ink)
-                            .padding(.horizontal, 12)
-                            .padding(.vertical, 8)
-                            .frame(minHeight: 36)
-                            .background(Theme.surfaceFill, in: Capsule())
-                            .overlay(Capsule().strokeBorder(Theme.edge, lineWidth: Theme.hairlineWidth))
-                    }
-                    .buttonStyle(.borderless)
-                    .disabled(busy)
-                    .accessibilityIdentifier("inbox-open-chat-\(card.id)")
-                }
-
-                Button {
-                    Task { await dismissFleetCard(card) }
-                } label: {
-                    Text("Dismiss")
-                        .font(.caption.weight(.medium))
+                if let summary = (card.summary ?? card.agentSummary)?.trimmingCharacters(in: .whitespacesAndNewlines),
+                   !summary.isEmpty {
+                    Text(summary)
+                        .font(.caption)
                         .foregroundStyle(Theme.muted)
-                        .padding(.horizontal, 12)
-                        .padding(.vertical, 8)
-                        .frame(minHeight: 36)
-                        .background(Theme.surfaceFill, in: Capsule())
-                        .overlay(Capsule().strokeBorder(Theme.edge, lineWidth: Theme.hairlineWidth))
+                        .lineLimit(2)
+                        .multilineTextAlignment(.leading)
                 }
-                .buttonStyle(.borderless)
-                .disabled(busy)
             }
+            .contentShape(.rect)
         }
+        .buttonStyle(.plain)
+        .accessibilityIdentifier("inbox-fleet-\(card.id)")
         .padding(.vertical, 2)
-    }
-
-    private struct QuickFleetAction {
-        let label: String
-        let symbol: String
-        let action: SupervisorCardAction
-        let isDirectAct: Bool
-    }
-
-    private func quickPrimaryAction(for card: SupervisorCard) -> QuickFleetAction? {
-        if card.hasQuestionWalkthrough {
-            return QuickFleetAction(
-                label: "Review (\(card.questionItemsCounts.open))",
-                symbol: "list.bullet",
-                action: SupervisorCardAction(op: "open_chat", label: "Review"),
-                isDirectAct: false
-            )
-        }
-        if let primary = card.primaryAction, !primary.label.isEmpty {
-            let op = primary.op.lowercased()
-            if op == "open_chat" || DecisionContract.walkthroughOps.contains(op) {
-                return QuickFleetAction(label: primary.label, symbol: "arrow.up.right", action: primary, isDirectAct: false)
-            }
-            if primary.destructive {
-                return QuickFleetAction(label: primary.label, symbol: "exclamationmark.triangle", action: primary, isDirectAct: false)
-            }
-            let symbol = SupervisorFormat.mergeOps.contains(op) ? "arrow.triangle.merge" : "checkmark"
-            return QuickFleetAction(label: primary.label, symbol: symbol, action: primary, isDirectAct: true)
-        }
-        if let firstOption = card.options.first, !firstOption.isEmpty {
-            let action = SupervisorCardAction(op: "answer", label: firstOption, value: firstOption)
-            return QuickFleetAction(label: firstOption, symbol: "checkmark", action: action, isDirectAct: true)
-        }
-        return nil
-    }
-
-    private func openFleetCard(_ card: SupervisorCard) {
-        model.requestedFocusCardID = card.id
-        model.requestedOpenContextCardID = card.id
-        model.requestedOpenThreadKey = card.threadKey ?? card.threadKeys.first
-        model.requestedChatThread = .supervisor
-        model.selectedTab = .chat
     }
 
     private func openAgentChat(for threadKey: String) {
@@ -490,6 +580,7 @@ struct InboxView: View {
                 _ = try await model.client.denyPendingAction(id: action.id, reason: nil)
                 actionBanner = "Denied: \(action.displayTitle)"
             }
+            advanceSelection(past: .approval(action.id))
             model.bumpInboxGeneration()
             await load(force: true)
         } catch let error as DaemonError where error == .notFound || error == .conflict || error == .server(410) {
@@ -506,6 +597,7 @@ struct InboxView: View {
         guard !busyActionIDs.contains(card.id) else { return }
         busyActionIDs.insert(card.id)
         defer { busyActionIDs.remove(card.id) }
+        partialDeliveryWarnings[card.id] = nil
         let rollback = model.markCardActedOptimistically(cardID: card.id, questionID: card.questionId)
         do {
             let result = try await model.client.fleetActCard(
@@ -517,8 +609,13 @@ struct InboxView: View {
             )
             let note = SupervisorFormat.cardActNote(result)
             actionBanner = note.text
-            if note.isAlert {
+            if result.partialFailure {
+                partialDeliveryWarnings[card.id] = note.text
                 model.rollbackCardActed(rollback)
+            } else if note.isAlert {
+                model.rollbackCardActed(rollback)
+            } else {
+                advanceSelection(past: .decision(card.id))
             }
             if let fresh = result.state {
                 model.acceptFleetState(fresh)
@@ -529,6 +626,8 @@ struct InboxView: View {
         } catch let refusal as FleetCardActRefusal {
             if !refusal.isAlreadyHandled {
                 model.rollbackCardActed(rollback)
+            } else {
+                advanceSelection(past: .decision(card.id))
             }
             if let fresh = refusal.state {
                 model.acceptFleetState(fresh)
@@ -544,6 +643,7 @@ struct InboxView: View {
                 }
                 if let res = fallbackRes {
                     actionBanner = SupervisorFormat.deliveryNote(res.delivery, fallback: "Sent to the agent.").text
+                    advanceSelection(past: .decision(card.id))
                     if let fresh = res.state {
                         model.acceptFleetState(fresh)
                     } else {
@@ -570,6 +670,7 @@ struct InboxView: View {
         do {
             let res = try await model.client.fleetActCard(id: card.id, op: "dismiss", value: "dismiss")
             actionBanner = "Dismissed: \(card.decisionHeadline ?? card.headline)"
+            advanceSelection(past: .decision(card.id))
             if let fresh = res.state {
                 model.acceptFleetState(fresh)
             } else {
@@ -578,6 +679,7 @@ struct InboxView: View {
             model.bumpFleetGeneration()
         } catch {
             if let qid = card.questionId, (try? await model.client.fleetDismiss(questionID: qid)) != nil {
+                advanceSelection(past: .decision(card.id))
                 await load(force: true)
                 model.bumpFleetGeneration()
                 return
@@ -605,5 +707,19 @@ struct InboxView: View {
                 model.acceptFleetState(fleet)
             }
         }
+    }
+}
+
+private struct FleetConversationSheet: View {
+    let thread: FleetThread
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        FleetConversationView(thread: thread)
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Done") { dismiss() }
+                }
+            }
     }
 }

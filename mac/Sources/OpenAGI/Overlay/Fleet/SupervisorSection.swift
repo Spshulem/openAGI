@@ -38,17 +38,12 @@ struct SupervisorSection: View {
         voiceTranscriptBox
       }
 
-      if let scanError = fleet.status?.lastError, !scanError.isEmpty {
-        Text("Last scan failed: \(scanError)")
+      let health = MacQuietHealthEvaluator.presentation(status: fleet.status)
+      if let stopped = health.inboxHeaderWarning {
+        Text(stopped)
           .font(.system(size: 10))
           .foregroundStyle(WorkspaceTheme.alert)
           .lineLimit(2)
-      } else if let freshness = fleet.status?.freshness, !freshness.isEmpty {
-        // Which sources are paused, offline or failing, and since when.
-        Text(freshness.joined(separator: "\n"))
-          .font(.system(size: 10))
-          .foregroundStyle(WorkspaceTheme.alert)
-          .lineLimit(6)
           .accessibilityIdentifier("supervisor-freshness-warning")
       }
 
@@ -97,6 +92,10 @@ struct SupervisorSection: View {
       }
 
       Spacer(minLength: 4)
+
+      MacQuietHealthDotButton(
+        presentation: MacQuietHealthEvaluator.presentation(status: fleet.status)
+      )
 
       Button {
         if voice.micHeld { voice.release(.mic) }

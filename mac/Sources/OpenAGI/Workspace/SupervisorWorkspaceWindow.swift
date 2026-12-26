@@ -99,7 +99,7 @@ enum WorkspaceChannel: Hashable {
   var backDestinationLabel: String {
     switch self {
     case .general: return "Supervisor"
-    case .needsYou: return "Needs You"
+    case .needsYou: return "Inbox"
     case .projects: return "Projects"
     case .tasks: return "Tasks"
     case .sessions: return "Sessions"
@@ -524,6 +524,7 @@ struct SupervisorWorkspaceView: View {
   }
 
   @State private var inspectorSelection: WorkspaceInspectorSelection? = nil
+  @State private var highlightedInboxOptionIndex: Int? = nil
   @State private var isInspectorOpen: Bool = true
   @State private var rightRailTab: SupervisorRightRailTab = .requests
   @State private var rightRailInspectedProjectId: String? = nil
@@ -959,7 +960,7 @@ struct SupervisorWorkspaceView: View {
   private var navigationTitleText: String {
     switch activeChannel {
     case .general: return "Supervisor"
-    case .needsYou: return "Needs You"
+    case .needsYou: return "Inbox"
     case .projects: return "Projects"
     case .tasks: return "Tasks"
     case .sessions: return "Sessions"
@@ -1179,6 +1180,9 @@ struct SupervisorWorkspaceView: View {
 
   private var showsRightPanel: Bool {
     guard isInspectorOpen else { return false }
+    if activeChannel == .needsYou {
+      return false
+    }
     if activeChannel == .projects {
       return selectedBoardProjectId != nil || inspectorSelection != nil
     }
@@ -1561,8 +1565,8 @@ struct SupervisorWorkspaceView: View {
               }
 
               sidebarNavRow(
-                title: "Needs You",
-                systemImage: "exclamationmark.circle",
+                title: "Inbox",
+                systemImage: "tray",
                 trailingText: waitingTotal > 0 ? "\(waitingTotal)" : nil,
                 trailingTone: .warnPill,
                 isActive: activeSidebarRowID == "nav:needsYou"
@@ -2872,6 +2876,9 @@ struct SupervisorWorkspaceView: View {
         } else if case let .agentChat(threadKey) = activeChannel {
           agentChatStage(threadKey)
             .frame(maxWidth: .infinity, maxHeight: .infinity)
+        } else if activeChannel == .needsYou {
+          needsYouMasterDetailStage
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
         } else if activeChannel == .general {
           VStack(spacing: 0) {
             supervisorTranscript
@@ -3192,6 +3199,14 @@ struct SupervisorWorkspaceView: View {
           isInspectorOpen.toggle()
         }
       }
+
+      MacQuietHealthDotButton(
+        presentation: MacQuietHealthEvaluator.presentation(
+          status: fleet.status,
+          hubUnreachable: supervisor.lastError != nil && supervisor.messages.isEmpty,
+          hubUnreachableLine: supervisor.lastError
+        )
+      )
 
       headerMoreMenu
     }
@@ -4205,6 +4220,172 @@ struct SupervisorWorkspaceView: View {
     .padding(.vertical, WorkspaceTheme.Spacing.x8)
   }
 
+  private var needsYouMasterDetailStage: some View {
+    let health = MacQuietHealthEvaluator.presentation(status: fleet.status)
+    let list = orderedInspectorSelections
+    let activeQuestionSelection: WorkspaceInspectorSelection? = {
+      if case .question = inspectorSelection { return inspectorSelection }
+      return list.first
+    }()
+    return HStack(spacing: 0) {
+      ScrollViewReader { proxy in
+        ScrollView {
+          VStack(alignment: .leading, spacing: WorkspaceTheme.Spacing.x3) {
+            if let stopped = health.inboxHeaderWarning {
+              HStack(spacing: 6) {
+                Image(systemName: "exclamationmark.triangle.fill")
+                  .foregroundStyle(WorkspaceTheme.alert)
+                Text(stopped)
+                  .font(.system(size: 11.5, weight: .medium))
+                  .foregroundStyle(WorkspaceTheme.alert)
+                  .fixedSize(horizontal: false, vertical: true)
+              }
+              .padding(8)
+              .frame(maxWidth: .infinity, alignment: .leading)
+              .background(WorkspaceTheme.alert.opacity(0.08), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+              .accessibilityIdentifier("inbox-stopped-scanning-warning")
+            }
+            needsYouStage
+          }
+          .padding(WorkspaceTheme.Spacing.x4)
+        }
+        .onChange(of: inspectorSelection) { _, selection in
+          if case let .question(id)? = selection {
+            withAnimation(.easeOut(duration: 0.15)) {
+              proxy.scrollTo("needs-you-\(id)")
+            }
+          }
+        }
+      }
+      .frame(width: 360)
+      .frame(maxHeight: .infinity)
+
+      Rectangle()
+        .fill(appearance.edge)
+        .frame(width: 0.5)
+
+      VStack(spacing: 0) {
+        if let selection = activeQuestionSelection {
+          let idx = list.firstIndex(of: selection)
+          SupervisorThreadInspectorView(
+            selection: selection,
+            fleet: fleet,
+            supervisor: supervisor,
+            activeLabelFilters: $activeLabelFilters,
+            canStepBackward: (idx ?? 0) > 0,
+            canStepForward: idx.map { $0 + 1 < list.count } ?? (!list.isEmpty),
+            onStep: { delta in stepInspector(delta) },
+            onClose: { inspectorSelection = nil },
+            onOpenQuestionInChat: { q in
+              SupervisorOnCall.shared.selectTarget(q)
+              composerMode = .chat
+              composerText = "About \"\(q.title)\": "
+              nav.selectedChannel = .general
+              Task { @MainActor in composerFocused = true }
+            },
+            onClaimTask: { _ in },
+            onPromoteSessionToTask: { _ in },
+            onOpenFullChat: { tk in
+              nav.selectedChannel = .agentChat(tk)
+            }
+          )
+          .id(selection)
+          if case let .question(qid) = selection,
+             let q = fleet.question(qid),
+             fleet.cardBriefs[qid]?.hasQuestionItems != true,
+             let optIdx = highlightedInboxOptionIndex,
+             q.options.indices.contains(optIdx) {
+            Rectangle().fill(appearance.edge).frame(height: 0.5)
+            HStack(spacing: 8) {
+              Text("Option \(optIdx + 1): \(q.options[optIdx])")
+                .font(.system(size: 12, weight: .semibold))
+                .foregroundStyle(appearance.ink)
+                .lineLimit(1)
+              Spacer(minLength: 8)
+              Text("Press ⌘Return to confirm · Esc to clear")
+                .font(.system(size: 11))
+                .foregroundStyle(appearance.muted)
+              Button("Confirm") {
+                let chosen = q.options[optIdx]
+                highlightedInboxOptionIndex = nil
+                Task { await fleet.answerQuestion(q, option: chosen) }
+              }
+              .buttonStyle(.borderedProminent)
+              .controlSize(.small)
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 8)
+            .background(appearance.surface)
+            .accessibilityIdentifier("inbox-highlighted-option-bar")
+          }
+        } else {
+          VStack(spacing: WorkspaceTheme.Spacing.x2) {
+            Image(systemName: "checkmark.circle")
+              .font(.system(size: 28, weight: .light))
+              .foregroundStyle(WorkspaceTheme.muted)
+            Text(waitingTotal == 0 ? "Inbox clear" : "Select an item")
+              .font(WorkspaceTheme.Typography.section)
+              .foregroundStyle(WorkspaceTheme.ink)
+            Text("Use ↑ ↓ to move, Return to open, ⌘Return to confirm.")
+              .font(WorkspaceTheme.Typography.secondary)
+              .foregroundStyle(WorkspaceTheme.muted)
+          }
+          .frame(maxWidth: .infinity, maxHeight: .infinity)
+        }
+      }
+      .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+    .onAppear {
+      if inspectorSelection == nil, let first = list.first {
+        inspectorSelection = first
+      }
+    }
+    .onChange(of: inspectorSelection) { _, _ in
+      highlightedInboxOptionIndex = nil
+    }
+    .onChange(of: list) { _, updated in
+      if let sel = inspectorSelection {
+        if !updated.contains(sel) {
+          inspectorSelection = updated.first
+        }
+      } else if let first = updated.first {
+        inspectorSelection = first
+      }
+    }
+    .onKeyPress(characters: CharacterSet(charactersIn: "123456789"), phases: .down) { press in
+      guard needsYouListFocused,
+            press.modifiers.isEmpty,
+            case let .question(qid)? = activeQuestionSelection,
+            let q = fleet.question(qid),
+            fleet.cardBriefs[qid]?.hasQuestionItems != true,
+            let digit = Int(press.characters),
+            digit >= 1, digit <= q.options.count else {
+        return .ignored
+      }
+      highlightedInboxOptionIndex = digit - 1
+      return .handled
+    }
+    .onExitCommand {
+      if highlightedInboxOptionIndex != nil {
+        highlightedInboxOptionIndex = nil
+      }
+    }
+    .onKeyPress(.return, phases: .down) { press in
+      if press.modifiers.contains(.command),
+         let optIdx = highlightedInboxOptionIndex,
+         case let .question(qid)? = activeQuestionSelection,
+         let q = fleet.question(qid),
+         fleet.cardBriefs[qid]?.hasQuestionItems != true,
+         q.options.indices.contains(optIdx) {
+        let chosen = q.options[optIdx]
+        highlightedInboxOptionIndex = nil
+        Task { await fleet.answerQuestion(q, option: chosen) }
+        return .handled
+      }
+      return .ignored
+    }
+  }
+
   @ViewBuilder
   private var needsYouStage: some View {
     let filteredApprovals = approvals.items.filter { matchesQuery([$0.summary, $0.toolName]) }
@@ -4438,16 +4619,32 @@ struct SupervisorWorkspaceView: View {
   /// One compact Needs You row; clicking selects it and opens the inspector.
   private func needsYouRow(_ q: FleetQuestion, reason: String?, isUpdate: Bool = false) -> some View {
     let card = fleet.cardBriefs[q.id]
-    return NeedsYouRow(
-      title: (q.decisionHeadline ?? q.title).trimmingCharacters(in: .whitespacesAndNewlines),
-      reason: reason,
-      badge: isUpdate ? nil : q.needsYouBadge(card: card),
-      meta: q.needsYouMeta(),
-      isSelected: isSelectedQuestion(q.id),
-      isUpdate: isUpdate
-    ) {
-      needsYouListFocused = true
-      openInspector(.question(q.id))
+    let groupedPill = card.flatMap { c in
+      InboxGroupedThreadsLabel.format(
+        count: c.groupedCount,
+        titles: c.groupedThreads.compactMap(\.title)
+      )
+    }
+    return VStack(alignment: .leading, spacing: 2) {
+      NeedsYouRow(
+        title: (q.decisionHeadline ?? q.title).trimmingCharacters(in: .whitespacesAndNewlines),
+        reason: reason,
+        badge: isUpdate ? nil : q.needsYouBadge(card: card),
+        meta: q.needsYouMeta(),
+        isSelected: isSelectedQuestion(q.id),
+        isUpdate: isUpdate
+      ) {
+        needsYouListFocused = true
+        openInspector(.question(q.id))
+      }
+      if let groupedPill {
+        Label(groupedPill, systemImage: "arrow.triangle.branch")
+          .font(.system(size: 10, weight: .semibold))
+          .foregroundStyle(WorkspaceTheme.live)
+          .padding(.horizontal, 10)
+          .padding(.bottom, 2)
+          .lineLimit(1)
+      }
     }
     .id("needs-you-\(q.id)")
   }
@@ -7368,6 +7565,12 @@ struct SupervisorWorkspaceView: View {
               },
               onInspectThread: { tk in
                 nav.selectedChannel = .agentChat(tk)
+              },
+              onOpenInInbox: { qid in
+                nav.selectedChannel = .needsYou
+                if let qid, !qid.isEmpty {
+                  openInspector(.question(qid))
+                }
               }
             )
           }
@@ -7745,6 +7948,13 @@ struct SupervisorWorkspaceView: View {
                                 onInspectThread: { tk in
                                   closeFocusedThread()
                                   nav.selectedChannel = .agentChat(tk)
+                                },
+                                onOpenInInbox: { qid in
+                                  closeFocusedThread()
+                                  nav.selectedChannel = .needsYou
+                                  if let qid, !qid.isEmpty {
+                                    openInspector(.question(qid))
+                                  }
                                 }
                               )
                             }
@@ -8723,14 +8933,42 @@ struct SupervisorWorkspaceView: View {
         SupervisorQueueTray(supervisor: supervisor)
       }
 
-      if let summary = fleet.recentlyAnsweredSummaries.first {
-        SupervisorAnsweredQuestionsSummaryCard(summary: summary, appearance: appearance) {
-          fleet.dismissAnsweredSummary(summary.id)
+      if waitingTotal > 0 && activeChannel != .needsYou {
+        Button {
+          if let first = orderedInspectorSelections.first {
+            inspectorSelection = first
+          }
+          nav.selectedChannel = .needsYou
+        } label: {
+          HStack(spacing: 8) {
+            Circle()
+              .fill(WorkspaceTheme.live)
+              .frame(width: 7, height: 7)
+            Text(waitingTotal == 1 ? "1 needs you" : "\(waitingTotal) need you")
+              .font(.system(size: 12.5, weight: .semibold))
+              .foregroundStyle(appearance.ink)
+            if let firstTitle = fleet.questions.first(where: { SupervisorAttentionCounting.isActionable(needsYou: $0.needsYou) })?.title {
+              Text(firstTitle)
+                .font(.system(size: 11.5))
+                .foregroundStyle(appearance.muted)
+                .lineLimit(1)
+            }
+            Spacer(minLength: 8)
+            HStack(spacing: 3) {
+              Text("Inbox")
+              Image(systemName: "chevron.right")
+                .font(.system(size: 9.5, weight: .semibold))
+            }
+            .font(.system(size: 11.5, weight: .semibold))
+            .foregroundStyle(appearance.accent)
+          }
+          .padding(.horizontal, 12)
+          .frame(height: 38)
+          .workspaceCardSurface(cornerRadius: 10)
+          .contentShape(Rectangle())
         }
-      }
-
-      if !fleet.activeStructuredQuestionCards.isEmpty {
-        SupervisorQuestionStepperDock(fleet: fleet, appearance: appearance)
+        .buttonStyle(.plain)
+        .accessibilityIdentifier("supervisor-inbox-pointer-bar")
       }
 
       chatPulseBar
