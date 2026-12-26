@@ -11897,13 +11897,7 @@ Command preview: ${card.command ?? "(not supplied)"}`,
   }
 
   async getSearchIndexStats() {
-    const state = this.getState();
-    const threads = this._collectIndexThreads(state);
-    await this.sessionIndex.indexThreads(threads, {
-      cards: state?.cards ?? [],
-      activeWork: this._activeWorkItems(),
-      embedBudget: 15
-    });
+    // Strictly read-only: never rebuild state or trigger inline embedding backfill on GET.
     return this.sessionIndex.stats();
   }
 
@@ -11959,15 +11953,30 @@ Command preview: ${card.command ?? "(not supplied)"}`,
     void this._refreshSessionIndexBackground();
 
     // Tier 1: fast hybrid (FTS5 + semantic cosine) index search + in-memory BM25, zero disk/SSH I/O.
-    const tier1Index = await this.sessionIndex.searchHybrid(options?.query ?? "", { limit, includeArchived });
-    const tier1Lexical = searchFleet(state, { natural: true, ...options, limit, includeScores: true }, threads);
+    const tier1Index = await this.sessionIndex.searchHybrid(options?.query ?? "", {
+      limit,
+      includeArchived,
+      embedTimeoutMs: forceDeep ? 2000 : 400
+    });
+    // Skip full-corpus searchFleet() O(threads × cards) redaction+NFKD scan when the
+    // SQLite FTS5 index is already warm and returned confident matches, unless deep search
+    // was explicitly requested.
+    const skipHeavyLexical = !forceDeep && indexWarm && Boolean(tier1Index.confident);
+    const tier1Lexical = skipHeavyLexical
+      ? { results: [], scoredResults: [] }
+      : searchFleet(state, { natural: true, ...options, limit, includeScores: true }, threads);
     const eligibleTier1Lexical = includeArchived
       ? (tier1Lexical?.scoredResults ?? [])
       : (tier1Lexical?.scoredResults ?? []).filter((row) => !this._isArchivedSearchRow(row, threads));
     const tier1TopLexScore = eligibleTier1Lexical[0]?._lexicalScore ?? eligibleTier1Lexical[0]?.score ?? 0;
     const tier1Confident = Boolean(tier1Index.confident || tier1TopLexScore >= 8);
 
-    if (!forceDeep && (!useDisk || tier1Confident)) {
+    // Interactive searches (!forceDeep) stay fast via FTS5/index first; only fall back
+    // to Tier-2 disk scan when NOT confident AND caller explicitly permits disk/Tier-2
+    // (either forceDeep, allowTier2, or an explicit test homeDir override). Never stall
+    // interactive queries with remote SSH archive probes unless forceDeep === true.
+    const allowTier2 = forceDeep || options?.allowTier2 === true || Boolean(options?.homeDir);
+    if (!forceDeep && (!useDisk || tier1Confident || !allowTier2)) {
       const indexStats = await this.sessionIndex.stats();
       const merged = this._mergeHybridAndLexicalResults({
         indexRes: tier1Index,
@@ -12000,7 +12009,9 @@ Command preview: ${card.command ?? "(not supplied)"}`,
       const archives = await collectArchiveThreads({
         query: options.query,
         homeDir,
-        includeRemotePaseoHosts: options.includeRemotePaseoHosts ?? Boolean(this.config?.paseo?.enabled),
+        includeRemotePaseoHosts: forceDeep
+          ? (options.includeRemotePaseoHosts ?? Boolean(this.config?.paseo?.enabled))
+          : (options.includeRemotePaseoHosts === true),
         skipRecentClaudeScan,
         timeBudgetMs: forceDeep ? 2500 : 1200
       });
@@ -12520,7 +12531,7 @@ Command preview: ${card.command ?? "(not supplied)"}`,
       buildFleetHierarchy(this, { ...options, factory: options.factory ?? this.deps.paseoFactory })
     ).then((body) => {
       if (!force && body && typeof body === "object") {
-        this._hierarchyCache.set(key, { at: this.now(), body });
+        this._hierarchyCache.set(key, { at: this.now(), snapshotAt: this.store?.snapshot?.at ?? null, body });
         while (this._hierarchyCache.size > 12) {
           const oldest = this._hierarchyCache.keys().next().value;
           if (oldest === undefined) break;
@@ -12556,6 +12567,20 @@ Command preview: ${card.command ?? "(not supplied)"}`,
   }
 
   getPortfolio(options = {}) {
+    const store = this.store;
+    const now = this.now();
+    const usePortfolioCache = typeof this.deps?.now !== "function" || this._enableStateCache === true;
+    const cacheKey = `${options.project ?? ""}|${options.limit ?? 60}`;
+    const cacheSig = usePortfolioCache
+      ? `${this._stateCacheSignature(store)}|${this.activeWork?.state?.items?.length ?? 0}|${this.lastThreads?.size ?? 0}|${this.knownThreads?.size ?? 0}|${store?.terminalPrs ? Object.keys(store.terminalPrs()).length : 0}`
+      : null;
+    if (usePortfolioCache) {
+      this._portfolioCache ??= new Map();
+      const hit = this._portfolioCache.get(cacheKey);
+      if (hit && hit.sig === cacheSig && now >= hit.at && now - hit.at < 15_000) {
+        return hit.value;
+      }
+    }
     const snap = this.store?.state?.snapshot ?? null;
     const snapThreads = Array.isArray(snap?.threads) ? snap.threads : [];
     const byKey = new Map(snapThreads.filter((t) => t?.key).map((t) => [t.key, t]));
@@ -12677,6 +12702,15 @@ Command preview: ${card.command ?? "(not supplied)"}`,
     try {
       portfolio.freshness = buildFreshness(this.store.sourceHealthState(), { now: this.now(), lastTickAt: this.lastTickAt ?? snap?.at ?? null, scanIntervalMs: this.scanIntervalMs, enabled: Boolean(this.config.enabled), running: Boolean(this.running), freshSources: this.lastFreshSources });
     } catch { portfolio.freshness = null; }
+    if (usePortfolioCache) {
+      this._portfolioCache ??= new Map();
+      this._portfolioCache.set(cacheKey, { at: now, sig: cacheSig, value: portfolio });
+      while (this._portfolioCache.size > 16) {
+        const oldest = this._portfolioCache.keys().next().value;
+        if (oldest === undefined) break;
+        this._portfolioCache.delete(oldest);
+      }
+    }
     return portfolio;
   }
 
@@ -12877,6 +12911,13 @@ Command preview: ${card.command ?? "(not supplied)"}`,
       this._ownerIntakeEndedAt = Date.now();
       return { captured: 0, tracked: 0, requests: 0 };
     }
+    const lastMsg = messages[messages.length - 1];
+    const intakeFingerprint = `${messages.length}|${lastMsg?.id ?? ""}|${lastMsg?.createdAt ?? lastMsg?.at ?? ""}|${this.store?.mutationVersion ?? 0}|${turnsSignalled}`;
+    if (this._lastOwnerIntakeFingerprint === intakeFingerprint && this._fastRequestsCache?.result) {
+      this._ownerTurnsRead = Math.max(this._ownerTurnsRead ?? 0, turnsSignalled);
+      this._ownerIntakeEndedAt = Date.now();
+      return { captured: 0, tracked: 0, requests: this._fastRequestsCache.result.items?.length ?? 0, skipped: true };
+    }
     const portfolio = this.getPortfolio({ limit: 100 });
     const existingWork = this.activeWork.projectAllItems();
     const state = this.getState();
@@ -12892,6 +12933,7 @@ Command preview: ${card.command ?? "(not supplied)"}`,
       now
     });
     this._fastRequestsCache = { cachedAt: now, windowDays: 90, result: requestLedger };
+    this._lastOwnerIntakeFingerprint = intakeFingerprint;
     this._ownerTurnsRead = Math.max(this._ownerTurnsRead ?? 0, turnsSignalled);
 
     let tracked = 0;
@@ -17189,8 +17231,22 @@ Command preview: ${card.command ?? "(not supplied)"}`,
         if (changed && store.snapshot?.at === snapshot.at) store.recordSnapshot(snapshot);
       } catch { /* metering never breaks a scan */ }
     };
-    store.recordSnapshot(snapshot);
-    this._hierarchyCache?.clear();
+    this.store.batch(() => {
+      store.recordSnapshot(snapshot);
+    });
+    // Also remember previous hierarchy entries briefly (stale-while-revalidate)
+    // instead of wiping the cache synchronously on every 30s tick.
+    const nextSnapshotAt = snapshot?.at ?? null;
+    if (this._hierarchyCache?.size) {
+      const nowTick = this.now();
+      for (const [hk, entry] of this._hierarchyCache.entries()) {
+        if (entry && nowTick - Number(entry.at ?? 0) > 60_000) {
+          this._hierarchyCache.delete(hk);
+        } else if (entry && entry.snapshotAt !== nextSnapshotAt) {
+          entry.at = Math.min(Number(entry.at ?? 0), nowTick - 10_000);
+        }
+      }
+    }
     try { this.recordAnalytics(); } catch { /* reporting never breaks a scan */ }
     // Capture current owner commitments even when nobody opens Requests.
     // Recovery reads the source receipts and never invokes a dispatch path.

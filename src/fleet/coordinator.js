@@ -428,7 +428,7 @@ async function fetchPaseoHostInventory(config, { includeArchived = false, factor
   }, factory);
 }
 
-export async function listWorkspaces(supervisor, { query = "", includeArchived = false, limit = 30, maxSessionsPerWorkspace = null, preferCache = false, live = null, liveTimeoutMs = undefined, factory } = {}) {
+export async function listWorkspaces(supervisor, { query = "", includeArchived = false, limit = 30, maxSessionsPerWorkspace = null, preferCache = true, live = null, liveTimeoutMs = undefined, factory } = {}) {
   const effectiveLiveTimeoutMs = liveTimeoutMs === undefined
     ? Math.min(60_000, Math.max(30_000, Number(supervisor?.config?.paseo?.timeoutMs) || 30_000))
     : liveTimeoutMs;

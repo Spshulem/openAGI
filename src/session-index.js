@@ -191,17 +191,18 @@ export class SessionIndex {
     return { scrubbed };
   }
 
-  async search(query, { limit = 8 } = {}) {
+  async search(query, { limit = 8, sessionPrefix = null } = {}) {
     await this.ready;
     const q = String(query ?? "").trim();
     if (!q) return [];
+    const prefix = typeof sessionPrefix === "string" && sessionPrefix ? sessionPrefix : null;
     if (this.fallback) {
       // Naive fallback search through the JSONL log.
       let rows = [];
       try { rows = fs.readFileSync(this.fallbackPath, "utf8").split("\n").filter(Boolean).map(JSON.parse); } catch { return []; }
       const needle = q.toLowerCase();
       return rows
-        .filter((r) => (r.text || "").toLowerCase().includes(needle))
+        .filter((r) => (!prefix || String(r.sessionId ?? "").startsWith(prefix)) && (r.text || "").toLowerCase().includes(needle))
         .sort((a, b) => (b.ts ?? "").localeCompare(a.ts ?? ""))
         .slice(0, limit)
         .map((r) => ({ sessionId: r.sessionId, ts: r.ts, role: r.role, snippet: capSnippet(r.text) }));
@@ -216,11 +217,16 @@ export class SessionIndex {
     const matchExpr = q.split(/\s+/).filter(Boolean)
       .map((term) => `"${term.replace(/"/g, '""')}"`)
       .join(" ");
-    const rows = this.db.prepare(
-      `SELECT session_id, ts, role, snippet(messages, 5, '<mark>', '</mark>', '…', 12) AS snippet
-       FROM messages WHERE messages MATCH ?
-       ORDER BY ts DESC LIMIT ?`
-    ).all(matchExpr, limit);
+    const sql = prefix
+      ? `SELECT session_id, ts, role, snippet(messages, 5, '<mark>', '</mark>', '…', 12) AS snippet
+         FROM messages WHERE messages MATCH ? AND session_id LIKE ?
+         ORDER BY ts DESC LIMIT ?`
+      : `SELECT session_id, ts, role, snippet(messages, 5, '<mark>', '</mark>', '…', 12) AS snippet
+         FROM messages WHERE messages MATCH ?
+         ORDER BY ts DESC LIMIT ?`;
+    const rows = prefix
+      ? this.db.prepare(sql).all(matchExpr, `${prefix}%`, limit)
+      : this.db.prepare(sql).all(matchExpr, limit);
     return rows.map((r) => ({ sessionId: r.session_id, ts: r.ts, role: r.role, snippet: capSnippet(r.snippet) }));
   }
 

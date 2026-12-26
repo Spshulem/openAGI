@@ -794,9 +794,17 @@ export class FleetSessionIndex {
           embedder_name TEXT NOT NULL,
           content_hash TEXT NOT NULL,
           vector_json TEXT NOT NULL,
+          vector_blob BLOB,
           updated_at TEXT NOT NULL
         );
       `);
+      // Safe migration for existing session-index.db files created before vector_blob.
+      try {
+        const cols = this.db.prepare(`PRAGMA table_info(session_embeddings)`).all();
+        if (!cols.some((c) => c.name === "vector_blob")) {
+          this.db.exec(`ALTER TABLE session_embeddings ADD COLUMN vector_blob BLOB`);
+        }
+      } catch { /* non-fatal; falls back to vector_json */ }
     } catch {
       this.db = null;
       this.fallback = true;
@@ -945,10 +953,18 @@ export class FleetSessionIndex {
     }
     if (!shared.embeddings) {
       const embeddings = [];
-      for (const row of this.db.prepare(`SELECT key, embedder_name, content_hash, vector_json FROM session_embeddings`).all()) {
-        // A vector that does not parse is skipped by the search, as before.
+      for (const row of this.db.prepare(`SELECT key, embedder_name, content_hash, vector_json, vector_blob FROM session_embeddings`).all()) {
+        // Prefer zero-copy Float32Array binary BLOB when present; fall back to JSON for legacy rows.
         let vector = null;
-        try { vector = row.vector_json ? JSON.parse(row.vector_json) : null; } catch { vector = null; }
+        if (row.vector_blob && row.vector_blob.byteLength > 0 && row.vector_blob.byteLength % 4 === 0) {
+          const view = row.vector_blob;
+          const aligned = (view.byteOffset % 4 === 0)
+            ? new Float32Array(view.buffer, view.byteOffset, view.byteLength / 4)
+            : new Float32Array(view.buffer.slice(view.byteOffset, view.byteOffset + view.byteLength));
+          vector = aligned;
+        } else {
+          try { vector = row.vector_json ? JSON.parse(row.vector_json) : null; } catch { vector = null; }
+        }
         embeddings.push({ key: row.key, embedder_name: row.embedder_name, content_hash: row.content_hash, vector });
       }
       shared.embeddings = embeddings;
@@ -1011,7 +1027,92 @@ export class FleetSessionIndex {
       SET archived = ?, status = ?, live = ?, meta_json = ?, indexed_at = ?
       WHERE key = ?
     `).run(isArchived ? 1 : 0, nextStatus, nextLive, JSON.stringify(meta), nowIso, key);
+    this._syncSearchCorpusVersionAfterArchive(key, isArchived, nextStatus, nextLive, meta, nowIso);
     return true;
+  }
+
+  _syncSearchCorpusVersionAfterArchive(key, isArchived, nextStatus, nextLive, meta, nowIso) {
+    const shared = this._searchCorpusCache;
+    if (!shared || shared.db !== this.db) return;
+    try {
+      const own = this.db.prepare("SELECT total_changes() AS n").get()?.n;
+      const other = this.db.prepare("PRAGMA data_version").get()?.data_version;
+      if (own === undefined || other === undefined) {
+        this._searchCorpusCache = null;
+        return;
+      }
+      const allView = shared.views.get("all");
+      const unarchivedView = shared.views.get("unarchived");
+      const existing = allView?.rowsByKey.get(key) ?? unarchivedView?.rowsByKey.get(key);
+      if (existing) {
+        const updated = { ...existing, archived: isArchived, status: nextStatus, live: Boolean(nextLive), meta, indexedAt: nowIso };
+        if (allView) allView.rowsByKey.set(key, updated);
+        if (unarchivedView) {
+          if (isArchived) unarchivedView.rowsByKey.delete(key);
+          else unarchivedView.rowsByKey.set(key, updated);
+        }
+        shared.version = `${own}:${other}`;
+      } else if (!isArchived && unarchivedView) {
+        // Unarchiving a row not yet in the cached unarchived view: invalidate so the next query reloads it from SQLite.
+        this._searchCorpusCache = null;
+      } else {
+        shared.version = `${own}:${other}`;
+      }
+    } catch {
+      this._searchCorpusCache = null;
+    }
+  }
+
+  _syncSearchCorpusAfterUpsert(record, { finalPath, finalMtime, finalSize, ts }) {
+    const shared = this._searchCorpusCache;
+    if (!shared || shared.db !== this.db) return;
+    try {
+      const own = this.db.prepare("SELECT total_changes() AS n").get()?.n;
+      const other = this.db.prepare("PRAGMA data_version").get()?.data_version;
+      if (own === undefined || other === undefined) {
+        this._searchCorpusCache = null;
+        return;
+      }
+      const parsed = {
+        key: record.key,
+        fingerprint: record.fingerprint,
+        kind: record.kind,
+        provider: record.provider,
+        title: record.title,
+        repo: record.repo ?? "",
+        workspace: record.workspace ?? "",
+        branch: record.branch ?? "",
+        prRefs: record.prRefs ?? [],
+        prTitle: record.prTitle ?? null,
+        status: record.status,
+        live: Boolean(record.live),
+        archived: Boolean(record.archived),
+        lastActivityAt: record.lastActivityAt ?? null,
+        jobToBeDone: record.jobToBeDone ?? "",
+        goal: record.goal ?? "",
+        taskTypes: record.taskTypes ?? [],
+        outcome: record.outcome ?? "",
+        deliverables: record.deliverables ?? [],
+        description: record.description ?? "",
+        transcriptPath: finalPath ?? null,
+        transcriptMtimeMs: finalMtime ?? null,
+        transcriptSize: finalSize ?? null,
+        openChat: record.openChat ?? null,
+        meta: record.meta ?? {},
+        indexedAt: ts
+      };
+      const allView = shared.views.get("all");
+      const unarchivedView = shared.views.get("unarchived");
+      if (allView) allView.rowsByKey.set(parsed.key, parsed);
+      if (unarchivedView) {
+        if (parsed.archived) unarchivedView.rowsByKey.delete(parsed.key);
+        else unarchivedView.rowsByKey.set(parsed.key, parsed);
+      }
+      shared.contentHashes.delete(parsed.key);
+      shared.version = `${own}:${other}`;
+    } catch {
+      this._searchCorpusCache = null;
+    }
   }
 
   async stats() {
@@ -1213,6 +1314,7 @@ export class FleetSessionIndex {
       record.description,
       finalExcerpt
     );
+    this._syncSearchCorpusAfterUpsert(record, { finalPath, finalMtime, finalSize, ts });
     return true;
   }
 
@@ -1295,12 +1397,13 @@ export class FleetSessionIndex {
     }
 
     const stmt = this.db.prepare(`
-      INSERT INTO session_embeddings (key, embedder_name, content_hash, vector_json, updated_at)
-      VALUES (?, ?, ?, ?, ?)
+      INSERT INTO session_embeddings (key, embedder_name, content_hash, vector_json, vector_blob, updated_at)
+      VALUES (?, ?, ?, ?, ?, ?)
       ON CONFLICT(key) DO UPDATE SET
         embedder_name = excluded.embedder_name,
         content_hash = excluded.content_hash,
         vector_json = excluded.vector_json,
+        vector_blob = excluded.vector_blob,
         updated_at = excluded.updated_at
     `);
     for (let offset = 0; offset < needed.length; offset += INDEX_WRITE_BATCH_SIZE) {
@@ -1309,9 +1412,36 @@ export class FleetSessionIndex {
       this.db.exec("BEGIN");
       try {
         for (let i = offset; i < end; i += 1) {
-          stmt.run(needed[i].key, usedEmbedderName, needed[i].hash, JSON.stringify(vectors[i]), ts);
+          const f32 = new Float32Array(vectors[i]);
+          const blob = Buffer.from(f32.buffer, f32.byteOffset, f32.byteLength);
+          // Store compact binary BLOB; leave vector_json empty string for new rows to avoid 4x JSON bloat.
+          stmt.run(needed[i].key, usedEmbedderName, needed[i].hash, "", blob, ts);
         }
         this.db.exec("COMMIT");
+        // Keep in-memory corpus cache warm incrementally rather than wiping all parsed rows/vectors.
+        if (this._searchCorpusCache && this._searchCorpusCache.db === this.db) {
+          try {
+            const own = this.db.prepare("SELECT total_changes() AS n").get()?.n;
+            const other = this.db.prepare("PRAGMA data_version").get()?.data_version;
+            if (own !== undefined && other !== undefined) {
+              this._searchCorpusCache.version = `${own}:${other}`;
+              if (this._searchCorpusCache.embeddings) {
+                const embByKey = new Map(this._searchCorpusCache.embeddings.map((e, idx) => [e.key, idx]));
+                for (let i = offset; i < end; i += 1) {
+                  const rec = {
+                    key: needed[i].key,
+                    embedder_name: usedEmbedderName,
+                    content_hash: needed[i].hash,
+                    vector: new Float32Array(vectors[i])
+                  };
+                  const existingIdx = embByKey.get(rec.key);
+                  if (existingIdx !== undefined) this._searchCorpusCache.embeddings[existingIdx] = rec;
+                  else this._searchCorpusCache.embeddings.push(rec);
+                }
+              }
+            }
+          } catch { /* fallback to full reload */ }
+        }
       } catch (err) {
         try { this.db.exec("ROLLBACK"); } catch { /* ignore */ }
         throw err;
@@ -1802,7 +1932,7 @@ export class FleetSessionIndex {
         if (!vec && row.vector_json) {
           try { vec = JSON.parse(row.vector_json); } catch { continue; }
         }
-        if (!Array.isArray(vec) || vec.length !== qVec.length) continue;
+        if (!(Array.isArray(vec) || ArrayBuffer.isView(vec)) || vec.length !== qVec.length) continue;
         scoredKeys.add(row.key);
         const sim = cosine(qVec, vec);
         if (sim >= minSemanticScore) {
