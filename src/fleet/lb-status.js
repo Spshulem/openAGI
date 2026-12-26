@@ -240,9 +240,96 @@ async function readCliproxyAuthMetadata(homeDir) {
   return byId;
 }
 
+const REMOTE_MGMT_TIMEOUT_MS = 4_000;
+
+function resolveRemoteManagementKey(env) {
+  for (const name of ["OPENAGI_FLEET_LB_MANAGEMENT_KEY", "CLIPROXY_MANAGEMENT_KEY"]) {
+    const val = typeof env?.[name] === "string" ? env[name].trim() : "";
+    if (val) return val;
+  }
+  return "";
+}
+
+function normalizeProxyOrigin(rawUrl) {
+  const s = String(rawUrl ?? "").trim().replace(/\/+$/, "");
+  if (!s) return "";
+  try {
+    const u = new URL(s);
+    if (u.protocol !== "http:" && u.protocol !== "https:") return "";
+    return `${u.protocol}//${u.host}`;
+  } catch {
+    return "";
+  }
+}
+
+// Fetch strictly allowlisted safe account metadata from a remote CLIProxyAPI
+// management endpoint (e.g. EC2 load balancer) when a management key is
+// configured. Never retains tokens, cookies, or secrets.
+async function readRemoteCliproxyAuthMetadata({ env, fetchImpl, baseUrl }) {
+  const mgmtKey = resolveRemoteManagementKey(env);
+  const origin = normalizeProxyOrigin(baseUrl ?? env?.OPENAGI_FLEET_LB_URL ?? env?.OPENAI_BASE_URL ?? env?.ANTHROPIC_BASE_URL);
+  if (!mgmtKey || !origin || typeof fetchImpl !== "function") return null;
+
+  let res;
+  try {
+    res = await fetchImpl(`${origin}/v0/management/auth-files`, {
+      method: "GET",
+      headers: {
+        Authorization: `Bearer ${mgmtKey}`,
+        Accept: "application/json"
+      },
+      signal: AbortSignal.timeout(REMOTE_MGMT_TIMEOUT_MS)
+    });
+  } catch {
+    return null;
+  }
+  if (!res?.ok) return null;
+
+  let body;
+  try {
+    body = await res.json();
+  } catch {
+    return null;
+  }
+  const files = Array.isArray(body) ? body : (Array.isArray(body?.files) ? body.files : (Array.isArray(body?.data) ? body.data : null));
+  if (!files) return null;
+
+  const byId = new Map();
+  for (const raw of files) {
+    if (!isPlainObject(raw)) continue;
+    const id = String(raw.name ?? raw.id ?? "").trim();
+    if (!id) continue;
+    const provider = normalizeProvider(raw.provider ?? raw.type, id);
+    if (!provider) continue;
+    const unavailable = raw.unavailable === true || raw.status === "error" || raw.status === "quota_held";
+    byId.set(id, {
+      id,
+      provider,
+      email: typeof raw.email === "string" && raw.email.trim() ? raw.email.trim() : null,
+      organization: typeof raw.organization_name === "string" && raw.organization_name.trim()
+        ? raw.organization_name.trim()
+        : (typeof raw.organization === "string" && raw.organization.trim()
+          ? raw.organization.trim()
+          : (typeof raw.account === "string" && raw.account.trim() ? raw.account.trim() : null)),
+      disabled: raw.disabled === true || unavailable,
+      expired: typeof raw.expired === "string" && raw.expired.trim()
+        ? raw.expired.trim()
+        : (typeof raw.expires_at === "string" && raw.expires_at.trim() ? raw.expires_at.trim() : null),
+      lastRefresh: typeof raw.last_refresh === "string" && raw.last_refresh.trim() ? raw.last_refresh.trim() : null
+    });
+  }
+  return byId;
+}
+
 // Local credentials are useful to display, but do not prove proxy capacity.
-async function readRosterAuthMetadata(homeDir, env) {
+async function readRosterAuthMetadata(homeDir, env, { fetchImpl = null, proxyBaseUrl = null } = {}) {
   const byId = await readCliproxyAuthMetadata(homeDir);
+  const remoteById = await readRemoteCliproxyAuthMetadata({ env, fetchImpl, baseUrl: proxyBaseUrl });
+  if (remoteById) {
+    for (const [id, meta] of remoteById.entries()) {
+      byId.set(id, meta);
+    }
+  }
   const geminiTokenPaths = [
     path.join(homeDir, ".gemini", "antigravity-cli", "antigravity-oauth-token-unified"),
     path.join(homeDir, ".gemini", "oauth_creds.json")
@@ -1035,7 +1122,7 @@ export async function collectLoadBalancerStatus({
     activeProcesses,
     topConsumers
   ] = await Promise.all([
-    readRosterAuthMetadata(homeDir, env),
+    readRosterAuthMetadata(homeDir, env, { fetchImpl }),
     readQuotaGuardState(homeDir),
     readClaudeSubagentModel(homeDir, env),
     probeProxyAvailableProviders({ env, fetchImpl, forceRefresh, now }),

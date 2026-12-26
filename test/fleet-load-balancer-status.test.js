@@ -698,3 +698,60 @@ test("the main gives the fleet computer's load balancer read longer than a cold 
   assert.ok(REMOTE_LOAD_BALANCER_TIMEOUT_MS >= 75_000 && REMOTE_LOAD_BALANCER_TIMEOUT_MS < 90_000);
   assert.deepEqual(seen, [{ path: "/fleet/api/load-balancer", refresh: true, timeoutMs: REMOTE_LOAD_BALANCER_TIMEOUT_MS }]);
 });
+
+test("remote CLIProxyAPI management auth-files populates all pool accounts without leaking secrets", async (t) => {
+  clearLoadBalancerStatusCache();
+  const homeDir = makeTempHome(t);
+  const mgmtSecret = "mgmt-secret-must-not-leak";
+  const tokenSecret = "oauth-access-token-must-not-leak";
+  const calls = [];
+
+  const result = await collectLoadBalancerStatus({
+    homeDir,
+    env: {
+      OPENAGI_FLEET_LB_URL: "http://100.110.6.117:8318",
+      OPENAGI_FLEET_LB_MANAGEMENT_KEY: mgmtSecret,
+      PATH: ""
+    },
+    listProcesses: async () => ({ claude: 0, codex: 0, antigravity: 0 }),
+    fetchImpl: async (url, opts) => {
+      calls.push({ url, auth: opts?.headers?.Authorization });
+      if (url.endsWith("/v0/management/auth-files")) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            files: [
+              { name: "claude-1.json", provider: "claude", email: "c1@example.test", organization_name: "Team", disabled: false, access_token: tokenSecret },
+              { name: "claude-2.json", provider: "claude", email: "c2@example.test", disabled: false, status: "quota_held" },
+              { name: "codex-1.json", provider: "codex", email: "x1@example.test", account: "pro", disabled: false, unavailable: false }
+            ]
+          })
+        };
+      }
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({ data: [{ id: "claude-opus-5-6" }, { id: "gpt-6.3-astra" }] })
+      };
+    }
+  });
+
+  const serialized = JSON.stringify(result);
+  assert.equal(serialized.includes(mgmtSecret), false);
+  assert.equal(serialized.includes(tokenSecret), false);
+  assert.ok(calls.some((c) => c.url === "http://100.110.6.117:8318/v0/management/auth-files" && c.auth === `Bearer ${mgmtSecret}`));
+
+  const claude = result.providers.find((p) => p.id === "claude");
+  assert.equal(claude.totalAccounts, 2);
+  assert.equal(claude.activeAccounts, 1);
+  assert.deepEqual(claude.accounts.map((a) => ({ id: a.id, email: a.email, disabled: a.disabled })), [
+    { id: "claude-1.json", email: "c1@example.test", disabled: false },
+    { id: "claude-2.json", email: "c2@example.test", disabled: true }
+  ]);
+
+  const codex = result.providers.find((p) => p.id === "codex");
+  assert.equal(codex.totalAccounts, 1);
+  assert.equal(codex.activeAccounts, 1);
+  assert.equal(codex.accounts[0].organization, "pro");
+});

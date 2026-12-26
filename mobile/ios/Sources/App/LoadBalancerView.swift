@@ -429,8 +429,10 @@ struct LoadBalancerView: View {
             status = try await model.client.fetchLoadBalancerStatus(forceRefresh: forceRefresh)
             errorMessage = nil
         } catch {
-            status = nil
-            errorMessage = error.localizedDescription
+            // Preserve last-known-good account data on transient timeouts.
+            errorMessage = status == nil
+                ? error.localizedDescription
+                : "Refresh failed (showing last known status): \(error.localizedDescription)"
         }
     }
 
