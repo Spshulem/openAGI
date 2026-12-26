@@ -51,6 +51,10 @@ export function dashboardNavigation(enabledPlugins = []) {
   const enabled = new Set(enabledPlugins);
   return `
 <aside class="app-navigation" id="appNavigation">
+  <div class="server-admin-note" style="padding:8px 12px;margin-bottom:8px;border:1px solid var(--line);border-radius:8px;font-size:11px;line-height:1.4;color:var(--muted);background:var(--bg)">
+    <strong style="display:block;color:var(--text);font-size:12px">OpenAGI Server Admin</strong>
+    Use the native OpenAGI desktop app for daily chat, projects, and search. This web UI covers headless servers and advanced setup.
+  </div>
   <nav id="nav" aria-label="Main navigation">
     <div class="nav-group">${item('chat','Chat','chat')}${item('get-started','Get started','start')}</div>
     <div class="nav-group"><p class="nav-label">Your workspace</p>

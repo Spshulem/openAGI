@@ -11,22 +11,7 @@ final class PrivacyWindowController {
   private var window: NSWindow?
 
   func show() {
-    if let win = window {
-      win.makeKeyAndOrderFront(nil)
-      NSApp.activate(ignoringOtherApps: true)
-      return
-    }
-    let view = PrivacyPanel().frame(minWidth: 520, minHeight: 580)
-    let host = NSHostingController(rootView: view)
-    let win = NSWindow(contentViewController: host)
-    win.title = "OpenAGI · Capture Privacy"
-    win.styleMask = [.titled, .closable, .miniaturizable, .resizable]
-    win.setContentSize(NSSize(width: 560, height: 620))
-    win.center()
-    win.isReleasedWhenClosed = false
-    self.window = win
-    win.makeKeyAndOrderFront(nil)
-    NSApp.activate(ignoringOtherApps: true)
+    SettingsWindowController.shared.show(tab: .privacy)
   }
 }
 

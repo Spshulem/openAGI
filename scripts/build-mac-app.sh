@@ -245,36 +245,8 @@ else
   codesign --force --deep --sign - "${APP}" 2>/dev/null || true
 fi
 
-# 5. Optional: DMG
-if [[ "${DMG:-0}" == "1" ]]; then
-  if ! command -v create-dmg >/dev/null 2>&1; then
-    echo "create-dmg not installed (brew install create-dmg). Skipping DMG."
-  else
-    DMG_PATH="${BUILD_DIR}/OpenAGI-${VERSION}.dmg"
-    rm -f "${DMG_PATH}"
-    create-dmg \
-      --volname "OpenAGI ${VERSION}" \
-      --window-size 540 360 \
-      --app-drop-link 410 200 \
-      --icon "OpenAGI.app" 130 200 \
-      --hide-extension "OpenAGI.app" \
-      "${DMG_PATH}" "${APP}" || true
-    echo "▶ DMG: ${DMG_PATH}"
-
-    # Codesign the DMG container itself. Without this, even a stapled
-    # notarization ticket won't satisfy Gatekeeper: spctl says
-    # "source=no usable signature" because the .dmg file has no embedded
-    # signature of its own. Apple's docs require this for distributable
-    # disk images.
-    if [[ -n "${SIGN_USED:-}" ]]; then
-      echo "▶ Codesigning DMG container"
-      codesign --force --timestamp --sign "${SIGN_IDENTITY}" "${DMG_PATH}"
-      codesign --verify --verbose=2 "${DMG_PATH}" 2>&1 | tail -3
-    fi
-  fi
-fi
-
-# 6. Optional: notarize
+# 5. Optional: notarize .app before packaging into DMG so drag-installed
+#    OpenAGI.app carries a stapled ticket for offline Gatekeeper verification.
 if [[ "${NOTARIZE:-0}" == "1" ]]; then
   NOTARY_AUTH=()
   if [[ -n "${AC_KEYCHAIN_PROFILE:-}" ]]; then
@@ -290,25 +262,13 @@ if [[ "${NOTARIZE:-0}" == "1" ]]; then
     exit 1
   fi
 
-  # notarytool accepts ZIP, PKG, and DMG containers—not a raw .app bundle.
-  # A branch/test build skips the DMG, so submit a ditto ZIP and staple the
-  # resulting ticket back onto the original app after Apple accepts it.
-  if [[ -n "${DMG_PATH:-}" ]]; then
-    SUBMIT_TARGET="${DMG_PATH}"
-    STAPLE_TARGET="${DMG_PATH}"
-    ASSESS_TYPE="install"
-  else
-    SUBMIT_TARGET="${BUILD_DIR}/OpenAGI-${VERSION}-notarization.zip"
-    STAPLE_TARGET="${APP}"
-    ASSESS_TYPE="execute"
-    rm -f "${SUBMIT_TARGET}"
-    ditto -c -k --sequesterRsrc --keepParent "${APP}" "${SUBMIT_TARGET}"
-  fi
-  echo "▶ Submitting ${SUBMIT_TARGET} for notarization"
+  APP_NOTARY_ZIP="${BUILD_DIR}/OpenAGI-${VERSION}-notarization.zip"
+  rm -f "${APP_NOTARY_ZIP}"
+  ditto -c -k --sequesterRsrc --keepParent "${APP}" "${APP_NOTARY_ZIP}"
+  echo "▶ Submitting ${APP_NOTARY_ZIP} for notarization"
 
-  # Capture submit output so we can parse status + submission id.
   NOTARY_LOG="${BUILD_DIR}/notarize-submit.log"
-  xcrun notarytool submit "${SUBMIT_TARGET}" \
+  xcrun notarytool submit "${APP_NOTARY_ZIP}" \
     "${NOTARY_AUTH[@]}" \
     --wait 2>&1 | tee "${NOTARY_LOG}"
 
@@ -328,10 +288,49 @@ if [[ "${NOTARIZE:-0}" == "1" ]]; then
     exit 1
   fi
 
-  echo "▶ Stapling and validating notarization ticket"
-  xcrun stapler staple "${STAPLE_TARGET}"
-  xcrun stapler validate "${STAPLE_TARGET}"
-  spctl --assess --type "${ASSESS_TYPE}" --verbose=4 "${STAPLE_TARGET}"
+  echo "▶ Stapling and validating notarization ticket on ${APP}"
+  xcrun stapler staple "${APP}"
+  xcrun stapler validate "${APP}"
+  spctl --assess --type execute --verbose=4 "${APP}"
+fi
+
+# 6. Optional: DMG (built from the already-stapled .app when NOTARIZE=1)
+if [[ "${DMG:-0}" == "1" ]]; then
+  if ! command -v create-dmg >/dev/null 2>&1; then
+    echo "create-dmg not installed (brew install create-dmg). Skipping DMG."
+  else
+    DMG_PATH="${BUILD_DIR}/OpenAGI-${VERSION}.dmg"
+    rm -f "${DMG_PATH}"
+    create-dmg \
+      --volname "OpenAGI ${VERSION}" \
+      --window-size 540 360 \
+      --app-drop-link 410 200 \
+      --icon "OpenAGI.app" 130 200 \
+      --hide-extension "OpenAGI.app" \
+      "${DMG_PATH}" "${APP}"
+    echo "▶ DMG: ${DMG_PATH}"
+
+    if [[ -n "${SIGN_USED:-}" ]]; then
+      echo "▶ Codesigning DMG container"
+      codesign --force --timestamp --sign "${SIGN_IDENTITY}" "${DMG_PATH}"
+      codesign --verify --verbose=2 "${DMG_PATH}" 2>&1 | tail -3
+    fi
+
+    if [[ "${NOTARIZE:-0}" == "1" ]]; then
+      echo "▶ Submitting ${DMG_PATH} for notarization"
+      DMG_NOTARY_LOG="${BUILD_DIR}/notarize-dmg.log"
+      xcrun notarytool submit "${DMG_PATH}" "${NOTARY_AUTH[@]}" --wait 2>&1 | tee "${DMG_NOTARY_LOG}"
+      DMG_STATUS="$(grep -E '^[[:space:]]*status:' "${DMG_NOTARY_LOG}" | tail -1 | awk -F': ' '{print $2}' | tr -d '[:space:]')"
+      DMG_SUB_ID="$(grep -E '^[[:space:]]*id:' "${DMG_NOTARY_LOG}" | tail -1 | awk -F': ' '{print $2}' | tr -d '[:space:]')"
+      if [[ "${DMG_STATUS}" != "Accepted" ]]; then
+        echo "✗ DMG notarization status: ${DMG_STATUS:-unknown} (id: ${DMG_SUB_ID:-unknown})" >&2
+        exit 1
+      fi
+      xcrun stapler staple "${DMG_PATH}"
+      xcrun stapler validate "${DMG_PATH}"
+      spctl --assess --type install --verbose=4 "${DMG_PATH}"
+    fi
+  fi
 fi
 
 echo "▶ Done. ${APP}"

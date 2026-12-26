@@ -142,5 +142,5 @@ struct WatchingList: View {
     }
   }
 
-  private func openFleetPage() { AppState.shared.openDashboard(path: "/fleet") }
+  private func openFleetPage() { SupervisorWindowController.shared.show(channel: .sessions) }
 }

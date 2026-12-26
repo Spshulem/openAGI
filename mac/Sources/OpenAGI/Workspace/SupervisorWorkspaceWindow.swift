@@ -2502,9 +2502,13 @@ struct SupervisorWorkspaceView: View {
                 showSettingsPopover = false
                 OverlayController.shared.toggle()
               }
-              settingsPopoverAction(title: "Open Web Dashboard ↗", systemImage: "safari") {
+              settingsPopoverAction(title: "Settings…", systemImage: "gearshape") {
                 showSettingsPopover = false
-                app.openDashboard()
+                SettingsWindowController.shared.show(tab: .general)
+              }
+              settingsPopoverAction(title: "Server Admin (Web) ↗", systemImage: "safari") {
+                showSettingsPopover = false
+                SettingsWindowController.shared.show(tab: .advanced)
               }
             }
           }
@@ -4007,7 +4011,8 @@ struct SupervisorWorkspaceView: View {
       Button("Run Onboarding & Import…") { showOnboardingSheet = true }
       Button("Connect Phone…") { PhonePairingWindowController.shared.show(state: app) }
       Button("Permissions & Privacy…") { PrivacyWindowController.shared.show() }
-      Button("Open Web Dashboard ↗") { app.openDashboard() }
+      Button("Settings…") { SettingsWindowController.shared.show(tab: .general) }
+      Button("Server Admin (Web) ↗") { SettingsWindowController.shared.show(tab: .advanced) }
     } label: {
       Image(systemName: "ellipsis")
         .font(.system(size: 13.5, weight: .regular))

@@ -1092,16 +1092,27 @@ final class AppState: ObservableObject {
   /// Without an id we do NOT pretend: the plain chat tab opens, same as before.
   /// That path is only reachable if the daemon answered 200 without naming a
   /// session, which today it never does.
+  func openWorkspacePath(_ path: String) {
+    let lower = path.lowercased()
+    if lower.contains("setup") {
+      SettingsWindowController.shared.show(tab: .models)
+    } else if lower.contains("tab=tasks") {
+      SupervisorWindowController.shared.show(channel: .tasks)
+    } else if lower.contains("tab=approvals") || lower.contains("tab=review") || lower.contains("tab=needs-you") {
+      SupervisorWindowController.shared.show(channel: .needsYou)
+    } else if lower.contains("tab=activity") {
+      SupervisorWindowController.shared.show(channel: .activity)
+    } else if lower.contains("tab=sessions") || lower.contains("/fleet") {
+      SupervisorWindowController.shared.show(channel: .sessions)
+    } else if lower.contains("tab=health") {
+      SettingsWindowController.shared.show(tab: .advanced)
+    } else {
+      SupervisorWindowController.shared.show(channel: .general)
+    }
+  }
+
   func openChatSession(_ sessionId: String?, requestId: String? = nil) {
-    guard let id = sessionId, !id.isEmpty else {
-      openDashboard(path: "/?tab=chat")
-      return
-    }
-    var path = "/?tab=chat&session=" + Self.queryValueEncoded(id)
-    if let requestId, !requestId.isEmpty {
-      path += "&request=" + Self.queryValueEncoded(requestId)
-    }
-    openDashboard(path: path)
+    SupervisorWindowController.shared.show(channel: .general)
   }
 
   /// Percent-encode a string being spliced in as a query-parameter VALUE.
