@@ -19,6 +19,9 @@ export interface NeedsYouCardFrame {
   title: string
   body: string
   recommendation?: string | null
+  prStories?: string[]
+  sameDecisionCount?: number
+  freshness?: string | null
   index: number
   total: number
   prRef?: string | null
@@ -156,11 +159,16 @@ export class OpenAGIGlassesRenderer {
   }
   needsYouCard(frame: NeedsYouCardFrame): void {
     const pos = `${frame.index}/${frame.total}`
-    const header = (frame.header || `NEEDS YOU ${pos}${frame.prRef ? ` · ${frame.prRef}` : ''}`).slice(0, 44)
+    const defaultHeader = frame.sameDecisionCount && frame.sameDecisionCount > 1
+      ? `SAME DECISION (${frame.sameDecisionCount}) · ${pos}`
+      : `NEEDS YOU ${pos}${frame.prRef ? ` · ${frame.prRef}` : ''}`
+    const header = (frame.header || defaultHeader).slice(0, 44)
+    const stories = frame.prStories?.length ? `\n${frame.prStories.slice(0, 3).map(s => `• ${s.slice(0, 64)}`).join('\n')}` : ''
     const rec = frame.recommendation ? `\nRec: ${frame.recommendation.slice(0, 90)}` : ''
-    const body = `${frame.title.slice(0, 90)}\n${frame.body.slice(0, 140)}${rec}`
+    const fresh = frame.freshness ? ` · ${frame.freshness.slice(0, 20)}` : ''
+    const body = `${frame.title.slice(0, 90)}\n${frame.body.slice(0, stories ? 90 : 140)}${stories}${rec}`
     const tapText = frame.confirmRequired ? `Tap: review (${frame.actionLabel})` : `Tap: ${frame.actionLabel}`
-    this.showFrame(header, body, `${tapText.slice(0, 46)} · Hold: talk · ↑↓: next`, true)
+    this.showFrame(header, body, `${tapText.slice(0, 46)}${fresh} · ↑↓: next`.slice(0, 56), true)
   }
   pingNotice(label: string, title: string, brief?: string | null): void {
     this.showFrame(

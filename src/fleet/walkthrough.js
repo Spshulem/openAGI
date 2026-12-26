@@ -1,6 +1,66 @@
 import path from "node:path";
 import { readJsonFile, writeJsonAtomic, ensureDir } from "../file-utils.js";
-import { isQuestionLiveForDeck } from "./cards.js";
+import { isQuestionLiveForDeck, SAME_DECISION_GROUP_RED_LINE_RE } from "./cards.js";
+
+const G2_EXTRA_RED_LINE_RE = /\b(?:oauth|captcha|browser\s+takeover|computer\s+use|grant|revoke|remove|drop|email|tweet|post|pay|billing|spend)\b/i;
+const SAFE_OP_RE = /^(?:defer|hold\s+off|dismiss|later|skip|not\s+now|snooze)(?:\s|$|\/)/i;
+
+/**
+ * Deterministic safety classification for G2 glasses actions.
+ * Returns "hard_red_line" for merge, deploy, release, publish, spend, access,
+ * permissions, external send, delete, computer-use, or CAPTCHA actions — those
+ * ALWAYS require explicit confirmation and can never be bulk-approved.
+ */
+export function classifyG2ActionSafety(item, choiceOrOp = null) {
+  const opStr = typeof choiceOrOp === "string" ? choiceOrOp.trim() : "";
+  if (opStr && (["defer", "dismiss", "snooze", "later", "skip"].includes(opStr.toLowerCase()) || SAFE_OP_RE.test(opStr))) {
+    return "safe";
+  }
+  if (!item || typeof item !== "object") return "hard_red_line";
+  if (opStr.toLowerCase() === "ship") return "hard_red_line";
+  const cKind = String(item.cardKind ?? item.kind ?? "").trim().toLowerCase();
+  if (item.hardRedLine === true || item.mergeAsk === true || item.risky === true) return "hard_red_line";
+  if (["merge_ready", "pr_ready", "permission", "ready"].includes(cKind)) return "hard_red_line";
+  const isFixCi = opStr.toLowerCase() === "fix_ci" || /\bfix\s+ci|rebase\b/i.test(opStr);
+  if (item.prRef && !isFixCi && (!opStr || opStr.toLowerCase() === "primary")) return "hard_red_line";
+  const fields = opStr && !["primary", "secondary"].includes(opStr.toLowerCase())
+    ? [opStr, item.title, item.decisionHeadline, item.headline]
+    : [item.title, item.decisionHeadline, item.headline, item.primaryLabel, item.primaryAction?.label, item.summary, item.decision, item.brief?.decision, ...(Array.isArray(item.options) ? item.options : [])];
+  const text = fields.filter(v => typeof v === "string" && v.trim()).join(" ");
+  if (SAME_DECISION_GROUP_RED_LINE_RE.test(text) || G2_EXTRA_RED_LINE_RE.test(text)) return "hard_red_line";
+  return "safe";
+}
+
+export function extractPrStories(card) {
+  const raw = Array.isArray(card?.prStories) ? card.prStories
+    : Array.isArray(card?.stories) ? card.stories
+      : Array.isArray(card?.userStories) ? card.userStories
+        : Array.isArray(card?.brief?.prStories) ? card.brief.prStories
+          : [];
+  return raw.map(entry => {
+    if (typeof entry === "string") return clean(entry, 100);
+    if (!entry || typeof entry !== "object") return "";
+    const ref = entry.prRef || entry.pr || entry.ref || "";
+    const label = entry.story || entry.title || entry.summary || entry.outcome || "";
+    return clean([ref, label].filter(Boolean).join(": "), 100);
+  }).filter(Boolean).slice(0, 3);
+}
+
+export function buildSameDecisionGroup(card, safety) {
+  if (safety !== "safe") return null;
+  const ids = Array.isArray(card?.groupedQuestionIds)
+    ? [...new Set(card.groupedQuestionIds.filter(id => typeof id === "string" && id.trim()).map(id => clean(id, ID_MAX)))]
+    : [];
+  if (ids.length <= 1) return null;
+  const threads = Array.isArray(card?.groupedThreads)
+    ? card.groupedThreads.slice(0, 12).map(t => ({
+      questionId: clean(t?.questionId ?? "", ID_MAX),
+      threadKey: clean(t?.threadKey ?? "", ID_MAX),
+      title: clean(t?.title ?? "", 80)
+    }))
+    : [];
+  return { count: ids.length, questionIds: ids, threads };
+}
 
 const VERSION = 1;
 const MAX_ITEMS = 200;
@@ -40,6 +100,10 @@ function normalizeState(raw) {
 function cardItem(card) {
   if (!card || typeof card !== "object" || typeof card.id !== "string" || !card.id) return null;
   const title = clean(card.decisionHeadline ?? card.headline ?? card.title ?? "Needs your decision", 180);
+  const safety = classifyG2ActionSafety(card);
+  const prStories = extractPrStories(card);
+  const sameDecisionGroup = buildSameDecisionGroup(card, safety);
+  const reviewedAt = text(card.reviewedAt ?? card.updatedAt ?? card.createdAt, 64);
   return {
     id: clean(card.id, ID_MAX), kind: "card", title,
     summary: clean(card.decisionFact ?? card.summary ?? card.body ?? "Review this Supervisor card.", 500),
@@ -58,7 +122,13 @@ function cardItem(card) {
     evidence: [text(card.brief?.currentState, 220), text(card.brief?.whatChanged, 360)].filter(Boolean).join(" ") || null,
     decision: text(card.brief?.decision, 300),
     recommendation: text(card.recommendation, 240),
-    choices: decisionChoices(card)
+    choices: decisionChoices(card),
+    ...(prStories.length ? { prStories } : {}),
+    ...(sameDecisionGroup ? { sameDecisionGroup } : {}),
+    reviewedAt,
+    freshness: text(card.freshness, 40),
+    safety,
+    autoAdvance: safety === "safe"
   };
 }
 

@@ -587,7 +587,7 @@ it('supervisor home opens the supervisor questions and answers with a fixed choi
     // Confirm, then send.
     await tap(); expect(f.renderer.inboxAction).toHaveBeenLastCalledWith('Answer: merged', '#7 ready. Merge?', true)
     await tap()
-    expect(answer).toHaveBeenCalledWith('o-fleet', 'merged', expect.any(String))
+    expect(answer).toHaveBeenCalledWith('o-fleet', 'merged', expect.any(String), true)
     expect(f.renderer.message).toHaveBeenLastCalledWith('Answered', '"merged" was delivered (typed into Conductor).')
   } finally { await f.app.systemExit(); vi.useRealTimers() }
 })
@@ -645,7 +645,7 @@ it('routes outreach-backed merge_ready cards through preflight actCard instead o
     await tap()
     expect(f.renderer.inboxAction).toHaveBeenLastCalledWith('Merge PR (acme/api#88)', 'PR #88 ready', true)
     await tap()
-    expect(actCard).toHaveBeenCalledWith('o-pr-88', 'primary')
+    expect(actCard).toHaveBeenCalledWith('o-pr-88', 'primary', undefined, true)
     expect(answer).not.toHaveBeenCalled()
     expect(f.renderer.message).toHaveBeenLastCalledWith('Done', 'Merged acme/api#88 via squash')
   } finally { await f.app.systemExit(); vi.useRealTimers() }

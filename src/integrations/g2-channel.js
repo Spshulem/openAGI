@@ -162,13 +162,18 @@ export class G2Channel {
     }
     let extraTurnContext = null;
     if (!options.thread && conversationId === "even-ai-native" && store?.getSession) {
+      const displayRule = "Even G2 glasses display: reply in 2-4 plain sentences (under 420 characters). No markdown tables or code fences. Preserve any explicit approval or Hard Red Line notice.";
       try {
         const recent = sharedThreadHistory(store, "supervisor", { limit: 4 }).messages ?? [];
         if (recent.length > 0) {
           const lines = recent.map((m) => `- ${m.role}: ${String(m.text ?? "").replace(/\s+/g, " ").trim().slice(0, 220)}`);
-          extraTurnContext = `Recent Supervisor channel context (Mac/Paseo/Phone sync):\n${lines.join("\n")}`;
+          extraTurnContext = `${displayRule}\nRecent Supervisor channel context (Mac/Paseo/Phone sync):\n${lines.join("\n")}`;
+        } else {
+          extraTurnContext = displayRule;
         }
-      } catch { /* supervisor history is best-effort continuity context only */ }
+      } catch {
+        extraTurnContext = displayRule;
+      }
     }
     const turn = await this.agentHost.handleMessage({
       channel: "g2",

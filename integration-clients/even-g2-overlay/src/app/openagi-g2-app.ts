@@ -11,7 +11,7 @@ import { LiveSpeech, SpeechStreamError, type SpeechModel, type SpeechCallbacks }
 import type { ConversationThread, HomeMode, OpenAGIStore } from '../openagi/store'
 import type { OpenAGIGlassesRenderer, LifelogHomeState } from '../ui/openagi-glasses-renderer'
 import type { OpenAGIPhoneCompanion } from '../ui/openagi-phone-companion'
-import { G2ProactiveClient, type AnswerResult, type InboxItem, type MainConsent, type SupervisorWalkthrough } from '../openagi/proactive'
+import { G2ProactiveClient, type AnswerResult, type InboxItem, type MainConsent, type ProactiveSettings, type SupervisorWalkthrough } from '../openagi/proactive'
 import type { SharedThreadMessage } from '../openagi/experience-client'
 import { G2VoiceSession, supervisorVoiceFocus, type VoiceCallbacks } from '../openagi/voice-session'
 
@@ -292,6 +292,16 @@ export class OpenAGIG2App {
   private requestController: AbortController | null = null
   private renderActiveProgress: (() => void) | null = null
   private recentIndex = 0
+  private lastSyncedSupervisorOnly: boolean | null = null
+  private configureSync(settings: ProactiveSettings): void {
+    const supervisorOnly = this.homeMode === 'supervisor'
+    if (Boolean(settings.supervisorOnly) !== supervisorOnly && this.lastSyncedSupervisorOnly !== supervisorOnly) {
+      this.lastSyncedSupervisorOnly = supervisorOnly
+      void this.proactive.configure({ supervisorOnly })
+    } else if (Boolean(settings.supervisorOnly) === supervisorOnly) {
+      this.lastSyncedSupervisorOnly = supervisorOnly
+    }
+  }
   private navigationBusy = false
   private statusRequest = 0
   private exitDialogOpening = false
@@ -321,9 +331,9 @@ export class OpenAGIG2App {
       proactiveSettings: settings => {
         phone.proactiveSettings?.(settings)
         // supervisorOnly lives on main; a new pairing or another main starts
-        // without it, so the saved home mode is reapplied on first read.
-        const supervisorOnly = this.homeMode === 'supervisor'
-        if (Boolean(settings.supervisorOnly) !== supervisorOnly) void this.proactive.configure({ supervisorOnly })
+        // without it, so the saved home mode is reapplied on first read
+        // (guarded so a lagging or stubbed main cannot cause a refresh loop).
+        this.configureSync(settings)
       },
       inbox: items => {
         phone.inbox?.(items); renderer.inboxCount?.(items.length)
@@ -438,6 +448,10 @@ export class OpenAGIG2App {
       this.renderer.needsYouCard({
         title: plainAnswer(item.title),
         body,
+        recommendation: item.recommendation ? plainAnswer(item.recommendation) : null,
+        prStories: item.prStories,
+        sameDecisionCount: item.sameDecisionGroup?.count,
+        freshness: item.freshness ?? null,
         index: this.inboxIndex + 1,
         total: this.inboxItems.length,
         prRef: item.prRef ?? null,
@@ -451,10 +465,11 @@ export class OpenAGIG2App {
   }
   private deckPrimaryAction(item: InboxItem): { label: string; confirmRequired: boolean } {
     const isMerge = item.cardKind === 'merge_ready' || item.cardKind === 'pr_ready'
+    const hardRedLine = item.safety === 'hard_red_line' || isMerge
     if (item.primaryLabel && !/^(?:answer question|review plan)$/i.test(item.primaryLabel.trim())) {
-      return { label: item.primaryLabel, confirmRequired: isMerge || /\b(merge|deploy|release|delete|send|spend)\b/i.test(item.primaryLabel) }
+      return { label: item.primaryLabel, confirmRequired: hardRedLine || /\b(merge|deploy|release|delete|send|spend|publish|grant|revoke)\b/i.test(item.primaryLabel) }
     }
-    if (item.options?.length) return { label: item.options[0], confirmRequired: /\b(merge|deploy|release|delete|send|spend)\b/i.test(item.options[0]) }
+    if (item.options?.length) return { label: item.options[0], confirmRequired: hardRedLine || /\b(merge|deploy|release|delete|send|spend|publish|grant|revoke)\b/i.test(item.options[0]) }
     return { label: 'actions', confirmRequired: false }
   }
   private isMode(mode: Mode): boolean { return this.currentMode === mode }
@@ -530,15 +545,36 @@ export class OpenAGIG2App {
     if (action.op === 'recent') { await this.openRecent(); return }
     if (action.op === 'talk') { this.voiceTarget = target.id ? { ...target } : null; this.showHome(); await this.startAsk(); return }
     if (action.op === 'mark') { await this.markMoment(); return }
-    if (this.mode !== 'inbox-confirm') { this.mode = 'inbox-confirm'; this.showInboxAction(); return }
+    const actionRedLine = /\b(merge|deploy|release|publish|delete|remove|drop|send|email|tweet|post|spend|pay|billing|grant|revoke|permission|access|oauth|captcha)\b/i.test(action.value ?? action.label)
+    const isSafeOneTap = (action.op === 'dismiss' || action.op === 'snooze' || (action.op === 'act-card' && action.cardOp === 'defer'))
+      || (target.supervisor === true && target.safety === 'safe' && !actionRedLine && (action.op === 'answer' || action.op === 'act-card'))
+    if (this.mode !== 'inbox-confirm' && !isSafeOneTap) { this.mode = 'inbox-confirm'; this.showInboxAction(); return }
+    const wasConfirmed = this.mode === 'inbox-confirm'
     // Consent is given or withdrawn only on an explicit confirm.
     if (action.op === 'consent') { this.showHome(); await this.configureRecordingConsent(true); return }
     if (action.op === 'stop') { this.showHome(); await this.configureRecordingConsent(false); return }
     this.navigationBusy = true
+    const advanceAfterSafe = (title: string, detail: string) => {
+      const sup = this.proactive.items.filter(i => i.supervisor)
+      this.inboxItems = sup.length ? sup : this.proactive.items
+      if (this.deckActionOrigin && this.inboxItems.length > 0) {
+        this.deckActionOrigin = false
+        this.inboxIndex = Math.min(this.inboxIndex, this.inboxItems.length - 1)
+        this.showDeckCard(); this.flash(title, detail)
+        return true
+      }
+      if (this.deckActionOrigin) {
+        this.deckActionOrigin = false
+        this.showHome(); this.flash(title, detail)
+        return true
+      }
+      return false
+    }
     if (action.op === 'act-card') {
       try {
-        const result = await this.proactive.actCard(target.id, action.cardOp ?? 'primary')
+        const result = await this.proactive.actCard(target.id, action.cardOp ?? 'primary', undefined, wasConfirmed ? true : undefined)
         if (this.exited || !this.foregroundActive) return
+        if (result.ok && result.autoAdvance && advanceAfterSafe('Done', result.detail || action.label)) return
         this.mode = 'message'; this.renderer.message(result.ok ? 'Done' : 'Action halted', result.detail || (result.ok ? action.label : 'Check PR or session state.'))
       } finally { this.navigationBusy = false }
       return
@@ -551,7 +587,7 @@ export class OpenAGIG2App {
       const requestId = this.answerRequests.get(key) ?? crypto.randomUUID()
       this.answerRequests.set(key, requestId)
       try {
-        const result = await this.proactive.answer(target.id, value, requestId)
+        const result = await this.proactive.answer(target.id, value, requestId, wasConfirmed ? true : undefined)
         if (this.exited || !this.foregroundActive) return
         if (!result.retry) this.answerRequests.delete(key)
         const [title, body] = answerReport(value, result)
@@ -561,13 +597,17 @@ export class OpenAGIG2App {
           this.phone.set(title, body)
           return
         }
-        this.mode = 'message'; this.renderer.message(title, body); this.phone.set(title, body)
+        const badge = result.fannedOutCount && result.fannedOutCount > 1 ? `${title} · ${result.fannedOutCount}` : title
+        this.phone.set(badge, body)
+        if (result.ok && result.autoAdvance && advanceAfterSafe(badge, body)) return
+        this.mode = 'message'; this.renderer.message(badge, body)
       } finally { this.navigationBusy = false }
       return
     }
     try {
       const ok = await this.proactive.action(action.op, target.id, { title: target.title, taskId: target.taskId, dueDate: target.dueDate })
       if (this.exited || !this.foregroundActive) return
+      if (ok && isSafeOneTap && advanceAfterSafe('Saved', action.label)) return
       this.mode = 'message'; this.renderer.message(ok ? 'Saved on main' : 'Action not confirmed', ok ? action.op === 'complete-task' ? 'Completed in OpenAGI. External source unchanged.' : action.label : 'Check Activity on phone. Nothing is assumed complete.')
     } finally { this.navigationBusy = false }
   }
@@ -596,6 +636,7 @@ export class OpenAGIG2App {
   async configureHomeMode(mode: HomeMode): Promise<void> {
     const previous = this.homeMode
     if (mode === previous) { this.phone.homeMode?.(mode); return }
+    this.lastSyncedSupervisorOnly = null
     if (this.requestController || this.microphoneOpening || this.navigationBusy || ['listening', 'review', 'thinking', 'pairing'].includes(this.mode)) {
       this.phone.homeMode?.(previous); this.phone.set('Mode unchanged', 'Finish or discard the current question, then switch modes.'); return
     }
