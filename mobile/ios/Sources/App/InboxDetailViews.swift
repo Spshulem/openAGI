@@ -8,7 +8,7 @@ struct ApprovalDetailView: View {
     @Environment(\.dismiss) private var dismiss
     @Environment(AppModel.self) private var model
     let action: PendingAction
-    let onDecided: () async -> Void
+    let onDecided: (_ shouldAdvance: Bool) async -> Void
 
     @State private var isWorking = false
     @State private var isChecking = true
@@ -193,7 +193,7 @@ struct ApprovalDetailView: View {
             if !pending.contains(where: { $0.id == action.id }) {
                 decisionConsumed = true
                 if resultMessage == nil { resultMessage = "This request is no longer waiting for approval. Return to Inbox for current requests." }
-                await onDecided()
+                await onDecided(false)
             } else if !decisionConsumed {
                 resultMessage = nil
                 resultIsError = false
@@ -210,7 +210,6 @@ struct ApprovalDetailView: View {
         guard canDecide, !isWorking, !isChecking else { return }
         isWorking = true
         defer { isWorking = false }
-        let rollback = model.markApprovalActedOptimistically(id: action.id)
         do {
             let outcome = try await model.client.approvePendingAction(id: action.id)
             // The server consumes an approval even when its tool fails. Keep
@@ -218,15 +217,21 @@ struct ApprovalDetailView: View {
             decisionConsumed = true
             resultIsError = !outcome.ok
             technicalError = outcome.error
-            if outcome.ok { resultMessage = "Approved." }
-            else if outcome.error?.contains("no longer online and control-ready") == true {
-                resultMessage = "The selected computer is unavailable. Open OpenAGI on that computer and check its connection, then ask your agent for a new access request. This approval has been used and will not run again."
+            if outcome.ok {
+                model.retainedApproval = nil
+                model.markApprovalActedOptimistically(id: action.id)
+                resultMessage = "Approved."
             } else {
-                resultMessage = (outcome.error ?? "The action failed.") + " This approval has been used. Ask your agent for a new request if you want to try again."
+                model.retainedApproval = action
+                if outcome.error?.contains("no longer online and control-ready") == true {
+                    resultMessage = "The selected computer is unavailable. Open OpenAGI on that computer and check its connection, then ask your agent for a new access request. This approval has been used and will not run again."
+                } else {
+                    resultMessage = (outcome.error ?? "The action failed.") + " This approval has been used. Ask your agent for a new request if you want to try again."
+                }
             }
-            await onDecided()
+            await onDecided(outcome.ok)
             if outcome.ok { dismiss() }
-        } catch { await handleDecisionError(error, rollback: rollback) }
+        } catch { await handleDecisionError(error, rollback: nil) }
     }
 
     private func deny() async {
@@ -236,13 +241,14 @@ struct ApprovalDetailView: View {
         let rollback = model.markApprovalActedOptimistically(id: action.id)
         do {
             _ = try await model.client.denyPendingAction(id: action.id, reason: denyNote.isEmpty ? nil : denyNote)
+            model.retainedApproval = nil
             decisionConsumed = true
-            await onDecided()
+            await onDecided(true)
             dismiss()
         } catch { await handleDecisionError(error, rollback: rollback) }
     }
 
-    private func handleDecisionError(_ error: Error, rollback: AppModel.OptimisticApprovalRollback) async {
+    private func handleDecisionError(_ error: Error, rollback: AppModel.OptimisticApprovalRollback?) async {
         resultIsError = true
         if let daemon = error as? DaemonError {
             resultMessage = ApprovalError.message(for: daemon)
@@ -251,12 +257,15 @@ struct ApprovalDetailView: View {
             default: false
             }
             if isTerminal {
+                model.retainedApproval = action
                 decisionConsumed = true
-                await onDecided()
+                await onDecided(false)
                 return
             }
         }
-        model.rollbackApprovalActed(rollback)
+        if let rollback {
+            model.rollbackApprovalActed(rollback)
+        }
         needsStatusCheck = true
         if let daemon = error as? DaemonError, daemon == .unauthorized {
             resultMessage = ApprovalError.message(for: daemon)

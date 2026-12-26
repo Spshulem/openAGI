@@ -177,6 +177,9 @@ final class AppModel {
 
     private(set) var pendingActionsCount = 0
     private(set) var clarificationsCount = 0
+    /// Keeps an approval visible in the detail pane after a failed/terminal
+    /// decision removes it from the server's pending list.
+    var retainedApproval: PendingAction? = nil
 
     /// Shared 90s TTL tombstones so acted Needs You cards and approvals vanish
     /// instantaneously across Inbox, Supervisor, Projects, and badges without

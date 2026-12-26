@@ -98,15 +98,23 @@ final class StoreScreenshotTests: XCTestCase {
         capture("01-supervisor", app: app)
 
         // 02: Projects Status Board with pinned projects, Strategic Charter, open PRs & CI badges
-        let projectsButton = app.buttons["supervisor-projects-toolbar-button"].firstMatch
-        XCTAssertTrue(projectsButton.waitForExistence(timeout: 10), "Missing Projects toolbar button")
+        let projectsToolbarButton = app.buttons["supervisor-projects-toolbar-button"].firstMatch
+        let projectsButton = projectsToolbarButton.waitForExistence(timeout: 5)
+            ? projectsToolbarButton
+            : app.buttons["workspace-channel-Projects"].firstMatch
+        XCTAssertTrue(projectsButton.waitForExistence(timeout: 10), "Missing Projects button")
         projectsButton.tap()
         XCTAssertTrue(element("projects-status-board", app: app).waitForExistence(timeout: 12), "Projects Status Board did not appear")
         XCTAssertTrue(app.staticTexts["OpenAGI"].waitForExistence(timeout: 10), "Pinned OpenAGI project did not load")
         capture("02-projects", app: app)
         // Return to Supervisor before opening sheets so toolbar controls stay consistent across iPhone, Duo & iPad.
-        if projectsButton.exists && projectsButton.isHittable {
-            projectsButton.tap()
+        if projectsToolbarButton.exists && projectsToolbarButton.isHittable {
+            projectsToolbarButton.tap()
+        } else {
+            let supervisorButton = app.buttons["Supervisor"].firstMatch
+            if supervisorButton.waitForExistence(timeout: 5) && supervisorButton.isHittable {
+                supervisorButton.tap()
+            }
         }
 
         // 03: Requests Ledger grouped by Today / This Week with Needs You / In Progress / Confirm chip
@@ -115,7 +123,7 @@ final class StoreScreenshotTests: XCTestCase {
         requestsButton.tap()
         XCTAssertTrue(element("owner-requests-sheet", app: app).waitForExistence(timeout: 10), "Requests sheet did not appear")
         XCTAssertTrue(
-            app.staticTexts.matching(NSPredicate(format: "label CONTAINS %@", "Looks done? Confirm")).firstMatch.waitForExistence(timeout: 10),
+            app.buttons.matching(NSPredicate(format: "label CONTAINS %@ OR label CONTAINS %@", "Confirm Done", "Looks done? Confirm")).firstMatch.waitForExistence(timeout: 10),
             "Requests Confirm chip did not appear"
         )
         capture("03-requests", app: app)
@@ -133,6 +141,12 @@ final class StoreScreenshotTests: XCTestCase {
                       "Requests did not close")
         var searchButton = element("open-mobile-search", app: app)
         if !searchButton.waitForExistence(timeout: 2) || !searchButton.isHittable {
+            let sidebarSearch = element("sidebar-command-k-search", app: app)
+            if sidebarSearch.waitForExistence(timeout: 2) && sidebarSearch.isHittable {
+                searchButton = sidebarSearch
+            }
+        }
+        if !searchButton.exists || !searchButton.isHittable {
             // On Duo the system may collapse the entire primary toolbar,
             // including the app's own Supervisor options menu, into More.
             let overflow = app.buttons["BottomOverflowBarButtonItem"].firstMatch
@@ -229,7 +243,14 @@ final class StoreScreenshotTests: XCTestCase {
             object: active
         )
         XCTAssertEqual(XCTWaiter.wait(for: [localModel], timeout: 10), .completed)
-        XCTAssertTrue(element("model-word-of-model-toggle", app: localApp).waitForExistence(timeout: 5))
+        let wordOfModelToggle = element("model-word-of-model-toggle", app: localApp)
+        let modelForm = element("model-form", app: localApp)
+        for _ in 0..<8 where !wordOfModelToggle.exists {
+            let start = modelForm.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.7))
+            let end = modelForm.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.3))
+            start.press(forDuration: 0.1, thenDragTo: end)
+        }
+        XCTAssertTrue(wordOfModelToggle.waitForExistence(timeout: 5))
         localApp.terminate()
 
         // 07: Updated OpenAGI 1.2 Welcome / Setup / Look & Feel / Word of Model showcase

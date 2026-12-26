@@ -162,7 +162,7 @@ final class NativeNavigationTests: XCTestCase {
             let close = app.buttons["close-chat-pane"]
             XCTAssertTrue(close.waitForExistence(timeout: 5))
             XCTAssertTrue(close.isHittable, "Supporting chat must keep its Close button visible")
-            tab(app, "Tasks")
+            tab(app, "Projects")
             XCTAssertTrue(close.waitForExistence(timeout: 5), "Pinned chat stays open while navigating")
             XCTAssertTrue(close.isHittable, "Close must stay accessible after switching tabs")
             capture("native-supporting-chat", app: app)
@@ -174,7 +174,7 @@ final class NativeNavigationTests: XCTestCase {
             let withoutPane = tabButton(app, "Inbox").frame
             XCTAssertEqual(withPane.midX, withoutPane.midX, accuracy: 1, "The tabs stay put across tabs")
             XCTAssertEqual(withPane.midY, withoutPane.midY, accuracy: 1, "The tabs stay put across tabs")
-            tab(app, "Tasks")
+            tab(app, "Projects")
             XCTAssertTrue(close.waitForExistence(timeout: 5))
             close.tap()
             XCTAssertFalse(close.exists)
@@ -191,8 +191,8 @@ final class NativeNavigationTests: XCTestCase {
         // Lifelog is a push on Today's own stack, rather than a sheet.
         app.buttons["Lifelog"].firstMatch.tap()
         XCTAssertTrue(app.navigationBars["Lifelog"].waitForExistence(timeout: 5))
-        tab(app, "Tasks")
-        XCTAssertTrue(app.navigationBars["Tasks"].waitForExistence(timeout: 5))
+        tab(app, "Projects")
+        XCTAssertTrue(app.navigationBars["Projects"].waitForExistence(timeout: 5))
         tab(app, "Today")
         XCTAssertTrue(app.navigationBars["Lifelog"].waitForExistence(timeout: 5))
         back(app, from: "Lifelog", to: "Today")
@@ -810,7 +810,7 @@ final class NativeNavigationTests: XCTestCase {
             let dismissed = XCTNSPredicateExpectation(predicate: NSPredicate(format: "exists == false"), object: keyboard)
             XCTAssertEqual(XCTWaiter.wait(for: [dismissed], timeout: 5), .completed)
         }
-        tab(app, "Tasks")
+        tab(app, "Projects")
         tab(app, "Chat")
         XCTAssertEqual(element(app, "chat-composer").value as? String, "A synthetic message")
         send.tap()
@@ -1062,7 +1062,7 @@ final class NativeNavigationTests: XCTestCase {
         XCTAssertGreaterThan(request.frame.minX, app.frame.minX + 8, "Approval text needs a native leading gutter")
         XCTAssertLessThan(request.frame.maxX, app.frame.maxX - 8, "Long requests must wrap inside the page")
         capture("native-approval-accessibility", app: app)
-        tap(app, "approval-approve", in: "approval-form")
+        tap(app, "approval-approve")
         let result = app.staticTexts["approval-result"]
         XCTAssertTrue(result.waitForExistence(timeout: 10))
         XCTAssertTrue(result.isHittable, "A decision must bring its status into view without another scroll")
@@ -1070,7 +1070,9 @@ final class NativeNavigationTests: XCTestCase {
         XCTAssertFalse(app.buttons["approval-approve"].exists, "A consumed approval cannot be replayed after its tool fails")
         XCTAssertFalse(app.buttons["approval-deny"].exists)
         capture("native-approval-computer-unavailable", app: app)
-        back(app, from: "Approval", to: "Inbox")
+        if !app.navigationBars.matching(NSPredicate(format: "identifier BEGINSWITH %@", "Inbox")).firstMatch.exists {
+            back(app, from: "Approval", to: "Inbox")
+        }
         XCTAssertFalse(element(app, "inbox-approval-computer-access").exists)
         XCTAssertTrue(app.staticTexts["Approve the first synthetic action"].waitForExistence(timeout: 5))
     }
