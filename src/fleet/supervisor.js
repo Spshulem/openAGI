@@ -101,7 +101,7 @@ import { cleanTranscriptMessageText, getTransferredPaseoRefs, isPaseoThreadTrans
 import { syncChatFromLocalTranscript } from "../coding/importers/index.js";
 import { buildRedactedHandoffBrief } from "../coding/failover.js";
 import { verifyCodexCliStatus } from "../cli-subscription-providers.js";
-import { extractMentionedModelId, getModelDegradationPenalty, inferProviderFamilyFromModel, isModelUnavailableError, isProviderFailoverErrorReason, isRateLimitOrCooldownError, latestProxyModelsByProvider, parseRetryAfterMs, pickHealthyProviderAndModel, probeProxyAvailableProviders, recordModelTransientFailure, recordProviderCooldown } from "./proxy-health.js";
+import { POOL_COOLDOWN_ERROR_RE, extractMentionedModelId, getModelDegradationPenalty, inferProviderFamilyFromModel, isModelUnavailableError, isProviderFailoverErrorReason, isRateLimitOrCooldownError, latestProxyModelsByProvider, parseRetryAfterMs, pickHealthyProviderAndModel, probeProxyAvailableProviders, recordModelTransientFailure, recordProviderCooldown } from "./proxy-health.js";
 import { readExhaustedLoadBalancerProviders } from "./lb-status.js";
 import { autoResumeOwnsPaseoFailover, priorityModelFor } from "./provider-priority.js";
 import { WORD_OF_MODEL_CACHE_TTL_MS, refreshWordOfModelCache } from "./word-of-model.js";
@@ -18645,8 +18645,8 @@ Command preview: ${card.command ?? "(not supplied)"}`,
           }
         }
         const isPoolCooldownErr = isRateLimitOrCooldownError(errTextForOverload)
-          && /\ball\s+credentials\b[^.\n]{0,80}\bcooling\s+down|\bcredential_quota\b|\bmodel_cooldown\b/i.test(errTextForOverload);
-        if (isPoolCooldownErr && curProv) {
+          && POOL_COOLDOWN_ERROR_RE.test(errTextForOverload);
+        if (isPoolCooldownErr && curProv && thread.meta?.isLocalHost !== false) {
           const cdAt = errorAtMs > 0 ? errorAtMs : started;
           const retryAfterMs = parseRetryAfterMs(errTextForOverload);
           if (cdAt + retryAfterMs > started) {

@@ -5,10 +5,12 @@ import os from "node:os";
 import path from "node:path";
 
 import {
+  POOL_COOLDOWN_ERROR_RE,
   clearProviderCooldown,
   clearProxyHealthCache,
   getCoolingProviders,
   getProviderCooldown,
+  isRateLimitOrCooldownError,
   parseRetryAfterMs,
   pickHealthyProviderAndModel,
   recordModelTransientFailure,
@@ -260,4 +262,74 @@ test("switchPaseoProvider only yields to auto-resume when host does not confirm 
   });
   await assert.rejects(FleetSupervisor.prototype.switchPaseoProvider.call(self, key, { reason: "usage limit" }), /past-gate/);
   assert.equal(past, true);
+});
+
+test("supervisor.act records local dotted-model pooled cooldowns and ignores remote host cooldowns", async (t) => {
+  clearProxyHealthCache();
+  t.after(() => clearProxyHealthCache());
+
+  const localMsg = "Request rejected (429) · All credentials for model gpt-6.3-astra are cooling down (retry after 2h)";
+  const remoteMsg = "Request rejected (429) · All credentials for model claude-opus-5.6 are cooling down (retry after 2h)";
+  assert.equal(isRateLimitOrCooldownError(localMsg), true);
+  assert.equal(POOL_COOLDOWN_ERROR_RE.test(localMsg), true);
+  assert.equal(isRateLimitOrCooldownError(remoteMsg), true);
+  assert.equal(POOL_COOLDOWN_ERROR_RE.test(remoteMsg), true);
+
+  const now = 1_750_000_000_000;
+  const nowIso = new Date(now).toISOString();
+  const dataDir = makeTempDir(t, "openagi-sup-cooldown-");
+  const sup = new FleetSupervisor({
+    dataDir,
+    forceMode: "auto",
+    enableWatcher: false,
+    config: { paseo: { enabled: true, url: "ws://127.0.0.1:1" } },
+    deps: {
+      checkPaseoAutoResumeActive: async () => ({ active: true, detail: "running" })
+    }
+  });
+  t.after(() => sup.stop?.());
+
+  const localThread = {
+    key: "paseo:srv_local.ag_codex",
+    kind: "paseo",
+    id: "ag_codex",
+    title: "Local Codex job",
+    agentStatus: "error",
+    lastActivityAt: nowIso,
+    lastAgentAt: nowIso,
+    error: { kind: "usage-limit", text: localMsg, at: nowIso },
+    meta: { serverId: "srv_local", isLocalHost: true, provider: "codex", model: "gpt-6.3-astra" }
+  };
+  const remoteThread = {
+    key: "paseo:srv_remote.ag_claude",
+    kind: "paseo",
+    id: "ag_claude",
+    title: "Remote Claude job",
+    agentStatus: "error",
+    lastActivityAt: nowIso,
+    lastAgentAt: nowIso,
+    error: { kind: "usage-limit", text: remoteMsg, at: nowIso },
+    meta: { serverId: "srv_remote", isLocalHost: false, provider: "claude", model: "claude-opus-5.6" }
+  };
+
+  await sup.act([], {
+    mode: "auto",
+    config: sup.config,
+    manager: null,
+    items: [
+      { thread: localThread, classified: { state: "stopped", reason: "error" }, pr: null },
+      { thread: remoteThread, classified: { state: "stopped", reason: "error" }, pr: null }
+    ],
+    prs: new Map(),
+    byKey: new Map([
+      [localThread.key, localThread],
+      [remoteThread.key, remoteThread]
+    ]),
+    started: now,
+    skipReview: true
+  });
+
+  assert.deepEqual(getCoolingProviders(now), ["codex"]);
+  assert.equal(getProviderCooldown("codex", now)?.until, now + 2 * 3600_000);
+  assert.equal(getProviderCooldown("claude", now), null);
 });
