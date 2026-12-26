@@ -507,6 +507,7 @@ struct SupervisorThreadInspectorView: View {
             blocks: WorkspaceMarkdownParser.parse(card?.summary ?? sanitizedBody),
             bodyFont: WorkspaceTheme.Typography.secondary, textColor: WorkspaceTheme.ink
           )
+          .equatable()
           .textSelection(.enabled)
         } else if let decision {
           // Goal, Status, Decision, Recommendation, then the buttons.
@@ -535,6 +536,7 @@ struct SupervisorThreadInspectorView: View {
                     bodyFont: WorkspaceTheme.Typography.secondary,
                     textColor: WorkspaceTheme.ink
                   )
+                  .equatable()
                   .textSelection(.enabled)
                 }
                 if let ctx = sanitizedContext, !ctx.isEmpty, ctx != sanitizedBody {
@@ -546,6 +548,7 @@ struct SupervisorThreadInspectorView: View {
                     bodyFont: WorkspaceTheme.Typography.secondary,
                     textColor: WorkspaceTheme.muted
                   )
+                  .equatable()
                   .textSelection(.enabled)
                 }
               }
@@ -741,6 +744,7 @@ struct SupervisorThreadInspectorView: View {
           bodyFont: WorkspaceTheme.Typography.caption,
           textColor: WorkspaceTheme.muted
         )
+        .equatable()
       }
     }
     .textSelection(.enabled)
@@ -1321,6 +1325,7 @@ struct SupervisorThreadInspectorView: View {
               bodyFont: WorkspaceTheme.Typography.secondary,
               textColor: WorkspaceTheme.ink
             )
+            .equatable()
             .padding(WorkspaceTheme.Spacing.x3)
             .frame(maxWidth: .infinity, alignment: .leading)
             .workspaceCardSurface(cornerRadius: 12)
@@ -1330,6 +1335,7 @@ struct SupervisorThreadInspectorView: View {
               bodyFont: WorkspaceTheme.Typography.secondary,
               textColor: WorkspaceTheme.ink
             )
+            .equatable()
             .padding(WorkspaceTheme.Spacing.x3)
             .frame(maxWidth: .infinity, alignment: .leading)
             .workspaceCardSurface(cornerRadius: 12)
@@ -1339,6 +1345,7 @@ struct SupervisorThreadInspectorView: View {
               bodyFont: WorkspaceTheme.Typography.secondary,
               textColor: WorkspaceTheme.ink
             )
+            .equatable()
             .padding(WorkspaceTheme.Spacing.x3)
             .frame(maxWidth: .infinity, alignment: .leading)
             .workspaceCardSurface(cornerRadius: 12)
@@ -1418,6 +1425,7 @@ struct SupervisorThreadInspectorView: View {
         bodyFont: WorkspaceTheme.Typography.secondary,
         textColor: WorkspaceTheme.ink
       )
+      .equatable()
       .textSelection(.enabled)
     }
     .padding(WorkspaceTheme.Spacing.x3)

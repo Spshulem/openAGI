@@ -3431,12 +3431,7 @@ final class SharedSupervisorClient: ObservableObject {
 
   private nonisolated static func parseMessageDate(_ raw: String?) -> Date? {
     guard let s = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !s.isEmpty else { return nil }
-    let frac = ISO8601DateFormatter()
-    frac.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-    if let d = frac.date(from: s) { return d }
-    let plain = ISO8601DateFormatter()
-    plain.formatOptions = [.withInternetDateTime]
-    return plain.date(from: s)
+    return CachedISO8601Parser.parse(s)
   }
 
   private nonisolated static func requestDedupeKey(for msg: SyncedSupervisorMessage) -> String? {
@@ -4031,7 +4026,7 @@ final class SharedSupervisorClient: ObservableObject {
       id: localId,
       role: "user",
       text: displayText,
-      at: ISO8601DateFormatter().string(from: Date()),
+      at: CachedISO8601Parser.format(Date()),
       sourceName: "Mac",
       sourceNodeId: nil,
       attachments: nil,
@@ -4174,7 +4169,7 @@ final class SharedSupervisorClient: ObservableObject {
       id: localId,
       role: "user",
       text: displayText,
-      at: ISO8601DateFormatter().string(from: Date()),
+      at: CachedISO8601Parser.format(Date()),
       sourceName: "Mac",
       sourceNodeId: nil,
       attachments: nil,
@@ -4252,7 +4247,7 @@ final class SharedSupervisorClient: ObservableObject {
           id: "local_reply_\(UUID().uuidString)",
           role: "assistant",
           text: reply,
-          at: ISO8601DateFormatter().string(from: Date()),
+          at: CachedISO8601Parser.format(Date()),
           sourceName: nil,
           sourceNodeId: nil,
           attachments: nil,

@@ -539,7 +539,8 @@ struct CodingWorkspaceView: View {
           let live = current.executionState == .linkedLive
             || ["running", "busy", "initializing", "waiting"].contains(status)
           guard live else { break }
-          try? await Task.sleep(for: .seconds(2))
+          let isBusy = ["running", "busy", "initializing"].contains(status)
+          try? await Task.sleep(for: .seconds(isBusy ? 2 : 4))
           if Task.isCancelled { break }
           let refreshed = await client.refreshChat(chatId: chat.chatId)
           if refreshed == nil { break }
@@ -649,9 +650,7 @@ private struct CodingLiveStatusBar: View {
 
   private var lastActivity: Date? {
     guard let raw = events.last?.ts ?? chat.updatedAt else { return nil }
-    let formatter = ISO8601DateFormatter()
-    formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-    return formatter.date(from: raw) ?? ISO8601DateFormatter().date(from: raw)
+    return CachedISO8601Parser.parse(raw)
   }
 
   private var lastTool: CodingToolCallSummary? {

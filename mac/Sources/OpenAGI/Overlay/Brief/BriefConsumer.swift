@@ -70,14 +70,20 @@ final class BriefConsumer: ObservableObject {
   /// the spinner an outer one is still waiting on.
   private var loadingDepth = 0
 
-  func refresh() async {
+  func refresh(silent: Bool = false) async {
     refreshGeneration &+= 1
     let generation = refreshGeneration
-    loadingDepth += 1
-    isLoading = true
+    let showSpinner = !silent || items.isEmpty
+    if showSpinner {
+      loadingDepth += 1
+      if !isLoading { isLoading = true }
+    }
     defer {
-      loadingDepth = max(0, loadingDepth - 1)
-      isLoading = loadingDepth > 0
+      if showSpinner {
+        loadingDepth = max(0, loadingDepth - 1)
+        let nextLoading = loadingDepth > 0
+        if isLoading != nextLoading { isLoading = nextLoading }
+      }
     }
     do {
       var req = URLRequest(url: AppState.buildURL(base: baseURL, path: "/brief/today?limit=5"))

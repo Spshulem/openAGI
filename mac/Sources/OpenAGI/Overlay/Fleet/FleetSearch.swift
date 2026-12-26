@@ -635,10 +635,7 @@ enum FleetSearchRanking {
   static func parseDate(_ value: String) -> Date? {
     let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
     guard !trimmed.isEmpty else { return nil }
-    let fractional = ISO8601DateFormatter()
-    fractional.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-    if let date = fractional.date(from: trimmed) { return date }
-    return ISO8601DateFormatter().date(from: trimmed)
+    return CachedISO8601Parser.parse(trimmed)
   }
 
   private static func newerTimestamp(_ a: String?, _ b: String?) -> String? {

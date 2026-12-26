@@ -355,8 +355,8 @@ struct TrayMenu: View {
         set: { state.setShowsInDock($0) }
       ))
       Toggle("Open at Login", isOn: Binding(
-        get: { LoginItem.isEnabled },
-        set: { LoginItem.setEnabled($0) }
+        get: { state.loginItemEnabled },
+        set: { state.setLoginItemEnabled($0) }
       ))
       Divider()
       Button("Quit OpenAGI") {

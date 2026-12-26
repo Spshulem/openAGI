@@ -1,3 +1,4 @@
+import AppKit
 import Foundation
 import SwiftUI
 import UserNotifications
@@ -134,14 +135,14 @@ final class AppState: ObservableObject {
     return consecutiveFailures >= 3 && timeSinceLastRestart > 60
   }
 
-  struct Finding: Identifiable, Codable {
+  struct Finding: Identifiable, Codable, Equatable {
     var id: String { "\(severity):\(area):\(note)" }
     let severity: String
     let area: String
     let note: String
   }
 
-  struct SessionSummary: Identifiable, Codable {
+  struct SessionSummary: Identifiable, Codable, Equatable {
     var id: String { sessionId }
     let sessionId: String
     let lastMessage: String
@@ -153,7 +154,7 @@ final class AppState: ObservableObject {
     }
   }
 
-  struct TaskSummary: Identifiable, Codable {
+  struct TaskSummary: Identifiable, Codable, Equatable {
     let id: String
     let title: String
     let bucket: String
@@ -230,12 +231,52 @@ final class AppState: ObservableObject {
 
   // MARK: — Polling
 
+  // Cached login-item status so TrayMenu never invokes synchronous
+  // SMAppService.mainApp.status XPC inside SwiftUI body evaluations.
+  @Published var loginItemEnabled: Bool = false
+  private var loginItemObserver: NSObjectProtocol?
+
+  func refreshLoginItemStatus() {
+    Task.detached(priority: .utility) {
+      let enabled = LoginItem.isEnabled
+      await MainActor.run { [weak self] in
+        guard let self, self.loginItemEnabled != enabled else { return }
+        self.loginItemEnabled = enabled
+      }
+    }
+  }
+
+  func setLoginItemEnabled(_ enabled: Bool) {
+    if loginItemEnabled != enabled { loginItemEnabled = enabled }
+    Task.detached(priority: .userInitiated) {
+      LoginItem.setEnabled(enabled)
+      let actual = LoginItem.isEnabled
+      await MainActor.run { [weak self] in
+        guard let self, self.loginItemEnabled != actual else { return }
+        self.loginItemEnabled = actual
+      }
+    }
+  }
+
+  private var lastDetailPollAt: Date = .distantPast
+  private var lastHealthPollAt: Date = .distantPast
+
   func startPolling() {
     pollTimer?.invalidate()
+    refreshLoginItemStatus()
+    if loginItemObserver == nil {
+      loginItemObserver = NotificationCenter.default.addObserver(
+        forName: NSApplication.didBecomeActiveNotification,
+        object: nil,
+        queue: .main
+      ) { [weak self] _ in
+        Task { @MainActor in self?.refreshLoginItemStatus() }
+      }
+    }
     pollTimer = Timer.scheduledTimer(withTimeInterval: 5, repeats: true) { [weak self] _ in
       Task { await self?.pollOnce() }
     }
-    Task { await pollOnce() }
+    Task { await pollOnce(forceDetails: true) }
   }
 
   func stopPolling() {
@@ -398,45 +439,75 @@ final class AppState: ObservableObject {
     }
   }
 
-  private func pollOnce() async {
-    // A slow /audit should neither block health checks nor pile up more
-    // dashboard requests behind the one already in progress.
-    guard await pollHealth(), !refreshingDetails else { return }
+  private func pollOnce(forceDetails: Bool = false) async {
+    let now = Date()
+    // When SSE is connected and daemon is healthy, check health every 10s;
+    // keep 5s cadence when recovering or offline.
+    let healthInterval: TimeInterval = (sseTask != nil && status == .healthy) ? 10 : 5
+    let shouldCheckHealth = forceDetails || now.timeIntervalSince(lastHealthPollAt) >= healthInterval
+    if shouldCheckHealth {
+      lastHealthPollAt = now
+      guard await pollHealth() else { return }
+    } else if status == .down {
+      return
+    }
+    // Secondary tray details refresh every 30s (or on forceDetails/SSE events)
+    // instead of firing 4 sequential localhost HTTP calls every 5s.
+    guard !refreshingDetails, forceDetails || now.timeIntervalSince(lastDetailPollAt) >= 30 else { return }
+    lastDetailPollAt = now
     refreshingDetails = true
     defer { refreshingDetails = false }
 
-    // Sub-fetches: any of these can fail (e.g. dashboard render bug, FTS db
-    // contention) without meaning the daemon is offline. Capture the error
-    // so the tray can still show what's wrong.
-    do {
-      let b: BudgetResponse = try await get("/budget")
-      spentToday = b.spentUsd ?? 0
-      spentLimit = b.dailyUsdLimit ?? 10
-    } catch {
-      lastError = "/budget: \(error.localizedDescription)"
-      status = (status == .healthy) ? .degraded : status
+    // Fetch all 4 tray summaries concurrently and guard every @Published write
+    // with equality checks so idle ticks emit zero SwiftUI invalidation waves.
+    async let budgetTask: Result<BudgetResponse, Error> = {
+      do { return .success(try await self.get("/budget")) } catch { return .failure(error) }
+    }()
+    async let auditTask: Result<AuditResponse, Error> = {
+      do { return .success(try await self.get("/audit")) } catch { return .failure(error) }
+    }()
+    async let sessionsTask: Result<[SessionSummary], Error> = {
+      do { return .success(try await self.get("/sessions")) } catch { return .failure(error) }
+    }()
+    async let tasksTask: Result<TasksResponse, Error> = {
+      do { return .success(try await self.get("/tasks?queue=user&status=pending&limit=5")) } catch { return .failure(error) }
+    }()
+
+    let (budgetResult, auditResult, sessionsResult, tasksResult) = await (budgetTask, auditTask, sessionsTask, tasksTask)
+
+    switch budgetResult {
+    case .success(let b):
+      let nextSpent = b.spentUsd ?? 0
+      let nextLimit = b.dailyUsdLimit ?? 10
+      if spentToday != nextSpent { spentToday = nextSpent }
+      if spentLimit != nextLimit { spentLimit = nextLimit }
+    case .failure(let error):
+      let msg = "/budget: \(error.localizedDescription)"
+      if lastError != msg { lastError = msg }
+      if status == .healthy { status = .degraded }
     }
-    do {
-      let a: AuditResponse = try await get("/audit")
-      findings = a.findings ?? []
-    } catch {
-      lastError = "/audit: \(error.localizedDescription)"
-      status = (status == .healthy) ? .degraded : status
+    switch auditResult {
+    case .success(let a):
+      let nextFindings = a.findings ?? []
+      if findings != nextFindings { findings = nextFindings }
+    case .failure(let error):
+      let msg = "/audit: \(error.localizedDescription)"
+      if lastError != msg { lastError = msg }
+      if status == .healthy { status = .degraded }
     }
-    do {
-      let sessions: [SessionSummary] = try await get("/sessions")
-      recentSessions = Array(sessions.prefix(5))
-    } catch {
-      // Quietly skip; not critical.
+    if case .success(let sessions) = sessionsResult {
+      let nextSessions = Array(sessions.prefix(5))
+      if recentSessions != nextSessions { recentSessions = nextSessions }
     }
-    do {
-      let r: TasksResponse = try await get("/tasks?queue=user&status=pending&limit=5")
-      topTasks = Array((r.tasks ?? []).prefix(5))
-      tasksLoaded = true
-      tasksUnavailable = false
-    } catch {
-      tasksLoaded = true
-      tasksUnavailable = true
+    switch tasksResult {
+    case .success(let r):
+      let nextTasks = Array((r.tasks ?? []).prefix(5))
+      if topTasks != nextTasks { topTasks = nextTasks }
+      if !tasksLoaded { tasksLoaded = true }
+      if tasksUnavailable { tasksUnavailable = false }
+    case .failure:
+      if !tasksLoaded { tasksLoaded = true }
+      if !tasksUnavailable { tasksUnavailable = true }
     }
     if status != .healthy { Task { await self.fetchAuditAndNotify() } }
   }

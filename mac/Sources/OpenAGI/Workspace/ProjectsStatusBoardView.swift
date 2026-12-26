@@ -1375,14 +1375,7 @@ struct ProjectsStatusBoardView: View {
   @State private var showBriefSchedulePopover: Bool = false
 
   private var board: ProjectsBoardSnapshot {
-    ProjectsBoardBuilder.build(
-      portfolio: fleet.portfolio,
-      hierarchyProjects: fleet.hierarchyProjects,
-      threads: fleet.threads,
-      questions: fleet.questions,
-      liveQuestionsAuthoritative: fleet.lastFetchedAt != nil,
-      actedQuestionIDs: fleet.activeActedQuestionIDs
-    )
+    fleet.cachedProjectsBoard()
   }
 
   private var filteredItems: [ProjectBoardItem] {

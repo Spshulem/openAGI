@@ -2732,7 +2732,7 @@ struct FleetPortfolioBlockedItem: Codable, Equatable, Identifiable, Sendable {
     let formattedNumericRetry: String? = numericNextRetryAt.flatMap { ms -> String? in
       guard ms > 0 else { return nil }
       let seconds = ms > 10_000_000_000 ? ms / 1000.0 : ms
-      return ISO8601DateFormatter().string(from: Date(timeIntervalSince1970: seconds))
+      return CachedISO8601Parser.format(Date(timeIntervalSince1970: seconds))
     }
 
     let rawAttempts: Int? = try? c.decodeIfPresent(Int.self, forKey: .attempts)

@@ -36,14 +36,29 @@ final class UpdateController: NSObject, ObservableObject, SPUUpdaterDelegate, SP
   @Published private(set) var installLocationWarning: String?
 
   func start() {
-    guard isProperlyConfigured() else {
-      NSLog("OpenAGI: auto-update disabled — Sparkle key/feed not configured for this build.")
-      return
+    Task.detached(priority: .utility) { [weak self] in
+      let configured = Self.checkConfigurationOffMain()
+      await MainActor.run { [weak self] in
+        guard let self else { return }
+        guard configured else {
+          NSLog("OpenAGI: auto-update disabled — Sparkle key/feed not configured for this build.")
+          return
+        }
+        self.updaterController.startUpdater()
+        self.isEnabled = true
+        self.syncPreferences()
+        self.updateInstallLocationWarning()
+      }
     }
-    updaterController.startUpdater()
-    isEnabled = true
-    syncPreferences()
-    updateInstallLocationWarning()
+  }
+
+  private nonisolated static func checkConfigurationOffMain() -> Bool {
+    guard let info = Bundle.main.infoDictionary else { return false }
+    let key = info["SUPublicEDKey"] as? String ?? ""
+    let feed = info["SUFeedURL"] as? String ?? ""
+    if key.isEmpty || key.contains("__") { return false }
+    if feed.isEmpty || feed.contains("__") { return false }
+    return isCodeSignedOffMain()
   }
 
   // Sparkle persists both settings in the host bundle's defaults. These
@@ -200,6 +215,10 @@ final class UpdateController: NSObject, ObservableObject, SPUUpdaterDelegate, SP
   }
 
   private func isCodeSigned() -> Bool {
+    Self.isCodeSignedOffMain()
+  }
+
+  private nonisolated static func isCodeSignedOffMain() -> Bool {
     let url = Bundle.main.bundleURL as CFURL
     var staticCode: SecStaticCode?
     guard SecStaticCodeCreateWithPath(url, [], &staticCode) == errSecSuccess,

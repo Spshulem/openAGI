@@ -35,8 +35,9 @@ final class FleetSearchPaletteModel: ObservableObject {
   private let searcher: @MainActor (String) async -> FleetSearchOutcome
   private let debounceNanoseconds: UInt64
 
+  @Published private(set) var keyboardScrollTargetID: String? = nil
   init(searcher: @escaping @MainActor (String) async -> FleetSearchOutcome = { await FleetConsumer.shared.deepSearch(query: $0) },
-       debounceNanoseconds: UInt64 = 110_000_000) {
+       debounceNanoseconds: UInt64 = 220_000_000) {
     self.searcher = searcher
     self.debounceNanoseconds = debounceNanoseconds
   }
@@ -66,12 +67,16 @@ final class FleetSearchPaletteModel: ObservableObject {
       hitsQuery = nil
       note = nil
       recompute(resetSelection: true)
+      keyboardScrollTargetID = keys.selectedID
       focusToken &+= 1
     case .focusField:
       focusToken &+= 1
     case .close, .activate:
       cancelSearch()
     case .nothing:
+      if key == .up || key == .down {
+        keyboardScrollTargetID = keys.selectedID
+      }
       break
     }
     return action
@@ -79,7 +84,16 @@ final class FleetSearchPaletteModel: ObservableObject {
 
   func focusField() { focusToken &+= 1 }
 
-  func select(_ id: String) { keys.select(id) }
+  func select(_ id: String) {
+    keys.select(id)
+    keyboardScrollTargetID = id
+  }
+
+  /// Mouse hover updates visual selection without triggering ScrollViewReader.scrollTo
+  /// (which otherwise fights manual trackpad scrolling).
+  func hover(_ id: String) {
+    keys.select(id)
+  }
 
   func dismiss() {
     keys.dismiss()
@@ -407,14 +421,14 @@ struct FleetSearchPaletteHost: View {
               FleetSearchResultRow(result: result, selected: model.selectedID == result.id)
                 .id(result.id)
                 .contentShape(Rectangle())
-                .onHover { inside in if inside { model.select(result.id) } }
+                .onHover { inside in if inside { model.hover(result.id) } }
                 .onTapGesture { activate(result.id) }
             }
           }
           .padding(WorkspaceTheme.Spacing.x2)
         }
         .frame(maxHeight: 420)
-        .onChange(of: model.selectedID) { _, id in
+        .onChange(of: model.keyboardScrollTargetID) { _, id in
           if let id { proxy.scrollTo(id) }
         }
       }

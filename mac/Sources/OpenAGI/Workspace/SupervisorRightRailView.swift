@@ -329,12 +329,7 @@ struct SupervisorRightRailView: View {
   }
 
   private var projectsBoard: ProjectsBoardSnapshot {
-    ProjectsBoardBuilder.build(
-      portfolio: fleet.portfolio,
-      hierarchyProjects: fleet.hierarchyProjects,
-      threads: fleet.threads,
-      questions: fleet.questions
-    )
+    fleet.cachedProjectsBoard(liveQuestionsAuthoritative: true)
   }
 
   private var inspectedProject: ProjectBoardItem? {
@@ -633,6 +628,7 @@ struct SupervisorRightRailView: View {
 
   private var requestsTabContent: some View {
     VStack(spacing: 0) {
+      let windowedRequests = requests
       VStack(alignment: .leading, spacing: 7) {
         HStack(spacing: 6) {
           groupModeTogglePill
@@ -644,7 +640,7 @@ struct SupervisorRightRailView: View {
           HStack(spacing: 5) {
             ForEach(OwnerRequestFilter.allCases) { filter in
               let active = requestFilter == filter
-              let count = requests.filter { filter.matches($0) }.count
+              let count = windowedRequests.filter { filter.matches($0) }.count
               Button {
                 withAnimation(.easeOut(duration: 0.14)) {
                   requestFilter = filter
