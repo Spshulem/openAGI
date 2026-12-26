@@ -1,4 +1,5 @@
 import Foundation
+import SupervisorChannelsKit
 
 enum OptimisticAgentMessageStatus: Equatable {
   case sending
@@ -43,7 +44,7 @@ struct OptimisticAgentMessage: Identifiable, Equatable {
   init(
     id: String = "opt-\(UUID().uuidString)",
     text: String,
-    atISO: String = ISO8601DateFormatter().string(from: Date()),
+    atISO: String = CachedISO8601Parser.format(Date()),
     sentAt: Date = Date(),
     imageCount: Int = 0,
     status: OptimisticAgentMessageStatus = .sending

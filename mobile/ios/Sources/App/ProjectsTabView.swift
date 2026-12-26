@@ -41,8 +41,17 @@ struct ProjectsTabView: View {
         )
     }
 
-    private var allThreads: [FleetThread] {
-        (model.latestFleetState?.snapshot?.threads ?? [])
+    private struct RenderSnapshot {
+        let allThreads: [FleetThread]
+        let threadsByKey: [String: FleetThread]
+        let boardSnapshot: ProjectStatusBoardSnapshot
+        let liveThreads: [FleetThread]
+        let threadsByProjectID: [String: [FleetThread]]
+        let assignedThreadKeys: Set<String>
+    }
+
+    private func makeSnapshot() -> RenderSnapshot {
+        let sorted = (model.latestFleetState?.snapshot?.threads ?? [])
             .sorted { lhs, rhs in
                 let lLive = isLive(lhs)
                 let rLive = isLive(rhs)
@@ -51,17 +60,44 @@ struct ProjectsTabView: View {
                 let rt = rhs.lastActivityAt ?? rhs.runningSince ?? .distantPast
                 return lt > rt
             }
-    }
-
-    private var threadsByKey: [String: FleetThread] {
-        Dictionary(allThreads.map { ($0.key, $0) }, uniquingKeysWith: { first, _ in first })
-    }
-
-    private var boardSnapshot: ProjectStatusBoardSnapshot {
-        ProjectStatusBoardSnapshot.build(
+        let byKey = Dictionary(sorted.map { ($0.key, $0) }, uniquingKeysWith: { first, _ in first })
+        let board = ProjectStatusBoardSnapshot.build(
             portfolio: model.latestFleetPortfolio,
             hierarchy: model.latestFleetHierarchy,
             fleetState: model.latestFleetState
+        )
+        var byProject: [String: [FleetThread]] = [:]
+        var assigned = Set<String>()
+        for project in board.projects {
+            var found: [FleetThread] = []
+            var seen = Set<String>()
+            for pt in project.threads {
+                assigned.insert(pt.key)
+                if let full = byKey[pt.key], seen.insert(full.key).inserted {
+                    found.append(full)
+                }
+            }
+            let targetName = project.name.lowercased()
+            let targetRepo = project.repo?.lowercased()
+            for t in sorted {
+                let pMatch = (t.project?.lowercased() == targetName)
+                    || (targetRepo != nil && t.repo?.lowercased() == targetRepo)
+                if pMatch {
+                    assigned.insert(t.key)
+                    if seen.insert(t.key).inserted {
+                        found.append(t)
+                    }
+                }
+            }
+            byProject[project.id] = found
+        }
+        return RenderSnapshot(
+            allThreads: sorted,
+            threadsByKey: byKey,
+            boardSnapshot: board,
+            liveThreads: sorted.filter(isLive),
+            threadsByProjectID: byProject,
+            assignedThreadKeys: assigned
         )
     }
 
@@ -80,13 +116,13 @@ struct ProjectsTabView: View {
         return text.localizedCaseInsensitiveContains(query)
     }
 
-    private var filteredProjects: [ProjectBoardItem] {
-        let q = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
-        return boardSnapshot.projects.filter { project in
+    private func filteredProjects(in snap: RenderSnapshot, query q: String) -> [ProjectBoardItem] {
+        snap.boardSnapshot.projects.filter { project in
+            let projectThreads = snap.threadsByProjectID[project.id] ?? []
             switch quickFilter {
             case .all: break
             case .live:
-                if project.runningCount == 0 && !threads(for: project).contains(where: isLive) {
+                if project.runningCount == 0 && !projectThreads.contains(where: isLive) {
                     return false
                 }
             case .waiting:
@@ -103,7 +139,7 @@ struct ProjectsTabView: View {
                 || matchesSearch(project.stageReason, query: q) {
                 return true
             }
-            return threads(for: project).contains { thread in
+            return projectThreads.contains { thread in
                 matchesSearch(SupervisorFormat.name(thread), query: q)
                     || matchesSearch(thread.lastAgentText ?? "", query: q)
                     || matchesSearch(thread.branch ?? "", query: q)
@@ -112,25 +148,8 @@ struct ProjectsTabView: View {
         }
     }
 
-    private func threads(for project: ProjectBoardItem) -> [FleetThread] {
-        let q = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
-        var found: [FleetThread] = []
-        var seen = Set<String>()
-        for pt in project.threads {
-            if let full = threadsByKey[pt.key], seen.insert(full.key).inserted {
-                found.append(full)
-            }
-        }
-        let targetName = project.name.lowercased()
-        let targetRepo = project.repo?.lowercased()
-        for t in allThreads where !seen.contains(t.key) {
-            let pMatch = (t.project?.lowercased() == targetName)
-                || (targetRepo != nil && t.repo?.lowercased() == targetRepo)
-            if pMatch && seen.insert(t.key).inserted {
-                found.append(t)
-            }
-        }
-        return found.filter { t in
+    private func filteredThreads(for project: ProjectBoardItem, in snap: RenderSnapshot, query q: String) -> [FleetThread] {
+        (snap.threadsByProjectID[project.id] ?? []).filter { t in
             if quickFilter == .live && !isLive(t) { return false }
             if quickFilter == .waiting && !isWaiting(t) { return false }
             guard !q.isEmpty else { return true }
@@ -142,24 +161,9 @@ struct ProjectsTabView: View {
         }
     }
 
-    private var ungroupedThreads: [FleetThread] {
-        let q = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
-        var assigned = Set<String>()
-        for project in boardSnapshot.projects {
-            for pt in project.threads {
-                assigned.insert(pt.key)
-            }
-            let targetName = project.name.lowercased()
-            let targetRepo = project.repo?.lowercased()
-            for t in allThreads {
-                if t.project?.lowercased() == targetName
-                    || (targetRepo != nil && t.repo?.lowercased() == targetRepo) {
-                    assigned.insert(t.key)
-                }
-            }
-        }
-        return allThreads.filter { t in
-            guard !assigned.contains(t.key) else { return false }
+    private func ungroupedThreads(in snap: RenderSnapshot, query q: String) -> [FleetThread] {
+        snap.allThreads.filter { t in
+            guard !snap.assignedThreadKeys.contains(t.key) else { return false }
             switch quickFilter {
             case .all: break
             case .live: if !isLive(t) { return false }
@@ -174,10 +178,10 @@ struct ProjectsTabView: View {
         }
     }
 
-    private func siblingThreads(for thread: FleetThread) -> [FleetThread] {
+    private func siblingThreads(for thread: FleetThread, in snap: RenderSnapshot) -> [FleetThread] {
         let repo = thread.repo?.lowercased()
         let project = thread.project?.lowercased()
-        return allThreads.filter { other in
+        return snap.allThreads.filter { other in
             if let repo, !repo.isEmpty, other.repo?.lowercased() == repo { return true }
             if let project, !project.isEmpty, other.project?.lowercased() == project { return true }
             return other.key == thread.key
@@ -187,6 +191,8 @@ struct ProjectsTabView: View {
     var body: some View {
         let _ = surfaceSchema
         let _ = accentPalette
+        let snap = makeSnapshot()
+        let query = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
         GeometryReader { geometry in
             let rtl = layoutDirection == .rightToLeft
             let fold = DuoLayout.division(in: geometry, layoutDirection: layoutDirection)
@@ -198,7 +204,7 @@ struct ProjectsTabView: View {
             let isSplit = foldSidebarWidth != nil || (horizontalSizeClass == .regular && geometry.size.width >= 700)
             if isSplit {
                 NavigationSplitView {
-                    sidebarContent(isSplit: true)
+                    sidebarContent(isSplit: true, snap: snap, query: query)
                         .navigationSplitViewColumnWidth(
                             min: foldSidebarWidth ?? 280,
                             ideal: foldSidebarWidth ?? 340,
@@ -206,15 +212,15 @@ struct ProjectsTabView: View {
                         )
                 } detail: {
                     NavigationStack {
-                        detailContent
+                        detailContent(snap: snap, query: query)
                     }
                 }
                 .navigationSplitViewStyle(.balanced)
             } else {
                 NavigationStack {
-                    sidebarContent(isSplit: false)
+                    sidebarContent(isSplit: false, snap: snap, query: query)
                         .navigationDestination(item: $selection) { item in
-                            detailView(for: item)
+                            detailView(for: item, snap: snap, query: query)
                         }
                 }
             }
@@ -267,8 +273,10 @@ struct ProjectsTabView: View {
         }
     }
 
-    private func sidebarContent(isSplit: Bool) -> some View {
-        List {
+    private func sidebarContent(isSplit: Bool, snap: RenderSnapshot, query: String) -> some View {
+        let projects = filteredProjects(in: snap, query: query)
+        let ungrouped = ungroupedThreads(in: snap, query: query)
+        return List {
             Section {
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 6) {
@@ -302,23 +310,20 @@ struct ProjectsTabView: View {
                 .listRowSeparator(.hidden)
             }
 
-            if !allThreads.isEmpty {
-                let liveNow = allThreads.filter(isLive)
-                if quickFilter == .all && searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !liveNow.isEmpty {
-                    Section("Live now (\(liveNow.count))") {
-                        ForEach(liveNow.prefix(8)) { thread in
-                            threadRow(thread, isSplit: isSplit)
-                        }
+            if !snap.liveThreads.isEmpty && quickFilter == .all && query.isEmpty {
+                Section("Live now (\(snap.liveThreads.count))") {
+                    ForEach(snap.liveThreads.prefix(8)) { thread in
+                        threadRow(thread, isSplit: isSplit)
                     }
                 }
             }
 
-            ForEach(filteredProjects) { project in
-                let projectThreads = threads(for: project)
+            ForEach(projects) { project in
+                let projectThreads = filteredThreads(for: project, in: snap, query: query)
                 Section {
                     projectHeaderRow(project, threadCount: projectThreads.count, isSplit: isSplit)
                     let showThreads = expandedProjects.contains(project.id)
-                        || !searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                        || !query.isEmpty
                         || quickFilter == .live
                         || project.isPinned
                     if showThreads {
@@ -329,15 +334,15 @@ struct ProjectsTabView: View {
                 }
             }
 
-            if !ungroupedThreads.isEmpty {
-                Section("Other threads (\(ungroupedThreads.count))") {
-                    ForEach(ungroupedThreads.prefix(40)) { thread in
+            if !ungrouped.isEmpty {
+                Section("Other threads (\(ungrouped.count))") {
+                    ForEach(ungrouped.prefix(40)) { thread in
                         threadRow(thread, isSplit: isSplit)
                     }
                 }
             }
 
-            if filteredProjects.isEmpty && ungroupedThreads.isEmpty {
+            if projects.isEmpty && ungrouped.isEmpty {
                 Section {
                     ContentUnavailableView(
                         searchText.isEmpty ? "No matching projects" : "No results for \"\(searchText)\"",
@@ -493,13 +498,13 @@ struct ProjectsTabView: View {
     }
 
     @ViewBuilder
-    private var detailContent: some View {
+    private func detailContent(snap: RenderSnapshot, query: String) -> some View {
         if let selection {
-            detailView(for: selection)
-        } else if let firstLive = allThreads.first(where: isLive) ?? allThreads.first {
+            detailView(for: selection, snap: snap, query: query)
+        } else if let firstLive = snap.liveThreads.first ?? snap.allThreads.first {
             FleetConversationView(
                 thread: firstLive,
-                siblingThreads: siblingThreads(for: firstLive),
+                siblingThreads: siblingThreads(for: firstLive, in: snap),
                 onSelectSibling: { sibling in
                     selection = .thread(sibling.key)
                 }
@@ -514,13 +519,13 @@ struct ProjectsTabView: View {
     }
 
     @ViewBuilder
-    private func detailView(for item: ProjectsSelection) -> some View {
+    private func detailView(for item: ProjectsSelection, snap: RenderSnapshot, query: String) -> some View {
         switch item {
         case let .thread(key):
-            if let thread = threadsByKey[key] {
+            if let thread = snap.threadsByKey[key] {
                 FleetConversationView(
                     thread: thread,
-                    siblingThreads: siblingThreads(for: thread),
+                    siblingThreads: siblingThreads(for: thread, in: snap),
                     onSelectSibling: { sibling in
                         selection = .thread(sibling.key)
                     }
@@ -529,16 +534,16 @@ struct ProjectsTabView: View {
                 FleetConversationView(thread: FleetThread(key: key))
             }
         case let .project(id):
-            if let project = boardSnapshot.projects.first(where: { $0.id == id }) {
-                projectOverview(project)
+            if let project = snap.boardSnapshot.projects.first(where: { $0.id == id }) {
+                projectOverview(project, snap: snap, query: query)
             } else {
                 ContentUnavailableView("Project unavailable", systemImage: "folder")
             }
         }
     }
 
-    private func projectOverview(_ project: ProjectBoardItem) -> some View {
-        let projectThreads = threads(for: project)
+    private func projectOverview(_ project: ProjectBoardItem, snap: RenderSnapshot, query: String) -> some View {
+        let projectThreads = filteredThreads(for: project, in: snap, query: query)
         return List {
             Section {
                 VStack(alignment: .leading, spacing: 6) {

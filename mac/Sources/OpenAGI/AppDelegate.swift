@@ -189,7 +189,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
     let info = response.notification.request.content.userInfo
     let path = info["path"] as? String ?? "/"
     Task { @MainActor in
-      AppState.shared.openDashboard(path: path)
+      AppState.shared.openWorkspacePath(path)
       completionHandler()
     }
   }
@@ -264,7 +264,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
   @objc private func searchFromMenu() { SupervisorWindowController.shared.toggleSearch() }
   @objc private func scanFleetFromMenu() { Task { await FleetConsumer.shared.scan() } }
   @objc private func checkUpdatesFromMenu() { UpdateController.shared.checkForUpdates() }
-  @objc private func openPrivacyFromMenu() { PrivacyWindowController.shared.show() }
+  @objc private func openSettingsFromMenu() { SettingsWindowController.shared.show(tab: .general) }
+  @objc private func openPrivacyFromMenu() { SettingsWindowController.shared.show(tab: .privacy) }
   @objc private func connectPhoneFromMenu() { PhonePairingWindowController.shared.show(state: AppState.shared) }
 
   static func installMainMenuIfNeeded(target: AppDelegate) {
@@ -280,7 +281,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
     checkUpdates.target = target
     appMenu.addItem(checkUpdates)
     appMenu.addItem(.separator())
-    let privacy = NSMenuItem(title: "Permissions & Privacy…", action: #selector(openPrivacyFromMenu), keyEquivalent: ",")
+    let settings = NSMenuItem(title: "Settings…", action: #selector(openSettingsFromMenu), keyEquivalent: ",")
+    settings.target = target
+    appMenu.addItem(settings)
+    let privacy = NSMenuItem(title: "Permissions & Privacy…", action: #selector(openPrivacyFromMenu), keyEquivalent: "")
     privacy.target = target
     appMenu.addItem(privacy)
     let pair = NSMenuItem(title: "Connect a Phone…", action: #selector(connectPhoneFromMenu), keyEquivalent: "")

@@ -1,5 +1,6 @@
 import Foundation
 import Darwin
+import SupervisorChannelsKit
 
 // Manages the lifecycle of the bundled Node daemon. Spawns once at app launch,
 // passes data dir + port via env, captures stdout/stderr to a log file, kills
@@ -205,7 +206,7 @@ final class DaemonController {
 
   private static func logLifecycle(_ event: String, to handle: FileHandle?, fields: [String: Any] = [:]) {
     var record = fields
-    record["at"] = ISO8601DateFormatter().string(from: Date())
+    record["at"] = CachedISO8601Parser.format(Date())
     record["event"] = event
     record["component"] = "mac-daemon-controller"
     record["level"] = event == "daemon-spawn-failed" ? "error" : "info"
@@ -257,6 +258,11 @@ final class DaemonController {
   /// restart(force:) repeats the ownership check immediately before signaling
   /// a process, so a listener change between poll and click remains safe.
   func listenerOwnership() async -> ListenerOwnership {
+    // When we hold a running child Process handle, skip spawning /usr/sbin/lsof
+    // every poll tick (eliminates 720–1,440 subprocess forks/hour while idle).
+    if let p = process, p.isRunning {
+      return .managed
+    }
     let currentNodeBinary = nodeBinary
     return await withCheckedContinuation { cont in
       DispatchQueue.global(qos: .utility).async {

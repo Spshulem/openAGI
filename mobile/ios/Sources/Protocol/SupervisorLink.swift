@@ -3,13 +3,18 @@ import Foundation
 // One handoff for notification, widget and Live Activity navigation. Links
 // only select a session; they never answer or approve anything.
 public enum SupervisorLink {
-    public static func url(threadKey: String? = nil) -> URL {
+    public static func url(threadKey: String? = nil, questionID: String? = nil) -> URL {
         var parts = URLComponents()
         parts.scheme = "openagi"
         parts.host = "supervisor"
-        if let threadKey, !threadKey.isEmpty {
-            parts.queryItems = [URLQueryItem(name: "thread", value: threadKey)]
+        var items: [URLQueryItem] = []
+        if let questionID, !questionID.isEmpty {
+            items.append(URLQueryItem(name: "question", value: questionID))
         }
+        if let threadKey, !threadKey.isEmpty {
+            items.append(URLQueryItem(name: "thread", value: threadKey))
+        }
+        if !items.isEmpty { parts.queryItems = items }
         return parts.url!
     }
 

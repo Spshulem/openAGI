@@ -4,12 +4,17 @@ import SwiftUI
 struct TrayLabel: View {
   @ObservedObject var state: AppState
   @ObservedObject private var onCall = SupervisorOnCall.shared
+  @ObservedObject private var updates = UpdateController.shared
 
   var body: some View {
     HStack(spacing: 2) {
       // Vector, drawn at the menu bar's backing scale; a template image, so
       // macOS tints it for light/dark menu bars like an SF Symbol.
       Image(nsImage: TrayLabel.menuIcon)
+      if updates.availableVersion != nil {
+        Image(systemName: "arrow.down.circle.fill").renderingMode(.template)
+          .accessibilityLabel("Update available")
+      }
       if onCall.enabled {
         Image(systemName: onCall.statusIcon)
           .accessibilityLabel("Supervisor On Call: \(onCall.status)")
@@ -80,7 +85,7 @@ struct TrayMenu: View {
   // "View all" still go to the Tasks tab for the structured view.
   @ViewBuilder private var tasksSection: some View {
     if state.tasksUnavailable {
-      Button("Tasks unavailable — open dashboard…") { state.openDashboard(path: "/?tab=tasks") }
+      Button("Tasks unavailable — open Tasks…") { SupervisorWindowController.shared.show(channel: .tasks) }
     } else if !state.tasksLoaded {
       Text("Loading tasks…").disabled(true).font(.caption)
     } else if state.topTasks.isEmpty {
@@ -88,11 +93,11 @@ struct TrayMenu: View {
     } else {
       Text("Top tasks").disabled(true).font(.caption)
       ForEach(state.topTasks) { t in
-        Button(taskLabel(t)) { state.openDashboard(path: "/?tab=tasks") }
+        Button(taskLabel(t)) { SupervisorWindowController.shared.show(channel: .tasks) }
       }
-      Button("View all tasks…") { state.openDashboard(path: "/?tab=tasks") }
+      Button("View all tasks…") { SupervisorWindowController.shared.show(channel: .tasks) }
     }
-    Button("+ Add task…") { state.openDashboard(path: "/?tab=chat&compose=add-task") }
+    Button("+ Add task…") { SupervisorWindowController.shared.show(channel: .tasks) }
   }
 
   // Proactive-outreach items needing the user. Count acts as the tray "badge";
@@ -134,6 +139,13 @@ struct TrayMenu: View {
   private var headerSection: some View {
     Group {
       Text(statusLine).disabled(true)
+      if let available = updates.availableVersion {
+        Button("↑ Update Available (v\(available))…") { updates.checkForUpdates() }
+      } else if let hubVer = updates.hubUpdateAvailable {
+        Button("↑ Hub Update Available (v\(hubVer))…") {
+          Task { await updates.triggerHubUpdate() }
+        }
+      }
       if let err = state.lastError {
         Text("⚠ \(err)").disabled(true).foregroundStyle(.red).lineLimit(3)
         Button("Show daemon log…") { revealDaemonLog() }
@@ -142,8 +154,7 @@ struct TrayMenu: View {
       case .configured:
         Text("Model: \(state.providerName)").disabled(true)
       case .needsSetup:
-        Button("Continue with ChatGPT…") { state.openDashboard(path: "/setup?provider=chatgpt") }
-        Button("Choose another model…") { state.openDashboard(path: "/setup") }
+        Button("Configure model…") { SettingsWindowController.shared.show(tab: .models) }
       case .unknown:
         Text("Model setup cannot be checked until the daemon responds").disabled(true)
       }
@@ -220,7 +231,7 @@ struct TrayMenu: View {
       Text("Recent activity").disabled(true).font(.caption)
       ForEach(state.recentSessions) { s in
         Button(truncate(s.lastMessage, 50)) {
-          state.openDashboard(path: "/?session=\(s.sessionId)")
+          SupervisorWindowController.shared.show(channel: .sessions)
         }
       }
     }
@@ -248,12 +259,11 @@ struct TrayMenu: View {
           Text(behavior.title).tag(behavior.rawValue)
         }
       }
-      Button("Open dashboard…") { state.openDashboard() }
       Button("Connect a phone…") { openPhonePairing() }
-      Button("Open health audit…") { state.openDashboard(path: "/?tab=health") }
-      Button("Open activity log…") { state.openDashboard(path: "/?tab=activity") }
-      Button("Settings…") { state.openDashboard(path: "/setup") }
-      Button("Permissions & privacy…") { PrivacyWindowController.shared.show() }
+      Button("Activity log…") { SupervisorWindowController.shared.show(channel: .activity) }
+      Button("Health & diagnostics…") { SettingsWindowController.shared.show(tab: .advanced) }
+      Button("Settings…") { SettingsWindowController.shared.show(tab: .general) }
+      Button("Permissions & privacy…") { SettingsWindowController.shared.show(tab: .privacy) }
       Button("Copy auth token") { copyAuthToken() }
 
       Divider()
@@ -321,6 +331,7 @@ struct TrayMenu: View {
         Text("⚠ \(state.findings.count) finding(s)").disabled(true).font(.caption)
       }
       Text("OpenAGI \(Self.versionString)").disabled(true).font(.caption)
+      Button("Check for Updates…") { updates.checkForUpdates() }
       Menu("Updates") {
         if updates.isEnabled {
           if let warning = updates.installLocationWarning {
@@ -355,8 +366,8 @@ struct TrayMenu: View {
         set: { state.setShowsInDock($0) }
       ))
       Toggle("Open at Login", isOn: Binding(
-        get: { LoginItem.isEnabled },
-        set: { LoginItem.setEnabled($0) }
+        get: { state.loginItemEnabled },
+        set: { state.setLoginItemEnabled($0) }
       ))
       Divider()
       Button("Quit OpenAGI") {

@@ -2,6 +2,7 @@ import ActivityKit
 import CryptoKit
 import Foundation
 import Security
+import SupervisorChannelsKit
 import UIKit
 import UserNotifications
 
@@ -52,6 +53,7 @@ final class PushRegistrar {
     private enum Keys {
         static let deviceToken = "push.deviceToken"
         static let startToken = "push.startToken"
+        static let activityToken = "push.activityToken"
         static let deviceEnvironment = "push.deviceEnvironment"
         static let startEnvironment = "push.startEnvironment"
         static let deviceTokenAt = "push.deviceTokenAt"
@@ -285,9 +287,10 @@ final class PushRegistrar {
         let stored = PushPassStore.load()
         // Don't churn passes on every foreground while broadcast is unavailable.
         if let retry = stored?.retryActivityAfter, retry > Date() { startToken = nil }
+        let activityToken = preferences.activities ? defaults.string(forKey: Keys.activityToken) : nil
         let relay = PushRelayClient(session: session)
         let signature = deviceToken.map {
-            Self.signature(deviceToken: $0, startToken: startToken, env: Self.env, relay: relay.base)
+            Self.signature(deviceToken: $0, startToken: startToken, activityToken: activityToken, env: Self.env, relay: relay.base)
         }
         var current: PushPassStore.Stored
         var minted = false
@@ -307,11 +310,11 @@ final class PushRegistrar {
             let fresh: String
             var retryActivityAfter: Date?
             do {
-                let registration = try await relay.registerForAlerts(deviceToken: deviceToken, startToken: startToken, env: Self.env)
+                let registration = try await relay.registerForAlerts(deviceToken: deviceToken, startToken: startToken, activityToken: activityToken, env: Self.env)
                 fresh = registration.pass
                 if startToken != nil && !registration.activities {
                     startToken = nil
-                    signature = Self.signature(deviceToken: deviceToken, startToken: nil, env: Self.env, relay: relay.base)
+                    signature = Self.signature(deviceToken: deviceToken, startToken: nil, activityToken: activityToken, env: Self.env, relay: relay.base)
                     retryActivityAfter = Date().addingTimeInterval(3600)
                 }
             } catch {
@@ -490,9 +493,226 @@ final class PushRegistrar {
 
     // Everything a relay registration depends on, hashed so the stored value
     // says nothing about the tokens.
-    nonisolated static func signature(deviceToken: String, startToken: String?, env: String, relay: URL) -> String {
-        let joined = [deviceToken, startToken ?? "", env, relay.absoluteString].joined(separator: "\n")
+    nonisolated static func signature(deviceToken: String, startToken: String?, activityToken: String? = nil, env: String, relay: URL) -> String {
+        var parts = [deviceToken, startToken ?? "", env, relay.absoluteString]
+        if let activityToken, !activityToken.isEmpty {
+            parts.append(activityToken)
+        }
+        let joined = parts.joined(separator: "\n")
         return SHA256.hash(data: Data(joined.utf8)).map { String(format: "%02x", $0) }.joined()
+    }
+
+    // MARK: - Local ActivityKit Sync & Per-Activity Push Token
+
+    private static let activityTokenKey = "push.activityToken"
+    private var lastLocalActivitySealHash: String?
+    private var activityTokenTasks: [String: Task<Void, Never>] = [:]
+
+    /// Starts, updates, or heals the local Supervisor Live Activity immediately
+    /// from the app's live `FleetState`, and observes its per-activity push token
+    /// for standard port-443 APNs updates.
+    func syncLocalLiveActivity(from state: FleetState) async {
+        guard Credentials.load()?.isEmbedded != true else { return }
+        guard Self.preferences(defaults: defaults).activities else {
+            await Self.endActivities(ids: nil)
+            lastLocalActivitySealHash = nil
+            return
+        }
+        let plaintext = SupervisorActivityPlaintext.from(fleetState: state)
+        let total = plaintext.counts.you + plaintext.counts.blocked + plaintext.counts.working + plaintext.counts.waiting
+        if total == 0 {
+            await Self.endActivities(ids: nil)
+            defaults.removeObject(forKey: Self.activityTokenKey)
+            lastLocalActivitySealHash = nil
+            return
+        }
+        guard let key = try? PushKeyStore.loadOrCreate(),
+              let encoded = try? JSONEncoder().encode(plaintext),
+              let sealed = try? PushEnvelope.seal(encoded, key: key, kind: .activity) else {
+            return
+        }
+        let fingerprint = "\(plaintext.displayHeadline)|\(plaintext.countsLine)|\(plaintext.rows.map { "\($0.key):\($0.detailLine ?? "")" }.joined(separator: ","))|\(plaintext.observedAt ?? "")"
+        let contentState = SupervisorActivityAttributes.ContentState(sealed: sealed)
+        let content = ActivityContent(state: contentState, staleDate: Date().addingTimeInterval(30 * 60))
+
+        let existing = Activity<SupervisorActivityAttributes>.activities
+            .filter { $0.activityState == .active || $0.activityState == .stale }
+        if let newest = existing.last {
+            let newestID = newest.id
+            if fingerprint != lastLocalActivitySealHash || newest.activityState == .stale {
+                await Self.updateActivity(id: newestID, content: content)
+                lastLocalActivitySealHash = fingerprint
+            }
+            observeActivityPushToken(id: newestID)
+            return
+        }
+        guard ActivityAuthorizationInfo().areActivitiesEnabled else { return }
+        do {
+            let started = try Activity<SupervisorActivityAttributes>.request(
+                attributes: SupervisorActivityAttributes(slot: "fleet"),
+                content: content,
+                pushType: .token
+            )
+            lastLocalActivitySealHash = fingerprint
+            observeActivityPushToken(id: started.id)
+        } catch {
+            // ActivityKit may refuse in background or when Live Activities are restricted.
+        }
+    }
+
+    nonisolated private static func updateActivity(
+        id: String,
+        content: ActivityContent<SupervisorActivityAttributes.ContentState>
+    ) async {
+        guard let activity = Activity<SupervisorActivityAttributes>.activities.first(where: { $0.id == id }) else {
+            return
+        }
+        await activity.update(content)
+    }
+
+    private func observeActivityPushToken(id: String) {
+        guard activityTokenTasks[id] == nil else { return }
+        activityTokenTasks[id] = Task { [weak self] in
+            guard let activity = Activity<SupervisorActivityAttributes>.activities.first(where: { $0.id == id }) else {
+                self?.clearActivityTokenTask(id: id)
+                return
+            }
+            for await tokenData in activity.pushTokenUpdates {
+                let hex = tokenData.hexString
+                self?.didReceive(activityTokenHex: hex)
+            }
+            self?.clearActivityTokenTask(id: id)
+        }
+    }
+
+    private func didReceive(activityTokenHex: String) {
+        guard !activityTokenHex.isEmpty else { return }
+        let prev = defaults.string(forKey: Keys.activityToken)
+        guard prev != activityTokenHex else { return }
+        defaults.set(activityTokenHex, forKey: Keys.activityToken)
+        Task { await sync() }
+    }
+
+    private func clearActivityTokenTask(id: String) {
+        activityTokenTasks.removeValue(forKey: id)
+    }
+}
+
+extension SupervisorActivityPlaintext {
+    /// Builds the same rich Live Activity plaintext on-device as `src/mobile-push.js`
+    /// so opening or foregrounding the app immediately heals and updates the Live Activity.
+    public static func from(fleetState state: FleetState, now: Date = Date()) -> SupervisorActivityPlaintext {
+        let threads = state.snapshot?.threads ?? []
+        var questionByThread: [String: FleetQuestion] = [:]
+        for q in state.questions where q.needsYou {
+            let keys = (q.threadKeys?.isEmpty == false) ? (q.threadKeys ?? []) : (q.threadKey.map { [$0] } ?? [])
+            for tk in keys where questionByThread[tk] == nil {
+                questionByThread[tk] = q
+            }
+        }
+        var counts = Counts()
+        var rows: [Row] = []
+        var seen = Set<String>()
+        for thread in threads {
+            guard seen.insert(thread.key).inserted else { continue }
+            let rawState = (thread.state ?? thread.agentStatus ?? "").lowercased()
+            let group: String
+            if questionByThread[thread.key] != nil || rawState == "needs-input" || rawState == "waiting-user" {
+                group = "you"
+            } else if rawState == "blocked" || rawState == "error" || rawState == "failed" || !thread.blockers.isEmpty {
+                group = "blocked"
+            } else if rawState == "running" || rawState == "working" || rawState == "busy" {
+                group = "working"
+            } else if rawState.hasPrefix("waiting") || rawState == "review" {
+                group = "waiting"
+            } else {
+                continue
+            }
+            switch group {
+            case "you": counts.you += 1
+            case "blocked": counts.blocked += 1
+            case "working": counts.working += 1
+            default:
+                counts.waiting += 1
+                if rawState == "waiting-ci" || thread.pr?.ci?.state?.lowercased() == "pending" {
+                    counts.ci += 1
+                }
+            }
+            let title = (thread.title?.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap { $0.isEmpty ? nil : $0 } ?? thread.key
+            let rawProject = (thread.project ?? thread.repo ?? thread.workspace ?? "").trimmingCharacters(in: CharacterSet(charactersIn: "# "))
+            let project = rawProject.isEmpty ? nil : String((rawProject.split(separator: "/").last.map(String.init) ?? rawProject).prefix(32))
+            let q = questionByThread[thread.key]
+            let step: String?
+            if group == "you" {
+                step = (q?.decisionHeadline ?? q?.title).map { String($0.prefix(70)) }
+            } else if group == "working" {
+                let candidate = thread.lastTool.map { "Tool: \($0)" } ?? thread.pr?.title ?? thread.branch ?? thread.reason
+                step = candidate.map { String($0.prefix(70)) } ?? "Working"
+            } else if group == "blocked" {
+                step = (thread.reason ?? thread.blockers.first).map { String($0.prefix(70)) }
+            } else if let prRef = thread.pr?.ref, !prRef.isEmpty {
+                let failing = thread.pr?.ci?.failing.count ?? 0
+                let pending = thread.pr?.ci?.pending.count ?? 0
+                if failing > 0 {
+                    step = "\(prRef) · \(failing) failing"
+                } else if pending > 0 {
+                    step = "\(prRef) · \(pending) pending"
+                } else if let ciState = thread.pr?.ci?.state?.lowercased(), !ciState.isEmpty {
+                    step = "\(prRef) · CI \(ciState)"
+                } else {
+                    step = "Waiting on \(prRef)"
+                }
+            } else {
+                step = thread.reason.map { String($0.prefix(70)) }
+            }
+            let sinceDate = thread.runningSince ?? thread.lastActivityAt
+            rows.append(Row(
+                key: thread.key,
+                title: String(title.prefix(60)),
+                group: group,
+                waitingOn: step,
+                since: sinceDate.map { CachedISO8601Parser.format($0) },
+                project: project,
+                step: step,
+                harness: thread.kind,
+                questionId: group == "you" ? q?.id : nil,
+                progressDone: nil,
+                progressTotal: nil
+            ))
+        }
+        let order: [String: Int] = ["you": 0, "blocked": 1, "working": 2, "waiting": 3]
+        rows.sort { a, b in
+            let oa = order[a.group] ?? 9
+            let ob = order[b.group] ?? 9
+            if oa != ob { return oa < ob }
+            return (a.sinceDate ?? .distantPast) > (b.sinceDate ?? .distantPast)
+        }
+        let topRows = Array(rows.prefix(3))
+        let lead = topRows.first
+        let leadProject = lead?.project.map { " · \($0)" } ?? ""
+        let headline: String
+        if counts.you > 0 {
+            headline = "\(counts.you) need\(counts.you == 1 ? "s" : "") you\(leadProject)"
+        } else if counts.blocked > 0 {
+            headline = "\(counts.blocked) blocked\(leadProject)"
+        } else if counts.working > 0 {
+            headline = "\(counts.working) working\(leadProject)"
+        } else if counts.waiting > 0 {
+            headline = "\(counts.waiting) waiting\(leadProject)"
+        } else {
+            headline = "Agent sessions"
+        }
+        let observed = state.snapshot?.at ?? state.lastTickAt
+        return SupervisorActivityPlaintext(
+            at: CachedISO8601Parser.format(now),
+            counts: counts,
+            rows: topRows,
+            observedAt: observed.map { CachedISO8601Parser.format($0) },
+            partial: state.lastErrorText != nil,
+            headline: String(headline.prefix(56)),
+            topQuestionId: lead?.questionId,
+            topThreadKey: lead?.key
+        )
     }
 }
 

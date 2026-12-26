@@ -62,10 +62,14 @@ jobs:
         env:
           PUBLISH_REQUESTED: ${{ inputs.publish || inputs.store || false }}
         run: |
-          $version = (Get-Content package.json -Raw | ConvertFrom-Json).version
-          if ($version -cnotmatch '^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$') { throw 'Expected a three-part version in package.json' }
+          if ($env:GITHUB_REF_TYPE -eq 'tag' -and $env:GITHUB_REF_NAME -cmatch '^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$') {
+            $version = $env:GITHUB_REF_NAME.Substring(1)
+          } else {
+            $version = (Get-Content package.json -Raw | ConvertFrom-Json).version
+          }
+          if ($version -cnotmatch '^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$') { throw 'Expected a three-part semver version' }
           if ($env:GITHUB_REF_TYPE -eq 'tag' -or $env:PUBLISH_REQUESTED -eq 'true') {
-            if ($env:GITHUB_REF -cne "refs/tags/v$version") { throw 'Select the release tag matching package.json' }
+            if ($env:GITHUB_REF -cne "refs/tags/v$version") { throw 'Select a release tag matching vX.Y.Z' }
             git merge-base --is-ancestor HEAD refs/remotes/origin/main
             if ($LASTEXITCODE -ne 0) { throw 'The release commit must already be on main' }
           }

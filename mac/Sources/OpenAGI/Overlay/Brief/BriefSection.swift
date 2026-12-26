@@ -195,7 +195,7 @@ struct BriefSection: View {
 
       if brief.olderCount > 0 {
         Button {
-          app.openDashboard(path: "/?tab=review")
+          SupervisorWindowController.shared.show(channel: .needsYou)
         } label: {
           HStack(spacing: 4) {
             Text(brief.olderDisclosureLabel)
@@ -288,7 +288,7 @@ struct BriefSection: View {
   @ViewBuilder private func itemMenu(_ item: BriefItem) -> some View {
     Button("Chat about this") { overlay.chatAbout(item) }
     Button("Add related task…") { overlay.addRelatedTask(to: item) }
-    Button("Open in dashboard") { app.openDashboard(path: item.deepLink) }
+    Button("Open in Workspace") { app.openWorkspacePath(item.deepLink) }
     if !item.menuActions.isEmpty {
       Divider()
       Menu("Move to") {
@@ -395,7 +395,7 @@ struct BriefSection: View {
         // had ever used it, so until now there was NO route from a brief row to
         // the full artifact — the dashboard's Today tab renders every pending
         // draft in a resizable textarea. It does now.
-        Button("Open in dashboard") { app.openDashboard(path: item.deepLink) }
+        Button("Open in Workspace") { app.openWorkspacePath(item.deepLink) }
           .buttonStyle(.borderless).font(.system(size: 10)).foregroundStyle(.blue)
         Spacer()
         Text("scroll to read · select to copy").font(.system(size: 9)).foregroundStyle(.tertiary)

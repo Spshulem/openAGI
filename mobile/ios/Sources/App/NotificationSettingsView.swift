@@ -30,6 +30,7 @@ struct NotificationSettingsView: View {
                 statusRow
                 LabeledContent("APNs environment", value: localStatus.environment)
                 LabeledContent("Device token", value: localStatus.hasDeviceToken ? "Received" : "Not received")
+                LabeledContent("Push key mirror", value: PushKeyStore.hasSharedMirror() ? "Ready" : "Missing")
                 if let tokenReceivedAt = localStatus.tokenReceivedAt {
                     LabeledContent("Token updated", value: tokenReceivedAt.formatted(date: .abbreviated, time: .shortened))
                 }

@@ -559,13 +559,7 @@ enum LoadBalancerFormatting {
   }
 
   static func parseISO8601(_ raw: String) -> Date? {
-    if let parsed = FleetWatching.parseDate(raw) { return parsed }
-    let fractional = ISO8601DateFormatter()
-    fractional.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-    if let d = fractional.date(from: raw) { return d }
-    let plain = ISO8601DateFormatter()
-    plain.formatOptions = [.withInternetDateTime]
-    return plain.date(from: raw)
+    CachedISO8601Parser.parse(raw)
   }
 
   static func formatTokens(_ count: Int64) -> String {

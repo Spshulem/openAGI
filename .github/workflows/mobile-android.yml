@@ -2,9 +2,15 @@ name: Android mobile
 
 on:
   pull_request:
-    # Opt-in only: add the `run-android-ci` label to a PR (or trigger manually
-    # via workflow_dispatch) when cutting or testing an Android release.
-    types: [labeled, synchronize, reopened]
+    paths:
+      - 'mobile/android/**'
+      - '.github/workflows/mobile-android.yml'
+    types: [opened, labeled, synchronize, reopened]
+  push:
+    branches: [main]
+    paths:
+      - 'mobile/android/**'
+      - '.github/workflows/mobile-android.yml'
   workflow_dispatch:
 
 concurrency:
@@ -18,10 +24,8 @@ jobs:
   android:
     if: >-
       github.event_name == 'workflow_dispatch' ||
-      (github.event_name == 'pull_request' && (
-        (github.event.action == 'labeled' && github.event.label.name == 'run-android-ci') ||
-        (github.event.action != 'labeled' && contains(github.event.pull_request.labels.*.name, 'run-android-ci'))
-      ))
+      github.event_name == 'push' ||
+      github.event_name == 'pull_request'
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:

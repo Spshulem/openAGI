@@ -631,6 +631,7 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
     nodeDispatch: (nodeId, capability, operation, payload, opts) => nodeControlBroker.dispatch(nodeId, capability, operation, payload, opts),
     nodeRegistry,
     supervisorStore: () => runtime.agentHost?.store ?? channels?.agentHost?.store ?? null,
+    supervisorSessionIndex: () => runtime.sessionIndex ?? null,
     fleetSupervisor: () => runtime.fleetSupervisor ?? null,
     localHostNodeId: () => localIdentity.nodeId,
     importerOptions: () => options.codingImporterOptions ?? {},
@@ -674,7 +675,7 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
       return matchNodeSelector(candidates, typeof rawSelector === "string" ? rawSelector.slice(0, 200) : null);
     },
     async refresh() {
-      localCapabilityCache = await localNodeCapabilities().catch(() => []);
+      localCapabilityCache = await localNodeCapabilities({ force: true }).catch(() => []);
       return this.list();
     },
     readHistory(nodeId, payload) {
@@ -1600,12 +1601,26 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
     }
     return providers;
   };
-  const localNodeCapabilities = async () => {
-    const capabilities = await Promise.all([...activeNodeCapabilityProviders().values()].map(async (provider) => {
-      try { return (await provider.health()).capability; } catch { return null; }
-    }));
-    localCapabilityCache = sanitizeNodeCapabilities(capabilities.filter(Boolean));
-    return localCapabilityCache;
+  let localCapabilityCacheAt = 0;
+  let localCapabilityInFlight = null;
+  const LOCAL_CAPABILITIES_TTL_MS = 30_000;
+  const localNodeCapabilities = async ({ force = false } = {}) => {
+    const now = Date.now();
+    if (!force && localCapabilityCache.length > 0 && now - localCapabilityCacheAt < LOCAL_CAPABILITIES_TTL_MS) {
+      return localCapabilityCache;
+    }
+    if (!localCapabilityInFlight) {
+      localCapabilityInFlight = Promise.all([...activeNodeCapabilityProviders().values()].map(async (provider) => {
+        try { return (await provider.health()).capability; } catch { return null; }
+      })).then((capabilities) => {
+        localCapabilityCache = sanitizeNodeCapabilities(capabilities.filter(Boolean));
+        localCapabilityCacheAt = Date.now();
+        return localCapabilityCache;
+      }).finally(() => {
+        localCapabilityInFlight = null;
+      });
+    }
+    return localCapabilityCache.length > 0 && !force ? localCapabilityCache : await localCapabilityInFlight;
   };
   const ensureImessageBridge = () => {
     if (closing || mobileProfile) return imessageBridgeRuntime;
@@ -4337,7 +4352,16 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
       if (["/mobile/mirror", "/mobile/offline-import", "/mirror/import", "/mirror/offline", "/mirror/offline/sent"].includes(pathname)) {
         const mirror = await import("./mirror.js");
         try {
-          if (method === "GET" && pathname === "/mobile/mirror") return sendJson(res, 200, mirror.buildMirrorSnapshot(runtime, { dataDir }));
+          if (method === "GET" && pathname === "/mobile/mirror") {
+            const snapshot = mirror.buildMirrorSnapshot(runtime, { dataDir });
+            const etag = `W/"mirror-${snapshot?.generatedAt ?? snapshot?.at ?? ""}-${(snapshot?.memories?.length ?? 0)}-${(snapshot?.tasks?.length ?? 0)}"`;
+            if (req.headers["if-none-match"] === etag) {
+              res.writeHead(304, { ETag: etag });
+              return res.end();
+            }
+            res.setHeader("ETag", etag);
+            return sendJson(res, 200, snapshot);
+          }
           if (method === "POST" && pathname === "/mobile/offline-import") {
             const body = await readJsonLimited(req, MIRROR_BODY_LIMIT);
             const fromNodeId = mobileNodeRoute && nodeScopedAuth ? requestNodeId : "owner";
@@ -5377,37 +5401,53 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
         if (closed) return;
         (runtime.events ?? events).on("coding-event", onCodingEvent);
 
-        // Poll bridge for remote/non-coding threads whose live events don't fire locally.
-        if (matchChatIds.size === 0 || typeof supervisor.threadConversation === "function") {
-          pollTimer = setInterval(async () => {
-            if (closed || pollInFlight) return;
-            if (matchChatIds.size > 0 && !supervisor.isRemote) return;
-            pollInFlight = true;
-            try {
-              const detail = typeof supervisor.threadDetail === "function"
-                ? await supervisor.threadDetail(threadKey, { limit })
-                : null;
-              const conv = detail?.conversation?.messages
-                ? detail.conversation
-                : (typeof supervisor.threadConversation === "function"
-                    ? await supervisor.threadConversation(threadKey, { limit, timeoutMs: 6_000 })
-                    : null);
-              const nextStatus = detail?.status ?? detail?.state ?? null;
-              if (nextStatus && nextStatus !== lastStatus) {
-                lastStatus = nextStatus;
-                writeEvent("state", { threadKey, status: nextStatus, activeTurn: detail?.activeTurn ?? null, ts: new Date().toISOString() });
-              }
-              for (const m of Array.isArray(conv?.messages) ? conv.messages : []) {
-                if (recordSeen(m)) {
-                  writeEvent("message", { threadKey, message: m });
-                }
-              }
-            } catch {
-              // Transient poll failure: keep stream open and retry next tick.
-            } finally {
-              pollInFlight = false;
+        // Event-driven updates + low-frequency fallback poll for remote/non-coding
+        // threads instead of hitting getState()/Paseo WS every 2.5s unconditionally.
+        let lastLiveRefreshAt = Date.now();
+        const runThreadPoll = async () => {
+          if (closed || pollInFlight) return;
+          if (matchChatIds.size > 0 && !supervisor.isRemote) return;
+          pollInFlight = true;
+          try {
+            const detail = typeof supervisor.threadDetail === "function"
+              ? await supervisor.threadDetail(threadKey, { limit })
+              : null;
+            const conv = detail?.conversation?.messages
+              ? detail.conversation
+              : (typeof supervisor.threadConversation === "function"
+                  ? await supervisor.threadConversation(threadKey, { limit, timeoutMs: 6_000 })
+                  : null);
+            lastLiveRefreshAt = Date.now();
+            const nextStatus = detail?.status ?? detail?.state ?? null;
+            if (nextStatus && nextStatus !== lastStatus) {
+              lastStatus = nextStatus;
+              writeEvent("state", { threadKey, status: nextStatus, activeTurn: detail?.activeTurn ?? null, ts: new Date().toISOString() });
             }
-          }, 2500);
+            for (const m of Array.isArray(conv?.messages) ? conv.messages : []) {
+              if (recordSeen(m)) {
+                writeEvent("message", { threadKey, message: m });
+              }
+            }
+          } catch {
+            // Transient poll failure: keep stream open and retry next tick.
+          } finally {
+            pollInFlight = false;
+          }
+        };
+        const onFleetLiveEvent = () => {
+          if (closed || (matchChatIds.size > 0 && !supervisor.isRemote)) return;
+          if (Date.now() - lastLiveRefreshAt < 2_500) return;
+          void runThreadPoll();
+        };
+        (runtime.events ?? events).on("fleet", onFleetLiveEvent);
+        req.once("close", () => {
+          try { (runtime.events ?? events).off?.("fleet", onFleetLiveEvent); } catch { /* ignore */ }
+        });
+        if (matchChatIds.size === 0 || typeof supervisor.threadConversation === "function") {
+          pollTimer = setInterval(() => {
+            if (closed || Date.now() - lastLiveRefreshAt < 14_000) return;
+            void runThreadPoll();
+          }, 15_000);
           pollTimer.unref?.();
         }
 
@@ -6774,7 +6814,7 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
                       version: heartbeatBuild.version ?? PACKAGE_VERSION,
                       build: heartbeatBuild.build,
                       buildSource: heartbeatBuild.buildSource,
-                      capabilities: await localNodeCapabilities().catch(() => [])
+                      capabilities: await localNodeCapabilities({ force: true }).catch(() => [])
                     }),
                     redirect: "manual",
                     signal: ctrl.signal
@@ -7301,9 +7341,22 @@ function checkDraftBodyRevision(res, draft, body) {
 }
 
 function sendJson(res, status, value) {
-  const body = JSON.stringify(value, null, 2);
-  res.writeHead(status, { "content-type": "application/json; charset=utf-8", "content-length": Buffer.byteLength(body) });
-  res.end(body);
+  const raw = JSON.stringify(value, null, 2);
+  const req = res.req;
+  const acceptEncoding = String(req?.headers?.["accept-encoding"] ?? "");
+  if (raw.length > 16_384 && /\bgzip\b/i.test(acceptEncoding)) {
+    const compressed = zlib.gzipSync(Buffer.from(raw, "utf8"));
+    res.writeHead(status, {
+      "content-type": "application/json; charset=utf-8",
+      "content-encoding": "gzip",
+      "vary": "Accept-Encoding",
+      "content-length": compressed.byteLength
+    });
+    res.end(compressed);
+    return;
+  }
+  res.writeHead(status, { "content-type": "application/json; charset=utf-8", "content-length": Buffer.byteLength(raw) });
+  res.end(raw);
 }
 
 function isG2NodeCorsRoute(pathname) {

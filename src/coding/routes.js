@@ -50,7 +50,7 @@ function buildHighlightedSnippet(rawText, terms, maxLen = 200) {
   return `${prefix}${safe.slice(start, end)}${suffix}`;
 }
 
-function searchSupervisorAndFleet({ query, supervisorStore, fleetSupervisor, limit = 25 }) {
+async function searchSupervisorAndFleet({ query, supervisorStore, supervisorSessionIndex = null, fleetSupervisor, limit = 25 }) {
   const q = String(query ?? "").trim();
   if (!q) return [];
   const terms = q.toLowerCase().split(/\s+/).filter(Boolean);
@@ -62,31 +62,67 @@ function searchSupervisorAndFleet({ query, supervisorStore, fleetSupervisor, lim
   if (supStore && typeof supStore.listSessions === "function" && typeof supStore.getSession === "function") {
     try {
       const sessions = supStore.listSessions({ prefix: "devices:supervisor:" });
-      for (const summary of sessions) {
-        const session = supStore.getSession(summary.id);
-        if (!session || !Array.isArray(session.messages)) continue;
-        const convId = summary.id.replace(/^devices:supervisor:/, "") || "main";
-        const title = (typeof session.metadata?.title === "string" && session.metadata.title.trim())
-          ? session.metadata.title.trim()
-          : (convId === "main" ? "Supervisor" : `Supervisor · ${convId.slice(0, 8)}`);
-        for (const msg of session.messages) {
-          if (!msg || !["user", "assistant"].includes(msg.role) || typeof msg.content !== "string") continue;
-          const lower = msg.content.toLowerCase();
-          if (!terms.every((t) => lower.includes(t))) continue;
-          const at = msg.createdAt ?? session.updatedAt ?? null;
-          hits.push({
-            sourceKind: "supervisor",
-            chatId: null,
-            threadKey: summary.id,
-            conversationId: convId,
-            messageId: msg.id ?? null,
-            title,
-            project: "Supervisor",
-            snippet: buildHighlightedSnippet(msg.content, terms),
-            role: msg.role,
-            at,
-            ts: at
-          });
+      const supIdx = typeof supervisorSessionIndex?.search === "function" ? supervisorSessionIndex : null;
+      let usedIndex = false;
+      if (supIdx) {
+        try {
+          const idxHits = (await supIdx.search(q, { limit, sessionPrefix: "devices:supervisor:" })) ?? [];
+          if (idxHits.length > 0) {
+            usedIndex = true;
+            const summaryById = new Map(sessions.map((s) => [s.id, s]));
+            for (const h of idxHits) {
+              const sid = String(h.sessionId ?? h.session_id ?? "");
+              if (!sid.startsWith("devices:supervisor:")) continue;
+              const convId = sid.replace(/^devices:supervisor:/, "") || "main";
+              const summary = summaryById.get(sid);
+              const title = (typeof summary?.metadata?.title === "string" && summary.metadata.title.trim())
+                ? summary.metadata.title.trim()
+                : (convId === "main" ? "Supervisor" : `Supervisor · ${convId.slice(0, 8)}`);
+              const at = h.ts ?? h.createdAt ?? summary?.updatedAt ?? null;
+              hits.push({
+                sourceKind: "supervisor",
+                chatId: null,
+                threadKey: sid,
+                conversationId: convId,
+                messageId: h.messageId ?? null,
+                title,
+                project: "Supervisor",
+                snippet: String(h.snippet ?? ""),
+                role: h.role ?? "assistant",
+                at,
+                ts: at
+              });
+            }
+          }
+        } catch { /* fall through to store scan if index query unavailable */ }
+      }
+      if (!usedIndex) {
+        for (const summary of sessions) {
+          const session = supStore.getSession(summary.id);
+          if (!session || !Array.isArray(session.messages)) continue;
+          const convId = summary.id.replace(/^devices:supervisor:/, "") || "main";
+          const title = (typeof session.metadata?.title === "string" && session.metadata.title.trim())
+            ? session.metadata.title.trim()
+            : (convId === "main" ? "Supervisor" : `Supervisor · ${convId.slice(0, 8)}`);
+          for (const msg of session.messages) {
+            if (!msg || !["user", "assistant"].includes(msg.role) || typeof msg.content !== "string") continue;
+            const lower = msg.content.toLowerCase();
+            if (!terms.every((t) => lower.includes(t))) continue;
+            const at = msg.createdAt ?? session.updatedAt ?? null;
+            hits.push({
+              sourceKind: "supervisor",
+              chatId: null,
+              threadKey: summary.id,
+              conversationId: convId,
+              messageId: msg.id ?? null,
+              title,
+              project: "Supervisor",
+              snippet: buildHighlightedSnippet(msg.content, terms),
+              role: msg.role,
+              at,
+              ts: at
+            });
+          }
         }
       }
     } catch { /* non-fatal */ }
@@ -152,6 +188,7 @@ export function createCodingRoute({
   nodeDispatch = null,
   nodeRegistry = null,
   supervisorStore = null,
+  supervisorSessionIndex = null,
   fleetSupervisor = null,
   localHostNodeId = () => "local",
   importerOptions = () => ({}),
@@ -691,9 +728,12 @@ export function createCodingRoute({
 
         let supervisorHits = [];
         if (includeSupervisor && !projectId && !hostNodeId) {
-          const rawSup = searchSupervisorAndFleet({
+          const rawSup = await searchSupervisorAndFleet({
             query,
             supervisorStore,
+            supervisorSessionIndex: typeof supervisorSessionIndex === "function"
+              ? supervisorSessionIndex()
+              : (supervisorSessionIndex ?? null),
             fleetSupervisor,
             limit
           });

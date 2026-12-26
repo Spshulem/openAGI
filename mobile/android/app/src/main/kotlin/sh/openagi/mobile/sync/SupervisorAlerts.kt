@@ -77,10 +77,25 @@ object SupervisorAlerts {
     fun acceptsReply(q: FleetQuestion): Boolean =
         q.canReply || (q.kind == "suggestion" && ANSWER_QUESTION in q.options)
 
-    fun title(q: FleetQuestion): String =
-        cap(q.title?.trim().orEmpty().ifEmpty { FALLBACK_TITLE }, TITLE_MAX)
+    fun title(q: FleetQuestion): String {
+        val raw = q.title?.trim().orEmpty()
+        if (raw.isNotEmpty()) return cap(raw, TITLE_MAX)
+        return when {
+            q.id.startsWith("outcome:") -> "Finished and verified"
+            q.id.startsWith("message:") -> "New message"
+            else -> FALLBACK_TITLE
+        }
+    }
 
-    fun text(q: FleetQuestion): String = cap(q.body?.trim().orEmpty(), TEXT_MAX)
+    fun text(q: FleetQuestion): String {
+        val raw = q.body?.trim().orEmpty()
+        if (raw.isNotEmpty()) return cap(raw, TEXT_MAX)
+        return when {
+            q.id.startsWith("outcome:") -> "Open OpenAGI to review what finished."
+            q.id.startsWith("message:") -> "Open OpenAGI to read the reply."
+            else -> ""
+        }
+    }
 
     // The daemon already clamps titles and bodies, but to its own limits; a
     // notification needs shorter ones. The ellipsis counts toward the cap, and

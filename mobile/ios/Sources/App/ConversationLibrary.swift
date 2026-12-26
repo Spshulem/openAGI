@@ -102,7 +102,11 @@ final class ConversationLibrary {
 
     func refreshOpenChats() async {
         let open = Array(chats.values)
-        for chat in open { await chat.refresh() }
+        await withTaskGroup(of: Void.self) { group in
+            for chat in open {
+                group.addTask { await chat.refresh() }
+            }
+        }
         await refresh()
     }
 

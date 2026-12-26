@@ -203,15 +203,24 @@ test("PendingActionStore.watch hears each new card once, never an owner record, 
   assert.equal(heard.length, 1);
 });
 
-test("lock-screen privacy is the default: no card text, options, thread or approval summary leave main", () => {
-  const question = { id: "fq9", title: "Merge PR #42 in acme/payroll?", body: "Salary table migration is ready.", options: ["Merge", "Skip"], threadKey: "codex:secret", canReply: true };
-  const alert = buildAlert(question);
-  assert.deepEqual(alert, { questionId: "fq9", title: "Supervisor needs you", body: "Open OpenAGI to review it.", options: [], threadKey: null, canReply: false, private: true });
-  assert.doesNotMatch(JSON.stringify(alert), /payroll|Salary|Merge|secret/);
+test("rich previews are the default; explicit private keeps card text, options, thread and approval summary off main", () => {
+  const question = { id: "fq9", title: "Merge PR #42 in acme/payroll?", body: "Salary table migration is ready.", options: ["Merge", "Skip"], threadKey: "codex:secret", canReply: true, project: "payroll", prRef: "PR #42", decisionFact: "Migration checks passed." };
+  const richAlert = buildAlert(question);
+  assert.equal(richAlert.questionId, "fq9");
+  assert.match(richAlert.title, /payroll.*PR #42/);
+  assert.equal(richAlert.body, "Migration checks passed.");
+  assert.deepEqual(richAlert.options, ["Merge", "Skip"]);
+  assert.equal(richAlert.threadKey, "codex:secret");
+  assert.equal(richAlert.canReply, true);
+  const privateAlert = buildAlert(question, { previews: "private" });
+  assert.deepEqual(privateAlert, { questionId: "fq9", title: "Supervisor needs you", body: "Open OpenAGI to review it.", options: [], threadKey: null, canReply: false, private: true });
+  assert.doesNotMatch(JSON.stringify(privateAlert), /payroll|Salary|Merge|secret/);
   const approval = buildApproval({ id: "act_9", toolName: "send_email", summary: "Email Dana the offer letter", confirmCode: "17" });
-  assert.doesNotMatch(approval.summary, /Dana|offer/);
+  assert.match(approval.summary, /Email Dana/);
+  const privateApproval = buildApproval({ id: "act_9", toolName: "send_email", summary: "Email Dana the offer letter", confirmCode: "17" }, { previews: "private" });
+  assert.doesNotMatch(privateApproval.summary, /Dana|offer/);
   assert.equal(approval.actionId, "act_9");
-  assert.equal(validatePushRegistration({ pass: "p1.x", key: KEY, env: "sandbox" }).value.previews, "private");
-  assert.equal(validatePushRegistration({ pass: "p1.x", key: KEY, env: "sandbox", previews: "full" }).value.previews, "full");
+  assert.equal(validatePushRegistration({ pass: "p1.x", key: KEY, env: "sandbox" }).value.previews, "full");
+  assert.equal(validatePushRegistration({ pass: "p1.x", key: KEY, env: "sandbox", previews: "private" }).value.previews, "private");
   assert.equal(validatePushRegistration({ pass: "p1.x", key: KEY, env: "sandbox", previews: "loud" }).ok, false);
 });

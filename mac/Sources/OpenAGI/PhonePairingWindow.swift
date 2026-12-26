@@ -1,4 +1,5 @@
 import AppKit
+import SupervisorChannelsKit
 import SwiftUI
 import WebKit
 
@@ -92,12 +93,8 @@ struct PhonePairingCode {
   static func decode(_ data: Data, connection: PhonePairingConnection, now: Date = Date()) throws -> Self {
     struct Response: Decodable { let code: String; let publicUrl: String?; let expiresAt: String }
     let response = try JSONDecoder().decode(Response.self, from: data)
-    let formatter = ISO8601DateFormatter()
-    formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-    let fractional = formatter.date(from: response.expiresAt)
-    formatter.formatOptions = [.withInternetDateTime]
     guard response.code.range(of: #"^\d{6}$"#, options: .regularExpression) != nil,
-          let expiry = fractional ?? formatter.date(from: response.expiresAt), expiry > now else {
+          let expiry = CachedISO8601Parser.parse(response.expiresAt), expiry > now else {
       throw PhonePairingError.invalidCode
     }
     func reachable(_ url: URL) -> Bool { !["localhost", "127.0.0.1", "::1", "[::1]"].contains(url.host ?? "") }

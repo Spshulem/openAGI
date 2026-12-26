@@ -103,7 +103,7 @@ test("a paired phone can read delivery status without receiving secrets", async 
     approvals: false,
     outcomes: false,
     activities: true,
-    previews: "private",
+    previews: "full",
     renew: false,
     noLiveActivity: false,
     activityRunning: false
@@ -224,7 +224,7 @@ test("a stored reply reaches only the opted-in phone and exposes its relay recei
   const other = await pair();
   for (const device of [phone, other]) {
     const registered = await device.call("/mobile/push", { method: "POST",
-      body: { ...REGISTRATION, activities: false, messages: device === phone } });
+      body: { ...REGISTRATION, activities: false, messages: device === phone, previews: "private" } });
     assert.equal(registered.status, 200);
   }
   runtime.agentHost.store.appendMessage("devices:supervisor:main", { role: "assistant", content: "private reply" });

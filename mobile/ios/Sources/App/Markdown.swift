@@ -81,10 +81,29 @@ public enum MarkdownBlock: Equatable, Sendable {
 }
 
 public enum MarkdownParser {
+    private final class CachedBlocks: NSObject {
+        let blocks: [MarkdownBlock]
+        init(_ blocks: [MarkdownBlock]) { self.blocks = blocks }
+    }
+
+    nonisolated(unsafe) private static let parseCache: NSCache<NSString, CachedBlocks> = {
+        let cache = NSCache<NSString, CachedBlocks>()
+        cache.countLimit = 512
+        return cache
+    }()
+
+    private static let inlineImageRegex = try? NSRegularExpression(
+        pattern: #"!\[([^\]]*)\]\(([^)\s]+)(?:\s+"[^"]*")?\)"#
+    )
+
     // Line-based block splitter covering paragraphs, headings, lists (including
     // nested indented bullets), blockquotes, thematic breaks, GFM pipe tables,
     // and fenced code blocks.
     public static func parse(_ text: String) -> [MarkdownBlock] {
+        let cacheKey = text as NSString
+        if let cached = parseCache.object(forKey: cacheKey) {
+            return cached.blocks
+        }
         var blocks: [MarkdownBlock] = []
         let lines = SupervisorLink.verificationMarkdown(text).components(separatedBy: "\n")
         var paragraphLines: [String] = []
@@ -281,6 +300,7 @@ public enum MarkdownParser {
         flushParagraph()
         flushList()
         flushImages()
+        parseCache.setObject(CachedBlocks(blocks), forKey: cacheKey)
         return blocks
     }
 
@@ -399,7 +419,7 @@ public enum MarkdownParser {
 
     private static func extractInlineImages(from text: String) -> (cleanedText: String, images: [InlineVisualItem]) {
         guard text.contains("!["), text.contains("]("),
-              let regex = try? NSRegularExpression(pattern: #"!\[([^\]]*)\]\(([^)\s]+)(?:\s+"[^"]*")?\)"#) else {
+              let regex = inlineImageRegex else {
             return (text, [])
         }
         let ns = text as NSString

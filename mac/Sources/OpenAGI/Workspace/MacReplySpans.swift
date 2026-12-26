@@ -13,7 +13,27 @@ struct WorkspaceReplyBlock: Equatable, Sendable, Identifiable {
 }
 
 enum WorkspaceMarkdownReplyBlocks {
+  private static let orderedListRegex = try? NSRegularExpression(pattern: #"^(\d+)[.)]\s+(.+)$"#)
+  private final class BlocksBox: NSObject {
+    let blocks: [WorkspaceReplyBlock]
+    init(_ blocks: [WorkspaceReplyBlock]) { self.blocks = blocks }
+  }
+  private static let cache: NSCache<NSString, BlocksBox> = {
+    let c = NSCache<NSString, BlocksBox>()
+    c.countLimit = 512
+    return c
+  }()
+
   static func parse(_ raw: String) -> [WorkspaceReplyBlock] {
+    if let hit = cache.object(forKey: raw as NSString) {
+      return hit.blocks
+    }
+    let result = parseUncached(raw)
+    cache.setObject(BlocksBox(result), forKey: raw as NSString)
+    return result
+  }
+
+  private static func parseUncached(_ raw: String) -> [WorkspaceReplyBlock] {
     let lines = raw.replacingOccurrences(of: "\r\n", with: "\n").components(separatedBy: "\n")
     var out: [WorkspaceReplyBlock] = []
     var listIndex = 0
@@ -44,7 +64,9 @@ enum WorkspaceMarkdownReplyBlocks {
         flushPara()
         continue
       }
-      if let ordRange = line.range(of: #"^(\d+)[.)]\s+(.+)$"#, options: .regularExpression) {
+      if let regex = orderedListRegex,
+         let match = regex.firstMatch(in: line, range: NSRange(location: 0, length: line.utf16.count)),
+         let ordRange = Range(match.range, in: line) {
         flushPara()
         let full = String(line[ordRange])
         if let dot = full.firstIndex(where: { $0 == "." || $0 == ")" }),
@@ -157,10 +179,10 @@ struct MacQuotableMessageBlocksView: View {
                 Text("\(num).")
                   .font(WorkspaceTheme.Typography.chatBody.monospacedDigit())
                   .foregroundStyle(appearance.muted)
-                WorkspaceMarkdownContent(blocks: WorkspaceMarkdownParser.parse(block.text))
+                WorkspaceMarkdownContent(blocks: WorkspaceMarkdownParser.parse(block.text)).equatable()
               }
             } else {
-              WorkspaceMarkdownContent(blocks: WorkspaceMarkdownParser.parse(block.text))
+              WorkspaceMarkdownContent(blocks: WorkspaceMarkdownParser.parse(block.text)).equatable()
             }
           }
           .frame(maxWidth: .infinity, alignment: .leading)

@@ -1,4 +1,5 @@
 import Foundation
+import SupervisorChannelsKit
 
 public struct MobileSummary: Codable, Sendable, Equatable {
     public struct Counts: Codable, Sendable, Equatable {
@@ -51,17 +52,9 @@ public enum ProtocolDecoder {
         // so this only ever feeds display.
         decoder.dateDecodingStrategy = .custom { decoder in
             let raw = try decoder.singleValueContainer().decode(String.self)
-            // The custom strategy is @Sendable. Keep these non-Sendable
-            // formatters inside the closure instead of capturing them.
-            let formatter = ISO8601DateFormatter()
-            formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-            let plain = ISO8601DateFormatter()
-            plain.formatOptions = [.withInternetDateTime]
-            if let date = formatter.date(from: raw) ?? plain.date(from: raw) { return date }
-            let bareDate = ISO8601DateFormatter()
-            bareDate.formatOptions = [.withFullDate]
-            bareDate.timeZone = TimeZone(identifier: "UTC")
-            if raw.count == 10, let date = bareDate.date(from: raw) { return date }
+            if let date = CachedISO8601Parser.parse(raw, allowDateOnly: true) {
+                return date
+            }
             throw DecodingError.dataCorrupted(
                 .init(codingPath: decoder.codingPath, debugDescription: "unsupported date: \(raw)")
             )

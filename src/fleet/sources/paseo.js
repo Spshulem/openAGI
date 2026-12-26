@@ -514,11 +514,41 @@ export async function loadDefaultPaseoClientFactory() {
   return sdk.createPaseoClient;
 }
 
+// Module-level persistent WebSocket pool keyed by endpoint+password so opening
+// active Paseo chats reuses one live socket instead of doing a fresh WS
+// handshake + hosts.list() on every RPC. All idle timers are unref'd so Node
+// tests exit cleanly without dangling handles.
+const PASEO_POOL = new Map();
+const PASEO_POOL_IDLE_MS = 60_000;
+const PASEO_HOSTS_TTL_MS = 30_000;
+
+export async function closePaseoPool() {
+  const entries = [...PASEO_POOL.values()];
+  PASEO_POOL.clear();
+  await Promise.all(entries.map(async (entry) => {
+    if (entry.idleTimer) clearTimeout(entry.idleTimer);
+    try { await entry.client?.close?.(); } catch { /* ignore */ }
+  }));
+}
+
+function schedulePaseoIdleClose(poolKey, entry) {
+  if (entry.idleTimer) clearTimeout(entry.idleTimer);
+  if (entry.active > 0) return;
+  entry.idleTimer = setTimeout(() => {
+    if (entry.active > 0 || PASEO_POOL.get(poolKey) !== entry) return;
+    PASEO_POOL.delete(poolKey);
+    try { Promise.resolve(entry.client?.close?.()).catch(() => {}); } catch { /* ignore */ }
+  }, PASEO_POOL_IDLE_MS);
+  entry.idleTimer.unref?.();
+}
+
 export async function withPaseo(config, operation, factory) {
   const settings = config.paseo ?? {};
   const url = new URL(settings.url ?? "ws://127.0.0.1:6767/ws");
   if (!["ws:", "wss:"].includes(url.protocol) || url.username || url.password) throw new Error("Invalid Paseo endpoint");
   if (url.protocol === "ws:" && !isLocalPaseoHost(url.hostname)) throw new Error("Remote Paseo endpoints require wss");
+  // When a caller passes a custom test/mock factory, keep isolated per-call semantics.
+  const canPool = !factory;
   // The embedded mobile daemon omits desktop integrations. Load the SDK only
   // when Paseo is actually used, so disabled integrations cannot break boot.
   factory ??= await loadDefaultPaseoClientFactory();
@@ -526,26 +556,71 @@ export async function withPaseo(config, operation, factory) {
   const totalTimeoutMs = settings.timeoutMs ?? 60000;
   const connectTimeoutMs = Math.max(1000, Math.min(Number(settings.connectTimeoutMs) || 12000, totalTimeoutMs));
   const scanStartedAt = Date.now();
-  let client = null;
+  const poolKey = `${url.href}|${settings.password ?? ""}`;
+  let pooledEntry = null;
+  let unpooledClient = null;
   let timer;
   const connectOnce = async () => {
     const c = factory({ url: url.href, password: settings.password, reconnect: { enabled: false }, connectTimeoutMs });
-    client = c;
+    if (!canPool) unpooledClient = c;
     try {
       await c.connect();
       return c;
     } catch (err) {
       try { await c.close(); } catch { /* ignore */ }
-      if (client === c) client = null;
+      if (unpooledClient === c) unpooledClient = null;
       throw err;
     }
+  };
+  const acquirePooled = async () => {
+    let entry = PASEO_POOL.get(poolKey);
+    if (entry && entry.client) {
+      if (entry.idleTimer) { clearTimeout(entry.idleTimer); entry.idleTimer = null; }
+      entry.active += 1;
+      pooledEntry = entry;
+      return entry.client;
+    }
+    if (!entry) {
+      entry = { client: null, connecting: null, active: 0, idleTimer: null, hostsCache: null, hostsCacheAt: 0 };
+      PASEO_POOL.set(poolKey, entry);
+    }
+    if (!entry.connecting) {
+      entry.connecting = (async () => {
+        try {
+          const c = await connectOnce();
+          entry.client = c;
+          return c;
+        } catch (err) {
+          if (PASEO_POOL.get(poolKey) === entry) PASEO_POOL.delete(poolKey);
+          throw err;
+        } finally {
+          entry.connecting = null;
+        }
+      })();
+    }
+    entry.active += 1;
+    pooledEntry = entry;
+    try {
+      return await entry.connecting;
+    } catch (err) {
+      entry.active = Math.max(0, entry.active - 1);
+      pooledEntry = null;
+      throw err;
+    }
+  };
+  const invalidatePooled = (entry) => {
+    if (!entry) return;
+    if (PASEO_POOL.get(poolKey) === entry) PASEO_POOL.delete(poolKey);
+    if (entry.idleTimer) clearTimeout(entry.idleTimer);
+    try { Promise.resolve(entry.client?.close?.()).catch(() => {}); } catch { /* ignore */ }
+    entry.client = null;
   };
   try {
     return await Promise.race([
       (async () => {
         let connected;
         try {
-          connected = await connectOnce();
+          connected = canPool ? await acquirePooled() : await connectOnce();
         } catch (err) {
           // Pre-dispatch connect retry only: nothing has been sent to Paseo yet,
           // so one retry on a transient handshake timeout is completely safe.
@@ -555,21 +630,33 @@ export async function withPaseo(config, operation, factory) {
           }
           await new Promise((resolve) => setTimeout(resolve, 250));
           abort.signal.throwIfAborted();
-          connected = await connectOnce();
+          connected = canPool ? await acquirePooled() : await connectOnce();
         }
         abort.signal.throwIfAborted();
-        return operation(connected, abort.signal, { startedAt: scanStartedAt, timeoutMs: totalTimeoutMs });
+        try {
+          return await operation(connected, abort.signal, { startedAt: scanStartedAt, timeoutMs: totalTimeoutMs });
+        } catch (err) {
+          if (canPool && pooledEntry && /closed|socket|not connected|disconnect|broken pipe|ECONNRESET|timed out/i.test(String(err?.message ?? err))) {
+            invalidatePooled(pooledEntry);
+          }
+          throw err;
+        }
       })(),
       new Promise((_, reject) => { timer = setTimeout(() => { abort.abort(); reject(new Error("Paseo request timed out")); }, totalTimeoutMs); })
     ]);
   } finally {
     clearTimeout(timer);
     abort.abort();
-    if (client) {
+    if (pooledEntry) {
+      pooledEntry.active = Math.max(0, pooledEntry.active - 1);
+      if (pooledEntry.client) schedulePaseoIdleClose(poolKey, pooledEntry);
+      pooledEntry = null;
+    }
+    if (unpooledClient) {
       let closeTimer;
       try {
         await Promise.race([
-          Promise.resolve().then(() => client.close()),
+          Promise.resolve().then(() => unpooledClient.close()),
           new Promise((resolve) => {
             closeTimer = setTimeout(resolve, 3_000);
           })
@@ -582,7 +669,26 @@ export async function withPaseo(config, operation, factory) {
 }
 
 export async function hostApi(client, serverId, directory = null) {
-  directory ??= await client.hosts.list();
+  if (!directory) {
+    // Reuse a short-TTL cached host directory on pooled clients to avoid an extra
+    // hosts.list() RPC round-trip on every thread/settings open.
+    for (const entry of PASEO_POOL.values()) {
+      if (entry.client === client && entry.hostsCache && Date.now() - entry.hostsCacheAt < PASEO_HOSTS_TTL_MS) {
+        directory = entry.hostsCache;
+        break;
+      }
+    }
+    if (!directory) {
+      directory = await client.hosts.list();
+      for (const entry of PASEO_POOL.values()) {
+        if (entry.client === client) {
+          entry.hostsCache = directory;
+          entry.hostsCacheAt = Date.now();
+          break;
+        }
+      }
+    }
+  }
   if (serverId === "local" || directory.self.serverId === serverId) return client;
   if (!directory.hosts.some(h => h.serverId === serverId && h.enabled && h.status === "online")) throw new Error("Paseo host unavailable");
   return client.hosts.client(serverId);

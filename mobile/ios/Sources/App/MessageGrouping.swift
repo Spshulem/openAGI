@@ -52,10 +52,17 @@ enum MessageGrouping {
         return items
     }
 
-    static func defaultTimestampLabel(_ date: Date) -> String {
+    private static let timestampLock = NSLock()
+    private static let cachedTimeFormatter: DateFormatter = {
         let formatter = DateFormatter()
         formatter.dateStyle = .none
         formatter.timeStyle = .short
-        return formatter.string(from: date)
+        return formatter
+    }()
+
+    static func defaultTimestampLabel(_ date: Date) -> String {
+        timestampLock.lock()
+        defer { timestampLock.unlock() }
+        return cachedTimeFormatter.string(from: date)
     }
 }

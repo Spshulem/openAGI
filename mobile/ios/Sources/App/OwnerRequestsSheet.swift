@@ -187,7 +187,7 @@ enum OwnerRequestGrouping {
                         draft.waitingOnYouCount += 1
                     }
                 }
-                if let date = (req.updatedAt ?? req.createdAt).flatMap(CachedISO8601Parser.parse) {
+                if let date = (req.updatedAt ?? req.createdAt).flatMap({ CachedISO8601Parser.parse($0) }) {
                     if let existing = draft.latestDate {
                         if date > existing { draft.latestDate = date }
                     } else {

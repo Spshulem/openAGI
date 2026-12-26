@@ -60,6 +60,9 @@ import sh.openagi.mobile.ui.components.FoldAwareApp
 // client produces; without it the answered question stays actionable here.
 internal val REFRESH_TRIGGERING_EVENTS = setOf(
     "hello",
+    "fleet",
+    "outreach",
+    "outreach-resolved",
     "task-updated",
     "task-auto-changed",
     "pending-action",

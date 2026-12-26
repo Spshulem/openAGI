@@ -110,13 +110,7 @@ public struct DispatchedAgentRef: Codable, Sendable, Equatable, Identifiable {
         if let rawString = try? container.decode(String.self, forKey: key) {
             let trimmed = rawString.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !trimmed.isEmpty else { return nil }
-            let frac = ISO8601DateFormatter()
-            frac.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-            if let d = frac.date(from: trimmed) { return d }
-            let basic = ISO8601DateFormatter()
-            basic.formatOptions = [.withInternetDateTime]
-            if let d = basic.date(from: trimmed) { return d }
-            return nil
+            return CachedISO8601Parser.parse(trimmed, allowDateOnly: true)
         }
         if let date = try? container.decode(Date.self, forKey: key) {
             return date

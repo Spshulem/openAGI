@@ -33,17 +33,35 @@ final class UpdateController: NSObject, ObservableObject, SPUUpdaterDelegate, SP
   @Published private(set) var automaticallyChecksForUpdates = false
   @Published private(set) var automaticallyInstallsAndRestarts = false
   @Published private(set) var allowsAutomaticInstall = false
+  @Published private(set) var availableVersion: String?
+  @Published private(set) var hubUpdateAvailable: String?
   @Published private(set) var installLocationWarning: String?
+  private var deferredInstallTask: Task<Void, Never>?
 
   func start() {
-    guard isProperlyConfigured() else {
-      NSLog("OpenAGI: auto-update disabled — Sparkle key/feed not configured for this build.")
-      return
+    Task.detached(priority: .utility) { [weak self] in
+      let configured = Self.checkConfigurationOffMain()
+      await MainActor.run { [weak self] in
+        guard let self else { return }
+        guard configured else {
+          NSLog("OpenAGI: auto-update disabled — Sparkle key/feed not configured for this build.")
+          return
+        }
+        self.updaterController.startUpdater()
+        self.isEnabled = true
+        self.syncPreferences()
+        self.updateInstallLocationWarning()
+      }
     }
-    updaterController.startUpdater()
-    isEnabled = true
-    syncPreferences()
-    updateInstallLocationWarning()
+  }
+
+  private nonisolated static func checkConfigurationOffMain() -> Bool {
+    guard let info = Bundle.main.infoDictionary else { return false }
+    let key = info["SUPublicEDKey"] as? String ?? ""
+    let feed = info["SUFeedURL"] as? String ?? ""
+    if key.isEmpty || key.contains("__") { return false }
+    if feed.isEmpty || feed.contains("__") { return false }
+    return isCodeSignedOffMain()
   }
 
   // Sparkle persists both settings in the host bundle's defaults. These
@@ -63,11 +81,13 @@ final class UpdateController: NSObject, ObservableObject, SPUUpdaterDelegate, SP
 
   func checkForUpdates() {
     if isEnabled {
+      NSApp.activate(ignoringOtherApps: true)
       updaterController.checkForUpdates(nil)
       return
     }
     // Friendly no-op for local / unsigned builds.
     DispatchQueue.main.async {
+      NSApp.activate(ignoringOtherApps: true)
       let alert = NSAlert()
       alert.messageText = "Auto-updates aren't enabled in this build"
       alert.informativeText = "This OpenAGI build is unsigned or was built without a Sparkle signing key. To enable auto-updates, generate a Sparkle EdDSA key (see mac/README.md), set SUPublicEDKey in Info.plist, and ship a signed release.\n\nTo update a source build, pull its repository checkout and rerun scripts/build-mac-app.sh from that checkout."
@@ -75,6 +95,36 @@ final class UpdateController: NSObject, ObservableObject, SPUUpdaterDelegate, SP
       alert.addButton(withTitle: "OK")
       alert.runModal()
     }
+  }
+
+  func refreshHubUpdateStatus() async {
+    let base = AppState.shared.baseURL
+    var req = URLRequest(url: base.appendingPathComponent("control/update"))
+    req.timeoutInterval = 8
+    if let token = AppState.shared.authToken(), !token.isEmpty {
+      req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+    }
+    guard let (data, resp) = try? await URLSession.shared.data(for: req),
+          let http = resp as? HTTPURLResponse, (200...299).contains(http.statusCode),
+          let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+      return
+    }
+    let available = (json["updateAvailable"] as? Bool) == true
+    let latest = (json["latest"] as? String) ?? (json["remote"] as? String)
+    hubUpdateAvailable = available ? (latest?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false ? latest : "latest") : nil
+  }
+
+  func triggerHubUpdate() async {
+    let base = AppState.shared.baseURL
+    var req = URLRequest(url: base.appendingPathComponent("control/update"))
+    req.httpMethod = "POST"
+    req.timeoutInterval = 30
+    if let token = AppState.shared.authToken(), !token.isEmpty {
+      req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+    }
+    _ = try? await URLSession.shared.data(for: req)
+    hubUpdateAvailable = nil
+    await refreshHubUpdateStatus()
   }
 
   /// A notification click is an explicit request to see Sparkle's update UI.
@@ -114,6 +164,7 @@ final class UpdateController: NSObject, ObservableObject, SPUUpdaterDelegate, SP
     forUpdate update: SUAppcastItem,
     state: SPUUserUpdateState
   ) {
+    availableVersion = update.displayVersionString
     // This banner is a gentle, visible companion to Sparkle's scheduled alert.
     // Manual checks already foreground Sparkle and do not need another banner.
     guard !state.userInitiated else { return }
@@ -125,6 +176,7 @@ final class UpdateController: NSObject, ObservableObject, SPUUpdaterDelegate, SP
   }
 
   func standardUserDriverWillFinishUpdateSession() {
+    availableVersion = nil
     clearUpdateNotification()
   }
 
@@ -133,16 +185,27 @@ final class UpdateController: NSObject, ObservableObject, SPUUpdaterDelegate, SP
   /// Sparkle's automatic mode normally waits for the host app to quit before
   /// installing. A login-item menubar app may run for weeks, so opting in must
   /// mean what the tray says: install now and let Sparkle relaunch the app.
-  /// AppDelegate synchronously stops the daemon once termination actually
-  /// begins; stopping it here would leave the live app daemonless if Sparkle's
-  /// authorization or installation subsequently failed.
+  /// Defer briefly while a Supervisor reply is actively streaming so we never
+  /// sever a turn mid-stream (up to a 5-minute grace window).
   func updater(
     _ updater: SPUUpdater,
     willInstallUpdateOnQuit item: SUAppcastItem,
     immediateInstallationBlock immediateInstallHandler: @escaping () -> Void
   ) -> Bool {
     guard updater.automaticallyDownloadsUpdates else { return false }
-    immediateInstallHandler()
+    if !SharedSupervisorClient.shared.isSending {
+      immediateInstallHandler()
+      return true
+    }
+    deferredInstallTask?.cancel()
+    deferredInstallTask = Task { @MainActor in
+      let deadline = ContinuousClock.now + .seconds(300)
+      while SharedSupervisorClient.shared.isSending && ContinuousClock.now < deadline {
+        try? await Task.sleep(for: .seconds(5))
+        if Task.isCancelled { return }
+      }
+      immediateInstallHandler()
+    }
     return true
   }
 
@@ -200,6 +263,10 @@ final class UpdateController: NSObject, ObservableObject, SPUUpdaterDelegate, SP
   }
 
   private func isCodeSigned() -> Bool {
+    Self.isCodeSignedOffMain()
+  }
+
+  private nonisolated static func isCodeSignedOffMain() -> Bool {
     let url = Bundle.main.bundleURL as CFURL
     var staticCode: SecStaticCode?
     guard SecStaticCodeCreateWithPath(url, [], &staticCode) == errSecSuccess,

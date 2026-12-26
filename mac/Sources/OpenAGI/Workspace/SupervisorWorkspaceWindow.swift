@@ -1227,16 +1227,23 @@ struct SupervisorWorkspaceView: View {
     .task {
       fleet.restoreRecentDetails(SidebarRecentSessionsHelper.parseKeys(recentSessionKeysRaw))
       syncPinnedDetailKeys()
-      await supervisor.refreshAll()
-      await fleet.refresh()
-      await fleet.loadHierarchy()
-      await fleet.fetchPortfolio()
-      await fleet.fetchOwnerRequests()
-      await approvals.refresh()
-      await infraStore.refreshNodes()
-      await infraStore.refreshCron()
-      await infraStore.refreshLoadBalancer(force: true)
+      await withTaskGroup(of: Void.self) { group in
+        group.addTask { await supervisor.refreshAll() }
+        group.addTask { await fleet.refresh() }
+        group.addTask { await fleet.loadHierarchy() }
+        group.addTask { await fleet.fetchPortfolio() }
+        group.addTask { await fleet.fetchOwnerRequests() }
+        group.addTask { await approvals.refresh() }
+      }
       AppDelegate.updateDockBadge(count: waitingTotal)
+      // Defer non-critical infrastructure refreshes until after initial workspace paint.
+      Task.detached(priority: .utility) { @MainActor in
+        await withTaskGroup(of: Void.self) { group in
+          group.addTask { await infraStore.refreshNodes() }
+          group.addTask { await infraStore.refreshCron() }
+          group.addTask { await infraStore.refreshLoadBalancer(force: false) }
+        }
+      }
     }
     // Chat links: bare paths and remote reports open (or explain why not)
     // instead of macOS's "can't be opened. -50" alert.
@@ -2495,9 +2502,13 @@ struct SupervisorWorkspaceView: View {
                 showSettingsPopover = false
                 OverlayController.shared.toggle()
               }
-              settingsPopoverAction(title: "Open Web Dashboard ↗", systemImage: "safari") {
+              settingsPopoverAction(title: "Settings…", systemImage: "gearshape") {
                 showSettingsPopover = false
-                app.openDashboard()
+                SettingsWindowController.shared.show(tab: .general)
+              }
+              settingsPopoverAction(title: "Server Admin (Web) ↗", systemImage: "safari") {
+                showSettingsPopover = false
+                SettingsWindowController.shared.show(tab: .advanced)
               }
             }
           }
@@ -2984,9 +2995,9 @@ struct SupervisorWorkspaceView: View {
     ScrollViewReader { proxy in
       ZStack(alignment: .bottomTrailing) {
         ScrollView {
-          // The newest page contains variable-height Markdown, cards and media.
-          // Measure it before jumping; a lazy stack can place the viewport beyond
-          // the rows that actually exist when a history read replaces the page.
+          // Keep the bottom anchor on the padded container so scrollTo(.bottom)
+          // lands at the true document bottom (gap == 0) across reflows/resizes.
+          // Individual message rows already use Equatable Markdown + NSCache.
           VStack(alignment: .leading, spacing: WorkspaceTheme.Spacing.x4) {
             generalStage
           }
@@ -3183,14 +3194,7 @@ struct SupervisorWorkspaceView: View {
             inspectorSelection = nil
             isInspectorOpen = false
           } else {
-            let firstProj = ProjectsBoardBuilder.build(
-              portfolio: fleet.portfolio,
-              hierarchyProjects: fleet.hierarchyProjects,
-              threads: fleet.threads,
-              questions: fleet.questions,
-              liveQuestionsAuthoritative: fleet.lastFetchedAt != nil,
-              actedQuestionIDs: fleet.activeActedQuestionIDs
-            ).items.first?.id
+            let firstProj = fleet.cachedProjectsBoard().items.first?.id
             selectedBoardProjectId = selectedBoardProjectId ?? firstProj
             isInspectorOpen = true
           }
@@ -3403,14 +3407,7 @@ struct SupervisorWorkspaceView: View {
 
   private var selectedBoardProjectItem: ProjectBoardItem? {
     guard let projId = selectedBoardProjectId else { return nil }
-    return ProjectsBoardBuilder.build(
-      portfolio: fleet.portfolio,
-      hierarchyProjects: fleet.hierarchyProjects,
-      threads: fleet.threads,
-      questions: fleet.questions,
-      liveQuestionsAuthoritative: fleet.lastFetchedAt != nil,
-      actedQuestionIDs: fleet.activeActedQuestionIDs
-    ).items.first { $0.id == projId }
+    return fleet.cachedProjectsBoard().items.first { $0.id == projId }
   }
 
   private var inspectorPane: some View {
@@ -4013,7 +4010,8 @@ struct SupervisorWorkspaceView: View {
       Button("Run Onboarding & Import…") { showOnboardingSheet = true }
       Button("Connect Phone…") { PhonePairingWindowController.shared.show(state: app) }
       Button("Permissions & Privacy…") { PrivacyWindowController.shared.show() }
-      Button("Open Web Dashboard ↗") { app.openDashboard() }
+      Button("Settings…") { SettingsWindowController.shared.show(tab: .general) }
+      Button("Server Admin (Web) ↗") { SettingsWindowController.shared.show(tab: .advanced) }
     } label: {
       Image(systemName: "ellipsis")
         .font(.system(size: 13.5, weight: .regular))
@@ -4450,14 +4448,7 @@ struct SupervisorWorkspaceView: View {
 
     let layout = needsYouLayout
     let projectsWithOpenQuestionCards = Set(layout.groups.map { $0.project.lowercased() })
-    let waitingProjectsWithoutQuestions: [ProjectBoardItem] = ProjectsBoardBuilder.build(
-      portfolio: fleet.portfolio,
-      hierarchyProjects: fleet.hierarchyProjects,
-      threads: fleet.threads,
-      questions: fleet.questions,
-      liveQuestionsAuthoritative: fleet.lastFetchedAt != nil,
-      actedQuestionIDs: fleet.activeActedQuestionIDs
-    ).items.filter { proj in
+    let waitingProjectsWithoutQuestions: [ProjectBoardItem] = fleet.cachedProjectsBoard().items.filter { proj in
       guard proj.stage == .waitingOnYou,
             proj.openQuestions.isEmpty,
             !projectsWithOpenQuestionCards.contains(proj.name.lowercased()),
@@ -6104,8 +6095,10 @@ struct SupervisorWorkspaceView: View {
           }
         }
         tickCount += 1
-        if (curRunning || hasOpt) && tickCount % 5 == 0 {
-          await fleet.refresh()
+        // Avoid triggering full fleet.refresh() every 5 active ticks when the
+        // live SSE stream is already updating fleet state.
+        if (curRunning || hasOpt) && tickCount % 12 == 0 {
+          await fleet.refresh(silent: true)
         }
       }
     }
@@ -6624,6 +6617,7 @@ struct SupervisorWorkspaceView: View {
         bodyFont: WorkspaceTheme.Typography.chatBody,
         textColor: WorkspaceTheme.ink
       )
+      .equatable()
       .textSelection(.enabled)
       if opt.imageCount > 0 {
         Text("\(opt.imageCount) attached image\(opt.imageCount == 1 ? "" : "s")")
@@ -6697,6 +6691,7 @@ struct SupervisorWorkspaceView: View {
           bodyFont: WorkspaceTheme.Typography.chatBody,
           textColor: WorkspaceTheme.ink
         )
+        .equatable()
         .textSelection(.enabled)
 
         if isLong {
@@ -6759,6 +6754,7 @@ struct SupervisorWorkspaceView: View {
           bodyFont: WorkspaceTheme.Typography.chatBody,
           textColor: WorkspaceTheme.ink
         )
+        .equatable()
         .textSelection(.enabled)
       }
       .padding(.vertical, 2)
@@ -7181,7 +7177,7 @@ struct SupervisorWorkspaceView: View {
 
     let optId = "tq-\(UUID().uuidString)"
     let now = Date()
-    let nowISO = ISO8601DateFormatter().string(from: now)
+    let nowISO = CachedISO8601Parser.format(now)
     lastAgentSendAt[slotKey] = now
 
     if threadReplyBusy.contains(slotKey) {
@@ -7305,6 +7301,11 @@ struct SupervisorWorkspaceView: View {
     let feedMessages = messages.filter { $0.inThreadOnly != true && $0.threadDetail != true }
     let lastAssistantId = feedMessages.last(where: { $0.role != "user" })?.id
     let threadIndex = supervisor.threadIndex
+    let messageIndexById: [String: Int] = Dictionary(
+      messages.enumerated().map { ($0.element.id, $0.offset) },
+      uniquingKeysWith: { first, _ in first }
+    )
+    let pendingApprovalCodes = Set(cachedChatPulse.pendingApprovals.map(\.code))
     ForEach(feedMessages) { msg in
       let isHighlighted = highlightedMessageID == msg.id
       let retryPrompt = (msg.isFailedTurn || msg.isBudgetError)
@@ -7318,7 +7319,9 @@ struct SupervisorWorkspaceView: View {
             msg,
             showsActions: msg.id == lastAssistantId && !supervisor.isSending,
             retryPrompt: retryPrompt,
-            threadIndex: threadIndex
+            threadIndex: threadIndex,
+            messageIndex: messageIndexById[msg.id] ?? messages.count,
+            pendingApprovalCodes: pendingApprovalCodes
           )
         }
       }
@@ -7619,7 +7622,9 @@ struct SupervisorWorkspaceView: View {
     _ msg: SyncedSupervisorMessage,
     showsActions: Bool,
     retryPrompt: String? = nil,
-    threadIndex: SupervisorThreadIndex
+    threadIndex: SupervisorThreadIndex,
+    messageIndex: Int? = nil,
+    pendingApprovalCodes: Set<String>? = nil
   ) -> some View {
     let dispatchedAgents = SupervisorDispatchedAgentResolver.resolve(
       for: msg,
@@ -7674,9 +7679,9 @@ struct SupervisorWorkspaceView: View {
         }
       }
 
-      let pendingCodes = Set(cachedChatPulse.pendingApprovals.map(\.code))
+      let pendingCodes = pendingApprovalCodes ?? Set(cachedChatPulse.pendingApprovals.map(\.code))
       if let cards = msg.decisionCards, !cards.isEmpty {
-        let msgIndex = supervisor.messages.firstIndex(where: { $0.id == msg.id }) ?? supervisor.messages.count
+        let msgIndex = messageIndex ?? supervisor.messages.firstIndex(where: { $0.id == msg.id }) ?? supervisor.messages.count
         let resolvedCards = cards.map { card in
           SupervisorChatDecisionResolver.resolvedCard(
             card,
@@ -8051,7 +8056,7 @@ struct SupervisorWorkspaceView: View {
                           threadsByKey: cachedThreadsByKey
                         )
                         VStack(alignment: .leading, spacing: 6) {
-                          WorkspaceMarkdownContent(blocks: WorkspaceMarkdownParser.parse(msg.text))
+                          WorkspaceMarkdownContent(blocks: WorkspaceMarkdownParser.parse(msg.text)).equatable()
                           if let mediaItems = msg.media, !mediaItems.isEmpty {
                             let inlineURLs = WorkspaceMarkdownParser.extractImageURLs(from: msg.text)
                             let extraVisuals = mediaItems.map(\.asInlineVisual).filter { !inlineURLs.contains($0.normalizedURLKey) }
@@ -8116,7 +8121,7 @@ struct SupervisorWorkspaceView: View {
                 if isStreamingInThisThread {
                   VStack(alignment: .leading, spacing: 6) {
                     if let liveText = supervisor.liveReplyText {
-                      WorkspaceMarkdownContent(blocks: WorkspaceMarkdownParser.parse(liveText))
+                      WorkspaceMarkdownContent(blocks: WorkspaceMarkdownParser.parse(liveText)).equatable()
                     }
                     HStack(spacing: 8) {
                       ProgressView().controlSize(.small)

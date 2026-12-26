@@ -134,6 +134,44 @@ final class FleetConsumer: ObservableObject {
   private var lastOwnerRequestsFetchedAt: Date? = nil
   /// Depth counter, not a Bool: overlapping refreshes each own one decrement.
   private var loadingDepth = 0
+
+  /// Revision-memoized ProjectsBoardSnapshot cache so Right Rail, Projects Board,
+  /// and Workspace Sidebar share one build per data change instead of rebuilding
+  /// the 1,000-line board 2–3× on every SwiftUI body pass.
+  private struct ProjectsBoardCacheKey: Equatable {
+    let stateRevision: UInt64
+    let hierarchyRevision: UInt64
+    let portfolioRevision: UInt64
+    let liveAuthoritative: Bool
+    let actedCount: Int
+  }
+  private var cachedProjectsBoardKey: ProjectsBoardCacheKey?
+  private var cachedProjectsBoardValue: ProjectsBoardSnapshot?
+
+  func cachedProjectsBoard(liveQuestionsAuthoritative: Bool? = nil) -> ProjectsBoardSnapshot {
+    let authoritative = liveQuestionsAuthoritative ?? (lastFetchedAt != nil)
+    let key = ProjectsBoardCacheKey(
+      stateRevision: stateRevision,
+      hierarchyRevision: hierarchyRevision,
+      portfolioRevision: portfolioRevision,
+      liveAuthoritative: authoritative,
+      actedCount: activeActedQuestionIDs.count
+    )
+    if let cachedProjectsBoardKey, cachedProjectsBoardKey == key, let value = cachedProjectsBoardValue {
+      return value
+    }
+    let built = ProjectsBoardBuilder.build(
+      portfolio: portfolio,
+      hierarchyProjects: hierarchyProjects,
+      threads: threads,
+      questions: questions,
+      liveQuestionsAuthoritative: authoritative,
+      actedQuestionIDs: activeActedQuestionIDs
+    )
+    cachedProjectsBoardKey = key
+    cachedProjectsBoardValue = built
+    return built
+  }
   /// True when `lastError` came from a refresh, so the next good refresh may
   /// clear it. An answer's error stays until Dismiss or the next action.
   private var refreshOwnsError = false
@@ -399,14 +437,20 @@ final class FleetConsumer: ObservableObject {
     stateRevision &+= 1
   }
 
-  func refresh() async {
+  func refresh(silent: Bool = false) async {
     generation &+= 1
     let mine = generation
-    loadingDepth += 1
-    isLoading = true
+    let showSpinner = !silent || lastFetchedAt == nil
+    if showSpinner {
+      loadingDepth += 1
+      if !isLoading { isLoading = true }
+    }
     defer {
-      loadingDepth = max(0, loadingDepth - 1)
-      isLoading = loadingDepth > 0
+      if showSpinner {
+        loadingDepth = max(0, loadingDepth - 1)
+        let nextLoading = loadingDepth > 0
+        if isLoading != nextLoading { isLoading = nextLoading }
+      }
     }
     let req = request(path: "/fleet/api/state", method: "GET", timeout: 15)
     do {
@@ -1625,7 +1669,10 @@ final class FleetConsumer: ObservableObject {
       let (data, response) = try await fetchDetail(req)
       switch (response as? HTTPURLResponse)?.statusCode ?? 0 {
       case 200..<300:
-        guard let decoded = try? JSONDecoder().decode(FleetSearchResponse.self, from: data) else {
+        let decoded = await Task.detached(priority: .userInitiated) {
+          try? JSONDecoder().decode(FleetSearchResponse.self, from: data)
+        }.value
+        guard let decoded else {
           return .unavailable("Chat search sent something this version can't read.")
         }
         return .hits(decoded.results, partial: decoded.partial)

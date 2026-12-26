@@ -40,19 +40,20 @@ public struct PushRelayClient: Sendable {
     // no broadcast channel and the pass carries alerts only.
     // Broadcast channels need a separate Apple capability. A rejected
     // channel must not prevent ordinary notifications from registering.
-    func registerForAlerts(deviceToken: String, startToken: String?, env: String) async throws -> (pass: String, activities: Bool) {
+    func registerForAlerts(deviceToken: String, startToken: String?, activityToken: String? = nil, env: String) async throws -> (pass: String, activities: Bool) {
         do {
-            return (try await register(deviceToken: deviceToken, startToken: startToken, env: env), startToken != nil)
+            return (try await register(deviceToken: deviceToken, startToken: startToken, activityToken: activityToken, env: env), startToken != nil || activityToken != nil)
         } catch PushRelayError.rejected(let code) where startToken != nil &&
             (code?.hasPrefix("channel_") == true || code == "invalid_startToken" || code == "apns_unreachable") {
             try Task.checkCancellation()
-            return (try await register(deviceToken: deviceToken, startToken: nil, env: env), false)
+            return (try await register(deviceToken: deviceToken, startToken: nil, activityToken: activityToken, env: env), activityToken != nil)
         }
     }
 
-    public func register(deviceToken: String, startToken: String?, env: String) async throws -> String {
+    public func register(deviceToken: String, startToken: String?, activityToken: String? = nil, env: String) async throws -> String {
         var body = ["deviceToken": deviceToken, "env": env]
         if let startToken { body["startToken"] = startToken }
+        if let activityToken { body["activityToken"] = activityToken }
         let object = try await post("/v1/register", body: body)
         guard let pass = object?["pass"] as? String, pass.hasPrefix("p1."), pass.count <= 2000 else {
             throw PushRelayError.malformedResponse

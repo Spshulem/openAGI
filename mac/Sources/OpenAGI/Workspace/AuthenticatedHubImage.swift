@@ -1,4 +1,5 @@
 import AppKit
+import ImageIO
 import SwiftUI
 
 /// An inline visual attached to an assistant message, parsed from Markdown
@@ -254,7 +255,7 @@ final class HubImageLoader {
     return c
   }()
 
-  private var inFlight: [String: Task<NSImage?, Never>] = [:]
+  private var inFlight: [String: Task<(NSImage, Int)?, Never>] = [:]
   private let session: URLSession
 
   init(session: URLSession = .shared) {
@@ -281,22 +282,37 @@ final class HubImageLoader {
       return cached
     }
     if let existing = inFlight[key] {
-      return await existing.value
+      return await existing.value?.0
     }
 
     let urlSession = self.session
     // Decode image off the main actor so scrolling/jumping past inline
     // screenshots never stalls the UI thread.
-    let task = Task.detached(priority: .userInitiated) { () -> NSImage? in
+    let task = Task.detached(priority: .userInitiated) { () -> (NSImage, Int)? in
       do {
         let (data, response) = try await urlSession.data(for: request)
-        guard let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
+        guard let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode),
+              !data.isEmpty else {
           return nil
         }
-        guard !data.isEmpty, let image = NSImage(data: data) else {
-          return nil
+        // Decode & downsample off the main actor via ImageIO so 4K/5K screenshots
+        // never decompress lazily on the main thread during scroll commits.
+        if let source = CGImageSourceCreateWithData(data as CFData, nil) {
+          let options: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceShouldCacheImmediately: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceThumbnailMaxPixelSize: 1600
+          ]
+          if let cgImage = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) {
+            let nsImage = NSImage(cgImage: cgImage, size: NSSize(width: cgImage.width, height: cgImage.height))
+            let cost = max(1, cgImage.bytesPerRow * cgImage.height)
+            return (nsImage, cost)
+          }
         }
-        return image
+        guard let fallback = NSImage(data: data) else { return nil }
+        let cost = Int(max(1, fallback.size.width * fallback.size.height * 4))
+        return (fallback, cost)
       } catch {
         return nil
       }
@@ -304,11 +320,11 @@ final class HubImageLoader {
     inFlight[key] = task
     let result = await task.value
     inFlight.removeValue(forKey: key)
-    if let result {
-      let cost = Int(max(1, result.size.width * result.size.height * 4))
-      cache.setObject(result, forKey: key as NSString, cost: cost)
+    if let (image, cost) = result {
+      cache.setObject(image, forKey: key as NSString, cost: cost)
+      return image
     }
-    return result
+    return nil
   }
 }
 

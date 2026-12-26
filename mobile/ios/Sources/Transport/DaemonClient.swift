@@ -164,7 +164,7 @@ public struct PushRegistrationStatus: Decodable, Sendable, Equatable {
     public init(registered: Bool = false, updatedAt: Date? = nil, environment: String? = nil,
                 delivery: Delivery? = nil, alerts: Bool = false, questions: Bool = false,
                 approvals: Bool = false, outcomes: Bool = false, activities: Bool = false,
-                previews: String = "private", renew: Bool = false,
+                previews: String = "full", renew: Bool = false,
                 noLiveActivity: Bool = false, activityRunning: Bool = false) {
         self.registered = registered
         self.updatedAt = updatedAt
@@ -198,7 +198,7 @@ public struct PushRegistrationStatus: Decodable, Sendable, Equatable {
             approvals: (try? c.decodeIfPresent(Bool.self, forKey: .approvals)) ?? false,
             outcomes: (try? c.decodeIfPresent(Bool.self, forKey: .outcomes)) ?? false,
             activities: (try? c.decodeIfPresent(Bool.self, forKey: .activities)) ?? false,
-            previews: (try? c.decodeIfPresent(String.self, forKey: .previews)) ?? "private",
+            previews: (try? c.decodeIfPresent(String.self, forKey: .previews)) ?? "full",
             renew: (try? c.decodeIfPresent(Bool.self, forKey: .renew)) ?? false,
             noLiveActivity: (try? c.decodeIfPresent(Bool.self, forKey: .noLiveActivity)) ?? false,
             activityRunning: (try? c.decodeIfPresent(Bool.self, forKey: .activityRunning)) ?? false
@@ -2039,12 +2039,10 @@ public actor DaemonClient {
     // `[String: Any]` request bodies this file builds by hand, which
     // JSONEncoder's `.iso8601` strategy can't reach into.
     private static func isoString(_ date: Date) -> String {
-        let formatter = ISO8601DateFormatter()
-        formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        return formatter.string(from: date)
+        CachedISO8601Parser.format(date)
     }
 
-    static func decodeJSON<T: Decodable>(_ type: T.Type, from data: Data) throws -> T {
+    nonisolated static func decodeJSON<T: Decodable>(_ type: T.Type, from data: Data) throws -> T {
         do {
             return try ProtocolDecoder.json.decode(type, from: data)
         } catch let error as DaemonError {

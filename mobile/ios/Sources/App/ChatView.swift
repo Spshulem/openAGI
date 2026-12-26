@@ -1070,17 +1070,19 @@ struct ChatConversationView: View {
             // Where the current turn stands when no reply streams here (a
             // queued follow-up running on main, another device's turn, a
             // dropped stream, main out of reach). Same model as the Mac.
-            TimelineView(.periodic(from: .now, by: 1)) { context in
-                let status = conversation.turnStatus(now: context.date)
-                // Out of reach with no turn involved is the host's banner to
-                // say, when it has one; a reply that may still be running
-                // keeps its line.
-                let saidByHost = hostShowsUnreachable && (status.kind == .offline || status.kind == .reconnecting) && status.requestId == nil
-                if status.isActive && !conversation.isStreamingHere && !saidByHost {
-                    // Left-aligned with the conversation, not centered.
-                    ChatTurnStatusLine(status: status)
-                        .padding(.horizontal, 14)
-                        .frame(maxWidth: .infinity, alignment: .leading)
+            if !conversation.isStreamingHere && (conversation.isBusy || conversation.needsPolling || conversation.offlineSince != nil) {
+                TimelineView(.periodic(from: .now, by: 1)) { context in
+                    let status = conversation.turnStatus(now: context.date)
+                    // Out of reach with no turn involved is the host's banner to
+                    // say, when it has one; a reply that may still be running
+                    // keeps its line.
+                    let saidByHost = hostShowsUnreachable && (status.kind == .offline || status.kind == .reconnecting) && status.requestId == nil
+                    if status.isActive && !saidByHost {
+                        // Left-aligned with the conversation, not centered.
+                        ChatTurnStatusLine(status: status)
+                            .padding(.horizontal, 14)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    }
                 }
             }
             if conversation.thread == .supervisor && !conversation.isReadOnly {
@@ -1752,11 +1754,15 @@ enum ApprovalCodePrompt {
         ApprovalCodeParser.extractAll(from: text)
     }
 
+    private static let approvalCodePattern = try? NSRegularExpression(
+        pattern: #"\b(?:yes|no|approve|cancel|code)\s+(\d{1,6})\b"#,
+        options: [.caseInsensitive]
+    )
+
     static func coveredApprovalCodes(from cards: [DecisionCardItem]) -> Set<String> {
         var codes = Set<String>()
-        let pattern = try? NSRegularExpression(pattern: #"\b(?:yes|no|approve|cancel|code)\s+(\d{1,6})\b"#, options: [.caseInsensitive])
         func scan(_ text: String) {
-            guard let pattern, !text.isEmpty else { return }
+            guard let pattern = approvalCodePattern, !text.isEmpty else { return }
             let range = NSRange(text.startIndex..<text.endIndex, in: text)
             for match in pattern.matches(in: text, range: range) {
                 if match.numberOfRanges >= 2, let r = Range(match.range(at: 1), in: text) {
@@ -1950,8 +1956,10 @@ struct MessageBubbleRow: View {
                 let finished = ChatToolSummary.finishedSteps(message)
                 if !finished.isEmpty { ChatToolsRow(steps: finished) }
                 if !displayText.isEmpty {
-                    let replyBlocks = MarkdownParser.replyBlocks(from: displayText)
-                    if onReplyBlock != nil && !replyBlocks.isEmpty && !message.isStreaming {
+                    let replyBlocks = (onReplyBlock != nil && !message.isStreaming)
+                        ? MarkdownParser.replyBlocks(from: displayText)
+                        : []
+                    if !replyBlocks.isEmpty {
                         VStack(alignment: .leading, spacing: Theme.Spacing.x1) {
                             ForEach(replyBlocks) { block in
                                 MarkdownContent(blocks: [block.block])

@@ -353,11 +353,29 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
         _ => (false, false),
     };
 
-    private async Task OnHubEventAsync(string name, string data)
+    private int _fleetEventPending;
+    private int _supervisorEventPending;
+
+    private Task OnHubEventAsync(string name, string data)
     {
         var (fleet, supervisor) = ClassifyEvent(name, data);
-        if (fleet && Status == ConnectionStatus.Connected) await RefreshFleetAsync();
-        if (supervisor) await Supervisor.RefreshAsync();
+        if (fleet && Status == ConnectionStatus.Connected && Interlocked.Exchange(ref _fleetEventPending, 1) == 0)
+        {
+            _ = Task.Run(async () =>
+            {
+                try { await RefreshFleetAsync(); }
+                finally { Interlocked.Exchange(ref _fleetEventPending, 0); }
+            });
+        }
+        if (supervisor && Interlocked.Exchange(ref _supervisorEventPending, 1) == 0)
+        {
+            _ = Task.Run(async () =>
+            {
+                try { await Supervisor.RefreshAsync(); }
+                finally { Interlocked.Exchange(ref _supervisorEventPending, 0); }
+            });
+        }
+        return Task.CompletedTask;
     }
 
     public async ValueTask DisposeAsync()

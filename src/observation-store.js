@@ -222,6 +222,8 @@ export class ObservationStore {
       this.db.exec("ROLLBACK");
       throw error;
     }
+    this._statsCache = null;
+    this._statsCacheAt = 0;
     return { count, mode: "sqlite" };
   }
 
@@ -271,22 +273,39 @@ export class ObservationStore {
               SELECT app || ':' || window FROM activity WHERE source_machine_id = ?
             )))`
         : "";
-      const rows = this.db.prepare(
-        `SELECT kind, ref, at, app, window, snippet(texts, 5, '<mark>', '</mark>', '…', 16) AS snippet, text
-         FROM texts WHERE texts MATCH ?
+      // Preserve exact cursor pagination when offset > 0 or large page walks are requested;
+      // use the fast BM25-bounded subquery for interactive first-page searches.
+      const useFastBm25Cap = offset === 0 && limit <= 100 && !since && !until;
+      const whereClause = `WHERE texts MATCH ?
          ${normalizedKinds ? `AND kind IN (${normalizedKinds.map(() => "?").join(", ")})` : ""}
          ${app ? "AND app = ?" : ""}
          ${since ? "AND at >= ?" : ""}
          ${until ? "AND at <= ?" : ""}
-         ${machineClause}
-         ORDER BY at DESC, kind DESC, ref DESC LIMIT ? OFFSET ?`
-      );
+         ${machineClause}`;
+      const rows = useFastBm25Cap
+        ? this.db.prepare(
+            `SELECT kind, ref, at, app, window, snippet, text
+             FROM (
+               SELECT kind, ref, at, app, window, snippet(texts, 5, '<mark>', '</mark>', '…', 16) AS snippet, text,
+                      bm25(texts) AS score
+               FROM texts ${whereClause}
+               ORDER BY score ASC
+               LIMIT ?
+             )
+             ORDER BY at DESC, kind DESC, ref DESC LIMIT ? OFFSET ?`
+          )
+        : this.db.prepare(
+            `SELECT kind, ref, at, app, window, snippet(texts, 5, '<mark>', '</mark>', '…', 16) AS snippet, text
+             FROM texts ${whereClause}
+             ORDER BY at DESC, kind DESC, ref DESC LIMIT ? OFFSET ?`
+          );
       const params = [matchExpr];
       if (normalizedKinds) params.push(...normalizedKinds);
       if (app) params.push(app);
       if (since) params.push(since);
       if (until) params.push(until);
       if (machine) { params.push(machine); params.push(machine); params.push(machine); }
+      if (useFastBm25Cap) params.push(Math.max(limit * 4, 100));
       params.push(limit, offset);
       return rows.all(...params).map(capTranscriptText);
     }
@@ -508,10 +527,16 @@ export class ObservationStore {
       try { lines = fs.readFileSync(this.fallbackPath, "utf8").split("\n").filter(Boolean).length; } catch { /* none */ }
       return { mode: "fallback-jsonl", observations: lines };
     }
+    const now = Date.now();
+    if (this._statsCache && now - this._statsCacheAt < 30_000) {
+      return { ...this._statsCache };
+    }
     const a = this.db.prepare("SELECT COUNT(*) AS n FROM activity").get();
     const f = this.db.prepare("SELECT COUNT(*) AS n FROM frames").get();
     const t = this.db.prepare("SELECT COUNT(*) AS n FROM texts").get();
-    return { mode: "sqlite", activity: a.n, frames: f.n, texts: t.n };
+    this._statsCache = { mode: "sqlite", activity: a.n, frames: f.n, texts: t.n };
+    this._statsCacheAt = now;
+    return { ...this._statsCache };
   }
 
   async prune({ olderThanDays = 90, framesOlderThanDays = 7 } = {}) {
@@ -522,6 +547,8 @@ export class ObservationStore {
     const a = this.db.prepare("DELETE FROM activity WHERE at < ?").run(cutoffActivity).changes;
     const f = this.db.prepare("DELETE FROM frames WHERE captured_at < ?").run(cutoffFrames).changes;
     const t = this.db.prepare("DELETE FROM texts WHERE at < ? OR (kind='frame' AND at < ?)").run(cutoffActivity, cutoffFrames).changes;
+    this._statsCache = null;
+    this._statsCacheAt = 0;
     return { activity: a, frames: f, texts: t };
   }
 }

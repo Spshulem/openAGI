@@ -2206,13 +2206,19 @@ export class CodingStore {
     params.push(cap);
 
     const rows = this.db.prepare(`
-      SELECT event_id, chat_id, project_id, host_node_id, source_kind, archived, ts, role,
-             snippet(coding_events, 8, '<mark>', '</mark>', '…', 14) AS snippet
-      FROM coding_events
-      WHERE ${where.join(" AND ")}
+      SELECT event_id, chat_id, project_id, host_node_id, source_kind, archived, ts, role, snippet
+      FROM (
+        SELECT event_id, chat_id, project_id, host_node_id, source_kind, archived, ts, role,
+               snippet(coding_events, 8, '<mark>', '</mark>', '…', 14) AS snippet,
+               bm25(coding_events) AS score
+        FROM coding_events
+        WHERE ${where.join(" AND ")}
+        ORDER BY score ASC
+        LIMIT ?
+      )
       ORDER BY ts DESC
       LIMIT ?
-    `).all(...params);
+    `).all(...params.slice(0, -1), Math.max(cap * 4, 100), cap);
 
     return rows
       .filter((r) => {

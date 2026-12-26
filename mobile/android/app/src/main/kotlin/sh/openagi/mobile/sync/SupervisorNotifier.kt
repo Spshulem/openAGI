@@ -68,6 +68,10 @@ object SupervisorNotifier {
         )
     }
 
+    fun cancelQuestion(context: Context, questionId: String) {
+        NotificationManagerCompat.from(context).cancel(SupervisorAlerts.notificationId(questionId))
+    }
+
     // Brings the shade in line with the daemon's open questions. Closing is
     // always applied, so a question answered on the Mac disappears here too.
     // Posting is skipped while notifications are off, and a skipped question
@@ -278,7 +282,8 @@ object SupervisorNotifier {
                 .setStyle(NotificationCompat.BigTextStyle().bigText(text).setBigContentTitle(title))
         }
         question.createdAt?.let { builder.setWhen(it.toEpochMilli()).setShowWhen(true) }
-        SupervisorAlerts.actionOptions(question).forEachIndexed { index, option ->
+        val optionActions = SupervisorAlerts.actionOptions(question)
+        optionActions.forEachIndexed { index, option ->
             val label = SupervisorAlerts.cap(option.trim(), ACTION_LABEL_MAX)
             // A button tap relays text to a live coding agent, so it must not
             // work from a locked phone showing full notification content.
@@ -290,13 +295,21 @@ object SupervisorNotifier {
         }
         // Typed text goes through the same answer route as the buttons, to
         // this question's own thread. The same unlock rule.
-        if (SupervisorAlerts.acceptsReply(question)) {
+        val hasReply = SupervisorAlerts.acceptsReply(question)
+        if (hasReply) {
             val input = RemoteInput.Builder(KEY_REPLY_TEXT).setLabel("Reply to the agent").build()
             builder.addAction(
                 NotificationCompat.Action.Builder(0, "Reply", replyIntent(context, question.id))
                     .addRemoteInput(input)
                     .setAllowGeneratedReplies(false)
                     .setAuthenticationRequired(true)
+                    .build(),
+            )
+        }
+        val usedActions = optionActions.size + (if (hasReply) 1 else 0)
+        if (usedActions < 3) {
+            builder.addAction(
+                NotificationCompat.Action.Builder(0, "Dismiss", dismissIntent(context, question.id))
                     .build(),
             )
         }
@@ -362,6 +375,15 @@ object SupervisorNotifier {
         intent.identifier = "reply/$questionId"
         val requestCode = "$questionId\u0000reply".hashCode()
         return PendingIntent.getBroadcast(context, requestCode, intent, PendingIntent.FLAG_MUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
+    }
+
+    private fun dismissIntent(context: Context, questionId: String): PendingIntent {
+        val intent = Intent(context, SupervisorAnswerReceiver::class.java)
+            .setAction(SupervisorAnswerReceiver.ACTION_DISMISS)
+            .putExtra(EXTRA_QUESTION_ID, questionId)
+        intent.identifier = "dismiss/$questionId"
+        val requestCode = "$questionId\u0000dismiss".hashCode()
+        return PendingIntent.getBroadcast(context, requestCode, intent, PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
     }
 
     private fun answerIntent(context: Context, questionId: String, answer: String, index: Int): PendingIntent {

@@ -733,3 +733,28 @@ test("KV errors fail open", async () => {
   assert.equal((await send({ pass, type: "alert", sealed: SEALED }, env)).json.ok, true);
   assert.deepEqual((await call("/v1/unregister", { pass }, env)).json, { ok: true });
 });
+
+test("activityToken enables direct port-443 activity-update and activity-end fallback when broadcast channel is absent", async () => {
+  const activityToken = "bb".repeat(32);
+  // Force Broadcast Channel creation to fail so relay stores activityToken without ch.
+  responder = (url) => {
+    if (String(url).includes("/channels")) return new Response("unavailable", { status: 503 });
+    return defaultResponder(url);
+  };
+  const r0 = await call("/v1/register", { deviceToken: DEVICE, startToken: START, activityToken, env: "sandbox" });
+  assert.equal(r0.status, 200);
+  assert.ok(typeof r0.json.pass === "string" && r0.json.pass.startsWith("p1."));
+  const pass = r0.json.pass;
+  responder = defaultResponder;
+  calls = [];
+  const u = await send({ pass, type: "activity-update", sealed: SEALED });
+  assert.equal(u.json.ok, true);
+  assert.equal(calls[0].url, `https://api.sandbox.push.apple.com/3/device/${activityToken}`);
+  assert.equal(calls[0].init.headers["apns-topic"], `${BUNDLE}.push-type.liveactivity`);
+  assert.equal(calls[0].init.headers["apns-push-type"], "liveactivity");
+  calls = [];
+  const e = await send({ pass, type: "activity-end", sealed: SEALED });
+  assert.equal(e.json.ok, true);
+  assert.equal(calls[0].url, `https://api.sandbox.push.apple.com/3/device/${activityToken}`);
+  assert.equal(calls[0].body.aps.event, "end");
+});

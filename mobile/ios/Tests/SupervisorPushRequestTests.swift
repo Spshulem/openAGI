@@ -373,14 +373,14 @@ final class SupervisorPushRequestTests: XCTestCase {
     }
 
     func testPushStatusReadbackDoesNotNeedTheRelayPass() async throws {
-        respond(200, #"{"registered":true,"updatedAt":"2026-12-13T21:00:00Z","alerts":true,"questions":true,"approvals":true,"outcomes":true,"activities":true,"previews":"private","renew":false,"noLiveActivity":false,"activityRunning":false}"#)
+        respond(200, #"{"registered":true,"updatedAt":"2026-12-13T21:00:00Z","alerts":true,"questions":true,"approvals":true,"outcomes":true,"activities":true,"previews":"full","renew":false,"noLiveActivity":false,"activityRunning":false}"#)
         let status = try await makeClient().pushRegistrationStatus()
         XCTAssertTrue(status.registered)
         XCTAssertTrue(status.alerts)
         XCTAssertTrue(status.questions)
         XCTAssertTrue(status.approvals)
         XCTAssertTrue(status.outcomes)
-        XCTAssertEqual(status.previews, "private")
+        XCTAssertEqual(status.previews, "full")
         XCTAssertEqual(StubProtocol.lastRequest?.url?.path, "/mobile/push/status")
     }
 

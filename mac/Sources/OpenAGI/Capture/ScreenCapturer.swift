@@ -153,21 +153,17 @@ final class ScreenCapturer {
       consecutiveFailures = 0
       CapturePermissions.shared.noteCaptureFailure(nil)
       let uid = UUID().uuidString
-      let nsImage = NSImage(cgImage: cgImage, size: .zero)
-
-      // Thumbnail (640px wide max, JPEG 50%) — best-effort.
+      // Compress thumbnail and copy OCR pixels off the main thread so capture
+      // ticks never stall SwiftUI scrolling or input handling.
       let thumbPath = thumbnailsDir.appendingPathComponent("\(uid).jpg").path
-      let savedThumbnailPath = saveThumbnail(
-        image: nsImage,
-        to: thumbPath,
-        maxWidth: 640,
-        quality: 0.5) ? thumbPath : nil
-
-      // OCR off the main thread, on a copy whose pixels this process owns:
-      // the captured image may not still be readable by the time the queue
-      // gets to it (the thumbnail, saved just above, always has the content).
-      let ocrImage = Self.ownedCopyForOCR(cgImage)
       ocrQueue.async {
+        let nsImage = NSImage(cgImage: cgImage, size: .zero)
+        let savedThumbnailPath = Self.saveThumbnail(
+          image: nsImage,
+          to: thumbPath,
+          maxWidth: 640,
+          quality: 0.5) ? thumbPath : nil
+        let ocrImage = Self.ownedCopyForOCR(cgImage)
         Self.runOcr(image: ocrImage) { text, confidence in
           CaptureStorage.shared.recordFrame(
             uid: uid,
@@ -389,7 +385,7 @@ final class ScreenCapturer {
     return ctx.makeImage() ?? image
   }
 
-  private func saveThumbnail(image: NSImage, to path: String, maxWidth: CGFloat, quality: Double) -> Bool {
+  nonisolated private static func saveThumbnail(image: NSImage, to path: String, maxWidth: CGFloat, quality: Double) -> Bool {
     autoreleasepool {
       guard let tiff = image.tiffRepresentation,
             let rep = NSBitmapImageRep(data: tiff) else { return false }

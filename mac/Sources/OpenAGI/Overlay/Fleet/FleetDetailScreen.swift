@@ -239,7 +239,7 @@ struct FleetDetailScreen: View {
       .buttonStyle(.borderless).font(.system(size: 10))
       .disabled(busy || offline)
       .help(summary.muted ? "Watch and nudge this thread again" : "No nudge or question about this thread for a day")
-      Button("Fleet page") { AppState.shared.openDashboard(path: "/fleet") }
+      Button("Open in Workspace") { SupervisorWindowController.shared.show(channel: .sessions) }
         .buttonStyle(.borderless).font(.system(size: 10))
       Spacer(minLength: 0)
       if busy { ProgressView().controlSize(.small) }

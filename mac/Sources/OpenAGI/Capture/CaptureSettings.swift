@@ -1,4 +1,5 @@
 import Foundation
+import SupervisorChannelsKit
 
 // Persistent capture settings — written to ~/Library/Application Support/OpenAGI/capture/settings.json.
 // Loaded at app start; mutated from the SwiftUI privacy panel and the tray menu.
@@ -206,7 +207,7 @@ final class CaptureSettings: ObservableObject {
     let isFreshInstall = parsed == nil
 
     self.enabled = (loaded["enabled"] as? Bool) ?? false
-    if let s = loaded["pausedUntil"] as? String, let d = ISO8601DateFormatter().date(from: s) {
+    if let s = loaded["pausedUntil"] as? String, let d = CachedISO8601Parser.parse(s) {
       self.pausedUntil = d
     } else {
       self.pausedUntil = nil
@@ -290,13 +291,32 @@ final class CaptureSettings: ObservableObject {
   /// `(?i)`. A pattern that fails to compile falls back to a literal
   /// case-insensitive substring test instead of being silently dropped — a
   /// typo in a user's regex used to turn that exclusion into a no-op.
+  private nonisolated static let regexCacheLock = NSLock()
+  private nonisolated(unsafe) static var compiledPatternCache: [String: Result<NSRegularExpression, Error>] = [:]
+
+  private nonisolated static func cachedRegex(for pattern: String) -> NSRegularExpression? {
+    regexCacheLock.lock()
+    defer { regexCacheLock.unlock() }
+    if let existing = compiledPatternCache[pattern] {
+      return try? existing.get()
+    }
+    do {
+      let re = try NSRegularExpression(pattern: pattern, options: [.caseInsensitive])
+      compiledPatternCache[pattern] = .success(re)
+      return re
+    } catch {
+      compiledPatternCache[pattern] = .failure(error)
+      return nil
+    }
+  }
+
   nonisolated static func titleIsExcluded(_ title: String?, patterns: [String]) -> Bool {
     guard let title, !title.isEmpty else { return false }
     let range = NSRange(location: 0, length: title.utf16.count)
     for pattern in patterns {
       let p = pattern.trimmingCharacters(in: .whitespacesAndNewlines)
       if p.isEmpty { continue }
-      if let re = try? NSRegularExpression(pattern: p, options: [.caseInsensitive]) {
+      if let re = cachedRegex(for: p) {
         if re.firstMatch(in: title, range: range) != nil { return true }
       } else if title.range(of: p, options: [.caseInsensitive]) != nil {
         return true
@@ -411,7 +431,7 @@ final class CaptureSettings: ObservableObject {
       "textRetentionDays": textRetentionDays,
       "maxDiskBytes": maxDiskBytes
     ]
-    if let until = pausedUntil { payload["pausedUntil"] = ISO8601DateFormatter().string(from: until) }
+    if let until = pausedUntil { payload["pausedUntil"] = CachedISO8601Parser.format(until) }
     let data = try? JSONSerialization.data(withJSONObject: payload, options: [.prettyPrinted, .sortedKeys])
     if let data = data { try? data.write(to: Self.settingsPath, options: [.atomic]) }
   }

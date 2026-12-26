@@ -20,6 +20,11 @@ enum SupervisorGlanceBuilder {
 
     /// Store the glance for widgets and reload them when it changed.
     static func publish(_ state: FleetState, decisions: [SupervisorCard]) {
-        if SupervisorGlanceFile.save(glance(from: state, decisions: decisions)) { WidgetReload.reloadGlance() }
+        let snapshot = glance(from: state, decisions: decisions)
+        Task.detached(priority: .utility) {
+            if SupervisorGlanceFile.save(snapshot) {
+                WidgetReload.reloadGlance()
+            }
+        }
     }
 }

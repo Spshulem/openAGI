@@ -68,11 +68,11 @@ fun TodayScreen(
 ) {
     val store = remember(credentials) { SnapshotStore(Credentials.workspaceDirectory(context, credentials)) }
     val queue = remember(credentials) { OutboundQueue(Credentials.workspaceDirectory(context, credentials)) }
-    val client = remember { DaemonClient(credentials.server, credentials.nodeId, credentials.token) }
-    val coordinator = remember {
+    val client = remember(credentials) { DaemonClient(credentials.server, credentials.nodeId, credentials.token) }
+    val coordinator = remember(credentials) {
         RefreshCoordinator(client, store, queue, onSnapshotChanged = { runCatching { TodayWidget().updateAll(context) } })
     }
-    var snapshot by remember { mutableStateOf(store.load()) }
+    var snapshot by remember(credentials) { mutableStateOf<Snapshot?>(null) }
     var completingIds by remember { mutableStateOf(setOf<String>()) }
     var connectionIssue by remember { mutableStateOf<String?>(null) }
     var showingFallback by remember { mutableStateOf(false) }
@@ -86,14 +86,18 @@ fun TodayScreen(
         else -> ConnectionState.Synced(credentials.server, current.ageInMinutes())
     }
 
-    LaunchedEffect(resumeSignal) {
+    LaunchedEffect(credentials) {
+        snapshot = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) { store.load() }
+    }
+
+    LaunchedEffect(resumeSignal, credentials) {
         connectionIssue = when (val result = coordinator.refresh()) {
             is RefreshOutcome.MainUnavailable -> if (result.pairingRequired) "This worker needs authorization from main. Your phone pairing is kept. Reconnect the worker to main, then refresh."
                 else "Couldn't reach the main agent through this worker. Your saved data and pairing are kept."
             is RefreshOutcome.Offline -> "Can't reach your server. Showing saved data."
             else -> null
         }
-        snapshot = store.load()
+        snapshot = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) { store.load() }
     }
 
     fun completeTask(task: TaskItem) {

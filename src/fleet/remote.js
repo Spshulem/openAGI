@@ -38,7 +38,7 @@ function relayAnswerActor(actor) {
 }
 
 const THREAD_ROUTE = new RegExp(String.raw`^\/fleet\/api\/(state|scan|reconcile|walkthrough|mode|send|owner-directive|delivery-hold|handoff-files|screen(?:\/website)?|click|feedback|diagnose|load-balancer|analytics|organ|hooks\/turn-settled|search|search\/(index|reindex)|workspaces|hierarchy|portfolio|requests|requests\/[A-Za-z0-9_-]{1,80}\/status|ask-supervisor|catch-up\/actions|active-work|active-work\/scan|active-work\/[A-Za-z0-9_-]{1,80}\/(act|verify)|cleanup\/(candidates|closeout|archive)|secrets\/deliver|projects|projects\/[A-Za-z0-9_.%-]{1,120}|themes\/sync|dispatch|repo-status|prs\/audit|preferences|checkin-job|stall-review-job|route|tasks\/claim|sessions\/(start|lifecycle|tag)|cards\/batch|cards\/[A-Za-z0-9:%_-]{1,160}\/(?:act|admin-merge)|suggestions|suggestions\/[A-Za-z0-9_-]{1,80}|fixes|fixes\/[A-Za-z0-9_-]{1,80}\/(stop|revise)|apps\/(conductor|codex)\/(open|quit|restart|running)|questions\/[A-Za-z0-9_-]{1,80}|actions\/[A-Za-z0-9_-]{1,80}\/send|threads\/(?:${THREAD_KIND_PATTERN})(:|%3A)[A-Za-z0-9_.-]{1,120}(\/(push|mute|unmute|transcript|organize|archive|unarchive|settings|failover|file|live))?)$`);
-const LIGHTWEIGHT_REMOTE_ROUTES = /^\/fleet\/api\/(checkin-job|stall-review-job|owner-directive|delivery-hold|load-balancer|analytics|hierarchy|search|workspaces|portfolio|requests(?:\/[A-Za-z0-9_-]{1,80}\/status)?|ask-supervisor|prs\/audit|repo-status|diagnose|organ|cleanup\/candidates|screen\/website|projects(?:\/[A-Za-z0-9_.%-]{1,120})?|threads\/[^/]+\/(?:transcript|organize|settings)|hooks\/turn-settled)$/;
+const LIGHTWEIGHT_REMOTE_ROUTES = /^\/fleet\/api\/(checkin-job|stall-review-job|owner-directive|delivery-hold|load-balancer|analytics|hierarchy|search(?:\/index)?|workspaces|portfolio|active-work|suggestions|catch-up\/actions|fixes|feedback|preferences|requests(?:\/[A-Za-z0-9_-]{1,80}\/status)?|ask-supervisor|prs\/audit|repo-status|diagnose|organ|cleanup\/candidates|screen\/website|projects(?:\/[A-Za-z0-9_.%-]{1,120})?|threads\/[^/]+\/(?:transcript|organize|settings|file)|hooks\/turn-settled)$/;
 
 // Exactly the fleet requests main may send this computer's capability. A
 // worker-only fleet computer serves this same set locally
@@ -1352,6 +1352,10 @@ export class RemoteFleetSupervisor {
     };
     const timeoutMs = options?.deep === true ? 18_000 : 12_000;
     const peerTimeoutMs = options?.deep === true ? 12_000 : 6_000;
+    const peerGraceAfterPrimaryMs = options?.deep === true ? 2_500 : 500;
+    this._searchPeerBreakers ??= new Map();
+    const nowMs = Date.now();
+    const healthyPeerNodes = [];
     const isTimeoutErr = (err) => /timeout|timed out|abort/i.test(String(err?.message ?? err ?? ''));
     const coverage = {
       primaryNodeId: this.nodeId ?? 'primary',
@@ -1360,8 +1364,31 @@ export class RemoteFleetSupervisor {
       nodesTimedOut: [],
       nodesFailed: []
     };
+    for (const peer of peerNodes.slice(0, 4)) {
+      const br = this._searchPeerBreakers.get(peer.nodeId);
+      if (br && br.openUntil > nowMs) {
+        coverage.nodesTimedOut.push(peer.nodeId);
+      } else {
+        healthyPeerNodes.push(peer);
+      }
+    }
+    const recordPeerResult = (nodeId, outcome) => {
+      if (outcome === 'ok') {
+        this._searchPeerBreakers.delete(nodeId);
+      } else if (outcome === 'timeout') {
+        const prev = this._searchPeerBreakers.get(nodeId) ?? { failures: 0, openUntil: 0 };
+        const failures = prev.failures + 1;
+        this._searchPeerBreakers.set(nodeId, {
+          failures,
+          openUntil: failures >= 2 ? Date.now() + 60_000 : 0
+        });
+      }
+    };
     let primaryRes = null;
     let primaryError = null;
+    let primaryDone = false;
+    let primarySettledResolve = null;
+    const primarySettled = new Promise((resolve) => { primarySettledResolve = resolve; });
     const allowPrimaryFailover = peerNodes.length === 0;
     const primaryPromise = (async () => {
       try {
@@ -1385,6 +1412,9 @@ export class RemoteFleetSupervisor {
           if (isTimeoutErr(error)) coverage.nodesTimedOut.push(this.nodeId ?? 'primary');
           else coverage.nodesFailed.push(this.nodeId ?? 'primary');
         }
+      } finally {
+        primaryDone = true;
+        primarySettledResolve?.();
       }
     })();
 
@@ -1399,65 +1429,110 @@ export class RemoteFleetSupervisor {
 
     // Fan out to peer nodes IN PARALLEL with the primary hub search using a
     // bounded budget so one slow/offline peer can never stall Command-K Deep Search.
+    let finalized = false;
     let peerResponded = false;
-    const peerPromise = Promise.all(peerNodes.slice(0, 4).map(async (peer) => {
+    const peerItemsByNode = healthyPeerNodes.map((peer) => {
       coverage.nodesQueried.push(peer.nodeId);
-      try {
-        const res = await this.runtime.nodeCapabilities.dispatch(
-          peer.nodeId,
-          'fleet-supervisor',
-          'request',
-          { method: 'GET', path: '/fleet/api/search', body: fetchOptions },
-          { timeoutMs: peerTimeoutMs }
-        );
-        if (res?.response?.status === 200 && Array.isArray(res.response.body?.results)) {
-          peerResponded = true;
-          coverage.nodesSucceeded.push(peer.nodeId);
-          const peerItems = res.response.body.scoredResults ?? res.response.body.results;
-          for (const item of peerItems) {
-            this._rememberThreadOwner(item?.key, peer.nodeId);
+      const task = (async () => {
+        try {
+          const res = await this.runtime.nodeCapabilities.dispatch(
+            peer.nodeId,
+            'fleet-supervisor',
+            'request',
+            { method: 'GET', path: '/fleet/api/search', body: fetchOptions },
+            { timeoutMs: peerTimeoutMs }
+          );
+          if (res?.response?.status === 200 && Array.isArray(res.response.body?.results)) {
+            peerResponded = true;
+            recordPeerResult(peer.nodeId, 'ok');
+            if (!finalized) coverage.nodesSucceeded.push(peer.nodeId);
+            const peerItems = res.response.body.scoredResults ?? res.response.body.results;
+            for (const item of peerItems) {
+              this._rememberThreadOwner(item?.key, peer.nodeId);
+            }
+            return peerItems;
           }
-          return peerItems;
-        }
-        if (res?.response?.status !== 404 && !res?.unsupportedRoute) {
-          coverage.nodesFailed.push(peer.nodeId);
-          return [];
-        }
-      } catch (err) {
-        // Only fall back to /fleet/api/state for legacy nodes that don't expose
-        // /fleet/api/search — never burn another timeout when a peer already timed out.
-        const msg = String(err?.message ?? '');
-        if (/timeout|timed out|abort/i.test(msg)) {
-          coverage.nodesTimedOut.push(peer.nodeId);
-          return [];
-        }
-      }
-      try {
-        const stateRes = await this.runtime.nodeCapabilities.dispatch(
-          peer.nodeId,
-          'fleet-supervisor',
-          'request',
-          { method: 'GET', path: '/fleet/api/state' },
-          { timeoutMs: Math.min(4000, peerTimeoutMs) }
-        );
-        if (stateRes?.state) {
-          peerResponded = true;
-          coverage.nodesSucceeded.push(peer.nodeId);
-          const peerItems = searchFleet(stateRes.state, { natural: true, ...fetchOptions, includeScores: true }).scoredResults
-            ?? searchFleet(stateRes.state, { natural: true, ...fetchOptions }).results;
-          for (const item of peerItems) {
-            this._rememberThreadOwner(item?.key, peer.nodeId);
+          if (res?.response?.status !== 404 && !res?.unsupportedRoute) {
+            if (!finalized) coverage.nodesFailed.push(peer.nodeId);
+            return [];
           }
-          return peerItems;
+        } catch (err) {
+          // Only fall back to /fleet/api/state for legacy nodes that don't expose
+          // /fleet/api/search — never burn another timeout when a peer already timed out.
+          const msg = String(err?.message ?? '');
+          if (/timeout|timed out|abort/i.test(msg)) {
+            recordPeerResult(peer.nodeId, 'timeout');
+            if (!finalized && !coverage.nodesTimedOut.includes(peer.nodeId)) coverage.nodesTimedOut.push(peer.nodeId);
+            return [];
+          }
         }
-      } catch (err) {
-        if (isTimeoutErr(err)) coverage.nodesTimedOut.push(peer.nodeId);
-        else coverage.nodesFailed.push(peer.nodeId);
-      }
-      return [];
-    }));
+        try {
+          const stateRes = await this.runtime.nodeCapabilities.dispatch(
+            peer.nodeId,
+            'fleet-supervisor',
+            'request',
+            { method: 'GET', path: '/fleet/api/state' },
+            { timeoutMs: Math.min(4000, peerTimeoutMs) }
+          );
+          if (stateRes?.state) {
+            peerResponded = true;
+            recordPeerResult(peer.nodeId, 'ok');
+            if (!finalized) coverage.nodesSucceeded.push(peer.nodeId);
+            const peerItems = searchFleet(stateRes.state, { natural: true, ...fetchOptions, includeScores: true }).scoredResults
+              ?? searchFleet(stateRes.state, { natural: true, ...fetchOptions }).results;
+            for (const item of peerItems) {
+              this._rememberThreadOwner(item?.key, peer.nodeId);
+            }
+            return peerItems;
+          }
+        } catch (err) {
+          if (isTimeoutErr(err)) {
+            recordPeerResult(peer.nodeId, 'timeout');
+            if (!finalized && !coverage.nodesTimedOut.includes(peer.nodeId)) coverage.nodesTimedOut.push(peer.nodeId);
+          } else if (!finalized) {
+            coverage.nodesFailed.push(peer.nodeId);
+          }
+        }
+        return [];
+      })();
+      return { peer, task };
+    });
 
-    const [, peerLists] = await Promise.all([primaryPromise, peerPromise]);
+    const peerPromise = Promise.all(peerItemsByNode.map((p) => p.task));
+    let peerLists;
+    if (healthyPeerNodes.length === 0) {
+      await primaryPromise;
+      peerLists = [];
+    } else {
+      let graceTimer = null;
+      const hedgedPeers = primarySettled.then(async () => {
+        if (primaryError) return await peerPromise;
+        const settled = peerItemsByNode.map(() => false);
+        const results = peerItemsByNode.map(() => []);
+        const wrapped = peerItemsByNode.map((entry, idx) => entry.task.then((items) => {
+          settled[idx] = true;
+          results[idx] = items;
+        }));
+        await Promise.race([
+          Promise.all(wrapped),
+          new Promise((resolve) => {
+            graceTimer = setTimeout(resolve, peerGraceAfterPrimaryMs);
+            graceTimer.unref?.();
+          })
+        ]);
+        if (graceTimer) clearTimeout(graceTimer);
+        for (let i = 0; i < peerItemsByNode.length; i += 1) {
+          if (!settled[i]) {
+            const nid = peerItemsByNode[i].peer.nodeId;
+            if (!coverage.nodesTimedOut.includes(nid)) coverage.nodesTimedOut.push(nid);
+            recordPeerResult(nid, 'timeout');
+          }
+        }
+        return results;
+      });
+      [, peerLists] = await Promise.all([primaryPromise, hedgedPeers]);
+    }
+    finalized = true;
 
     if (primaryError && !peerResponded) {
       if (coverage.nodesTimedOut.length > 0 && !/timed? out/i.test(String(primaryError?.message ?? ''))) {

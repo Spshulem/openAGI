@@ -66,4 +66,59 @@ internal static class CollectionSync
         target.Clear();
         foreach (var item in source) target.Add(item);
     }
+
+    /// Key-based diff sync: preserves unchanged row identities and updates
+    /// changed rows in place instead of clearing the entire collection.
+    public static void SyncTo<T, TKey>(
+        this System.Collections.ObjectModel.ObservableCollection<T> target,
+        IReadOnlyList<T> source,
+        Func<T, TKey> keySelector,
+        Func<T, T, bool> contentEquals) where TKey : notnull
+    {
+        var sameOrder = target.Count == source.Count
+            && target.Zip(source).All(p => EqualityComparer<TKey>.Default.Equals(keySelector(p.First), keySelector(p.Second)));
+        if (sameOrder)
+        {
+            for (var i = 0; i < source.Count; i++)
+            {
+                if (!contentEquals(target[i], source[i])) target[i] = source[i];
+            }
+            return;
+        }
+        var targetKeys = new HashSet<TKey>(target.Select(keySelector));
+        var sourceKeys = new HashSet<TKey>(source.Select(keySelector));
+        for (var i = target.Count - 1; i >= 0; i--)
+        {
+            if (!sourceKeys.Contains(keySelector(target[i]))) target.RemoveAt(i);
+        }
+        for (var i = 0; i < source.Count; i++)
+        {
+            var desiredKey = keySelector(source[i]);
+            if (i < target.Count && EqualityComparer<TKey>.Default.Equals(keySelector(target[i]), desiredKey))
+            {
+                if (!contentEquals(target[i], source[i])) target[i] = source[i];
+            }
+            else if (targetKeys.Contains(desiredKey))
+            {
+                var existingIdx = -1;
+                for (var j = i + 1; j < target.Count; j++)
+                {
+                    if (EqualityComparer<TKey>.Default.Equals(keySelector(target[j]), desiredKey)) { existingIdx = j; break; }
+                }
+                if (existingIdx >= 0)
+                {
+                    target.Move(existingIdx, i);
+                    if (!contentEquals(target[i], source[i])) target[i] = source[i];
+                }
+                else
+                {
+                    target.Insert(i, source[i]);
+                }
+            }
+            else
+            {
+                target.Insert(i, source[i]);
+            }
+        }
+    }
 }

@@ -46,7 +46,15 @@ async function gitRun(args, cwd = REPO_ROOT) {
 }
 
 async function defaultInstallDeps(cwd = REPO_ROOT) {
-  await execFileAsync("npm", ["install", "--omit=dev", "--no-audit", "--no-fund"], { cwd, timeout: 300000 });
+  const hasLockfile = fs.existsSync(path.join(cwd, "package-lock.json"));
+  const args = hasLockfile
+    ? ["ci", "--omit=dev", "--ignore-scripts", "--no-audit", "--no-fund"]
+    : ["install", "--omit=dev", "--ignore-scripts", "--no-audit", "--no-fund"];
+  await execFileAsync("npm", args, { cwd, timeout: 300000 });
+}
+
+function isPackagedMacAppBundle(rootDir = REPO_ROOT, execPath = process.execPath) {
+  return String(rootDir).includes(".app/Contents/") || String(execPath).includes(".app/Contents/");
 }
 
 function parseSemver(raw) {
@@ -279,7 +287,16 @@ async function applyReleaseArchiveUpdate(status, {
 
 // Inspect the checkout vs its upstream. Pure read (a `git fetch` + rev compares,
 // or a GitHub Releases check on portable non-git Linux installs).
-export async function checkForUpdate({ run = gitRun, release = null } = {}) {
+export async function checkForUpdate({ run = gitRun, release = null, rootDir = REPO_ROOT, execPath = process.execPath } = {}) {
+  if (run === gitRun && !release && isPackagedMacAppBundle(rootDir, execPath)) {
+    return {
+      ok: true,
+      mode: "app-bundle",
+      managedBy: "sparkle",
+      updateAvailable: false,
+      reason: "Managed by OpenAGI.app desktop updates (Sparkle). Use OpenAGI menu bar → Check for Updates."
+    };
+  }
   let branch, current;
   try {
     branch = await run(["rev-parse", "--abbrev-ref", "HEAD"]);

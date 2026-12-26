@@ -119,6 +119,6 @@
   <key>SUAutomaticallyUpdate</key>
   <true/>
   <key>SUScheduledCheckInterval</key>
-  <integer>86400</integer>
+  <integer>14400</integer>
 </dict>
 </plist>

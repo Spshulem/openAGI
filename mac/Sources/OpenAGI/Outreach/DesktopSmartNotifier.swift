@@ -1,4 +1,5 @@
 import Foundation
+import SupervisorChannelsKit
 import UserNotifications
 
 /// Smart macOS Notification Center alerts for:
@@ -206,18 +207,11 @@ final class DesktopSmartNotifier {
   }
 
   nonisolated static func parseISO(_ value: String) -> Date? {
-    let withFrac = ISO8601DateFormatter()
-    withFrac.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-    if let d = withFrac.date(from: value) { return d }
-    let plain = ISO8601DateFormatter()
-    plain.formatOptions = [.withInternetDateTime]
-    return plain.date(from: value)
+    CachedISO8601Parser.parse(value)
   }
 
   nonisolated static func formatISO(_ date: Date) -> String {
-    let fmt = ISO8601DateFormatter()
-    fmt.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-    return fmt.string(from: date)
+    CachedISO8601Parser.format(date, fractionalSeconds: true)
   }
 
   nonisolated static func questionIdentifier(for questionId: String) -> String {

@@ -99,11 +99,11 @@ test("dockless scheduled updates use one visible reminder and notification taps 
 
   const app = code(APP);
   const updateRoute = app.indexOf("UpdateController.isUpdateNotification(response)");
-  const dashboardRoute = app.indexOf("AppState.shared.openDashboard(path: path)");
+  const dashboardRoute = app.indexOf("AppState.shared.openWorkspacePath(path)");
   assert.ok(updateRoute >= 0, "AppDelegate must recognize update-notification taps");
   assert.ok(
     dashboardRoute > updateRoute,
-    "update taps must be handled before the generic dashboard notification route"
+    "update taps must be handled before the generic Workspace notification route"
   );
   assert.match(app, /UpdateController\.shared\.handleUpdateNotificationTap\(\)/);
 });

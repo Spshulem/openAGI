@@ -2,6 +2,109 @@ import SwiftUI
 
 struct OverlayView: View {
   @ObservedObject var state = OverlayState.shared
+  var onCollapse: () -> Void = {}
+  var onExpand: () -> Void = {}
+  var onContentChange: () -> Void = {}
+  var onDragBegan: () -> Void = {}
+  var onDragEnded: (NSPoint) -> Void = { _ in }
+
+  var body: some View {
+    Group {
+      if state.expanded {
+        OverlayExpandedView(
+          onCollapse: onCollapse,
+          onContentChange: onContentChange,
+          onDragBegan: onDragBegan,
+          onDragEnded: onDragEnded
+        )
+        .transition(.asymmetric(
+          insertion: .scale(scale: 0.96, anchor: .top).combined(with: .opacity),
+          removal: .opacity
+        ))
+      } else {
+        OverlayPillView(
+          onExpand: onExpand,
+          onDragBegan: onDragBegan,
+          onDragEnded: onDragEnded
+        )
+        .transition(.scale(scale: 0.8).combined(with: .opacity))
+      }
+    }
+    .animation(.spring(response: 0.28, dampingFraction: 0.85), value: state.expanded)
+    .onChange(of: state.expanded) { _, _ in onContentChange() }
+  }
+}
+
+private struct OverlayPillView: View {
+  @ObservedObject var state = OverlayState.shared
+  @ObservedObject var outreach = OutreachConsumer.shared
+  @ObservedObject var approvals = PendingApprovalConsumer.shared
+  @ObservedObject var brief = BriefConsumer.shared
+  @ObservedObject var fleet = FleetConsumer.shared
+  @State private var pillHovered = false
+
+  var onExpand: () -> Void
+  var onDragBegan: () -> Void
+  var onDragEnded: (NSPoint) -> Void
+
+  private var visibleOutreach: [OutreachItem] {
+    outreach.items.filter { item in
+      item.type != "pending-action" && !fleet.lists(item)
+    }
+  }
+
+  private var pillBadgeCount: Int {
+    AttentionBadge.count(
+      briefKeys: brief.items.map { item in
+        item.entityRef.map { "\($0.kind):\($0.id)" } ?? "brief:\(item.id)"
+      },
+      outreach: visibleOutreach, approvalIDs: approvals.items.map(\.id),
+      fleetIDs: fleet.available
+        ? AttentionBadge.actionableFleetIDs(fleet.questions.map { (id: $0.id, needsYou: $0.needsYou) })
+        : [])
+  }
+
+  var body: some View {
+    ZStack {
+      Circle().fill(WorkspaceTheme.live).frame(width: 18, height: 18)
+      if pillBadgeCount > 0 {
+        Text(AttentionBadge.label(pillBadgeCount))
+          .lineLimit(1)
+          .minimumScaleFactor(0.7)
+          .font(.system(size: 9, weight: .bold)).foregroundColor(.white)
+      }
+    }
+    .padding(9)
+    .background {
+      if #available(macOS 26.0, *) {
+        Color.clear.glassEffect(.regular, in: Circle())
+      } else {
+        Circle().fill(.ultraThinMaterial)
+      }
+    }
+    .overlay(Circle().strokeBorder(.white.opacity(pillHovered ? 0.25 : 0.1), lineWidth: 1))
+    .scaleEffect(pillHovered ? 1.08 : 1.0)
+    .animation(.easeOut(duration: 0.12), value: pillHovered)
+    .allowsHitTesting(false)
+    .accessibilityHidden(true)
+    .frame(width: 44, height: 44)
+    .overlay {
+      OverlayDragHandle(
+        onClick: {
+          withAnimation(.spring(response: 0.28, dampingFraction: 0.85)) { state.expanded = true }
+          onExpand()
+        },
+        onHover: { pillHovered = $0 },
+        onDragBegan: onDragBegan,
+        onDragEnded: onDragEnded,
+        toolTip: "Quick Ask (⌥Space) · \(pillBadgeCount) current items need attention · drag to move",
+        accessibilityButtonLabel: pillBadgeCount > 0 ? "Quick Ask, \(pillBadgeCount) waiting" : "Quick Ask")
+    }
+  }
+}
+
+private struct OverlayExpandedView: View {
+  @ObservedObject var state = OverlayState.shared
   @ObservedObject var app = AppState.shared
   @ObservedObject var outreach = OutreachConsumer.shared
   @ObservedObject var approvals = PendingApprovalConsumer.shared
@@ -10,24 +113,22 @@ struct OverlayView: View {
   @ObservedObject var fleet = FleetConsumer.shared
   @ObservedObject var voice = VoiceSession.shared
   @FocusState private var fieldFocused: Bool
-  @State private var pillHovered = false
   // Per-item reply text for the targeted chat field, keyed by outreach id.
   @State private var replyText: [String: String] = [:]
 
   private func replyBinding(for id: String) -> Binding<String> {
     Binding(get: { replyText[id] ?? "" }, set: { replyText[id] = $0 })
   }
-  var onCollapse: () -> Void = {}
-  var onExpand: () -> Void = {}
-  var onContentChange: () -> Void = {}
-  var onDragBegan: () -> Void = {}
-  var onDragEnded: (NSPoint) -> Void = { _ in }
+  var onCollapse: () -> Void
+  var onContentChange: () -> Void
+  var onDragBegan: () -> Void
+  var onDragEnded: (NSPoint) -> Void
 
   // Keep the resize watcher chains short: the release compiler times out on
   // a single chain of sixteen generic .onChange overloads. Opaque helper
   // boundaries preserve modifier order without changing view identity/state.
   var body: some View {
-    voiceWatchers(questionItemWatchers(fleetDetailWatchers(watchingWatchers(fleetActionWatchers(fleetWatchers(briefWatchers(approvalWatchers(applicationWatchers(composerWatchers(panelWatchers(panelBody)))))))))))
+    voiceWatchers(questionItemWatchers(fleetDetailWatchers(watchingWatchers(fleetActionWatchers(fleetWatchers(briefWatchers(approvalWatchers(applicationWatchers(composerWatchers(panelWatchers(expandedPanel)))))))))))
   }
 
   private func voiceWatchers<V: View>(_ content: V) -> some View {
@@ -37,22 +138,6 @@ struct OverlayView: View {
       .onChange(of: voice.reply) { _, _ in onContentChange() }
       .onChange(of: voice.error) { _, _ in onContentChange() }
       .onChange(of: voice.notice) { _, _ in onContentChange() }
-  }
-
-  private var panelBody: some View {
-    Group {
-      if state.expanded {
-        expandedPanel
-          .transition(.asymmetric(
-            insertion: .scale(scale: 0.96, anchor: .top).combined(with: .opacity),
-            removal: .opacity
-          ))
-      } else {
-        pill
-          .transition(.scale(scale: 0.8).combined(with: .opacity))
-      }
-    }
-    .animation(.spring(response: 0.28, dampingFraction: 0.85), value: state.expanded)
   }
 
   private func panelWatchers<V: View>(_ content: V) -> some View {
@@ -222,68 +307,11 @@ struct OverlayView: View {
     }
   }
 
-  // Combined attention count shown on the collapsed pill badge.
-  private var pillBadgeCount: Int {
-    AttentionBadge.count(
-      briefKeys: brief.items.map { item in
-        item.entityRef.map { "\($0.kind):\($0.id)" } ?? "brief:\(item.id)"
-      },
-      outreach: visibleOutreach, approvalIDs: approvals.items.map(\.id),
-      fleetIDs: fleet.available
-        ? AttentionBadge.actionableFleetIDs(fleet.questions.map { (id: $0.id, needsYou: $0.needsYou) })
-        : [])
-  }
-
   private var askPlaceholder: String {
     if state.tab == .supervisor {
       return state.fleetContext == nil ? "Ask the supervisor…" : "Ask about this question…"
     }
     return state.briefContext == nil ? "Ask about what you're looking at…" : "Ask about this item…"
-  }
-
-  // The pill is drawn by SwiftUI but handled by OverlayDragView on top: a
-  // SwiftUI Button here took the mouse-down, so the pill could never be
-  // dragged. The handle clicks (expand), drags, hovers, and is the VoiceOver
-  // button. It covers the whole 44pt panel and sits outside scaleEffect, so
-  // the hover scale never changes the hit area.
-  private var pill: some View {
-    ZStack {
-      Circle().fill(WorkspaceTheme.live).frame(width: 18, height: 18)
-      if pillBadgeCount > 0 {
-        Text(AttentionBadge.label(pillBadgeCount))
-          .lineLimit(1)
-          .minimumScaleFactor(0.7)
-          .font(.system(size: 9, weight: .bold)).foregroundColor(.white)
-      }
-    }
-    .padding(9)
-    .background {
-      if #available(macOS 26.0, *) {
-        Color.clear.glassEffect(.regular, in: Circle())
-      } else {
-        Circle().fill(.ultraThinMaterial)
-      }
-    }
-    .overlay(Circle().strokeBorder(.white.opacity(pillHovered ? 0.25 : 0.1), lineWidth: 1))
-    .scaleEffect(pillHovered ? 1.08 : 1.0)
-    .animation(.easeOut(duration: 0.12), value: pillHovered)
-    .allowsHitTesting(false)
-    .accessibilityHidden(true)
-    .frame(width: 44, height: 44)
-    .overlay {
-      OverlayDragHandle(
-        onClick: expandPill,
-        onHover: { pillHovered = $0 },
-        onDragBegan: onDragBegan,
-        onDragEnded: onDragEnded,
-        toolTip: "Quick Ask (⌥Space) · \(pillBadgeCount) current items need attention · drag to move",
-        accessibilityButtonLabel: pillBadgeCount > 0 ? "Quick Ask, \(pillBadgeCount) waiting" : "Quick Ask")
-    }
-  }
-
-  private func expandPill() {
-    withAnimation(.spring(response: 0.28, dampingFraction: 0.85)) { state.expanded = true }
-    onExpand()
   }
 
   private var expandedPanel: some View {
@@ -415,8 +443,8 @@ struct OverlayView: View {
           }
           .frame(maxHeight: 230)
           if approvals.items.count > 1 {
-            Button("Open all approvals in main app") {
-              app.openDashboard(path: "/?tab=approvals")
+            Button("Open all approvals in Workspace") {
+              SupervisorWindowController.shared.show(channel: .needsYou)
             }
             .buttonStyle(.plain).font(.system(size: 10)).foregroundStyle(.blue)
           }
@@ -640,7 +668,7 @@ struct OverlayView: View {
       }
       HStack(spacing: 8) {
         if approval.needsDashboardReview {
-          Button("Review in dashboard") { app.openDashboard(path: "/?tab=approvals") }
+          Button("Review in Workspace") { SupervisorWindowController.shared.show(channel: .needsYou) }
             .buttonStyle(.borderedProminent)
             .controlSize(.small)
         } else {
@@ -795,7 +823,22 @@ enum QuickMarkdown {
     let text: String
   }
 
+  private final class CachedBlocks: NSObject {
+    let blocks: [Block]
+    init(_ blocks: [Block]) { self.blocks = blocks }
+  }
+
+  nonisolated(unsafe) private static let parseCache: NSCache<NSString, CachedBlocks> = {
+    let cache = NSCache<NSString, CachedBlocks>()
+    cache.countLimit = 256
+    return cache
+  }()
+
   static func parse(_ markdown: String) -> [Block] {
+    let cacheKey = markdown as NSString
+    if let cached = parseCache.object(forKey: cacheKey) {
+      return cached.blocks
+    }
     var blocks: [Block] = []
     var paragraph: [String] = []
     var code: [String] = []
@@ -852,6 +895,7 @@ enum QuickMarkdown {
     // common enough that dropping the tail would lose the answer.
     if inCode, !code.isEmpty { append(.code, code.joined(separator: "\n")) }
     flushParagraph()
+    parseCache.setObject(CachedBlocks(blocks), forKey: cacheKey)
     return blocks
   }
 
