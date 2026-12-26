@@ -31,9 +31,10 @@ output/
 qa/results/
 .claude/
 
-# Mac SwiftPM build artifacts
+# Mac & shared SwiftPM build artifacts
 mac/.build/
 mac/.swiftpm/
+shared/SupervisorChannelsKit/.build/
 
 # Mac app bundle output
 build/
