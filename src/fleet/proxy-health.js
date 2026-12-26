@@ -300,42 +300,47 @@ export async function probeProxyAvailableProviders({
 function baseRankModelForProvider(provider, modelId) {
   const m = String(modelId ?? "").toLowerCase();
   if (/image|auto-review|embedding|moderation|realtime|audio|transcrib|tts/.test(m)) return -100;
+  // Strip 8-digit YYYYMMDD snapshot date suffixes (e.g. claude-3-7-sonnet-20250219,
+  // claude-opus-4-20250514) before parsing semantic versions so snapshots can never
+  // outscore current flagship releases.
+  const clean = m.replace(/-\d{8}(?=$|[^0-9])/g, "");
   // The unversioned Opus 5 alias is retired. It can still appear in an older
   // CLIProxyAPI catalog, but must never be selected when 5.6 or 5.5 is absent
   // from the current preference list. The caller may still choose a different
   // provider rather than silently downgrading to this alias.
-  if (provider === "claude" && /^claude[-/]?opus[- ]?5$/.test(m)) return -100;
+  if (provider === "claude" && /^claude[-/]?opus[- ]?5$/.test(clean)) return -100;
   if (provider === "codex") {
-    const gv = /gpt-(\d+)(?:[.-](\d+))?/.exec(m);
+    const gv = /gpt-(\d{1,2})(?:[.-](\d{1,2}))?(?!\d)/.exec(clean);
     if (gv) {
       const major = Number(gv[1]) || 0;
       const minor = Number(gv[2]) || 0;
-      const tier = m.includes("astra") ? 95 : m.includes("sol") ? 90 : m.includes("terra") ? 70 : (m.includes("luna") || m.includes("mini") || m.includes("nano")) ? 25 : 60;
+      const tier = clean.includes("astra") ? 95 : clean.includes("sol") ? 90 : clean.includes("terra") ? 70 : (clean.includes("luna") || clean.includes("mini") || clean.includes("nano")) ? 25 : 60;
       return major * 100_000 + minor * 1_000 + tier * 10;
     }
-    if (/codex/.test(m)) return 350;
+    if (/codex/.test(clean)) return 350;
     return 200;
   }
   if (provider === "claude") {
-    const cv = /(?:opus|sonnet|haiku|fable)-(\d+)(?:[.-](\d+))?/.exec(m);
+    const cv = /(?:opus|sonnet|haiku|fable)-(\d{1,2})(?:[.-](\d{1,2}))?(?!\d)/.exec(clean)
+      ?? /claude-(\d{1,2})(?:[.-](\d{1,2}))?-(?:opus|sonnet|haiku)/.exec(clean);
     if (cv) {
       const major = Number(cv[1]) || 0;
       const minor = Number(cv[2]) || 0;
-      const tier = m.includes("opus") ? 95 : m.includes("fable") ? 80 : m.includes("sonnet") ? 70 : m.includes("haiku") ? 30 : 50;
-      const stalePenalty = (major < 5 || (major === 5 && minor < 5)) ? -200_000 : 0;
-      return major * 100_000 + minor * 1_000 + tier * 10 + stalePenalty;
+      if (major < 5 || (major === 5 && minor < 5)) return -100;
+      const tier = clean.includes("opus") ? 95 : clean.includes("fable") ? 80 : clean.includes("sonnet") ? 70 : clean.includes("haiku") ? 30 : 50;
+      return major * 100_000 + minor * 1_000 + tier * 10;
     }
-    if (/opus/.test(m)) return 420;
-    if (/sonnet/.test(m)) return 380;
-    if (/haiku/.test(m)) return 240;
+    if (/opus/.test(clean)) return 420;
+    if (/sonnet/.test(clean)) return 380;
+    if (/haiku/.test(clean)) return 240;
     return 200;
   }
   if (provider === "antigravity") {
-    const av = /gemini-(\d+)(?:[.-](\d+))?/.exec(m);
+    const av = /gemini-(\d{1,2})(?:[.-](\d{1,2}))?(?!\d)/.exec(clean);
     if (av) {
       const major = Number(av[1]) || 0;
       const minor = Number(av[2]) || 0;
-      const tier = m.includes("neon") ? 95 : (m.includes("carbon-high") || m.includes("pro")) ? 90 : m.includes("argon-high") ? 80 : m.includes("carbon") ? 75 : 60;
+      const tier = clean.includes("neon") ? 95 : (clean.includes("carbon-high") || clean.includes("pro")) ? 90 : clean.includes("argon-high") ? 80 : clean.includes("carbon") ? 75 : 60;
       return major * 100_000 + minor * 1_000 + tier * 10;
     }
     return 200;
