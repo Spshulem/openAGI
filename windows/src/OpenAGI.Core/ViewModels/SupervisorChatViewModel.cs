@@ -8,6 +8,8 @@ namespace OpenAGI.Core.ViewModels;
 public sealed class SupervisorChatViewModel : ObservableObject
 {
     private readonly Func<IHubClient?> _client;
+    private readonly SynchronizationContext? _uiContext;
+    private readonly Func<Action, Task> _runOnUi;
     private string _draft = "";
     private string _streamingText = "";
     private string? _turnStatus;
@@ -26,9 +28,11 @@ public sealed class SupervisorChatViewModel : ObservableObject
     private int _historyApplied;
     private bool _queueBusy;
 
-    public SupervisorChatViewModel(Func<IHubClient?> client)
+    public SupervisorChatViewModel(Func<IHubClient?> client, Func<Action, Task>? runOnUi = null)
     {
         _client = client;
+        _uiContext = SynchronizationContext.Current;
+        _runOnUi = runOnUi ?? (action => UiThread.RunAsync(_uiContext, null, action));
         SendCommand = new AsyncCommand(SendAsync, () => CanSend);
         StopCommand = new AsyncCommand(() => StopAsync(), () => CanStop);
     }
@@ -69,23 +73,33 @@ public sealed class SupervisorChatViewModel : ObservableObject
     public async Task RefreshAsync(CancellationToken ct = default)
     {
         if (_client() is not { } client) return;
-        var request = ++_historyRequest;
+        var request = Interlocked.Increment(ref _historyRequest);
         try
         {
-            var history = await client.GetSupervisorMessagesAsync(50, ct);
-            if (!ReferenceEquals(client, _client())) return;
-            // Queue revisions and history reads can arrive out of order.
-            ApplyQueue(history.Queue);
-            if (request < _historyApplied) return;
-            _historyApplied = request;
-            if (Error == _historyError) Error = null;
-            _historyError = null;
-            ApplyHistory(history);
+            var history = await client.GetSupervisorMessagesAsync(50, ct).ConfigureAwait(false);
+            if (ct.IsCancellationRequested || !ReferenceEquals(client, _client())) return;
+            await _runOnUi(() =>
+            {
+                if (ct.IsCancellationRequested || !ReferenceEquals(client, _client())) return;
+                // Queue revisions and history reads can arrive out of order.
+                ApplyQueue(history.Queue);
+                if (request < _historyApplied) return;
+                _historyApplied = request;
+                if (Error == _historyError) Error = null;
+                _historyError = null;
+                ApplyHistory(history);
+            }).ConfigureAwait(false);
         }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested) { }
         catch (HubException e)
         {
-            if (ReferenceEquals(client, _client()) && request >= _historyApplied && (Error is null || Error == _historyError))
-                Error = _historyError = e.Message;
+            if (ct.IsCancellationRequested || !ReferenceEquals(client, _client())) return;
+            await _runOnUi(() =>
+            {
+                if (ct.IsCancellationRequested || !ReferenceEquals(client, _client())) return;
+                if (request >= _historyApplied && (Error is null || Error == _historyError))
+                    Error = _historyError = e.Message;
+            }).ConfigureAwait(false);
         }
     }
 

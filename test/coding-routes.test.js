@@ -73,3 +73,42 @@ test("coding HTTP routes serve projects/chats/events/search/import and enforce 4
   assert.equal(isMobileRouteAllowed("GET", `/coding/api/chats/${chat.chatId}/events`), true);
   assert.equal(isMobileRouteAllowed("POST", "/coding/api/export"), false);
 });
+
+test("indexed Supervisor search redacts credentials in returned snippets and titles", async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "openagi-coding-search-redact-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+
+  const store = new CodingStore({ dataDir: path.join(root, "data") });
+  t.after(() => store.close());
+
+  const fakeToken = "ghp_fakeFixtureToken0000123456";
+  const route = createCodingRoute({
+    store,
+    dataDir: path.join(root, "data"),
+    supervisorStore: {
+      listSessions: () => [{
+        id: "devices:supervisor:proj-1",
+        metadata: { title: `Deploy token ${fakeToken}` },
+        updatedAt: "2026-12-01T04:00:00.000Z"
+      }],
+      getSession: () => null
+    },
+    supervisorSessionIndex: {
+      search: async () => [{
+        sessionId: "devices:supervisor:proj-1",
+        messageId: "msg-1",
+        role: "assistant",
+        snippet: `Deploy failed with GITHUB_TOKEN=${fakeToken}`,
+        ts: "2026-12-01T04:00:00.000Z"
+      }]
+    }
+  });
+
+  const res = await route("GET", "/coding/api/search", new URL("http://localhost/coding/api/search?query=deploy"));
+  assert.equal(res.status, 200);
+  assert.equal(res.body.hits.length, 1);
+  assert.equal(res.body.hits[0].snippet.includes(fakeToken), false);
+  assert.equal(res.body.hits[0].title.includes(fakeToken), false);
+  assert.match(res.body.hits[0].snippet, /\[redacted\]/i);
+  assert.match(res.body.hits[0].title, /\[REDACTED:GITHUB_TOKEN\]/);
+});

@@ -1799,10 +1799,13 @@ public actor DaemonClient {
     // Keys sorted so a test can assert the body byte for byte.
     public func registerPush(pass: String, key: String, env: String, activities: Bool,
                              alerts: Bool, questions: Bool = true, messages: Bool = true, approvals: Bool = true, outcomes: Bool = true,
-                             previews: String = "full") async throws -> PushRegistrationResult {
+                             previews: String = "full", activityMode: String? = nil) async throws -> PushRegistrationResult {
         var request = try authorizedRequest(path: "/mobile/push", method: "POST")
-        let body: [String: Any] = ["pass": pass, "key": key, "env": env, "activities": activities, "alerts": alerts, "questions": questions, "messages": messages,
+        var body: [String: Any] = ["pass": pass, "key": key, "env": env, "activities": activities, "alerts": alerts, "questions": questions, "messages": messages,
                                    "approvals": approvals, "outcomes": outcomes, "previews": previews]
+        if let activityMode, !activityMode.isEmpty {
+            body["activityMode"] = activityMode
+        }
         request.httpBody = try JSONSerialization.data(withJSONObject: body, options: [.sortedKeys])
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         let (data, _) = try await perform(request)

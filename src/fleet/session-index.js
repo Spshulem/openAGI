@@ -1115,6 +1115,28 @@ export class FleetSessionIndex {
     }
   }
 
+  _evictSearchCorpusKey(key) {
+    const shared = this._searchCorpusCache;
+    if (!shared || shared.db !== this.db) return;
+    try {
+      const own = this.db.prepare("SELECT total_changes() AS n").get()?.n;
+      const other = this.db.prepare("PRAGMA data_version").get()?.data_version;
+      if (own === undefined || other === undefined) {
+        this._searchCorpusCache = null;
+        return;
+      }
+      for (const view of shared.views.values()) view.rowsByKey.delete(key);
+      if (Array.isArray(shared.embeddings)) {
+        shared.embeddings = shared.embeddings.filter((e) => e.key !== key);
+        for (const view of shared.views.values()) view.embeddings = shared.embeddings;
+      }
+      shared.contentHashes.delete(key);
+      shared.version = `${own}:${other}`;
+    } catch {
+      this._searchCorpusCache = null;
+    }
+  }
+
   async stats() {
     await this.ready;
     const embedder = embedderIdentity(this.embedder ?? this.hashFallback);
@@ -1503,6 +1525,7 @@ export class FleetSessionIndex {
           this.db.exec("COMMIT");
         } catch (err) {
           try { this.db.exec("ROLLBACK"); } catch { /* ignore */ }
+          this._searchCorpusCache = null;
           throw err;
         }
         if (offset + INDEX_WRITE_BATCH_SIZE < records.length) {
@@ -1571,6 +1594,7 @@ export class FleetSessionIndex {
         this.db.prepare(`DELETE FROM sessions WHERE key = ?`).run(oldKey);
         this.db.prepare(`DELETE FROM sessions_fts WHERE key = ?`).run(oldKey);
         this.db.prepare(`DELETE FROM session_embeddings WHERE key = ?`).run(oldKey);
+        this._evictSearchCorpusKey(oldKey);
       }
     };
     const writeRecord = (rec, fileMeta, obsoleteKeys = []) => {
@@ -1594,6 +1618,7 @@ export class FleetSessionIndex {
           this.db.exec("COMMIT");
         } catch (err) {
           try { this.db.exec("ROLLBACK"); } catch { /* ignore */ }
+          this._searchCorpusCache = null;
           throw err;
         }
       }

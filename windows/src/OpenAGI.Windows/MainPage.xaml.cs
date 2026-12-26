@@ -31,6 +31,14 @@ public sealed partial class MainPage : Page
     public void Attach(MainViewModel vm)
     {
         ViewModel = vm;
+        if (DispatcherQueue is { } dq)
+        {
+            vm.UiDispatch = action =>
+            {
+                if (dq.HasThreadAccess) { action(); return true; }
+                return dq.TryEnqueue(() => action());
+            };
+        }
         GeneralList.ItemsSource = vm.Supervisor.Messages;
         QueueList.ItemsSource = vm.Supervisor.QueueItems;
         AgentList.ItemsSource = vm.AgentChat.Messages;

@@ -75,9 +75,10 @@ async function searchSupervisorAndFleet({ query, supervisorStore, supervisorSess
               if (!sid.startsWith("devices:supervisor:")) continue;
               const convId = sid.replace(/^devices:supervisor:/, "") || "main";
               const summary = summaryById.get(sid);
-              const title = (typeof summary?.metadata?.title === "string" && summary.metadata.title.trim())
+              const rawTitle = (typeof summary?.metadata?.title === "string" && summary.metadata.title.trim())
                 ? summary.metadata.title.trim()
                 : (convId === "main" ? "Supervisor" : `Supervisor · ${convId.slice(0, 8)}`);
+              const title = redactCodingText(rawTitle).text;
               const at = h.ts ?? h.createdAt ?? summary?.updatedAt ?? null;
               hits.push({
                 sourceKind: "supervisor",
@@ -87,7 +88,7 @@ async function searchSupervisorAndFleet({ query, supervisorStore, supervisorSess
                 messageId: h.messageId ?? null,
                 title,
                 project: "Supervisor",
-                snippet: String(h.snippet ?? ""),
+                snippet: redactCodingText(String(h.snippet ?? "")).text,
                 role: h.role ?? "assistant",
                 at,
                 ts: at
@@ -101,9 +102,10 @@ async function searchSupervisorAndFleet({ query, supervisorStore, supervisorSess
           const session = supStore.getSession(summary.id);
           if (!session || !Array.isArray(session.messages)) continue;
           const convId = summary.id.replace(/^devices:supervisor:/, "") || "main";
-          const title = (typeof session.metadata?.title === "string" && session.metadata.title.trim())
+          const rawTitle = (typeof session.metadata?.title === "string" && session.metadata.title.trim())
             ? session.metadata.title.trim()
             : (convId === "main" ? "Supervisor" : `Supervisor · ${convId.slice(0, 8)}`);
+          const title = redactCodingText(rawTitle).text;
           for (const msg of session.messages) {
             if (!msg || !["user", "assistant"].includes(msg.role) || typeof msg.content !== "string") continue;
             const lower = msg.content.toLowerCase();

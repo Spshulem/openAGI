@@ -744,9 +744,13 @@ test("activityToken enables direct port-443 activity-update and activity-end fal
   const r0 = await call("/v1/register", { deviceToken: DEVICE, startToken: START, activityToken, env: "sandbox" });
   assert.equal(r0.status, 200);
   assert.ok(typeof r0.json.pass === "string" && r0.json.pass.startsWith("p1."));
+  assert.equal(r0.json.activityMode, "direct");
   const pass = r0.json.pass;
   responder = defaultResponder;
   calls = [];
+  const start = await send({ pass, type: "activity-start", sealed: SEALED });
+  assert.deepEqual([start.status, start.json], [400, { ok: false, error: "no_live_activity" }]);
+  assert.equal(calls.length, 0);
   const u = await send({ pass, type: "activity-update", sealed: SEALED });
   assert.equal(u.json.ok, true);
   assert.equal(calls[0].url, `https://api.sandbox.push.apple.com/3/device/${activityToken}`);
@@ -757,4 +761,9 @@ test("activityToken enables direct port-443 activity-update and activity-end fal
   assert.equal(e.json.ok, true);
   assert.equal(calls[0].url, `https://api.sandbox.push.apple.com/3/device/${activityToken}`);
   assert.equal(calls[0].body.aps.event, "end");
+
+  // Broadcast registration explicitly reports activityMode: "broadcast".
+  const broadcastReg = await call("/v1/register", { deviceToken: DEVICE, startToken: START, activityToken, env: "sandbox" });
+  assert.equal(broadcastReg.status, 200);
+  assert.equal(broadcastReg.json.activityMode, "broadcast");
 });

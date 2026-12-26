@@ -322,6 +322,146 @@ final class SupervisorPushRequestTests: XCTestCase {
         let sent = try body(of: XCTUnwrap(StubProtocol.lastRequest))
         XCTAssertNil(sent["startToken"])
         XCTAssertEqual(sent["env"] as? String, "production")
+        XCTAssertNil(sent["activityMode"])
+    }
+
+    func testRelayRegisterDecodesOptionalActivityMode() async throws {
+        let relay = PushRelayClient(base: URL(string: "https://push.example.com")!, session: stubSession)
+        respond(200, #"{"pass":"p1.dir.ect","activityMode":"direct"}"#)
+        let direct = try await relay.registerWithMetadata(deviceToken: "aa01", startToken: nil, activityToken: "cc03", env: "production")
+        XCTAssertEqual(direct, PushRelayClient.Registration(pass: "p1.dir.ect", activityMode: "direct"))
+
+        respond(200, #"{"pass":"p1.brd.cst","activityMode":"broadcast"}"#)
+        let broadcast = try await relay.registerForAlerts(deviceToken: "aa01", startToken: "bb02", env: "production")
+        XCTAssertEqual(broadcast.pass, "p1.brd.cst")
+        XCTAssertTrue(broadcast.activities)
+        XCTAssertEqual(broadcast.activityMode, "broadcast")
+
+        respond(200, #"{"pass":"p1.leg.acy"}"#)
+        let legacy = try await relay.registerWithMetadata(deviceToken: "aa01", startToken: "bb02", env: "production")
+        XCTAssertEqual(legacy, PushRelayClient.Registration(pass: "p1.leg.acy", activityMode: nil))
+    }
+
+    @MainActor
+    func testPushRegistrarPersistsAndForwardsActivityModeToDaemon() async throws {
+        let suite = "push-activity-mode-\(UUID())"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defaults.set("device", forKey: "push.deviceToken")
+        defaults.set(PushRegistrar.env, forKey: "push.deviceEnvironment")
+        defaults.set("deadbeef", forKey: "push.activityToken")
+        let session = stubSession
+        defer {
+            session.invalidateAndCancel()
+            defaults.removePersistentDomain(forName: suite)
+            Credentials.clear(); PushPassStore.clear(); PushKeyStore.clear()
+        }
+        PushPassStore.clear()
+        try Credentials(server: URL(string: "https://daemon.example.com")!, nodeID: "mobile:mode", token: "synthetic-token").save()
+
+        let relayCalls = OSAllocatedUnfairLock(initialState: 0)
+        let daemonBodies = OSAllocatedUnfairLock(initialState: [Data]())
+        StubProtocol.handler = { request in
+            let path = request.url?.path ?? ""
+            if path == "/v1/register" {
+                relayCalls.withLock { $0 += 1 }
+                return (HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!,
+                        Data(#"{"pass":"p1.dir.ect","activityMode":"direct"}"#.utf8))
+            }
+            if path == "/mobile/push" {
+                var data = Data()
+                if let stream = request.httpBodyStream {
+                    stream.open(); defer { stream.close() }
+                    var buffer = [UInt8](repeating: 0, count: 1024)
+                    while stream.hasBytesAvailable {
+                        let read = stream.read(&buffer, maxLength: buffer.count)
+                        if read <= 0 { break }
+                        data.append(buffer, count: read)
+                    }
+                } else if let body = request.httpBody {
+                    data = body
+                }
+                let payload = data
+                daemonBodies.withLock { $0.append(payload) }
+            }
+            return (HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!,
+                    Data(#"{"ok":true}"#.utf8))
+        }
+
+        let registrar = PushRegistrar(defaults: defaults, session: session, authorizationStatus: { .authorized })
+        await registrar.sync()
+        XCTAssertEqual(PushPassStore.load()?.activityMode, "direct")
+        XCTAssertEqual(relayCalls.withLock { $0 }, 1)
+        let firstData = try XCTUnwrap(daemonBodies.withLock { $0.first })
+        let firstDaemonBody = try XCTUnwrap(JSONSerialization.jsonObject(with: firstData) as? [String: Any])
+        XCTAssertEqual(firstDaemonBody["activityMode"] as? String, "direct")
+        XCTAssertEqual(firstDaemonBody["activities"] as? Bool, true)
+
+        // Second sync takes the .post path without re-registering at the relay
+        // and still forwards the persisted activityMode.
+        await registrar.sync()
+        XCTAssertEqual(relayCalls.withLock { $0 }, 1)
+        let postedData = daemonBodies.withLock { $0 }
+        XCTAssertEqual(postedData.count, 2)
+        let secondDaemonBody = try XCTUnwrap(JSONSerialization.jsonObject(with: postedData[1]) as? [String: Any])
+        XCTAssertEqual(secondDaemonBody["activityMode"] as? String, "direct")
+        XCTAssertEqual(secondDaemonBody["activities"] as? Bool, true)
+    }
+
+    func testSupervisorActivityCountsInfraBlockedAndAuthoritativeWatchGroup() throws {
+        let infraOnly = FleetThread(
+            key: "codex:infra-1",
+            title: "Infra outage",
+            state: "infra-blocked",
+            reason: "blocked: bb3",
+            blockers: []
+        )
+        let stateWithoutWatch = FleetState(snapshot: FleetSnapshot(at: now, threads: [infraOnly]))
+        let plainWithoutWatch = SupervisorActivityPlaintext.from(fleetState: stateWithoutWatch, now: now)
+        XCTAssertEqual(plainWithoutWatch.counts.blocked, 1)
+        XCTAssertEqual(plainWithoutWatch.rows.first?.group, "blocked")
+        XCTAssertEqual(plainWithoutWatch.rows.first?.step, "blocked: bb3")
+        XCTAssertEqual(plainWithoutWatch.headline, "1 blocked")
+
+        let decodedThread = try ProtocolDecoder.json.decode(FleetThread.self, from: Data(#"""
+        {
+          "key": "claude:watch-1",
+          "title": "Build host down",
+          "state": "stopped",
+          "blockers": [],
+          "watch": {
+            "group": "blocked",
+            "waitingOn": "BuildBot3",
+            "since": "2026-10-15T12:00:00Z"
+          }
+        }
+        """#.utf8))
+        let mutedThread = try ProtocolDecoder.json.decode(FleetThread.self, from: Data(#"""
+        {
+          "key": "claude:muted-1",
+          "title": "Muted failure",
+          "state": "infra-blocked",
+          "blockers": ["should be ignored"],
+          "watch": {
+            "group": "quiet"
+          }
+        }
+        """#.utf8))
+        let pushOnlyThread = FleetThread(
+            key: "claude:push-1",
+            title: "Held card",
+            state: "needs-human",
+            watch: FleetWatch(group: "push")
+        )
+        let watchState = FleetState(snapshot: FleetSnapshot(at: now, threads: [decodedThread, mutedThread, pushOnlyThread]))
+        let watchPlain = SupervisorActivityPlaintext.from(fleetState: watchState, now: now)
+        XCTAssertEqual(watchPlain.counts.blocked, 1)
+        XCTAssertEqual(watchPlain.counts.you, 0)
+        XCTAssertEqual(watchPlain.counts.working, 0)
+        XCTAssertEqual(watchPlain.counts.waiting, 0)
+        XCTAssertEqual(watchPlain.rows.map(\.key), ["claude:watch-1"])
+        XCTAssertEqual(watchPlain.rows.first?.group, "blocked")
+        XCTAssertEqual(watchPlain.rows.first?.step, "BuildBot3")
+        XCTAssertEqual(watchPlain.rows.first?.since, "2026-10-15T12:00:00Z")
     }
 
     func testDaemonRegisterAndUnregister() async throws {
@@ -348,11 +488,18 @@ final class SupervisorPushRequestTests: XCTestCase {
         XCTAssertEqual(sent.count, 10)
 
         respond(200, #"{"ok":true,"renew":true}"#)
-        let renew = try await client.registerPush(pass: "p1.x.y", key: "k", env: "sandbox", activities: true, alerts: true)
+        let renew = try await client.registerPush(pass: "p1.x.y", key: "k", env: "sandbox", activities: true, alerts: true, activityMode: "direct")
         XCTAssertEqual(renew, PushRegistrationResult(renew: true))
         let second = try body(of: XCTUnwrap(StubProtocol.lastRequest))
         XCTAssertEqual(second["activities"] as? Bool, true)
         XCTAssertEqual(second["alerts"] as? Bool, true)
+        XCTAssertEqual(second["activityMode"] as? String, "direct")
+        XCTAssertEqual(second.count, 11)
+
+        respond(200, #"{"ok":true,"renew":false}"#)
+        _ = try await client.registerPush(pass: "p1.x.y", key: "k", env: "sandbox", activities: true, alerts: true, activityMode: "broadcast")
+        let third = try body(of: XCTUnwrap(StubProtocol.lastRequest))
+        XCTAssertEqual(third["activityMode"] as? String, "broadcast")
 
         respond(200, #"{"ok":true,"renew":false}"#)
 
@@ -486,12 +633,15 @@ final class SupervisorPushRequestTests: XCTestCase {
         PushPassStore.save(.init(pass: "p1.y", signature: "s2", mintedAt: now, retire: "p1.x"))
         XCTAssertEqual(PushPassStore.load(), .init(pass: "p1.y", signature: "s2", mintedAt: now, retire: "p1.x"))
         let retiring = PushPassStore.Stored(pass: "p1.y", signature: "s2", mintedAt: now,
-                                           retire: "p1.x", retiringActivityIDs: ["old-activity"])
+                                           retire: "p1.x", retiringActivityIDs: ["old-activity"], activityMode: "direct")
         XCTAssertTrue(PushPassStore.save(retiring))
-        XCTAssertEqual(PushPassStore.load()?.retiringActivityIDs, ["old-activity"],
+        let loaded = PushPassStore.load()
+        XCTAssertEqual(loaded?.retiringActivityIDs, ["old-activity"],
                        "relaunch must retain the old IDs rather than capture a new activity")
+        XCTAssertEqual(loaded?.activityMode, "direct")
         let legacy = Data(#"{"pass":"p1.old","signature":"s1"}"#.utf8)
         XCTAssertNil(try? JSONDecoder().decode(PushPassStore.Stored.self, from: legacy).retiringActivityIDs)
+        XCTAssertNil(try? JSONDecoder().decode(PushPassStore.Stored.self, from: legacy).activityMode)
     }
 
     // forget() bumps the generation and marks the node forgotten; an

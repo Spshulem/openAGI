@@ -1,3 +1,7 @@
+using System.Collections.Concurrent;
+using System.Net;
+using System.Text;
+using System.Text.Json.Nodes;
 using OpenAGI.Core.Hub;
 using OpenAGI.Core.Models;
 using OpenAGI.Core.ViewModels;
@@ -185,5 +189,195 @@ public class ViewModelTests
         Assert.True(vm.SettingsAvailable);
         vm.SelectedModel = "claude-opus-5-6";
         Assert.True(vm.SettingsDirty);
+    }
+
+    [Fact]
+    public async Task NeedsYouReplacesItemWhenCardMetadataChanges()
+    {
+        var fake = new FakeHub().On("POST /fleet/api/cards/c1/act", "{}");
+        using var hub = new HubClient(Owner, fake);
+        var vm = new NeedsYouViewModel(() => hub);
+        var action = new CardAction("merge", "Merge", null, false, true, false);
+        var initial = new DecisionCard("c1", "Merge?", "CI green", null, "Merge it", "PR", "openAGI", "paseo:a", "q1", "PR #1", null, null, "r1", true, false, false, [action], []);
+        vm.Apply(new FleetState(null, true, true, [], [initial], [], null));
+        Assert.Equal("r1", Assert.Single(vm.Items).Card!.Revision);
+
+        var revised = initial with { Revision = "r2" };
+        vm.Apply(new FleetState(null, true, true, [], [revised], [], null));
+        Assert.Equal("r2", Assert.Single(vm.Items).Card!.Revision);
+
+        var questionChanged = revised with { QuestionId = "q2", PrRef = "PR #2" };
+        vm.Apply(new FleetState(null, true, true, [], [questionChanged], [], null));
+        Assert.Equal("q2", Assert.Single(vm.Items).Card!.QuestionId);
+        Assert.Equal("PR #2", Assert.Single(vm.Items).Card!.PrRef);
+
+        Assert.True(await vm.ChooseAsync(vm.Items[0], vm.Items[0].Choices[0]));
+        var body = JsonNode.Parse(Assert.Single(fake.Requests).Body!)!;
+        Assert.Equal("r2", body["expected"]!["revision"]!.GetValue<string>());
+    }
+
+    [Fact]
+    public async Task EventDrivenRefreshesDispatchMutationsOntoUiContext()
+    {
+        var fake = new FakeHub()
+            .On("GET /health", """{"ok":true}""")
+            .On("GET /conversations/supervisor/messages", """{"messages":[{"id":"1","role":"assistant","text":"Initial"}]}""")
+            .On("GET /fleet/api/state", """{"snapshot":{"threads":[{"key":"paseo:a","title":"Agent A","project":"openAGI","state":"running"}]},"cards":[{"id":"c1","headline":"Initial decision"}]}""")
+            .On("GET /fleet/api/hierarchy", """{"projects":[]}""")
+            .On("GET /settings/models", """{"preference":"openai","active":{"provider":"openai","model":"gpt-6.2-sol"}}""");
+        var events = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var handler = new EventsHandler(fake, events);
+        using var ui = new SingleThreadSyncContext();
+        var recording = 0;
+        var notificationThreads = new ConcurrentBag<int>();
+        var networkThreads = new ConcurrentBag<int>();
+        var fleetUpdated = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var workspacesUpdated = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var supervisorUpdated = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        await ui.RunAsync(async () =>
+        {
+            await using var vm = new MainViewModel(new InMemoryConnectionStore(), c => new HubClient(c, handler));
+            vm.PropertyChanged += (_, _) => { if (Volatile.Read(ref recording) == 1) notificationThreads.Add(Environment.CurrentManagedThreadId); };
+            vm.NeedsYou.PropertyChanged += (_, _) => { if (Volatile.Read(ref recording) == 1) notificationThreads.Add(Environment.CurrentManagedThreadId); };
+            vm.NeedsYou.Items.CollectionChanged += (_, _) =>
+            {
+                if (Volatile.Read(ref recording) != 1) return;
+                notificationThreads.Add(Environment.CurrentManagedThreadId);
+                if (vm.NeedsYou.Items.Any(i => i.Headline == "Updated decision")) fleetUpdated.TrySetResult();
+            };
+            vm.Workspaces.Rows.CollectionChanged += (_, _) =>
+            {
+                if (Volatile.Read(ref recording) != 1) return;
+                notificationThreads.Add(Environment.CurrentManagedThreadId);
+                if (vm.Workspaces.Rows.Any(r => r.IsSession && r.Title == "Agent B")) workspacesUpdated.TrySetResult();
+            };
+            vm.Supervisor.PropertyChanged += (_, _) => { if (Volatile.Read(ref recording) == 1) notificationThreads.Add(Environment.CurrentManagedThreadId); };
+            vm.Supervisor.Messages.CollectionChanged += (_, _) =>
+            {
+                if (Volatile.Read(ref recording) != 1) return;
+                notificationThreads.Add(Environment.CurrentManagedThreadId);
+                if (vm.Supervisor.Messages.Any(m => m.Text == "Updated reply")) supervisorUpdated.TrySetResult();
+            };
+
+            await vm.UseConnectionAsync(Owner, persist: false);
+            Assert.Equal(ConnectionStatus.Connected, vm.Status);
+
+            fake.Routes["GET /fleet/api/state"] = _ =>
+            {
+                if (Volatile.Read(ref recording) == 1) networkThreads.Add(Environment.CurrentManagedThreadId);
+                return (HttpStatusCode.OK, """{"snapshot":{"threads":[{"key":"paseo:a","title":"Agent A","project":"openAGI","state":"running"},{"key":"paseo:b","title":"Agent B","project":"openAGI","state":"running"}]},"cards":[{"id":"c1","headline":"Updated decision"}]}""", "application/json");
+            };
+            fake.Routes["GET /conversations/supervisor/messages"] = _ =>
+            {
+                if (Volatile.Read(ref recording) == 1) networkThreads.Add(Environment.CurrentManagedThreadId);
+                return (HttpStatusCode.OK, """{"messages":[{"id":"1","role":"assistant","text":"Initial"},{"id":"2","role":"assistant","text":"Updated reply"}]}""", "application/json");
+            };
+
+            Volatile.Write(ref recording, 1);
+            events.SetResult("event: fleet\ndata: {}\n\nevent: conversation.updated\ndata: {}\n\n");
+            await Task.WhenAll(fleetUpdated.Task, workspacesUpdated.Task, supervisorUpdated.Task).WaitAsync(TimeSpan.FromSeconds(5));
+            Volatile.Write(ref recording, 0);
+        });
+
+        Assert.NotEmpty(networkThreads);
+        Assert.DoesNotContain(ui.ThreadId, networkThreads);
+        Assert.NotEmpty(notificationThreads);
+        Assert.All(notificationThreads, id => Assert.Equal(ui.ThreadId, id));
+    }
+
+    [Fact]
+    public async Task RefreshUsesInjectedUiDispatchAndSkipsWhenQueueIsShutDown()
+    {
+        var fake = new FakeHub()
+            .On("GET /health", """{"ok":true}""")
+            .On("GET /fleet/api/state", """{"cards":[{"id":"c1","headline":"Dispatched"}]}""")
+            .On("GET /fleet/api/hierarchy", """{"projects":[]}""")
+            .On("GET /conversations/supervisor/messages", """{"messages":[]}""")
+            .On("GET /settings/models", """{"preference":"openai","active":{"provider":"openai","model":"gpt-6.2-sol"}}""");
+        using var ui = new SingleThreadSyncContext();
+        var dispatched = 0;
+
+        await using var vm = await Task.Run(() => new MainViewModel(new InMemoryConnectionStore(), c => new HubClient(c, fake)));
+        vm.UiDispatch = action =>
+        {
+            Interlocked.Increment(ref dispatched);
+            ui.Post(_ => action(), null);
+            return true;
+        };
+        await vm.UseConnectionAsync(Owner, persist: false);
+        Assert.True(Volatile.Read(ref dispatched) > 0);
+        Assert.Equal("Dispatched", Assert.Single(vm.NeedsYou.Items).Headline);
+
+        fake.On("GET /fleet/api/state", """{"cards":[{"id":"c2","headline":"Dropped"}]}""");
+        vm.UiDispatch = _ => false;
+        await vm.RefreshFleetAsync().WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.Equal("c1", Assert.Single(vm.NeedsYou.Items).Id);
+    }
+
+    private sealed class EventsHandler(FakeHub inner, TaskCompletionSource<string> events) : DelegatingHandler(inner)
+    {
+        private int _served;
+
+        protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
+        {
+            if (request.RequestUri!.AbsolutePath == "/events")
+            {
+                if (Interlocked.Exchange(ref _served, 1) == 0)
+                {
+                    var body = await events.Task.WaitAsync(ct);
+                    return new HttpResponseMessage(HttpStatusCode.OK)
+                    {
+                        Content = new StringContent(body, Encoding.UTF8, "text/event-stream")
+                    };
+                }
+                await Task.Delay(Timeout.Infinite, ct);
+            }
+            return await base.SendAsync(request, ct);
+        }
+    }
+
+    private sealed class SingleThreadSyncContext : SynchronizationContext, IDisposable
+    {
+        private readonly BlockingCollection<(SendOrPostCallback Callback, object? State)> _queue = new();
+        private readonly Thread _thread;
+
+        public int ThreadId => _thread.ManagedThreadId;
+
+        public SingleThreadSyncContext()
+        {
+            _thread = new Thread(() =>
+            {
+                SetSynchronizationContext(this);
+                foreach (var (callback, state) in _queue.GetConsumingEnumerable())
+                    callback(state);
+            })
+            { IsBackground = true, Name = "openagi-test-ui" };
+            _thread.Start();
+        }
+
+        public override void Post(SendOrPostCallback d, object? state)
+        {
+            try { _queue.Add((d, state)); }
+            catch (InvalidOperationException) { }
+        }
+
+        public Task RunAsync(Func<Task> work)
+        {
+            var tcs = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            Post(async _ =>
+            {
+                try { await work(); tcs.TrySetResult(); }
+                catch (Exception e) { tcs.TrySetException(e); }
+            }, null);
+            return tcs.Task;
+        }
+
+        public void Dispose()
+        {
+            _queue.CompleteAdding();
+            _thread.Join(TimeSpan.FromSeconds(5));
+            _queue.Dispose();
+        }
     }
 }

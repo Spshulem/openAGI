@@ -501,14 +501,22 @@ test("PR #455 Round 2 regressions: initial user request >48 messages, Paseo owne
   assert.match(nativeRec.jobToBeDone, /invoice_reconciliation_ledger/i);
   const longHit = await index1.searchHybrid("invoice_reconciliation_ledger", { limit: 5 });
   assert.equal(longHit.results[0]?.key, `codex:${longId}`);
+  const warmSemantic = await index1.searchHybrid("customer payment", { limit: 5 });
+  assert.equal(warmSemantic.results[0]?.key, `codex:${longId}`);
 
   // 3. Reconcile ownership when Paseo mapping later appears for an unchanged transcript file:
-  // must NOT skip via mtime cache, and must migrate/delete the obsolete native record.
+  // must NOT skip via mtime cache, must migrate/delete the obsolete native record,
+  // and must evict the obsolete key from the warmed in-memory search corpus cache.
   const paseoMap = new Map([[longId, { id: "agent_inv", serverId: "srv1", title: "Invoice Ledger", provider: "codex", status: "idle", archived: false }]]);
   const scanMigrated = await index1.refreshLocalTranscripts({ homeDir: home, paseoByNativeId: paseoMap, force: true });
   assert.equal(scanMigrated.skippedCached, 0);
   assert.equal(scanMigrated.updated, 1);
   assert.equal(await index1.getSession(`codex:${longId}`), null, "obsolete native key must be removed after Paseo link migration");
+  const warmAfterMigration = await index1.searchHybrid("invoice_reconciliation_ledger", { limit: 10 });
+  assert.equal(warmAfterMigration.results.some((r) => r.key === `codex:${longId}`), false, "obsolete native key must be evicted from warm corpus cache");
+  assert.equal(warmAfterMigration.results[0]?.key, "paseo:srv1.agent_inv");
+  const warmSemAfterMigration = await index1.searchHybrid("customer payment", { limit: 10 });
+  assert.equal(warmSemAfterMigration.results.some((r) => r.key === `codex:${longId}`), false, "obsolete native embedding must be evicted from warm corpus cache");
   const migratedRec = await index1.getSession("paseo:srv1.agent_inv");
   assert.ok(migratedRec);
   assert.match(migratedRec.jobToBeDone, /invoice_reconciliation_ledger/i);

@@ -1,3 +1,4 @@
+import os
 import SupervisorChannelsKit
 import XCTest
 @testable import OpenAGI
@@ -86,5 +87,78 @@ final class SupervisorGlanceBuilderTests: XCTestCase {
         var changed = rescan; changed.needsYou = 3
         XCTAssertTrue(SupervisorGlanceFile.save(changed, to: url, now: at.addingTimeInterval(41 * 60)))
         XCTAssertEqual(SupervisorGlanceFile.load(from: url)?.needsYou, 3)
+    }
+
+    func testOutOfOrderConcurrentSavesKeepNewestPublicationOnDisk() async throws {
+        let url = FileManager.default.temporaryDirectory.appending(path: "glance-race-\(UUID().uuidString).json")
+        defer { try? FileManager.default.removeItem(at: url) }
+
+        let total = 25
+        let baseSeq = SupervisorGlanceFile.nextSequence()
+        let newestSeq = baseSeq + UInt64(total)
+        let newest = SupervisorGlance(needsYou: total, running: total, observedAt: at.addingTimeInterval(Double(total)))
+        // Commit the newest publication first.
+        XCTAssertTrue(SupervisorGlanceFile.save(newest, to: url, now: at.addingTimeInterval(Double(total)), sequence: newestSeq))
+
+        // Race older superseded snapshots concurrently; none may overwrite disk.
+        let baseAt = at
+        let overwritten = OSAllocatedUnfairLock(initialState: 0)
+        await withTaskGroup(of: Void.self) { group in
+            for idx in 1..<total {
+                let staleSeq = baseSeq + UInt64(idx)
+                let stale = SupervisorGlance(needsYou: idx, running: idx, observedAt: baseAt.addingTimeInterval(Double(idx)))
+                group.addTask {
+                    if SupervisorGlanceFile.save(stale, to: url, now: baseAt.addingTimeInterval(Double(idx)), sequence: staleSeq) {
+                        overwritten.withLock { $0 += 1 }
+                    }
+                }
+            }
+        }
+        XCTAssertEqual(overwritten.withLock { $0 }, 0)
+        XCTAssertEqual(SupervisorGlanceFile.load(from: url)?.needsYou, total)
+        XCTAssertEqual(SupervisorGlanceFile.load(from: url)?.running, total)
+    }
+
+    @MainActor
+    func testRapidPublishCallsSerializeInPublicationOrder() async throws {
+        let url = FileManager.default.temporaryDirectory.appending(path: "glance-publish-\(UUID().uuidString).json")
+        defer { try? FileManager.default.removeItem(at: url) }
+
+        let count = 10
+        let allSaved = expectation(description: "all queued glance publications finish")
+        allSaved.expectedFulfillmentCount = count
+        let seenSequences = OSAllocatedUnfairLock(initialState: [UInt64]())
+        let reloadCount = OSAllocatedUnfairLock(initialState: 0)
+
+        for i in 1...count {
+            let state = FleetState(snapshot: FleetSnapshot(at: at.addingTimeInterval(Double(i)), threads: [
+                FleetThread(key: "t-\(i)", state: "running")
+            ]))
+            let decisions = (0..<i).map { SupervisorCard(id: "c-\(i)-\($0)", headline: "Decision \($0)") }
+            SupervisorGlanceBuilder.publish(
+                state,
+                decisions: decisions,
+                to: url,
+                now: at.addingTimeInterval(Double(i)),
+                save: { glance, target, now, seq in
+                    // Slow down earlier writes to prove newer writes wait in order.
+                    if i == 1 { Thread.sleep(forTimeInterval: 0.05) }
+                    let saved = SupervisorGlanceFile.save(glance, to: target, now: now, sequence: seq)
+                    seenSequences.withLock { $0.append(seq) }
+                    allSaved.fulfill()
+                    return saved
+                },
+                onReload: {
+                    reloadCount.withLock { $0 += 1 }
+                }
+            )
+        }
+
+        let waiter = await XCTWaiter.fulfillment(of: [allSaved], timeout: 5)
+        XCTAssertEqual(waiter, .completed)
+        let seqs = seenSequences.withLock { $0 }
+        XCTAssertEqual(seqs, seqs.sorted(), "publications must commit in strict monotonic order")
+        XCTAssertEqual(SupervisorGlanceFile.load(from: url)?.needsYou, count)
+        XCTAssertEqual(reloadCount.withLock { $0 }, count)
     }
 }
