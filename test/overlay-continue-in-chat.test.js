@@ -523,7 +523,7 @@ test("Mac Quick Ask owns a durable inline approval surface", () => {
   assert.match(overlay, /Button\("Approve & run"\)/);
   assert.match(overlay, /Button\("Open chat"\) \{ app\.openChatSession\(approvals\.lastChatSessionId\) \}/);
   assert.match(overlay, /ForEach\(approvals\.items\)[\s\S]{0,500}\.frame\(maxHeight: 230\)/);
-  assert.match(overlay, /Open all approvals in main app/);
+  assert.match(overlay, /Open all approvals in Workspace/);
   assert.match(overlay, /(await|async let \w+: Void =) approvals\.refresh\(\)/);
   assert.match(appState, /if event == "pending-action"[\s\S]{0,700}PendingApprovalConsumer\.shared\.refresh\(\)/);
   assert.doesNotMatch(

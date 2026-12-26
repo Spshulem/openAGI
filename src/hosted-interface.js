@@ -675,7 +675,7 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
       return matchNodeSelector(candidates, typeof rawSelector === "string" ? rawSelector.slice(0, 200) : null);
     },
     async refresh() {
-      localCapabilityCache = await localNodeCapabilities().catch(() => []);
+      localCapabilityCache = await localNodeCapabilities({ force: true }).catch(() => []);
       return this.list();
     },
     readHistory(nodeId, payload) {
@@ -6814,7 +6814,7 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
                       version: heartbeatBuild.version ?? PACKAGE_VERSION,
                       build: heartbeatBuild.build,
                       buildSource: heartbeatBuild.buildSource,
-                      capabilities: await localNodeCapabilities().catch(() => [])
+                      capabilities: await localNodeCapabilities({ force: true }).catch(() => [])
                     }),
                     redirect: "manual",
                     signal: ctrl.signal

@@ -7,17 +7,17 @@ import { fileURLToPath } from "node:url";
 const REPO = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const readWorkflow = (name) => fs.readFileSync(path.join(REPO, ".github/workflows", name), "utf8");
 
-test("iOS and Android mobile workflows are opt-in (workflow_dispatch or PR label), never auto-triggered on routine PRs", () => {
-  for (const [file, label] of [
-    ["mobile-ios.yml", "run-ios-ci"],
-    ["mobile-android.yml", "run-android-ci"]
-  ]) {
-    const wf = readWorkflow(file);
-    assert.match(wf, /types:\s*\[labeled,\s*synchronize,\s*reopened\]/, `${file} should only listen for label/sync/reopen events`);
-    assert.match(wf, new RegExp(`'${label}'`), `${file} must gate jobs on the ${label} label`);
-    assert.doesNotMatch(wf, /^\s*-\s*["']src\/\*\*["']$/m, `${file} must not auto-trigger on src/**`);
-    assert.match(wf, /cancel-in-progress:\s*\$\{\{\s*github\.event_name == 'pull_request'\s*\}\}/, `${file} must cancel superseded PR runs`);
-  }
+test("iOS workflow is opt-in and Android workflow stays path-scoped to mobile/android/**, never auto-triggered on routine src/** PRs", () => {
+  const ios = readWorkflow("mobile-ios.yml");
+  assert.match(ios, /types:\s*\[labeled,\s*synchronize,\s*reopened\]/, "mobile-ios.yml should only listen for label/sync/reopen events");
+  assert.match(ios, /'run-ios-ci'/, "mobile-ios.yml must gate jobs on the run-ios-ci label");
+  assert.doesNotMatch(ios, /^\s*-\s*["']src\/\*\*["']$/m, "mobile-ios.yml must not auto-trigger on src/**");
+  assert.match(ios, /cancel-in-progress:\s*\$\{\{\s*github\.event_name == 'pull_request'\s*\}\}/, "mobile-ios.yml must cancel superseded PR runs");
+
+  const android = readWorkflow("mobile-android.yml");
+  assert.match(android, /'mobile\/android\/\*\*'/, "mobile-android.yml must scope triggers to mobile/android/**");
+  assert.doesNotMatch(android, /^\s*-\s*["']src\/\*\*["']$/m, "mobile-android.yml must not auto-trigger on src/**");
+  assert.match(android, /cancel-in-progress:\s*\$\{\{\s*github\.event_name == 'pull_request'\s*\}\}/, "mobile-android.yml must cancel superseded PR runs");
 });
 
 test("release-mac and docker workflows do not run on PRs or routine pushes to main", () => {

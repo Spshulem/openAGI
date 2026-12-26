@@ -39,9 +39,11 @@ test("the build script notarizes an accepted container and staples the app", () 
 
   assert.match(buildScript, /OpenAGI-\$\{VERSION\}-notarization\.zip/);
   assert.match(buildScript, /ditto -c -k --sequesterRsrc --keepParent/);
-  assert.match(buildScript, /STAPLE_TARGET="\$\{APP\}"/);
-  assert.match(buildScript, /xcrun stapler validate "\$\{STAPLE_TARGET\}"/);
-  assert.match(buildScript, /spctl --assess --type "\$\{ASSESS_TYPE\}"/);
+  assert.match(buildScript, /xcrun stapler staple "\$\{APP\}"/);
+  assert.match(buildScript, /xcrun stapler validate "\$\{APP\}"/);
+  assert.match(buildScript, /spctl --assess --type execute --verbose=4 "\$\{APP\}"/);
+  assert.match(buildScript, /xcrun stapler staple "\$\{DMG_PATH\}"/);
+  assert.match(buildScript, /spctl --assess --type install --verbose=4 "\$\{DMG_PATH\}"/);
   assert.match(buildScript, /AC_KEYCHAIN_PROFILE/);
   assert.match(buildScript, /-n "\$\{AC_PASSWORD:-\}"/);
   assert.match(buildScript, /has_framework_rpath/);

@@ -11961,7 +11961,7 @@ Command preview: ${card.command ?? "(not supplied)"}`,
     // Skip full-corpus searchFleet() O(threads × cards) redaction+NFKD scan when the
     // SQLite FTS5 index is already warm and returned confident matches, unless deep search
     // was explicitly requested.
-    const skipHeavyLexical = !forceDeep && indexWarm && Boolean(tier1Index.confident);
+    const skipHeavyLexical = !forceDeep && indexWarm && Boolean(tier1Index.confident) && (tier1Index.results?.length ?? 0) > 0;
     const tier1Lexical = skipHeavyLexical
       ? { results: [], scoredResults: [] }
       : searchFleet(state, { natural: true, ...options, limit, includeScores: true }, threads);

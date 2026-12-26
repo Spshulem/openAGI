@@ -659,7 +659,6 @@ export async function withPaseo(config, operation, factory) {
           Promise.resolve().then(() => unpooledClient.close()),
           new Promise((resolve) => {
             closeTimer = setTimeout(resolve, 3_000);
-            closeTimer.unref?.();
           })
         ]);
       } catch { /* ignore */ } finally {
