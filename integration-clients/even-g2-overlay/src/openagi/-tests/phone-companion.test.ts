@@ -15,14 +15,14 @@ it('labels recovered drafts honestly and disables all review actions during a se
   phone.draft('Normal text'); expect(document.querySelector('#draft-review h2')!.textContent).toBe('Review question · not sent')
 })
 
-it('offers exactly three glasses modes and reflects the saved one', () => {
+it('offers four glasses modes including unified and reflects the saved one', () => {
   const configureHomeMode = vi.fn()
   const phone = new OpenAGIPhoneCompanion({ pair: vi.fn(), ask: vi.fn(), newConversation: vi.fn(), unlink: vi.fn(), connectAgent: vi.fn(), configureHomeMode }, [])
   phone.paired(true)
   const radios = [...document.querySelectorAll<HTMLInputElement>('input[name="home-mode"]')]
-  expect(radios.map(r => r.value)).toEqual(['talk', 'lifelog', 'supervisor'])
+  expect(radios.map(r => r.value)).toEqual(['unified', 'talk', 'lifelog', 'supervisor'])
   phone.homeMode('supervisor'); expect(radios.find(r => r.checked)?.value).toBe('supervisor')
-  radios[1].click(); expect(configureHomeMode).toHaveBeenLastCalledWith('lifelog')
+  radios[2].click(); expect(configureHomeMode).toHaveBeenLastCalledWith('lifelog')
   for (const id of ['#idle-tap', '#lifelog-talk-mode', '#listening-mode', '#ambient-enabled', '#background-listening', '#memory-enabled', '#memory-resume']) expect(document.querySelector(id)).toBeNull()
 })
 

@@ -71,6 +71,7 @@ it('remains usable when the dialog is dismissed without a native exit event', as
 it('keeps Recent on swipe and Back on child pages; only the next root double-tap requests exit', async () => {
   const f = await fixture()
   try {
+    await f.app.configureHomeMode('talk')
     await f.store.remember('Saved question', 'Saved answer')
     const recent = vi.spyOn(f.renderer, 'recent')
     const home = vi.spyOn(f.renderer, 'home')

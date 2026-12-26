@@ -82,7 +82,7 @@ it('Talk: mic off at home, tap starts, tap again stops and sends to the shared a
 })
 
 it('Talk: swipe down reads the shared agent conversation and opens an answer', async () => {
-  const f = await fixture()
+  const f = await fixture({ homeMode: 'talk' })
   try {
     const readThread = vi.fn(() => Promise.resolve({ thread: 'agent', messages: [
       { id: 'm1', role: 'user', text: 'Plan my week', at: '2026-09-27T10:00:00Z', sourceName: 'Pixel' },
@@ -573,11 +573,10 @@ it('supervisor home opens the supervisor questions and answers with a fixed choi
     await f.app.configureHomeMode('supervisor')
     expect(configure).toHaveBeenCalledWith({ supervisorOnly: true })
     expect(f.store.snapshot().homeMode).toBe('supervisor')
-    // Swipe up: only supervisor items.
+    // Swipe up: opens direct Needs You deck on the first supervisor item.
     f.app.scrollUp()
-    expect(f.renderer.inboxList).toHaveBeenLastCalledWith('#7 ready. Merge?', 1, 1)
     expect(f.api.askText).not.toHaveBeenCalled()
-    await tap(); await tap()
+    await tap()
     expect(f.renderer.inboxAction).toHaveBeenLastCalledWith('Answer: merged', '#7 ready. Merge?', false)
     // Like the inbox list, swipe up moves forward through the choices.
     f.app.scrollDown()
@@ -641,7 +640,7 @@ it('routes outreach-backed merge_ready cards through preflight actCard instead o
     const tap = async () => { f.app.tap(); await vi.advanceTimersByTimeAsync(500) }
     await f.app.configureHomeMode('supervisor')
     f.app.scrollUp()
-    await tap(); await tap()
+    await tap()
     expect(f.renderer.inboxAction).toHaveBeenLastCalledWith('Merge PR (acme/api#88)', 'PR #88 ready', false)
     await tap()
     expect(f.renderer.inboxAction).toHaveBeenLastCalledWith('Merge PR (acme/api#88)', 'PR #88 ready', true)
@@ -1085,7 +1084,7 @@ describe('answering a Supervisor decision from the glasses', () => {
     f.app.proactive.items = [{ id: 'question:mock_2', questionId: 'mock_2', title: 'Mock decision?', summary: 'Disposable', category: 'approvals', action: 'answer-fleet', seen: false, important: true, supervisor: true, options: ['Yes', 'No'] }]
     await f.app.configureHomeMode('supervisor')
     const tap = async () => { f.app.tap(); await vi.advanceTimersByTimeAsync(500) }
-    f.app.scrollUp(); await tap(); await tap()
+    f.app.scrollUp(); await tap()
     expect(f.renderer.inboxAction).toHaveBeenLastCalledWith('Answer: Yes', 'Mock decision?', false)
     await tap()
     expect(f.renderer.inboxAction).toHaveBeenLastCalledWith('Answer: Yes', 'Mock decision?', true)

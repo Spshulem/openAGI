@@ -14,12 +14,14 @@ async function fixture() {
   return { bridge, display }
 }
 
-it('positions the still clock in the upper-right without giving it gesture ownership', async () => {
+it('positions the 4-container HUD with header, status clock, and footer leaving body as sole gesture owner', async () => {
   const { bridge } = await fixture()
   const page = bridge.createStartUpPageContainer.mock.calls[0] as unknown as [{ textObject: Array<Record<string, unknown>>; containerTotalNum: number }]
-  expect(page[0].containerTotalNum).toBe(2)
-  expect(page[0].textObject[0]).toMatchObject({ containerID: 1, width: 576, height: 248, yPosition: 40, isEventCapture: 1 })
-  expect(page[0].textObject[1]).toMatchObject({ containerID: 2, xPosition: 312, yPosition: 4, width: 260, height: 32, isEventCapture: 0, content: ' ' })
+  expect(page[0].containerTotalNum).toBe(4)
+  expect(page[0].textObject[0]).toMatchObject({ containerID: 1, width: 576, height: 212, yPosition: 38, isEventCapture: 1 })
+  expect(page[0].textObject[1]).toMatchObject({ containerID: 2, xPosition: 344, yPosition: 4, width: 232, height: 32, isEventCapture: 0, content: ' ' })
+  expect(page[0].textObject[2]).toMatchObject({ containerID: 3, xPosition: 0, yPosition: 4, width: 340, height: 32, isEventCapture: 0, content: ' ' })
+  expect(page[0].textObject[3]).toMatchObject({ containerID: 4, xPosition: 0, yPosition: 252, width: 576, height: 34, isEventCapture: 0, content: ' ' })
 })
 
 it('shows only a still clock while listening, with no Listening label or animation', async () => {

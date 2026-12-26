@@ -15,7 +15,7 @@ import { G2ProactiveClient, type AnswerResult, type InboxItem, type MainConsent,
 import type { SharedThreadMessage } from '../openagi/experience-client'
 import { G2VoiceSession, supervisorVoiceFocus, type VoiceCallbacks } from '../openagi/voice-session'
 
-type Mode = 'cue' | 'unpaired' | 'pairing' | 'home' | 'recent' | 'status' | 'walkthrough' | 'inbox' | 'inbox-detail' | 'inbox-action' | 'inbox-confirm' | 'ambient' | 'reconnecting' | 'listening' | 'review' | 'thinking' | 'answer' | 'message'
+type Mode = 'cue' | 'unpaired' | 'pairing' | 'home' | 'recent' | 'status' | 'walkthrough' | 'deck' | 'inbox' | 'inbox-detail' | 'inbox-action' | 'inbox-confirm' | 'ambient' | 'reconnecting' | 'listening' | 'review' | 'thinking' | 'answer' | 'message'
 interface RecentEntry { question: string; reply: string; local?: number }
 
 const CONSENT_NEEDED = 'Lifelog needs your recording consent once. Check the consent box on this page; it stays on until you uncheck it.'
@@ -30,6 +30,8 @@ export class OpenAGIG2App {
   private readonly cueContext = new LiveCueContext()
   private cueController: AbortController | null = null
   private activeCue: LiveCue | null = null
+  private lastCue: LiveCue | null = null
+  private cueFollowupContext: string | null = null
   private cueTimer: ReturnType<typeof setTimeout> | null = null
   private clearCue(): void {
     this.activeCue = null
@@ -62,9 +64,16 @@ export class OpenAGIG2App {
       if (controller.signal.aborted || !this.store.snapshot().liveCuesEnabled || this.proactive.consentId !== consentId
         || !this.foregroundActive || document.hidden || this.exited || this.mode !== 'ambient' || this.requestController) return
       if (result.cue) {
-        const cue = result.cue; this.clearCue(); this.activeCue = cue
+        const cue = result.cue; this.clearCue(); this.activeCue = cue; this.lastCue = cue
         this.phone.cue?.(cue); this.renderer.cue?.(plainAnswer(cue.title), plainAnswer(cue.brief))
-        this.cueTimer = setTimeout(() => { this.cueTimer = null; this.activeCue = null; if (this.mode === 'ambient') this.listeningPulse(true) }, 30_000)
+        // Keep unexpanded cues readable for 90s instead of vanishing in 30s;
+        // expanded cues (mode === 'cue') never auto-vanish.
+        this.cueTimer = setTimeout(() => {
+          this.cueTimer = null
+          if (this.mode === 'cue') return
+          this.activeCue = null
+          if (this.mode === 'ambient' || this.mode === 'home') this.showHome()
+        }, 90_000)
       }
       this.phone.cueStatus?.(result.cue ? 'New cue · tap to expand. Tasks are suggestions.' : 'Listening · no new cue needed.')
     } catch (error) { if (!controller.signal.aborted) this.phone.cueStatus?.(`Cue unavailable: ${safeOpenAGIError(error)} Ask directly to retry.`) }
@@ -80,10 +89,15 @@ export class OpenAGIG2App {
   private actionIndex = 0
   private actionTarget: InboxItem | null = null
   private walkthroughActionOrigin = false
+  private deckActionOrigin = false
   private voiceTarget: InboxItem | null = null
+  private activePing: InboxItem | null = null
   private lastPingedSupervisor: InboxItem | null = null
   private supervisorWalkthrough: SupervisorWalkthrough | null = null
   private clearNotice(): void { if (this.noticeTimer) clearTimeout(this.noticeTimer); this.noticeTimer = null; this.lastPingedSupervisor = null }
+  private clearActivePing(): void { this.activePing = null; this.lastPingedSupervisor = null }
+  private get unifiedMode(): boolean { return this.homeMode === 'unified' }
+  private get lifelogEnabled(): boolean { return this.homeMode === 'lifelog' || (this.homeMode === 'unified' && this.store.snapshot().recordingConsent) }
   // The quiet display wakes only for a new actionable Supervisor item: not
   // for one that was already there when it went quiet, or one seen before.
   private wakesQuietDisplay(item?: InboxItem): boolean {
@@ -114,9 +128,17 @@ export class OpenAGIG2App {
       ? (isMergeNotice ? 'PR ready · Supervisor' : isBlockedNotice ? 'Agent blocked · Supervisor' : item.cardKind === 'preference' ? 'Preference · Supervisor' : 'Supervisor question')
       : item.reminder ? 'Reminder suggested' : /^Follow up:/i.test(item.title) ? 'Follow-up suggested' : item.category === 'memory' ? 'Action identified' : item.category === 'highlight' ? 'Lifelog' : 'Update from main'
     const detail = item.supervisor && item.pmBrief ? `${plainAnswer(item.title)}\n${plainAnswer(item.pmBrief)}` : plainAnswer(item.title)
+    if (item.supervisor) {
+      // Supervisor pings stay pinned until tapped to open, swiped down to
+      // dismiss, or replaced by a newer ping — never silently vanish in 4.5s.
+      this.activePing = { ...item }
+      this.lastPingedSupervisor = { ...item }
+      if (this.renderer.pingNotice) this.renderer.pingNotice(label, plainAnswer(item.title), item.pmBrief ? plainAnswer(item.pmBrief) : null)
+      else this.renderer.notice?.(label, detail)
+      return
+    }
     this.renderer.notice?.(label, detail)
-    if (item.supervisor) this.lastPingedSupervisor = { ...item }
-    this.noticeTimer = setTimeout(() => { this.noticeTimer = null; this.lastPingedSupervisor = null; if (['home', 'ambient'].includes(this.mode) && this.foregroundActive && !this.exited) this.showHome() }, 4500)
+    this.noticeTimer = setTimeout(() => { this.noticeTimer = null; if (['home', 'ambient'].includes(this.mode) && this.foregroundActive && !this.exited) this.showHome() }, 4500)
   }
   // Every ignored gesture gets visible feedback instead of silence.
   private flash(title: string, detail: string): void { this.renderer.flash?.(title, detail); this.phone.activity?.(`${title}: ${detail}`) }
@@ -391,6 +413,50 @@ export class OpenAGIG2App {
     this.phone.supervisorWalkthrough?.(walkthrough)
     if (item) this.voiceTarget = { ...item }
   }
+  openDeck(id?: string): void {
+    if (this.exited || this.navigationBusy || this.microphoneOpening || this.requestController || this.displaySleeping || ['listening', 'review', 'pairing'].includes(this.mode)) return
+    this.clearNotice(); this.clearActivePing()
+    const sup = this.proactive.items.filter(i => i.supervisor)
+    this.inboxItems = sup.length ? sup : this.proactive.items
+    if (!this.inboxItems.length) {
+      if (this.unifiedMode || this.homeMode === 'supervisor') { void this.showFleetStatus(); return }
+      this.flash('Inbox empty', 'Nothing from your main right now.')
+      this.phone.set('Inbox empty', 'Enable proactive updates on the phone, then Refresh.')
+      return
+    }
+    this.inboxIndex = id ? Math.max(0, this.inboxItems.findIndex(i => i.id === id)) : 0
+    this.deckActionOrigin = true
+    this.showDeckCard()
+  }
+  private showDeckCard(): void {
+    const item = this.inboxItems[this.inboxIndex]; if (!item) { this.showHome(); return }
+    this.mode = 'deck'
+    void this.proactive.action('seen', item.id)
+    const primary = this.deckPrimaryAction(item)
+    const body = plainAnswer(item.pmBrief || item.summary || '')
+    if (this.renderer.needsYouCard) {
+      this.renderer.needsYouCard({
+        title: plainAnswer(item.title),
+        body,
+        index: this.inboxIndex + 1,
+        total: this.inboxItems.length,
+        prRef: item.prRef ?? null,
+        actionLabel: primary.label,
+        confirmRequired: primary.confirmRequired,
+      })
+    } else {
+      this.pages = paginateText(plainAnswer(`${item.title}\n\n${body}`), 220); this.page = 0
+      this.renderer.inboxList?.(plainAnswer(item.title), this.inboxIndex + 1, this.inboxItems.length)
+    }
+  }
+  private deckPrimaryAction(item: InboxItem): { label: string; confirmRequired: boolean } {
+    const isMerge = item.cardKind === 'merge_ready' || item.cardKind === 'pr_ready'
+    if (item.primaryLabel && !/^(?:answer question|review plan)$/i.test(item.primaryLabel.trim())) {
+      return { label: item.primaryLabel, confirmRequired: isMerge || /\b(merge|deploy|release|delete|send|spend)\b/i.test(item.primaryLabel) }
+    }
+    if (item.options?.length) return { label: item.options[0], confirmRequired: /\b(merge|deploy|release|delete|send|spend)\b/i.test(item.options[0]) }
+    return { label: 'actions', confirmRequired: false }
+  }
   private isMode(mode: Mode): boolean { return this.currentMode === mode }
   private showInboxItem(): void {
     const item = this.inboxItems[this.inboxIndex]; if (!item) return
@@ -534,14 +600,15 @@ export class OpenAGIG2App {
       this.phone.homeMode?.(previous); this.phone.set('Mode unchanged', 'Finish or discard the current question, then switch modes.'); return
     }
     await this.store.update({ homeMode: mode }); this.phone.homeMode?.(mode)
-    if (previous === 'supervisor') { this.supervisorVoice?.close(); this.voiceTarget = null }
-    if (previous === 'lifelog') await this.revokeLifelog('Lifelog off: you switched modes. Microphone off and consent withdrawn on main. Choosing Lifelog again restarts it.')
+    if (previous === 'supervisor' && mode !== 'unified') { this.supervisorVoice?.close(); this.voiceTarget = null }
+    if (previous === 'lifelog' && mode !== 'unified') await this.revokeLifelog('Lifelog off: you switched modes. Microphone off and consent withdrawn on main. Choosing Lifelog again restarts it.')
     this.lifelogUserPaused = false; this.lifelogFailures = 0
-    this.setLifelog(mode === 'lifelog' ? 'starting' : 'off')
+    const startsLifelog = mode === 'lifelog' || (mode === 'unified' && this.store.snapshot().recordingConsent)
+    this.setLifelog(startsLifelog ? 'starting' : 'off')
     this.renderer.speaker?.(mode === 'supervisor' ? 'Supervisor' : 'Agent')
-    if (['home', 'status', 'ambient', 'recent', 'answer', 'message', 'reconnecting', 'walkthrough'].includes(this.mode) || this.mode.startsWith('inbox')) this.showHome()
+    if (['home', 'status', 'ambient', 'recent', 'answer', 'message', 'reconnecting', 'walkthrough', 'deck'].includes(this.mode) || this.mode.startsWith('inbox')) this.showHome()
     await this.proactive.configure({ supervisorOnly: mode === 'supervisor' })
-    if (mode === 'lifelog') await this.startLifelog()
+    if (startsLifelog) await this.startLifelog()
   }
   async configureRecordingConsent(consent: boolean): Promise<void> {
     await this.store.update({ recordingConsent: consent }); this.phone.recordingConsent?.(consent)
@@ -551,7 +618,7 @@ export class OpenAGIG2App {
       if (['home', 'ambient'].includes(this.mode)) this.showHome()
       return
     }
-    if (this.homeMode === 'lifelog') { this.lifelogFailures = 0; await this.startLifelog() }
+    if (this.lifelogEnabled) { this.lifelogFailures = 0; await this.startLifelog() }
     this.refreshLifelogControls()
   }
   async pauseLifelog(): Promise<void> {
@@ -625,7 +692,7 @@ export class OpenAGIG2App {
   private async runLifelog(): Promise<void> {
     clearTimeout(this.lifelogRetryTimer); this.lifelogRetryTimer = undefined
     const state = this.store.snapshot()
-    if (state.homeMode !== 'lifelog') { this.setLifelog('off'); return }
+    if (state.homeMode !== 'lifelog' && !(state.homeMode === 'unified' && state.recordingConsent)) { this.setLifelog('off'); return }
     if (this.exited || !state.nodeToken) return
     if (this.lifelogUserPaused) { this.setLifelog('paused'); return }
     if (!this.foregroundActive) { this.setLifelog('waiting', 'Agents is in the background on the glasses. Resumes when you return.'); return }
@@ -634,7 +701,7 @@ export class OpenAGIG2App {
     if (!state.recordingConsent) { this.setLifelog('consent'); this.phone.memoryStatus?.(false, CONSENT_NEEDED); return }
     const request = ++this.memoryRequest
     const current = (): boolean => request === this.memoryRequest && !this.exited && this.foregroundActive && !this.lifelogUserPaused
-      && this.store.snapshot().homeMode === 'lifelog' && this.store.snapshot().recordingConsent
+      && (this.store.snapshot().homeMode === 'lifelog' || this.store.snapshot().homeMode === 'unified') && this.store.snapshot().recordingConsent
     this.setLifelog('starting')
     this.proactive.start()
     try {
@@ -757,8 +824,22 @@ export class OpenAGIG2App {
     if (!this.askStarting && !this.microphoneOpening && this.mode !== 'listening') this.cancelHold()
     if (this.noticeTimer && this.lastPingedSupervisor?.supervisor) this.voiceTarget = { ...this.lastPingedSupervisor }
     this.clearNotice()
-    if (this.mode === 'ambient' && this.activeCue) {
-      const cue = this.activeCue; this.clearCue(); this.mode = 'cue'; this.pages = paginateText(plainAnswer(`${cue.title}\n\n${cue.detail}`), 260); this.page = 0; this.showCuePage(); return
+    if (this.mode === 'cue') {
+      const isLast = this.page + 1 >= this.pages.length
+      if (!isLast) { this.page++; this.showCuePage(); return }
+      // Last page tap starts a conversational follow-up grounded in the cue.
+      const cue = this.lastCue
+      this.cueFollowupContext = cue ? `Regarding the live cue "${plainAnswer(cue.title)}": ${plainAnswer(cue.brief)} (${plainAnswer(cue.detail).slice(0, 300)})` : null
+      this.clearCue(); this.showHome(); void this.startAsk(); return
+    }
+    if ((this.mode === 'home' || this.mode === 'ambient') && this.activePing?.supervisor) {
+      const ping = this.activePing
+      this.clearActivePing()
+      this.openDeck(ping.id)
+      return
+    }
+    if ((this.mode === 'home' || this.mode === 'ambient') && this.activeCue) {
+      const cue = this.activeCue; this.lastCue = cue; this.clearCue(); this.mode = 'cue'; this.pages = paginateText(plainAnswer(`${cue.title}\n\n${cue.detail}`), 240); this.page = 0; this.showCuePage(); return
     }
     if (this.requestController) {
       if (this.cancelConfirmation) this.cancelRequest()
@@ -767,6 +848,10 @@ export class OpenAGIG2App {
       return
     }
     if (this.mode === 'review') void this.sendDraft()
+    else if (this.mode === 'deck') {
+      const item = this.inboxItems[this.inboxIndex]
+      if (item) { this.actionTarget = { ...item }; this.actionIndex = 0; this.deckActionOrigin = true; this.mode = 'inbox-action'; this.showInboxAction() }
+    }
     else if (this.mode === 'walkthrough') { const item = this.walkthroughInboxItem(this.supervisorWalkthrough?.currentId ?? null); if (item) { this.actionTarget = { ...item }; this.actionIndex = 0; this.walkthroughActionOrigin = true; this.mode = 'inbox-action'; this.showInboxAction() } }
     else if (this.mode === 'inbox') { this.mode = 'inbox-detail'; this.showInboxPage(); void this.proactive.action('seen', this.inboxItems[this.inboxIndex]?.id) }
     else if (this.mode === 'inbox-detail') { this.actionTarget = { ...this.inboxItems[this.inboxIndex] }; this.actionIndex = 0; this.mode = 'inbox-action'; this.showInboxAction() }
@@ -780,12 +865,25 @@ export class OpenAGIG2App {
     else if (this.mode === 'pairing') this.flash('Pairing', 'Finish pairing on the phone.')
     else this.flash('Working', 'One moment…')
   }
-  // Supervisor: press and hold to talk to the supervisor, let go to
-  // send (no review step). Anywhere else a hold stays a plain tap.
+  // Supervisor & Unified: press and hold to talk with current card/ping/cue
+  // context attached, let go to send. Anywhere else a hold stays a plain tap.
   holdStart(): boolean {
-    if (this.exited || this.exitDialogOpening || this.displaySleeping || this.homeMode !== 'supervisor' || !['home', 'status', 'answer', 'thinking', 'walkthrough', 'inbox', 'inbox-detail', 'inbox-action'].includes(this.mode)) return false
+    if (this.exited || this.exitDialogOpening || this.displaySleeping) return false
+    if (this.homeMode !== 'supervisor' && this.homeMode !== 'unified') return false
+    if (!['home', 'ambient', 'status', 'answer', 'thinking', 'walkthrough', 'deck', 'cue', 'inbox', 'inbox-detail', 'inbox-action'].includes(this.mode)) return false
     if (this.navigationBusy || this.microphoneOpening || this.askStarting || this.requestController) return false
-    if (this.noticeTimer && this.lastPingedSupervisor?.supervisor) this.voiceTarget = { ...this.lastPingedSupervisor }
+    if (this.mode === 'cue' || this.activeCue) {
+      const cue = this.activeCue ?? this.lastCue
+      if (cue) this.cueFollowupContext = `Regarding the live cue "${plainAnswer(cue.title)}": ${plainAnswer(cue.brief)} (${plainAnswer(cue.detail).slice(0, 300)})`
+      this.clearCue()
+    } else if (this.activePing?.supervisor) {
+      this.voiceTarget = { ...this.activePing }; this.clearActivePing()
+    } else if (this.noticeTimer && this.lastPingedSupervisor?.supervisor) {
+      this.voiceTarget = { ...this.lastPingedSupervisor }
+    } else if (this.mode === 'deck') {
+      const item = this.inboxItems[this.inboxIndex]
+      if (item?.id) this.voiceTarget = { ...item }
+    }
     this.pushToTalk = true; this.releasePending = false; this.lastTapAt = Date.now(); this.clearNotice()
     void this.startAsk().then(() => { if (this.releasePending) { this.releasePending = false; void this.releaseToSend() } })
     return true
@@ -821,6 +919,7 @@ export class OpenAGIG2App {
     if (this.navigationBusy) { this.flash('One moment', 'Finishing the last action…'); return }
     this.clearNotice()
     if (this.mode === 'cue') { this.page = Math.max(0, Math.min(this.pages.length - 1, this.page + direction)); this.showCuePage() }
+    else if (this.mode === 'deck') { this.inboxIndex = Math.max(0, Math.min(this.inboxItems.length - 1, this.inboxIndex - direction)); this.showDeckCard() }
     else if (this.mode === 'walkthrough') void this.supervisorWalkthroughAction(direction < 0 ? 'next' : 'back')
     else if (this.mode === 'message' && this.walkthroughActionOrigin) void this.supervisorWalkthroughAction(direction < 0 ? 'next' : 'back')
     else if (this.mode === 'inbox') { this.inboxIndex = Math.max(0, Math.min(this.inboxItems.length - 1, this.inboxIndex - direction)); this.showInboxItem() }
@@ -836,10 +935,18 @@ export class OpenAGIG2App {
     else if (this.mode === 'status' && direction > 0 && this.page >= this.pages.length - 1) { this.showHome(); this.toggleDisplay() }
     else if (this.mode === 'status') { this.page = Math.max(0, Math.min(this.pages.length - 1, this.page + direction)); this.renderer.fleetStatus(this.pages[this.page] ?? '', this.page, this.pages.length) }
     else if (this.mode === 'home' || this.mode === 'ambient') {
-      // Swipe up: Inbox. Swipe down: Recent (Talk), controls (Lifelog) or thread status (Supervisor).
-      if (direction < 0) this.openInbox(undefined, this.homeMode === 'supervisor')
-      else if (this.homeMode === 'supervisor') void this.showFleetStatus()
-      else if (this.homeMode === 'lifelog') this.openLifelogControls()
+      // Swipe up: Needs You Deck (Unified/Supervisor) or Inbox.
+      // Swipe down: dismiss active ping/cue first; else status/controls/Recent.
+      if (direction < 0) {
+        if (this.unifiedMode || this.homeMode === 'supervisor') this.openDeck()
+        else this.openInbox(undefined, false)
+      } else if (this.activePing) {
+        this.clearActivePing(); this.showHome()
+      } else if (this.activeCue) {
+        this.clearCue(); this.showHome()
+      } else if (this.homeMode === 'supervisor') void this.showFleetStatus()
+      else if (this.lifelogEnabled) this.openLifelogControls()
+      else if (this.unifiedMode) void this.showFleetStatus()
       else void this.openRecent()
     }
     else if (this.mode === 'recent') this.showRecent(this.recentIndex - direction)
@@ -932,11 +1039,12 @@ export class OpenAGIG2App {
     if (this.mode === 'inbox-action') {
       if (!this.actionTarget?.id) this.showHome()
       else if (this.walkthroughActionOrigin) { this.walkthroughActionOrigin = false; this.showSupervisorWalkthrough() }
+      else if (this.deckActionOrigin) { this.deckActionOrigin = false; this.showDeckCard() }
       else { this.mode = 'inbox-detail'; this.showInboxPage() }
       return
     }
     if (this.mode === 'inbox-detail') { this.showInboxItem(); return }
-    if (this.mode === 'walkthrough' || this.mode === 'inbox' || this.mode === 'status') { this.showHome(); return }
+    if (this.mode === 'walkthrough' || this.mode === 'deck' || this.mode === 'inbox' || this.mode === 'status') { this.deckActionOrigin = false; this.showHome(); return }
     this.navigationBusy = true
     try {
       if (this.mode === 'listening') { this.stopLiveSpeech(); await this.audio.stop(); this.audioBuffer = null }
@@ -1325,8 +1433,11 @@ export class OpenAGIG2App {
     if (this.requestController || this.exited) return
     this.stopCues()
     const originalInput = input
+    const cueContext = this.cueFollowupContext; this.cueFollowupContext = null
     const target = this.voiceTarget; this.voiceTarget = null
-    if (target && typeof input === 'string') {
+    if (cueContext && typeof input === 'string') {
+      input = `${cueContext}\n\n${input}`
+    } else if (target && typeof input === 'string') {
       if (/^(?:(?:please )?mark )?(?:this (?:one|task)|it)(?:['’]s| is)? (?:as )?(?:done|complete|completed)[.!]?$/i.test(input.trim())) {
         if (target.action !== 'complete-task') { this.fail(new Error('This alert is not a writable task. Dismiss it or review it on main.')); await this.resumeListening(); return }
         this.actionTarget = target; this.actionIndex = this.inboxActions().findIndex(a => a.op === 'complete-task'); this.mode = 'inbox-confirm'; this.showInboxAction()
@@ -1435,6 +1546,22 @@ export class OpenAGIG2App {
   private renderHome(items = this.proactive.items): void {
     const state = this.store.snapshot()
     this.renderer.autoSend?.(state.homeMode === 'supervisor' || state.autoSend)
+    if (state.homeMode === 'unified' && this.renderer.glanceHome) {
+      const supItems = items.filter(i => i.supervisor)
+      const lead = supItems[0]
+      this.renderer.glanceHome({
+        supervisorCount: supItems.length,
+        lead: lead?.pmBrief ? `${plainAnswer(lead.title)}\n${plainAnswer(lead.pmBrief)}` : (lead ? plainAnswer(lead.title) : null),
+        lifelogActive: this.ambientRunning,
+        lifelogState: this.lifelogState,
+        cueTitle: this.activeCue ? plainAnswer(this.activeCue.title) : null,
+        cueBrief: this.activeCue ? plainAnswer(this.activeCue.brief) : null,
+        pingLabel: this.activePing ? (this.activePing.cardKind === 'merge_ready' || this.activePing.cardKind === 'pr_ready' ? 'PR READY · SUPERVISOR' : 'SUPERVISOR PING') : null,
+        pingTitle: this.activePing ? plainAnswer(this.activePing.title) : null,
+        pingBrief: this.activePing?.pmBrief ? plainAnswer(this.activePing.pmBrief) : null,
+      })
+      return
+    }
     if (state.homeMode === 'supervisor') {
       const supItems = items.filter(i => i.supervisor)
       const lead = supItems[0]
@@ -1505,7 +1632,7 @@ export class OpenAGIG2App {
   // After any question or screen change: Lifelog listens again by itself.
   private async resumeListening(): Promise<void> {
     if (this.mode === 'review' || this.exited || !this.foregroundActive) return // Keep recovery text visible until Send or Discard.
-    if (this.homeMode !== 'lifelog' || this.lifelogUserPaused) return
+    if (!this.lifelogEnabled || this.lifelogUserPaused) return
     await this.startLifelog()
   }
   async configureSpeech(model: SpeechModel, transport = this.store.snapshot().speechTransport): Promise<void> {
