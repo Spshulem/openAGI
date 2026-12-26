@@ -677,8 +677,11 @@ final class WorkspaceInfraStore: ObservableObject {
       loadBalancerError = nil
     } catch {
       guard generation == loadBalancerGeneration else { return }
-      loadBalancer = nil
-      loadBalancerError = error.localizedDescription
+      // Preserve last-known-good pool data on transient timeouts so the view
+      // never flashes empty when the fleet computer is slow or restarting.
+      loadBalancerError = loadBalancer == nil
+        ? error.localizedDescription
+        : "Refresh failed (showing last known status): \(error.localizedDescription)"
     }
   }
 
