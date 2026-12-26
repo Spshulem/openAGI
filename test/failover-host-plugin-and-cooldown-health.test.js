@@ -317,8 +317,8 @@ test("supervisor.act records local dotted-model pooled cooldowns and ignores rem
     config: sup.config,
     manager: null,
     items: [
-      { thread: localThread, classified: { state: "stopped", reason: "error" }, pr: null },
-      { thread: remoteThread, classified: { state: "stopped", reason: "error" }, pr: null }
+      { thread: localThread, classified: { state: "infra-blocked", infraKind: "usage-limit", reason: localMsg }, pr: null },
+      { thread: remoteThread, classified: { state: "infra-blocked", infraKind: "usage-limit", reason: remoteMsg }, pr: null }
     ],
     prs: new Map(),
     byKey: new Map([
