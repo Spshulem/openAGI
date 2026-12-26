@@ -3,6 +3,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { lifelogState, moments } from "./conversation-lifelog.js";
 import { sanitizeDispatchedAgents } from "./dispatched-agents.js";
 import { MEDIA_ID_RE } from "./media-store.js";
+import { sanitizeStoredReplySpans } from "./reply-spans.js";
 
 const HUB_MEDIA_URL_RE = /^\/api\/media\/(med_[a-f0-9]{16,32})$/;
 const SAFE_MEDIA_MIME_RE = /^image\/(png|jpeg|webp|gif)$/i;
@@ -765,6 +766,7 @@ export function appendSharedThreadMessages(
     const replyToText = typeof item.replyToText === "string" && item.replyToText.trim()
       ? item.replyToText.trim().replace(/\s+/g, " ").slice(0, 160)
       : null;
+    const replySpans = sanitizeStoredReplySpans(item.replySpans);
     const inThreadOnly = item.inThreadOnly === true;
     const threadDetail = role === "assistant" && item.threadDetail === true;
     const autoLinkedThread = item.autoLinkedThread === true;
@@ -774,7 +776,7 @@ export function appendSharedThreadMessages(
     const threadRequestId = typeof item.threadRequestId === "string" && item.threadRequestId.trim()
       ? item.threadRequestId.trim().slice(0, 120)
       : null;
-    normalized.push({ id, role, text, at, sourceName: itemSourceName, sourceNodeId: itemSourceNodeId, proactive, proactiveMeta, portfolioBrief, dispatchedAgents, media, decisionCards, replyToMessageId, threadRootId, replyToText, inThreadOnly, threadDetail, autoLinkedThread, threadTitle, threadRequestId });
+    normalized.push({ id, role, text, at, sourceName: itemSourceName, sourceNodeId: itemSourceNodeId, proactive, proactiveMeta, portfolioBrief, dispatchedAgents, media, decisionCards, replyToMessageId, threadRootId, replyToText, replySpans, inThreadOnly, threadDetail, autoLinkedThread, threadTitle, threadRequestId });
   }
   const existingSession = store.getSession(sessionId);
   const existingIds = new Set((existingSession?.messages ?? []).map((m) => m?.id).filter(Boolean));
@@ -801,6 +803,7 @@ export function appendSharedThreadMessages(
         ...(entry.replyToMessageId ? { replyToMessageId: entry.replyToMessageId } : {}),
         ...(entry.threadRootId ? { threadRootId: entry.threadRootId } : {}),
         ...(entry.replyToText ? { replyToText: entry.replyToText } : {}),
+        ...(entry.replySpans?.length ? { replySpans: entry.replySpans } : {}),
         ...(entry.inThreadOnly ? { inThreadOnly: true } : {}),
         ...(entry.threadDetail ? { threadDetail: true } : {}),
         ...(entry.autoLinkedThread ? { autoLinkedThread: true } : {}),
@@ -851,6 +854,8 @@ function projectMessage(m, { pendingActions = null, fleetStore = null, threadMet
       ? { threadRootId: m.metadata.threadRootId.trim() } : {}),
     ...(typeof m.metadata?.replyToText === "string" && m.metadata.replyToText.trim()
       ? { replyToText: m.metadata.replyToText.trim().slice(0, 160) } : {}),
+    ...(Array.isArray(m.metadata?.replySpans) && m.metadata.replySpans.length > 0
+      ? { replySpans: sanitizeStoredReplySpans(m.metadata.replySpans) } : {}),
     ...(m.metadata?.inThreadOnly === true ? { inThreadOnly: true } : {}),
     ...(m.metadata?.threadDetail === true ? { threadDetail: true } : {}),
     ...(m.metadata?.autoLinkedThread === true ? { autoLinkedThread: true } : {}),

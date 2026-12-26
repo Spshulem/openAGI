@@ -458,11 +458,24 @@ public actor DaemonClient {
                                      replyToMessageId: String? = nil,
                                      threadRootId: String? = nil,
                                      inThreadOnly: Bool = false,
+                                     replySpans: [ReplySpan] = [],
                                      requestId: String? = nil) async throws -> AsyncThrowingStream<ChatEvent, Error> {
         // Check before uploading pixels. Older mains can reject a large body
         // before returning a useful error; that is not a dropped agent turn.
         if !attachments.isEmpty { try await requireImageSupport() }
-        var body: [String: Any] = ["text": text]
+        let useReplySpans: Bool
+        if replySpans.isEmpty {
+            useReplySpans = false
+        } else {
+            useReplySpans = await supportsReplySpans()
+        }
+        let effectiveText = (!replySpans.isEmpty && !useReplySpans)
+            ? ReplySpan.formatPlainTextFallback(spans: replySpans, trailingText: text)
+            : text
+        var body: [String: Any] = ["text": effectiveText]
+        if useReplySpans {
+            body["replySpans"] = try JSONSerialization.jsonObject(with: ProtocolDecoder.jsonEncoder.encode(replySpans))
+        }
         if !attachments.isEmpty {
             body["attachments"] = try JSONSerialization.jsonObject(with: ProtocolDecoder.jsonEncoder.encode(attachments))
         }
@@ -547,7 +560,10 @@ public actor DaemonClient {
         let imageAttachments: Bool
         let maxImageAttachments: Int?
         let threadLiveStream: Bool?
+        let replySpans: Bool?
     }
+
+    private var cachedReplySpansSupport: Bool?
 
     public func supportsThreadLiveStream() async -> Bool {
         guard let request = try? authorizedRequest(path: "/mobile/capabilities", method: "GET"),
@@ -557,6 +573,19 @@ public actor DaemonClient {
             return false
         }
         return caps.threadLiveStream == true
+    }
+
+    public func supportsReplySpans() async -> Bool {
+        if let cachedReplySpansSupport { return cachedReplySpansSupport }
+        guard let request = try? authorizedRequest(path: "/mobile/capabilities", method: "GET"),
+              let (data, http) = try? await perform(request),
+              http.statusCode == 200,
+              let caps = try? Self.decodeJSON(MessageCapabilities.self, from: data) else {
+            return false
+        }
+        let supported = caps.replySpans == true
+        cachedReplySpansSupport = supported
+        return supported
     }
 
     public func fleetThreadLiveStream(
@@ -892,9 +921,22 @@ public actor DaemonClient {
                                focusedCardId: String? = nil, focusedThreadKey: String? = nil,
                                replyToMessageId: String? = nil, threadRootId: String? = nil,
                                inThreadOnly: Bool = false,
+                               replySpans: [ReplySpan] = [],
                                requestId: String, conversationId: String = "main",
                                next: Bool = false) async throws -> (HubQueueSnapshot?, TurnInterruptOutcome?) {
-        var body: [String: Any] = ["text": text, "requestId": requestId, "parallel": false]
+        let useReplySpans: Bool
+        if replySpans.isEmpty {
+            useReplySpans = false
+        } else {
+            useReplySpans = await supportsReplySpans()
+        }
+        let effectiveText = (!replySpans.isEmpty && !useReplySpans)
+            ? ReplySpan.formatPlainTextFallback(spans: replySpans, trailingText: text)
+            : text
+        var body: [String: Any] = ["text": effectiveText, "requestId": requestId, "parallel": false]
+        if useReplySpans {
+            body["replySpans"] = try JSONSerialization.jsonObject(with: ProtocolDecoder.jsonEncoder.encode(replySpans))
+        }
         if next { body["next"] = true }
         if !attachments.isEmpty {
             try await requireImageSupport()
@@ -936,10 +978,14 @@ public actor DaemonClient {
     // Edit (hold the item while its editor is open; save text against the
     // revision it was opened at) or release it.
     public func updateQueued(thread: ConversationThread, requestId: String, text: String? = nil, hold: Bool? = nil,
+                             replySpans: [ReplySpan]? = nil,
                              baseRevision: Int? = nil, conversationId: String = "main") async throws -> HubQueueSnapshot? {
         var body: [String: Any] = [:]
         if let text { body["text"] = text }
         if let hold { body["hold"] = hold }
+        if let replySpans, await supportsReplySpans() {
+            body["replySpans"] = try JSONSerialization.jsonObject(with: ProtocolDecoder.jsonEncoder.encode(replySpans))
+        }
         if let baseRevision { body["baseRevision"] = baseRevision }
         if conversationId != "main" { body["conversationId"] = conversationId }
         let data = try await queueCall("/conversations/\(thread.rawValue)/queue/\(requestId)", method: "PATCH", body: body)

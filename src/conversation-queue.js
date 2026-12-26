@@ -51,10 +51,22 @@ const fileName = (sessionId) => `${crypto.createHash("sha256").update(sessionId)
 // this digest attaches to it; the same id with another digest is refused.
 // A focused coding thread joins the digest only when present, so a message
 // queued before threads could be focused keeps the digest it was stored with.
-export function submissionDigest({ text, attachments = [], focusedCardId = null, focusedThreadKey = null }) {
+export function submissionDigest({ text, attachments = [], focusedCardId = null, focusedThreadKey = null, replySpans = null }) {
   const pictures = (attachments ?? []).map((image) => crypto.createHash("sha256").update(String(image?.data ?? "")).digest("hex"));
   const parts = [String(text ?? ""), pictures, focusedCardId ?? null];
   if (focusedThreadKey) parts.push(focusedThreadKey);
+  if (Array.isArray(replySpans) && replySpans.length > 0) {
+    parts.push({
+      replySpans: replySpans.map((s) => ({
+        messageId: s?.messageId ?? null,
+        itemNumber: s?.itemNumber ?? null,
+        text: s?.text ?? "",
+        answer: s?.answer ?? null,
+        questionId: s?.questionId ?? null,
+        itemId: s?.itemId ?? null
+      }))
+    });
+  }
   return crypto.createHash("sha256").update(JSON.stringify(parts)).digest("hex");
 }
 
@@ -401,11 +413,12 @@ export class ConversationQueue {
 
   // Edit: hold (open the editor), change the text (Save), release (Cancel).
   // Text needs the revision the editor started from.
-  update(sessionId, requestId, actor, { text, hold, baseRevision } = {}) {
-    if (text !== undefined && (baseRevision === undefined || baseRevision === null)) {
+  update(sessionId, requestId, actor, { text, hold, baseRevision, replySpans } = {}) {
+    if ((text !== undefined || replySpans !== undefined) && (baseRevision === undefined || baseRevision === null)) {
       throw fail("revision_required", 400, "Send the revision you edited (baseRevision).");
     }
-    const item = this.editable(sessionId, requestId, actor, text !== undefined ? baseRevision : undefined);
+    const item = this.editable(sessionId, requestId, actor, (text !== undefined || replySpans !== undefined) ? baseRevision : undefined);
+    let mutated = false;
     if (text !== undefined) {
       const trimmed = String(text).trim();
       if ((!trimmed && !(item.body?.attachments?.length)) || trimmed.includes("\0") || Buffer.byteLength(trimmed, "utf8") > TEXT_LIMIT) {
@@ -414,11 +427,21 @@ export class ConversationQueue {
       const effective = trimmed || "Please describe the attached images.";
       item.text = effective;
       item.body = { ...item.body, text: effective };
+      mutated = true;
+    }
+    if (replySpans !== undefined) {
+      const nextMeta = { ...(item.body?.metadata ?? {}) };
+      if (Array.isArray(replySpans) && replySpans.length > 0) nextMeta.replySpans = replySpans;
+      else delete nextMeta.replySpans;
+      item.body = { ...item.body, metadata: nextMeta };
+      mutated = true;
+    }
+    if (mutated) {
       item.editedAt = new Date(this.now()).toISOString();
       item.revision += 1;
     }
     if (hold === true) item.hold = { key: actor.key, name: actor.name, until: this.now() + this.holdMs };
-    else if (hold === false || text !== undefined) item.hold = null;
+    else if (hold === false || mutated) item.hold = null;
     item.updatedAt = new Date(this.now()).toISOString();
     this.changed(sessionId);
     if (text !== undefined) this.onIntake?.(item);
@@ -557,6 +580,8 @@ export class ConversationQueue {
       // so a shortened copy would be saved back shortened.
       text: item.text,
       attachmentCount: item.body?.attachments?.length ?? 0,
+      ...(Array.isArray(item.body?.metadata?.replySpans) && item.body.metadata.replySpans.length > 0
+        ? { replySpans: item.body.metadata.replySpans } : {}),
       source: { device: item.source?.device ?? null, name: item.source?.name ?? null, nodeId: item.source?.nodeId ?? null },
       ...(actorKey ? { mine: item.source?.key === actorKey } : {}),
       state: item.state === "running" ? "running" : this.isHeld(item) ? "held" : "queued",

@@ -7490,7 +7490,32 @@ struct SupervisorWorkspaceView: View {
           .font(WorkspaceTheme.Typography.caption)
           .foregroundStyle(WorkspaceTheme.muted)
       }
-      if let quotedSnippet, !quotedSnippet.isEmpty, let parentRootId {
+      if let spans = msg.replySpans, !spans.isEmpty {
+        VStack(alignment: .trailing, spacing: 3) {
+          ForEach(spans) { span in
+            Button {
+              triggerSupervisorMessageJump(
+                resolvedId: span.messageId,
+                targetMsg: supervisorMessage(matching: span.messageId)
+              )
+            } label: {
+              HStack(spacing: 4) {
+                Image(systemName: "arrowshape.turn.up.left.fill")
+                  .font(.system(size: 9.5, weight: .semibold))
+                Text(ReplySpan.queuePreviewLabel(spans: [span], fallbackText: ""))
+                  .font(WorkspaceTheme.Typography.caption.weight(.medium))
+                  .lineLimit(1)
+              }
+              .foregroundStyle(appearance.accent)
+              .padding(.horizontal, 8)
+              .padding(.vertical, 3)
+              .background(appearance.surface, in: Capsule())
+              .overlay(Capsule().strokeBorder(appearance.accentBorder, lineWidth: 0.5))
+            }
+            .buttonStyle(.plain)
+          }
+        }
+      } else if let quotedSnippet, !quotedSnippet.isEmpty, let parentRootId {
         replyReferencePill(quoted: quotedSnippet, rootId: parentRootId)
       }
       let thumbs = msg.thumbnailImageData
@@ -7616,9 +7641,27 @@ struct SupervisorWorkspaceView: View {
       if let tools = msg.tools, !tools.isEmpty {
         persistedWorkTracePill(messageId: msg.id, tools: tools)
       }
-      let parsedBlocks = WorkspaceMarkdownParser.parse(msg.text)
-      WorkspaceMarkdownContent(blocks: parsedBlocks)
-        .equatable()
+      let quotableBlocks = WorkspaceMarkdownReplyBlocks.parse(msg.text)
+      if !msg.id.isEmpty && quotableBlocks.count > 1 {
+        MacQuotableMessageBlocksView(
+          messageId: msg.id,
+          blocks: quotableBlocks,
+          hasDraftSpans: !supervisor.draftReplySpans.isEmpty,
+          onReplyBlock: { block in
+            supervisor.addReplySpan(ReplySpan(
+              messageId: msg.id,
+              blockPath: block.blockPath,
+              itemNumber: block.itemNumber,
+              text: block.text
+            ))
+            composerFocused = true
+          }
+        )
+      } else {
+        let parsedBlocks = WorkspaceMarkdownParser.parse(msg.text)
+        WorkspaceMarkdownContent(blocks: parsedBlocks)
+          .equatable()
+      }
 
       if let mediaItems = msg.media, !mediaItems.isEmpty {
         let inlineURLs = WorkspaceMarkdownParser.extractImageURLs(from: msg.text)
@@ -9063,6 +9106,14 @@ struct SupervisorWorkspaceView: View {
       }
 
       chatPulseBar
+
+      if !supervisor.draftReplySpans.isEmpty {
+        MacReplySpansComposerBar(
+          spans: supervisor.draftReplySpans,
+          onUpdateAnswer: { id, ans in supervisor.updateReplySpanAnswer(id: id, answer: ans) },
+          onRemove: { id in supervisor.removeReplySpan(id: id) }
+        )
+      }
 
       if let target = composerReplyTarget {
         replyTargetPillBar(target)

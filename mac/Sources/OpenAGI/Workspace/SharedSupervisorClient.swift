@@ -957,6 +957,8 @@ struct SyncedSupervisorMessage: Identifiable, Decodable, Equatable, Sendable {
   var replyToText: String? = nil
   /// Target message ID this message replies to (iMessage-style reply threading).
   var replyToMessageId: String? = nil
+  /// Structured BoB-style quoted reply spans (PR 4).
+  var replySpans: [ReplySpan]? = nil
   /// Root message ID grouping a focused reply thread.
   var threadRootId: String? = nil
   /// True when this message belongs only inside its thread (hidden from main homepage).
@@ -1055,7 +1057,7 @@ struct SyncedSupervisorMessage: Identifiable, Decodable, Equatable, Sendable {
   }
 
   enum CodingKeys: String, CodingKey {
-    case id, role, text, at, sourceName, sourceNodeId, attachments, requestId, parallelLane, replyToText, replyToMessageId, threadRootId
+    case id, role, text, at, sourceName, sourceNodeId, attachments, requestId, parallelLane, replyToText, replyToMessageId, replySpans, threadRootId
     case inThreadOnly, threadDetail, autoLinkedThread, threadTitle, threadRequestId
     case threadReplyCount, threadLastReplyAt, threadLastReplyPreview, threadHasDetail
     case tools, dispatchedAgents, media, decisionCards, status, errorCode
@@ -1074,6 +1076,7 @@ struct SyncedSupervisorMessage: Identifiable, Decodable, Equatable, Sendable {
     parallelLane: Bool? = nil,
     replyToText: String? = nil,
     replyToMessageId: String? = nil,
+    replySpans: [ReplySpan]? = nil,
     threadRootId: String? = nil,
     inThreadOnly: Bool? = nil,
     threadDetail: Bool? = nil,
@@ -1103,6 +1106,7 @@ struct SyncedSupervisorMessage: Identifiable, Decodable, Equatable, Sendable {
     self.parallelLane = parallelLane
     self.replyToText = replyToText
     self.replyToMessageId = replyToMessageId
+    self.replySpans = replySpans
     self.threadRootId = threadRootId
     self.inThreadOnly = inThreadOnly
     self.threadDetail = threadDetail
@@ -1135,6 +1139,12 @@ struct SyncedSupervisorMessage: Identifiable, Decodable, Equatable, Sendable {
     parallelLane = try? c.decodeIfPresent(Bool.self, forKey: .parallelLane)
     replyToText = try? c.decodeIfPresent(String.self, forKey: .replyToText)
     replyToMessageId = try? c.decodeIfPresent(String.self, forKey: .replyToMessageId)
+    if let rawSpans = try? c.decodeIfPresent([LossySyncedItem<ReplySpan>].self, forKey: .replySpans) {
+      let parsed = rawSpans.compactMap(\.value)
+      replySpans = parsed.isEmpty ? nil : parsed
+    } else {
+      replySpans = nil
+    }
     threadRootId = try? c.decodeIfPresent(String.self, forKey: .threadRootId)
     inThreadOnly = try? c.decodeIfPresent(Bool.self, forKey: .inThreadOnly)
     threadDetail = try? c.decodeIfPresent(Bool.self, forKey: .threadDetail)
@@ -2091,6 +2101,7 @@ struct SupervisorQueuedPayload: Equatable {
   var replyToMessageId: String? = nil
   var threadRootId: String? = nil
   var inThreadOnly: Bool = false
+  var replySpans: [ReplySpan] = []
 }
 
 typealias QueuedSupervisorTurn = QueuedTurn<SupervisorQueuedPayload>
@@ -2138,6 +2149,64 @@ final class SharedSupervisorClient: ObservableObject {
   private var hasLoadedOlderPages = false
   @Published private(set) var tasks: [MacTaskItem] = []
   @Published private(set) var allTasks: [MacTaskItem] = []
+  @Published var draftReplySpans: [ReplySpan] = []
+  private var cachedReplySpansSupport: Bool? = nil
+
+  func supportsReplySpans() async -> Bool {
+    if let cachedReplySpansSupport { return cachedReplySpansSupport }
+    var req = URLRequest(url: AppState.buildURL(base: baseURL, path: "/mobile/capabilities"))
+    req.httpMethod = "GET"
+    req.timeoutInterval = 8
+    authed(&req)
+    guard let (data, resp) = try? await session.data(for: req),
+          (resp as? HTTPURLResponse)?.statusCode == 200,
+          let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+      return false
+    }
+    let supported = (obj["replySpans"] as? Bool) == true
+    cachedReplySpansSupport = supported
+    return supported
+  }
+
+  static func synthesizeReplySpanText(rawText: String, spans: [ReplySpan]) -> String {
+    let trimmed = rawText.trimmingCharacters(in: .whitespacesAndNewlines)
+    if !trimmed.isEmpty { return rawText }
+    if !spans.isEmpty {
+      let summary = spans.compactMap { s -> String? in
+        let ans = s.answer?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        guard !ans.isEmpty else { return nil }
+        if let n = s.itemNumber { return "\(n): \(ans)" }
+        return ans
+      }.joined(separator: "; ")
+      if !summary.isEmpty { return summary }
+    }
+    return rawText
+  }
+
+  func addReplySpan(_ span: ReplySpan) {
+    if !draftReplySpans.contains(where: { $0.id == span.id }) {
+      guard draftReplySpans.count < ReplySpan.maxSpansPerMessage else { return }
+      draftReplySpans.append(span)
+    }
+  }
+
+  func updateReplySpanAnswer(id: String, answer: String) {
+    guard let idx = draftReplySpans.firstIndex(where: { $0.id == id }) else { return }
+    draftReplySpans[idx].answer = String(answer.prefix(ReplySpan.maxAnswerLength))
+  }
+
+  func removeReplySpan(id: String) {
+    draftReplySpans.removeAll { $0.id == id }
+  }
+
+  func removeLastReplySpan() {
+    guard !draftReplySpans.isEmpty else { return }
+    draftReplySpans.removeLast()
+  }
+
+  func clearReplySpans() {
+    draftReplySpans = []
+  }
   @Published private(set) var isSending = false
   /// Messages sent while a reply runs: one at a time, in order. Edit holds
   /// the queue at that item; Send Now interrupts the running reply and sends
@@ -2468,7 +2537,17 @@ final class SharedSupervisorClient: ObservableObject {
     uploadTask = Task { [weak self] in
       await self?.removeAfterUploads()
       while let self, let next = self.queue.nextUpload {
-        var body: [String: Any] = ["text": next.text, "requestId": next.requestID, "from": "mac-supervisor", "parallel": false]
+        let spans = next.payload.replySpans
+        let useStructured = spans.isEmpty ? false : await self.supportsReplySpans()
+        let effectiveText = (!spans.isEmpty && !useStructured)
+          ? ReplySpan.formatPlainTextFallback(spans: spans, trailingText: next.text)
+          : next.text
+        var body: [String: Any] = ["text": effectiveText, "requestId": next.requestID, "from": "mac-supervisor", "parallel": false]
+        if useStructured,
+           let encoded = try? JSONEncoder().encode(spans),
+           let jsonArray = try? JSONSerialization.jsonObject(with: encoded) {
+          body["replySpans"] = jsonArray
+        }
         if let card = next.payload.focusedCardId, card.range(of: "^[A-Za-z0-9:_-]{1,120}$", options: .regularExpression) != nil {
           body["focusedCardId"] = card
         }
@@ -2894,10 +2973,15 @@ final class SharedSupervisorClient: ObservableObject {
     replyToMessageId: String? = nil,
     threadRootId: String? = nil,
     inThreadOnly: Bool = false,
-    includeReplyMeta: Bool = true
+    includeReplyMeta: Bool = true,
+    replySpans: [ReplySpan] = [],
+    useStructuredReplySpans: Bool = true
   ) -> [String: Any] {
+    let effectiveText = (!replySpans.isEmpty && !useStructuredReplySpans)
+      ? ReplySpan.formatPlainTextFallback(spans: replySpans, trailingText: text)
+      : text
     var payload: [String: Any] = [
-      "text": text,
+      "text": effectiveText,
       "from": "mac-supervisor"
     ]
     if includeThread {
@@ -2907,6 +2991,11 @@ final class SharedSupervisorClient: ObservableObject {
       payload["parallel"] = parallel
     }
     if includeReplyMeta {
+      if !replySpans.isEmpty && useStructuredReplySpans,
+         let encoded = try? JSONEncoder().encode(replySpans),
+         let jsonArray = try? JSONSerialization.jsonObject(with: encoded) {
+        payload["replySpans"] = jsonArray
+      }
       if let cleanReplyId = replyToMessageId?.trimmingCharacters(in: .whitespacesAndNewlines), !cleanReplyId.isEmpty {
         payload["replyToMessageId"] = cleanReplyId
       }
@@ -3853,14 +3942,18 @@ final class SharedSupervisorClient: ObservableObject {
     }
     let decision = SendDecision.resolve(busy: isBusy, preference: busySendBehavior, override: override)
     if decision == .sendNext {
+      let capturedSpans = draftReplySpans
+      let synthesizedText = Self.synthesizeReplySpanText(rawText: text, spans: capturedSpans)
+      draftReplySpans = []
       let id = queue.enqueue(
-        text: text,
+        text: synthesizedText,
         payload: SupervisorQueuedPayload(
           focusedCardId: focusedCardId,
           attachments: attachments,
           replyToMessageId: replyToMessageId,
           threadRootId: threadRootId,
-          inThreadOnly: inThreadOnly
+          inThreadOnly: inThreadOnly,
+          replySpans: capturedSpans
         ),
         requestID: Self.newRequestId(),
         origin: hubQueueAvailable ? QueuedOrigin(mine: true, pendingUpload: true, sendNext: true) : nil
@@ -3878,14 +3971,18 @@ final class SharedSupervisorClient: ObservableObject {
     // Busy, or messages still wait (one is being edited): this one goes
     // after them, never ahead.
     if decision == .queue {
+      let capturedSpans = draftReplySpans
+      let synthesizedText = Self.synthesizeReplySpanText(rawText: text, spans: capturedSpans)
+      draftReplySpans = []
       queue.enqueue(
-        text: text,
+        text: synthesizedText,
         payload: SupervisorQueuedPayload(
           focusedCardId: focusedCardId,
           attachments: attachments,
           replyToMessageId: replyToMessageId,
           threadRootId: threadRootId,
-          inThreadOnly: inThreadOnly
+          inThreadOnly: inThreadOnly,
+          replySpans: capturedSpans
         ),
         requestID: Self.newRequestId(),
         origin: hubQueueAvailable ? QueuedOrigin(mine: true, pendingUpload: true) : nil
@@ -3893,6 +3990,9 @@ final class SharedSupervisorClient: ObservableObject {
       if hubQueueAvailable { uploadPending() } else { drainIfIdle() }
       return true
     }
+    let capturedSpans = draftReplySpans
+    let synthesizedText = Self.synthesizeReplySpanText(rawText: text, spans: capturedSpans)
+    draftReplySpans = []
     isSending = true
     defer {
       isSending = false
@@ -3900,13 +4000,14 @@ final class SharedSupervisorClient: ObservableObject {
       progressStage = nil
     }
     let ok = await sendKeepingPending(
-      text,
+      synthesizedText,
       focusedCardId: focusedCardId,
       attachments: attachments,
       requestId: Self.newRequestId(),
       replyToMessageId: replyToMessageId,
       threadRootId: threadRootId,
-      inThreadOnly: inThreadOnly
+      inThreadOnly: inThreadOnly,
+      replySpans: capturedSpans
     )
     await drainQueue()
     return ok
@@ -4035,7 +4136,7 @@ final class SharedSupervisorClient: ObservableObject {
   /// its request has ended (main took it, refused it, or it is outstanding).
   private func sendKeepingPending(_ text: String, focusedCardId: String?, attachments: [WorkspaceImageAttachment],
                                   requestId: String, replyToMessageId: String? = nil, threadRootId: String? = nil,
-                                  inThreadOnly: Bool = false) async -> Bool {
+                                  inThreadOnly: Bool = false, replySpans: [ReplySpan] = []) async -> Bool {
     sendingPending = SupervisorPendingQueueStore.message(
       requestId: requestId, text: Self.wireText(text), focusedCardId: Self.wireCardId(focusedCardId), attachments: attachments,
       pendingUpload: hubQueueAvailable, uploadAttempted: true)
@@ -4051,13 +4152,14 @@ final class SharedSupervisorClient: ObservableObject {
       requestId: requestId,
       replyToMessageId: replyToMessageId,
       threadRootId: threadRootId,
-      inThreadOnly: inThreadOnly
+      inThreadOnly: inThreadOnly,
+      replySpans: replySpans
     )
   }
 
   private func executeSingleMessage(_ text: String, focusedCardId: String? = nil, attachments: [WorkspaceImageAttachment] = [],
                                     requestId: String, replyToMessageId: String? = nil, threadRootId: String? = nil,
-                                    inThreadOnly: Bool = false) async -> Bool {
+                                    inThreadOnly: Bool = false, replySpans: [ReplySpan] = []) async -> Bool {
     let previousAssistantIds = Set(messages.filter { $0.role == "assistant" }.map(\.id))
     replyBaselineIds = previousAssistantIds
     lastError = nil
@@ -4079,6 +4181,7 @@ final class SharedSupervisorClient: ObservableObject {
       localThumbnailData: attachments.map(\.previewData),
       requestId: requestId,
       replyToMessageId: replyToMessageId,
+      replySpans: replySpans.isEmpty ? nil : replySpans,
       threadRootId: threadRootId,
       inThreadOnly: inThreadOnly ? true : nil
     )
@@ -4105,6 +4208,7 @@ final class SharedSupervisorClient: ObservableObject {
     attempts.append((false, false, false, false))
 
     do {
+      let useStructuredReplySpans = replySpans.isEmpty ? false : await supportsReplySpans()
       var replyText: String? = nil
       for (index, attempt) in attempts.enumerated() {
         do {
@@ -4117,7 +4221,9 @@ final class SharedSupervisorClient: ObservableObject {
             parallel: attempt.includeRequestId ? false : nil,
             replyToMessageId: replyToMessageId,
             threadRootId: threadRootId,
-            includeReplyMeta: attempt.includeReplyMeta
+            includeReplyMeta: attempt.includeReplyMeta,
+            replySpans: replySpans,
+            useStructuredReplySpans: useStructuredReplySpans
           )
           if attempt.includeRequestId {
             payload["requestId"] = requestId

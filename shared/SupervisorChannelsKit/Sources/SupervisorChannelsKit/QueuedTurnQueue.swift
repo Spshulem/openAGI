@@ -413,10 +413,11 @@ public struct HubQueueItem: Codable, Equatable, Sendable, Identifiable {
     public let heldByMe: Bool?
     public let position: Int?
     public let revision: Int
+    public let replySpans: [ReplySpan]?
     public var id: String { requestId }
 
     public init(requestId: String, text: String, attachmentCount: Int? = nil, source: Source? = nil, mine: Bool? = nil,
-                state: String, lane: String? = nil, waitReason: String? = nil, heldBy: String? = nil, heldByMe: Bool? = nil, position: Int? = nil, revision: Int) {
+                state: String, lane: String? = nil, waitReason: String? = nil, heldBy: String? = nil, heldByMe: Bool? = nil, position: Int? = nil, revision: Int, replySpans: [ReplySpan]? = nil) {
         self.requestId = requestId
         self.text = text
         self.attachmentCount = attachmentCount
@@ -429,6 +430,7 @@ public struct HubQueueItem: Codable, Equatable, Sendable, Identifiable {
         self.heldByMe = heldByMe
         self.position = position
         self.revision = revision
+        self.replySpans = replySpans
     }
 }
 

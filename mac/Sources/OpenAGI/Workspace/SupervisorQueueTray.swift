@@ -118,9 +118,11 @@ struct SupervisorQueueTray: View {
   }
 
   private func collapsedSummaryBar(items: [QueuedSupervisorTurn]) -> some View {
-    let nextPreview = items.first?.text
-      .replacingOccurrences(of: "\n", with: " ")
-      .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+    let nextPreview = items.first.map {
+      ReplySpan.queuePreviewLabel(spans: $0.payload.replySpans, fallbackText: $0.text)
+        .replacingOccurrences(of: "\n", with: " ")
+        .trimmingCharacters(in: .whitespacesAndNewlines)
+    } ?? ""
     return HStack(spacing: 8) {
       Image(systemName: "clock")
         .font(.system(size: 10.5, weight: .semibold))
@@ -258,12 +260,13 @@ struct SupervisorQueueTray: View {
         .font(.caption2)
         .foregroundStyle(WorkspaceTheme.live)
         .accessibilityHidden(true)
-        Text(item.text)
+        let displayPreview = ReplySpan.queuePreviewLabel(spans: item.payload.replySpans, fallbackText: item.text)
+        Text(displayPreview)
           .font(WorkspaceTheme.Typography.caption)
           .foregroundStyle(WorkspaceTheme.ink)
           .lineLimit(2)
           .frame(maxWidth: .infinity, alignment: .leading)
-          .accessibilityLabel("Queued message \(position) of \(total): \(item.text)")
+          .accessibilityLabel("Queued message \(position) of \(total): \(displayPreview)")
         if !item.payload.attachments.isEmpty {
           Text("\(item.payload.attachments.count) img")
             .font(.caption2)

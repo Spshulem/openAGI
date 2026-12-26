@@ -3,6 +3,7 @@ import SupervisorChannelsKit
 import PhotosUI
 import UIKit
 import UniformTypeIdentifiers
+import AVFoundation
 
 // Native SwiftUI navigation, text entry and controls. Conversation state stays
 // on AppModel so streaming replies and drafts survive tab and fold changes.
@@ -234,6 +235,8 @@ struct ChatConversationView: View {
     @State private var attachmentError: String?
     @State private var activeThread: ActiveThreadPresentation?
     @State private var selectedAttachment: ChatAttachment?
+    @State private var selectTextContent: String?
+    @State private var highlightedMessageID: String?
     @State private var reviewingApproval: PendingAction?
     @State private var showingBudgetSheet = false
     @State private var showingWaitingPulseSheet = false
@@ -302,6 +305,26 @@ struct ChatConversationView: View {
                 ChatAttachmentImage(attachment: attachment, fullSize: true).padding()
                     .navigationTitle(attachment.name).navigationBarTitleDisplayMode(.inline)
                     .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Done") { selectedAttachment = nil } } }
+            }
+        }
+        .sheet(isPresented: Binding(
+            get: { selectTextContent != nil },
+            set: { if !$0 { selectTextContent = nil } }
+        )) {
+            NavigationStack {
+                ScrollView {
+                    Text(selectTextContent ?? "")
+                        .textSelection(.enabled)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding()
+                }
+                .navigationTitle("Select text")
+                .navigationBarTitleDisplayMode(.inline)
+                .toolbar {
+                    ToolbarItem(placement: .confirmationAction) {
+                        Button("Done") { selectTextContent = nil }
+                    }
+                }
             }
         }
         .sheet(item: $reviewingApproval) { action in
@@ -715,7 +738,39 @@ struct ChatConversationView: View {
                     .font(Theme.Typography.caption)
                     .foregroundStyle(Theme.muted)
             }
-            if let parentRootID, let quotedSnippet, !quotedSnippet.isEmpty {
+            if let spans = item.message.replySpans, !spans.isEmpty {
+                VStack(alignment: .leading, spacing: 4) {
+                    ForEach(spans) { span in
+                        Button {
+                            if let target = conversation.messages.first(where: { $0.serverID == span.messageId }) {
+                                withAnimation(.easeInOut(duration: 0.25)) {
+                                    scrollPosition.scrollTo(id: target.id, anchor: .center)
+                                    highlightedMessageID = span.messageId
+                                }
+                                Task { @MainActor in
+                                    try? await Task.sleep(for: .milliseconds(1200))
+                                    if highlightedMessageID == span.messageId { highlightedMessageID = nil }
+                                }
+                            }
+                        } label: {
+                            HStack(spacing: 5) {
+                                Image(systemName: "arrowshape.turn.up.left.fill")
+                                    .font(.system(size: 9.5, weight: .semibold))
+                                Text(ReplySpan.queuePreviewLabel(spans: [span], fallbackText: ""))
+                                    .font(.caption.weight(.medium))
+                                    .lineLimit(1)
+                            }
+                            .foregroundStyle(Theme.live)
+                            .padding(.horizontal, 9)
+                            .padding(.vertical, 4)
+                            .background(Theme.surface, in: Capsule())
+                            .overlay(Capsule().strokeBorder(Theme.live.opacity(0.35), lineWidth: Theme.hairlineWidth))
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityIdentifier("chat-reply-span-quote-bar")
+                    }
+                }
+            } else if let parentRootID, let quotedSnippet, !quotedSnippet.isEmpty {
                 Button {
                     let presentation = ActiveThreadPresentation(id: parentRootID, title: item.message.threadTitle)
                     if let onOpenThreadPresentation {
@@ -759,8 +814,38 @@ struct ChatConversationView: View {
             MessageBubbleRow(
                 message: item.message,
                 showsActions: isLatestReply,
+                isHighlighted: item.message.serverID != nil && highlightedMessageID == item.message.serverID,
+                hasDraftReplySpans: !conversation.draftReplySpans.isEmpty,
                 onReply: replyToThisMessage,
+                onReplyBlock: (!conversation.isReadOnly && item.message.serverID != nil) ? { block in
+                    guard let msgID = item.message.serverID else { return }
+                    conversation.addReplySpan(ReplySpan(
+                        messageId: msgID,
+                        blockPath: block.blockPath,
+                        itemNumber: block.itemNumber,
+                        text: block.text
+                    ))
+                    composerFocused = true
+                } : nil,
+                onSelectText: { text in
+                    selectTextContent = text
+                },
+                onTrackAsRequest: (!conversation.isReadOnly) ? { text in
+                    conversation.draft = "Track as request: \(text)"
+                    composerFocused = true
+                } : nil,
                 onOpenThread: openThisThread
+            )
+            .simultaneousGesture(
+                DragGesture(minimumDistance: 36, coordinateSpace: .local)
+                    .onEnded { drag in
+                        guard let replyToThisMessage,
+                              drag.startLocation.x > 28,
+                              drag.translation.width > 64,
+                              abs(drag.translation.height) < 36 else { return }
+                        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                        replyToThisMessage()
+                    }
             )
             // Keep a single, stable child per lazy row as the keyboard
             // closes and the Supervisor deck reclaims vertical space.
@@ -1025,6 +1110,49 @@ struct ChatConversationView: View {
                 ChatQueueBar(conversation: conversation)
                     .id(conversation.identity)
                     .padding(.horizontal, 14)
+            }
+            if !conversation.draftReplySpans.isEmpty {
+                VStack(alignment: .leading, spacing: 6) {
+                    ForEach(conversation.draftReplySpans) { span in
+                        HStack(spacing: 8) {
+                            Text(span.itemNumber.map { "\($0)" } ?? "↩")
+                                .font(.caption2.weight(.bold).monospacedDigit())
+                                .foregroundStyle(.white)
+                                .frame(minWidth: 18, minHeight: 18)
+                                .padding(.horizontal, 3)
+                                .background(Theme.live, in: RoundedRectangle(cornerRadius: 5, style: .continuous))
+                            Text(span.text)
+                                .font(.caption)
+                                .foregroundStyle(Theme.muted)
+                                .lineLimit(1)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                            TextField("Reply…", text: Binding(
+                                get: { span.answer ?? "" },
+                                set: { conversation.updateReplySpanAnswer(id: span.id, answer: $0) }
+                            ))
+                            .font(.caption)
+                            .textFieldStyle(.roundedBorder)
+                            .frame(minWidth: 76, maxWidth: 128)
+                            .accessibilityIdentifier("chat-reply-span-answer-\(span.blockPath ?? "0")")
+                            Button {
+                                conversation.removeReplySpan(id: span.id)
+                            } label: {
+                                Image(systemName: "xmark")
+                                    .font(.caption2.weight(.semibold))
+                                    .foregroundStyle(Theme.muted)
+                                    .frame(width: 24, height: 24)
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel("Remove quoted item")
+                        }
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 5)
+                        .background(Theme.surface, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                        .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(Theme.edge, lineWidth: Theme.hairlineWidth))
+                    }
+                }
+                .padding(.horizontal, 14)
+                .accessibilityIdentifier("chat-reply-spans-chips")
             }
             if let replyTarget = conversation.replyTarget {
                 HStack(spacing: 8) {
@@ -1739,7 +1867,12 @@ struct MessageBubbleRow: View {
     @State private var isExpanded = false
     let message: ChatMessage
     var showsActions = false
+    var isHighlighted = false
+    var hasDraftReplySpans = false
     var onReply: (() -> Void)? = nil
+    var onReplyBlock: ((MarkdownReplyBlock) -> Void)? = nil
+    var onSelectText: ((String) -> Void)? = nil
+    var onTrackAsRequest: ((String) -> Void)? = nil
     var onOpenThread: (() -> Void)? = nil
 
     private var cleanedText: String {
@@ -1825,9 +1958,70 @@ struct MessageBubbleRow: View {
                 let finished = ChatToolSummary.finishedSteps(message)
                 if !finished.isEmpty { ChatToolsRow(steps: finished) }
                 if !displayText.isEmpty {
-                    MarkdownContent(blocks: MarkdownParser.parse(displayText))
-                        .textSelection(.enabled)
+                    let replyBlocks = MarkdownParser.replyBlocks(from: displayText)
+                    if onReplyBlock != nil && !replyBlocks.isEmpty && !message.isStreaming {
+                        VStack(alignment: .leading, spacing: Theme.Spacing.x1) {
+                            ForEach(replyBlocks) { block in
+                                MarkdownContent(blocks: [block.block])
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                    .padding(.vertical, 1)
+                                    .contentShape(Rectangle())
+                                    .contextMenu {
+                                        if let onReplyBlock {
+                                            Button {
+                                                onReplyBlock(block)
+                                            } label: {
+                                                Label(
+                                                    hasDraftReplySpans ? "Add to reply" : "Reply",
+                                                    systemImage: "arrowshape.turn.up.left"
+                                                )
+                                            }
+                                        }
+                                        Button {
+                                            UIPasteboard.general.string = block.text
+                                        } label: {
+                                            Label("Copy", systemImage: "doc.on.doc")
+                                        }
+                                        ShareLink(item: block.text) {
+                                            Label("Share", systemImage: "square.and.arrow.up")
+                                        }
+                                        Button {
+                                            let utterance = AVSpeechUtterance(string: block.text)
+                                            AVSpeechSynthesizer().speak(utterance)
+                                        } label: {
+                                            Label("Read aloud", systemImage: "speaker.wave.2")
+                                        }
+                                        if let onSelectText {
+                                            Button {
+                                                onSelectText(block.text)
+                                            } label: {
+                                                Label("Select text", systemImage: "selection.pin.in.out")
+                                            }
+                                        }
+                                        if let onTrackAsRequest {
+                                            Button {
+                                                onTrackAsRequest(block.text)
+                                            } label: {
+                                                Label("Track as request", systemImage: "checklist")
+                                            }
+                                        }
+                                        if let onOpenThread {
+                                            Button(action: onOpenThread) {
+                                                Label("Open thread", systemImage: "bubble.left.and.bubble.right")
+                                            }
+                                        }
+                                    }
+                                    .accessibilityAction(named: Text(block.accessibilityActionTitle)) {
+                                        onReplyBlock?(block)
+                                    }
+                            }
+                        }
                         .frame(maxWidth: .infinity, alignment: .leading)
+                    } else {
+                        MarkdownContent(blocks: MarkdownParser.parse(displayText))
+                            .textSelection(.enabled)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    }
                 }
                 if let mediaItems = message.media, !mediaItems.isEmpty {
                     let inlineURLs = MarkdownParser.extractImageURLs(from: displayText)
@@ -1848,6 +2042,8 @@ struct MessageBubbleRow: View {
         .frame(maxWidth: .infinity, alignment: .leading)
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("chat-bubble-assistant")
+        .background(isHighlighted ? Theme.live.opacity(0.14) : Color.clear, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .animation(.easeInOut(duration: 0.25), value: isHighlighted)
         .contextMenu { bubbleContextMenu }
     }
 

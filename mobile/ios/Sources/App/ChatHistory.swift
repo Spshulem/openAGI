@@ -1,4 +1,5 @@
 import Foundation
+import SupervisorChannelsKit
 
 struct ChatToolStep: Equatable, Sendable {
     var name: String
@@ -29,6 +30,7 @@ struct ChatMessage: Identifiable, Equatable, Sendable {
     var threadRootId: String?
     var replyToMessageId: String?
     var replyToText: String?
+    var replySpans: [ReplySpan]? = nil
     var inThreadOnly: Bool?
     var threadDetail: Bool?
     var autoLinkedThread: Bool?
