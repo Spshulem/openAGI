@@ -178,9 +178,15 @@ const AUTO_TRACK_OWNER_REQUEST_RE = /\b(?:fix|build|create|implement|add|remove|
 const AUTO_TRACK_STATUS_ONLY_RE = /^(?:what(?:'s| is| happened)|why\b|how(?:'s| is)|where\b|when\b|is\b|are\b|did\b|do\b|does\b|can\s+you\s+explain|any\s+update|status\b|quick\s+question|what\s+do\s+you\s+need)/i;
 const AUTO_TRACK_STOP_WORDS = new Set(["this", "that", "with", "from", "have", "what", "when", "where", "which", "about", "please", "make", "sure", "into", "your", "them", "they", "their", "there", "here", "then", "than", "just", "also", "need", "needs", "want", "check", "update", "status", "still", "should", "would", "could", "after", "before", "being", "been", "were", "will", "does", "doing", "done", "over", "only", "some", "more", "most", "very", "like", "know", "found", "find", "session", "sessions", "agent", "agents", "thread", "threads", "work", "working", "thing", "things", "stuff", "right", "going", "already", "actually", "really", "maybe", "looks", "look", "show", "showing", "tell", "told", "asked", "asking", "give", "getting", "project", "projects", "issue", "issues", "change", "changes", "build", "today", "yesterday", "message", "messages", "chat", "chats", "reply", "open", "closed", "active", "latest", "current", "earlier", "request", "quick", "concrete", "progress", "retry", "follow", "through", "regarding"]);
 
+const AUTO_TRACK_FIXTURE_RE = /\bfixture\/repo\b/i;
+const AUTO_TRACK_RANT_OPENER_RE = /^(?:i\s+thought\s+we\s+fixed|why\s+did|how\s+come|wtf\b|this\s+is\s+another|another\s+example)\b/i;
+
 function autoTrackRequest(text) {
   const value = String(text ?? "").replace(/\s+/g, " ").trim();
   if (!value || AUTO_TRACK_STATUS_ONLY_RE.test(value)) return false;
+  if (AUTO_TRACK_FIXTURE_RE.test(value)) return false;
+  const isExplicitGoal = /^\/goal\b/i.test(value);
+  if (!isExplicitGoal && AUTO_TRACK_RANT_OPENER_RE.test(value)) return false;
   return AUTO_TRACK_OWNER_REQUEST_RE.test(value);
 }
 
@@ -12958,7 +12964,7 @@ Command preview: ${card.command ?? "(not supplied)"}`,
             nextAction: request.statusReason || "Inspect the owning session and verify the result against a direct receipt.",
             blocker: blocked ? (request.statusReason || "Request is awaiting a verified outcome or owner decision.") : null,
             state: blocked ? "blocked" : "active",
-            permittedNudges: "none",
+            permittedNudges: this.store.preferences()?.defaultPermittedNudges ?? "propose_only",
             cadence: "daily",
             threadKey: request.threadKey ?? undefined,
             prRef: request.prRef ?? undefined,
@@ -14035,17 +14041,56 @@ Command preview: ${card.command ?? "(not supplied)"}`,
     const questions = this.store.state.questions;
     const wanted = new Set();
     const now = this.now();
+    const stalledUnassignedMs = 48 * 3600_000;
+    const isLowSignalWorkBlocker = (text) => /^(?:Open #needs-you decision waiting on your answer|No Supervisor reply recorded|Supervisor reply is waiting on your input)/i.test(String(text ?? "").trim());
+    const isRealTrackedGoal = (item) => Boolean(
+      item.pinned
+      || ["high", "asap"].includes(item.urgency)
+      || Date.parse(item.deadlineAt) <= now
+      || /^(?:recovery-|work:|buildbetter:|dispatch:)/i.test(String(item.dedupeKey ?? ""))
+      || item.prRef
+      || (item.project && String(item.project).trim().toLowerCase() !== "general")
+    );
     for (const item of this.activeWork.state.items) {
       if (item?.kind !== "goal" || !item.id || item.archivedAt || item.outcomeVerified ||
           Date.parse(item.snoozedUntil) > now || !["active", "blocked", "snoozed"].includes(item.state)) continue;
       if (item.state === "snoozed" && !(Date.parse(item.snoozedUntil) <= now)) continue;
       const verify = item.awaitingFollowup && item.awaitingFollowupSource === "verify_outcome";
       const urgent = item.pinned || ["high", "asap"].includes(item.urgency) || Date.parse(item.deadlineAt) <= now;
-      if (!verify && !(item.blocker && (urgent || item.owner?.kind === "human" || requiresRecordingProof(
-        [item.goal, item.acceptanceCriteria, item.doneCriteria].join("\n")
-      )))) continue;
-      const body = item.blocker || "Batch checks finished. The requested outcome has not been verified.";
-      const next = item.blocker ? item.nextAction : "Verify the result: " + (item.acceptanceCriteria || item.doneCriteria || item.goal);
+      const realGoal = isRealTrackedGoal(item);
+      const lastProgressMs = Math.max(
+        Date.parse(item.lastMeaningfulProgressAt ?? "") || 0,
+        Date.parse(item.updatedAt ?? "") || 0,
+        Date.parse(item.createdAt ?? "") || 0
+      );
+      const isUnassignedStalled = Boolean(
+        !item.blocker
+        && item.state !== "snoozed"
+        && realGoal
+        && (!item.owner?.threadKey || item.owner?.kind === "unassigned")
+        && lastProgressMs > 0
+        && (now - lastProgressMs) >= stalledUnassignedMs
+      );
+      const hasActionableBlocker = Boolean(
+        item.blocker && (
+          urgent
+          || item.owner?.kind === "human"
+          || requiresRecordingProof([item.goal, item.acceptanceCriteria, item.doneCriteria].join("\n"))
+          || (item.state === "blocked" && !isLowSignalWorkBlocker(item.blocker) && realGoal)
+        )
+      );
+      if (!verify && !hasActionableBlocker && !isUnassignedStalled) continue;
+      const staleDays = Math.max(2, Math.round((now - lastProgressMs) / (24 * 3600_000)));
+      const body = item.blocker
+        || (verify
+          ? "Batch checks finished. The requested outcome has not been verified."
+          : `No active owner and no recorded progress for ${staleDays}d.`);
+      const next = item.blocker
+        ? item.nextAction
+        : (verify
+          ? "Verify the result: " + (item.acceptanceCriteria || item.doneCriteria || item.goal)
+          : (item.nextAction || "Assign an active session or confirm if this goal is done."));
+      const titleSuffix = item.blocker ? " · blocked" : (verify ? " · verify outcome" : " · stalled");
       const key = "work-blocker:" + item.id + ":" + shortHash(JSON.stringify([item.goal, body, item.acceptanceCriteria]));
       const threadKey = item.owner?.threadKey;
       const existingSessionDecision = threadKey && questions.some(q => q.status === "open"
@@ -14063,7 +14108,7 @@ Command preview: ${card.command ?? "(not supplied)"}`,
       this.store.upsertQuestion({
         dedupeKey: key, kind: "work-blocker", playbook: "active-work",
         threadKey: threadKey ?? null,
-        title: clampText(item.theme || item.goal, 140) + (item.blocker ? " · blocked" : " · verify outcome"),
+        title: clampText(item.theme || item.goal, 140) + titleSuffix,
         body,
         askContext: next,
         options: ["Ask Supervisor to fix", "Later"],
@@ -16791,12 +16836,17 @@ Command preview: ${card.command ?? "(not supplied)"}`,
     // The Codex keys whose open card this tick's scan settled (see act).
     const cardScanned = new Set();
     const storageOn = Boolean(this.config.storage?.enabled);
+    const pinnedThreadKeys = new Set(
+      (this.activeWork?.state?.items ?? [])
+        .filter((it) => it && !it.archivedAt && it.status !== "archived" && it.state !== "done" && it.owner?.threadKey)
+        .map((it) => String(it.owner.threadKey))
+    );
     const [codexThreads, claudeThreads, conductorThreads, antigravityThreads, paseoThreads, workbenchThreads, lbErrors, localVerify, bb3, lb] = await Promise.all([
-      paseoOnly ? [] : guard("codex", () => (d.listCodexThreads ?? codex.listCodexThreads)(config, { now: started, run, cardScanned }), []),
-      paseoOnly ? [] : guard("claude", () => (d.listClaudeThreads ?? claude.listClaudeThreads)(config, { now: started, peers }), []),
+      paseoOnly ? [] : guard("codex", () => (d.listCodexThreads ?? codex.listCodexThreads)(config, { now: started, run, cardScanned, pinnedThreadKeys }), []),
+      paseoOnly ? [] : guard("claude", () => (d.listClaudeThreads ?? claude.listClaudeThreads)(config, { now: started, peers, pinnedThreadKeys }), []),
       paseoOnly ? [] : guard("conductor", () => (d.listConductorThreads ?? conductor.listConductorThreads)(config, { now: started, peers }), []),
       paseoOnly ? [] : guard("antigravity", () => (d.listAntigravityThreads ?? antigravity.listAntigravityThreads)(config, { now: started, run, fetchImpl: d.fetchImpl }), []),
-      guard("paseo", () => (d.listPaseoThreads ?? (this.paseoSource ??= createPaseoSource({ factory: d.paseoFactory })))(config), []),
+      guard("paseo", () => (d.listPaseoThreads ?? (this.paseoSource ??= createPaseoSource({ factory: d.paseoFactory })))(config, { pinnedThreadKeys }), []),
       guard("workbench", () => (d.listWorkbenchThreads ?? listWorkbenchThreads)(config, { client: this.runtime?.workbench ?? null, now: started }), []),
       paseoOnly ? [] : guard("lbErrors", () => (d.readCodexLbErrors ?? codex.readCodexLbErrors)(config, { now: started }), []),
       paseoOnly ? [] : guard("processes", () => (d.findLocalHeavyVerification ?? processes.findLocalHeavyVerification)(config, { run }), []),

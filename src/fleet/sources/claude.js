@@ -540,16 +540,28 @@ export async function listClaudeThreads(config, options = {}) {
   if (only?.size === 0) return [];
   const { now = Date.now(), isPidAlive = defaultIsPidAlive, tailBytes = DEFAULT_TAIL_BYTES } = options;
   const cutoff = now - config.lookbackHours * 3_600_000;
+  const pinnedClaudeIds = !only && options.pinnedThreadKeys instanceof Set
+    ? new Set([...options.pinnedThreadKeys].filter((k) => k.startsWith("claude:")).map((k) => k.slice(7)).filter(Boolean))
+    : null;
   // Excluded transcripts (tmp, relay, too short) do not count toward the
   // cap, so keep reading until enough in-scope threads are found.
-  const files = recentTranscripts(path.join(config.paths.claudeHome, "projects"), cutoff, only)
+  const projectsDir = path.join(config.paths.claudeHome, "projects");
+  const files = recentTranscripts(projectsDir, cutoff, only)
     .sort((a, b) => b.mtimeMs - a.mtimeMs || a.id.localeCompare(b.id));
+  if (pinnedClaudeIds?.size > 0) {
+    const seenIds = new Set(files.map((entry) => entry.id));
+    const missingIds = new Set([...pinnedClaudeIds].filter((id) => !seenIds.has(id)));
+    if (missingIds.size > 0) {
+      files.push(...recentTranscripts(projectsDir, 0, missingIds));
+    }
+  }
   if (!files.length) return [];
   const peers = options.peers ?? readLivePeers(config, { isPidAlive });
   const threads = [];
   let inScope = 0;
   for (const [entryIndex, entry] of files.entries()) {
-    if (!only && inScope >= config.limits.maxThreads) break;
+    const isPinned = Boolean(pinnedClaudeIds?.has(entry.id));
+    if (!only && !isPinned && inScope >= config.limits.maxThreads) continue;
     // Transcript tails are read synchronously. Yield between every file so
     // the daemon remains responsive while a dense first inventory is built.
     await yieldToEventLoop();
@@ -563,9 +575,9 @@ export async function listClaudeThreads(config, options = {}) {
       summary.firstUserText = firstPromptOf(entry, summary, tailBytes, options.firstPrompts ?? firstPrompts);
       const thread = buildThread(entry, summary, { config, now, peers });
       // The mtime pre-filter lets metadata-only writes through; the last turn decides.
-      if (!(Date.parse(thread.lastActivityAt ?? "") < cutoff)) {
+      if (isPinned || !(Date.parse(thread.lastActivityAt ?? "") < cutoff)) {
         threads.push(thread);
-        if (!thread.excluded) inScope += 1;
+        if (!thread.excluded && !isPinned) inScope += 1;
       }
     } catch {
       // One unreadable transcript never hides the rest.

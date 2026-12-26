@@ -867,14 +867,16 @@ export function createPaseoSource({ factory, now: clock = null } = {}) {
   // resets, so a failed read never erases what is known about progress.
   const progress = new Map();
   let active;
-  return function listPaseoThreads(config) {
+  return function listPaseoThreads(config, options = {}) {
     // Retain ownership even if an outer caller times out during client close.
     if (active) return active;
-    active = scan(config).finally(() => { active = null; });
+    active = scan(config, options).finally(() => { active = null; });
     return active;
   };
-  async function scan(config) {
+  async function scan(config, options = {}) {
     if (!config.paseo?.enabled) return [];
+    const pinnedThreadKeys = options?.pinnedThreadKeys instanceof Set ? options.pinnedThreadKeys : null;
+    const isPinnedAgent = (a, id) => Boolean(a?.id && id && pinnedThreadKeys?.has(`paseo:${id}.${a.id}`));
     return withPaseo(config, async (client, signal, meta = {}) => {
       const directory = await client.hosts.list();
       const explicitIds = Array.isArray(config.paseo.serverIds) ? config.paseo.serverIds.filter(Boolean) : [];
@@ -927,8 +929,11 @@ export function createPaseoSource({ factory, now: clock = null } = {}) {
       const lookbackMs = Math.max(1, Number(config.lookbackHours ?? 168)) * 3600_000;
       const liveStallMs = config.limits?.liveServerStallMs ?? 2 * 3600_000;
       const runningRefreshMs = 3 * 60_000;
-      const isRecentSleeping = (a) => Boolean(
-        !a.archivedAt && a.status === "closed" && (Date.parse(a.updatedAt ?? "") || 0) >= scanStartedAt - lookbackMs
+      const isRecentSleeping = (a, id) => Boolean(
+        !a.archivedAt && a.status === "closed" && (
+          isPinnedAgent(a, id)
+          || (Date.parse(a.updatedAt ?? "") || 0) >= scanStartedAt - lookbackMs
+        )
       );
       // A turn that is open and not waiting on a permission.
       const isBusy = (a) => Boolean(
@@ -974,9 +979,10 @@ export function createPaseoSource({ factory, now: clock = null } = {}) {
         && scanStartedAt - (cache.get(key)?.attempted ?? 0) >= runningRefreshMs
       );
       const recentSleepWindowMs = 48 * 3600_000;
-      const isDeprioritizedClosed = (a) => Boolean(
+      const isDeprioritizedClosed = (a, id) => Boolean(
         a.status === "closed"
         && !a.requiresAttention
+        && !isPinnedAgent(a, id)
         && (scanStartedAt - (Date.parse(a.updatedAt ?? "") || 0)) > recentSleepWindowMs
       );
       const isPermanentTimelineResumeError = (err) => {
@@ -998,22 +1004,23 @@ export function createPaseoSource({ factory, now: clock = null } = {}) {
         || (Array.isArray(a?.persistence?.metadata?.asyncQuestions)
             && a.persistence.metadata.asyncQuestions.some((q) => q && typeof q === "object" && q.resolution == null))
       );
-      const candidates = inventory.filter(({ agent: a, key }) => !a.archivedAt
+      const candidates = inventory.filter(({ agent: a, id, key }) => !a.archivedAt
         // Every dormant/closed chat is eventually hydrated. Active turns keep
         // Paseo's existing refresh cadence so a new turn is not re-read twice
         // in adjacent scans and cannot race its own timeline update.
         && (["idle", "error"].includes(a.status)
           || a.status === "closed"
-          || isRecentSleeping(a)
+          || isRecentSleeping(a, id)
           || isSilentRunning(a)
           || isRunningNeedsErrorProbe(a, key)
           || hasPendingLiveAsk(a))
         && cache.get(key)?.stamp !== a.updatedAt
         && !isHistoryFailureCoolingDown(a, key)).sort((a, b) =>
           (Number(hasPendingLiveAsk(b.agent)) - Number(hasPendingLiveAsk(a.agent)))
+          || (Number(isPinnedAgent(b.agent, b.id)) - Number(isPinnedAgent(a.agent, a.id)))
           || (Number(isBusy(b.agent)) - Number(isBusy(a.agent)))
           || (Number(Boolean(b.agent.requiresAttention)) - Number(Boolean(a.agent.requiresAttention)))
-          || (Number(isDeprioritizedClosed(a.agent)) - Number(isDeprioritizedClosed(b.agent)))
+          || (Number(isDeprioritizedClosed(a.agent, a.id)) - Number(isDeprioritizedClosed(b.agent, b.id)))
           || ((cache.get(a.key)?.attempted ?? 0) - (cache.get(b.key)?.attempted ?? 0))
           || ((Date.parse(b.agent.updatedAt ?? "") || 0) - (Date.parse(a.agent.updatedAt ?? "") || 0)));
       const totalTimeoutMs = meta.timeoutMs ?? config.paseo.timeoutMs ?? 60000;
@@ -1109,7 +1116,7 @@ export function createPaseoSource({ factory, now: clock = null } = {}) {
       const localIndex = selfIsLocal || config.paseo?.homeDir ? readLocalPaseoWorkspaceIndex(config) : null;
       const out = inventory.map(({ agent: a, id, key }) => {
         const history = cache.get(key);
-        const sleepingActive = isRecentSleeping(a);
+        const sleepingActive = isRecentSleeping(a, id);
         const histEntries = history?.stamp === a.updatedAt ? (history?.entries ?? []) : [];
         const latestTimelineMs = Math.max(
           Date.parse(a.updatedAt ?? "") || 0,

@@ -844,12 +844,13 @@ export async function readWriterLocks(config, ids, { run, isPidAlive }) {
 
 // Any thread with an open card (in scope, automation, or no-repo) is kept
 // past the cap: it must not drop a question the owner has not seen.
-function capThreads(threads, max) {
+function capThreads(threads, max, pinnedIds = null) {
   const carded = (thread) => (!thread.excluded || CARD_EXCLUSIONS.has(thread.excluded)) && thread.meta?.pendingCard?.items?.length > 0;
+  const pinned = (thread) => Boolean(pinnedIds?.has(thread.id));
   const inScope = threads.filter((thread) => !thread.excluded).slice(0, max);
   const room = Math.max(0, max - inScope.length);
-  const rest = threads.filter((thread) => thread.excluded && !carded(thread)).slice(0, room);
-  const keep = new Set([...inScope, ...threads.filter(carded), ...rest]);
+  const rest = threads.filter((thread) => thread.excluded && !carded(thread) && !pinned(thread)).slice(0, room);
+  const keep = new Set([...inScope, ...threads.filter(carded), ...threads.filter(pinned), ...rest]);
   return threads.filter((thread) => keep.has(thread));
 }
 
@@ -908,6 +909,9 @@ export async function listCodexThreads(config, options = {}) {
   if (!db) throw new Error("Codex state database unavailable");
   const cutoff = now - config.lookbackHours * HOUR;
   const pageSize = limits.maxThreads * 5;
+  const pinnedCodexIds = options.pinnedThreadKeys instanceof Set
+    ? new Set([...options.pinnedThreadKeys].filter((k) => k.startsWith("codex:")).map((k) => k.slice(6)).filter(Boolean))
+    : null;
   const built = [];
   // options.cardScanned (a Set): the keys of threads whose open card this
   // scan settled. One missing from the capped result has no card open.
@@ -954,6 +958,19 @@ export async function listCodexThreads(config, options = {}) {
     // loop stopped before are checked for one too, page by page to the
     // lookback: in the history index, else in the bounded rollout tail.
     if (unread) built.push(...await readCardedRows(db, history, unread, { config, now, cutoff, pageSize, tailBytes: options.tailBytes ?? TAIL_BYTES, cardScanned }));
+    if (!only && pinnedCodexIds?.size > 0) {
+      const seenIds = new Set(built.map((t) => t.id));
+      const missingIds = [...pinnedCodexIds].filter((id) => !seenIds.has(id));
+      if (missingIds.length > 0) {
+        const pinnedRows = readThreadRows(db, 0, missingIds.length, null, missingIds);
+        const attachments = readPrAttachments(db, pinnedRows.map((row) => String(row.id)));
+        const context = { config, now, attachments, history, tailBytes: options.tailBytes ?? TAIL_BYTES };
+        for (const row of pinnedRows) {
+          await yieldToEventLoop();
+          built.push(buildThread(row, context));
+        }
+      }
+    }
     // A failed title scan marks nothing shared; identity checks still see
     // every thread the supervisor retained.
     await yieldToEventLoop();
@@ -971,7 +988,7 @@ export async function listCodexThreads(config, options = {}) {
     try { db.close(); } catch { /* already closed */ }
     if (options.history === undefined) try { history?.db.close(); } catch { /* already closed */ }
   }
-  const threads = only ? built : capThreads(built, limits.maxThreads);
+  const threads = only ? built : capThreads(built, limits.maxThreads, pinnedCodexIds);
   const locked = await readWriterLocks(config, threads.map((thread) => thread.id), { run, isPidAlive });
   for (const thread of threads) thread.writerLocked = locked.has(thread.id);
   return threads;

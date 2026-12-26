@@ -1640,19 +1640,36 @@ export class ActiveWorkManager {
   }
 
   // Non-destructive self-cleaning sweep: archives unowned, unpinned, no-PR,
-  // no-deadline General items older than maxAgeMs so zombie chatter never buries
-  // real project goals. Never touches named projects or owned/pinned items.
+  // no-deadline General items older than maxAgeMs, fixture leaks, and stale
+  // unowned "No Supervisor reply recorded" request rows older than 72h so
+  // zombie chatter never buries real project goals.
   pruneUnownedNoise({ now = this.now(), maxAgeMs = 48 * 3600_000 } = {}) {
     const nowMs = typeof now === "number" && Number.isFinite(now) ? now : (parseIsoMs(now) ?? Date.now());
     const nowIso = new Date(nowMs).toISOString();
+    const staleRetryNoiseMs = 72 * 3600_000;
     const prunedIds = [];
     for (const item of this.state.items) {
-      if (!item || item.status === "archived" || item.state === "done") continue;
-      if (item.pinned === true || item.deadlineAt || item.prRef || item.owner?.threadKey) continue;
-      const proj = String(item.project ?? "").trim().toLowerCase();
-      if (proj && proj !== "general") continue;
+      if (!item || item.status === "archived" || item.state === "done" || item.archivedAt) continue;
+      if (item.pinned === true) continue;
+      const isFixtureLeak = /\bfixture\/repo\b/i.test([item.prRef, item.repo, item.goal].filter(Boolean).join(" "));
+      if (isFixtureLeak) {
+        item.status = "archived";
+        item.state = "done";
+        item.archivedReason = "auto_pruned_unowned_noise";
+        item.updatedAt = nowIso;
+        prunedIds.push(item.id);
+        continue;
+      }
+      if (item.deadlineAt || item.prRef || item.owner?.threadKey) continue;
       const stampMs = parseIsoMs(item.updatedAt ?? item.createdAt);
-      if (stampMs === null || nowMs - stampMs < maxAgeMs) continue;
+      if (stampMs === null) continue;
+      const ageMs = nowMs - stampMs;
+      const proj = String(item.project ?? "").trim().toLowerCase();
+      const isGeneralStale = (!proj || proj === "general") && ageMs >= maxAgeMs;
+      const isStaleRetryRequest = String(item.dedupeKey ?? "").startsWith("request:")
+        && /^No Supervisor reply recorded/i.test(String(item.blocker ?? "").trim())
+        && ageMs >= staleRetryNoiseMs;
+      if (!isGeneralStale && !isStaleRetryRequest) continue;
       item.status = "archived";
       item.state = "done";
       item.archivedReason = "auto_pruned_unowned_noise";
@@ -3131,7 +3148,7 @@ export class ActiveWorkManager {
                   goalUpdatedAt: nowIso,
                   nextAction: `Assign an owner to ${openPr.ref}`,
                   cadence: normalizeCadence("daily"),
-                  permittedNudges: "none",
+                  permittedNudges: normalizePermittedNudges(this.supervisor?.store?.preferences?.()?.defaultPermittedNudges ?? "propose_only"),
                   owner: { kind: "unassigned", threadKey: null, label: null, host: null },
                   prRef: openPr.ref,
                   evidenceLinks: mergeEvidenceLinks([], [{
