@@ -1965,6 +1965,55 @@ struct MacTaskItem: Identifiable, Decodable, Equatable, Sendable {
   let sourceMeta: MacTaskSourceMeta?
   let updatedAt: String?
   let completedAt: String?
+  let triageCategory: String?
+  let triageReason: String?
+
+  init(
+    id: String,
+    queue: String? = nil,
+    title: String,
+    description: String? = nil,
+    status: String,
+    priority: Int? = nil,
+    dueAt: String? = nil,
+    notes: String? = nil,
+    tags: [String]? = nil,
+    dependsOn: [String]? = nil,
+    sourceMeta: MacTaskSourceMeta? = nil,
+    updatedAt: String? = nil,
+    completedAt: String? = nil,
+    triageCategory: String? = nil,
+    triageReason: String? = nil
+  ) {
+    self.id = id
+    self.queue = queue
+    self.title = title
+    self.description = description
+    self.status = status
+    self.priority = priority
+    self.dueAt = dueAt
+    self.notes = notes
+    self.tags = tags
+    self.dependsOn = dependsOn
+    self.sourceMeta = sourceMeta
+    self.updatedAt = updatedAt
+    self.completedAt = completedAt
+    self.triageCategory = triageCategory
+    self.triageReason = triageReason
+  }
+}
+
+struct MacStaleAgentTasksCleanupPreview: Decodable, Equatable, Sendable {
+  let count: Int
+  let maxAgeDays: Int
+  let tasks: [MacTaskItem]
+}
+
+struct MacClearAgentTasksResult: Decodable, Equatable, Sendable {
+  let ok: Bool
+  let clearedIds: [String]
+  let skippedIds: [String]
+  let clearedCount: Int
 }
 
 private struct SyncedHistoryResponse: Decodable {
@@ -2559,6 +2608,30 @@ final class SharedSupervisorClient: ObservableObject {
       ])
     }
     return nil
+  }
+
+  func fetchStaleAgentTasksCleanup(maxAgeDays: Int = 7) async -> MacStaleAgentTasksCleanupPreview? {
+    let clamped = max(1, min(365, maxAgeDays))
+    var req = URLRequest(url: AppState.buildURL(base: baseURL, path: "/tasks/agent-cleanup?maxAgeDays=\(clamped)"))
+    req.httpMethod = "GET"
+    req.timeoutInterval = 12
+    authed(&req)
+    guard let (data, resp) = try? await session.data(for: req),
+          (resp as? HTTPURLResponse)?.statusCode == 200 else { return nil }
+    return try? JSONDecoder().decode(MacStaleAgentTasksCleanupPreview.self, from: data)
+  }
+
+  func clearAgentTasks(ids: [String], reason: String = "owner_cleanup_review") async -> MacClearAgentTasksResult? {
+    var req = URLRequest(url: AppState.buildURL(base: baseURL, path: "/tasks/agent-cleanup"))
+    req.httpMethod = "POST"
+    req.timeoutInterval = 20
+    req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+    authed(&req)
+    let body: [String: Any] = ["confirmed": true, "ids": ids, "reason": reason]
+    req.httpBody = try? JSONSerialization.data(withJSONObject: body)
+    guard let (data, resp) = try? await session.data(for: req),
+          (resp as? HTTPURLResponse)?.statusCode == 200 else { return nil }
+    return try? JSONDecoder().decode(MacClearAgentTasksResult.self, from: data)
   }
 
   /// One hub queue request. A refusal is a HubQueueRefused with the hub's

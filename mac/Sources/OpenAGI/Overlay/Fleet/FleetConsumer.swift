@@ -2713,6 +2713,59 @@ final class FleetConsumer: ObservableObject {
     }
   }
 
+  func threadLiveStream(
+    key: String,
+    afterSeq: Int? = nil,
+    limit: Int = 40
+  ) -> AsyncThrowingStream<ServerSentEvent, Error> {
+    AsyncThrowingStream { continuation in
+      let task = Task {
+        do {
+          var comps = URLComponents(
+            url: AppState.buildURL(base: AppState.shared.baseURL, path: "/fleet/api/threads/\(key)/live"),
+            resolvingAgainstBaseURL: false
+          )
+          var items = [URLQueryItem(name: "limit", value: String(max(1, min(200, limit))))]
+          if let afterSeq { items.append(URLQueryItem(name: "afterSeq", value: String(afterSeq))) }
+          comps?.queryItems = items
+          guard let url = comps?.url else {
+            continuation.finish()
+            return
+          }
+          var req = URLRequest(url: url)
+          req.httpMethod = "GET"
+          req.timeoutInterval = 3600
+          req.setValue("text/event-stream", forHTTPHeaderField: "Accept")
+          req.setValue("openagi-mac", forHTTPHeaderField: "X-OpenAGI-Client")
+          if let token = AppState.shared.authToken(), !token.isEmpty {
+            req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+          }
+          let (bytes, resp) = try await URLSession.shared.bytes(for: req)
+          guard (resp as? HTTPURLResponse)?.statusCode == 200 else {
+            continuation.finish()
+            return
+          }
+          var parser = ServerSentEventParser()
+          for try await line in ServerSentEventParser.lines(of: bytes) {
+            if Task.isCancelled { break }
+            if let event = parser.consume(line: line) {
+              continuation.yield(event)
+            }
+          }
+          if let trailing = parser.finish() {
+            continuation.yield(trailing)
+          }
+          continuation.finish()
+        } catch is CancellationError {
+          continuation.finish()
+        } catch {
+          continuation.finish(throwing: error)
+        }
+      }
+      continuation.onTermination = { _ in task.cancel() }
+    }
+  }
+
   private func request(path: String, method: String, timeout: TimeInterval) -> URLRequest {
     var req = URLRequest(url: AppState.buildURL(base: AppState.shared.baseURL, path: path))
     req.httpMethod = method

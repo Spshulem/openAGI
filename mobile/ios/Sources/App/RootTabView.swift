@@ -190,6 +190,8 @@ struct RootTabView: View {
             if nextTab == .supervisor {
                 model.requestedChatThread = .supervisor
                 model.selectedTab = .chat
+            } else if nextTab == .tasks {
+                model.selectedTab = .today
             }
         }
         .onChange(of: PushRouter.shared.wantsTab, initial: true) { _, tab in
@@ -208,16 +210,16 @@ struct RootTabView: View {
     private var nativeTabs: some View {
         @Bindable var model = model
         return TabView(selection: $model.selectedTab) {
-            Tab("Today", systemImage: "sun.max", value: AppTab.today) {
-                withSupportingChat(TodayView(onRevoked: onRevoked))
-            }
-            Tab("Tasks", systemImage: "checklist", value: AppTab.tasks) {
-                withSupportingChat(TasksView())
-            }
             Tab("Inbox", systemImage: "tray", value: AppTab.inbox) {
                 withSupportingChat(InboxView())
             }.badge(model.inboxBadgeCount)
+            Tab("Projects", systemImage: "folder", value: AppTab.projects) {
+                withSupportingChat(ProjectsTabView())
+            }
             Tab("Chat", systemImage: "bubble.left.and.bubble.right", value: AppTab.chat) { ChatView() }
+            Tab("Today", systemImage: "sun.max", value: AppTab.today) {
+                withSupportingChat(TodayView(onRevoked: onRevoked))
+            }
         }
         // iOS 27.1 places the system tab and navigation bars around Duo's
         // status bar and camera. Keep this same hierarchy across every pose

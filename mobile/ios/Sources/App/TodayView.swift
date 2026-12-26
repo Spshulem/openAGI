@@ -11,7 +11,20 @@ struct TodayView: View {
     @State private var searchShown = false
     @State private var showingProjectsBoard = false
     @State private var showingRequestsSheet = false
+    @State private var showingAllPersonalTasks = false
+    @State private var staleCleanupPreview: StaleAgentTasksCleanupPreview?
+    @State private var showingStaleCleanupSheet = false
+    @AppStorage("today.dismissedAgentCleanupBanner") private var dismissedAgentCleanupBanner = false
     @AppStorage(OwnerRequestBadgeCount.windowStorageKey) private var requestsWindowRaw: Int = OwnerRequestWindow.week.rawValue
+
+    private var userTasks: [TaskRecord] {
+        (model.workspace.tasks[TaskQueue.user.rawValue] ?? [])
+            .filter { $0.status != "completed" && $0.status != "cancelled" }
+    }
+
+    private var toDecideTasks: [TaskRecord] {
+        userTasks.filter { $0.triageCategory == "today_decide" }
+    }
 
     private var isUITesting: Bool {
         ProcessInfo.processInfo.arguments.contains("--ui-testing")
@@ -122,14 +135,57 @@ struct TodayView: View {
                                 .font(.caption.weight(.semibold))
                                 .foregroundStyle(Theme.muted)
                             Spacer()
-                            Button("All Tasks") {
-                                model.selectedTab = .tasks
+                            Button("All Personal Tasks") {
+                                showingAllPersonalTasks = true
                             }
                             .font(.caption.weight(.medium))
                             .foregroundStyle(accentPalette.color)
                             .buttonStyle(.plain)
                         }
                     }
+                }
+
+                if !toDecideTasks.isEmpty {
+                    Section("To decide (\(toDecideTasks.count))") {
+                        ForEach(toDecideTasks) { task in
+                            TaskRow(
+                                taskID: task.id,
+                                title: task.title,
+                                secondaryText: task.triageReason ?? "Review when ready",
+                                secondaryIsAlert: false,
+                                isBusy: model.completingTaskIDs.contains(task.id)
+                            ) {
+                                Task { await model.completeToday(taskID: task.id) }
+                            }
+                            .accessibilityIdentifier("today-decide-\(task.id)")
+                        }
+                    }
+                }
+
+                if let cleanup = staleCleanupPreview, cleanup.count > 0, !dismissedAgentCleanupBanner {
+                    Section {
+                        HStack(spacing: 10) {
+                            Image(systemName: "archivebox")
+                                .foregroundStyle(Theme.muted)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("Clear \(cleanup.count) old agent tasks")
+                                    .font(.subheadline.weight(.semibold))
+                                    .foregroundStyle(Theme.ink)
+                                Text("Older than \(cleanup.maxAgeDays) days. Nothing is removed without your yes.")
+                                    .font(.caption)
+                                    .foregroundStyle(Theme.muted)
+                            }
+                            Spacer()
+                            Button("Review") { showingStaleCleanupSheet = true }
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(accentPalette.color)
+                            Button("Hide") { dismissedAgentCleanupBanner = true }
+                                .font(.caption)
+                                .foregroundStyle(Theme.muted)
+                        }
+                        .padding(.vertical, 4)
+                    }
+                    .accessibilityIdentifier("today-agent-cleanup-banner")
                 }
 
                 if !model.isOnPhone && !isUITesting {
@@ -169,10 +225,14 @@ struct TodayView: View {
             .refreshable { await model.refreshData() }
             .task {
                 async let todaySync: Void = model.refreshToday()
+                async let userTasksSync: Void = model.refreshTasks(queue: .user)
                 async let fleetSync: Void = model.refreshFleet()
                 async let portfolioSync: Void = model.refreshPortfolio()
                 async let requestsSync: Void = model.refreshRequests()
-                _ = await (todaySync, fleetSync, portfolioSync, requestsSync)
+                _ = await (todaySync, userTasksSync, fleetSync, portfolioSync, requestsSync)
+                if !dismissedAgentCleanupBanner {
+                    staleCleanupPreview = try? await model.client.staleAgentTasksCleanup(maxAgeDays: 7)
+                }
             }
             .navigationDestination(isPresented: $showingProjectsBoard) {
                 ProjectsStatusBoardView()
@@ -225,6 +285,66 @@ struct TodayView: View {
                     }
                 )
                 .environment(model)
+            }
+            .sheet(isPresented: $showingAllPersonalTasks) {
+                NavigationStack {
+                    List {
+                        if !toDecideTasks.isEmpty {
+                            Section("To decide (\(toDecideTasks.count))") {
+                                ForEach(toDecideTasks) { task in
+                                    TaskRow(
+                                        taskID: task.id,
+                                        title: task.title,
+                                        secondaryText: task.triageReason ?? "Undated decision",
+                                        secondaryIsAlert: false,
+                                        isBusy: model.completingTaskIDs.contains(task.id)
+                                    ) {
+                                        Task { await model.completeToday(taskID: task.id) }
+                                    }
+                                }
+                            }
+                        }
+                        let errands = userTasks.filter { $0.triageCategory != "today_decide" }
+                        Section("Personal tasks (\(errands.count))") {
+                            if errands.isEmpty {
+                                Text("No open personal tasks.")
+                                    .foregroundStyle(Theme.muted)
+                            } else {
+                                ForEach(errands) { task in
+                                    TaskRow(
+                                        taskID: task.id,
+                                        title: task.title,
+                                        secondaryText: task.bucket.replacingOccurrences(of: "_", with: " ").capitalized,
+                                        secondaryIsAlert: false,
+                                        isBusy: model.completingTaskIDs.contains(task.id)
+                                    ) {
+                                        Task { await model.completeToday(taskID: task.id) }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    .navigationTitle("Personal Tasks")
+                    .navigationBarTitleDisplayMode(.inline)
+                    .toolbar {
+                        ToolbarItem(placement: .topBarTrailing) {
+                            Button("Done") { showingAllPersonalTasks = false }
+                        }
+                    }
+                }
+                .environment(model)
+            }
+            .sheet(isPresented: $showingStaleCleanupSheet) {
+                if let preview = staleCleanupPreview {
+                    AgentTaskCleanupReviewSheet(preview: preview) { clearedCount in
+                        showingStaleCleanupSheet = false
+                        if clearedCount > 0 {
+                            dismissedAgentCleanupBanner = true
+                            staleCleanupPreview = nil
+                        }
+                    }
+                    .environment(model)
+                }
             }
         }
     }
@@ -580,12 +700,99 @@ struct TodayView: View {
                      ? "Tasks you add to Today appear here."
                      : "This view shows work stored on \(model.hostLabel). If your tasks are on another agent, connect to that agent in Settings.")
             } actions: {
-                Button("All Tasks") { model.selectedTab = .tasks }
+                Button("Personal Tasks") { showingAllPersonalTasks = true }
                 if !model.isOnPhone {
                     Button("Connection Settings") { settingsShown = true }
                 }
             }
             .accessibilityIdentifier("today-empty")
+        }
+    }
+}
+
+private struct AgentTaskCleanupReviewSheet: View {
+    @Environment(AppModel.self) private var model
+    @Environment(\.dismiss) private var dismiss
+    let preview: StaleAgentTasksCleanupPreview
+    let onFinished: (Int) -> Void
+
+    @State private var selectedIDs: Set<String>
+    @State private var clearing = false
+    @State private var errorMessage: String?
+
+    init(preview: StaleAgentTasksCleanupPreview, onFinished: @escaping (Int) -> Void) {
+        self.preview = preview
+        self.onFinished = onFinished
+        _selectedIDs = State(initialValue: Set(preview.tasks.map(\.id)))
+    }
+
+    var body: some View {
+        NavigationStack {
+            List {
+                Section {
+                    Text("These \(preview.count) background agent tasks have been idle for over \(preview.maxAgeDays) days. Uncheck anything you want to keep. Actively running tasks are never shown here.")
+                        .font(.footnote)
+                        .foregroundStyle(Theme.muted)
+                }
+                if let errorMessage {
+                    Section {
+                        Text(errorMessage)
+                            .font(.footnote)
+                            .foregroundStyle(Theme.alert)
+                    }
+                }
+                Section("Stale agent tasks (\(selectedIDs.count) selected)") {
+                    ForEach(preview.tasks) { task in
+                        Button {
+                            if selectedIDs.contains(task.id) {
+                                selectedIDs.remove(task.id)
+                            } else {
+                                selectedIDs.insert(task.id)
+                            }
+                        } label: {
+                            HStack(spacing: 10) {
+                                Image(systemName: selectedIDs.contains(task.id) ? "checkmark.circle.fill" : "circle")
+                                    .foregroundStyle(selectedIDs.contains(task.id) ? Theme.live : Theme.muted)
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(task.title)
+                                        .font(.subheadline)
+                                        .foregroundStyle(Theme.ink)
+                                    Text("Updated \(task.updatedAt.formatted(.relative(presentation: .named)))")
+                                        .font(.caption)
+                                        .foregroundStyle(Theme.muted)
+                                }
+                            }
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+            }
+            .navigationTitle("Clear old agent tasks")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarLeading) {
+                    Button("Cancel") { dismiss() }
+                }
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button(clearing ? "Clearing…" : "Clear \(selectedIDs.count)") {
+                        Task { await confirmClear() }
+                    }
+                    .disabled(clearing || selectedIDs.isEmpty)
+                    .fontWeight(.semibold)
+                }
+            }
+        }
+    }
+
+    private func confirmClear() async {
+        clearing = true
+        errorMessage = nil
+        defer { clearing = false }
+        do {
+            let result = try await model.client.clearAgentTasks(ids: Array(selectedIDs))
+            onFinished(result.clearedCount)
+        } catch {
+            errorMessage = "Couldn't clear selected agent tasks. Nothing was removed."
         }
     }
 }

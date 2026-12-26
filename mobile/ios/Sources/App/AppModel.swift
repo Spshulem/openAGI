@@ -8,7 +8,7 @@ import WidgetKit
 // "Screens must not be mostly empty" section -- without needing a callback
 // threaded down through every intermediate view.
 nonisolated enum AppTab: Hashable, Sendable {
-    case today, tasks, inbox, chat, supervisor
+    case today, tasks, inbox, projects, chat, supervisor
 }
 
 nonisolated enum iOSWorkspaceChannel: Hashable, Sendable {

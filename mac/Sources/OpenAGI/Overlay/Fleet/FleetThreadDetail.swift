@@ -101,16 +101,18 @@ struct FleetDecision: Decodable, Equatable {
 /// `text` is required: a message without words shows nothing.
 struct FleetConversationMessage: Decodable, Equatable, Identifiable {
   let id: String
+  let seq: Int?
   /// "user" (the owner) or "assistant" (the agent).
   let role: String
   let text: String
   let at: String?
   let actor: String?
 
-  enum CodingKeys: String, CodingKey { case id, role, text, at, actor }
+  enum CodingKeys: String, CodingKey { case id, seq, role, text, at, actor }
 
-  init(id: String, role: String, text: String, at: String? = nil, actor: String? = nil) {
+  init(id: String, role: String, text: String, at: String? = nil, actor: String? = nil, seq: Int? = nil) {
     self.id = id
+    self.seq = seq
     self.role = role
     self.text = text
     self.at = at
@@ -127,6 +129,7 @@ struct FleetConversationMessage: Decodable, Equatable, Identifiable {
     role = (try? c.decodeIfPresent(String.self, forKey: .role)) ?? "assistant"
     at = try? c.decodeIfPresent(String.self, forKey: .at)
     actor = try? c.decodeIfPresent(String.self, forKey: .actor)
+    seq = try? c.decodeIfPresent(Int.self, forKey: .seq)
     // A hub without ids: the list index stands in (FleetConversation).
     id = (try? c.decodeIfPresent(String.self, forKey: .id)) ?? ""
   }

@@ -89,6 +89,8 @@ public struct TaskRecord: Codable, Sendable, Equatable, Identifiable {
     public let updatedAt: Date
     public let completedAt: Date?
     public let completedVia: String?
+    public let triageCategory: String?
+    public let triageReason: String?
 
     public init(
         id: String,
@@ -111,7 +113,9 @@ public struct TaskRecord: Codable, Sendable, Equatable, Identifiable {
         createdAt: Date,
         updatedAt: Date,
         completedAt: Date? = nil,
-        completedVia: String? = nil
+        completedVia: String? = nil,
+        triageCategory: String? = nil,
+        triageReason: String? = nil
     ) {
         self.id = id
         self.queue = queue
@@ -134,6 +138,34 @@ public struct TaskRecord: Codable, Sendable, Equatable, Identifiable {
         self.updatedAt = updatedAt
         self.completedAt = completedAt
         self.completedVia = completedVia
+        self.triageCategory = triageCategory
+        self.triageReason = triageReason
+    }
+}
+
+public struct StaleAgentTasksCleanupPreview: Codable, Sendable, Equatable {
+    public let count: Int
+    public let maxAgeDays: Int
+    public let tasks: [TaskRecord]
+
+    public init(count: Int, maxAgeDays: Int, tasks: [TaskRecord]) {
+        self.count = count
+        self.maxAgeDays = maxAgeDays
+        self.tasks = tasks
+    }
+}
+
+public struct ClearAgentTasksResult: Codable, Sendable, Equatable {
+    public let ok: Bool
+    public let clearedIds: [String]
+    public let skippedIds: [String]
+    public let clearedCount: Int
+
+    public init(ok: Bool, clearedIds: [String] = [], skippedIds: [String] = [], clearedCount: Int = 0) {
+        self.ok = ok
+        self.clearedIds = clearedIds
+        self.skippedIds = skippedIds
+        self.clearedCount = clearedCount
     }
 }
 
