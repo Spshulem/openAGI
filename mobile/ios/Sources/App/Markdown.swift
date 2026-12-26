@@ -33,6 +33,36 @@ public struct MarkdownNumberedItem: Equatable, Sendable {
     }
 }
 
+/// Stable addressable block extracted from a Markdown message so long-press /
+/// hover reply actions can quote one exact bullet, numbered item, paragraph,
+/// heading, blockquote, or code block (`PR 4`).
+public struct MarkdownReplyBlock: Equatable, Sendable, Identifiable {
+    public let blockPath: String
+    public let itemNumber: Int?
+    public let text: String
+    public let block: MarkdownBlock
+
+    public var id: String { blockPath }
+
+    public var accessibilityActionTitle: String {
+        if let n = itemNumber { return "Reply to item \(n)" }
+        switch block {
+        case .bulletList, .nestedBulletList: return "Reply to bullet"
+        case .heading: return "Reply to heading"
+        case .blockquote: return "Reply to quote"
+        case .codeBlock: return "Reply to code block"
+        default: return "Reply to paragraph"
+        }
+    }
+
+    public init(blockPath: String, itemNumber: Int? = nil, text: String, block: MarkdownBlock) {
+        self.blockPath = blockPath
+        self.itemNumber = itemNumber
+        self.text = text
+        self.block = block
+    }
+}
+
 public enum MarkdownBlock: Equatable, Sendable {
     case paragraph(String)
     // "## Plan" -- models reach for headings to structure longer replies;
@@ -252,6 +282,86 @@ public enum MarkdownParser {
         flushList()
         flushImages()
         return blocks
+    }
+
+    /// Extracts stable, individually quotable blocks (`list:N/item:M`, `para:N`,
+    /// `heading:N`, `quote:N`, `code:N`) preserving source ordered-list numbers.
+    public static func replyBlocks(from text: String) -> [MarkdownReplyBlock] {
+        var out: [MarkdownReplyBlock] = []
+        var listIndex = 0
+        var paraIndex = 0
+        var headingIndex = 0
+        var quoteIndex = 0
+        var codeIndex = 0
+        for block in parse(text) {
+            switch block {
+            case let .paragraph(body):
+                let clean = body.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !clean.isEmpty {
+                    out.append(MarkdownReplyBlock(blockPath: "para:\(paraIndex)", text: clean, block: block))
+                    paraIndex += 1
+                }
+            case let .heading(_, body):
+                let clean = body.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !clean.isEmpty {
+                    out.append(MarkdownReplyBlock(blockPath: "heading:\(headingIndex)", text: clean, block: block))
+                    headingIndex += 1
+                }
+            case let .bulletList(items):
+                for (idx, item) in items.enumerated() {
+                    let clean = item.trimmingCharacters(in: .whitespacesAndNewlines)
+                    guard !clean.isEmpty else { continue }
+                    out.append(MarkdownReplyBlock(blockPath: "list:\(listIndex)/item:\(idx)", text: clean, block: .bulletList([item])))
+                }
+                listIndex += 1
+            case let .nestedBulletList(items):
+                for (idx, item) in items.enumerated() {
+                    let clean = item.text.trimmingCharacters(in: .whitespacesAndNewlines)
+                    guard !clean.isEmpty else { continue }
+                    out.append(MarkdownReplyBlock(blockPath: "list:\(listIndex)/item:\(idx)", text: clean, block: .nestedBulletList([item])))
+                }
+                listIndex += 1
+            case let .numberedList(items):
+                for (idx, item) in items.enumerated() {
+                    let clean = item.trimmingCharacters(in: .whitespacesAndNewlines)
+                    guard !clean.isEmpty else { continue }
+                    out.append(MarkdownReplyBlock(
+                        blockPath: "list:\(listIndex)/item:\(idx)",
+                        itemNumber: idx + 1,
+                        text: clean,
+                        block: .orderedList([MarkdownNumberedItem(number: idx + 1, text: item)])
+                    ))
+                }
+                listIndex += 1
+            case let .orderedList(items):
+                for (idx, item) in items.enumerated() {
+                    let clean = item.text.trimmingCharacters(in: .whitespacesAndNewlines)
+                    guard !clean.isEmpty else { continue }
+                    out.append(MarkdownReplyBlock(
+                        blockPath: "list:\(listIndex)/item:\(idx)",
+                        itemNumber: item.number,
+                        text: clean,
+                        block: .orderedList([item])
+                    ))
+                }
+                listIndex += 1
+            case let .blockquote(body):
+                let clean = body.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !clean.isEmpty {
+                    out.append(MarkdownReplyBlock(blockPath: "quote:\(quoteIndex)", text: clean, block: block))
+                    quoteIndex += 1
+                }
+            case let .codeBlock(_, code):
+                let clean = code.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !clean.isEmpty {
+                    out.append(MarkdownReplyBlock(blockPath: "code:\(codeIndex)", text: clean, block: block))
+                    codeIndex += 1
+                }
+            case .thematicBreak, .table, .image, .mediaGallery:
+                break
+            }
+        }
+        return out
     }
 
     private static func isValidImageURL(_ raw: String) -> Bool {

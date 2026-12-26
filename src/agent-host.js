@@ -3,6 +3,7 @@ import { InMemoryAgentStore } from "./agent-store.js";
 import { createModelProvider, DeterministicModelProvider } from "./model-provider.js";
 import { createId, nowIso } from "./utils.js";
 import { detectTaskInChat } from "./task-store.js";
+import { buildReplySpanContext, sanitizeStoredReplySpans } from "./reply-spans.js";
 import { isOwnerInterrupt, ownerInterruptReason, STOPPED_TEXT } from "./message-turns.js";
 import { deriveSpecialistScope, measureAxes, REMEMBER_RE, SCHEDULE_RE, SPECIALIZE_RE } from "./signal-axes.js";
 import { findSuggestion } from "./suggestion-feed.js";
@@ -371,6 +372,7 @@ export class AgentHost {
     const validatedReplyToMessageId = validMessageId(metadata.replyToMessageId);
     const validatedThreadRootId = validMessageId(metadata.threadRootId);
     const validatedInThreadOnly = metadata.inThreadOnly === true;
+    const validatedReplySpans = sanitizeStoredReplySpans(metadata.replySpans);
     delete metadata.replyToMessageId;
     delete metadata.threadRootId;
     delete metadata.replyToText;
@@ -379,6 +381,7 @@ export class AgentHost {
     delete metadata.autoLinkedThread;
     delete metadata.threadTitle;
     delete metadata.threadRequestId;
+    delete metadata.replySpans;
     if (briefContext) metadata.briefContext = briefContext;
     else delete metadata.briefContext;
     // Owner authority comes only from the transport's principal in options;
@@ -508,6 +511,7 @@ export class AgentHost {
         ...(validatedReplyToMessageId ? { replyToMessageId: validatedReplyToMessageId } : {}),
         ...(resolvedThreadRootId ? { threadRootId: resolvedThreadRootId } : {}),
         ...(resolvedReplyToText ? { replyToText: resolvedReplyToText } : {}),
+        ...(validatedReplySpans.length ? { replySpans: validatedReplySpans } : {}),
         ...(validatedInThreadOnly ? { inThreadOnly: true } : {}),
         ...(autoLinkedMatch ? { autoLinkedThread: true } : {}),
         ...(resolvedThreadTitle ? { threadTitle: resolvedThreadTitle } : {}),
@@ -1138,7 +1142,15 @@ export class AgentHost {
           parts.push(`[Thread context — root ${resolvedThreadRootId}${titleBit}${autoBit}${inThreadBit}:\n${formatted}\n]`);
         }
       }
-      if (parentMsg) {
+      if (validatedReplySpans.length > 0) {
+        const pool = allHistoryForThread ?? loadSessionHistoryAll();
+        const byId = new Map();
+        for (const m of pool) {
+          if (m?.id) byId.set(String(m.id), m);
+        }
+        const spanCtx = buildReplySpanContext(validatedReplySpans, byId, { scrub });
+        if (spanCtx) parts.unshift(spanCtx);
+      } else if (parentMsg) {
         const snippet = resolvedReplyToText ? scrub(resolvedReplyToText) : "";
         parts.unshift(`[Owner is replying to earlier message ${parentMsg.id}: "${snippet}"]`);
       }

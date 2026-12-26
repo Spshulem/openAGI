@@ -1,4 +1,5 @@
 import Foundation
+import SupervisorChannelsKit
 
 // The two shared conversations every paired device (phones and G2) talks
 // into: one fixed daemon session per thread for this owner, so a question
@@ -466,6 +467,7 @@ public struct ConversationMessage: Codable, Sendable, Equatable, Identifiable {
     public let threadRootId: String?
     public let replyToMessageId: String?
     public let replyToText: String?
+    public let replySpans: [ReplySpan]?
     public let inThreadOnly: Bool?
     public let threadDetail: Bool?
     public let autoLinkedThread: Bool?
@@ -506,6 +508,7 @@ public struct ConversationMessage: Codable, Sendable, Equatable, Identifiable {
     }
 
     public init(id: String, threadRootId: String? = nil, replyToMessageId: String? = nil, replyToText: String? = nil,
+                replySpans: [ReplySpan]? = nil,
                 inThreadOnly: Bool? = nil, threadDetail: Bool? = nil, autoLinkedThread: Bool? = nil,
                 threadTitle: String? = nil, threadRequestId: String? = nil,
                 threadReplyCount: Int? = nil, threadLastReplyAt: String? = nil,
@@ -518,6 +521,7 @@ public struct ConversationMessage: Codable, Sendable, Equatable, Identifiable {
         self.threadRootId = threadRootId
         self.replyToMessageId = replyToMessageId
         self.replyToText = replyToText
+        self.replySpans = replySpans
         self.inThreadOnly = inThreadOnly
         self.threadDetail = threadDetail
         self.autoLinkedThread = autoLinkedThread
@@ -544,7 +548,7 @@ public struct ConversationMessage: Codable, Sendable, Equatable, Identifiable {
     }
 
     private enum CodingKeys: String, CodingKey {
-        case id, threadRootId, replyToMessageId, replyToText, inThreadOnly, threadDetail, autoLinkedThread
+        case id, threadRootId, replyToMessageId, replyToText, replySpans, inThreadOnly, threadDetail, autoLinkedThread
         case threadTitle, threadRequestId, threadReplyCount, threadLastReplyAt, threadLastReplyPreview, threadHasDetail
         case role, text, at, sourceNodeId, sourceName, attachments, requestId, status, errorCode, tools, dispatchedAgents, media
         case decisionCards
@@ -556,6 +560,12 @@ public struct ConversationMessage: Codable, Sendable, Equatable, Identifiable {
         threadRootId = try? c.decodeIfPresent(String.self, forKey: .threadRootId)
         replyToMessageId = try? c.decodeIfPresent(String.self, forKey: .replyToMessageId)
         replyToText = try? c.decodeIfPresent(String.self, forKey: .replyToText)
+        if let rawSpans = (try? c.decodeIfPresent([Lenient<ReplySpan>].self, forKey: .replySpans)) ?? nil {
+            let valid = rawSpans.compactMap(\.value)
+            replySpans = valid.isEmpty ? nil : valid
+        } else {
+            replySpans = nil
+        }
         inThreadOnly = try? c.decodeIfPresent(Bool.self, forKey: .inThreadOnly)
         threadDetail = try? c.decodeIfPresent(Bool.self, forKey: .threadDetail)
         autoLinkedThread = try? c.decodeIfPresent(Bool.self, forKey: .autoLinkedThread)
@@ -602,6 +612,7 @@ public struct ConversationMessage: Codable, Sendable, Equatable, Identifiable {
         try c.encodeIfPresent(threadRootId, forKey: .threadRootId)
         try c.encodeIfPresent(replyToMessageId, forKey: .replyToMessageId)
         try c.encodeIfPresent(replyToText, forKey: .replyToText)
+        try c.encodeIfPresent(replySpans, forKey: .replySpans)
         try c.encodeIfPresent(inThreadOnly, forKey: .inThreadOnly)
         try c.encodeIfPresent(threadDetail, forKey: .threadDetail)
         try c.encodeIfPresent(autoLinkedThread, forKey: .autoLinkedThread)

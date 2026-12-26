@@ -145,6 +145,7 @@ import { DELEGATED_ENROLLMENT_CODE_TTL_MS, NodeEnrollmentCodes } from "./node-en
 import { MOBILE_PLATFORM, MOBILE_CAPABILITIES, boundedMobileNodeName, isMobileRouteAllowed } from "./mobile-node.js";
 import { classifyUserTasks } from "./task-triage.js";
 import { THREAD_KIND_PATTERN } from "./fleet/contracts.js";
+import { validateReplySpans, sanitizeStoredReplySpans, groupStructuredReplySpanAnswers } from "./reply-spans.js";
 import { MEDIA_ID_RE } from "./media-store.js";
 import {
   NodeReconnectManager,
@@ -3068,7 +3069,8 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
           catchUp: true,
           cardActGuards: true,
           outcomeAlerts: true,
-          threadLiveStream: true
+          threadLiveStream: true,
+          replySpans: true
         });
       }
       if (method === "GET" && pathname === "/brief/today") {
@@ -3397,13 +3399,25 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
           if (method === "PATCH" && !queueRoute.sendNow && !queueRoute.runParallel) {
             const body = await readJsonLimited(req, 96 * 1024).catch(() => null);
             if (!body || typeof body !== "object" || Array.isArray(body)
-                || Object.keys(body).some((key) => !["text", "hold", "baseRevision", "conversationId"].includes(key))
+                || Object.keys(body).some((key) => !["text", "hold", "baseRevision", "conversationId", "replySpans"].includes(key))
                 || (body.text !== undefined && typeof body.text !== "string")
                 || (body.hold !== undefined && typeof body.hold !== "boolean")
                 || (body.baseRevision !== undefined && !Number.isSafeInteger(body.baseRevision))) {
               return sendJson(res, 400, { error: "invalid_queue_edit" });
             }
             const sessionId = sharedSessionId(queueRoute.thread, body.conversationId ?? conversationId);
+            if (body.replySpans !== undefined) {
+              const sess = store.getSession(sessionId);
+              const pool = [
+                ...(sess?.messages ?? []),
+                ...(sess?.metadata?.historyArchived === true && typeof store.archivedMessages === "function" ? store.archivedMessages(sessionId) : [])
+              ];
+              const validatedSpans = validateReplySpans(body.replySpans, pool);
+              if (!validatedSpans.ok) {
+                return sendJson(res, 400, { error: "invalid_reply_span", message: validatedSpans.error });
+              }
+              body.replySpans = validatedSpans.spans;
+            }
             const item = conversationQueue.update(sessionId, queueRoute.requestId, actor, body);
             const saved = conversationQueue.find(sessionId, queueRoute.requestId);
             const intake = body.text !== undefined && saved && directiveIntakes.get(saved.body);
@@ -3722,7 +3736,7 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
           }
         } catch (error) { return sendJson(res, 400, { error: "invalid_images", message: error.message }); }
         if (requestNodeId) {
-          const allowed = new Set(["text", "from", "sessionId", "thread", "conversationId", "attachments", "focusedCardId", "focusedThreadKey", "requestId", "replyToMessageId", "threadRootId", "inThreadOnly"]);
+          const allowed = new Set(["text", "from", "sessionId", "thread", "conversationId", "attachments", "focusedCardId", "focusedThreadKey", "requestId", "replyToMessageId", "threadRootId", "inThreadOnly", "replySpans"]);
           if (!body || typeof body !== "object" || Array.isArray(body)
               || Object.keys(body).some((key) => !allowed.has(key))) {
             return sendJson(res, 400, { error: "node message contains unsupported fields" });
@@ -3808,12 +3822,14 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
               ? body.threadRootId
               : undefined;
             const safeInThreadOnly = body.inThreadOnly === true;
+            const rawOwnerReplySpans = body.replySpans;
             const ownerBody = { ...body };
             delete ownerBody.requestId;
             delete ownerBody.focusedThreadKey;
             delete ownerBody.replyToMessageId;
             delete ownerBody.threadRootId;
             delete ownerBody.inThreadOnly;
+            delete ownerBody.replySpans;
             body = {
               ...ownerBody,
               sessionId: sharedSessionId(body.thread, body.conversationId ?? "main"),
@@ -3824,6 +3840,7 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
                 ...(safeReplyToMessageId ? { replyToMessageId: safeReplyToMessageId } : {}),
                 ...(safeThreadRootId ? { threadRootId: safeThreadRootId } : {}),
                 ...(safeInThreadOnly ? { inThreadOnly: true } : {}),
+                ...(rawOwnerReplySpans !== undefined ? { replySpans: rawOwnerReplySpans } : {}),
                 ...(ownerTurnId ? { requestId: ownerTurnId } : {})
               }
             };
@@ -3837,6 +3854,43 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
         // evade persistence.
         if (body && typeof body === "object") delete body.ephemeral;
         if (!body || typeof body !== "object" || Array.isArray(body)) return sendJson(res, 400, { error: "message must be an object" });
+        // Validate PR 4 structured replySpans against messages in this exact session.
+        if (body.metadata?.replySpans !== undefined || body.replySpans !== undefined) {
+          const rawSpans = body.metadata?.replySpans !== undefined ? body.metadata.replySpans : body.replySpans;
+          delete body.replySpans;
+          const spanStore = runtime.agentHost?.store ?? channels?.agentHost?.store;
+          const spanSessionId = typeof body.sessionId === "string" ? body.sessionId : null;
+          const sess = spanStore && spanSessionId ? spanStore.getSession(spanSessionId) : null;
+          const pool = [
+            ...(sess?.messages ?? []),
+            ...(sess?.metadata?.historyArchived === true && typeof spanStore?.archivedMessages === "function" ? spanStore.archivedMessages(spanSessionId) : [])
+          ];
+          const validatedSpans = validateReplySpans(rawSpans, pool);
+          if (!validatedSpans.ok) {
+            return sendJson(res, 400, { error: "invalid_reply_span", message: validatedSpans.error });
+          }
+          if (validatedSpans.spans.length > 0) {
+            body.metadata = { ...body.metadata, replySpans: validatedSpans.spans };
+            // Direct structured routing ONLY when span explicitly carries BOTH
+            // questionId and itemId plus an answer; existing Hard Red Line guards
+            // inside answerQuestionItems continue to apply unchanged.
+            const byQuestion = groupStructuredReplySpanAnswers(validatedSpans.spans);
+            if (byQuestion.size > 0 && typeof runtime.fleetSupervisor?.answerQuestionItems === "function") {
+              for (const [questionId, itemAnswers] of byQuestion.entries()) {
+                try {
+                  await runtime.fleetSupervisor.answerQuestionItems(questionId, {
+                    items: itemAnswers,
+                    source: requestNodeId ? "phone" : "mac"
+                  });
+                } catch {
+                  // Leave normal chat turn to surface any refusal/error transparently.
+                }
+              }
+            }
+          } else if (body.metadata) {
+            delete body.metadata.replySpans;
+          }
+        }
         req.openagiRequestId = validRequestId(body.metadata?.requestId) ?? req.openagiRequestId;
         if (!enqueueRoute && !clientTurnId && parallelPreference !== null
             && typeof body.sessionId === "string" && sharedThreadForSession(body.sessionId) === "supervisor") {
@@ -3876,7 +3930,13 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
           const sessionId = body.sessionId;
           // Shared device threads queue on the hub (conversation-queue.js).
           const shared = sharedThreadForSession(sessionId) !== null;
-          const digest = shared ? submissionDigest({ text: body.text, attachments: body.attachments, focusedCardId: body.metadata?.focusedCardId ?? null, focusedThreadKey: body.metadata?.focusedThreadKey ?? null }) : null;
+          const digest = shared ? submissionDigest({
+            text: body.text,
+            attachments: body.attachments,
+            focusedCardId: body.metadata?.focusedCardId ?? null,
+            focusedThreadKey: body.metadata?.focusedThreadKey ?? null,
+            replySpans: body.metadata?.replySpans ?? null
+          }) : null;
           const queued = shared ? conversationQueue.find(sessionId, clientTurnId) : null;
           if (queued && queued.digest !== digest) {
             return sendJson(res, 409, { error: "request_conflict", message: "This message id already belongs to a different message." });
@@ -6863,6 +6923,7 @@ function bindSharedThreadMessage(body, requestNodeId, sourceName) {
     ? body.threadRootId
     : undefined;
   const inThreadOnly = body.inThreadOnly === true;
+  const rawReplySpans = body.replySpans;
   return {
     text: body.text,
     ...(body.attachments?.length ? { attachments: body.attachments } : {}),
@@ -6877,6 +6938,7 @@ function bindSharedThreadMessage(body, requestNodeId, sourceName) {
       ...(replyToMessageId ? { replyToMessageId } : {}),
       ...(threadRootId ? { threadRootId } : {}),
       ...(inThreadOnly ? { inThreadOnly: true } : {}),
+      ...(rawReplySpans !== undefined ? { replySpans: rawReplySpans } : {}),
       ...(typeof body.requestId === "string" ? { requestId: body.requestId } : {})
     }
   };

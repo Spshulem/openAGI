@@ -23,6 +23,7 @@ struct ChatQueuedPayload: Equatable, Sendable {
     var replyToMessageId: String? = nil
     var threadRootId: String? = nil
     var inThreadOnly: Bool = false
+    var replySpans: [ReplySpan] = []
 }
 
 // Target message when replying directly from the main composer.
@@ -41,6 +42,7 @@ struct ChatTurnFocus: Equatable, Sendable {
     var replyToMessageId: String? = nil
     var threadRootId: String? = nil
     var inThreadOnly: Bool = false
+    var replySpans: [ReplySpan] = []
 }
 
 typealias QueuedChatSubmission = QueuedTurn<ChatQueuedPayload>
@@ -117,6 +119,31 @@ final class ChatConversation {
     var focusedThreadKey: String?
     var selectedCardID: String?
     var replyTarget: ChatReplyTarget?
+    var draftReplySpans: [ReplySpan] = []
+
+    func addReplySpan(_ span: ReplySpan) {
+        if !draftReplySpans.contains(where: { $0.id == span.id }) {
+            guard draftReplySpans.count < ReplySpan.maxSpansPerMessage else { return }
+            draftReplySpans.append(span)
+        }
+        composerRevision += 1
+    }
+
+    func updateReplySpanAnswer(id: String, answer: String) {
+        guard let idx = draftReplySpans.firstIndex(where: { $0.id == id }) else { return }
+        draftReplySpans[idx].answer = String(answer.prefix(ReplySpan.maxAnswerLength))
+    }
+
+    func removeReplySpan(id: String) {
+        draftReplySpans.removeAll { $0.id == id }
+        composerRevision += 1
+    }
+
+    func clearReplySpans() {
+        guard !draftReplySpans.isEmpty else { return }
+        draftReplySpans = []
+        composerRevision += 1
+    }
     private(set) var remoteThreadMessages: [String: [ChatMessage]] = [:]
     private(set) var loadingThreadRoots: Set<String> = []
     // Recent turns' focus, by turn id, for Retry and resends (kept across
@@ -295,8 +322,11 @@ final class ChatConversation {
     // MARK: - Sending
 
     var canSubmitDraft: Bool {
-        !isReadOnly
-            && (!draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !draftAttachments.isEmpty)
+        let hasSpansWithAnswers = draftReplySpans.contains {
+            !($0.answer?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+        }
+        return !isReadOnly
+            && (!draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !draftAttachments.isEmpty || hasSpansWithAnswers)
             && draftAttachments.allSatisfy { $0.data != nil }
     }
 
@@ -629,6 +659,7 @@ final class ChatConversation {
                         focusedCardId: next.payload.focusedCardID, focusedThreadKey: next.payload.focusedThreadKey,
                         replyToMessageId: next.payload.replyToMessageId, threadRootId: next.payload.threadRootId,
                         inThreadOnly: next.payload.inThreadOnly,
+                        replySpans: next.payload.replySpans,
                         requestId: next.requestID,
                         conversationId: self.conversationID, next: next.origin?.sendNext == true)
                     if next.origin?.sendNext == true {
@@ -699,11 +730,11 @@ final class ChatConversation {
             appendTurn(text: next.text, attachments: next.attachments, requestID: next.requestID,
                        focus: ChatTurnFocus(cardID: next.payload.focusedCardID, threadKey: next.payload.focusedThreadKey,
                                             replyToMessageId: next.payload.replyToMessageId, threadRootId: next.payload.threadRootId,
-                                            inThreadOnly: next.payload.inThreadOnly))
+                                            inThreadOnly: next.payload.inThreadOnly, replySpans: next.payload.replySpans))
             await streamReply(text: next.text, attachments: next.attachments, replyID: messages[messages.count - 1].id,
                               focus: ChatTurnFocus(cardID: next.payload.focusedCardID, threadKey: next.payload.focusedThreadKey,
                                                    replyToMessageId: next.payload.replyToMessageId, threadRootId: next.payload.threadRootId,
-                                                   inThreadOnly: next.payload.inThreadOnly))
+                                                   inThreadOnly: next.payload.inThreadOnly, replySpans: next.payload.replySpans))
         }
     }
 
@@ -717,8 +748,22 @@ final class ChatConversation {
     @discardableResult
     func submitDraft(override: BusySendBehavior? = nil) -> Bool {
         guard canSubmitDraft else { return false }
-        let text = draft
+        let rawText = draft
         let attachments = draftAttachments
+        let spans = draftReplySpans
+        let text: String = {
+            let trimmed = rawText.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty { return rawText }
+            if !spans.isEmpty {
+                return spans.compactMap { s -> String? in
+                    let ans = s.answer?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                    guard !ans.isEmpty else { return nil }
+                    if let n = s.itemNumber { return "\(n): \(ans)" }
+                    return ans
+                }.joined(separator: "; ")
+            }
+            return rawText
+        }()
         let decision = SendDecision.resolve(busy: isBusy, preference: busySendBehavior, override: override)
         let activeReply = replyTarget
         if decision == .sendNext {
@@ -728,10 +773,11 @@ final class ChatConversation {
             draft = ""
             draftAttachments = []
             replyTarget = nil
+            draftReplySpans = []
             composerRevision += 1
             saveComposerState()
             let id = queue.enqueue(text: effective, payload: ChatQueuedPayload(attachments: attachments, focusedCardID: focusedCardID, focusedThreadKey: focusedThreadKey,
-                                                                               replyToMessageId: activeReply?.messageID, threadRootId: activeReply?.threadRootId, inThreadOnly: false),
+                                                                               replyToMessageId: activeReply?.messageID, threadRootId: activeReply?.threadRootId, inThreadOnly: false, replySpans: spans),
                                    requestID: Self.newRequestID(),
                                    origin: hubQueueAvailable ? QueuedOrigin(mine: true, pendingUpload: true, sendNext: true) : nil)
             persistQueue()
@@ -749,20 +795,23 @@ final class ChatConversation {
         // Busy, or messages are still waiting (one is being edited), here or
         // on the hub: this one goes after them, never ahead.
         if decision == .queue {
-            guard enqueueBehindWaiting(text, attachments: attachments, replyToMessageId: activeReply?.messageID, threadRootId: activeReply?.threadRootId, inThreadOnly: false) else { return false }
+            let spans = draftReplySpans
+            guard enqueueBehindWaiting(text, attachments: attachments, replyToMessageId: activeReply?.messageID, threadRootId: activeReply?.threadRootId, inThreadOnly: false, replySpans: spans) else { return false }
             draft = ""
             draftAttachments = []
             replyTarget = nil
+            draftReplySpans = []
             composerRevision += 1
             saveComposerState()
             return true
         }
         let capturedFocus = ChatTurnFocus(cardID: focusedCardID, threadKey: focusedThreadKey,
-                                          replyToMessageId: activeReply?.messageID, threadRootId: activeReply?.threadRootId, inThreadOnly: false)
+                                          replyToMessageId: activeReply?.messageID, threadRootId: activeReply?.threadRootId, inThreadOnly: false, replySpans: spans)
         guard let turn = beginSend(text, attachments: attachments, focus: capturedFocus) else { return false }
         draft = ""
         draftAttachments = []
         replyTarget = nil
+        draftReplySpans = []
         composerRevision += 1
         saveComposerState()
         Task { await finishSend(text: turn.text, attachments: attachments, replyID: turn.replyID, focus: capturedFocus) }
@@ -778,12 +827,12 @@ final class ChatConversation {
     @discardableResult
     private func enqueueBehindWaiting(_ rawText: String, attachments: [ChatAttachment],
                                       replyToMessageId: String? = nil, threadRootId: String? = nil,
-                                      inThreadOnly: Bool = false) -> Bool {
+                                      inThreadOnly: Bool = false, replySpans: [ReplySpan] = []) -> Bool {
         let trimmed = rawText.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !isReadOnly, !forgotten, !trimmed.isEmpty || !attachments.isEmpty else { return false }
         let effective = trimmed.isEmpty ? "Please describe the attached images." : trimmed
         queue.enqueue(text: effective, payload: ChatQueuedPayload(attachments: attachments, focusedCardID: focusedCardID, focusedThreadKey: focusedThreadKey,
-                                                                  replyToMessageId: replyToMessageId, threadRootId: threadRootId, inThreadOnly: inThreadOnly),
+                                                                  replyToMessageId: replyToMessageId, threadRootId: threadRootId, inThreadOnly: inThreadOnly, replySpans: replySpans),
                       requestID: Self.newRequestID(),
                       origin: hubQueueAvailable ? QueuedOrigin(mine: true, pendingUpload: true) : nil)
         persistQueue()
@@ -828,6 +877,7 @@ final class ChatConversation {
         var user = ChatMessage(role: .user, text: text, attachments: attachments)
         user.requestID = requestID
         user.replyToMessageId = focus.replyToMessageId
+        user.replySpans = focus.replySpans.isEmpty ? nil : focus.replySpans
         user.threadRootId = focus.threadRootId
         user.inThreadOnly = focus.inThreadOnly ? true : nil
         var reply = ChatMessage(role: .assistant, text: "", isStreaming: true)
@@ -971,6 +1021,7 @@ final class ChatConversation {
                 replyToMessageId: focus.replyToMessageId,
                 threadRootId: focus.threadRootId,
                 inThreadOnly: focus.inThreadOnly,
+                replySpans: focus.replySpans,
                 requestId: requestID
             )
             openedStream = true
@@ -1360,6 +1411,7 @@ final class ChatConversation {
                 msg.threadRootId = item.threadRootId
                 msg.replyToMessageId = item.replyToMessageId
                 msg.replyToText = item.replyToText
+                msg.replySpans = item.replySpans
                 msg.inThreadOnly = item.inThreadOnly
                 msg.threadDetail = item.threadDetail
                 msg.autoLinkedThread = item.autoLinkedThread
