@@ -187,7 +187,6 @@ function autoTrackRequest(text) {
   if (AUTO_TRACK_FIXTURE_RE.test(value)) return false;
   const isExplicitGoal = /^\/goal\b/i.test(value);
   if (!isExplicitGoal && AUTO_TRACK_RANT_OPENER_RE.test(value)) return false;
-  if (!isExplicitGoal && value.length < 18 && !/#\d+/.test(value)) return false;
   return AUTO_TRACK_OWNER_REQUEST_RE.test(value);
 }
 
