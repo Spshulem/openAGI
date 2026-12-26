@@ -134,6 +134,12 @@ final class BriefEditorState: ObservableObject {
 // `actions`, so this view has no per-kind switch and needs no change when a
 // new source is added server-side.
 struct BriefSection: View {
+  /// The native Needs You view currently renders tool approvals and fleet
+  /// decisions, not the remaining drafts, clarifications, tasks, and
+  /// suggestions served by `GET /review-queue`. Keep the review tab reachable
+  /// until the native workspace displays that collection.
+  nonisolated static let olderItemsPath = "/?tab=review"
+
   @ObservedObject var brief = BriefConsumer.shared
   @ObservedObject var editor = BriefEditorState.shared
   @ObservedObject var overlay = OverlayState.shared
@@ -195,7 +201,7 @@ struct BriefSection: View {
 
       if brief.olderCount > 0 {
         Button {
-          SupervisorWindowController.shared.show(channel: .needsYou)
+          app.openDashboard(path: Self.olderItemsPath)
         } label: {
           HStack(spacing: 4) {
             Text(brief.olderDisclosureLabel)

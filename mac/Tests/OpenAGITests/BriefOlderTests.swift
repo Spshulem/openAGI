@@ -37,6 +37,13 @@ final class BriefOlderTests: XCTestCase {
     XCTAssertEqual(response.older.disclosureLabel, "12 more items")
   }
 
+  func testOlderItemsPathTargetsReviewQueue() {
+    XCTAssertEqual(BriefSection.olderItemsPath, "/?tab=review")
+    let comps = URLComponents(string: "http://127.0.0.1:43210" + BriefSection.olderItemsPath)
+    let items = Dictionary(uniqueKeysWithValues: (comps?.queryItems ?? []).map { ($0.name, $0.value ?? "") })
+    XCTAssertEqual(items["tab"], "review")
+  }
+
   private func decode(_ json: String) throws -> BriefResponse {
     try JSONDecoder().decode(BriefResponse.self, from: Data(json.utf8))
   }

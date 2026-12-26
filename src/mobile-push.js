@@ -338,12 +338,23 @@ export class MobilePush {
     this.messagePreview = (messageId) => {
       if (!this.chatStore || typeof messageId !== "string") return null;
       const parts = messageId.split(":");
-      const targetMsgId = parts.at(-1);
-      const sessionId = parts.length > 1 ? parts.slice(0, -1).join(":") : "devices:supervisor:main";
-      const session = this.chatStore.getSession?.(sessionId) ?? this.chatStore.getSession?.("devices:supervisor:main");
-      const msg = Array.isArray(session?.messages)
-        ? [...session.messages].reverse().find((m) => m && m.id === targetMsgId) ?? [...session.messages].reverse().find((m) => m && m.role === "assistant")
-        : null;
+      if (parts[0] !== "message" || parts.length !== 4) return null;
+      const [, thread, conversationId, digest] = parts;
+      if (!thread || !conversationId || !digest) return null;
+      let sessionId;
+      try {
+        sessionId = sharedSessionId(thread, conversationId);
+      } catch {
+        return null;
+      }
+      const session = this.chatStore.getSession?.(sessionId);
+      if (!Array.isArray(session?.messages)) return null;
+      const msg = [...session.messages].reverse().find((m) => (
+        m
+        && m.role === "assistant"
+        && typeof m.id === "string"
+        && crypto.createHash("sha256").update(sessionId).update(m.id).digest("hex").slice(0, 24) === digest
+      ));
       if (!msg || typeof msg.content !== "string") return null;
       const cleanBody = msg.content.replace(/\s+/g, " ").trim();
       if (!cleanBody) return null;
@@ -833,6 +844,7 @@ export class MobilePush {
         this.live.set(nodeId, live);
       }
     }
+    const isDirect = registration.activityMode === "direct";
     const active = activeCount(activity);
     const hash = contentHash(activity);
     const observedAt = Date.parse(activity.observedAt ?? "");
@@ -840,15 +852,17 @@ export class MobilePush {
 
     if (!live) {
       if (active === 0) return null;
-      const result = await this.sendActivity(registration, "activity-start", activity, { staleAt });
+      const result = isDirect
+        ? await this.sendActivity(registration, "activity-update", activity, { staleAt, priority: 10 })
+        : await this.sendActivity(registration, "activity-start", activity, { staleAt });
       if (!isCurrent()) return null;
       if (result !== "ok") return result === "error" ? now + RETRY_MS : null;
       this.live.set(nodeId, { pass: registration.pass, startedAt: now, lastHash: hash, lastSentAt: now, lastYou: activity.counts.you, idleSince: null });
       this.store.setActivity(nodeId, registration.pass, { startedAt: new Date(now).toISOString() });
-      return now + t.restartAfterMs;
+      return isDirect ? null : now + t.restartAfterMs;
     }
 
-    if (active > 0 && now - live.startedAt >= t.restartAfterMs) {
+    if (!isDirect && active > 0 && now - live.startedAt >= t.restartAfterMs) {
       const ended = await this.sendActivity(registration, "activity-end", activity, { dismissAt: this.epoch(now) });
       if (!isCurrent()) return null;
       if (ended !== "ok") return now + RETRY_MS;
@@ -871,7 +885,9 @@ export class MobilePush {
       live.idleSince = null;
     }
 
-    let due = active === 0 ? live.idleSince + t.endAfterIdleMs : live.startedAt + t.restartAfterMs;
+    let due = active === 0
+      ? live.idleSince + t.endAfterIdleMs
+      : (isDirect ? null : live.startedAt + t.restartAfterMs);
     if (hash !== live.lastHash) {
       const nextAllowed = live.lastSentAt + t.updateEveryMs;
       if (now >= nextAllowed) {
@@ -882,10 +898,10 @@ export class MobilePush {
         });
         if (!isCurrent()) return null;
         if (result === "ok") Object.assign(live, { lastHash: hash, lastSentAt: now, lastYou: activity.counts.you });
-        else if (result === "error") due = Math.min(due, now + RETRY_MS);
+        else if (result === "error") due = due === null ? now + RETRY_MS : Math.min(due, now + RETRY_MS);
       } else {
         // The trailing send: the wake pass reads the latest state then.
-        due = Math.min(due, nextAllowed);
+        due = due === null ? nextAllowed : Math.min(due, nextAllowed);
       }
     }
     return due;

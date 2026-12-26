@@ -13,6 +13,8 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
     private readonly Func<HubConnection, IHubClient> _clientFactory;
     private readonly Func<PairingLink, string, Task<HubConnection>> _pair;
     private readonly Func<HubConnection?> _local;
+    private readonly SynchronizationContext? _uiContext;
+    private Func<Action, bool>? _uiDispatch;
     private IHubClient? _client;
     private ConnectionStatus _status;
     private string? _statusDetail;
@@ -22,7 +24,7 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
     private string? _pairingError;
     private CancellationTokenSource? _loopCts;
     private IReadOnlyList<HierarchyProject> _hierarchy = [];
-    private DateTimeOffset _hierarchyAt = DateTimeOffset.MinValue;
+    private long _hierarchyAtTicks = DateTimeOffset.MinValue.Ticks;
     private IHubClient? _refreshing;
 
     public MainViewModel(IConnectionStore store,
@@ -33,7 +35,8 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
         _clientFactory = clientFactory ?? (c => new HubClient(c));
         _pair = pair ?? ((link, name) => HubClient.PairAsync(link, name));
         _local = local ?? (() => HubConnection.Local());
-        Supervisor = new SupervisorChatViewModel(() => ReadyClient);
+        _uiContext = SynchronizationContext.Current;
+        Supervisor = new SupervisorChatViewModel(() => ReadyClient, RunOnUiAsync);
         NeedsYou = new NeedsYouViewModel(() => ReadyClient);
         Workspaces = new WorkspacesViewModel();
         AgentChat = new AgentChatViewModel(() => ReadyClient);
@@ -53,6 +56,16 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
     public AsyncCommand PairCommand { get; }
     public AsyncCommand RefreshCommand { get; }
     public AsyncCommand StartSessionCommand { get; }
+
+    /// Optional UI dispatcher callback returning false if the UI queue is shut down.
+    /// Falls back to the SynchronizationContext captured at construction, or inline when headless.
+    public Func<Action, bool>? UiDispatch
+    {
+        get => Volatile.Read(ref _uiDispatch);
+        set => Volatile.Write(ref _uiDispatch, value);
+    }
+
+    private Task RunOnUiAsync(Action action) => UiThread.RunAsync(_uiContext, UiDispatch, action);
 
     public IHubClient? Client => _client;
     private IHubClient? ReadyClient => Status is ConnectionStatus.Connected or ConnectionStatus.Unreachable ? _client : null;
@@ -188,7 +201,7 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
         NeedsYou.Error = null;
         Workspaces.Rows.Clear();
         _hierarchy = [];
-        _hierarchyAt = DateTimeOffset.MinValue;
+        Volatile.Write(ref _hierarchyAtTicks, DateTimeOffset.MinValue.Ticks);
         (previous as IDisposable)?.Dispose();
     }
 
@@ -249,37 +262,50 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
         finally { if (ReferenceEquals(_refreshing, hub)) _refreshing = null; }
     }
 
-    public async Task RefreshFleetAsync(bool forceHierarchy = false)
+    public async Task RefreshFleetAsync(bool forceHierarchy = false, CancellationToken ct = default)
     {
         if (_client is not { } hub) return;
         try
         {
-            var state = await hub.GetFleetStateAsync();
-            if (!ReferenceEquals(_client, hub)) return;
-            if (forceHierarchy || DateTimeOffset.UtcNow - _hierarchyAt > TimeSpan.FromMinutes(1))
+            var state = await hub.GetFleetStateAsync(ct).ConfigureAwait(false);
+            if (ct.IsCancellationRequested || !ReferenceEquals(_client, hub)) return;
+            IReadOnlyList<HierarchyProject>? hierarchy = null;
+            var hierarchyAge = DateTimeOffset.UtcNow - new DateTimeOffset(Volatile.Read(ref _hierarchyAtTicks), TimeSpan.Zero);
+            if (forceHierarchy || hierarchyAge > TimeSpan.FromMinutes(1))
             {
                 try
                 {
-                    var hierarchy = await hub.GetHierarchyAsync();
-                    if (!ReferenceEquals(_client, hub)) return;
-                    _hierarchy = hierarchy;
-                    _hierarchyAt = DateTimeOffset.UtcNow;
+                    hierarchy = await hub.GetHierarchyAsync(ct: ct).ConfigureAwait(false);
                 }
                 catch (HubException) { /* non-fatal: sidebar falls back to live threads, like the Mac */ }
             }
-            if (!ReferenceEquals(_client, hub)) return;
-            if (Status == ConnectionStatus.Unauthorized) Status = ConnectionStatus.Connecting;
-            NeedsYou.Apply(state);
-            Workspaces.Apply(state, _hierarchy);
-            NeedsYou.Error = null;
+            if (ct.IsCancellationRequested || !ReferenceEquals(_client, hub)) return;
+            await RunOnUiAsync(() =>
+            {
+                if (ct.IsCancellationRequested || !ReferenceEquals(_client, hub)) return;
+                if (hierarchy is not null)
+                {
+                    _hierarchy = hierarchy;
+                    Volatile.Write(ref _hierarchyAtTicks, DateTimeOffset.UtcNow.Ticks);
+                }
+                if (Status == ConnectionStatus.Unauthorized) Status = ConnectionStatus.Connecting;
+                NeedsYou.Apply(state);
+                Workspaces.Apply(state, _hierarchy);
+                NeedsYou.Error = null;
+            }).ConfigureAwait(false);
         }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested) { }
         catch (HubException e)
         {
-            if (!ReferenceEquals(_client, hub)) return;
-            if (e.IsUnauthorized) { Status = ConnectionStatus.Unauthorized; StatusDetail = e.Message; }
-            else if (e.Status == System.Net.HttpStatusCode.ServiceUnavailable || e.Status == System.Net.HttpStatusCode.NotFound)
-                NeedsYou.Error = "The Supervisor isn't running on this Hub.";
-            else NeedsYou.Error = e.Message;
+            if (ct.IsCancellationRequested || !ReferenceEquals(_client, hub)) return;
+            await RunOnUiAsync(() =>
+            {
+                if (ct.IsCancellationRequested || !ReferenceEquals(_client, hub)) return;
+                if (e.IsUnauthorized) { Status = ConnectionStatus.Unauthorized; StatusDetail = e.Message; }
+                else if (e.Status == System.Net.HttpStatusCode.ServiceUnavailable || e.Status == System.Net.HttpStatusCode.NotFound)
+                    NeedsYou.Error = "The Supervisor isn't running on this Hub.";
+                else NeedsYou.Error = e.Message;
+            }).ConfigureAwait(false);
         }
     }
 
@@ -337,7 +363,7 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
             try
             {
                 await foreach (var e in hub.EventsAsync(ct))
-                    await OnHubEventAsync(e.Event, e.Data);
+                    await OnHubEventAsync(e.Event, e.Data, ct);
             }
             catch (OperationCanceledException) { return; }
             catch (Exception) { /* fall through to reconnect */ }
@@ -356,14 +382,14 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
     private int _fleetEventPending;
     private int _supervisorEventPending;
 
-    private Task OnHubEventAsync(string name, string data)
+    private Task OnHubEventAsync(string name, string data, CancellationToken ct)
     {
         var (fleet, supervisor) = ClassifyEvent(name, data);
         if (fleet && Status == ConnectionStatus.Connected && Interlocked.Exchange(ref _fleetEventPending, 1) == 0)
         {
             _ = Task.Run(async () =>
             {
-                try { await RefreshFleetAsync(); }
+                try { await RefreshFleetAsync(ct: ct).ConfigureAwait(false); }
                 finally { Interlocked.Exchange(ref _fleetEventPending, 0); }
             });
         }
@@ -371,7 +397,7 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
         {
             _ = Task.Run(async () =>
             {
-                try { await Supervisor.RefreshAsync(); }
+                try { await Supervisor.RefreshAsync(ct).ConfigureAwait(false); }
                 finally { Interlocked.Exchange(ref _supervisorEventPending, 0); }
             });
         }

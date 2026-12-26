@@ -50,6 +50,39 @@ public sealed class AsyncCommand(Func<object?, Task> execute, Func<object?, bool
     public void RaiseCanExecuteChanged() => CanExecuteChanged?.Invoke(this, EventArgs.Empty);
 }
 
+internal static class UiThread
+{
+    /// Dispatches view-model mutations onto the UI dispatcher or captured
+    /// SynchronizationContext while keeping network I/O on background threads.
+    /// Falls back inline when no dispatcher or context is present (headless tests).
+    public static Task RunAsync(SynchronizationContext? context, Func<Action, bool>? dispatch, Action action)
+    {
+        if (dispatch is not null)
+        {
+            var tcs = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var queued = dispatch(() =>
+            {
+                try { action(); tcs.TrySetResult(); }
+                catch (Exception e) { tcs.TrySetException(e); }
+            });
+            if (!queued) tcs.TrySetResult();
+            return tcs.Task;
+        }
+        if (context is not null && !ReferenceEquals(SynchronizationContext.Current, context))
+        {
+            var tcs = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            context.Post(_ =>
+            {
+                try { action(); tcs.TrySetResult(); }
+                catch (Exception e) { tcs.TrySetException(e); }
+            }, null);
+            return tcs.Task;
+        }
+        action();
+        return Task.CompletedTask;
+    }
+}
+
 internal static class CollectionSync
 {
     /// Replaces a list's contents in place only when they differ, so bound

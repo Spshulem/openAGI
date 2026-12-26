@@ -984,3 +984,62 @@ test("a Live Activity success cannot hide a rejected alert; refresh after a rest
   assert.equal(restarted.store.status(NODE).delivery.result, "ok");
   assert.equal(h.sent.filter(s => s.type === "alert").length, 2);
 });
+
+test("direct activityMode sends activity-update instead of activity-start, skips 7.5h restart, and still ends on idle", async (t) => {
+  const h = harness(t, { threads: [thread("codex:direct", "working")] });
+  h.store.put(NODE, { ...h.store.get(NODE), activityMode: "direct" });
+  await h.push.flush();
+  assert.deepEqual(h.types(), ["activity-update"]);
+  assert.equal(h.sent[0].priority, 10);
+  assert.ok(Number.isFinite(h.sent[0].staleAt));
+  assert.equal(h.store.get(NODE).noLiveActivity, false);
+  assert.ok(h.store.get(NODE).activity?.startedAt);
+
+  // Advancing past restartAfterMs while still active must not end/restart a direct-token activity.
+  await h.advance(PUSH_TIMING.restartAfterMs + MIN);
+  await h.push.flush();
+  assert.deepEqual(h.types(), ["activity-update"]);
+
+  // Becoming idle still ends the activity and clears live state after endAfterIdleMs.
+  h.state.snapshot.threads = [];
+  await h.push.flush();
+  await h.advance(PUSH_TIMING.endAfterIdleMs);
+  assert.equal(h.sent.at(-1).type, "activity-end");
+  assert.equal(h.push.live.has(NODE), false);
+  assert.equal(h.store.get(NODE).activity, null);
+});
+
+test("non-main project conversation notifications resolve the exact session and message digest without falling back to main", async (t) => {
+  const convId = "11111111-2222-4333-8444-555555555555";
+  const sessions = new Map([
+    ["devices:supervisor:main", {
+      metadata: { title: "Supervisor" },
+      messages: [{ id: "main-msg-1", role: "assistant", content: "Main secret reply" }]
+    }],
+    [`devices:supervisor:${convId}`, {
+      metadata: { title: "Project Alpha" },
+      messages: [
+        { id: "alpha-old", role: "assistant", content: "Older alpha reply" },
+        { id: "alpha-target", role: "assistant", content: "Alpha build passed" }
+      ]
+    }]
+  ]);
+  const h = harness(t, { chatStore: { getSession: (id) => sessions.get(id) ?? null } });
+  h.store.put(NODE, { ...h.store.get(NODE), messages: true, questions: false, previews: "full" });
+  h.events.emit("conversation.updated", { thread: "supervisor", conversationId: convId, messageId: "alpha-target" });
+  await h.advance(3000);
+  const alerts = h.sent.filter((s) => s.type === "alert");
+  assert.equal(alerts.length, 1);
+  const alert = h.open(alerts[0]);
+  assert.equal(alert.title, "Project Alpha");
+  assert.equal(alert.body, "Alpha build passed");
+  assert.doesNotMatch(JSON.stringify(alert), /Main secret reply|Older alpha reply/);
+
+  // If the queued message digest no longer exists in that conversation, never leak main or a sibling reply.
+  h.store.queueMessage(`message:supervisor:${convId}:000000000000000000000000`);
+  await h.push.flush();
+  const missingAlert = h.open(h.sent.filter((s) => s.type === "alert").at(-1));
+  assert.equal(missingAlert.title, "OpenAGI");
+  assert.equal(missingAlert.body, "A message is waiting for you.");
+  assert.doesNotMatch(JSON.stringify(missingAlert), /Main secret reply|Older alpha reply|Alpha build passed/);
+});

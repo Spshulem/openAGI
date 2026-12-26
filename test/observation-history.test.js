@@ -84,3 +84,29 @@ test("bounded history pages exhaust more than 5000 rows without repeated pages o
     assert.equal(new Set(refs).size, 5005);
   }
 });
+
+test("query pagination at limit 25 returns all 200 unique frames including the newest frame", async t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "openagi-history-200-"));
+  const store = new ObservationStore({ dir }); await store.ready;
+  t.after(() => { store.db?.close(); fs.rmSync(dir, { recursive: true, force: true }); });
+  // Make the newest frames long/low-BM25 so a BM25-capped first page would drop them.
+  const filler = "unrelated ".repeat(40);
+  const frames = Array.from({ length: 200 }, (_, i) => ({
+    kind: "frame-summary",
+    frameId: `f-${String(i).padStart(3, "0")}`,
+    at: new Date(Date.parse("2026-01-01T00:00:00.000Z") + i * 60_000).toISOString(),
+    app: "fixture",
+    window: "Synthetic pagination",
+    ocrText: i >= 180 ? `needle ${filler}` : "needle needle needle"
+  }));
+  await store.record(frames);
+
+  const refs = [];
+  for (let offset = 0; offset < 200; offset += 25) {
+    const page = await store.search({ kinds: ["frame"], query: "needle", limit: 25, offset });
+    refs.push(...page.map(row => row.ref));
+  }
+  assert.equal(refs.length, 200);
+  assert.equal(new Set(refs).size, 200);
+  assert.equal(refs[0], "f-199");
+});

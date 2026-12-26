@@ -359,7 +359,10 @@ async function handleRegister(request, env) {
 
   const iat = Math.floor(clock() / 1000);
   const pass = await sealPass(env, { ...claims, env: apnsEnv, iat, exp: iat + PASS_TTL_S });
-  return json(200, { pass });
+  const response = { pass };
+  if (claims.ch && claims.s) response.activityMode = "broadcast";
+  else if (claims.a) response.activityMode = "direct";
+  return json(200, response);
 }
 
 function validateSend(body) {

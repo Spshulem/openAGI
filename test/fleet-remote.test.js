@@ -1251,3 +1251,44 @@ test('when primary fleet node is disconnected, request automatically fails over 
   assert.deepEqual(dispatchedNodes, ['fleet-box', 'macbook-peer']);
   assert.match(res.delivery.detail, /macbook-peer/);
 });
+
+test('POST /fleet/api/preferences updates remote.state.preferences, persists, and emits immediately', async t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'fleet-remote-prefs-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const state = {
+    mode: 'observe',
+    enabled: true,
+    lastError: null,
+    preferences: { cadence: 'immediate', mergePolicy: 'manual_confirm' },
+    snapshot: { threads: [] },
+    questions: [],
+    actions: []
+  };
+  const supervisor = {
+    getState: () => structuredClone(state),
+    updatePreferences: async (patch) => {
+      state.preferences = { ...state.preferences, ...patch };
+      return structuredClone(state.preferences);
+    }
+  };
+  const capability = createFleetCapability(supervisor);
+  let emitted = 0;
+  const runtime = {
+    events: { emit: (event) => { if (event === 'fleet') emitted += 1; } },
+    outreach: new OutreachStore({ dir: path.join(dir, 'outreach') }),
+    nodeCapabilities: { dispatch: async (_n, _c, op, payload) => capability.invoke(op, payload) }
+  };
+  const remote = new RemoteFleetSupervisor({ runtime, nodeId: 'selected-mac', dataDir: dir });
+  await remote.refresh();
+  emitted = 0;
+
+  const route = createFleetRoute({ supervisor: remote });
+  const res = await route('POST', '/fleet/api/preferences', new URL('http://localhost/fleet/api/preferences'), async () => ({ cadence: 'quiet_until_ready' }));
+  assert.equal(res.status, 200);
+  assert.equal(res.body.preferences.cadence, 'quiet_until_ready');
+  assert.equal(res.body.state.preferences.cadence, 'quiet_until_ready');
+  assert.equal(remote.state.preferences.cadence, 'quiet_until_ready');
+  assert.ok(emitted >= 1);
+  const persisted = JSON.parse(fs.readFileSync(remote.preferencesFile, 'utf8'));
+  assert.equal(persisted.preferences.cadence, 'quiet_until_ready');
+});
