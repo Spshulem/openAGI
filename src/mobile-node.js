@@ -65,6 +65,8 @@ const EXACT = new Set([
   "GET /tasks",
   "POST /tasks",
   "GET /tasks/clarifications",
+  "GET /tasks/agent-cleanup",
+  "POST /tasks/agent-cleanup",
   "GET /pending-actions",
   "POST /pending-actions/dismiss-all",
   "POST /message",
@@ -222,7 +224,7 @@ const PATTERNS = [
   { method: "POST", re: new RegExp(`^/fleet/api/fixes/${ID}/(stop|revise)$`) },
   // One fleet thread's detail/transcript/settings, and the owner's Push now, Mute, Unmute, failover, settings, and OpenAGI Project/Theme organization.
   { method: "DELETE", re: /^\/fleet\/api\/projects\/[A-Za-z0-9_-]{1,80}$/ },
-  { method: "GET", re: new RegExp(`^/fleet/api/threads/${FLEET_THREAD}(?:/(?:transcript|settings))?$`) },
+  { method: "GET", re: new RegExp(`^/fleet/api/threads/${FLEET_THREAD}(?:/(?:transcript|settings|live))?$`) },
   { method: "POST", re: new RegExp(`^/fleet/api/threads/${FLEET_THREAD}/(?:push|mute|unmute|organize|archive|unarchive|failover|settings)$`) },
   // Canonical coding chat detail, paginated history, diff, queue receipts, approvals, verify-resumable, failover, and reply.
   { method: "GET", re: /^\/coding\/api\/chats\/chat_[0-9a-f-]{36}(?:\/(?:events|diff|queue))?$/i },
@@ -255,7 +257,7 @@ export function isMobileRouteAllowed(method, pathname) {
   if (isNodeReconnectMobileRoute(method, pathname)) return true;
   if (EXACT.has(`${method} ${pathname}`)) return true;
   // "GET /tasks/clarifications" is exact; the ID pattern must not swallow it.
-  if (pathname === "/tasks/clarifications") return false;
+  if (pathname === "/tasks/clarifications" || pathname === "/tasks/agent-cleanup") return false;
   return PATTERNS.some((p) => p.method === method && p.re.test(pathname));
 }
 

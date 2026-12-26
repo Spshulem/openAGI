@@ -160,6 +160,66 @@ export function buildPaseoPermissionResponse(perm, { decision, answer } = {}) {
   };
 }
 
+const TOOL_STEP_ITEM_TYPES = new Set([
+  "tool_call",
+  "tool_use",
+  "tool_step",
+  "command_execution",
+  "file_change",
+  "mcp_tool_call"
+]);
+
+function stripUrlQueryAndAuth(raw) {
+  try {
+    const u = new URL(raw);
+    return `${u.protocol}//${u.host}${u.pathname}`;
+  } catch {
+    return raw;
+  }
+}
+
+export function summarizePaseoToolStep(item) {
+  if (!item || typeof item !== "object") return null;
+  const type = String(item.type ?? "").toLowerCase();
+  if (!TOOL_STEP_ITEM_TYPES.has(type)) return null;
+  const rawName = item.toolName ?? item.name ?? item.tool ?? type;
+  const toolName = String(rawName ?? "tool").trim().slice(0, 64) || "tool";
+  const input = (item.input && typeof item.input === "object") ? item.input : ((item.arguments && typeof item.arguments === "object") ? item.arguments : {});
+  let rawTarget = "";
+  for (const cand of [
+    item.filePath, item.path, item.file,
+    input.filePath, input.file_path, input.path, input.file,
+    item.command, input.command, input.cmd,
+    item.pattern, input.pattern,
+    item.query, input.query,
+    item.url, input.url
+  ]) {
+    if (typeof cand === "string" && cand.trim()) {
+      rawTarget = cand.trim();
+      break;
+    }
+  }
+  if (/^https?:\/\//i.test(rawTarget)) {
+    rawTarget = stripUrlQueryAndAuth(rawTarget);
+  }
+  const firstLine = rawTarget.split(/\r?\n/, 1)[0] ?? "";
+  const cappedTarget = firstLine.length > 140 ? `${firstLine.slice(0, 140)}…` : firstLine;
+  const target = cappedTarget ? redactCodingText(cappedTarget).text : "";
+  const rawStatus = String(item.status ?? item.state ?? "").toLowerCase();
+  const status = rawStatus === "error" || rawStatus === "failed" || item.isError === true || item.error
+    ? "failed"
+    : (rawStatus === "completed" || rawStatus === "done" || rawStatus === "success" || rawStatus === "succeeded" || item.result !== undefined)
+      ? "completed"
+      : "running";
+  const callId = item.callId ?? item.toolCallId ?? item.id ?? null;
+  return {
+    toolName,
+    target,
+    status,
+    callId: callId !== null && callId !== undefined ? String(callId).slice(0, 96) : null
+  };
+}
+
 export class PaseoStreamBridge {
   constructor({
     store,
@@ -260,6 +320,15 @@ export class PaseoStreamBridge {
           timestamp: ts
         };
       }
+      const toolSummary = summarizePaseoToolStep(item);
+      if (toolSummary) {
+        return {
+          agentId: resolvedAgentId,
+          type: "tool_step",
+          ...toolSummary,
+          timestamp: ts
+        };
+      }
       return null;
     }
     if (ev.type === "permission_requested" && ev.request) {
@@ -293,6 +362,15 @@ export class PaseoStreamBridge {
         type: "assistant_message",
         text: ev.text,
         ...(idToken ? { messageId: idToken } : {}),
+        timestamp: ts
+      };
+    }
+    const topTool = summarizePaseoToolStep(ev);
+    if (topTool) {
+      return {
+        agentId: resolvedAgentId,
+        type: "tool_step",
+        ...topTool,
         timestamp: ts
       };
     }
@@ -677,6 +755,8 @@ export class PaseoStreamBridge {
       if (safeDelta) {
         this.onEvent("coding-event", {
           chatId,
+          threadKey: `coding:${chatId}`,
+          externalId,
           type: "delta",
           role: "assistant",
           text: safeDelta,
@@ -685,6 +765,26 @@ export class PaseoStreamBridge {
         });
       }
       return { handled: "delta", chatId };
+    }
+
+    if (frame.type === "tool_step") {
+      const toolName = String(frame.toolName ?? "tool").trim().slice(0, 64) || "tool";
+      const target = frame.target ? redactCodingText(String(frame.target).split(/\r?\n/, 1)[0].slice(0, 140)).text : "";
+      const status = frame.status === "completed" || frame.status === "failed" ? frame.status : "running";
+      const callId = frame.callId ? String(frame.callId).slice(0, 96) : null;
+      this.onEvent("coding-event", {
+        chatId,
+        threadKey: `coding:${chatId}`,
+        externalId,
+        type: "tool_step",
+        toolName,
+        target,
+        status,
+        callId,
+        executedBy: "linked:paseo",
+        ts: frame.timestamp ?? nowIso()
+      });
+      return { handled: "tool_step", chatId, toolName, status };
     }
 
     if (frame.type === "user_message" && typeof frame.text === "string") {
@@ -708,7 +808,7 @@ export class PaseoStreamBridge {
         ts
       }, { dedupe: true });
       if (res.appended) {
-        this.onEvent("coding-event", { chatId, type: "message", event: res.event ?? null });
+        this.onEvent("coding-event", { chatId, threadKey: `coding:${chatId}`, externalId, type: "message", event: res.event ?? null });
       }
       return { handled: res.appended ? "user_message" : "user_message_deduped", chatId };
     }
@@ -738,7 +838,7 @@ export class PaseoStreamBridge {
         sourceEventKey: `paseo:${externalId}:${frame.messageId ?? frame.id ?? Date.now()}`,
         ts: frame.timestamp ?? nowIso()
       }, { dedupe: true });
-      this.onEvent("coding-event", { chatId, type: "message", event: res.event ?? null });
+      this.onEvent("coding-event", { chatId, threadKey: `coding:${chatId}`, externalId, type: "message", event: res.event ?? null });
       return { handled: "message", chatId };
     }
 

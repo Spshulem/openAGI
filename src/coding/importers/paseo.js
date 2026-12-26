@@ -102,6 +102,27 @@ function readJsonSafe(filePath) {
   }
 }
 
+export function sortPaseoTimelineRows(rows) {
+  if (!Array.isArray(rows) || rows.length <= 1) return Array.isArray(rows) ? rows : [];
+  return rows
+    .map((row, index) => {
+      const item = row?.item ?? row;
+      const rawSeq = row?.seqStart ?? item?.seqStart ?? row?.seq ?? item?.seq;
+      const numSeq = (rawSeq !== undefined && rawSeq !== null && rawSeq !== "") ? Number(rawSeq) : NaN;
+      const hasSeq = Number.isFinite(numSeq);
+      const rawTs = row?.timestamp ?? item?.timestamp ?? row?.at ?? item?.at ?? "";
+      const tsMs = Date.parse(String(rawTs));
+      const hasTs = Number.isFinite(tsMs);
+      return { row, index, hasSeq, numSeq, hasTs, tsMs };
+    })
+    .sort((a, b) => {
+      if (a.hasSeq && b.hasSeq && a.numSeq !== b.numSeq) return a.numSeq - b.numSeq;
+      if (a.hasTs && b.hasTs && a.tsMs !== b.tsMs) return a.tsMs - b.tsMs;
+      return a.index - b.index;
+    })
+    .map((entry) => entry.row);
+}
+
 export function paseoTimelineEventIdToken(row, item = row?.item ?? row) {
   const seqStart = row?.seqStart ?? item?.seqStart ?? row?.seq ?? item?.seq;
   const seqEnd = row?.seqEnd ?? item?.seqEnd;
@@ -148,7 +169,7 @@ function parseSwitchedTimelineRows(paseoHome, agentId, { serverId, provider, upd
   if (!data || !Array.isArray(data.rows)) return { events: [], redactedTokens: 0, totalRows: 0 };
 
   const start = Math.max(0, Number(startRowOffset) || 0);
-  const rows = data.rows.slice(start, start + MAX_SWITCHED_TIMELINE_ROWS);
+  const rows = sortPaseoTimelineRows(data.rows.slice(start, start + MAX_SWITCHED_TIMELINE_ROWS));
   const events = [];
   let localRedacted = 0;
   const fallbackCounts = new Map();
@@ -457,11 +478,11 @@ export async function scanPaseoSource({
             }
             return providerResult ?? { events: [], redactedTokens: 0 };
           }
-          const rows = await timelineFetcher({ serverId, agentId: sanitized.id, record: sanitized });
+          const rows = sortPaseoTimelineRows(await timelineFetcher({ serverId, agentId: sanitized.id, record: sanitized }));
           const events = [];
           let localRedacted = 0;
           const fallbackCounts = new Map();
-          for (const row of rows ?? []) {
+          for (const row of rows) {
             const item = row?.item ?? row;
             if (!item || typeof item !== "object") continue;
             const type = item.type;

@@ -13092,31 +13092,41 @@ Command preview: ${card.command ?? "(not supplied)"}`,
     const cutoff = now - Math.max(1, Math.min(90, Number(windowDays) || 14)) * 86_400_000;
     const normStatus = typeof status === "string" ? status.trim().toLowerCase() : "";
     const normProject = typeof project === "string" ? project.trim().toLowerCase() : "";
+    const isTerminal = (item) => item.stage === "done" || item.stage === "closed_without_proof";
+    const isOpen = (item) => !isTerminal(item) && item.stage !== "not_a_request";
     const items = (result?.items ?? []).filter(item => {
-      const created = Date.parse(item.createdAt ?? "");
-      if (Number.isFinite(created) && created < cutoff) return false;
+      if (item.stage === "not_a_request" && normStatus !== "not_a_request") return false;
+      // Time window filters Done / Closed-without-proof rows ONLY.
+      // Open and stalled asks remain visible regardless of age.
+      if (filterByWindow && isTerminal(item)) {
+        const refTs = Date.parse(item.updatedAt ?? item.createdAt ?? "");
+        if (Number.isFinite(refTs) && refTs < cutoff) return false;
+      }
       if (normProject && !String(item.project ?? "").toLowerCase().includes(normProject)) return false;
       if (!normStatus || normStatus === "all") return true;
-      if (normStatus === "open" || normStatus === "active") return item.stage !== "done";
-      if (normStatus === "blocked") return ["blocked", "retrying", "unblocking"].includes(item.status);
+      if (normStatus === "open" || normStatus === "active") return isOpen(item);
+      if (normStatus === "done") return isTerminal(item);
+      if (normStatus === "blocked") return isOpen(item) && ["blocked", "retrying", "unblocking"].includes(item.status);
       return item.stage === normStatus || item.status === normStatus;
     });
     const max = Math.max(1, Math.min(400, Number(limit) || 250));
     const filteredCounts = {
       total: items.length,
-      open: items.filter(item => item.stage !== "done").length,
-      waitingOnYou: items.filter(item => item.stage === "waiting_on_you").length,
-      movingForward: items.filter(item => item.stage === "moving_forward").length,
+      open: items.filter(isOpen).length,
+      waitingOnYou: items.filter(item => isOpen(item) && item.stage === "waiting_on_you").length,
+      movingForward: items.filter(item => isOpen(item) && item.stage === "moving_forward").length,
+      stalled: items.filter(item => isOpen(item) && item.stage === "stalled").length,
       done: items.filter(item => item.stage === "done" && item.status !== "dismissed").length,
+      closedWithoutProof: items.filter(item => item.stage === "closed_without_proof").length,
       dismissed: items.filter(item => item.status === "dismissed").length,
-      blocked: items.filter(item => ["blocked", "retrying", "unblocking"].includes(item.status)).length,
-      retrying: items.filter(item => item.status === "retrying").length,
-      unblocking: items.filter(item => item.status === "unblocking").length,
-      readyToVerify: items.filter(item => item.readyToVerify).length
+      blocked: items.filter(item => isOpen(item) && ["blocked", "retrying", "unblocking"].includes(item.status)).length,
+      retrying: items.filter(item => isOpen(item) && item.status === "retrying").length,
+      unblocking: items.filter(item => isOpen(item) && item.status === "unblocking").length,
+      readyToVerify: items.filter(item => isOpen(item) && item.readyToVerify).length
     };
     const counts = filterByWindow || normStatus || normProject || !result?.counts
       ? filteredCounts
-      : { ...result.counts };
+      : { ...result.counts, ...filteredCounts };
     return {
       ...(result ?? {}),
       at: new Date(now).toISOString(),
