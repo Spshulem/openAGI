@@ -2995,19 +2995,18 @@ struct SupervisorWorkspaceView: View {
     ScrollViewReader { proxy in
       ZStack(alignment: .bottomTrailing) {
         ScrollView {
-          // Use LazyVStack with a dedicated bottom sentinel so large histories
-          // don't eagerly construct every Markdown/media row on each render pass.
-          LazyVStack(alignment: .leading, spacing: WorkspaceTheme.Spacing.x4) {
+          // Keep the bottom anchor on the padded container so scrollTo(.bottom)
+          // lands at the true document bottom (gap == 0) across reflows/resizes.
+          // Individual message rows already use Equatable Markdown + NSCache.
+          VStack(alignment: .leading, spacing: WorkspaceTheme.Spacing.x4) {
             generalStage
-            Color.clear
-              .frame(height: 1)
-              .id("workspace-bottom-anchor")
           }
           .padding(.horizontal, WorkspaceTheme.Spacing.x6)
           .padding(.top, WorkspaceTheme.Spacing.x4)
           .padding(.bottom, WorkspaceTheme.Spacing.x5)
           .frame(maxWidth: 780, alignment: .leading)
           .frame(maxWidth: .infinity)
+          .id("workspace-bottom-anchor")
           .onGeometryChange(for: TranscriptLayout?.self) { geometry in
             guard let visible = geometry.bounds(of: .scrollView) else { return nil }
             return TranscriptLayout(content: geometry.size, viewport: visible.size,
