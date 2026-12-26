@@ -159,8 +159,8 @@ export function routeMainData(req, res, url, { pairing, identity, ownerAuthentic
     return true;
   }
   const passthroughHeaders = forwardIncoming
-    ? ["accept", "if-none-match", "last-event-id", "x-openagi-timezone", "x-openagi-agent-id", "x-openagi-session", "x-openagi-client"]
-    : ["accept", "if-none-match", "last-event-id", "x-openagi-timezone"];
+    ? ["accept", "accept-encoding", "if-none-match", "last-event-id", "x-openagi-timezone", "x-openagi-agent-id", "x-openagi-session", "x-openagi-client"]
+    : ["accept", "accept-encoding", "if-none-match", "last-event-id", "x-openagi-timezone"];
   for (const key of passthroughHeaders) {
     if (typeof req.headers[key] === "string") headers[key] = req.headers[key];
   }
@@ -195,7 +195,10 @@ export function routeMainData(req, res, url, { pairing, identity, ownerAuthentic
       return;
     }
     const responseHeaders = { "x-openagi-data-source": "main" };
-    for (const key of ["content-type", "cache-control", "etag"]) {
+    const copyKeys = response.statusCode === 304
+      ? ["content-type", "cache-control", "etag", "vary"]
+      : ["content-type", "cache-control", "etag", "vary", "content-encoding", "content-length"];
+    for (const key of copyKeys) {
       if (response.headers[key]) responseHeaders[key] = response.headers[key];
     }
     res.writeHead(response.statusCode, responseHeaders);

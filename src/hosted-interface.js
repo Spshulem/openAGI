@@ -4354,12 +4354,16 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
         try {
           if (method === "GET" && pathname === "/mobile/mirror") {
             const snapshot = mirror.buildMirrorSnapshot(runtime, { dataDir });
-            const etag = `W/"mirror-${snapshot?.generatedAt ?? snapshot?.at ?? ""}-${(snapshot?.memories?.length ?? 0)}-${(snapshot?.tasks?.length ?? 0)}"`;
-            if (req.headers["if-none-match"] === etag) {
-              res.writeHead(304, { ETag: etag });
+            const etag = snapshot?.source?.cursor
+              ? `W/"mirror-${snapshot.source.cursor}"`
+              : `W/"mirror-${snapshot?.version ?? 0}-${(snapshot?.memories?.length ?? 0)}-${(snapshot?.tasks?.length ?? 0)}"`;
+            const inm = String(req.headers["if-none-match"] ?? "");
+            if (inm && inm.split(",").map((s) => s.trim()).some((tag) => tag === etag || tag === "*")) {
+              res.writeHead(304, { ETag: etag, Vary: "Accept-Encoding" });
               return res.end();
             }
             res.setHeader("ETag", etag);
+            res.setHeader("Vary", "Accept-Encoding");
             return sendJson(res, 200, snapshot);
           }
           if (method === "POST" && pathname === "/mobile/offline-import") {
