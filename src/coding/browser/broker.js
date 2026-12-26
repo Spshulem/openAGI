@@ -88,6 +88,7 @@ export class BrowserSessionBroker {
     vault = null,
     engine = null,
     steelAdapter = null,
+    defaultEngine = "cdp",
     previewProxy = null,
     onEvent = null,
     now = () => Date.now()
@@ -103,6 +104,7 @@ export class BrowserSessionBroker {
     // no browser binary (including CI).
     this.engine = engine ?? new CdpBrowserEngine();
     this.steelAdapter = steelAdapter;
+    this.defaultEngine = defaultEngine;
     this.previewProxy = previewProxy ?? new PreviewProxy();
     this.onEvent = onEvent;
     this.sessions = new Map(); // sessionId -> internal session record
@@ -204,7 +206,7 @@ export class BrowserSessionBroker {
     profileId = null,
     initialUrl = null,
     previewOrigin = null,
-    engine = "cdp",
+    engine = this.defaultEngine,
     viewport = { width: 1280, height: 800 },
     hostNodeId = "local",
     actor = "owner"

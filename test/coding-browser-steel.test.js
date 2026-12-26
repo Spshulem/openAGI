@@ -1,5 +1,9 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { BrowserSessionBroker } from "../src/coding/browser/broker.js";
 import { rewriteSteelCdpUrl, validateSteelConfig, SteelCdpAdapter } from "../src/coding/browser/steel-adapter.js";
 import { validateUpstreamBrowserUrl } from "../src/coding/browser/relay.js";
 import { extractSignInMeta } from "../src/fleet/cards.js";
@@ -130,4 +134,53 @@ test("routeMainData allows owner-bearer /coding/api/browser/* locally on fleetHo
   }), true);
   assert.equal(resNoBearer.out.status, 403);
   assert.match(resNoBearer.out.body, /worker-only-node/);
+});
+
+test("BrowserSessionBroker uses steelAdapter when defaultEngine is 'steel' and preserves 'cdp' otherwise", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "openagi-steel-default-"));
+  try {
+    let steelCalls = 0;
+    let cdpCalls = 0;
+    const fakeSteel = {
+      async launchSession() {
+        steelCalls += 1;
+        return {
+          engineKind: "steel-cdp",
+          getState: async () => ({ url: "https://example.com", title: "Steel" }),
+          navigate: async () => ({}),
+          snapshot: async () => ({ title: "Steel", url: "https://example.com" }),
+          stopScreencast: async () => {},
+          close: async () => {}
+        };
+      }
+    };
+    const fakeCdp = {
+      async launchSession() {
+        cdpCalls += 1;
+        return {
+          engineKind: "cdp",
+          getState: async () => ({ url: "https://example.com", title: "CDP" }),
+          navigate: async () => ({}),
+          snapshot: async () => ({ title: "CDP", url: "https://example.com" }),
+          stopScreencast: async () => {},
+          close: async () => {}
+        };
+      }
+    };
+
+    const steelBroker = new BrowserSessionBroker({ dataDir: dir, engine: fakeCdp, steelAdapter: fakeSteel, defaultEngine: "steel" });
+    const s1 = await steelBroker.openSession({ initialUrl: "https://example.com" });
+    assert.equal(s1.engineKind, "steel-cdp");
+    assert.equal(steelCalls, 1);
+    assert.equal(cdpCalls, 0);
+    await steelBroker.closeSession(s1.sessionId);
+
+    const cdpBroker = new BrowserSessionBroker({ dataDir: dir, engine: fakeCdp, steelAdapter: fakeSteel });
+    const s2 = await cdpBroker.openSession({ initialUrl: "https://example.com" });
+    assert.equal(s2.engineKind, "cdp");
+    assert.equal(cdpCalls, 1);
+    await cdpBroker.closeSession(s2.sessionId);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
 });

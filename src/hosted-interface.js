@@ -481,6 +481,7 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
         dataDir,
         leaseManager: getCodingLeases(),
         ...(steelAdapter ? { steelAdapter } : {}),
+        defaultEngine: env.OPENAGI_BROWSER_DEFAULT_ENGINE || (steelAdapter ? "steel" : "cdp"),
         ...(options.codingBrowserOptions ?? {}),
         onEvent: (ev, payload) => events.emit(ev, payload)
       });
