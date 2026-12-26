@@ -141,7 +141,7 @@ async function callPrivateKeepAlive({ pool, input, questions, model, timeoutMs, 
   const fail = error => ({ ok: false, error });
   if (!isUnmeteredProxyBaseUrl(pool.baseUrl) || !pool.apiKey) return fail("Private model route is unavailable");
   const env = { OPENAI_BASE_URL: pool.baseUrl, CODEX_LB_API_KEY: pool.apiKey };
-  const catalog = await fetchAvailableModels("openai", { env, fetchImpl, timeoutMs: Math.min(2000, timeoutMs) });
+  const catalog = await fetchAvailableModels("openai", { env, fetchImpl, timeoutMs: Math.min(8000, timeoutMs) });
   if (!catalog.ok) return fail("Check the load balancer model list and credentials");
   const selected = model && catalog.ids.includes(model) && !isDenied(model)
     ? model : latestCatalogModel("openai", catalog.ids, { isDenied });
