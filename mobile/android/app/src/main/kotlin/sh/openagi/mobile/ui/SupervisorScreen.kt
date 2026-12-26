@@ -145,7 +145,7 @@ fun SupervisorScreen(
     requestedThreadKey: String? = null,
     onThreadRequestConsumed: () -> Unit = {},
 ) {
-    val client = remember { DaemonClient(credentials.server, credentials.nodeId, credentials.token) }
+    val client = remember(credentials) { DaemonClient(credentials.server, credentials.nodeId, credentials.token) }
     val scope = rememberCoroutineScope()
     val order = remember { ResponseOrder() }
 

@@ -156,6 +156,9 @@ public class HubClientTests
         var hub = new HubClient(Owner, new FakeHub());
         await Assert.ThrowsAsync<HubException>(() => hub.GetThreadAsync("../../admin"));
         await Assert.ThrowsAsync<HubException>(() => hub.SendToAgentAsync("paseo:x/../y", "hi"));
+        Assert.True(HubClient.IsValidThreadKey("coding:abc-123"));
+        Assert.True(HubClient.IsValidThreadKey("workbench:proj:1"));
+        Assert.False(HubClient.IsValidThreadKey("unknown:abc"));
     }
 
     [Fact]

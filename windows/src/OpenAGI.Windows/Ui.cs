@@ -28,20 +28,26 @@ public static class Ui
         _ => "Not connected",
     };
 
-    public static Brush StatusBrush(ConnectionStatus s) => new SolidColorBrush(s switch
+    private static readonly SolidColorBrush ConnectedBrush = new(Color.FromArgb(255, 46, 160, 67));
+    private static readonly SolidColorBrush AmberBrush = new(Color.FromArgb(255, 245, 165, 36));
+    private static readonly SolidColorBrush RedBrush = new(Color.FromArgb(255, 218, 54, 51));
+    private static readonly SolidColorBrush PurpleBrush = new(Color.FromArgb(255, 130, 80, 223));
+    private static readonly SolidColorBrush GrayBrush = new(Color.FromArgb(255, 128, 128, 128));
+
+    public static Brush StatusBrush(ConnectionStatus s) => s switch
     {
-        ConnectionStatus.Connected => Color.FromArgb(255, 46, 160, 67),
-        ConnectionStatus.Connecting => Color.FromArgb(255, 245, 165, 36),
-        _ => Color.FromArgb(255, 218, 54, 51),
-    });
+        ConnectionStatus.Connected => ConnectedBrush,
+        ConnectionStatus.Connecting => AmberBrush,
+        _ => RedBrush,
+    };
 
     /// Bucket dot colour matching the Mac sidebar.
-    public static Brush BucketBrush(string id) => new SolidColorBrush(id switch
+    public static Brush BucketBrush(string id) => id switch
     {
-        "needsInput" => Color.FromArgb(255, 245, 165, 36),
-        "failed" => Color.FromArgb(255, 218, 54, 51),
-        "readyToReview" => Color.FromArgb(255, 130, 80, 223),
-        "working" => Color.FromArgb(255, 46, 160, 67),
-        _ => Color.FromArgb(255, 128, 128, 128),
-    });
+        "needsInput" => AmberBrush,
+        "failed" => RedBrush,
+        "readyToReview" => PurpleBrush,
+        "working" => ConnectedBrush,
+        _ => GrayBrush,
+    };
 }

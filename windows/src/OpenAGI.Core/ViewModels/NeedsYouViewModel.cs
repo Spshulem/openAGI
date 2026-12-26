@@ -56,9 +56,24 @@ public sealed class NeedsYouViewModel(Func<IHubClient?> client) : ObservableObje
 
     public void Apply(FleetState state)
     {
-        Items.SyncTo(Build(state));
+        var next = Build(state);
+        if (Items.Count == next.Count && Items.Zip(next).All(pair => DecisionKeyEquals(pair.First, pair.Second)))
+            return;
+        Items.SyncTo(next, keySelector: d => d.Id, contentEquals: DecisionKeyEquals);
         OnPropertyChanged(nameof(Count));
     }
+
+    private static bool DecisionKeyEquals(DecisionItem a, DecisionItem b) =>
+        a.Id == b.Id
+        && a.Headline == b.Headline
+        && a.Detail == b.Detail
+        && a.KindLabel == b.KindLabel
+        && a.Project == b.Project
+        && a.ThreadKey == b.ThreadKey
+        && a.Risky == b.Risky
+        && a.CanReply == b.CanReply
+        && a.Choices.SequenceEqual(b.Choices)
+        && a.SuggestedReplies.SequenceEqual(b.SuggestedReplies);
 
     /// Returns true when the Hub accepted the choice.
     public async Task<bool> ChooseAsync(DecisionItem item, DecisionChoice choice)

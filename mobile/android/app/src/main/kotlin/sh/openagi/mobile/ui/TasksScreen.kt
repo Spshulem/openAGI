@@ -71,7 +71,7 @@ import java.time.ZoneOffset
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun TasksScreen(context: Context, credentials: Credentials, resumeSignal: Int = 0) {
-    val client = remember { DaemonClient(credentials.server, credentials.nodeId, credentials.token) }
+    val client = remember(credentials) { DaemonClient(credentials.server, credentials.nodeId, credentials.token) }
     val scope = rememberCoroutineScope()
     val reducedMotion = rememberReducedMotion()
 

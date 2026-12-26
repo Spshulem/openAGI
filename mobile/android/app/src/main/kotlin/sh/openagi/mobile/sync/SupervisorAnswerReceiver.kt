@@ -29,12 +29,16 @@ class SupervisorAnswerReceiver : BroadcastReceiver() {
                 SupervisorNotifier.showSending(context, questionId, text)
                 SupervisorAnswerWorker.enqueue(context, questionId, text, reply = true)
             }
+            ACTION_DISMISS -> {
+                SupervisorNotifier.cancelQuestion(context, questionId)
+            }
         }
     }
 
     companion object {
         const val ACTION_ANSWER = "sh.openagi.mobile.action.ANSWER_QUESTION"
         const val ACTION_REPLY = "sh.openagi.mobile.action.REPLY_QUESTION"
+        const val ACTION_DISMISS = "sh.openagi.mobile.action.DISMISS_QUESTION"
         const val EXTRA_ANSWER = "sh.openagi.mobile.extra.ANSWER"
     }
 }

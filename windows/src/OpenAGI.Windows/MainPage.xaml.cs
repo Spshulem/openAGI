@@ -41,11 +41,19 @@ public sealed partial class MainPage : Page
 
         vm.PropertyChanged += (_, e) => Sync(e.PropertyName);
         vm.Supervisor.PropertyChanged += (_, _) => SyncSupervisor();
-        vm.Supervisor.Messages.CollectionChanged += (_, _) => ScrollToEnd(GeneralList);
+        vm.Supervisor.Messages.CollectionChanged += (_, e) =>
+        {
+            if (e.Action == System.Collections.Specialized.NotifyCollectionChangedAction.Add)
+                ScrollToEndIfPinned(GeneralList);
+        };
         vm.NeedsYou.PropertyChanged += (_, _) => SyncNeedsYou();
         vm.NeedsYou.Items.CollectionChanged += (_, _) => SyncNeedsYou();
         vm.AgentChat.PropertyChanged += (_, _) => SyncAgent();
-        vm.AgentChat.Messages.CollectionChanged += (_, _) => ScrollToEnd(AgentList);
+        vm.AgentChat.Messages.CollectionChanged += (_, e) =>
+        {
+            if (e.Action == System.Collections.Specialized.NotifyCollectionChangedAction.Add)
+                ScrollToEndIfPinned(AgentList);
+        };
         vm.AgentChat.ModelOptions.CollectionChanged += (_, _) => SyncAgent();
         vm.Models.PropertyChanged += (_, _) => SyncModels();
         vm.NeedsYou.Confirm = ConfirmAsync;
@@ -106,7 +114,7 @@ public sealed partial class MainPage : Page
             GeneralComposer.SelectionStart = s.Draft.Length;
             _syncing = false;
         }
-        if (s.StreamingText.Length > 0) ScrollToEnd(GeneralList);
+        if (s.StreamingText.Length > 0) ScrollToEndIfPinned(GeneralList);
     }
 
     private void SyncNeedsYou()
@@ -151,6 +159,28 @@ public sealed partial class MainPage : Page
     private static void ScrollToEnd(ListView list)
     {
         if (list.Items.Count > 0) list.ScrollIntoView(list.Items[^1]);
+    }
+
+    private static void ScrollToEndIfPinned(ListView list)
+    {
+        if (list.Items.Count == 0) return;
+        var scrollViewer = FindDescendant<ScrollViewer>(list);
+        if (scrollViewer is not null && scrollViewer.ScrollableHeight - scrollViewer.VerticalOffset > 96)
+            return;
+        list.ScrollIntoView(list.Items[^1]);
+    }
+
+    private static T? FindDescendant<T>(DependencyObject root) where T : DependencyObject
+    {
+        var count = VisualTreeHelper.GetChildrenCount(root);
+        for (var i = 0; i < count; i++)
+        {
+            var child = VisualTreeHelper.GetChild(root, i);
+            if (child is T match) return match;
+            var nested = FindDescendant<T>(child);
+            if (nested is not null) return nested;
+        }
+        return null;
     }
 
     // ---------- navigation ----------

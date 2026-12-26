@@ -147,16 +147,10 @@ class SupervisorAlertService : Service() {
             }
         }
         launch { coalescer.run() }
-        // Refresh the local age label without making another network request.
-        launch {
-            while (true) {
-                delay(60_000L)
-                updateNotification()
-            }
-        }
         // One check on start, then a slow poll: a stream that looks attached
         // but has silently stopped delivering must not hide a question for
-        // longer than this.
+        // longer than this. Elapsed time ticks via the OS chronometer with no
+        // wake-up loop.
         launch {
             while (true) {
                 coalescer.request()
@@ -228,7 +222,16 @@ class SupervisorAlertService : Service() {
                 .setSmallIcon(android.R.drawable.ic_dialog_info).setContentTitle("Agent sessions")
                 .setContentText("Unlock to review your agents.").build())
             .setOnlyAlertOnce(true)
-            .setShowWhen(false)
+            .apply {
+                val anchor = summary?.observedAt?.toEpochMilli()
+                if (anchor != null && !offline && !summary.stale(now)) {
+                    setShowWhen(true)
+                    setUsesChronometer(true)
+                    setWhen(anchor)
+                } else {
+                    setShowWhen(false)
+                }
+            }
         // The system/OEM may decline promotion. The same native card remains
         // useful as an ordinary ongoing notification, including on foldables.
         if (Build.VERSION.SDK_INT >= 36 && AlertPrefs.pinSessions(this) &&

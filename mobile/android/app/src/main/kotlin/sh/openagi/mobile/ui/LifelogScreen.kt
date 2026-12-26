@@ -45,7 +45,7 @@ import java.time.ZoneId
 @Composable
 fun LifelogScreen(credentials: Credentials, onBack: () -> Unit) {
     BackHandler(onBack = onBack)
-    val client = remember { DaemonClient(credentials.server, credentials.nodeId, credentials.token) }
+    val client = remember(credentials) { DaemonClient(credentials.server, credentials.nodeId, credentials.token) }
     val zone = remember { ZoneId.systemDefault() }
     var query by rememberSaveable { mutableStateOf("") }
     var dayText by rememberSaveable { mutableStateOf<String?>(null) }

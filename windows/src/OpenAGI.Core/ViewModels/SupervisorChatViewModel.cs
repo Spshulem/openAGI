@@ -153,27 +153,47 @@ public sealed class SupervisorChatViewModel : ObservableObject
         try
         {
             var finished = false;
+            var streamBuffer = new System.Text.StringBuilder();
+            var lastFlushMs = Environment.TickCount64 - 100;
+            void FlushStreamBuffer(bool force = false)
+            {
+                var now = Environment.TickCount64;
+                if (!force && now - lastFlushMs < 50) return;
+                lastFlushMs = now;
+                var next = streamBuffer.ToString();
+                if (next != _streamingText) StreamingText = next;
+            }
             await foreach (var update in client.SendSupervisorMessageAsync(text, requestId, card, cts.Token))
             {
                 if (!ReferenceEquals(client, _client())) return;
                 switch (update)
                 {
                     case SupervisorStreamUpdate.Status s:
+                        FlushStreamBuffer(force: true);
                         TurnStatus = new SupervisorTurnProgress(requestId, s.Stage, s.Tool, null).Describe();
                         break;
                     case SupervisorStreamUpdate.Delta d:
-                        StreamingText = d.Reset ? d.Text : StreamingText + d.Text;
+                        if (d.Reset) { streamBuffer.Clear(); }
+                        streamBuffer.Append(d.Text);
+                        FlushStreamBuffer(force: false);
                         break;
                     case SupervisorStreamUpdate.Final f:
                         finished = true;
-                        if (!string.IsNullOrWhiteSpace(f.Text)) StreamingText = f.Text;
+                        if (!string.IsNullOrWhiteSpace(f.Text))
+                        {
+                            streamBuffer.Clear();
+                            streamBuffer.Append(f.Text);
+                        }
+                        FlushStreamBuffer(force: true);
                         break;
                     case SupervisorStreamUpdate.Failure f:
                         finished = true;
+                        FlushStreamBuffer(force: true);
                         if (f.Code is not ("stopped" or "removed")) Error = f.Error;
                         break;
                 }
             }
+            FlushStreamBuffer(force: true);
             if (!finished && ReferenceEquals(client, _client()))
             {
                 Error = "The live reply disconnected. Send the same draft to reconnect.";

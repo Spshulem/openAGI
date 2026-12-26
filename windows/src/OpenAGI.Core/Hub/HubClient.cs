@@ -46,7 +46,7 @@ public sealed class HubClient : IHubClient, IDisposable
     public const string ClientName = "openagi-windows";
     private static readonly JsonSerializerOptions JsonOpts = new(JsonSerializerDefaults.Web);
     private static readonly System.Text.RegularExpressions.Regex ThreadKeyPattern =
-        new(@"^(codex|claude|conductor|antigravity|paseo):[A-Za-z0-9_.-]{1,120}$", System.Text.RegularExpressions.RegexOptions.Compiled);
+        new(@"^(codex|claude|conductor|antigravity|paseo|coding|workbench):[A-Za-z0-9_.:-]{1,160}$", System.Text.RegularExpressions.RegexOptions.Compiled);
     private static readonly System.Text.RegularExpressions.Regex CardIdPattern =
         new(@"^[A-Za-z0-9:_.-]{1,160}$", System.Text.RegularExpressions.RegexOptions.Compiled);
 

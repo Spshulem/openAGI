@@ -4,13 +4,13 @@ import android.content.Context
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.text.KeyboardOptions
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
@@ -61,7 +61,7 @@ fun InboxScreen(
     resumeSignal: Int = 0,
     onBadgeCountChanged: (Int) -> Unit = {},
 ) {
-    val client = remember { DaemonClient(credentials.server, credentials.nodeId, credentials.token) }
+    val client = remember(credentials) { DaemonClient(credentials.server, credentials.nodeId, credentials.token) }
     val scope = rememberCoroutineScope()
 
     var load by remember { mutableStateOf<InboxLoadResult?>(null) }
@@ -101,35 +101,40 @@ fun InboxScreen(
         if (current == null) {
             EmptyState("Loading…")
         } else {
-            Column(
-                modifier = Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(horizontal = 20.dp),
+            LazyColumn(
+                modifier = Modifier.fillMaxSize(),
+                contentPadding = PaddingValues(horizontal = 20.dp, vertical = 4.dp),
                 verticalArrangement = Arrangement.spacedBy(24.dp),
             ) {
-                InboxSection(
-                    title = "Approvals",
-                    state = current.actions,
-                    emptyLabel = "No approvals waiting.",
-                    rowFor = { action ->
-                        InboxRowData(
-                            title = action.summary.ifBlank { action.toolName },
-                            subtitle = (action.raisedAt ?: action.createdAt)?.let { "Raised " + RelativeTime.short(minutesAgo(it)) + " ago" },
-                            onClick = { approvalError = null; approvalResolved = false; openAction = action },
-                        )
-                    },
-                )
+                item(key = "approvals") {
+                    InboxSection(
+                        title = "Approvals",
+                        state = current.actions,
+                        emptyLabel = "No approvals waiting.",
+                        rowFor = { action ->
+                            InboxRowData(
+                                title = action.summary.ifBlank { action.toolName },
+                                subtitle = (action.raisedAt ?: action.createdAt)?.let { "Raised " + RelativeTime.short(minutesAgo(it)) + " ago" },
+                                onClick = { approvalError = null; approvalResolved = false; openAction = action },
+                            )
+                        },
+                    )
+                }
 
-                InboxSection(
-                    title = "Clarifications",
-                    state = current.clarifications,
-                    emptyLabel = "No questions waiting.",
-                    rowFor = { clarification ->
-                        InboxRowData(
-                            title = clarification.question,
-                            subtitle = clarification.createdAt?.let { "Asked " + RelativeTime.short(minutesAgo(it)) + " ago" },
-                            onClick = { openClarification = clarification },
-                        )
-                    },
-                )
+                item(key = "clarifications") {
+                    InboxSection(
+                        title = "Clarifications",
+                        state = current.clarifications,
+                        emptyLabel = "No questions waiting.",
+                        rowFor = { clarification ->
+                            InboxRowData(
+                                title = clarification.question,
+                                subtitle = clarification.createdAt?.let { "Asked " + RelativeTime.short(minutesAgo(it)) + " ago" },
+                                onClick = { openClarification = clarification },
+                            )
+                        },
+                    )
+                }
             }
         }
     }
