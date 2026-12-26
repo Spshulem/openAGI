@@ -1310,7 +1310,6 @@ function buildRecommendation(question, row, prRef, prefs, prMeta = null, thread 
       const isHoldAlt = altLabel && /\b(?:hold|wait|later|defer|pause|skip|no|decline|keep|stop|cancel)\b/i.test(altLabel);
       return `Recommend: "${primaryLabel}" to resolve ${concreteBlockerSnippet}${altLabel ? (isHoldAlt ? `, or choose "${altLabel}" to hold` : `, or choose "${altLabel}" instead`) : ""}.`;
     }
-    return null;
   }
   if (concreteBlockerSnippet) {
     return `Recommend: Unblock ${concreteBlockerSnippet} so the session can continue.`;

@@ -54,7 +54,7 @@ export function iconsToWords(text) {
     .replace(/(^|[\s|(:])⚠\uFE0F?(?=\s*(?:$|[|,;.)]))/gmu, "$1warning")
     .replace(/[✅✔☑❌✖✗⚠]\uFE0F?\s*/gu, "");
 }
-const GENERIC_REC_RE = /\bif the caveats above look right\b|\bpick another option\b|\breply below\b|\bopen details\b|^\s*(?:recommend:\s*)?session finished\b|\bto\s+move\s+forward\s+now,\s+or\b|\bto\s+take\s+the\s+alternative\s+path\b|\bto\s+unblock\s+and\s+continue\s+this\s+task\b/i;
+const GENERIC_REC_RE = /\bif the caveats above look right\b|\bpick another option\b|\breply below\b|\bopen details\b|^\s*(?:recommend:\s*)?session finished\b|^\s*(?:recommend:\s*)?review the latest context on\b|\bto\s+move\s+forward\s+now,\s+or\b|\bto\s+take\s+the\s+alternative\s+path\b|\bto\s+unblock\s+and\s+continue\s+this\s+task\b/i;
 const WAITS_FOR_REVIEW_RE = /\b(?:wait|after\s+(?:review|approval)|once\s+(?:reviewed|approved)|when\s+(?:reviewed|approved)|teammate|reviewer|stop\s+at)\b/i;
 const STOP_WORDS = new Set(["the", "and", "for", "with", "both", "then", "now", "this", "that", "them", "its", "all", "a", "an", "to", "of", "on", "or", "it"]);
 

@@ -660,7 +660,7 @@ function cardIntent(ctx, card) {
   const oldest = items[0];
   const item = card.app === "codex" ? items.at(-1) : items[0];
   const namedHeader = item.header && !/^question\s+\d+$/i.test(String(item.header).trim()) ? item.header : null;
-  const head = clampText(namedHeader || item.question, 90);
+  const head = clampText(namedHeader || item.question, 50);
   const choices = item.options.map((label, i) => `${i + 1}. ${label}`).join("\n");
   const extra = item.multiSelect ? " Pick any." : "";
   const others = items.filter((other) => other !== item).slice(0, 3).map((other, idx) => {

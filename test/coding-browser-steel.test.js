@@ -3,6 +3,7 @@ import test from "node:test";
 import { rewriteSteelCdpUrl, validateSteelConfig, SteelCdpAdapter } from "../src/coding/browser/steel-adapter.js";
 import { validateUpstreamBrowserUrl } from "../src/coding/browser/relay.js";
 import { extractSignInMeta } from "../src/fleet/cards.js";
+import { routeMainData } from "../src/main-data-router.js";
 
 test("rewriteSteelCdpUrl maps container loopback port to mapped host port while preserving path/query", () => {
   assert.equal(
@@ -90,4 +91,43 @@ test("extractSignInMeta flags CAPTCHA/Cloudflare/passkey/Slack/OpenAI/Anthropic/
   assert.ok(goodreads);
   assert.equal(goodreads.requiresBrowserTakeover, true);
   assert.equal(goodreads.url, "https://www.goodreads.com/ap/signin");
+});
+
+test("routeMainData allows owner-bearer /coding/api/browser/* locally on fleetHost worker-only nodes and denies otherwise", () => {
+  const pairing = { remote: "http://100.73.29.88:43210", workerOnly: true };
+  const makeRes = () => {
+    const out = { status: null, body: "" };
+    return {
+      out,
+      destroyed: false,
+      writableEnded: false,
+      headersSent: false,
+      writeHead(code) { out.status = code; this.headersSent = true; },
+      end(chunk) { out.body = String(chunk ?? ""); this.writableEnded = true; },
+      destroy() { this.destroyed = true; }
+    };
+  };
+  const req = { method: "POST", headers: {} };
+  const url = new URL("http://100.117.20.46:43210/coding/api/browser/sessions");
+
+  // fleetHost + ownerBearerAuthenticated -> handled locally (returns false)
+  assert.equal(routeMainData(req, makeRes(), url, {
+    pairing, fleetHost: true, ownerBearerAuthenticated: true, ownerAuthenticated: true
+  }), false);
+
+  // fleetHost = false -> refused with 403 worker-only-node
+  const resNoFleet = makeRes();
+  assert.equal(routeMainData(req, resNoFleet, url, {
+    pairing, fleetHost: false, ownerBearerAuthenticated: true, ownerAuthenticated: true
+  }), true);
+  assert.equal(resNoFleet.out.status, 403);
+  assert.match(resNoFleet.out.body, /worker-only-node/);
+
+  // ownerBearerAuthenticated = false -> refused with 403 worker-only-node
+  const resNoBearer = makeRes();
+  assert.equal(routeMainData(req, resNoBearer, url, {
+    pairing, fleetHost: true, ownerBearerAuthenticated: false, ownerAuthenticated: true
+  }), true);
+  assert.equal(resNoBearer.out.status, 403);
+  assert.match(resNoBearer.out.body, /worker-only-node/);
 });
