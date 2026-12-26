@@ -136,4 +136,19 @@ final class NeedsYouInputDetectorTests: XCTestCase {
             "Provide your custom answer"
         )
     }
+
+    func testFirstPersonInputPromisesRequireCustomInputWithHelpfulPlaceholders() {
+        XCTAssertTrue(NeedsYouInputDetector.requiresCustomInput(label: "I'll provide a local file path"))
+        XCTAssertTrue(NeedsYouInputDetector.requiresCustomInput(label: "I’ll provide a local file path"))
+        XCTAssertTrue(NeedsYouInputDetector.requiresCustomInput(label: "I’ll provide a private URL"))
+        XCTAssertTrue(NeedsYouInputDetector.requiresCustomInput(label: "I will share the link"))
+        XCTAssertEqual(
+            NeedsYouInputDetector.suggestedPlaceholder(for: "I’ll provide a local file path"),
+            "Type local file path (e.g. ~/Movies/clip.mp4)…"
+        )
+        XCTAssertEqual(
+            NeedsYouInputDetector.suggestedPlaceholder(for: "I’ll provide a private URL"),
+            "Type URL (e.g. https://example.com)…"
+        )
+    }
 }

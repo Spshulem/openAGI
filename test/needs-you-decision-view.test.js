@@ -412,3 +412,38 @@ test("decision view surfaces Tailscale video/audio URLs in evidence & media and 
   assert.ok(view.media?.some((m) => m.kind === "video" && m.url.endsWith("/reel.mp4")), JSON.stringify(view.media));
   assert.ok(view.media?.some((m) => m.kind === "audio" && m.url.endsWith("/boss-theme.m4a")), JSON.stringify(view.media));
 });
+
+test("buildDecisionView rejects tautological recommendations, strips handoff preambles, salvages agent status, and flags first-person input promises", () => {
+  const view = buildDecisionView({
+    ctx: {
+      goal: "You are taking over the 2026 Year in Review — BuildBetter Rewind Announcement Video production from paused Claude agent (which hit a Claude rate-limit cooldown right after Spencer approved its plan). ### Start here (do NOT redo finished research) Read launch/year-in-review-2026/PLAN.md",
+      decision: "BoB meeting clip path or URL"
+    },
+    options: ["I’ll provide a local file path", "I’ll provide a private URL"],
+    recommendation: 'Recommend: "I’ll provide a local file path" to move forward now, or "I’ll provide a private URL" to take the alternative path.',
+    agentTexts: [
+      "The native fix has passed 21 simulator tests. The saved lookup didn't identify an authenticated delivery record. BoB meeting clip path or URL?"
+    ]
+  });
+
+  // Handoff preamble stripped from goal
+  assert.equal(view.goal.unknown, false);
+  assert.equal(view.goal.text.includes("You are taking over"), false, view.goal.text);
+  assert.equal(view.goal.text.includes("Start here"), false, view.goal.text);
+  assert.equal(view.goal.text.includes("PLAN.md"), false, view.goal.text);
+  assert.ok(view.goal.text.includes("2026 Year in Review"), view.goal.text);
+
+  // Tautological recommendation filtered out
+  assert.equal(view.recommendation.unknown, true, JSON.stringify(view.recommendation));
+  assert.equal(view.recommendation.why, null);
+
+  // Salvaged status sentences populated instead of empty unknown status
+  assert.equal(view.status.unknown, false, JSON.stringify(view.status));
+  assert.ok(view.status.done.some((s) => s.includes("21 simulator tests")), JSON.stringify(view.status));
+
+  // First-person input promises open the composer with a helpful placeholder
+  assert.equal(view.decision.options[0].requiresInput, true);
+  assert.match(view.decision.options[0].inputPlaceholder, /clip\.mp4|path/i);
+  assert.equal(view.decision.options[1].requiresInput, true);
+  assert.match(view.decision.options[1].inputPlaceholder, /https/i);
+});

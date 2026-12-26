@@ -1893,6 +1893,39 @@ public struct SupervisorCardGroupedThread: Codable, Sendable, Equatable {
     }
 }
 
+public struct SupervisorCardSignIn: Codable, Sendable, Equatable {
+    public var url: String?
+    public var ssoCode: String?
+    public var email: String?
+    public var host: String?
+    public var label: String?
+    public var requiresBrowserTakeover: Bool
+
+    public init(url: String? = nil, ssoCode: String? = nil, email: String? = nil,
+                host: String? = nil, label: String? = nil, requiresBrowserTakeover: Bool = false) {
+        self.url = url
+        self.ssoCode = ssoCode
+        self.email = email
+        self.host = host
+        self.label = label
+        self.requiresBrowserTakeover = requiresBrowserTakeover
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case url, ssoCode, email, host, label, requiresBrowserTakeover
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        url = c.lenient(String.self, .url)
+        ssoCode = c.lenient(String.self, .ssoCode)
+        email = c.lenient(String.self, .email)
+        host = c.lenient(String.self, .host)
+        label = c.lenient(String.self, .label)
+        requiresBrowserTakeover = c.lenient(Bool.self, .requiresBrowserTakeover) ?? false
+    }
+}
+
 public struct SupervisorCard: Codable, Sendable, Equatable, Identifiable {
     public var id: String
     // The hub's name for the decision this card asks (it changes with a new
@@ -1962,6 +1995,54 @@ public struct SupervisorCard: Codable, Sendable, Equatable, Identifiable {
     /// Two or more independent questions in this ask; empty otherwise.
     public var questionItems: [SupervisorQuestionItem]
     public var questionItemsSummary: SupervisorQuestionItemsSummary?
+    public var signIn: SupervisorCardSignIn? = nil
+    public var browserTakeover: SupervisorCardSignIn? = nil
+
+    /// True when this card asks the owner to sign in, solve a CAPTCHA, clear
+    /// Cloudflare, approve a passkey, or otherwise interact with a browser tab.
+    public var needsBrowserTakeover: Bool {
+        if browserTakeover?.requiresBrowserTakeover == true || signIn?.requiresBrowserTakeover == true {
+            return true
+        }
+        let hay = [
+            headline,
+            decisionHeadline,
+            summary,
+            decisionView?.decision.question,
+            originalMessage
+        ]
+            .compactMap { $0 }
+            .joined(separator: "\n")
+            .lowercased()
+        let wallTokens = ["recaptcha", "captcha", "cloudflare", "passkey", "human verification", "paseo browser", "browser tab", "signed-in session", "sign in to ", "log in to ", "verify dashboard"]
+        return wallTokens.contains { hay.contains($0) }
+    }
+
+    /// Best starting URL to open in `CodingBrowserTakeoverSheet` for this card.
+    public var suggestedBrowserTakeoverURL: String? {
+        for candidate in [browserTakeover?.url, signIn?.url] {
+            if let u = candidate?.trimmingCharacters(in: .whitespacesAndNewlines),
+               u.hasPrefix("http://") || u.hasPrefix("https://") {
+                return u
+            }
+        }
+        if let ev = decisionView?.evidence.first(where: { $0.url.hasPrefix("https://") || $0.url.hasPrefix("http://") }) {
+            return ev.url
+        }
+        let hay = [headline, decisionHeadline, summary, decisionView?.decision.question]
+            .compactMap { $0 }
+            .joined(separator: " ")
+            .lowercased()
+        if hay.contains("slack") { return "https://api.slack.com/apps" }
+        if hay.contains("openai") { return "https://platform.openai.com" }
+        if hay.contains("anthropic") { return "https://console.anthropic.com" }
+        if hay.contains("goodreads") { return "https://www.goodreads.com/ap/signin" }
+        if hay.contains("youtube studio") { return "https://studio.youtube.com" }
+        if hay.contains("app store connect") { return "https://appstoreconnect.apple.com" }
+        if hay.contains("play console") || hay.contains("google play") { return "https://play.google.com/console" }
+        if hay.contains("zoom") && (hay.contains("marketplace") || hay.contains("declaration")) { return "https://marketplace.zoom.us" }
+        return nil
+    }
 
     /// Whether this card is answered question by question. Completions and
     /// FYIs never are, whatever they carry.
@@ -2068,7 +2149,7 @@ public struct SupervisorCard: Codable, Sendable, Equatable, Identifiable {
         case blockingCount, blockingSummary, actorLabel, subchannel, labels, decisionView
         case askType, questionItems, questionItemsSummary
         case groupedQuestionIds, groupedThreadKeys, groupedThreads, groupedCount
-        case revision
+        case revision, signIn, browserTakeover
     }
 
     public init(from decoder: Decoder) throws {
@@ -2133,6 +2214,8 @@ public struct SupervisorCard: Codable, Sendable, Equatable, Identifiable {
             .filter { !$0.itemId.isEmpty && !$0.question.isEmpty }
             .sorted { $0.index < $1.index }
         questionItemsSummary = c.lenient(SupervisorQuestionItemsSummary.self, .questionItemsSummary)
+        signIn = c.lenient(SupervisorCardSignIn.self, .signIn)
+        browserTakeover = c.lenient(SupervisorCardSignIn.self, .browserTakeover)
         groupedQuestionIds = c.lenientList(String.self, .groupedQuestionIds)
         groupedThreadKeys = c.lenientList(String.self, .groupedThreadKeys)
         groupedThreads = c.lenientList(SupervisorCardGroupedThread.self, .groupedThreads)

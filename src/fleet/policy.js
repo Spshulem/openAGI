@@ -660,14 +660,14 @@ function cardIntent(ctx, card) {
   const oldest = items[0];
   const item = card.app === "codex" ? items.at(-1) : items[0];
   const namedHeader = item.header && !/^question\s+\d+$/i.test(String(item.header).trim()) ? item.header : null;
-  const head = clampText(namedHeader || item.question, 50);
+  const head = clampText(namedHeader || item.question, 90);
   const choices = item.options.map((label, i) => `${i + 1}. ${label}`).join("\n");
   const extra = item.multiSelect ? " Pick any." : "";
   const others = items.filter((other) => other !== item).slice(0, 3).map((other, idx) => {
     const header = other.header && !/^question\s+\d+$/i.test(String(other.header).trim())
       ? `${clampText(other.header, 40)}: `
       : `Question ${idx + 2}: `;
-    const qText = clampText(other.question || other.header || "", 260);
+    const qText = clampText(other.question || other.header || "", 600);
     const opts = Array.isArray(other.options) && other.options.length
       ? `\n${other.options.map((opt, optIdx) => `${optIdx + 1}. ${opt}`).join("\n")}`
       : "";
@@ -688,15 +688,24 @@ function cardIntent(ctx, card) {
         ? (formattedChoices.some((opt) => opt.trim().toLowerCase() === "dismiss") ? formattedChoices : [...formattedChoices, "Dismiss"])
         : ["Dismiss", "open thread"])
     : ["open thread"];
+  const rawThreadAgentText = String(thread.lastAgentFull || thread.lastAgentText || "").trim();
+  const isRecapText = /^\s*(?:[*#]+\s*)?(?:(?:scheduled check\s*[—-]\s*)?(?:\w+\s+)?portfolio brief|supervisor check-in)\b/i.test(rawThreadAgentText);
+  const threadAgentText = !isRecapText && rawThreadAgentText
+    ? stripTags(redactSecrets(rawThreadAgentText)).trim()
+    : "";
   const question = {
     ...clampQuestion({ title: `${ctx.facts.label}: ${head}${count}`, body: stripTags(redactSecrets(body)), options: inlineOptions, dedupeKey: key, kind: "agent-card" }, { ...limits, bodyMax: Math.max(limits.cardBodyMax ?? 900, 1800) }),
+    ...(threadAgentText ? {
+      askContext: clampTail(threadAgentText, Math.max(limits.excerptMax ?? 1600, 2400)),
+      originalMessage: clampText(threadAgentText, 6000)
+    } : {}),
     // The raw labels, for answering in the app later; never sent to an agent.
     meta: {
       app: card.app, cardId: String(card.cardId), itemId: String(item.itemId), itemIds: items.map((open) => String(open.itemId)),
       items: items.map((open) => ({
         itemId: String(open.itemId),
         source: { app: card.app, cardId: String(card.cardId), itemId: String(open.itemId), threadKey: thread.key },
-        question: clampText(stripTags(open.question || open.header || "Owner decision"), 260),
+        question: clampText(stripTags(open.question || open.header || "Owner decision"), 1400),
         options: open.options.map((option) => clampText(option, 240)),
         multiSelect: open.multiSelect === true,
         freeText: card.app === "paseo" ? (open.freeText !== false) : (open.freeText === true)

@@ -440,15 +440,36 @@ struct DecisionContractView: View {
 
     private var isCompact: Bool { style == .compact }
 
+    private var isAllUnknown: Bool {
+        view.goal.unknown && view.status.unknown && view.decision.unknown && view.recommendation.unknown
+    }
+
+    private var shouldShowStatus: Bool {
+        if isAllUnknown { return true }
+        return !(view.status.unknown && view.status.done.isEmpty && view.status.blocked.isEmpty && view.status.unverified.isEmpty && view.status.prs.isEmpty)
+    }
+
+    private var shouldShowRecommendation: Bool {
+        if isAllUnknown { return true }
+        let rec = view.recommendation
+        let label = DecisionContract.clean(rec.label) ?? DecisionContract.clean(rec.option)
+        let why = DecisionContract.clean(rec.why)
+        return !(rec.unknown || (label == nil && why == nil))
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: isCompact ? 8 : 14) {
             section(.goal) { DecisionGoalBody(view: view, compact: isCompact) }
-            section(.status) { DecisionStatusBody(view: view, compact: isCompact) }
+            if shouldShowStatus {
+                section(.status) { DecisionStatusBody(view: view, compact: isCompact) }
+            }
             if !view.media.isEmpty {
                 DecisionMediaGallery(media: view.media, compact: isCompact)
             }
             section(.decision) { DecisionOptionsBody(view: view, choices: choices, compact: isCompact, suppressNoOptionsHint: suppressNoOptionsHint) }
-            section(.recommendation) { DecisionRecommendationBody(view: view, choices: choices, compact: isCompact) }
+            if shouldShowRecommendation {
+                section(.recommendation) { DecisionRecommendationBody(view: view, choices: choices, compact: isCompact) }
+            }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .accessibilityElement(children: .contain)
@@ -471,6 +492,24 @@ struct DecisionContractView: View {
 struct DecisionContractSections: View {
     let view: SupervisorDecisionView
     let choices: [DecisionChoice]
+    var suppressNoOptionsHint: Bool = false
+
+    private var isAllUnknown: Bool {
+        view.goal.unknown && view.status.unknown && view.decision.unknown && view.recommendation.unknown
+    }
+
+    private var shouldShowStatus: Bool {
+        if isAllUnknown { return true }
+        return !(view.status.unknown && view.status.done.isEmpty && view.status.blocked.isEmpty && view.status.unverified.isEmpty && view.status.prs.isEmpty)
+    }
+
+    private var shouldShowRecommendation: Bool {
+        if isAllUnknown { return true }
+        let rec = view.recommendation
+        let label = DecisionContract.clean(rec.label) ?? DecisionContract.clean(rec.option)
+        let why = DecisionContract.clean(rec.why)
+        return !(rec.unknown || (label == nil && why == nil))
+    }
 
     var body: some View {
         Section {
@@ -478,10 +517,12 @@ struct DecisionContractSections: View {
         } header: {
             header(.goal)
         }
-        Section {
-            DecisionStatusBody(view: view, compact: false)
-        } header: {
-            header(.status)
+        if shouldShowStatus {
+            Section {
+                DecisionStatusBody(view: view, compact: false)
+            } header: {
+                header(.status)
+            }
         }
         if !view.media.isEmpty {
             Section {
@@ -493,14 +534,16 @@ struct DecisionContractSections: View {
             }
         }
         Section {
-            DecisionOptionsBody(view: view, choices: choices, compact: false)
+            DecisionOptionsBody(view: view, choices: choices, compact: false, suppressNoOptionsHint: suppressNoOptionsHint)
         } header: {
             header(.decision)
         }
-        Section {
-            DecisionRecommendationBody(view: view, choices: choices, compact: false)
-        } header: {
-            header(.recommendation)
+        if shouldShowRecommendation {
+            Section {
+                DecisionRecommendationBody(view: view, choices: choices, compact: false)
+            } header: {
+                header(.recommendation)
+            }
         }
     }
 

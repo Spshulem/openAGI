@@ -20,14 +20,37 @@ export class SteelAdapterError extends Error {
   }
 }
 
-function isPrivateLanHost(hostname) {
-  const h = String(hostname ?? "").toLowerCase();
+export function isPrivateLanHost(hostname) {
+  const h = String(hostname ?? "").toLowerCase().replace(/^\[|\]$/g, "");
   if (LOOPBACK_HOSTS.has(h)) return true;
   if (/^10\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(h)) return true;
   if (/^192\.168\.\d{1,3}\.\d{1,3}$/.test(h)) return true;
   if (/^172\.(?:1[6-9]|2\d|3[0-1])\.\d{1,3}\.\d{1,3}$/.test(h)) return true;
   if (/^100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.\d{1,3}\.\d{1,3}$/.test(h)) return true; // Tailscale CGNAT
   return false;
+}
+
+/**
+ * Rewrites a loopback CDP WebSocket URL returned by a containerized Steel
+ * instance (e.g. `ws://localhost:3000/` when mapped to `127.0.0.1:3010`) so
+ * it connects to the host/port of `baseUrl` while preserving path & query.
+ */
+export function rewriteSteelCdpUrl(rawCdpUrl, baseUrl) {
+  if (!rawCdpUrl || !baseUrl) return rawCdpUrl;
+  let cdpParsed;
+  let baseParsed;
+  try {
+    cdpParsed = new URL(String(rawCdpUrl));
+    baseParsed = new URL(String(baseUrl));
+  } catch {
+    return rawCdpUrl;
+  }
+  const cdpHost = cdpParsed.hostname.toLowerCase();
+  if (!LOOPBACK_HOSTS.has(cdpHost)) return rawCdpUrl;
+  cdpParsed.protocol = baseParsed.protocol === "https:" ? "wss:" : "ws:";
+  cdpParsed.hostname = baseParsed.hostname;
+  cdpParsed.port = baseParsed.port;
+  return cdpParsed.href;
 }
 
 export function validateSteelConfig({
@@ -131,7 +154,7 @@ export class SteelCdpAdapter {
         headers: { "content-type": "application/json" },
         body: JSON.stringify({
           // Ephemeral QA sessions must never persist state in Steel container cache.
-          persistProfile: false,
+          persistProfile: kind === "owner_authorized",
           dimensions: viewport
         })
       });
@@ -144,6 +167,7 @@ export class SteelCdpAdapter {
       if (!targetCdpUrl) {
         throw new SteelAdapterError("steel_cdp_url_missing", "Self-hosted Steel did not return a websocketUrl.", { status: 502 });
       }
+      targetCdpUrl = rewriteSteelCdpUrl(targetCdpUrl, this.baseUrl);
     }
 
     // Re-validate the returned CDP endpoint so a misconfigured container can never redirect to cloud/external hosts.

@@ -36,6 +36,7 @@ struct InboxView: View {
     @State private var selection: InboxSelection?
     @State private var showingSearch = false
     @State private var contextCard: SupervisorCard?
+    @State private var quickComposerRequest: NeedsYouAnswerComposerRequest?
 
     private var pendingActions: [PendingAction] {
         var seen = Set<String>()
@@ -137,9 +138,28 @@ struct InboxView: View {
                 model.requestedInboxCardID = nil
             }
             .onChange(of: orderedSelections, initial: true) { _, newOrder in
-                if isSplitWide, selection == nil, let first = newOrder.first {
-                    selection = first
+                if isSplitWide {
+                    if let current = selection, newOrder.contains(current) {
+                        return
+                    }
+                    selection = newOrder.first
                 }
+            }
+            .sheet(item: $quickComposerRequest) { request in
+                NeedsYouAnswerComposerSheet(
+                    request: request,
+                    isBusy: busyActionIDs.contains(request.card.id),
+                    onSend: { answer in
+                        quickComposerRequest = nil
+                        Task {
+                            await quickActFleetCard(
+                                request.card,
+                                action: SupervisorCardAction(op: "reply", label: answer, value: answer)
+                            )
+                        }
+                    },
+                    onCancel: { quickComposerRequest = nil }
+                )
             }
             .sheet(isPresented: $showingSearch) {
                 MobileSearchSheet()
@@ -293,9 +313,9 @@ struct InboxView: View {
             }
         }
         .navigationTitle(totalInboxCount > 0 ? "Inbox (\(totalInboxCount))" : "Inbox")
+        .navigationBarTitleDisplayMode(.inline)
         .toolbar {
-            WorkspaceChatToolbar()
-            ToolbarItem(placement: .topBarTrailing) {
+            ToolbarItem(placement: .topBarLeading) {
                 QuietHealthDotButton(presentation: healthPresentation)
             }
             ToolbarItem(placement: .topBarTrailing) {
@@ -303,6 +323,7 @@ struct InboxView: View {
                     .keyboardShortcut("k", modifiers: .command)
                     .accessibilityIdentifier("open-mobile-search")
             }
+            WorkspaceChatToolbar()
         }
         .refreshable { await load(force: true) }
     }
@@ -312,6 +333,11 @@ struct InboxView: View {
         switch selection {
         case let .decision(cardID):
             let card = visibleFleetCards.first(where: { $0.id == cardID || $0.questionId == cardID })
+            let decisionOrder = orderedSelections
+            let currentIdx = decisionOrder.firstIndex(of: .decision(cardID))
+            let stepCaption = currentIdx.map { "\($0 + 1)/\(decisionOrder.count)" }
+            let onPrev: (() -> Void)? = currentIdx.flatMap { idx in idx > 0 ? { selection = decisionOrder[idx - 1] } : nil }
+            let onNext: (() -> Void)? = currentIdx.flatMap { idx in idx + 1 < decisionOrder.count ? { selection = decisionOrder[idx + 1] } : nil }
             NeedsYouDetailView(
                 card: card,
                 isBusy: card.map { busyActionIDs.contains($0.id) } ?? false,
@@ -336,7 +362,10 @@ struct InboxView: View {
                     if let tk = target.threadKey ?? target.threadKeys.first {
                         openAgentChat(for: tk)
                     }
-                }
+                },
+                stepCaption: stepCaption,
+                onStepPrevious: onPrev,
+                onStepNext: onNext
             )
             .id(cardID)
         case let .approval(actionID):
@@ -379,19 +408,22 @@ struct InboxView: View {
         }
     }
 
-    private func advanceSelection(past handled: InboxSelection) {
-        let items = orderedSelections
-        guard let idx = items.firstIndex(of: handled) else {
-            selection = items.first
-            return
+    private func nextSelection(after handled: InboxSelection, in items: [InboxSelection]? = nil) -> InboxSelection? {
+        let list = items ?? orderedSelections
+        guard let idx = list.firstIndex(of: handled) else {
+            return list.first(where: { $0 != handled })
         }
-        if idx + 1 < items.count {
-            selection = items[idx + 1]
+        if idx + 1 < list.count {
+            return list[idx + 1]
         } else if idx > 0 {
-            selection = items[idx - 1]
+            return list[idx - 1]
         } else {
-            selection = nil
+            return nil
         }
+    }
+
+    private func advanceSelection(past handled: InboxSelection) {
+        selection = nextSelection(after: handled)
     }
 
     private var filterChipsBar: some View {
@@ -492,6 +524,14 @@ struct InboxView: View {
         .padding(.vertical, 2)
     }
 
+    private func quickChoices(for card: SupervisorCard) -> [DecisionChoice] {
+        guard !card.hasQuestionWalkthrough, card.kind != "completed", !card.usesLiveMerge else { return [] }
+        let raw = DecisionContract.ownsActions(card)
+            ? DecisionContract.choices(for: card)
+            : DecisionContract.passthrough(NeedsYouActions(card: card).decisions, recommendation: card.decisionView?.recommendation)
+        return Array(raw.filter { !$0.adminBypass && !$0.action.destructive && !$0.label.isEmpty }.prefix(2))
+    }
+
     private func fleetCardRow(_ card: SupervisorCard) -> some View {
         let busy = busyActionIDs.contains(card.id)
         let meta = [
@@ -503,39 +543,68 @@ struct InboxView: View {
             .compactMap { $0 }
             .filter { !$0.isEmpty }
             .joined(separator: " · ")
+        let rowChoices = isUITesting ? [] : quickChoices(for: card)
 
-        return Button {
-            selection = .decision(card.id)
-        } label: {
-            VStack(alignment: .leading, spacing: 5) {
-                inboxRow(
-                    title: card.decisionHeadline ?? card.headline,
-                    secondary: meta.isEmpty ? "Needs your decision" : meta,
-                    busy: busy
-                )
-                if let groupedLabel = InboxGroupedThreadsLabel.format(
-                    count: card.groupedCount,
-                    titles: card.groupedThreads.compactMap(\.title)
-                ) {
-                    Label(groupedLabel, systemImage: "arrow.triangle.branch")
-                        .font(.caption2.weight(.semibold))
-                        .foregroundStyle(Theme.live)
-                        .lineLimit(1)
-                        .accessibilityIdentifier("inbox-grouped-pill-\(card.id)")
+        return VStack(alignment: .leading, spacing: 6) {
+            Button {
+                selection = .decision(card.id)
+            } label: {
+                VStack(alignment: .leading, spacing: 5) {
+                    inboxRow(
+                        title: card.decisionHeadline ?? card.headline,
+                        secondary: meta.isEmpty ? "Needs your decision" : meta,
+                        busy: busy
+                    )
+                    if let groupedLabel = InboxGroupedThreadsLabel.format(
+                        count: card.groupedCount,
+                        titles: card.groupedThreads.compactMap(\.title)
+                    ) {
+                        Label(groupedLabel, systemImage: "arrow.triangle.branch")
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(Theme.live)
+                            .lineLimit(1)
+                            .accessibilityIdentifier("inbox-grouped-pill-\(card.id)")
+                    }
+                    if let summary = (card.summary ?? card.agentSummary)?.trimmingCharacters(in: .whitespacesAndNewlines),
+                       !summary.isEmpty {
+                        Text(summary)
+                            .font(.caption)
+                            .foregroundStyle(Theme.muted)
+                            .lineLimit(2)
+                            .multilineTextAlignment(.leading)
+                    }
                 }
-                if let summary = (card.summary ?? card.agentSummary)?.trimmingCharacters(in: .whitespacesAndNewlines),
-                   !summary.isEmpty {
-                    Text(summary)
-                        .font(.caption)
-                        .foregroundStyle(Theme.muted)
-                        .lineLimit(2)
-                        .multilineTextAlignment(.leading)
+                .contentShape(.rect)
+            }
+            .buttonStyle(.plain)
+            .accessibilityIdentifier("inbox-fleet-\(card.id)")
+
+            if !rowChoices.isEmpty {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 6) {
+                        ForEach(rowChoices) { choice in
+                            Button {
+                                if choice.action.needsCustomInput {
+                                    quickComposerRequest = NeedsYouAnswerComposerRequest(card: card, action: choice.action)
+                                } else {
+                                    Task { await quickActFleetCard(card, action: choice.action) }
+                                }
+                            } label: {
+                                Text(choice.label)
+                                    .font(.caption.weight(choice.recommended ? .semibold : .medium))
+                                    .lineLimit(1)
+                                    .padding(.horizontal, 10)
+                                    .padding(.vertical, 5)
+                                    .background(choice.recommended ? accentPalette.color : Theme.surfaceFill, in: Capsule())
+                                    .foregroundStyle(choice.recommended ? accentPalette.onAccentColor : Theme.ink)
+                            }
+                            .buttonStyle(.borderless)
+                            .disabled(busy)
+                        }
+                    }
                 }
             }
-            .contentShape(.rect)
         }
-        .buttonStyle(.plain)
-        .accessibilityIdentifier("inbox-fleet-\(card.id)")
         .padding(.vertical, 2)
     }
 
@@ -571,7 +640,10 @@ struct InboxView: View {
         guard !busyActionIDs.contains(action.id) else { return }
         busyActionIDs.insert(action.id)
         defer { busyActionIDs.remove(action.id) }
+        let wasSelected = selection == .approval(action.id)
+        let nextTarget = wasSelected ? nextSelection(after: .approval(action.id)) : selection
         let rollback = model.markApprovalActedOptimistically(id: action.id)
+        if wasSelected { selection = nextTarget }
         do {
             if approve {
                 let res = try await model.client.approvePendingAction(id: action.id)
@@ -580,7 +652,6 @@ struct InboxView: View {
                 _ = try await model.client.denyPendingAction(id: action.id, reason: nil)
                 actionBanner = "Denied: \(action.displayTitle)"
             }
-            advanceSelection(past: .approval(action.id))
             model.bumpInboxGeneration()
             await load(force: true)
         } catch let error as DaemonError where error == .notFound || error == .conflict || error == .server(410) {
@@ -589,6 +660,7 @@ struct InboxView: View {
             await load(force: true)
         } catch {
             model.rollbackApprovalActed(rollback)
+            if wasSelected { selection = .approval(action.id) }
             actionBanner = "Couldn't reach OpenAGI to update that approval."
         }
     }
@@ -598,7 +670,10 @@ struct InboxView: View {
         busyActionIDs.insert(card.id)
         defer { busyActionIDs.remove(card.id) }
         partialDeliveryWarnings[card.id] = nil
+        let wasSelected = selection == .decision(card.id)
+        let nextTarget = wasSelected ? nextSelection(after: .decision(card.id)) : selection
         let rollback = model.markCardActedOptimistically(cardID: card.id, questionID: card.questionId)
+        if wasSelected { selection = nextTarget }
         do {
             let result = try await model.client.fleetActCard(
                 id: card.id,
@@ -612,10 +687,10 @@ struct InboxView: View {
             if result.partialFailure {
                 partialDeliveryWarnings[card.id] = note.text
                 model.rollbackCardActed(rollback)
+                if wasSelected { selection = .decision(card.id) }
             } else if note.isAlert {
                 model.rollbackCardActed(rollback)
-            } else {
-                advanceSelection(past: .decision(card.id))
+                if wasSelected { selection = .decision(card.id) }
             }
             if let fresh = result.state {
                 model.acceptFleetState(fresh)
@@ -626,8 +701,7 @@ struct InboxView: View {
         } catch let refusal as FleetCardActRefusal {
             if !refusal.isAlreadyHandled {
                 model.rollbackCardActed(rollback)
-            } else {
-                advanceSelection(past: .decision(card.id))
+                if wasSelected { selection = .decision(card.id) }
             }
             if let fresh = refusal.state {
                 model.acceptFleetState(fresh)
@@ -643,7 +717,6 @@ struct InboxView: View {
                 }
                 if let res = fallbackRes {
                     actionBanner = SupervisorFormat.deliveryNote(res.delivery, fallback: "Sent to the agent.").text
-                    advanceSelection(past: .decision(card.id))
                     if let fresh = res.state {
                         model.acceptFleetState(fresh)
                     } else {
@@ -658,6 +731,7 @@ struct InboxView: View {
                 return
             }
             model.rollbackCardActed(rollback)
+            if wasSelected { selection = .decision(card.id) }
             actionBanner = "Couldn't send that decision right now."
         }
     }
@@ -666,11 +740,13 @@ struct InboxView: View {
         guard !busyActionIDs.contains(card.id) else { return }
         busyActionIDs.insert(card.id)
         defer { busyActionIDs.remove(card.id) }
+        let wasSelected = selection == .decision(card.id)
+        let nextTarget = wasSelected ? nextSelection(after: .decision(card.id)) : selection
         let rollback = model.markCardActedOptimistically(cardID: card.id, questionID: card.questionId)
+        if wasSelected { selection = nextTarget }
         do {
             let res = try await model.client.fleetActCard(id: card.id, op: "dismiss", value: "dismiss")
             actionBanner = "Dismissed: \(card.decisionHeadline ?? card.headline)"
-            advanceSelection(past: .decision(card.id))
             if let fresh = res.state {
                 model.acceptFleetState(fresh)
             } else {
@@ -679,7 +755,6 @@ struct InboxView: View {
             model.bumpFleetGeneration()
         } catch {
             if let qid = card.questionId, (try? await model.client.fleetDismiss(questionID: qid)) != nil {
-                advanceSelection(past: .decision(card.id))
                 await load(force: true)
                 model.bumpFleetGeneration()
                 return
@@ -689,6 +764,7 @@ struct InboxView: View {
                 return
             }
             model.rollbackCardActed(rollback)
+            if wasSelected { selection = .decision(card.id) }
             await load(force: true)
         }
     }

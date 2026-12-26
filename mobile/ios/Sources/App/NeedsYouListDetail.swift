@@ -384,9 +384,14 @@ struct NeedsYouDetailView: View {
     let onReplyInChat: (SupervisorCard) -> Void
     let onOpenContext: (SupervisorCard) -> Void
     var onOpenAgentChat: ((SupervisorCard) -> Void)? = nil
+    var stepCaption: String? = nil
+    var onStepPrevious: (() -> Void)? = nil
+    var onStepNext: (() -> Void)? = nil
 
     @State private var showsPlan = false
     @State private var pendingAnswerRequest: NeedsYouAnswerComposerRequest?
+    @State private var inlineAnswerDraft = ""
+    @State private var browserTakeoverCard: SupervisorCard?
 
     var body: some View {
         GeometryReader { geometry in
@@ -408,11 +413,40 @@ struct NeedsYouDetailView: View {
             }
         }
         .modifier(DecisionTitle(isShown: showsTitle))
+        .toolbar {
+            if onStepPrevious != nil || onStepNext != nil {
+                ToolbarItemGroup(placement: .topBarTrailing) {
+                    if let stepCaption, !stepCaption.isEmpty {
+                        Text(stepCaption)
+                            .font(.caption.monospacedDigit())
+                            .foregroundStyle(Theme.muted)
+                    }
+                    Button {
+                        onStepPrevious?()
+                    } label: {
+                        Image(systemName: "chevron.up")
+                    }
+                    .disabled(onStepPrevious == nil)
+                    .accessibilityLabel("Previous decision")
+                    .accessibilityIdentifier("needs-you-step-prev")
+
+                    Button {
+                        onStepNext?()
+                    } label: {
+                        Image(systemName: "chevron.down")
+                    }
+                    .disabled(onStepNext == nil)
+                    .accessibilityLabel("Next decision")
+                    .accessibilityIdentifier("needs-you-step-next")
+                }
+            }
+        }
         .onChange(of: actionCompleted) { _, completed in
             if showsTitle && completed { dismiss() }
         }
         .onChange(of: card?.id) { _, _ in
             pendingAnswerRequest = nil
+            inlineAnswerDraft = ""
         }
         .sheet(item: $pendingAnswerRequest) { request in
             NeedsYouAnswerComposerSheet(
@@ -426,6 +460,15 @@ struct NeedsYouDetailView: View {
                 onCancel: {
                     pendingAnswerRequest = nil
                 }
+            )
+        }
+        .sheet(item: $browserTakeoverCard) { target in
+            CodingBrowserTakeoverSheet(
+                chatId: target.threadKey ?? target.threadKeys.first,
+                projectId: target.needsYouProject == "general" ? nil : target.needsYouProject,
+                initialUrl: target.suggestedBrowserTakeoverURL,
+                autoStartPrivateLogin: true,
+                profileLabel: target.signIn?.label ?? target.needsYouProject
             )
         }
         .accessibilityIdentifier("needs-you-detail")
@@ -634,11 +677,43 @@ struct NeedsYouDetailView: View {
         let choices = DecisionContract.ownsActions(card)
             ? DecisionContract.choices(for: card)
             : DecisionContract.passthrough(actions.decisions, recommendation: decisionView.recommendation)
-        DecisionContractSections(view: decisionView, choices: choices)
+        let showsInlineAnswer = choices.isEmpty
+        DecisionContractSections(view: decisionView, choices: choices, suppressNoOptionsHint: showsInlineAnswer)
         source(card)
 
         Section {
             if card.usesLiveMerge { LiveMergeControl(card: card, busy: isBusy).id(card.id) }
+            if card.needsBrowserTakeover {
+                Button {
+                    browserTakeoverCard = card
+                } label: {
+                    HStack(spacing: 10) {
+                        Image(systemName: "lock.shield.fill")
+                            .foregroundStyle(.white)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("Take Over Browser (Private Login)")
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(.white)
+                            if let targetUrl = card.suggestedBrowserTakeoverURL {
+                                Text(targetUrl)
+                                    .font(.caption)
+                                    .foregroundStyle(.white.opacity(0.85))
+                                    .lineLimit(1)
+                            }
+                        }
+                        Spacer(minLength: 4)
+                        Image(systemName: "chevron.right")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.white.opacity(0.85))
+                    }
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 10)
+                    .background(Color.indigo, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                }
+                .buttonStyle(.plain)
+                .listRowSeparator(.hidden)
+                .accessibilityIdentifier("needs-you-take-over-browser")
+            }
             ForEach(Array(choices.enumerated()), id: \.element.id) { index, choice in
                 DecisionChoiceButton(choice: choice, enabled: !isBusy, fullWidth: true) {
                     handleDecisionTap(card, action: choice.action)
@@ -646,13 +721,34 @@ struct NeedsYouDetailView: View {
                 .listRowSeparator(.hidden)
                 .accessibilityIdentifier("needs-you-action-\(index)")
             }
-            Button {
-                pendingAnswerRequest = NeedsYouAnswerComposerRequest(card: card, action: nil)
-            } label: {
-                Label("Type custom answer…", systemImage: "square.and.pencil")
+            if showsInlineAnswer {
+                HStack(spacing: 8) {
+                    TextField("Type your answer…", text: $inlineAnswerDraft, axis: .vertical)
+                        .lineLimit(1...4)
+                        .textFieldStyle(.roundedBorder)
+                        .accessibilityIdentifier("needs-you-inline-answer-input")
+                    Button("Send") {
+                        let trimmed = inlineAnswerDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+                        guard !trimmed.isEmpty else { return }
+                        inlineAnswerDraft = ""
+                        onAct(card, SupervisorCardAction(op: "reply", label: trimmed, value: trimmed))
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(Theme.live)
+                    .disabled(isBusy || inlineAnswerDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    .accessibilityIdentifier("needs-you-inline-answer-send")
+                }
+                .padding(.vertical, 2)
+                .listRowSeparator(.hidden)
+            } else {
+                Button {
+                    pendingAnswerRequest = NeedsYouAnswerComposerRequest(card: card, action: nil)
+                } label: {
+                    Label("Type custom answer…", systemImage: "square.and.pencil")
+                }
+                .disabled(isBusy)
+                .accessibilityIdentifier("needs-you-custom-answer")
             }
-            .disabled(isBusy)
-            .accessibilityIdentifier("needs-you-custom-answer")
             if let onOpenAgentChat, (card.threadKey ?? card.threadKeys.first) != nil {
                 Button {
                     onOpenAgentChat(card)

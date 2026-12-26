@@ -9,8 +9,9 @@
 // - Never writes private login input/passwords/cookies to logs.
 
 import crypto from "node:crypto";
-import { WebSocketServer } from "ws";
+import WebSocket, { WebSocketServer } from "ws";
 import { MOBILE_PLATFORM } from "../../mobile-node.js";
+import { isPrivateLanHost } from "./steel-adapter.js";
 
 export const BROWSER_RELAY_PROTOCOL = "openagi-browser";
 export const BROWSER_STREAM_RE = /^\/coding\/api\/browser\/sessions\/(bsess_[A-Za-z0-9_-]{4,80})\/stream$/;
@@ -78,10 +79,20 @@ function authenticateClient(req, { nodeRegistry, ownerToken }) {
   return null;
 }
 
+export function validateUpstreamBrowserUrl(rawUrl) {
+  if (!rawUrl || typeof rawUrl !== "string") return null;
+  let parsed;
+  try { parsed = new URL(rawUrl.trim()); } catch { return null; }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return null;
+  if (!isPrivateLanHost(parsed.hostname)) return null;
+  return parsed.origin;
+}
+
 export function attachCodingBrowserRelay({
   getBroker,
   nodeRegistry = null,
   getAuthToken = () => null,
+  upstream = null,
   idleMs = 300_000,
   heartbeatMs = 15_000
 } = {}) {
@@ -95,6 +106,14 @@ export function attachCodingBrowserRelay({
   let closing = false;
 
   const match = (pathname) => BROWSER_STREAM_RE.test(String(pathname ?? ""));
+
+  const resolveUpstream = () => {
+    const cfg = typeof upstream === "function" ? upstream() : upstream;
+    if (!cfg?.baseUrl) return null;
+    const origin = validateUpstreamBrowserUrl(cfg.baseUrl);
+    if (!origin) return null;
+    return { origin, token: cfg.token ? String(cfg.token) : null };
+  };
 
   const upgrade = (req, socket, head) => {
     const deny = (status) => {
@@ -110,6 +129,34 @@ export function attachCodingBrowserRelay({
     if (!auth) return deny(403);
 
     const sessionId = m[1];
+    const upstreamCfg = resolveUpstream();
+    if (upstreamCfg) {
+      const wsBase = upstreamCfg.origin.replace(/^http:/i, "ws:").replace(/^https:/i, "wss:");
+      const wsUrl = `${wsBase}/coding/api/browser/sessions/${encodeURIComponent(sessionId)}/stream`;
+      const headers = {};
+      if (upstreamCfg.token) headers.Authorization = `Bearer ${upstreamCfg.token}`;
+      const protocols = String(req.headers["sec-websocket-protocol"] ?? "")
+        .split(",").map((v) => v.trim()).filter(Boolean);
+      const clientRequestedBrowserProto = protocols.includes(BROWSER_RELAY_PROTOCOL);
+      let upstreamWs;
+      try {
+        upstreamWs = clientRequestedBrowserProto
+          ? new WebSocket(wsUrl, [BROWSER_RELAY_PROTOCOL], { headers })
+          : new WebSocket(wsUrl, { headers });
+      } catch {
+        return deny(502);
+      }
+      try {
+        wss.handleUpgrade(req, socket, head, (ws) => {
+          attachProxyClient(ws, upstreamWs, { sessionId, auth });
+        });
+      } catch {
+        try { upstreamWs.close(); } catch { /* ignore */ }
+        socket.destroy();
+      }
+      return;
+    }
+
     const broker = typeof getBroker === "function" ? getBroker() : getBroker;
     const session = broker?.getSession?.(sessionId);
     if (!session || session.controlMode === "revoked") return deny(404);
@@ -129,6 +176,69 @@ export function attachCodingBrowserRelay({
     if (auth.via === "owner-proxy") return Boolean(nodeRegistry?.authenticateOwnerProxy?.(auth.nodeId, auth.token));
     if (auth.via === "mobile") return Boolean(nodeRegistry?.authenticate?.(auth.nodeId, auth.token));
     return safeEqual(auth.token, ownerToken);
+  }
+
+  function attachProxyClient(clientWs, upstreamWs, { sessionId, auth }) {
+    let closed = false;
+    let lastActivity = Date.now();
+    let alive = true;
+    const pendingToUpstream = [];
+
+    const cleanup = (code = 1000, reason = "closed") => {
+      if (closed) return;
+      closed = true;
+      clearInterval(timer);
+      active.delete(conn);
+      pendingToUpstream.length = 0;
+      const safeReason = String(reason).slice(0, 120);
+      if (clientWs.readyState === WebSocket.OPEN) {
+        try { clientWs.close(code, safeReason); } catch { clientWs.terminate(); }
+      } else {
+        try { clientWs.terminate(); } catch { /* ignore */ }
+      }
+      if (upstreamWs.readyState === WebSocket.OPEN || upstreamWs.readyState === WebSocket.CONNECTING) {
+        try { upstreamWs.close(1000, safeReason); } catch { upstreamWs.terminate(); }
+      }
+    };
+
+    const conn = { close: cleanup, sessionId, device: `${auth.device} (proxied)` };
+    active.add(conn);
+
+    upstreamWs.on("open", () => {
+      while (pendingToUpstream.length > 0 && upstreamWs.readyState === WebSocket.OPEN) {
+        const { data, isBinary } = pendingToUpstream.shift();
+        try { upstreamWs.send(data, { binary: isBinary }); } catch { break; }
+      }
+    });
+    upstreamWs.on("message", (data, isBinary) => {
+      if (closed || clientWs.readyState !== WebSocket.OPEN) return;
+      lastActivity = Date.now();
+      try { clientWs.send(data, { binary: isBinary }); } catch { cleanup(1011, "downstream_send_failed"); }
+    });
+    upstreamWs.on("close", (code, reason) => cleanup(code >= 1000 && code < 5000 ? code : 1000, reason?.toString() || "upstream_closed"));
+    upstreamWs.on("error", () => cleanup(1011, "upstream_error"));
+
+    clientWs.on("pong", () => { alive = true; });
+    clientWs.on("message", (data, isBinary) => {
+      if (closed) return;
+      lastActivity = Date.now();
+      if (upstreamWs.readyState === WebSocket.OPEN) {
+        try { upstreamWs.send(data, { binary: isBinary }); } catch { cleanup(1011, "upstream_send_failed"); }
+      } else if (upstreamWs.readyState === WebSocket.CONNECTING && pendingToUpstream.length < 64) {
+        pendingToUpstream.push({ data, isBinary });
+      }
+    });
+    clientWs.on("close", () => cleanup(1000, "client_closed"));
+    clientWs.on("error", () => cleanup(1011, "socket_error"));
+
+    const timer = setInterval(() => {
+      if (!stillAuthorized(auth)) { cleanup(1008, "auth_revoked"); return; }
+      if (Date.now() - lastActivity >= idleMs) { cleanup(4001, "idle_timeout"); return; }
+      if (!alive) { cleanup(1011, "heartbeat_lost"); return; }
+      alive = false;
+      try { clientWs.ping(); } catch { cleanup(1011, "ping_failed"); }
+    }, Math.min(heartbeatMs, idleMs));
+    timer.unref?.();
   }
 
   function attachClient(ws, { broker, sessionId, auth }) {

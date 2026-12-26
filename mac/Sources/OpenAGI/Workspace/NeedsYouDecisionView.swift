@@ -320,10 +320,20 @@ struct NeedsYouDecisionSections: View {
     return false
   }
 
+  private var isAllUnknown: Bool {
+    view.goal.unknown && view.status.isEmpty && view.decision.unknown && view.recommendation.unknown
+  }
+
+  private var shouldShowStatus: Bool {
+    isAllUnknown || !view.status.isEmpty
+  }
+
   var body: some View {
     VStack(alignment: .leading, spacing: isCompact ? 6 : WorkspaceTheme.Spacing.x3) {
       section("Goal") { goal }
-      section("Status") { status }
+      if shouldShowStatus {
+        section("Status") { status }
+      }
       if !view.media.isEmpty {
         section("Screenshots") {
           NeedsYouMediaGallery(media: view.media, compact: isCompact)
