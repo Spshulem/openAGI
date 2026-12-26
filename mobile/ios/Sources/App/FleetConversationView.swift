@@ -57,6 +57,68 @@ enum FleetConversationMerge {
         )
         return (merged, addedCount)
     }
+
+    /// Merges a refreshed latest page into an existing transcript without EVER
+    /// dropping earlier loaded history — even when `latest` does not overlap
+    /// `existing`. Orders messages with explicit `seq` in ascending `seq` order
+    /// and deduplicates by `id` (or `seq:<n>`).
+    static func mergeRefresh(
+        existing: FleetConversation,
+        latest: FleetConversation
+    ) -> FleetConversation {
+        let existingNonReceipt = existing.messages.filter { !$0.isReceipt }
+        let latestNonReceipt = latest.messages.filter { !$0.isReceipt }
+        guard !existingNonReceipt.isEmpty else { return latest }
+        guard !latestNonReceipt.isEmpty else { return existing }
+
+        var byKey: [String: FleetConversationMessage] = [:]
+        var orderedKeys: [String] = []
+        func keyFor(_ msg: FleetConversationMessage) -> String {
+            if let seq = msg.seq { return "seq:\(seq)" }
+            return msg.id.isEmpty ? "\(msg.role):\(msg.text)" : msg.id
+        }
+        for msg in existingNonReceipt {
+            let k = keyFor(msg)
+            if byKey[k] == nil { orderedKeys.append(k) }
+            byKey[k] = msg
+        }
+        for msg in latestNonReceipt {
+            let k = keyFor(msg)
+            if byKey[k] == nil { orderedKeys.append(k) }
+            byKey[k] = msg
+        }
+        var combined = orderedKeys.compactMap { byKey[$0] }
+        let allHaveSeq = combined.allSatisfy { $0.seq != nil }
+        if allHaveSeq {
+            combined.sort { ($0.seq ?? 0) < ($1.seq ?? 0) }
+        }
+        let nextHasOlder = (existing.hasOlder ?? existing.truncated) || (latest.hasOlder ?? latest.truncated)
+        let nextOldestID = existing.oldestMessageId
+            ?? combined.first(where: { !$0.id.isEmpty })?.id
+            ?? latest.oldestMessageId
+        return FleetConversation(
+            messages: combined,
+            truncated: nextHasOlder,
+            unavailableReason: latest.unavailableReason ?? existing.unavailableReason,
+            hasOlder: nextHasOlder,
+            oldestMessageId: nextOldestID,
+            totalCount: latest.totalCount ?? existing.totalCount
+        )
+    }
+
+    static func appendLiveMessage(
+        existing: FleetConversation,
+        message: FleetConversationMessage
+    ) -> FleetConversation {
+        let incoming = FleetConversation(
+            messages: [message],
+            truncated: existing.hasOlder ?? existing.truncated,
+            hasOlder: existing.hasOlder,
+            oldestMessageId: existing.oldestMessageId,
+            totalCount: existing.totalCount
+        )
+        return mergeRefresh(existing: existing, latest: incoming)
+    }
 }
 
 struct FleetConversationView: View {
@@ -83,6 +145,11 @@ struct FleetConversationView: View {
     @State private var olderLoadError: String?
     @State private var followingTail = true
     @State private var polling = false
+    @State private var streamingTailText = ""
+    @State private var liveToolStep: FleetThreadToolStep?
+    @State private var liveStatusOverride: String?
+    @State private var liveTurnStartedAt: Date?
+    @State private var liveStreamConnected = false
     @State private var error: String?
     @State private var errorDetail: String?
     @State private var requestID = UUID()
@@ -341,6 +408,11 @@ struct FleetConversationView: View {
                             proxy.scrollTo("conversation-bottom", anchor: .bottom)
                         }
                     }
+                    .onChange(of: streamingTailText.count) { _, _ in
+                        if followingTail && !streamingTailText.isEmpty {
+                            proxy.scrollTo("conversation-bottom", anchor: .bottom)
+                        }
+                    }
                     .safeAreaInset(edge: .bottom) {
                         bottomReplyBar(proxy: proxy)
                     }
@@ -416,11 +488,17 @@ struct FleetConversationView: View {
         }
         .onDisappear {
             dictation.stop()
+            liveStreamConnected = false
         }
         .task(id: activeThread.key + "|" + model.credentials.server.absoluteString) {
             dictation.stop()
             followingTail = true
             polling = false
+            streamingTailText = ""
+            liveToolStep = nil
+            liveStatusOverride = nil
+            liveTurnStartedAt = nil
+            liveStreamConnected = false
             error = nil
             errorDetail = nil
             olderLoadError = nil
@@ -436,16 +514,23 @@ struct FleetConversationView: View {
             async let settingsLoad: Void = loadSettings()
             _ = await (transcriptLoad, settingsLoad)
         }
+        .task(id: activeThread.key + "|live|" + String(scenePhase == .active)) {
+            guard scenePhase == .active else {
+                liveStreamConnected = false
+                return
+            }
+            await runLiveThreadStream(key: activeThread.key)
+        }
         .task(id: activeThread.key + "|" + String(scenePhase == .active)) {
             guard scenePhase == .active else { return }
             let key = activeThread.key
             while !Task.isCancelled {
                 let awaitingReply = detail?.conversation?.messages.last?.role == "user"
-                let running = (activeThread.agentStatus ?? activeThread.state) == "running"
+                let running = (liveStatusOverride ?? activeThread.agentStatus ?? activeThread.state) == "running"
                 do { try await Task.sleep(for: .seconds(awaitingReply || running ? 3 : 10)) }
                 catch { return }
                 guard !Task.isCancelled, activeThread.key == key else { return }
-                guard !loading, !polling, !loadingOlder, !sendingReply else { continue }
+                guard !liveStreamConnected, !loading, !polling, !loadingOlder, !sendingReply else { continue }
                 await load(silent: true)
             }
         }
@@ -462,7 +547,8 @@ struct FleetConversationView: View {
     }
 
     private var shouldShowLiveStatusStrip: Bool {
-        let status = (activeThread.agentStatus ?? activeThread.state ?? "unknown").lowercased()
+        if liveToolStep != nil || !streamingTailText.isEmpty { return true }
+        let status = (liveStatusOverride ?? activeThread.agentStatus ?? activeThread.state ?? "unknown").lowercased()
         return ["running", "initializing", "waiting", "error", "stalled", "failed"].contains(status)
     }
 
@@ -582,11 +668,17 @@ struct FleetConversationView: View {
     }
 
     private var liveSessionStatusStrip: some View {
-        let status = (activeThread.agentStatus ?? activeThread.state ?? "unknown").lowercased()
-        let running = ["running", "initializing", "waiting"].contains(status)
+        let status = (liveStatusOverride ?? activeThread.agentStatus ?? activeThread.state ?? "unknown").lowercased()
+        let running = ["running", "initializing", "waiting"].contains(status) || liveToolStep != nil || !streamingTailText.isEmpty
         let waiting = status == "waiting" || activeThread.state == "needs-human"
         let label = running ? (waiting ? "Waiting" : "Running") : status.replacingOccurrences(of: "-", with: " ").capitalized
         let color = running ? (waiting ? Theme.caution : Theme.live) : (status == "error" || status == "stalled" ? Theme.alert : Theme.muted)
+        let activeToolDisplay: String? = {
+            if let step = liveToolStep {
+                return step.target.isEmpty ? step.toolName : "\(step.toolName) · \(step.target)"
+            }
+            return activeThread.lastTool
+        }()
         return HStack(spacing: 8) {
             Circle()
                 .fill(color)
@@ -594,7 +686,7 @@ struct FleetConversationView: View {
             Text(label)
                 .font(.caption.weight(.semibold))
                 .foregroundStyle(Theme.ink)
-            if running, let since = activeThread.runningSince {
+            if running, let since = liveTurnStartedAt ?? activeThread.runningSince {
                 Text("for")
                     .font(.caption2)
                     .foregroundStyle(Theme.muted)
@@ -609,13 +701,14 @@ struct FleetConversationView: View {
                     .font(.caption2)
                     .foregroundStyle(Theme.muted)
             }
-            if let lastTool = activeThread.lastTool, !lastTool.isEmpty {
+            if let activeToolDisplay, !activeToolDisplay.isEmpty {
                 Divider()
                     .frame(height: 12)
-                Label("Tool: \(lastTool)", systemImage: "wrench.and.screwdriver")
+                Label(activeToolDisplay, systemImage: "wrench.and.screwdriver")
                     .font(.caption2)
                     .foregroundStyle(Theme.muted)
                     .lineLimit(1)
+                    .truncationMode(.middle)
             }
             Spacer(minLength: 0)
         }
@@ -623,7 +716,7 @@ struct FleetConversationView: View {
         .padding(.vertical, 6)
         .background(Theme.surfaceFill)
         .accessibilityElement(children: .combine)
-        .accessibilityLabel("Session status: \(label)\(activeThread.lastTool.map { ", last tool \($0)" } ?? "")")
+        .accessibilityLabel("Session status: \(label)\(activeToolDisplay.map { ", tool \($0)" } ?? "")")
         .accessibilityIdentifier("conversation-live-status")
     }
 
@@ -713,6 +806,31 @@ struct FleetConversationView: View {
                         .strokeBorder(Theme.edge, lineWidth: Theme.hairlineWidth)
                 )
                 .padding(.top, Theme.Spacing.x3)
+            }
+            if !streamingTailText.isEmpty {
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack(spacing: 6) {
+                        Circle()
+                            .fill(Theme.live)
+                            .frame(width: 6, height: 6)
+                        Text("Writing…")
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(Theme.muted)
+                    }
+                    Text(streamingTailText)
+                        .font(Theme.Typography.body)
+                        .foregroundStyle(Theme.ink)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                .padding(12)
+                .background(Theme.surface, in: RoundedRectangle(cornerRadius: Theme.cardRadius, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: Theme.cardRadius, style: .continuous)
+                        .strokeBorder(Theme.edge, lineWidth: Theme.hairlineWidth)
+                )
+                .padding(.top, Theme.Spacing.x2)
+                .accessibilityIdentifier("conversation-streaming-tail")
             }
             Color.clear.frame(height: 1).id("conversation-bottom")
         }
@@ -1428,6 +1546,117 @@ struct FleetConversationView: View {
         )
     }
 
+    private func runLiveThreadStream(key: String) async {
+        var tailBuffer = ""
+        var lastFlush = Date.distantPast
+        guard await model.client.supportsThreadLiveStream() else {
+            liveStreamConnected = false
+            return
+        }
+        guard !Task.isCancelled, activeThread.key == key else { return }
+        let afterSeq = detail?.conversation?.messages.compactMap(\.seq).max()
+        do {
+            let stream = await model.client.fleetThreadLiveStream(key: key, afterSeq: afterSeq, limit: 40)
+            liveStreamConnected = true
+            for try await event in stream {
+                guard !Task.isCancelled, activeThread.key == key else { break }
+                handleLiveEvent(event, key: key, tailBuffer: &tailBuffer, lastFlush: &lastFlush)
+            }
+        } catch {
+            // Fall back silently to polling loop.
+        }
+        if activeThread.key == key {
+            liveStreamConnected = false
+        }
+    }
+
+    private func handleLiveEvent(
+        _ event: FleetThreadLiveEvent,
+        key: String,
+        tailBuffer: inout String,
+        lastFlush: inout Date
+    ) {
+        switch event {
+        case let .snapshot(status, messages, hasOlder, oldestMessageId):
+            if let status {
+                liveStatusOverride = status
+                if status == "running" || status == "initializing" {
+                    if liveTurnStartedAt == nil { liveTurnStartedAt = activeThread.runningSince ?? Date() }
+                } else if status == "idle" || status == "done" {
+                    liveToolStep = nil
+                    liveTurnStartedAt = nil
+                }
+            }
+            if !messages.isEmpty {
+                let snapConv = FleetConversation(
+                    messages: messages,
+                    truncated: hasOlder,
+                    hasOlder: hasOlder,
+                    oldestMessageId: oldestMessageId
+                )
+                var next = detail ?? FleetThreadDetail(key: key, conversation: snapConv, scannedAt: Date())
+                next.conversation = next.conversation.map {
+                    FleetConversationMerge.mergeRefresh(existing: $0, latest: snapConv)
+                } ?? snapConv
+                detail = next
+                model.cachedThreadDetails[key] = next
+            }
+        case let .delta(text, _):
+            tailBuffer.append(text)
+            if liveTurnStartedAt == nil { liveTurnStartedAt = Date() }
+            if liveStatusOverride == nil || liveStatusOverride == "idle" {
+                liveStatusOverride = "running"
+            }
+            let now = Date()
+            if now.timeIntervalSince(lastFlush) >= 0.1 {
+                streamingTailText = tailBuffer
+                lastFlush = now
+            }
+        case let .toolStep(step):
+            liveToolStep = step
+            if liveTurnStartedAt == nil { liveTurnStartedAt = step.ts ?? Date() }
+            if liveStatusOverride == nil || liveStatusOverride == "idle" {
+                liveStatusOverride = "running"
+            }
+        case let .message(msg):
+            if msg.role == "assistant" {
+                tailBuffer = ""
+                streamingTailText = ""
+                lastFlush = Date.distantPast
+            }
+            var next = detail ?? FleetThreadDetail(
+                key: key,
+                conversation: FleetConversation(messages: [msg], truncated: false),
+                scannedAt: Date()
+            )
+            next.conversation = next.conversation.map {
+                FleetConversationMerge.appendLiveMessage(existing: $0, message: msg)
+            } ?? FleetConversation(messages: [msg], truncated: false)
+            detail = next
+            model.cachedThreadDetails[key] = next
+        case let .state(status, _):
+            liveStatusOverride = status
+            if status == "running" || status == "initializing" {
+                if liveTurnStartedAt == nil { liveTurnStartedAt = Date() }
+            } else {
+                if !tailBuffer.isEmpty {
+                    streamingTailText = tailBuffer
+                    tailBuffer = ""
+                }
+                if status == "idle" || status == "done" {
+                    streamingTailText = ""
+                    liveToolStep = nil
+                    liveTurnStartedAt = nil
+                }
+            }
+        case .heartbeat:
+            if !tailBuffer.isEmpty && streamingTailText != tailBuffer {
+                streamingTailText = tailBuffer
+                lastFlush = Date()
+            }
+        }
+    }
+
     private func load(silent: Bool = false) async {
         let request = UUID()
         let targetKey = activeThread.key
@@ -1438,7 +1667,7 @@ struct FleetConversationView: View {
         defer { if requestID == request { loading = false; polling = false } }
         let codingChatId = targetKey.hasPrefix("coding:") ? String(targetKey.dropFirst("coding:".count)) : nil
         do {
-            var fresh = try await model.client.fleetThreadDetail(key: targetKey, limit: 8)
+            var fresh = try await model.client.fleetThreadDetail(key: targetKey, limit: 40)
             try Task.checkCancellation()
             guard requestID == request, activeThread.key == targetKey else { return }
             let hasMessages = !(fresh.conversation?.messages.isEmpty ?? true)
@@ -1453,16 +1682,8 @@ struct FleetConversationView: View {
             } else {
                 guard requestID == request, activeThread.key == targetKey, !Task.isCancelled else { return }
                 if !hasMessages, !(detail?.conversation?.messages.isEmpty ?? true) { return }
-                if let old = detail?.conversation, let latest = fresh.conversation,
-                   let first = latest.messages.first(where: { !$0.isReceipt }), !first.id.isEmpty,
-                   let split = old.messages.firstIndex(where: { $0.id == first.id }), split > 0 {
-                    var merged = latest
-                    let latestIDs = Set(latest.messages.map(\.id))
-                    merged.messages = old.messages[..<split].filter { !$0.isReceipt && !latestIDs.contains($0.id) } + latest.messages
-                    merged.oldestMessageId = old.oldestMessageId
-                    merged.hasOlder = old.hasOlder
-                    merged.truncated = old.truncated
-                    fresh.conversation = merged
+                if let old = detail?.conversation, let latest = fresh.conversation {
+                    fresh.conversation = FleetConversationMerge.mergeRefresh(existing: old, latest: latest)
                 }
                 if silent && detail?.conversation == fresh.conversation { return }
                 detail = fresh

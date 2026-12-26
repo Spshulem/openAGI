@@ -374,14 +374,16 @@ public typealias FleetThreadConversation = FleetConversation
 
 public struct FleetConversationMessage: Codable, Sendable, Equatable, Identifiable {
     public var archiveSeq: Int?
+    public var seq: Int?
     public var id: String
     public var role: String
     public var text: String
     public var at: Date?
     public var actor: String?
 
-    public init(id: String, role: String, text: String, at: Date? = nil, actor: String? = nil, archiveSeq: Int? = nil) {
+    public init(id: String, role: String, text: String, at: Date? = nil, actor: String? = nil, archiveSeq: Int? = nil, seq: Int? = nil) {
         self.archiveSeq = archiveSeq
+        self.seq = seq
         self.id = id
         self.role = role
         self.text = text
@@ -389,7 +391,7 @@ public struct FleetConversationMessage: Codable, Sendable, Equatable, Identifiab
         self.actor = actor
     }
 
-    private enum CodingKeys: String, CodingKey { case id, role, text, at, actor, archiveSeq }
+    private enum CodingKeys: String, CodingKey { case id, role, text, at, actor, archiveSeq, seq }
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -398,7 +400,92 @@ public struct FleetConversationMessage: Codable, Sendable, Equatable, Identifiab
         text = c.lenient(String.self, .text) ?? ""
         at = c.lenient(Date.self, .at)
         archiveSeq = c.lenient(Int.self, .archiveSeq)
+        seq = c.lenient(Int.self, .seq)
         actor = c.lenient(String.self, .actor)
+    }
+}
+
+public struct FleetThreadToolStep: Codable, Sendable, Equatable {
+    public let toolName: String
+    public let target: String
+    public let status: String
+    public let callId: String?
+    public let ts: Date?
+
+    public init(toolName: String, target: String = "", status: String = "running", callId: String? = nil, ts: Date? = nil) {
+        self.toolName = toolName
+        self.target = target
+        self.status = status
+        self.callId = callId
+        self.ts = ts
+    }
+
+    private enum CodingKeys: String, CodingKey { case toolName, target, status, callId, ts }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        toolName = c.lenient(String.self, .toolName) ?? "tool"
+        target = c.lenient(String.self, .target) ?? ""
+        status = c.lenient(String.self, .status) ?? "running"
+        callId = c.lenient(String.self, .callId)
+        ts = c.lenient(Date.self, .ts)
+    }
+}
+
+public enum FleetThreadLiveEvent: Sendable, Equatable {
+    case snapshot(status: String?, messages: [FleetConversationMessage], hasOlder: Bool, oldestMessageId: String?)
+    case delta(text: String, ts: Date?)
+    case toolStep(FleetThreadToolStep)
+    case message(FleetConversationMessage)
+    case state(status: String, ts: Date?)
+    case heartbeat
+
+    public static func decode(name: String, data: String, decoder: JSONDecoder = ProtocolDecoder.json) -> FleetThreadLiveEvent? {
+        guard let payload = data.data(using: .utf8) else { return nil }
+        switch name {
+        case "snapshot":
+            struct Payload: Decodable {
+                let status: String?
+                let messages: [FleetConversationMessage]?
+                let hasOlder: Bool?
+                let oldestMessageId: String?
+            }
+            guard let p = try? decoder.decode(Payload.self, from: payload) else { return nil }
+            return .snapshot(
+                status: p.status,
+                messages: p.messages ?? [],
+                hasOlder: p.hasOlder ?? false,
+                oldestMessageId: p.oldestMessageId
+            )
+        case "delta":
+            struct Payload: Decodable {
+                let text: String?
+                let ts: Date?
+            }
+            guard let p = try? decoder.decode(Payload.self, from: payload),
+                  let text = p.text, !text.isEmpty else { return nil }
+            return .delta(text: text, ts: p.ts)
+        case "tool_step":
+            guard let step = try? decoder.decode(FleetThreadToolStep.self, from: payload) else { return nil }
+            return .toolStep(step)
+        case "message":
+            struct Payload: Decodable { let message: FleetConversationMessage? }
+            guard let p = try? decoder.decode(Payload.self, from: payload),
+                  let msg = p.message else { return nil }
+            return .message(msg)
+        case "state":
+            struct Payload: Decodable {
+                let status: String?
+                let ts: Date?
+            }
+            guard let p = try? decoder.decode(Payload.self, from: payload),
+                  let status = p.status, !status.isEmpty else { return nil }
+            return .state(status: status, ts: p.ts)
+        case "heartbeat":
+            return .heartbeat
+        default:
+            return nil
+        }
     }
 }
 

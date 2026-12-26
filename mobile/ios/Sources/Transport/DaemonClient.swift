@@ -322,6 +322,22 @@ public actor DaemonClient {
         return try Self.decodeJSON(TasksListResponse.self, from: data).tasks
     }
 
+    public func staleAgentTasksCleanup(maxAgeDays: Int = 7) async throws -> StaleAgentTasksCleanupPreview {
+        let items = [URLQueryItem(name: "maxAgeDays", value: String(max(1, min(365, maxAgeDays))))]
+        let request = try authorizedRequest(path: "/tasks/agent-cleanup", method: "GET", queryItems: items)
+        let (data, _) = try await performIdempotentGET(request)
+        return try Self.decodeJSON(StaleAgentTasksCleanupPreview.self, from: data)
+    }
+
+    public func clearAgentTasks(ids: [String], reason: String = "owner_cleanup_review") async throws -> ClearAgentTasksResult {
+        var request = try authorizedRequest(path: "/tasks/agent-cleanup", method: "POST")
+        let body: [String: Any] = ["confirmed": true, "ids": ids, "reason": reason]
+        request.httpBody = try JSONSerialization.data(withJSONObject: body)
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        let (data, _) = try await perform(request)
+        return try Self.decodeJSON(ClearAgentTasksResult.self, from: data)
+    }
+
     public func task(id: String) async throws -> TaskRecord {
         let request = try authorizedRequest(path: "/tasks/\(id)", method: "GET")
         let (data, _) = try await perform(request)
@@ -530,6 +546,65 @@ public actor DaemonClient {
     private struct MessageCapabilities: Decodable {
         let imageAttachments: Bool
         let maxImageAttachments: Int?
+        let threadLiveStream: Bool?
+    }
+
+    public func supportsThreadLiveStream() async -> Bool {
+        guard let request = try? authorizedRequest(path: "/mobile/capabilities", method: "GET"),
+              let (data, http) = try? await performIdempotentGET(request),
+              http.statusCode == 200,
+              let caps = try? Self.decodeJSON(MessageCapabilities.self, from: data) else {
+            return false
+        }
+        return caps.threadLiveStream == true
+    }
+
+    public func fleetThreadLiveStream(
+        key: String,
+        afterSeq: Int? = nil,
+        limit: Int = 40
+    ) -> AsyncThrowingStream<FleetThreadLiveEvent, Error> {
+        AsyncThrowingStream { continuation in
+            let task = Task {
+                do {
+                    guard Self.isValidFleetThreadKey(key) else {
+                        continuation.finish(throwing: DaemonError.invalidThreadKey)
+                        return
+                    }
+                    var items = [URLQueryItem(name: "limit", value: String(max(1, min(200, limit))))]
+                    if let afterSeq {
+                        items.append(URLQueryItem(name: "afterSeq", value: String(afterSeq)))
+                    }
+                    var request = try authorizedRequest(
+                        path: "/fleet/api/threads/\(key)/live",
+                        method: "GET",
+                        queryItems: items
+                    )
+                    request.setValue("text/event-stream", forHTTPHeaderField: "Accept")
+                    request.timeoutInterval = 3600
+                    let (bytes, response) = try await session.bytes(for: request)
+                    guard let http = response as? HTTPURLResponse, http.statusCode == 200 else {
+                        let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+                        continuation.finish(throwing: DaemonError.server(status, "Thread live stream unavailable."))
+                        return
+                    }
+                    var parser = SSEFrameParser()
+                    for try await line in bytes.lines {
+                        if Task.isCancelled { break }
+                        if let frame = parser.feed(line),
+                           let event = FleetThreadLiveEvent.decode(name: frame.name, data: frame.data) {
+                            continuation.yield(event)
+                        }
+                    }
+                    continuation.finish()
+                } catch is CancellationError {
+                    continuation.finish()
+                } catch {
+                    continuation.finish(throwing: error)
+                }
+            }
+            continuation.onTermination = { _ in task.cancel() }
+        }
     }
 
     private static let legacyFourImageMessage =

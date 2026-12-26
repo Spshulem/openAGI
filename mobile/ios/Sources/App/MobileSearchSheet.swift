@@ -919,7 +919,7 @@ struct MobileSearchSheet: View {
             model.selectedTab = .chat
             dismiss()
         case .task:
-            model.selectedTab = .tasks
+            model.selectedTab = .today
             dismiss()
         }
     }

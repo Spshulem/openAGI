@@ -98,10 +98,10 @@ enum WorkspaceChannel: Hashable {
   /// Crisp destination label shown on the top breadcrumb Back button (e.g. `← Projects`, `← Supervisor`, `← Back`).
   var backDestinationLabel: String {
     switch self {
-    case .general: return "Supervisor"
+    case .general: return "Chat"
     case .needsYou: return "Inbox"
     case .projects: return "Projects"
-    case .tasks: return "Tasks"
+    case .tasks: return "Today"
     case .sessions: return "Sessions"
     case .codingWorkspace: return "Coding"
     case .activity: return "Activity"
@@ -407,6 +407,7 @@ struct SupervisorWorkspaceView: View {
   @AppStorage("workspace.pinnedAgentKeys") private var pinnedAgentKeysRaw = ""
   @AppStorage("workspace.sidebarPinnedCollapsed") private var sidebarPinnedCollapsed = false
   @AppStorage("workspace.sidebarRecentsCollapsed") private var sidebarRecentsCollapsed = false
+  @AppStorage("workspace.sidebarSystemExpanded") private var sidebarSystemExpanded = false
   @AppStorage("workspace.recentSessionKeys") private var recentSessionKeysRaw = ""
   @AppStorage("workspace.sidebarGroupMode") private var sidebarGroupModeRaw = "status"
   @AppStorage("workspace.showEmptyProjects") private var showEmptyProjects = false
@@ -430,6 +431,9 @@ struct SupervisorWorkspaceView: View {
   @State private var inlineChatOpen = false
   @State private var showAttachPopover = false
   @State private var newTaskTitle = ""
+  @State private var staleCleanupPreview: MacStaleAgentTasksCleanupPreview? = nil
+  @State private var showStaleCleanupSheet = false
+  @AppStorage("workspace.dismissedAgentCleanupBanner") private var dismissedAgentCleanupBanner = false
   @FocusState private var composerFocused: Bool
   @State private var hostWindow: NSWindow?
   @State private var pasteKeyMonitor: Any?
@@ -959,10 +963,10 @@ struct SupervisorWorkspaceView: View {
 
   private var navigationTitleText: String {
     switch activeChannel {
-    case .general: return "Supervisor"
+    case .general: return "Chat"
     case .needsYou: return "Inbox"
     case .projects: return "Projects"
-    case .tasks: return "Tasks"
+    case .tasks: return "Today"
     case .sessions: return "Sessions"
     case .codingWorkspace: return "Coding Projects"
     case .activity: return "Activity"
@@ -1539,31 +1543,9 @@ struct SupervisorWorkspaceView: View {
 
       ScrollView(.vertical, showsIndicators: false) {
         LazyVStack(alignment: .leading, spacing: 0) {
-          // Primary Navigation
+          // Primary Navigation — 4 unified destinations: Inbox · Projects · Chat · Today
           VStack(alignment: .leading, spacing: 3) {
             Group {
-              sidebarNavRow(
-                title: "New workspace",
-                systemImage: "plus",
-                isActive: false
-              ) {
-                newSessionWorkspace = activeProjectAndSubchannel.project ?? ""
-                newSessionLocation = defaultAgentLocation
-                newSessionNote = nil
-                showQuickNewAgentSheet = true
-                Task { await fleet.loadWorkspaces() }
-              }
-
-              sidebarNavRow(
-                title: "Supervisor",
-                systemImage: "binoculars",
-                trailingText: runningCount > 0 ? "\(runningCount) live" : nil,
-                trailingTone: .accent,
-                isActive: activeSidebarRowID == "nav:general"
-              ) {
-                nav.openSupervisor()
-              }
-
               sidebarNavRow(
                 title: "Inbox",
                 systemImage: "tray",
@@ -1582,7 +1564,7 @@ struct SupervisorWorkspaceView: View {
                 : (projSummary.totalProjects > 0 ? "\(projSummary.totalProjects)" : nil)
               sidebarNavRow(
                 title: "Projects",
-                systemImage: "square.grid.2x2",
+                systemImage: "folder",
                 trailingText: projBadgeText,
                 trailingTone: projSummary.waitingOnYouProjects > 0 ? .warnPill : .muted,
                 isActive: activeSidebarRowID == "nav:projects"
@@ -1591,59 +1573,23 @@ struct SupervisorWorkspaceView: View {
               }
 
               sidebarNavRow(
-                title: "Tasks",
-                systemImage: "checklist",
-                trailingText: supervisor.tasks.count > 0 ? "\(supervisor.tasks.count)" : nil,
+                title: "Chat",
+                systemImage: "bubble.left.and.bubble.right",
+                trailingText: runningCount > 0 ? "\(runningCount) live" : nil,
+                trailingTone: .accent,
+                isActive: activeSidebarRowID == "nav:general"
+              ) {
+                nav.openSupervisor()
+              }
+
+              let userTaskCount = supervisor.allTasks.filter { ($0.queue ?? "user") == "user" && $0.status != "completed" && $0.status != "cancelled" }.count
+              sidebarNavRow(
+                title: "Today",
+                systemImage: "sun.max",
+                trailingText: userTaskCount > 0 ? "\(userTaskCount)" : nil,
                 isActive: activeSidebarRowID == "nav:tasks"
               ) {
                 nav.selectedChannel = .tasks
-              }
-            }
-
-            Group {
-              sidebarNavRow(
-                title: "Sessions",
-                systemImage: "terminal",
-                trailingText: cachedBriefs.count > 0 ? "\(cachedBriefs.count)" : nil,
-                isActive: activeSidebarRowID == "nav:sessions"
-              ) {
-                nav.selectedChannel = .sessions
-              }
-
-              sidebarNavRow(
-                title: "Coding",
-                systemImage: "folder",
-                trailingText: codingClient.chats.count > 0 ? "\(codingClient.chats.count)" : nil,
-                isActive: activeSidebarRowID == "nav:coding"
-              ) {
-                nav.selectedChannel = .codingWorkspace
-              }
-
-              sidebarNavRow(
-                title: "Activity",
-                systemImage: "bolt.horizontal",
-                trailingText: fleet.activityEvents.count > 0 ? "\(fleet.activityEvents.count)" : nil,
-                isActive: activeSidebarRowID == "nav:activity"
-              ) {
-                nav.selectedChannel = .activity
-              }
-
-              sidebarNavRow(
-                title: "Hosts",
-                systemImage: "server.rack",
-                trailingText: infraStore.nodes.filter(\.isOnline).count > 0 ? "\(infraStore.nodes.filter(\.isOnline).count)" : nil,
-                isActive: activeSidebarRowID == "nav:hosts"
-              ) {
-                nav.selectedChannel = .hosts
-              }
-
-              sidebarNavRow(
-                title: "Schedules",
-                systemImage: "clock",
-                trailingText: infraStore.cronJobs.filter(\.enabled).count > 0 ? "\(infraStore.cronJobs.filter(\.enabled).count)" : nil,
-                isActive: activeSidebarRowID == "nav:schedules"
-              ) {
-                nav.selectedChannel = .schedules
               }
 
               sidebarNavRow(
@@ -2384,9 +2330,65 @@ struct SupervisorWorkspaceView: View {
     }
   }
 
-  /// Clean Paseo-style icon-only bottom utility dock (`height: 38pt`).
+  /// Collapsible System section + Paseo-style icon-only bottom utility dock.
   private var sidebarBottomUtilityBar: some View {
     VStack(spacing: 0) {
+      Rectangle()
+        .fill(appearance.edge)
+        .frame(height: 0.5)
+      VStack(alignment: .leading, spacing: 2) {
+        Button {
+          withAnimation(.easeOut(duration: 0.14)) {
+            sidebarSystemExpanded.toggle()
+          }
+        } label: {
+          HStack(spacing: 5) {
+            Image(systemName: sidebarSystemExpanded ? "chevron.down" : "chevron.right")
+              .font(.system(size: 8.5, weight: .semibold))
+              .foregroundStyle(appearance.muted)
+              .frame(width: 10, alignment: .center)
+            Text("System")
+              .font(.system(size: 11, weight: .medium))
+              .foregroundStyle(appearance.muted)
+            Spacer()
+          }
+          .padding(.horizontal, 10)
+          .padding(.vertical, 5)
+          .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+
+        if sidebarSystemExpanded {
+          VStack(alignment: .leading, spacing: 2) {
+            sidebarNavRow(
+              title: "Schedules",
+              systemImage: "clock",
+              trailingText: infraStore.cronJobs.filter(\.enabled).count > 0 ? "\(infraStore.cronJobs.filter(\.enabled).count)" : nil,
+              isActive: activeSidebarRowID == "nav:schedules"
+            ) {
+              nav.selectedChannel = .schedules
+            }
+            sidebarNavRow(
+              title: "Hosts & Load Balancer",
+              systemImage: "server.rack",
+              trailingText: infraStore.nodes.filter(\.isOnline).count > 0 ? "\(infraStore.nodes.filter(\.isOnline).count)" : nil,
+              isActive: activeSidebarRowID == "nav:hosts"
+            ) {
+              nav.selectedChannel = .hosts
+            }
+            sidebarNavRow(
+              title: "Activity",
+              systemImage: "bolt.horizontal",
+              trailingText: fleet.activityEvents.count > 0 ? "\(fleet.activityEvents.count)" : nil,
+              isActive: activeSidebarRowID == "nav:activity"
+            ) {
+              nav.selectedChannel = .activity
+            }
+          }
+          .padding(.horizontal, 6)
+          .padding(.bottom, 4)
+        }
+      }
       Rectangle()
         .fill(appearance.edge)
         .frame(height: 0.5)
@@ -4770,6 +4772,84 @@ struct SupervisorWorkspaceView: View {
     let taskLabels = SupervisorBoardLabel.extract(from: supervisor.allTasks.flatMap { $0.tags ?? [] })
     WorkspaceLabelChipsRow(labels: taskLabels, activeFilters: $activeLabelFilters)
 
+    let toDecideTasks = MacTaskTriageSplit.toDecideTasks(from: supervisor.allTasks)
+    if !toDecideTasks.isEmpty {
+      VStack(alignment: .leading, spacing: 6) {
+        Text("To decide (\(toDecideTasks.count))")
+          .font(WorkspaceTheme.Typography.caption.weight(.semibold))
+          .foregroundStyle(appearance.muted)
+        ForEach(toDecideTasks) { task in
+          HStack(spacing: 8) {
+            Image(systemName: "questionmark.circle")
+              .font(.system(size: 12))
+              .foregroundStyle(appearance.caution)
+            Text(task.title)
+              .font(WorkspaceTheme.Typography.body)
+              .foregroundStyle(appearance.ink)
+              .lineLimit(1)
+            Spacer(minLength: 4)
+            if let reason = task.triageReason, !reason.isEmpty {
+              Text(reason)
+                .font(WorkspaceTheme.Typography.caption)
+                .foregroundStyle(appearance.muted)
+                .lineLimit(1)
+            }
+          }
+          .padding(.horizontal, 10)
+          .padding(.vertical, 6)
+          .background(appearance.surface, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+        }
+      }
+      .padding(.bottom, 6)
+    }
+
+    if let cleanup = staleCleanupPreview, cleanup.count > 0, !dismissedAgentCleanupBanner {
+      HStack(spacing: 10) {
+        Image(systemName: "archivebox")
+          .font(.system(size: 12))
+          .foregroundStyle(appearance.muted)
+        Text("Clear \(cleanup.count) old agent tasks (older than \(cleanup.maxAgeDays) days)")
+          .font(WorkspaceTheme.Typography.caption.weight(.medium))
+          .foregroundStyle(appearance.ink)
+        Spacer(minLength: 8)
+        Button("Review") { showStaleCleanupSheet = true }
+          .buttonStyle(.borderedProminent)
+          .controlSize(.small)
+        Button("Hide") { dismissedAgentCleanupBanner = true }
+          .buttonStyle(.borderless)
+          .controlSize(.small)
+      }
+      .padding(.horizontal, 12)
+      .padding(.vertical, 8)
+      .background(appearance.surface, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+      .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(appearance.edge, lineWidth: 0.5))
+      .padding(.bottom, 6)
+    }
+
+    Color.clear.frame(height: 0)
+      .task {
+        if !dismissedAgentCleanupBanner && staleCleanupPreview == nil {
+          staleCleanupPreview = await supervisor.fetchStaleAgentTasksCleanup(maxAgeDays: 7)
+        }
+      }
+      .sheet(isPresented: $showStaleCleanupSheet) {
+        if let preview = staleCleanupPreview {
+          MacAgentTaskCleanupSheet(
+            preview: preview,
+            onConfirm: { ids in
+              guard let res = await supervisor.clearAgentTasks(ids: ids) else { return nil }
+              showStaleCleanupSheet = false
+              if res.clearedCount > 0 {
+                dismissedAgentCleanupBanner = true
+                staleCleanupPreview = nil
+              }
+              return res.clearedCount
+            },
+            onCancel: { showStaleCleanupSheet = false }
+          )
+        }
+      }
+
     let visibleTasks = supervisor.allTasks.filter { task in
       guard matchesQuery([task.title, task.notes, task.description, task.sourceMeta?.project, task.sourceMeta?.actor]) else {
         return false
@@ -5754,6 +5834,14 @@ struct SupervisorWorkspaceView: View {
                   )
                   .padding(.top, renderedMessages.isEmpty ? 4 : 10)
                 }
+                MacThreadLiveTailView(
+                  threadKey: threadKey,
+                  afterSeq: messages.compactMap(\.seq).max(),
+                  onMessageCommitted: {
+                    Task { await fleet.retryLoadDetail(threadKey) }
+                  }
+                )
+                .padding(.top, 8)
               }
 
               if isRefreshing && !hasFullMessages {
@@ -6297,10 +6385,13 @@ struct SupervisorWorkspaceView: View {
   /// message) and computes `showSpeakerHeader` so consecutive assistant chunks from the
   /// same speaker flow cleanly without repeating the speaker header.
   private static func prepareAgentTranscriptMessages(_ rawMessages: [FleetConversationMessage]) -> [PreparedAgentChatMessage] {
+    let orderedMessages = rawMessages.allSatisfy({ $0.seq != nil })
+      ? rawMessages.sorted { ($0.seq ?? 0) < ($1.seq ?? 0) }
+      : rawMessages
     var collapsed: [PreparedAgentChatMessage] = []
-    collapsed.reserveCapacity(rawMessages.count)
+    collapsed.reserveCapacity(orderedMessages.count)
 
-    for msg in rawMessages {
+    for msg in orderedMessages {
       let (senderNote, body) = cleanChatMessageText(msg.isOwner ? (ScheduledMessageDisplay.label(msg.text) ?? msg.text) : msg.text)
       guard !body.isEmpty else { continue }
 
