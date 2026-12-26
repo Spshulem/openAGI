@@ -207,12 +207,38 @@ final class WorkspaceCacheTests: XCTestCase {
         XCTAssertEqual(loaded.snapshot.inboxFetchedAt, Date(timeIntervalSince1970: 200))
     }
 
-    func testSupervisorDeckPresentationAndAutonomySignature() {
-        // Short/thin Duo screens always use native sheet review outside UI tests.
-        XCTAssertTrue(SupervisorDeckPresentation.shouldUseSheetReview(paneHeight: 620, isCompactWidth: false, isUITesting: false))
-        XCTAssertTrue(SupervisorDeckPresentation.shouldUseSheetReview(paneHeight: 900, isCompactWidth: true, isUITesting: false))
-        XCTAssertFalse(SupervisorDeckPresentation.shouldUseSheetReview(paneHeight: 900, isCompactWidth: false, isUITesting: false))
-        XCTAssertFalse(SupervisorDeckPresentation.shouldUseSheetReview(paneHeight: 620, isCompactWidth: true, isUITesting: true))
+    func testQuietHealthPresentationAndAutonomySignature() {
+        let degraded = FleetState(
+            freshness: SupervisorFreshness(
+                status: "degraded",
+                health: SupervisorFreshness.Health(
+                    state: "degraded",
+                    stoppedScanning: false,
+                    stoppedHeadline: nil,
+                    degradedSources: [
+                        .init(id: "paseo:h1", label: "BuildBot3", status: "offline", line: "BuildBot3 offline")
+                    ]
+                )
+            )
+        )
+        let degradedPres = QuietHealthEvaluator.presentation(fleetState: degraded)
+        XCTAssertEqual(degradedPres.dotTone, .caution)
+        XCTAssertNil(degradedPres.inboxHeaderWarning)
+
+        let stopped = FleetState(
+            freshness: SupervisorFreshness(
+                status: "stale",
+                health: SupervisorFreshness.Health(
+                    state: "stopped",
+                    stoppedScanning: true,
+                    stoppedHeadline: "List may be out of date · last checked 2:10 PM",
+                    degradedSources: []
+                )
+            )
+        )
+        let stoppedPres = QuietHealthEvaluator.presentation(fleetState: stopped)
+        XCTAssertEqual(stoppedPres.dotTone, .alert)
+        XCTAssertEqual(stoppedPres.inboxHeaderWarning, "List may be out of date · last checked 2:10 PM")
 
         XCTAssertEqual(SupervisorAutonomyBannerState.signature(for: nil), "")
     }

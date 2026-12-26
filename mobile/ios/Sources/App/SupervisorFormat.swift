@@ -1,5 +1,6 @@
 import Foundation
 import SupervisorChannelsKit
+import SupervisorChannelsKit
 
 // Everything the Supervisor screen decides about words and order, kept pure
 // so it can be pinned by tests: health order, thread names, state labels in
@@ -167,6 +168,11 @@ enum SupervisorFormat {
     // workbench probes don't alarm mobile users.
     static func warning(_ state: FleetState) -> String? {
         if let error = state.lastErrorText { return "Last scan failed: \(error)" }
+        if let health = state.freshness?.health {
+            return health.stoppedScanning
+                ? (health.stoppedHeadline ?? "List may be out of date")
+                : nil
+        }
         if let banner = state.freshness?.banner {
             var seenSources = Set<String>()
             let nonWorkbenchLines = banner.lines
@@ -591,6 +597,14 @@ enum SupervisorFormat {
     }
 
     static func cardActNote(_ result: FleetCardActResult) -> Note {
+        if result.partialFailure {
+            let deliveredCount = result.groupedResults.filter(\.ok).count
+            let failedTitles = result.failedTargets.map(\.title)
+            if let copy = InboxPartialDeliveryCopy.format(deliveredCount: deliveredCount, failedTitles: failedTitles) {
+                return Note(text: copy, isAlert: true)
+            }
+            return Note(text: nonBlank(result.message) ?? "Some threads did not receive your answer.", isAlert: true)
+        }
         // A halted merge: "Nothing was merged" only when the hub's halt class
         // proves it (policy, refused, transient). "unknown" (GitHub could not
         // confirm, or saw it merged at another head) may have merged: the

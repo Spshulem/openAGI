@@ -442,10 +442,15 @@ struct SyncedDecisionCard: Codable, Hashable, Identifiable, Sendable {
   let targetThreadKey: String?
   let envName: String?
   let options: [Option]
+  let questionId: String?
   let resolvedStatus: String?
 
   enum CodingKeys: String, CodingKey {
-    case id, title, summary, kind, before, after, badges, recommendation, media, targetThreadKey, envName, options, resolvedStatus
+    case id, title, summary, kind, before, after, badges, recommendation, media, targetThreadKey, envName, options
+    case questionId, resolvedStatus
+  }
+  private enum SnakeCodingKeys: String, CodingKey {
+    case questionIdSnake = "question_id"
   }
 
   init(
@@ -461,6 +466,7 @@ struct SyncedDecisionCard: Codable, Hashable, Identifiable, Sendable {
     targetThreadKey: String? = nil,
     envName: String? = nil,
     options: [Option] = [],
+    questionId: String? = nil,
     resolvedStatus: String? = nil
   ) {
     self.id = id
@@ -475,6 +481,8 @@ struct SyncedDecisionCard: Codable, Hashable, Identifiable, Sendable {
     self.targetThreadKey = targetThreadKey
     self.envName = envName
     self.options = options
+    let cleanedQid = questionId?.trimmingCharacters(in: .whitespacesAndNewlines)
+    self.questionId = (cleanedQid?.isEmpty == false) ? cleanedQid : nil
     self.resolvedStatus = resolvedStatus
   }
 
@@ -497,6 +505,11 @@ struct SyncedDecisionCard: Codable, Hashable, Identifiable, Sendable {
     self.targetThreadKey = try? c.decodeIfPresent(String.self, forKey: .targetThreadKey)
     self.envName = try? c.decodeIfPresent(String.self, forKey: .envName)
     self.options = ((try? c.decodeIfPresent([LossySyncedItem<Option>].self, forKey: .options)) ?? []).compactMap(\.value)
+    let sc = try? decoder.container(keyedBy: SnakeCodingKeys.self)
+    let rawQid = ((try? c.decodeIfPresent(String.self, forKey: .questionId)) ?? nil)
+      ?? ((try? sc?.decodeIfPresent(String.self, forKey: .questionIdSnake)) ?? nil)
+    let trimmedQid = rawQid?.trimmingCharacters(in: .whitespacesAndNewlines)
+    self.questionId = (trimmedQid?.isEmpty == false) ? trimmedQid : nil
     let rawResolved = (try? c.decodeIfPresent(String.self, forKey: .resolvedStatus))?
       .trimmingCharacters(in: .whitespacesAndNewlines)
       .lowercased()

@@ -528,10 +528,11 @@ final class FleetConsumer: ObservableObject {
             await refresh()
           }
           let result = (try? JSONDecoder().decode(FleetCardActResponse.self, from: actData))?.result
-          if result?.ok == false {
+          let isFailure = result?.ok == false || result?.partialFailure == true
+          if isFailure {
             rollbackOptimisticallyActed(questionId: id, snapshot: rollback)
           }
-          report(question, result?.detail ?? "Sent to the agent.", isError: result?.ok == false)
+          report(question, result?.formattedNote ?? "Sent to the agent.", isError: isFailure)
           return
         }
         rollbackOptimisticallyActed(questionId: id, snapshot: rollback)
@@ -594,11 +595,12 @@ final class FleetConsumer: ObservableObject {
       let code = (response as? HTTPURLResponse)?.statusCode ?? 0
       if (200..<300).contains(code) {
         let result = (try? JSONDecoder().decode(FleetCardActResponse.self, from: data))?.result
-        if result?.ok == false {
+        let isFailure = result?.ok == false || result?.partialFailure == true
+        if isFailure {
           rollbackOptimisticallyActed(questionId: id, snapshot: rollback)
         }
         if let state = (try? JSONDecoder().decode(FleetErrorBody.self, from: data))?.state { apply(state) } else { await refresh() }
-        report(question, result?.detail ?? "Done.", isError: result?.ok == false)
+        report(question, result?.formattedNote ?? "Done.", isError: isFailure)
       } else if code == 404 || code == 409 {
         if let state = (try? JSONDecoder().decode(FleetErrorBody.self, from: data))?.state { apply(state) } else { await refresh() }
         report(question, Self.serverError(data) ?? "Already handled.", isError: false)

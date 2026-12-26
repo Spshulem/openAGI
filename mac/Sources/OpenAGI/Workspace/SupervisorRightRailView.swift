@@ -379,7 +379,10 @@ struct SupervisorRightRailView: View {
                     (onSendChatReply ?? onSendToSupervisor)(reply)
                   },
                   onSendSecret: onSendSecret,
-                  onInspectThread: onOpenThread
+                  onInspectThread: onOpenThread,
+                  onOpenInInbox: { qid in
+                    onOpenQuestion?(qid ?? "")
+                  }
                 )
               }
             }
@@ -735,25 +738,74 @@ struct SupervisorRightRailView: View {
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
       } else {
-        let sections = groupedFilteredRequests
+        let verifiedDone = visible.filter { !$0.isClosedWithoutProof }
+        let closedWithoutProof = visible.filter { $0.isClosedWithoutProof }
+        let sections = requestFilter == .done ? [] : groupedFilteredRequests
         ScrollView {
           LazyVStack(alignment: .leading, spacing: 8) {
-            ForEach(sections) { section in
-              requestSectionHeader(section, isFirst: section.id == sections.first?.id)
+            if requestFilter == .done {
+              if !verifiedDone.isEmpty {
+                let doneSection = OwnerRequestGroupSection(
+                  id: "done-verified",
+                  title: "Done",
+                  isProjectGroup: false,
+                  isGeneral: false,
+                  waitingOnYouCount: 0,
+                  items: verifiedDone
+                )
+                requestSectionHeader(doneSection, isFirst: true)
+                if !collapsedSections.contains(doneSection.id) {
+                  ForEach(doneSection.items) { req in
+                    OwnerRequestRowCard(
+                      req: req, isGroupedByProject: false, fleet: fleet,
+                      onJumpToMessage: onJumpToMessage, onOpenThread: onOpenThread,
+                      onOpenRequestThread: onOpenRequestThread.map { h in { h(req) } },
+                      onReplyToRequest: onReplyToRequest.map { h in { t in h(req, t) } },
+                      onSendToSupervisor: onSendToSupervisor, onOpenQuestion: onOpenQuestion
+                    )
+                  }
+                }
+              }
+              if !closedWithoutProof.isEmpty {
+                let cwpSection = OwnerRequestGroupSection(
+                  id: "closed-without-proof",
+                  title: "Closed without proof",
+                  isProjectGroup: false,
+                  isGeneral: false,
+                  waitingOnYouCount: 0,
+                  items: closedWithoutProof
+                )
+                requestSectionHeader(cwpSection, isFirst: verifiedDone.isEmpty)
+                if !collapsedSections.contains(cwpSection.id) {
+                  ForEach(cwpSection.items) { req in
+                    OwnerRequestRowCard(
+                      req: req, isGroupedByProject: false, fleet: fleet,
+                      onJumpToMessage: onJumpToMessage, onOpenThread: onOpenThread,
+                      onOpenRequestThread: onOpenRequestThread.map { h in { h(req) } },
+                      onReplyToRequest: onReplyToRequest.map { h in { t in h(req, t) } },
+                      onSendToSupervisor: onSendToSupervisor, onOpenQuestion: onOpenQuestion
+                    )
+                  }
+                }
+              }
+            } else {
+              ForEach(sections) { section in
+                requestSectionHeader(section, isFirst: section.id == sections.first?.id)
 
-              if !collapsedSections.contains(section.id) {
-                ForEach(section.items) { req in
-                  OwnerRequestRowCard(
-                    req: req,
-                    isGroupedByProject: section.isProjectGroup,
-                    fleet: fleet,
-                    onJumpToMessage: onJumpToMessage,
-                    onOpenThread: onOpenThread,
-                    onOpenRequestThread: onOpenRequestThread.map { handler in { handler(req) } },
-                    onReplyToRequest: onReplyToRequest.map { handler in { text in handler(req, text) } },
-                    onSendToSupervisor: onSendToSupervisor,
-                    onOpenQuestion: onOpenQuestion
-                  )
+                if !collapsedSections.contains(section.id) {
+                  ForEach(section.items) { req in
+                    OwnerRequestRowCard(
+                      req: req,
+                      isGroupedByProject: section.isProjectGroup,
+                      fleet: fleet,
+                      onJumpToMessage: onJumpToMessage,
+                      onOpenThread: onOpenThread,
+                      onOpenRequestThread: onOpenRequestThread.map { handler in { handler(req) } },
+                      onReplyToRequest: onReplyToRequest.map { handler in { text in handler(req, text) } },
+                      onSendToSupervisor: onSendToSupervisor,
+                      onOpenQuestion: onOpenQuestion
+                    )
+                  }
                 }
               }
             }
@@ -1099,6 +1151,70 @@ private struct OwnerRequestRowCard: View {
       // Expandable inline living-thread timeline
       if showTurnsTimeline && req.resolvedTurnCount > 1 {
         turnsTimelineSection
+      }
+
+      // Structured Receipt (PR 2b)
+      if let receipt = req.receipt {
+        let trail: [String] = {
+          var parts: [String] = []
+          if let heard = receipt.heardAt, !heard.isEmpty, let age = FleetConsumer.age(heard) {
+            parts.append("Heard ✓ \(age == "now" ? "now" : "\(age) ago")")
+          }
+          if let handed = receipt.handedTo, !handed.isEmpty {
+            parts.append("Handed to \(handed) ✓")
+          }
+          if let proof = receipt.lastProof, !proof.isEmpty {
+            parts.append("Last proof: \(proof)")
+          }
+          return parts
+        }()
+        VStack(alignment: .leading, spacing: 2) {
+          if !trail.isEmpty {
+            Text(trail.joined(separator: " · "))
+              .font(.system(size: 10))
+              .foregroundStyle(appearance.muted)
+              .fixedSize(horizontal: false, vertical: true)
+          }
+          if let blocker = receipt.blocker, !req.isDone && !req.isClosedWithoutProof {
+            let who = blocker.who.trimmingCharacters(in: .whitespacesAndNewlines)
+            let what = blocker.what?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            if !what.isEmpty || (!who.isEmpty && who != "nobody") {
+              let whoText = who.isEmpty ? "Blocker" : who.capitalized
+              Text(what.isEmpty ? "Blocked by: \(whoText)" : "Blocked by: \(whoText) — \(what)")
+                .font(.system(size: 10.5))
+                .foregroundStyle(req.normalizedStage == "stalled" ? appearance.caution : appearance.muted)
+                .fixedSize(horizontal: false, vertical: true)
+            }
+          }
+        }
+      }
+      if !req.isDone && !req.isClosedWithoutProof && req.normalizedStage == "waiting_on_you",
+         let onOpenQuestion {
+        Button {
+          onOpenQuestion(req.questionId ?? "")
+        } label: {
+          HStack(spacing: 3) {
+            Text("Waiting on you → Open in Inbox")
+            Image(systemName: "chevron.right").font(.system(size: 8.5, weight: .semibold))
+          }
+          .font(.system(size: 10.5, weight: .semibold))
+          .foregroundStyle(appearance.caution)
+        }
+        .buttonStyle(.plain)
+      }
+      if req.isClosedWithoutProof {
+        HStack {
+          Text("Closed without proof")
+            .font(.system(size: 10, weight: .semibold))
+            .foregroundStyle(appearance.caution)
+          Spacer()
+          Button("Reopen") {
+            Task { _ = await fleet.updateOwnerRequestStatus(id: req.id, status: "open") }
+          }
+          .buttonStyle(.bordered)
+          .controlSize(.small)
+          .disabled(isUpdating)
+        }
       }
 
       // Status reason

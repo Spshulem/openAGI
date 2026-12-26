@@ -644,6 +644,7 @@ struct FleetStatus: Equatable {
   /// The hub's freshness banner (src/fleet/freshness.js): its headline, then
   /// one line per source that is not live. Empty while everything is live.
   let freshness: [String]
+  var freshnessHealth: FleetFreshnessHealth? = nil
   let autoApprove: Bool?
   let autoApproveCategories: [String: String]
   let allowAdminMergeOnOwnerApproval: Bool
@@ -662,6 +663,7 @@ struct FleetStatus: Equatable {
     lastError: String?,
     nextTickAt: String? = nil,
     freshness: [String] = [],
+    freshnessHealth: FleetFreshnessHealth? = nil,
     autoApprove: Bool? = nil,
     autoApproveCategories: [String: String] = [:],
     allowAdminMergeOnOwnerApproval: Bool = false,
@@ -679,6 +681,7 @@ struct FleetStatus: Equatable {
     self.lastError = lastError
     self.nextTickAt = nextTickAt
     self.freshness = freshness
+    self.freshnessHealth = freshnessHealth
     self.autoApprove = autoApprove
     self.autoApproveCategories = autoApproveCategories
     self.allowAdminMergeOnOwnerApproval = allowAdminMergeOnOwnerApproval
@@ -688,6 +691,41 @@ struct FleetStatus: Equatable {
     self.defaultAgentLocation = defaultAgentLocation ?? preferences?.defaultAgentLocation
     self.defaultAgentHost = defaultAgentHost ?? preferences?.defaultAgentHost
     self.preferences = preferences
+  }
+}
+
+/// `freshness.health` from PR 2a+ hubs (debounced 2-scan health with human labels).
+struct FleetFreshnessHealth: Decodable, Equatable {
+  let state: String
+  let stoppedScanning: Bool
+  let stoppedHeadline: String?
+  let degradedSources: [InboxHealthSource]
+
+  enum CodingKeys: String, CodingKey {
+    case state, stoppedScanning, stoppedHeadline, degradedSources
+  }
+
+  init(
+    state: String = "ok",
+    stoppedScanning: Bool = false,
+    stoppedHeadline: String? = nil,
+    degradedSources: [InboxHealthSource] = []
+  ) {
+    self.state = state
+    self.stoppedScanning = stoppedScanning
+    self.stoppedHeadline = stoppedHeadline
+    self.degradedSources = degradedSources
+  }
+
+  init(from decoder: Decoder) throws {
+    let c = try decoder.container(keyedBy: CodingKeys.self)
+    let rawState = ((try? c.decodeIfPresent(String.self, forKey: .state)) ?? "ok")
+      .trimmingCharacters(in: .whitespacesAndNewlines)
+      .lowercased()
+    state = rawState.isEmpty ? "ok" : rawState
+    stoppedScanning = (try? c.decodeIfPresent(Bool.self, forKey: .stoppedScanning)) ?? (state == "stopped")
+    stoppedHeadline = try? c.decodeIfPresent(String.self, forKey: .stoppedHeadline)
+    degradedSources = ((try? c.decodeIfPresent([Lossy<InboxHealthSource>].self, forKey: .degradedSources)) ?? []).compactMap(\.value)
   }
 }
 
@@ -725,13 +763,14 @@ struct FleetState: Decodable, Equatable {
   var cards: [FleetCardBrief] = []
   var preferences: FleetPreferences? = nil
   var freshnessBanner: FleetFreshnessBanner? = nil
+  var freshnessHealth: FleetFreshnessHealth? = nil
   var migratedRecents: [String] = []
 
   enum CodingKeys: String, CodingKey {
     case mode, enabled, running, lastTickAt, nextTickAt, lastError, questions, snapshot, activityEvents, cards, preferences, freshness
   }
   private enum SnapshotKeys: String, CodingKey { case threads, migratedRecents }
-  private enum FreshnessKeys: String, CodingKey { case banner }
+  private enum FreshnessKeys: String, CodingKey { case banner, health }
 
   var status: FleetStatus {
     FleetStatus(
@@ -742,6 +781,7 @@ struct FleetState: Decodable, Equatable {
       lastError: lastError,
       nextTickAt: nextTickAt,
       freshness: freshnessBanner?.text ?? [],
+      freshnessHealth: freshnessHealth,
       autoApprove: preferences?.autoApprove,
       autoApproveCategories: preferences?.autoApproveCategories ?? [:],
       allowAdminMergeOnOwnerApproval: preferences?.allowAdminMergeOnOwnerApproval ?? false,
@@ -777,6 +817,7 @@ extension FleetState {
     preferences = try? c.decodeIfPresent(FleetPreferences.self, forKey: .preferences)
     let freshness = try? c.nestedContainer(keyedBy: FreshnessKeys.self, forKey: .freshness)
     freshnessBanner = (try? freshness?.decodeIfPresent(FleetFreshnessBanner.self, forKey: .banner)) ?? nil
+    freshnessHealth = (try? freshness?.decodeIfPresent(FleetFreshnessHealth.self, forKey: .health)) ?? nil
   }
 }
 
@@ -796,6 +837,30 @@ struct FleetCardSignIn: Decodable, Equatable {
   let email: String?
   let host: String?
   let label: String?
+}
+
+struct FleetGroupedThread: Decodable, Equatable {
+  let questionId: String?
+  let threadKey: String?
+  let title: String?
+  let project: String?
+
+  enum CodingKeys: String, CodingKey { case questionId, threadKey, title, project }
+
+  init(questionId: String? = nil, threadKey: String? = nil, title: String? = nil, project: String? = nil) {
+    self.questionId = questionId
+    self.threadKey = threadKey
+    self.title = title
+    self.project = project
+  }
+
+  init(from decoder: Decoder) throws {
+    let c = try decoder.container(keyedBy: CodingKeys.self)
+    questionId = try? c.decodeIfPresent(String.self, forKey: .questionId)
+    threadKey = try? c.decodeIfPresent(String.self, forKey: .threadKey)
+    title = try? c.decodeIfPresent(String.self, forKey: .title)
+    project = try? c.decodeIfPresent(String.self, forKey: .project)
+  }
 }
 
 struct FleetCardBrief: Decodable, Equatable {
@@ -841,6 +906,10 @@ struct FleetCardBrief: Decodable, Equatable {
   var mergeAttempt: FleetMergeAttempt? = nil
   var resources: [FleetCardResource] = []
   var signIn: FleetCardSignIn? = nil
+  var groupedQuestionIds: [String] = []
+  var groupedThreadKeys: [String] = []
+  var groupedThreads: [FleetGroupedThread] = []
+  var groupedCount: Int = 0
 
   /// The question this card is about.
   var questionKey: String { questionId ?? id }
@@ -874,6 +943,7 @@ struct FleetCardBrief: Decodable, Equatable {
     case decisionView, primaryAction, secondaryAction, extraActions, suggestedReplies
     case questionItems, questionItemsSummary, mergeAttempt, originalMessage, originalMessageTruncated
     case resources, signIn
+    case groupedQuestionIds, groupedThreadKeys, groupedThreads, groupedCount
   }
   private enum BriefKeys: String, CodingKey { case context, currentState, whatChanged, decision, details, verified, blocked }
 
@@ -887,7 +957,9 @@ struct FleetCardBrief: Decodable, Equatable {
        extraActions: [FleetCardAction] = [], suggestedReplies: [String] = [],
        questionItems: [FleetQuestionItem] = [], questionItemsSummary: FleetQuestionItemsSummary? = nil,
        mergeAttempt: FleetMergeAttempt? = nil,
-       resources: [FleetCardResource] = [], signIn: FleetCardSignIn? = nil) {
+       resources: [FleetCardResource] = [], signIn: FleetCardSignIn? = nil,
+       groupedQuestionIds: [String] = [], groupedThreadKeys: [String] = [],
+       groupedThreads: [FleetGroupedThread] = [], groupedCount: Int = 0) {
     self.id = id
     self.questionId = questionId
     self.needsYou = needsYou
@@ -916,6 +988,10 @@ struct FleetCardBrief: Decodable, Equatable {
     self.mergeAttempt = mergeAttempt
     self.resources = resources
     self.signIn = signIn
+    self.groupedQuestionIds = groupedQuestionIds
+    self.groupedThreadKeys = groupedThreadKeys
+    self.groupedThreads = groupedThreads
+    self.groupedCount = groupedCount
   }
 
   init(from decoder: Decoder) throws {
@@ -963,6 +1039,11 @@ struct FleetCardBrief: Decodable, Equatable {
       .compactMap(\.value)
       .filter { seenItems.insert($0.itemId).inserted }
     questionItemsSummary = try? c.decodeIfPresent(FleetQuestionItemsSummary.self, forKey: .questionItemsSummary)
+    groupedQuestionIds = ((try? c.decodeIfPresent([Lossy<String>].self, forKey: .groupedQuestionIds)) ?? []).compactMap(\.value)
+    groupedThreadKeys = ((try? c.decodeIfPresent([Lossy<String>].self, forKey: .groupedThreadKeys)) ?? []).compactMap(\.value)
+    groupedThreads = ((try? c.decodeIfPresent([Lossy<FleetGroupedThread>].self, forKey: .groupedThreads)) ?? []).compactMap(\.value)
+    let rawGroupedCount = (try? c.decodeIfPresent(Int.self, forKey: .groupedCount)) ?? 0
+    groupedCount = max(rawGroupedCount, groupedQuestionIds.count, groupedThreads.count)
     originalMessage = try? c.decodeIfPresent(String.self, forKey: .originalMessage)
     originalMessageTruncated = (try? c.decode(Bool.self, forKey: .originalMessageTruncated)) ?? false
     mergeAttempt = try? c.decodeIfPresent(FleetMergeAttempt.self, forKey: .mergeAttempt)
@@ -1296,6 +1377,37 @@ struct FleetQuestionItemsSummary: Decodable, Equatable {
 
 /// POST /fleet/api/cards/:id/act -> { result, state }. Only the parts the
 /// question walkthrough reads: what happened to the answers, and each item.
+struct FleetCardActTargetResult: Decodable, Equatable {
+  let questionId: String?
+  let threadKey: String?
+  let title: String
+  let ok: Bool
+  let status: String?
+  let detail: String?
+
+  enum CodingKeys: String, CodingKey { case questionId, threadKey, title, ok, status, detail }
+
+  init(questionId: String? = nil, threadKey: String? = nil, title: String = "",
+       ok: Bool = false, status: String? = nil, detail: String? = nil) {
+    self.questionId = questionId
+    self.threadKey = threadKey
+    self.title = title
+    self.ok = ok
+    self.status = status
+    self.detail = detail
+  }
+
+  init(from decoder: Decoder) throws {
+    let c = try decoder.container(keyedBy: CodingKeys.self)
+    questionId = FleetQuestionItem.text(c, .questionId)
+    threadKey = FleetQuestionItem.text(c, .threadKey)
+    title = FleetQuestionItem.text(c, .title) ?? threadKey ?? questionId ?? "Thread"
+    ok = ((try? c.decodeIfPresent(Bool.self, forKey: .ok)) ?? nil) ?? false
+    status = FleetQuestionItem.text(c, .status)
+    detail = FleetQuestionItem.text(c, .detail)
+  }
+}
+
 struct FleetCardActResponse: Decodable {
   struct Result: Decodable, Equatable {
     var ok = false
@@ -1303,15 +1415,25 @@ struct FleetCardActResponse: Decodable {
     var status: String? = nil
     var detail: String? = nil
     var items: [FleetQuestionItem] = []
+    var partialFailure = false
+    var failedTargets: [FleetCardActTargetResult] = []
+    var groupedResults: [FleetCardActTargetResult] = []
 
-    enum CodingKeys: String, CodingKey { case ok, kind, status, detail, items }
+    enum CodingKeys: String, CodingKey {
+      case ok, kind, status, detail, items, partialFailure, failedTargets, groupedResults
+    }
 
-    init(ok: Bool = false, kind: String? = nil, status: String? = nil, detail: String? = nil, items: [FleetQuestionItem] = []) {
+    init(ok: Bool = false, kind: String? = nil, status: String? = nil, detail: String? = nil,
+         items: [FleetQuestionItem] = [], partialFailure: Bool = false,
+         failedTargets: [FleetCardActTargetResult] = [], groupedResults: [FleetCardActTargetResult] = []) {
       self.ok = ok
       self.kind = kind
       self.status = status
       self.detail = detail
       self.items = items
+      self.partialFailure = partialFailure
+      self.failedTargets = failedTargets
+      self.groupedResults = groupedResults
     }
 
     init(from decoder: Decoder) throws {
@@ -1321,6 +1443,20 @@ struct FleetCardActResponse: Decodable {
       status = FleetQuestionItem.text(c, .status)
       detail = FleetQuestionItem.text(c, .detail)
       items = ((try? c.decodeIfPresent([Lossy<FleetQuestionItem>].self, forKey: .items)) ?? []).compactMap(\.value)
+      partialFailure = ((try? c.decodeIfPresent(Bool.self, forKey: .partialFailure)) ?? nil) ?? false
+      failedTargets = ((try? c.decodeIfPresent([Lossy<FleetCardActTargetResult>].self, forKey: .failedTargets)) ?? []).compactMap(\.value)
+      groupedResults = ((try? c.decodeIfPresent([Lossy<FleetCardActTargetResult>].self, forKey: .groupedResults)) ?? []).compactMap(\.value)
+    }
+
+    var formattedNote: String? {
+      if partialFailure {
+        let delivered = groupedResults.filter(\.ok).count
+        let failedTitles = failedTargets.map(\.title)
+        if let copy = InboxPartialDeliveryCopy.format(deliveredCount: delivered, failedTitles: failedTitles) {
+          return copy
+        }
+      }
+      return detail
     }
   }
 

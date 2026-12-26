@@ -3490,582 +3490,80 @@ private struct ProjectInlineDecisionCardView: View {
 
     @Environment(\.themeAccentPalette) private var accentPalette
 
-    @State private var showFullDetails = false
-    @State private var showReplyBox = false
-    @State private var replyPromptHint: String? = nil
-    @State private var replyDraft = ""
-    @State private var sendingReply = false
-
-    private static let genericCardTitles: Set<String> = [
-        "approve deployment & qa",
-        "approve staging deployment",
-        "authorize the production release",
-        "sign in to the requested portals",
-        "sign in to the publisher portals",
-        "review this decision",
-        "needs your decision",
-        "needs your call",
-        "approval needed"
-    ]
-
-    private static let boilerplateCardFacts: Set<String> = [
-        "the agent is waiting for your answer before it can continue.",
-        "the session is waiting for your authorization before it can continue."
-    ]
-
-    private static func clean(_ raw: String?) -> String? {
-        guard let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty else {
-            return nil
-        }
-        return trimmed
-    }
-
-    private static func significantWords(_ text: String) -> Set<String> {
-        let stop: Set<String> = ["the", "and", "for", "with", "that", "this", "from", "are", "was", "not", "you", "your", "will", "can", "have", "has", "been", "only", "into", "also", "then", "than", "but", "all", "its", "or", "in", "on", "to", "of", "is", "be", "at", "by", "as", "an", "if"]
-        let tokens = text.lowercased().components(separatedBy: CharacterSet.alphanumerics.inverted)
-        return Set(tokens.filter { $0.count >= 3 && !stop.contains($0) })
-    }
-
-    private static func isDuplicate(_ candidate: String, of existing: [String]) -> Bool {
-        let norm = candidate.lowercased().replacingOccurrences(of: "blocked on:", with: "").trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !norm.isEmpty else { return true }
-        let candPrefix = String(norm.prefix(60))
-        let candWords = significantWords(norm)
-        for other in existing {
-            let otherNorm = other.lowercased().replacingOccurrences(of: "blocked on:", with: "").trimmingCharacters(in: .whitespacesAndNewlines)
-            if norm == otherNorm || otherNorm.contains(norm) || norm.contains(otherNorm) {
-                return true
-            }
-            if candPrefix.count >= 40, otherNorm.hasPrefix(candPrefix) {
-                return true
-            }
-            if candWords.count >= 6 {
-                let otherWords = significantWords(otherNorm)
-                let overlap = candWords.intersection(otherWords).count
-                if Double(overlap) / Double(candWords.count) >= 0.70 {
-                    return true
-                }
+    private var titleText: String {
+        let candidates = [
+            card.decisionHeadline,
+            portfolioDecision?.title,
+            card.headline
+        ]
+        for raw in candidates {
+            if let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty {
+                return trimmed
             }
         }
-        return false
+        return "Needs your decision"
     }
 
-    private var effectiveBusy: Bool {
-        isBusy || sendingReply
-    }
-
-    private var allActions: [SupervisorCardAction] {
-        var seen: Set<String> = []
-        var result: [SupervisorCardAction] = []
-        let raw = [card.primaryAction, card.secondaryAction].compactMap { $0 } + card.extraActions
-        for action in raw {
-            let op = action.op.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-            let label = action.label.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !label.isEmpty, op != "defer", op != "dismiss", !card.replacesMerge(action) else { continue }
-            let key = "\(op)::\(action.value ?? label)".lowercased()
-            if seen.insert(key).inserted {
-                result.append(action)
+    private var detailText: String? {
+        let candidates = [
+            card.summary,
+            card.brief?.currentState,
+            card.decisionFact,
+            portfolioDecision?.body
+        ]
+        for raw in candidates {
+            if let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !trimmed.isEmpty,
+               trimmed.caseInsensitiveCompare(titleText) != .orderedSame {
+                return trimmed
             }
-        }
-        return result
-    }
-
-    private var fallbackOptions: [String] {
-        let raw = card.options.isEmpty ? (portfolioDecision?.options ?? []) : card.options
-        return raw.filter { !card.replacesMerge($0) }
-            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-            .filter {
-                let lower = $0.lowercased()
-                return !lower.isEmpty && lower != "dismiss" && lower != "open thread"
-            }
-    }
-
-    private var prLink: (label: String, url: URL)? {
-        if let rawUrl = Self.clean(card.prUrl), let url = URL(string: rawUrl) {
-            if let ref = card.prRef, let idx = ref.lastIndex(of: "#") {
-                return ("PR \(ref[idx...])", url)
-            }
-            return ("View PR", url)
-        }
-        if let url = GitHubPRLink.url(fromRef: card.prRef, fallbackRepo: card.repo, explicitURL: card.prUrl) {
-            if let ref = card.prRef, let idx = ref.lastIndex(of: "#") {
-                return ("PR \(ref[idx...])", url)
-            }
-            return ("View PR", url)
         }
         return nil
     }
 
-    private var ciDotColor: Color? {
-        guard let ci = Self.clean(card.ciState)?.lowercased() else { return nil }
-        if ci.contains("fail") || ci.contains("err") || ci == "red" { return Theme.alert }
-        if ci.contains("pass") || ci.contains("success") || ci == "green" { return Color.green }
-        return Color(red: 0.34, green: 0.65, blue: 1.0)
-    }
-
     var body: some View {
-        let title: String = {
-            if let cleanHeadline = Self.clean(card.headline), !Self.genericCardTitles.contains(cleanHeadline.lowercased()) {
-                return cleanHeadline
-            }
-            return Self.clean(card.decisionHeadline) ?? Self.clean(card.headline) ?? "Needs decision"
-        }()
+        HStack(alignment: .center, spacing: 10) {
+            Image(systemName: card.risky ? "exclamationmark.triangle.fill" : "tray.fill")
+                .font(.subheadline.weight(.semibold))
+                .foregroundStyle(card.risky ? Theme.caution : accentPalette.color)
 
-        var seenTexts: [String] = [title]
-        let goalText: String? = {
-            for raw in [card.brief?.context, card.decisionView?.goal.text, portfolioDecision?.goal] {
-                if let clean = Self.clean(raw),
-                   !Self.boilerplateCardFacts.contains(clean.lowercased()),
-                   !Self.isDuplicate(clean, of: seenTexts) {
-                    seenTexts.append(clean)
-                    return clean
-                }
-            }
-            return nil
-        }()
-
-        let decisionTextRaw: String? = {
-            for raw in [card.brief?.decision, card.decisionView?.decision.question] {
-                if let clean = Self.clean(raw), !Self.boilerplateCardFacts.contains(clean.lowercased()) {
-                    return clean
-                }
-            }
-            return nil
-        }()
-
-        let whyText: String? = {
-            let candidates: [String?] = [
-                card.summary,
-                card.brief?.currentState,
-                card.brief?.whatChanged,
-                card.brief?.blocked,
-                card.decisionFact,
-                portfolioDecision?.body
-            ]
-            let decisionSeen = decisionTextRaw.map { seenTexts + [$0] } ?? seenTexts
-            for raw in candidates {
-                if let clean = Self.clean(raw),
-                   !Self.boilerplateCardFacts.contains(clean.lowercased()),
-                   !Self.isDuplicate(clean, of: decisionSeen) {
-                    seenTexts.append(clean)
-                    return clean
-                }
-            }
-            return nil
-        }()
-
-        let decisionText: String? = {
-            if let clean = decisionTextRaw, !Self.isDuplicate(clean, of: seenTexts) {
-                seenTexts.append(clean)
-                return clean
-            }
-            return nil
-        }()
-
-        let additionalOpenQuestions = card.questionItems.count >= 2
-            ? Array(card.questionItems.dropFirst())
-            : []
-
-        let decisionViewRecommendation: String? = {
-            guard let rec = card.decisionView?.recommendation, !rec.unknown else { return nil }
-            let parts = [Self.clean(rec.label) ?? Self.clean(rec.option), Self.clean(rec.why)].compactMap { $0 }
-            return parts.isEmpty ? nil : parts.joined(separator: " — ")
-        }()
-
-        let recommendationText: String? = {
-            for raw in [card.recommendation, decisionViewRecommendation, portfolioDecision?.recommendation] {
-                if let clean = Self.clean(raw),
-                   !Self.boilerplateCardFacts.contains(clean.lowercased()),
-                   !Self.isDuplicate(clean, of: seenTexts) {
-                    seenTexts.append(clean)
-                    return clean
-                }
-            }
-            return nil
-        }()
-
-        let extraDetailsText: String? = {
-            var parts: [String] = []
-            if let details = Self.clean(card.brief?.details), !Self.isDuplicate(details, of: seenTexts) {
-                parts.append(details)
-            }
-            if let qBody = Self.clean(portfolioDecision?.body),
-               !Self.boilerplateCardFacts.contains(qBody.lowercased()),
-               !Self.isDuplicate(qBody, of: seenTexts + parts) {
-                parts.append(qBody)
-            }
-            if let agentSum = Self.clean(card.agentSummary), !Self.isDuplicate(agentSum, of: seenTexts + parts) {
-                parts.append(agentSum)
-            }
-            if let verified = Self.clean(card.brief?.verified), !Self.isDuplicate(verified, of: seenTexts + parts) {
-                parts.append("Verified: \(verified)")
-            }
-            return parts.isEmpty ? nil : parts.joined(separator: "\n\n")
-        }()
-
-        let actions = allActions
-        let options = fallbackOptions
-
-        VStack(alignment: .leading, spacing: 8) {
-            // Header: Title + Age
-            HStack(alignment: .top, spacing: 6) {
-                Text(title)
+            VStack(alignment: .leading, spacing: 3) {
+                Text(titleText)
                     .font(.subheadline.weight(.semibold))
                     .foregroundStyle(Theme.ink)
+                    .lineLimit(2)
                     .fixedSize(horizontal: false, vertical: true)
-                Spacer(minLength: 4)
-                if let noticed = card.noticedAt {
-                    let mins = max(0, Int(Date().timeIntervalSince(noticed) / 60))
-                    Text(RelativeTime.compact(minutes: mins))
-                        .font(.caption2.monospacedDigit())
-                        .foregroundStyle(Theme.muted)
-                }
-            }
-
-            // PR link with CI status indicator + Session title chip
-            if prLink != nil || Self.clean(card.sessionTitle) != nil {
-                ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 6) {
-                        if let prLink {
-                            Link(destination: prLink.url) {
-                                HStack(spacing: 4) {
-                                    if let dotColor = ciDotColor {
-                                        Circle()
-                                            .fill(dotColor)
-                                            .frame(width: 6, height: 6)
-                                    }
-                                    Text(prLink.label)
-                                        .font(.caption2.monospaced().weight(.semibold))
-                                    if let ci = Self.clean(card.ciState) {
-                                        Text("· \(ci.lowercased())")
-                                            .font(.caption2.weight(.medium))
-                                            .foregroundStyle(ciDotColor ?? Theme.muted)
-                                    }
-                                    Image(systemName: "arrow.up.right")
-                                        .font(.caption2.weight(.bold))
-                                }
-                                .foregroundStyle(Theme.ink)
-                                .padding(.horizontal, 8)
-                                .padding(.vertical, 3.5)
-                                .background(Theme.surfaceFill, in: Capsule())
-                                .overlay(Capsule().strokeBorder(Theme.edge, lineWidth: Theme.hairlineWidth))
-                            }
-                            .fixedSize(horizontal: true, vertical: false)
-                        }
-
-                        if let sessionTitle = Self.clean(card.sessionTitle),
-                           let tk = card.threadKey ?? card.threadKeys.first, !tk.isEmpty {
-                            Button {
-                                onOpenThread(tk)
-                            } label: {
-                                HStack(spacing: 4) {
-                                    Image(systemName: "bubble.left.and.text.bubble.right")
-                                        .font(.system(size: 9))
-                                    Text(sessionTitle)
-                                        .font(.caption2.weight(.medium))
-                                        .lineLimit(1)
-                                }
-                                .foregroundStyle(Theme.muted)
-                                .padding(.horizontal, 8)
-                                .padding(.vertical, 3.5)
-                                .background(Theme.surface, in: Capsule())
-                                .overlay(Capsule().strokeBorder(Theme.edge, lineWidth: Theme.hairlineWidth))
-                            }
-                            .buttonStyle(.plain)
-                            .fixedSize(horizontal: true, vertical: false)
-                        }
-                    }
-                }
-            }
-
-            // Structured Decision Brief
-            if let goalText {
-                decisionField(label: "Goal", text: goalText, tone: Theme.muted)
-            }
-            if let whyText {
-                decisionField(label: "Why it needs you", text: whyText, tone: Theme.ink)
-            }
-            if let decisionText {
-                decisionField(label: "Decision", text: decisionText, tone: Theme.muted)
-            }
-            if !additionalOpenQuestions.isEmpty {
-                ForEach(Array(additionalOpenQuestions.enumerated()), id: \.offset) { idx, item in
-                    decisionField(
-                        label: "Also open (Q\(idx + 2) of \(additionalOpenQuestions.count + 1))",
-                        text: item.question,
-                        tone: Theme.muted
-                    )
-                }
-            }
-            if let recommendationText {
-                decisionField(label: "Recommended", text: recommendationText, tone: accentPalette.color)
-            }
-
-            // Expandable Show full details
-            if let extraDetailsText {
-                VStack(alignment: .leading, spacing: 6) {
-                    Button {
-                        withAnimation(.easeInOut(duration: 0.16)) {
-                            showFullDetails.toggle()
-                        }
-                    } label: {
-                        HStack(spacing: 4) {
-                            Image(systemName: showFullDetails ? "chevron.up" : "chevron.down")
-                                .font(.caption2.weight(.semibold))
-                            Text(showFullDetails ? "Hide full details" : "Show full details")
-                                .font(.caption.weight(.semibold))
-                        }
-                        .foregroundStyle(accentPalette.color)
-                    }
-                    .buttonStyle(.plain)
-
-                    if showFullDetails {
-                        Text(extraDetailsText)
-                            .font(.caption)
-                            .foregroundStyle(Theme.ink.opacity(0.86))
-                            .fixedSize(horizontal: false, vertical: true)
-                            .padding(9)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .background(Theme.surface, in: RoundedRectangle(cornerRadius: Theme.pillRadius, style: .continuous))
-                            .overlay(
-                                RoundedRectangle(cornerRadius: Theme.pillRadius, style: .continuous)
-                                    .strokeBorder(Theme.edge, lineWidth: Theme.hairlineWidth)
-                            )
-                    }
-                }
-            }
-
-            // ALL Option Buttons (stacked full-width)
-            if card.usesLiveMerge { LiveMergeControl(card: card, busy: effectiveBusy).id(card.id) }
-            if !actions.isEmpty {
-                VStack(alignment: .leading, spacing: 6) {
-                    ForEach(Array(actions.prefix(4).enumerated()), id: \.offset) { idx, action in
-                        let isHighlighted = action.recommended || (idx == 0 && !actions.contains(where: \.recommended))
-                        let needsInput = NeedsYouInputDetector.requiresCustomInput(
-                            label: action.label,
-                            explicitFlag: action.requiresInput
-                        )
-                        Button {
-                            if needsInput {
-                                replyPromptHint = action.inputPrompt ?? "Enter details for \"\(action.label)\"…"
-                                withAnimation(.easeOut(duration: 0.15)) {
-                                    showReplyBox = true
-                                }
-                            } else {
-                                onExecuteAction(action)
-                            }
-                        } label: {
-                            HStack(spacing: 6) {
-                                if effectiveBusy && idx == 0 {
-                                    ProgressView().controlSize(.mini)
-                                }
-                                Text(action.label)
-                                    .font(.caption.weight(isHighlighted ? .semibold : .medium))
-                                    .multilineTextAlignment(.leading)
-                                    .fixedSize(horizontal: false, vertical: true)
-                                Spacer(minLength: 4)
-                                if needsInput {
-                                    Image(systemName: "text.bubble")
-                                        .font(.caption2)
-                                        .opacity(0.8)
-                                }
-                            }
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .foregroundStyle(
-                                action.destructive
-                                    ? Theme.alert
-                                    : (isHighlighted ? accentPalette.onAccentColor : Theme.ink)
-                            )
-                            .padding(.horizontal, 11)
-                            .padding(.vertical, 8)
-                            .background(
-                                action.destructive
-                                    ? Theme.alert.opacity(0.13)
-                                    : (isHighlighted ? accentPalette.color : Theme.surfaceFill),
-                                in: RoundedRectangle(cornerRadius: Theme.pillRadius, style: .continuous)
-                            )
-                            .overlay(
-                                RoundedRectangle(cornerRadius: Theme.pillRadius, style: .continuous)
-                                    .strokeBorder(
-                                        action.destructive
-                                            ? Theme.alert.opacity(0.35)
-                                            : (isHighlighted ? Color.clear : Theme.edge),
-                                        lineWidth: Theme.hairlineWidth
-                                    )
-                            )
-                        }
-                        .buttonStyle(.plain)
-                        .disabled(effectiveBusy)
-                    }
-                }
-            } else if !options.isEmpty {
-                VStack(alignment: .leading, spacing: 6) {
-                    ForEach(Array(options.prefix(4).enumerated()), id: \.offset) { idx, option in
-                        let isPrimary = idx == 0
-                        let needsInput = option.lowercased() == "answer question"
-                            || NeedsYouInputDetector.requiresCustomInput(label: option)
-                        Button {
-                            if needsInput {
-                                replyPromptHint = "Enter details for \"\(option)\"…"
-                                withAnimation(.easeOut(duration: 0.15)) {
-                                    showReplyBox = true
-                                }
-                            } else {
-                                onAnswerOption(option)
-                            }
-                        } label: {
-                            HStack(spacing: 6) {
-                                Text(option)
-                                    .font(.caption.weight(isPrimary ? .semibold : .medium))
-                                    .multilineTextAlignment(.leading)
-                                    .fixedSize(horizontal: false, vertical: true)
-                                Spacer(minLength: 4)
-                                if needsInput {
-                                    Image(systemName: "text.bubble")
-                                        .font(.caption2)
-                                        .opacity(0.8)
-                                }
-                            }
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .foregroundStyle(isPrimary ? accentPalette.onAccentColor : Theme.ink)
-                            .padding(.horizontal, 11)
-                            .padding(.vertical, 8)
-                            .background(
-                                isPrimary ? accentPalette.color : Theme.surfaceFill,
-                                in: RoundedRectangle(cornerRadius: Theme.pillRadius, style: .continuous)
-                            )
-                            .overlay(
-                                RoundedRectangle(cornerRadius: Theme.pillRadius, style: .continuous)
-                                    .strokeBorder(isPrimary ? Color.clear : Theme.edge, lineWidth: Theme.hairlineWidth)
-                            )
-                        }
-                        .buttonStyle(.plain)
-                        .disabled(effectiveBusy)
-                    }
-                }
-            }
-
-            // Utility footer row: Reply · Open Chat · Full Review · Dismiss
-            HStack(spacing: 12) {
-                Button {
-                    withAnimation(.easeOut(duration: 0.15)) {
-                        replyPromptHint = nil
-                        showReplyBox.toggle()
-                    }
-                } label: {
-                    Label(showReplyBox ? "Cancel" : "Reply", systemImage: showReplyBox ? "xmark" : "arrowshape.turn.up.left")
-                        .font(.caption.weight(.medium))
-                        .foregroundStyle(showReplyBox ? accentPalette.color : Theme.ink)
-                }
-                .buttonStyle(.plain)
-                .disabled(effectiveBusy)
-
-                if let tk = card.threadKey ?? card.threadKeys.first, !tk.isEmpty {
-                    Button {
-                        onOpenThread(tk)
-                    } label: {
-                        Label("Chat", systemImage: "bubble.left")
-                            .font(.caption.weight(.medium))
-                            .foregroundStyle(Theme.ink)
-                    }
-                    .buttonStyle(.plain)
-                }
-
-                Button {
-                    onOpenNeedsYou()
-                } label: {
-                    Text("Full Review")
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(Theme.caution)
-                }
-                .buttonStyle(.plain)
-
-                Spacer(minLength: 4)
-
-                if effectiveBusy {
-                    ProgressView().controlSize(.mini)
-                }
-
-                Button("Dismiss") {
-                    onDismiss()
-                }
-                .font(.caption.weight(.medium))
-                .foregroundStyle(Theme.muted)
-                .buttonStyle(.plain)
-                .disabled(effectiveBusy)
-            }
-            .padding(.top, 2)
-
-            if showReplyBox {
-                HStack(alignment: .bottom, spacing: 7) {
-                    TextField(replyPromptHint ?? "Custom reply…", text: $replyDraft, axis: .vertical)
+                if let detailText {
+                    Text(detailText)
                         .font(.caption)
-                        .lineLimit(1...3)
-                        .textFieldStyle(.plain)
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 7)
-                        .background(Theme.surface, in: RoundedRectangle(cornerRadius: Theme.pillRadius, style: .continuous))
-                        .overlay(
-                            RoundedRectangle(cornerRadius: Theme.pillRadius, style: .continuous)
-                                .strokeBorder(Theme.edge, lineWidth: Theme.hairlineWidth)
-                        )
-                        .submitLabel(.send)
-                        .onSubmit { submitReply() }
-
-                    let canSend = !replyDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !effectiveBusy
-                    Button {
-                        submitReply()
-                    } label: {
-                        Text("Send")
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(canSend ? accentPalette.onAccentColor : Theme.muted)
-                            .padding(.horizontal, 11)
-                            .padding(.vertical, 7)
-                            .background(canSend ? accentPalette.color : Theme.surfaceFill, in: Capsule())
-                    }
-                    .buttonStyle(.plain)
-                    .disabled(!canSend)
-                    .fixedSize(horizontal: true, vertical: false)
+                        .foregroundStyle(Theme.muted)
+                        .lineLimit(2)
                 }
             }
+
+            Spacer(minLength: 8)
+
+            Button {
+                onOpenNeedsYou()
+            } label: {
+                HStack(spacing: 3) {
+                    Text("Open in Inbox")
+                    Image(systemName: "chevron.right")
+                        .font(.caption2.weight(.semibold))
+                }
+                .font(.caption.weight(.semibold))
+            }
+            .buttonStyle(.bordered)
+            .tint(card.risky ? Theme.caution : accentPalette.color)
+            .accessibilityIdentifier("project-decision-open-inbox-\(card.id)")
         }
-        .padding(11)
+        .padding(12)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(Theme.caution.opacity(0.08), in: RoundedRectangle(cornerRadius: Theme.cardRadius, style: .continuous))
+        .background(Theme.surface, in: RoundedRectangle(cornerRadius: Theme.cardRadius, style: .continuous))
         .overlay(
             RoundedRectangle(cornerRadius: Theme.cardRadius, style: .continuous)
-                .strokeBorder(Theme.caution.opacity(0.32), lineWidth: Theme.hairlineWidth)
+                .strokeBorder((card.risky ? Theme.caution : Theme.edge).opacity(0.4), lineWidth: Theme.hairlineWidth)
         )
-    }
-
-    private func decisionField(label: String, text: String, tone: Color) -> some View {
-        VStack(alignment: .leading, spacing: 2) {
-            Text(label.uppercased())
-                .font(.system(size: 9.5, weight: .bold))
-                .foregroundStyle(Theme.muted)
-                .tracking(0.3)
-            Text(text)
-                .font(.caption)
-                .foregroundStyle(tone)
-                .fixedSize(horizontal: false, vertical: true)
-        }
-    }
-
-    private func submitReply() {
-        let trimmed = replyDraft.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty, !effectiveBusy else { return }
-        sendingReply = true
-        Task {
-            defer { sendingReply = false }
-            let ok = await onSendReply(trimmed)
-            if ok {
-                replyDraft = ""
-                replyPromptHint = nil
-                withAnimation(.easeOut(duration: 0.15)) {
-                    showReplyBox = false
-                }
-            }
-        }
     }
 }
 

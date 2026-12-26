@@ -513,13 +513,15 @@ struct QuestionItemsFullList: View {
     let onOpen: (String?) -> Void
     let onRetry: (SupervisorQuestionItem) -> Void
     var retryingItemID: String? = nil
+    var onPickInlineAnswer: ((SupervisorQuestionItem, String) -> Void)? = nil
 
     var body: some View {
         ForEach(SupervisorQuestionItems.unique(card.questionItems)) { item in
             QuestionItemFullRow(item: item, draft: drafts[item.itemId], idPrefix: idPrefix,
                                 retrying: retryingItemID == item.itemId,
                                 onOpen: { onOpen(item.itemId) },
-                                onRetry: { onRetry(item) })
+                                onRetry: { onRetry(item) },
+                                onPickInlineAnswer: onPickInlineAnswer.map { handler in { val in handler(item, val) } })
         }
     }
 }
@@ -531,6 +533,7 @@ struct QuestionItemFullRow: View {
     var retrying = false
     let onOpen: () -> Void
     let onRetry: () -> Void
+    var onPickInlineAnswer: ((String) -> Void)? = nil
 
     var body: some View {
         let style = QuestionItemStatusStyle.of(item, draft: draft)
@@ -577,7 +580,30 @@ struct QuestionItemFullRow: View {
                         .fixedSize(horizontal: false, vertical: true)
                 }
                 if !item.prs.isEmpty {
-                    QuestionItemPrListView(prs: item.prs, editable: false, onDraftSelection: nil)
+                    QuestionItemPrListView(
+                        prs: item.prs,
+                        editable: !item.state.isSent && onPickInlineAnswer != nil,
+                        onDraftSelection: onPickInlineAnswer
+                    )
+                }
+                if !item.state.isSent && !item.choices.isEmpty, let onPickInlineAnswer {
+                    FlowLayout(spacing: 6) {
+                        ForEach(item.choices, id: \.self) { choice in
+                            let selected = draft?.sendableAnswer == choice
+                            Button {
+                                onPickInlineAnswer(choice)
+                            } label: {
+                                Text(choice)
+                                    .font(.caption.weight(selected ? .semibold : .medium))
+                                    .foregroundStyle(selected ? Color(uiColor: .systemBackground) : Theme.ink)
+                                    .padding(.horizontal, 10)
+                                    .padding(.vertical, 6)
+                                    .background(selected ? Theme.live : Theme.surfaceFill, in: Capsule())
+                            }
+                            .buttonStyle(.borderless)
+                            .accessibilityIdentifier("\(idPrefix)-inline-choice-\(item.index)")
+                        }
+                    }
                 }
                 if let answer = item.state.answer, item.state.status != "unanswered" && item.state.status != "skipped" {
                     Text("\(Text("Your answer:").fontWeight(.semibold)) \(answer)")
@@ -639,6 +665,7 @@ struct QuestionItemsSection: View {
     @State private var retryingItemID: String?
     @State private var retryNote: SupervisorFormat.Note?
     @State private var draftsVersion = 0
+    @State private var isSubmittingInline = false
     /// Item states from results this section received itself, shown until
     /// the hub's refreshed card carries them.
     @State private var latest: [String: SupervisorQuestionItem] = [:]
@@ -693,6 +720,9 @@ struct QuestionItemsSection: View {
                     resultHandler.handle(result)
                 })
         }
+        let uniqueItems = SupervisorQuestionItems.unique(card.questionItems)
+        let answerableItems = uniqueItems.filter { !$0.state.isSent }
+        let draftedReady = answerableItems.filter { drafts[$0.itemId]?.sendableAnswer != nil }
         QuestionItemsFullList(
             card: card,
             drafts: drafts,
@@ -701,10 +731,73 @@ struct QuestionItemsSection: View {
             // Retry opens the walkthrough at that question: the kept answer
             // is shown and resent from there, one send path for every retry.
             onRetry: { item in walkthrough = QuestionWalkthroughStart(card: card, itemID: item.itemId) },
-            retryingItemID: retryingItemID
+            retryingItemID: retryingItemID,
+            onPickInlineAnswer: { item, choice in
+                QuestionItemsDraftStore.shared.save(QuestionItemDraft(answer: choice, skip: false), questionID: questionID, itemID: item.itemId)
+                draftsVersion += 1
+            }
         )
         // The hub's refreshed card is the source of truth once it arrives.
         .onChange(of: self.card.questionItems) { _, _ in latest = [:] }
+
+        if !draftedReady.isEmpty {
+            Button {
+                Task { await submitInlineDrafts(card: card, drafts: drafts) }
+            } label: {
+                HStack(spacing: 6) {
+                    if isSubmittingInline {
+                        ProgressView().controlSize(.small)
+                    }
+                    Text(isSubmittingInline
+                         ? "Sending…"
+                         : "Confirm \(draftedReady.count)/\(answerableItems.count)")
+                        .font(.subheadline.weight(.semibold))
+                }
+                .frame(maxWidth: .infinity, minHeight: 40)
+            }
+            .buttonStyle(.borderedProminent)
+            .tint(Theme.live)
+            .disabled(isSubmittingInline)
+            .accessibilityIdentifier("\(idPrefix)-confirm-inline-items")
+        }
+    }
+
+    private func submitInlineDrafts(card: SupervisorCard, drafts: [String: QuestionItemDraft]) async {
+        guard !isSubmittingInline else { return }
+        let questionID = card.questionId ?? card.id
+        var answers: [SupervisorQuestionItemAnswer] = []
+        for item in SupervisorQuestionItems.unique(card.questionItems) where !item.state.isSent {
+            if let text = drafts[item.itemId]?.sendableAnswer {
+                answers.append(SupervisorQuestionItemAnswer(itemId: item.itemId, answer: text))
+            }
+        }
+        guard !answers.isEmpty else { return }
+        isSubmittingInline = true
+        retryNote = nil
+        defer { isSubmittingInline = false }
+        do {
+            let result = try await model.client.fleetAnswerCardItems(
+                id: card.id,
+                answers: answers,
+                idempotencyKey: "inline:\(card.id):\(UUID().uuidString.prefix(8))"
+            )
+            for item in result.items { latest[item.itemId] = item }
+            let deliveredIDs = Set(result.items.filter { $0.state.isSent }.map(\.itemId))
+            for itemID in deliveredIDs {
+                QuestionItemsDraftStore.shared.save(nil, questionID: questionID, itemID: itemID)
+            }
+            draftsVersion += 1
+            resultHandler.handle(result)
+            if let state = result.state {
+                model.acceptFleetState(state)
+            }
+            let note = SupervisorFormat.cardActNote(result)
+            if note.isAlert { retryNote = note }
+        } catch let refusal as FleetCardActRefusal {
+            retryNote = SupervisorFormat.refusalNote(refusal, op: "answer_items")
+        } catch {
+            retryNote = SupervisorFormat.Note(text: "Couldn't send answers right now. Your drafts are saved.", isAlert: true)
+        }
     }
 }
 
@@ -1196,7 +1289,7 @@ struct QuestionChoiceButton: View {
     }
 }
 
-// MARK: - Docked Question Stepper & Answered Summary (Antigravity-style)
+// MARK: - Answered Summary (PR 2b removed SupervisorQuestionStepperDock & yes/no regex)
 
 struct AnsweredQuestionPair: Equatable, Identifiable {
     let id: String
@@ -1207,433 +1300,6 @@ struct AnsweredQuestionPair: Equatable, Identifiable {
 struct AnsweredQuestionsSummary: Equatable, Identifiable {
     let id: String
     let pairs: [AnsweredQuestionPair]
-}
-
-enum SupervisorQuestionStepperPresentation {
-    private static let yesNoStarters: Set<String> = [
-        "should", "shall", "is", "are", "do", "does", "did", "can", "could", "may", "will", "would", "must", "has", "have",
-        "deploy", "merge", "publish", "ship", "release", "send", "push", "delete", "remove", "drop", "create", "add",
-        "run", "start", "stop", "approve", "close", "open", "update", "retry", "restart", "keep", "use", "enable", "disable",
-        "switch", "allow", "proceed", "continue", "confirm", "submit", "apply", "install", "upgrade", "migrate", "revert",
-        "rollback", "post", "share", "trigger", "rerun", "re-run", "rebuild", "archive", "unblock", "pin", "unpin", "reset", "clear"
-    ]
-
-    private static let boilerplateContextPhrases: [String] = [
-        "needs your decision",
-        "waiting for your input",
-        "answer them one at a time",
-        "separate questions need your answers"
-    ]
-
-    static func effectiveChoices(for item: SupervisorQuestionItem) -> [String] {
-        if !item.choices.isEmpty { return item.choices }
-        let trimmed = item.question.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard trimmed.hasSuffix("?") else { return [] }
-        let lower = trimmed.lowercased()
-        if lower.contains(" or ") || lower.contains(", or ") { return [] }
-        let afterLabel: String
-        if let colonRange = lower.range(of: ": ") {
-            afterLabel = String(lower[colonRange.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
-        } else {
-            afterLabel = lower
-        }
-        guard let firstWord = afterLabel.split(whereSeparator: { !$0.isLetter && $0 != "-" }).first else {
-            return []
-        }
-        return yesNoStarters.contains(String(firstWord)) ? ["Yes", "No"] : []
-    }
-
-    private static func normalizedKey(_ text: String) -> String {
-        text.lowercased()
-            .components(separatedBy: CharacterSet.alphanumerics.inverted)
-            .filter { !$0.isEmpty }
-            .joined(separator: " ")
-    }
-
-    private static func clamp(_ text: String, maxLength: Int) -> String {
-        guard text.count > maxLength else { return text }
-        let prefix = String(text.prefix(maxLength))
-        if let end = prefix.lastIndex(where: { $0 == "." || $0 == "!" || $0 == "?" }),
-           prefix.distance(from: prefix.startIndex, to: end) >= maxLength / 2 {
-            return String(prefix[...end]).trimmingCharacters(in: .whitespacesAndNewlines)
-        }
-        if let space = prefix.lastIndex(of: " "),
-           prefix.distance(from: prefix.startIndex, to: space) >= maxLength / 2 {
-            return String(prefix[..<space]).trimmingCharacters(in: .whitespacesAndNewlines) + "…"
-        }
-        return prefix.trimmingCharacters(in: .whitespacesAndNewlines) + "…"
-    }
-
-    static func cardTitle(card: SupervisorCard, item: SupervisorQuestionItem) -> String? {
-        let cleaned = card.headline.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !cleaned.isEmpty else { return nil }
-        let titleKey = normalizedKey(cleaned)
-        let qKey = normalizedKey(item.question)
-        guard !titleKey.isEmpty else { return nil }
-        if titleKey == qKey || (!qKey.isEmpty && (titleKey.contains(qKey) || qKey.contains(titleKey))) {
-            return nil
-        }
-        return clamp(cleaned, maxLength: 90)
-    }
-
-    static func dockContext(item: SupervisorQuestionItem, card: SupervisorCard) -> String? {
-        let candidates: [String?] = [
-            item.context,
-            card.brief?.whatChanged,
-            card.brief?.currentState,
-            card.brief?.context,
-            card.summary,
-            card.agentSummary
-        ]
-        let qKey = normalizedKey(item.question)
-        let titleKey = cardTitle(card: card, item: item).map(normalizedKey) ?? ""
-        for raw in candidates {
-            guard let cleaned = raw?.trimmingCharacters(in: .whitespacesAndNewlines), cleaned.count >= 12 else { continue }
-            let key = normalizedKey(cleaned)
-            guard !key.isEmpty else { continue }
-            let lower = cleaned.lowercased()
-            if boilerplateContextPhrases.contains(where: { lower.contains($0) }) { continue }
-            if key == qKey || (!titleKey.isEmpty && key == titleKey) { continue }
-            if !qKey.isEmpty && qKey.count >= 16 && (key == qKey || key.hasPrefix(qKey) && key.count <= qKey.count + 10) {
-                continue
-            }
-            return clamp(cleaned, maxLength: 220)
-        }
-        return nil
-    }
-}
-
-/// Docked above the iOS Supervisor composer whenever an open card has
-/// structured `questionItems`. Lets the owner step through every question with
-/// numbered tap rows, inline "Other" text, Skip, and Continue/Send without ever
-/// hitting a multi-question text error.
-struct SupervisorQuestionStepperDock: View {
-    @Environment(AppModel.self) private var appModel
-    @Environment(\.questionItemsResultHandler) private var resultHandler
-    let card: SupervisorCard
-    let onDismiss: () -> Void
-    let onSubmitted: (AnsweredQuestionsSummary) -> Void
-    let onOpenDetails: (() -> Void)?
-    let onDismissCard: (() -> Void)?
-
-    @State private var model: QuestionWalkthroughModel
-    @State private var customText = ""
-    @State private var editingOther = false
-    @FocusState private var otherFocused: Bool
-
-    init(
-        card: SupervisorCard,
-        store: QuestionItemsDraftStore? = nil,
-        onDismiss: @escaping () -> Void,
-        onSubmitted: @escaping (AnsweredQuestionsSummary) -> Void,
-        onOpenDetails: (() -> Void)? = nil,
-        onDismissCard: (() -> Void)? = nil
-    ) {
-        self.card = card
-        self.onDismiss = onDismiss
-        self.onSubmitted = onSubmitted
-        self.onOpenDetails = onOpenDetails
-        self.onDismissCard = onDismissCard
-        _model = State(initialValue: QuestionWalkthroughModel(card: card, store: store ?? .shared))
-    }
-
-    private var sender: QuestionWalkthroughModel.Sender {
-        let client = appModel.client
-        let cardID = model.cardID
-        return { answers, skip in
-            try await client.fleetAnswerCardItems(
-                id: cardID,
-                answers: answers,
-                skip: skip,
-                idempotencyKey: SupervisorDeviceAction.newID(prefix: "ios")
-            )
-        }
-    }
-
-    var body: some View {
-        if let item = model.current {
-            let draft = model.draft(for: item.itemId)
-            let choices = SupervisorQuestionStepperPresentation.effectiveChoices(for: item)
-            let cardTitleText = SupervisorQuestionStepperPresentation.cardTitle(card: card, item: item)
-            let contextText = SupervisorQuestionStepperPresentation.dockContext(item: item, card: card)
-            let isLast = !model.canGoNext
-            let payload = model.payload
-            VStack(alignment: .leading, spacing: 8) {
-                // Metadata strip: #project, PR badge, Q pager, collapse
-                HStack(spacing: 6) {
-                    if let proj = card.project?.trimmingCharacters(in: .whitespacesAndNewlines), !proj.isEmpty {
-                        Text("#\(proj)")
-                            .font(.caption2.weight(.semibold))
-                            .foregroundStyle(Theme.muted)
-                            .padding(.horizontal, 7)
-                            .padding(.vertical, 2)
-                            .background(Theme.ink.opacity(0.07), in: Capsule())
-                            .lineLimit(1)
-                    }
-                    if let prRef = card.prRef?.trimmingCharacters(in: .whitespacesAndNewlines), !prRef.isEmpty {
-                        let prLabel = prRef.split(separator: "#").last.map { "PR #\($0)" } ?? prRef
-                        Text(prLabel)
-                            .font(.caption2.weight(.semibold))
-                            .foregroundStyle(Theme.live)
-                            .padding(.horizontal, 7)
-                            .padding(.vertical, 2)
-                            .background(Theme.live.opacity(0.12), in: Capsule())
-                            .lineLimit(1)
-                    }
-                    Spacer(minLength: 4)
-                    if model.items.count > 1 {
-                        HStack(spacing: 4) {
-                            Button { model.back(); syncOtherField() } label: {
-                                Image(systemName: "arrow.left").font(.caption.weight(.semibold))
-                                    .frame(width: 26, height: 26)
-                            }
-                            .disabled(!model.canGoBack)
-                            Text("Q \(model.pageIndex + 1)/\(model.items.count)")
-                                .font(.caption2.weight(.semibold))
-                                .monospacedDigit()
-                                .foregroundStyle(Theme.muted)
-                            Button { model.next(); syncOtherField() } label: {
-                                Image(systemName: "arrow.right").font(.caption.weight(.semibold))
-                                    .frame(width: 26, height: 26)
-                            }
-                            .disabled(!model.canGoNext)
-                        }
-                        .buttonStyle(.plain)
-                        .foregroundStyle(Theme.muted)
-                    }
-                    Button(action: onDismiss) {
-                        Image(systemName: "chevron.down")
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(Theme.muted)
-                            .frame(width: 26, height: 26)
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel("Collapse questions")
-                    if let onDismissCard {
-                        Button(action: onDismissCard) {
-                            Image(systemName: "xmark")
-                                .font(.caption.weight(.semibold))
-                                .foregroundStyle(Theme.muted)
-                                .frame(width: 26, height: 26)
-                        }
-                        .buttonStyle(.plain)
-                        .accessibilityLabel("Dismiss card")
-                    }
-                }
-
-                if let cardTitleText {
-                    Text(cardTitleText)
-                        .font(.caption.weight(.medium))
-                        .foregroundStyle(Theme.muted)
-                        .lineLimit(1)
-                        .truncationMode(.tail)
-                }
-
-                // Header: ? question
-                HStack(alignment: .top, spacing: 8) {
-                    Image(systemName: "questionmark.circle")
-                        .font(.subheadline.weight(.semibold))
-                        .foregroundStyle(Theme.live)
-                        .padding(.top, 2)
-                        .accessibilityHidden(true)
-                    Text(item.question)
-                        .font(.subheadline.weight(.semibold))
-                        .foregroundStyle(Theme.ink)
-                        .fixedSize(horizontal: false, vertical: true)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                }
-
-                // Context, recommendation & unblocks
-                if contextText != nil || item.recommendation != nil || item.unblocks != nil {
-                    VStack(alignment: .leading, spacing: 3) {
-                        if let contextText {
-                            Text(contextText)
-                                .font(.caption)
-                                .foregroundStyle(Theme.muted)
-                                .lineLimit(3)
-                                .fixedSize(horizontal: false, vertical: true)
-                        }
-                        if let rec = item.recommendation?.trimmingCharacters(in: .whitespacesAndNewlines), !rec.isEmpty {
-                            Text("Recommended: \(rec)")
-                                .font(.caption.weight(.medium))
-                                .foregroundStyle(Theme.live)
-                                .fixedSize(horizontal: false, vertical: true)
-                        }
-                        if let unblocks = item.unblocks?.trimmingCharacters(in: .whitespacesAndNewlines), !unblocks.isEmpty {
-                            Text("Unblocks: \(unblocks)")
-                                .font(.caption2)
-                                .foregroundStyle(Theme.muted)
-                                .fixedSize(horizontal: false, vertical: true)
-                        }
-                    }
-                    .padding(.leading, 24)
-                }
-
-                // Numbered selectable rows
-                VStack(spacing: 5) {
-                    ForEach(Array(choices.enumerated()), id: \.offset) { idx, choice in
-                        let selected = draft?.answer == choice
-                        let recommended = QuestionItemsText.isRecommended(choice, by: item.recommendation)
-                            || choice.localizedCaseInsensitiveContains("(recommended)")
-                        Button {
-                            editingOther = false
-                            otherFocused = false
-                            customText = ""
-                            model.select(choice, for: item.itemId)
-                        } label: {
-                            HStack(spacing: 8) {
-                                Text("\(idx + 1)")
-                                    .font(.caption.weight(.bold))
-                                    .monospacedDigit()
-                                    .foregroundStyle(selected ? Color.white : Theme.muted)
-                                    .frame(width: 20, height: 20)
-                                    .background(selected ? Theme.live : Theme.ink.opacity(0.08), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
-                                Text(choice)
-                                    .font(.footnote.weight(selected ? .semibold : .regular))
-                                    .foregroundStyle(Theme.ink)
-                                    .multilineTextAlignment(.leading)
-                                    .fixedSize(horizontal: false, vertical: true)
-                                Spacer(minLength: 4)
-                                if recommended {
-                                    Text("Recommended")
-                                        .font(.caption2.weight(.semibold))
-                                        .foregroundStyle(Theme.live)
-                                        .padding(.horizontal, 6)
-                                        .padding(.vertical, 2)
-                                        .background(Theme.live.opacity(0.12), in: Capsule())
-                                }
-                            }
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 7)
-                            .frame(maxWidth: .infinity, minHeight: 38, alignment: .leading)
-                            .background(selected ? Theme.live.opacity(0.12) : Theme.ink.opacity(0.03), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-                            .overlay(
-                                RoundedRectangle(cornerRadius: 10, style: .continuous)
-                                    .strokeBorder(selected ? Theme.live.opacity(0.6) : Theme.edge.opacity(0.5), lineWidth: 1)
-                            )
-                        }
-                        .buttonStyle(.plain)
-                        .disabled(model.sending || item.state.isSent)
-                    }
-
-                    if item.freeText {
-                        let otherIdx = choices.count + 1
-                        HStack(spacing: 8) {
-                            Text("\(otherIdx)")
-                                .font(.caption.weight(.bold))
-                                .monospacedDigit()
-                                .foregroundStyle(editingOther ? Color.white : Theme.muted)
-                                .frame(width: 20, height: 20)
-                                .background(editingOther ? Theme.live : Theme.ink.opacity(0.08), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
-                            TextField("Other (write your answer)", text: $customText)
-                                .font(.footnote)
-                                .textFieldStyle(.plain)
-                                .focused($otherFocused)
-                                .onChange(of: customText) { _, val in
-                                    editingOther = !val.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                                    model.setText(val, for: item.itemId)
-                                }
-                        }
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 7)
-                        .frame(maxWidth: .infinity, minHeight: 38, alignment: .leading)
-                        .background(editingOther ? Theme.live.opacity(0.10) : Theme.ink.opacity(0.03), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 10, style: .continuous)
-                                .strokeBorder(editingOther ? Theme.live.opacity(0.6) : Theme.edge.opacity(0.5), lineWidth: 1)
-                        )
-                    }
-                }
-
-                if let note = model.note {
-                    NoteText(note: note)
-                }
-
-                HStack(spacing: 8) {
-                    if let onOpenDetails {
-                        Button("Details", action: onOpenDetails)
-                            .font(.footnote.weight(.medium))
-                            .foregroundStyle(Theme.live)
-                            .padding(.horizontal, 4)
-                            .frame(minHeight: 34)
-                    }
-                    Spacer()
-                    Button("Skip") {
-                        model.skipCurrent()
-                        if model.canGoNext { model.next(); syncOtherField() }
-                    }
-                    .font(.footnote.weight(.semibold))
-                    .foregroundStyle(Theme.muted)
-                    .disabled(model.sending || item.state.isSent)
-                    .padding(.horizontal, 10)
-                    .frame(minHeight: 34)
-
-                    if isLast {
-                        Button {
-                            Task {
-                                let pairs = model.items.compactMap { q -> AnsweredQuestionPair? in
-                                    guard let ans = model.draft(for: q.itemId)?.sendableAnswer else { return nil }
-                                    return AnsweredQuestionPair(id: q.itemId, question: q.question, answer: ans)
-                                }
-                                if let result = await model.send(using: sender) {
-                                    resultHandler.handle(result)
-                                    if !pairs.isEmpty {
-                                        onSubmitted(AnsweredQuestionsSummary(id: card.id, pairs: pairs))
-                                    }
-                                    if !model.items.contains(where: { $0.state.isOpen }) {
-                                        onDismiss()
-                                    }
-                                }
-                            }
-                        } label: {
-                            Text(model.sending ? "Sending…" : "Send")
-                                .font(.footnote.weight(.semibold))
-                                .padding(.horizontal, 14)
-                                .frame(minHeight: 34)
-                        }
-                        .buttonStyle(.borderedProminent)
-                        .tint(Theme.live)
-                        .disabled(payload.isEmpty || model.sending)
-                    } else {
-                        Button {
-                            model.next()
-                            syncOtherField()
-                        } label: {
-                            Text("Continue")
-                                .font(.footnote.weight(.semibold))
-                                .padding(.horizontal, 14)
-                                .frame(minHeight: 34)
-                        }
-                        .buttonStyle(.borderedProminent)
-                        .tint(Theme.live)
-                        .disabled(model.sending)
-                    }
-                }
-            }
-            .padding(12)
-            .background(Theme.surface, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
-            .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).strokeBorder(Theme.edge, lineWidth: Theme.hairlineWidth))
-            .accessibilityIdentifier("supervisor-question-stepper-dock")
-            .onAppear { syncOtherField() }
-            .onChange(of: card.questionItems) { _, fresh in model.reconcile(fresh) }
-        }
-    }
-
-    private func syncOtherField() {
-        guard let item = model.current, let answer = model.draft(for: item.itemId)?.answer else {
-            customText = ""
-            editingOther = false
-            return
-        }
-        let choices = SupervisorQuestionStepperPresentation.effectiveChoices(for: item)
-        if choices.contains(answer) {
-            customText = ""
-            editingOther = false
-        } else {
-            customText = answer
-            editingOther = !answer.isEmpty
-        }
-    }
 }
 
 struct SupervisorAnsweredQuestionsSummaryCard: View {

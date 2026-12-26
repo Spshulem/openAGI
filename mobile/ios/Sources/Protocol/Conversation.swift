@@ -335,6 +335,8 @@ public struct DecisionCardItem: Codable, Hashable, Identifiable, Sendable {
     public let targetThreadKey: String?
     public let envName: String?
     public let options: [Option]
+    public let questionId: String?
+    public let resolvedStatus: String?
 
     private enum CodingKeys: String, CodingKey {
         case id, title, summary, kind, before, after, badges, recommendation, media
@@ -343,6 +345,10 @@ public struct DecisionCardItem: Codable, Hashable, Identifiable, Sendable {
         case envName
         case envNameSnake = "env_name"
         case options
+        case questionId
+        case questionIdSnake = "question_id"
+        case resolvedStatus
+        case resolvedStatusSnake = "resolved_status"
     }
 
     public init(
@@ -357,7 +363,9 @@ public struct DecisionCardItem: Codable, Hashable, Identifiable, Sendable {
         media: [InlineVisualItem] = [],
         targetThreadKey: String? = nil,
         envName: String? = nil,
-        options: [Option] = []
+        options: [Option] = [],
+        questionId: String? = nil,
+        resolvedStatus: String? = nil
     ) {
         let trimmedTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
         let trimmedID = id.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -374,6 +382,8 @@ public struct DecisionCardItem: Codable, Hashable, Identifiable, Sendable {
         self.targetThreadKey = Self.cleanString(targetThreadKey)
         self.envName = Self.cleanString(envName)
         self.options = options
+        self.questionId = Self.cleanString(questionId)
+        self.resolvedStatus = Self.cleanString(resolvedStatus)?.lowercased()
     }
 
     public init(from decoder: Decoder) throws {
@@ -394,6 +404,10 @@ public struct DecisionCardItem: Codable, Hashable, Identifiable, Sendable {
         let envName = Self.cleanString((try? c.decodeIfPresent(String.self, forKey: .envName)) ?? nil)
             ?? Self.cleanString((try? c.decodeIfPresent(String.self, forKey: .envNameSnake)) ?? nil)
         let options = (try? c.decodeIfPresent([Lenient<Option>].self, forKey: .options))?.compactMap(\.value) ?? []
+        let questionId = Self.cleanString((try? c.decodeIfPresent(String.self, forKey: .questionId)) ?? nil)
+            ?? Self.cleanString((try? c.decodeIfPresent(String.self, forKey: .questionIdSnake)) ?? nil)
+        let resolvedStatus = Self.cleanString((try? c.decodeIfPresent(String.self, forKey: .resolvedStatus)) ?? nil)
+            ?? Self.cleanString((try? c.decodeIfPresent(String.self, forKey: .resolvedStatusSnake)) ?? nil)
         self.init(
             id: rawID,
             title: title,
@@ -406,7 +420,9 @@ public struct DecisionCardItem: Codable, Hashable, Identifiable, Sendable {
             media: media,
             targetThreadKey: targetThreadKey,
             envName: envName,
-            options: options
+            options: options,
+            questionId: questionId,
+            resolvedStatus: resolvedStatus
         )
     }
 
@@ -424,6 +440,8 @@ public struct DecisionCardItem: Codable, Hashable, Identifiable, Sendable {
         try c.encodeIfPresent(targetThreadKey, forKey: .targetThreadKey)
         try c.encodeIfPresent(envName, forKey: .envName)
         if !options.isEmpty { try c.encode(options, forKey: .options) }
+        try c.encodeIfPresent(questionId, forKey: .questionId)
+        try c.encodeIfPresent(resolvedStatus, forKey: .resolvedStatus)
     }
 
     private static func cleanString(_ raw: String?) -> String? {

@@ -377,7 +377,9 @@ struct NeedsYouDetailView: View {
     /// False beside the list, where the screen keeps its own title.
     var showsTitle: Bool = true
     var actionCompleted: Bool = false
+    var partialDeliveryWarning: String? = nil
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.layoutDirection) private var layoutDirection
     let onAct: (SupervisorCard, SupervisorCardAction) -> Void
     let onReplyInChat: (SupervisorCard) -> Void
     let onOpenContext: (SupervisorCard) -> Void
@@ -387,15 +389,22 @@ struct NeedsYouDetailView: View {
     @State private var pendingAnswerRequest: NeedsYouAnswerComposerRequest?
 
     var body: some View {
-        Group {
+        GeometryReader { geometry in
+            let fold = DuoLayout.division(in: geometry, layoutDirection: layoutDirection)
+            let isTabletop = fold.map { $0.width > $0.height && $0.minY > 0 && $0.maxY < geometry.size.height } ?? false
             if let card {
-                content(card)
+                if isTabletop, let fold {
+                    tabletopContent(card, topHeight: fold.minY, hingeHeight: fold.height)
+                } else {
+                    content(card)
+                }
             } else {
                 ContentUnavailableView(
                     "No longer waiting",
                     systemImage: "checkmark.circle",
                     description: Text("This was answered or dismissed.")
                 )
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
         }
         .modifier(DecisionTitle(isShown: showsTitle))
@@ -430,6 +439,61 @@ struct NeedsYouDetailView: View {
         }
     }
 
+    /// Duo tabletop pose (horizontal hinge): header and context on the top
+    /// half, actionable choices/questions and Confirm on the bottom half.
+    private func tabletopContent(_ card: SupervisorCard, topHeight: CGFloat, hingeHeight: CGFloat) -> some View {
+        let digest = card.needsYouDigest
+        let actions = NeedsYouActions(card: card)
+        return VStack(spacing: 0) {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 10) {
+                    if let badge = card.needsYouBadge {
+                        Text(badge.text)
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(badge.tone.color)
+                    }
+                    Text(card.decisionHeadline ?? digest.title)
+                        .font(.title3.weight(.semibold))
+                        .foregroundStyle(Theme.ink)
+                        .fixedSize(horizontal: false, vertical: true)
+                    if let groupedLabel = InboxGroupedThreadsLabel.format(
+                        count: card.groupedCount,
+                        titles: card.groupedThreads.compactMap(\.title)
+                    ) {
+                        Label("Answer applies to \(groupedLabel)", systemImage: "arrow.triangle.branch")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(Theme.live)
+                    }
+                    if let summary = card.summary ?? card.agentSummary, !summary.isEmpty {
+                        MarkdownContent(blocks: MarkdownParser.parse(summary))
+                            .font(.subheadline)
+                            .textSelection(.enabled)
+                    }
+                    if let original = card.originalMessage, !original.isEmpty {
+                        AgentDecisionSource(original, excerpt: card.originalMessageTruncated == true)
+                    }
+                }
+                .padding(Theme.gutter)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .frame(height: max(120, topHeight))
+
+            Spacer(minLength: 0).frame(height: hingeHeight)
+
+            List {
+                if card.hasQuestionWalkthrough {
+                    questionItems(card, actions: actions)
+                } else if let decisionView = card.decisionView {
+                    contract(card, decisionView, actions: actions)
+                } else {
+                    legacy(card, digest: digest, actions: actions)
+                }
+            }
+            .listStyle(.insetGrouped)
+        }
+        .accessibilityIdentifier("needs-you-tabletop")
+    }
+
     private func content(_ card: SupervisorCard) -> some View {
         let digest = card.needsYouDigest
         let actions = NeedsYouActions(card: card)
@@ -462,6 +526,25 @@ struct NeedsYouDetailView: View {
                         Label(card.blockingSummary ?? "Blocking \(card.blockingCount) downstream", systemImage: "exclamationmark.triangle")
                             .font(.footnote.weight(.medium))
                             .foregroundStyle(Theme.caution)
+                    }
+                    if let groupedLabel = InboxGroupedThreadsLabel.format(
+                        count: card.groupedCount,
+                        titles: card.groupedThreads.compactMap(\.title)
+                    ) {
+                        Label("Answer applies to \(groupedLabel)", systemImage: "arrow.triangle.branch")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(Theme.live)
+                            .padding(.horizontal, 9)
+                            .padding(.vertical, 4)
+                            .background(Theme.live.opacity(0.12), in: Capsule())
+                            .accessibilityIdentifier("needs-you-grouped-threads")
+                    }
+                    if let partialDeliveryWarning, !partialDeliveryWarning.isEmpty {
+                        Label(partialDeliveryWarning, systemImage: "exclamationmark.triangle.fill")
+                            .font(.footnote.weight(.medium))
+                            .foregroundStyle(Theme.alert)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .accessibilityIdentifier("needs-you-partial-delivery-warning")
                     }
                 }
                 .padding(.vertical, 2)

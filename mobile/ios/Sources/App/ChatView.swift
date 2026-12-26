@@ -826,6 +826,10 @@ struct ChatConversationView: View {
                                 if let match = liveFleetThreads.first(where: { $0.key == threadKey }) {
                                     openDispatchedAgent(match)
                                 }
+                            },
+                            onOpenInInbox: { qid in
+                                model.requestedInboxCardID = qid
+                                model.selectedTab = .inbox
                             }
                         )
                     }
