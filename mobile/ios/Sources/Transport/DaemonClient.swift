@@ -1799,7 +1799,7 @@ public actor DaemonClient {
     // Keys sorted so a test can assert the body byte for byte.
     public func registerPush(pass: String, key: String, env: String, activities: Bool,
                              alerts: Bool, questions: Bool = true, messages: Bool = true, approvals: Bool = true, outcomes: Bool = true,
-                             previews: String = "private") async throws -> PushRegistrationResult {
+                             previews: String = "full") async throws -> PushRegistrationResult {
         var request = try authorizedRequest(path: "/mobile/push", method: "POST")
         let body: [String: Any] = ["pass": pass, "key": key, "env": env, "activities": activities, "alerts": alerts, "questions": questions, "messages": messages,
                                    "approvals": approvals, "outcomes": outcomes, "previews": previews]

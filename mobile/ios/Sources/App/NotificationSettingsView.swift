@@ -15,7 +15,7 @@ struct NotificationSettingsView: View {
     @AppStorage(PushRegistrar.approvalsEnabledKey) private var approvalsEnabled = true
     @AppStorage(PushRegistrar.outcomesEnabledKey) private var outcomesEnabled = true
     @AppStorage(PushRegistrar.activitiesEnabledKey) private var activitiesEnabled = true
-    @AppStorage(PushRegistrar.previewsKey) private var previews = "private"
+    @AppStorage(PushRegistrar.previewsKey) private var previews = "full"
 
     @State private var authorization: UNAuthorizationStatus = .notDetermined
     @State private var systemAllowsActivities = ActivityAuthorizationInfo().areActivitiesEnabled
@@ -100,8 +100,8 @@ struct NotificationSettingsView: View {
 
             Section {
                 Picker("Lock Screen details", selection: $previews) {
-                    Text("Private").tag("private")
                     Text("Show details").tag("full")
+                    Text("Private").tag("private")
                 }
                 .onChange(of: previews) { _, _ in syncPreferences() }
             } header: {
