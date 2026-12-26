@@ -80,13 +80,10 @@ function approvalCodeForCard(card) {
   return null;
 }
 
-export function reconcileLiveDecisionCards(decisionCards, pendingApprovalsMeta, pendingActionsStore) {
-  if (
-    !Array.isArray(decisionCards)
-    || decisionCards.length === 0
-    || !pendingActionsStore
-    || typeof pendingActionsStore.get !== "function"
-  ) {
+export function reconcileLiveDecisionCards(decisionCards, pendingApprovalsMeta, pendingActionsStore, fleetStore = null) {
+  const hasPendingStore = Boolean(pendingActionsStore && typeof pendingActionsStore.get === "function");
+  const hasFleetStore = Boolean(fleetStore && typeof fleetStore.question === "function");
+  if (!Array.isArray(decisionCards) || decisionCards.length === 0 || (!hasPendingStore && !hasFleetStore)) {
     return decisionCards;
   }
   const byCode = new Map();
@@ -96,10 +93,29 @@ export function reconcileLiveDecisionCards(decisionCards, pendingApprovalsMeta, 
       byCode.set(code, meta);
     }
   }
-  if (byCode.size === 0) return decisionCards;
 
   return decisionCards.map((card) => {
     if (!card || card.resolvedStatus) return card;
+    if (card.questionId && hasFleetStore) {
+      const q = fleetStore.question(card.questionId);
+      if (!q || q.status !== "open") {
+        const resolvedStatus = q?.status === "answered" ? "answered" : "closed";
+        const liveBadge = resolvedStatus === "answered"
+          ? { label: "Answered", tone: "good" }
+          : { label: "Closed", tone: "neutral" };
+        let replaced = false;
+        const nextBadges = (Array.isArray(card.badges) ? card.badges : []).map((badge) => {
+          if (STALE_STATUS_BADGE_RE.test(String(badge?.label ?? "").trim())) {
+            replaced = true;
+            return liveBadge;
+          }
+          return badge;
+        });
+        if (!replaced) nextBadges.push(liveBadge);
+        return { ...card, resolvedStatus, badges: nextBadges.slice(0, 4) };
+      }
+    }
+    if (!hasPendingStore || byCode.size === 0) return card;
     const code = approvalCodeForCard(card);
     if (!code) return card;
     const meta = byCode.get(code);
@@ -384,6 +400,9 @@ export function normalizeDecisionCards(raw) {
     const targetThreadKey = typeof card.targetThreadKey === "string" && card.targetThreadKey.trim()
       ? card.targetThreadKey.trim().slice(0, 200)
       : null;
+    const questionId = typeof card.questionId === "string" && card.questionId.trim()
+      ? card.questionId.trim().slice(0, 120)
+      : null;
     const envName = typeof card.envName === "string" && /^[A-Za-z_][A-Za-z0-9_]{0,127}$/.test(card.envName.trim())
       ? card.envName.trim()
       : null;
@@ -413,6 +432,7 @@ export function normalizeDecisionCards(raw) {
       ...(recommendation ? { recommendation } : {}),
       ...(media.length ? { media } : {}),
       ...(targetThreadKey ? { targetThreadKey } : {}),
+      ...(questionId ? { questionId } : {}),
       ...(envName ? { envName } : {}),
       ...(options.length ? { options } : {}),
       ...(resolvedStatus ? { resolvedStatus } : {})
@@ -614,7 +634,7 @@ function resolveCanonicalThreadRoots(messages) {
   return { rootById, rollups };
 }
 
-export function sharedThreadHistory(store, thread, { before, limit, conversationId = "main", threadRootId = null, liveTurns = null, queue = null, pendingActions = null } = {}) {
+export function sharedThreadHistory(store, thread, { before, limit, conversationId = "main", threadRootId = null, liveTurns = null, queue = null, pendingActions = null, fleetStore = null } = {}) {
   if (!store?.getSession) throw fail("history_unavailable", 503, "Main history is not configured.");
   const sessionId = visibleSessionID(store, thread, conversationId);
   const size = limit === undefined || limit === null ? (threadRootId ? 100 : 50) : limit;
@@ -641,7 +661,7 @@ export function sharedThreadHistory(store, thread, { before, limit, conversation
     return {
       thread,
       threadRootId: canonicalRoot,
-      messages: threadVisible.slice(start, end).map((m) => projectMessage(m, { pendingActions, threadMeta: rollups.get(m.id) ?? null })),
+      messages: threadVisible.slice(start, end).map((m) => projectMessage(m, { pendingActions, fleetStore, threadMeta: rollups.get(m.id) ?? null })),
       nextBefore: start > 0 ? threadVisible[start].id : null
     };
   }
@@ -659,7 +679,7 @@ export function sharedThreadHistory(store, thread, { before, limit, conversation
   const { rollups } = resolveCanonicalThreadRoots(visible);
   return {
     thread,
-    messages: visible.slice(start, end).map((m) => projectMessage(m, { pendingActions, threadMeta: rollups.get(m.id) ?? null })),
+    messages: visible.slice(start, end).map((m) => projectMessage(m, { pendingActions, fleetStore, threadMeta: rollups.get(m.id) ?? null })),
     nextBefore: start > 0 ? visible[start].id : null,
     // Turns still running here with no client attached (the phone that sent
     // one was backgrounded or lost its stream): "still working", not gone.
@@ -803,7 +823,7 @@ export function appendSharedThreadMessages(
   return { ok: true, thread, conversationId, appended };
 }
 
-function projectMessage(m, { pendingActions = null, threadMeta = null } = {}) {
+function projectMessage(m, { pendingActions = null, fleetStore = null, threadMeta = null } = {}) {
   const user = m.role === "user";
   const media = !user && Array.isArray(m.metadata?.media) && m.metadata.media.length
     ? normalizeVisualMedia(m.metadata.media)
@@ -812,7 +832,7 @@ function projectMessage(m, { pendingActions = null, threadMeta = null } = {}) {
     ? normalizeDecisionCards(m.metadata.decisionCards)
     : [];
   const decisionCards = rawDecisionCards.length
-    ? reconcileLiveDecisionCards(rawDecisionCards, m.metadata?.pendingApprovals, pendingActions)
+    ? reconcileLiveDecisionCards(rawDecisionCards, m.metadata?.pendingApprovals, pendingActions, fleetStore)
     : [];
   return {
     id: m.id, role: m.role, text: m.content.slice(0, 16000), at: m.createdAt,

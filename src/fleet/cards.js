@@ -3074,6 +3074,50 @@ export function computeBlockingImpact({
   };
 }
 
+export const SAME_DECISION_GROUP_RED_LINE_RE = /\b(?:merg(?:e|es|ed|ing)|admin\s+merge|deploy(?:s|ed|ing|ment)?|releas(?:e|es|ed|ing)|publish(?:es|ed|ing)?|ship\s+(?:it|this|to\s+prod)|prod(?:uction)?\s+(?:push|cut|release|deploy)|spend(?:ing)?|paid|billing|credits?|purchas(?:e|es|ed|ing)|charge|invoice|subscription|pricing|top[- ]?up|grant\s+(?:mcp\s+|repo\s+|admin\s+)?access|permission(?:s)?|secret|credential|api\s*key|token|delet(?:e|es|ed|ing|ion)|destroy|wipe|drop\s+table|force[- ]push|send\s+(?:an?\s+)?(?:email|imessage|sms|text|message\s+to)|reply\s+to\s+(?:the\s+)?customer|external\s+send|post\s+publicly|submit\s+to\s+(?:the\s+)?(?:app\s+store|marketplace|slack))\b|--admin\b/i;
+
+const NON_GROUPABLE_QUESTION_KINDS = new Set(["ready", "prompt", "preference", "approval"]);
+const NON_GROUPABLE_CARD_KINDS = new Set(["ready", "merge_ready", "pr_ready", "permission", "preference"]);
+const GROUP_IGNORED_OPTIONS = new Set(["dismiss", "later", "open thread", "not now", "got it"]);
+
+export function isSameDecisionGroupable(card, question) {
+  if (!card || !question) return false;
+  if (card.needsYou === false) return false;
+  const cKind = String(card.kind ?? "").trim().toLowerCase();
+  const qKind = String(question.kind ?? "").trim().toLowerCase();
+  // Note: buildSupervisorCard maps generic `agent-ask` cards to card.kind="approval"
+  // as a UI bucket, so semantic kind is checked on question.kind while card.kind
+  // blocks merge/PR/permission/preference cards.
+  if (NON_GROUPABLE_CARD_KINDS.has(cKind) || NON_GROUPABLE_QUESTION_KINDS.has(qKind)) return false;
+  if (card.mergeAsk === true || question.mergeAsk === true) return false;
+  if (card.risky === true || question.risky === true) return false;
+  if (question.meta?.goalContractId) return false;
+  if (card.prRef || question.prRef) return false;
+  const text = [
+    card.headline,
+    card.decisionHeadline,
+    question.title,
+    question.body,
+    ...(Array.isArray(card.options) ? card.options : []),
+    ...(Array.isArray(question.options) ? question.options : [])
+  ].filter(Boolean).join(" ");
+  if (SAME_DECISION_GROUP_RED_LINE_RE.test(text)) return false;
+  return true;
+}
+
+export function normalizedOptionSignature(card, question) {
+  const raw = Array.isArray(card?.options) && card.options.length > 0
+    ? card.options
+    : (Array.isArray(question?.options) ? question.options : []);
+  const norm = [...new Set(
+    raw
+      .map((opt) => String(opt ?? "").trim().toLowerCase())
+      .filter((opt) => opt && !GROUP_IGNORED_OPTIONS.has(opt))
+  )].sort();
+  if (norm.length < 2) return null;
+  return JSON.stringify(norm);
+}
+
 export function buildSupervisorDeck(
   state,
   { preferences = null, now = Date.now(), threadsByKey = new Map(), prsByKey = new Map(), prCatalog = null, knownRows = new Map(), knownRepos = null, knownPrRefs = null, blockingResolver = null, projectAliases = null, organizationProjects = null, threadAssignments = null, activeGoalResolver = null, onCardError = null } = {}
@@ -3416,7 +3460,52 @@ export function buildSupervisorDeck(
       520
     );
   }
-  const questionCards = dedupedAllQuestionCards.filter(
+  // Group non-red-line questions flagged by review as `sameDecisionAs` when
+  // they come from distinct threads and share identical concrete options.
+  // Merge, deploy, release, spend, access, delete, and permission asks NEVER group.
+  const byQid = new Map(dedupedAllQuestionCards.filter((c) => c?.questionId).map((c) => [c.questionId, c]));
+  const foldedSameDecisionIds = new Set();
+  for (const card of dedupedAllQuestionCards) {
+    if (!card?.questionId || foldedSameDecisionIds.has(card.questionId)) continue;
+    const srcQ = questionById.get(card.questionId);
+    const targetId = typeof srcQ?.sameDecisionAs === "string" ? srcQ.sameDecisionAs.trim() : "";
+    if (!targetId || targetId === card.questionId || !byQid.has(targetId) || foldedSameDecisionIds.has(targetId)) continue;
+    const targetCard = byQid.get(targetId);
+    const targetQ = questionById.get(targetId);
+    if (!isSameDecisionGroupable(card, srcQ) || !isSameDecisionGroupable(targetCard, targetQ)) continue;
+    if (!card.threadKey || !targetCard.threadKey || card.threadKey === targetCard.threadKey) continue;
+    const srcSig = normalizedOptionSignature(card, srcQ);
+    const targetSig = normalizedOptionSignature(targetCard, targetQ);
+    if (!srcSig || srcSig !== targetSig) continue;
+
+    const targetRow = targetCard.threadKey ? rowsByKey.get(targetCard.threadKey) : null;
+    const cardRow = card.threadKey ? rowsByKey.get(card.threadKey) : null;
+    const targetTitle = targetCard.sessionTitle || cleanSessionTitle(targetRow?.title) || cleanWorkspaceName(targetRow?.workspace) || targetCard.threadKey;
+    const cardTitle = card.sessionTitle || cleanSessionTitle(cardRow?.title) || cleanWorkspaceName(cardRow?.workspace) || card.threadKey;
+
+    if (!Array.isArray(targetCard.groupedQuestionIds)) {
+      targetCard.groupedQuestionIds = [targetCard.questionId];
+      targetCard.groupedThreadKeys = [targetCard.threadKey];
+      targetCard.groupedThreads = [{ questionId: targetCard.questionId, threadKey: targetCard.threadKey, title: targetTitle }];
+    }
+    if (!targetCard.groupedQuestionIds.includes(card.questionId)) {
+      targetCard.groupedQuestionIds.push(card.questionId);
+      if (!targetCard.groupedThreadKeys.includes(card.threadKey)) targetCard.groupedThreadKeys.push(card.threadKey);
+      targetCard.groupedThreads.push({ questionId: card.questionId, threadKey: card.threadKey, title: cardTitle });
+      targetCard.groupedCount = targetCard.groupedQuestionIds.length;
+    }
+    const mergedKeys = new Set([
+      ...(Array.isArray(targetCard.threadKeys) ? targetCard.threadKeys : (targetCard.threadKey ? [targetCard.threadKey] : [])),
+      card.threadKey
+    ].filter(Boolean));
+    targetCard.threadKeys = [...mergedKeys];
+    foldedSameDecisionIds.add(card.questionId);
+  }
+  const finalQuestionCards = foldedSameDecisionIds.size > 0
+    ? dedupedAllQuestionCards.filter((c) => !foldedSameDecisionIds.has(c?.questionId))
+    : dedupedAllQuestionCards;
+
+  const questionCards = finalQuestionCards.filter(
     (card) => card.needsYou !== false && (card.askType !== "fyi" || card.ownerBlocker === true)
   );
 
@@ -3433,7 +3522,7 @@ export function buildSupervisorDeck(
     ...card,
     project: resolveFinalProject(card)
   }));
-  const allCards = [...groupSweepResults(dedupedAllQuestionCards), ...prefCards].map(({ rank: _rank, ...card }) => ({
+  const allCards = [...groupSweepResults(finalQuestionCards), ...prefCards].map(({ rank: _rank, ...card }) => ({
     ...card,
     project: resolveFinalProject(card)
   }));
