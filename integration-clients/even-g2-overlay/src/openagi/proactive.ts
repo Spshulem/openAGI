@@ -2,9 +2,25 @@ import type { OpenAGIApiClient } from './api-client'
 import { OpenAGIApiError } from './config'
 
 export type AnswerOutcome = 'delivered' | 'queued' | 'ambiguous' | 'refused' | 'closed' | 'unconfirmed' | 'unreachable'
-export interface AnswerResult { ok: boolean; outcome: AnswerOutcome; retry: boolean; detail: string }
-export interface InboxItem { id: string; title: string; summary: string; category: string; important: boolean; seen: boolean; notified?: boolean; action: string; taskId?: string; dueDate?: string; reminder?: boolean; suggestedDate?: string; timeZone?: string; supervisor?: boolean; walkthroughOnly?: boolean; options?: string[]; questionId?: string; threadKey?: string; cardId?: string; cardKind?: string; pmBrief?: string; primaryLabel?: string; prRef?: string; ciState?: string }
-export interface SupervisorWalkthroughItem { id: string; kind: 'card' | 'question'; title: string; summary: string; questionId?: string | null; threadKey?: string | null; cardId?: string | null; cardKind?: string | null; prRef?: string | null; primaryLabel?: string | null; ciState?: string | null; pmBrief?: string | null; options?: string[] }
+export interface NextDeckItem { id: string; title: string; prRef?: string; safety: 'safe' | 'hard_red_line' }
+export interface SameDecisionGroup { count: number; questionIds: string[]; threads: { questionId: string; threadKey: string; title: string }[] }
+export interface AnswerResult { ok: boolean; outcome: AnswerOutcome; retry: boolean; detail: string; fannedOutCount?: number; autoAdvance?: boolean; nextItem?: NextDeckItem | null }
+export interface InboxItem {
+  id: string; title: string; summary: string; category: string; important: boolean; seen: boolean; notified?: boolean
+  action: string; taskId?: string; dueDate?: string; reminder?: boolean; suggestedDate?: string; timeZone?: string
+  supervisor?: boolean; walkthroughOnly?: boolean; options?: string[]; questionId?: string; threadKey?: string
+  cardId?: string; cardKind?: string; pmBrief?: string; primaryLabel?: string; prRef?: string; ciState?: string
+  goal?: string; evidence?: string; decision?: string; recommendation?: string; choices?: string[]
+  prStories?: string[]; sameDecisionGroup?: SameDecisionGroup | null; reviewedAt?: string | null; freshness?: string | null
+  safety?: 'safe' | 'hard_red_line'; autoAdvance?: boolean
+}
+export interface SupervisorWalkthroughItem {
+  id: string; kind: 'card' | 'question'; title: string; summary: string; questionId?: string | null; threadKey?: string | null
+  cardId?: string | null; cardKind?: string | null; prRef?: string | null; primaryLabel?: string | null; ciState?: string | null
+  pmBrief?: string | null; options?: string[]; goal?: string | null; evidence?: string | null; decision?: string | null
+  recommendation?: string | null; choices?: string[]; prStories?: string[]; sameDecisionGroup?: SameDecisionGroup | null
+  reviewedAt?: string | null; freshness?: string | null; safety?: 'safe' | 'hard_red_line'; autoAdvance?: boolean
+}
 export interface SupervisorWalkthrough { active: boolean; paused: boolean; currentId: string | null; total: number; updatedAt?: string | null; current: SupervisorWalkthroughItem | null; items: SupervisorWalkthroughItem[] }
 // The supervisor's glanceable status: counts by colour, red then yellow threads.
 export interface FleetStatus { mode: string | null; lastTickAt: string | null; needsYou: number; cardsCount?: number; catchUpSummary?: string | null; counts: { red: number; yellow: number; green: number; gray: number }; threads: { name: string; health: string; state: string; reason: string }[] }
@@ -135,10 +151,10 @@ export class G2ProactiveClient {
   // means main kept the question open (the agent was not reached yet).
   // Whether this hub returns answer outcomes and honors requestId retries.
   private answerReceipts = false
-  async answer(id: string, answer: string, requestId: string): Promise<AnswerResult> {
-    let result: { ok?: boolean; outcome?: AnswerOutcome; retry?: boolean; detail?: string }
+  async answer(id: string, answer: string, requestId: string, confirmed?: boolean): Promise<AnswerResult> {
+    let result: { ok?: boolean; outcome?: AnswerOutcome; retry?: boolean; detail?: string; fannedOutCount?: number; autoAdvance?: boolean; nextItem?: NextDeckItem | null }
     try {
-      result = await this.api.proactive({ op: 'answer', id, answer, requestId }, this.controller.signal) as unknown as typeof result
+      result = await this.api.proactive({ op: 'answer', id, answer, requestId, ...(confirmed !== undefined ? { confirmed } : {}) }, this.controller.signal) as unknown as typeof result
     } catch (error) {
       const detail = error instanceof Error ? error.message : 'Main did not answer'
       if (error instanceof OpenAGIApiError && [404, 409].includes(error.status)) return { ok: false, outcome: 'closed', retry: false, detail }
@@ -155,17 +171,17 @@ export class G2ProactiveClient {
     this.feedGeneration++
     if (result.ok === true) { this.items = this.items.filter(i => i.id !== id); this.view.inbox?.(this.items) }
     await this.refresh()
-    return { ok: result.ok === true, outcome, retry: result.retry === true, detail: result.detail ?? '' }
+    return { ok: result.ok === true, outcome, retry: result.retry === true, detail: result.detail ?? '', ...(result.fannedOutCount !== undefined ? { fannedOutCount: result.fannedOutCount } : {}), ...(result.autoAdvance !== undefined ? { autoAdvance: result.autoAdvance } : {}), ...(result.nextItem !== undefined ? { nextItem: result.nextItem } : {}) }
   }
   // Acts on an enriched Supervisor PM card (safe preflight PR merge, fix CI,
   // defer, or progressive preference). Halted preflight leaves the card open.
-  async actCard(id: string, cardOp: 'primary' | 'secondary' | 'defer' | 'fix_ci' | 'ship' = 'primary', value?: string): Promise<{ ok: boolean; status?: string; detail: string }> {
+  async actCard(id: string, cardOp: 'primary' | 'secondary' | 'defer' | 'fix_ci' | 'ship' = 'primary', value?: string, confirmed?: boolean): Promise<{ ok: boolean; status?: string; detail: string; autoAdvance?: boolean; nextItem?: NextDeckItem | null }> {
     try {
-      const result = await this.api.proactive({ op: 'act-card', id, cardOp, ...(value ? { value } : {}) }, this.controller.signal) as unknown as { ok?: boolean; status?: string; detail?: string }
+      const result = await this.api.proactive({ op: 'act-card', id, cardOp, ...(value ? { value } : {}), ...(confirmed !== undefined ? { confirmed } : {}) }, this.controller.signal) as unknown as { ok?: boolean; status?: string; detail?: string; autoAdvance?: boolean; nextItem?: NextDeckItem | null }
       this.feedGeneration++
       if (result.ok === true) { this.items = this.items.filter(i => i.id !== id); this.view.inbox?.(this.items) }
       await this.refresh()
-      return { ok: result.ok === true, status: result.status, detail: result.detail ?? '' }
+      return { ok: result.ok === true, status: result.status, detail: result.detail ?? '', ...(result.autoAdvance !== undefined ? { autoAdvance: result.autoAdvance } : {}), ...(result.nextItem !== undefined ? { nextItem: result.nextItem } : {}) }
     } catch (error) { return { ok: false, detail: error instanceof Error ? error.message : 'Main did not confirm card action' } }
   }
   async fleetStatus(): Promise<FleetStatus | null> {

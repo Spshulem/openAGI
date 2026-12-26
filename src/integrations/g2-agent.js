@@ -2,6 +2,40 @@ import { createHash, randomUUID } from "node:crypto";
 import { G2ChannelError } from "./g2-channel.js";
 
 const clean = (value, max) => typeof value === "string" ? value.replace(/[\x00-\x1f\x7f]/g, " ").trim().slice(0, max) : "";
+const APPROVAL_GATE_RE = /\b(?:approv(?:e|al)|confirm(?:ation)?|hard\s+red\s+line|need\s+your\s+(?:yes|ok|approval|confirmation)|before\s+i\s+(?:merge|deploy|release|send|delete|publish|spend))/i;
+const MORE_HINT = '\nSay "more" for details.';
+
+/**
+ * Cap native Even AI ("Hey Even") replies to a sentence/line boundary sized
+ * for G2 smart glasses (~460 chars) while never dropping an explicit approval
+ * or Hard Red Line notice.
+ */
+export function capForGlasses(value, max = 460) {
+  if (typeof value !== "string") return "";
+  const normalized = value.replace(/[\x00-\x09\x0b-\x1f\x7f]/g, " ").replace(/\r\n?/g, "\n").replace(/[ \t]+/g, " ").replace(/\n{3,}/g, "\n\n").trim();
+  if (normalized.length <= max) return normalized;
+  const budget = Math.max(80, max - MORE_HINT.length);
+  const sentences = normalized.match(/[^.!?\n]+(?:[.!?]+|\n+|$)/g)?.map(s => s.trim()).filter(Boolean) ?? [normalized];
+  const gateSentence = sentences.find(s => APPROVAL_GATE_RE.test(s));
+  let out = "";
+  for (const s of sentences) {
+    const candidate = out ? `${out} ${s}` : s;
+    if (candidate.length <= budget) out = candidate;
+    else break;
+  }
+  if (!out) {
+    const slice = normalized.slice(0, budget);
+    const boundary = Math.max(slice.lastIndexOf(". "), slice.lastIndexOf("\n"), slice.lastIndexOf(" "));
+    out = (boundary >= budget * 0.5 ? slice.slice(0, boundary) : slice).trim();
+  }
+  if (gateSentence && !out.includes(gateSentence.slice(0, 40))) {
+    const shortGate = gateSentence.length <= Math.floor(budget * 0.6) ? gateSentence : `${gateSentence.slice(0, Math.floor(budget * 0.6)).trim()}…`;
+    const headBudget = Math.max(40, budget - shortGate.length - 1);
+    const head = out.length <= headBudget ? out : out.slice(0, headBudget).replace(/\s+\S*$/, "").trim();
+    out = head ? `${head} ${shortGate}` : shortGate;
+  }
+  return `${out}${MORE_HINT}`;
+}
 
 // Even AI sends text, not microphone audio. It cannot select an agent/session
 // or supply system instructions. The existing G2 channel owns all authority.
@@ -25,7 +59,7 @@ export class EvenAIAgent {
     const entry = { until: this.now() + 60_000, promise: null };
     entry.promise = this.channel.ask({ text, conversationId: "even-ai-native" }, nodeId, { signal: AbortSignal.timeout(55_000) })
       .then(result => ({ id: `chatcmpl-${randomUUID()}`, object: "chat.completion", created: Math.floor(this.now() / 1000), model: "openagi",
-        choices: [{ index: 0, message: { role: "assistant", content: clean(result.reply, 12000) }, finish_reason: "stop" }] }))
+        choices: [{ index: 0, message: { role: "assistant", content: capForGlasses(result.reply, 460) }, finish_reason: "stop" }] }))
       .finally(() => { entry.until = this.now() + 5000; });
     this.requests.set(key, entry);
     return entry.promise;
