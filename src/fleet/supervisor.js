@@ -906,6 +906,26 @@ function notReadyBlocker(pr) {
   return prReadiness(pr, null).blockers.find((blocker) => NOT_READY.test(blocker)) ?? null;
 }
 
+const EXTERNAL_BILLING_OR_QUOTA_CI_RE = /\b(?:billing\s*(?:&|and)\s*plans|actions\s+billing|failed\s+payment|spending\s+limit|spending[- ]limit\s+gate|billing\s+block|payment\s+method|account\s+(?:is\s+)?locked|ran\s+zero\s+steps\b[^.\n]{0,80}\b(?:billing|payment|spending\s+limit)|stopped\s+the\s+(?:[a-z]+\s+)?check\s+before\s+(?:assigning|any\s+tests\s+ran)|not\s+started\s+due\s+to\s+(?:a\s+)?(?:recent\s+)?account\s+payments?|payments?\s+have\s+failed)\b/i;
+
+export function isExternalBillingOrQuotaCiBlock(text, pr = null) {
+  const parts = [String(text ?? "")];
+  const checks = [
+    ...(Array.isArray(pr?.ci?.checks) ? pr.ci.checks : []),
+    ...(Array.isArray(pr?.checks) ? pr.checks : [])
+  ];
+  for (const ch of checks) {
+    if (!ch || typeof ch !== "object") continue;
+    parts.push(
+      String(ch.name ?? ""),
+      String(ch.description ?? ""),
+      String(ch.summary ?? ""),
+      String(ch.output?.summary ?? "")
+    );
+  }
+  return EXTERNAL_BILLING_OR_QUOTA_CI_RE.test(parts.filter(Boolean).join("\n"));
+}
+
 function agentFixablePrBlockers(pr) {
   if (pr?.state !== "OPEN") return [];
   const blockers = prReadiness(pr, null).blockers;
@@ -3092,6 +3112,14 @@ export class FleetSupervisor {
       && (ctx.missing.includes("plain_context") || ctx.missing.includes("goal"))
     );
     if (isDirectWall && String(question?.body ?? "").trim() && !wallNeedsPlainContext) {
+      return { hold: false, sent: false, ctx };
+    }
+    const threadForGate = question.threadKey ? (byKey?.get(question.threadKey) ?? this.knownThreads.get(question.threadKey) ?? null) : null;
+    const gatePr = question.prRef ? (this.lastPrs?.get?.(question.prRef) ?? this.store?.state?.lastPrReads?.[question.prRef] ?? null) : null;
+    const gateText = [question.title, question.body, question.askContext, threadForGate?.lastAgentText].filter(Boolean).join("\n");
+    const isClearBillingOrAuthBlocker = isExternalBillingOrQuotaCiBlock(gateText, gatePr)
+      || /\b(?:2fa|two[- ]factor|passkey|captcha|recaptcha|touch\s*id|sign[- ]?in\s+code|aws\s+sso\s+login)\b/i.test(gateText);
+    if (isClearBillingOrAuthBlocker && !ctx.missing.includes("decision") && !ctx.missing.includes("plain_context")) {
       return { hold: false, sent: false, ctx };
     }
     const missingKey = ctx.missing.join(",");
@@ -14558,7 +14586,10 @@ Command preview: ${card.command ?? "(not supplied)"}`,
         detail: `Reused existing continuation ${owned.newKey} (${owned.state})${adopted.queued ? "; handoff note queued" : ""}.`
       };
     }
-    const goalContext = this.activeWork.findActiveGoalForThread(cleanKey, thread.prRefs?.[0] ?? null);
+    const goalContext = this.activeWork.findActiveGoalForThread(cleanKey, thread.prRefs?.[0] ?? null, {
+      repo: thread.repo ?? null,
+      title: thread.title ?? null
+    });
     const srcRouteRaw = String(thread.meta?.provider ?? "").trim().toLowerCase();
     const srcProvider = srcRouteRaw.split("/")[0] || null;
     const srcModel = String(thread.meta?.model ?? "").trim().toLowerCase()
@@ -17891,7 +17922,8 @@ Command preview: ${card.command ?? "(not supplied)"}`,
       const maxAttempts = limits.maxNudgesWithoutProgress ?? DEFAULTS.maxNudgesWithoutProgress;
       const attempts = Number(item.ledger?.attemptsWithoutProgress ?? 0);
       const route = decision.route ?? chooseRoute(thread, "auto", this.lastDelivery);
-      if (fixable.length > 0 && attempts < maxAttempts && DIRECT_CODING_ROUTES.has(route)) {
+      if (fixable.length > 0 && attempts < maxAttempts && DIRECT_CODING_ROUTES.has(route)
+        && !isExternalBillingOrQuotaCiBlock(reply.text, item.pr)) {
         const recoveryMsg = `${SUPERVISOR_PREFIX} ${item.pr.ref || label} is not ready to merge yet (${fixable.join("; ")}). Fix the failing checks, rebase or resolve conflicts, push your commits, and verify CI is green before asking to merge.`;
         const messageHash = shortHash(recoveryMsg);
         const repeat = repeatsLastSend(thread, item.ledger, messageHash);
@@ -21013,7 +21045,11 @@ Command preview: ${card.command ?? "(not supplied)"}`,
         const respawnChain = store.failoverChainInfo?.(target.key) ?? { recentHops: 0 };
         this._paseoClosedRespawnCooldown ??= new Map();
         const respawnCooldownClear = (this._paseoClosedRespawnCooldown.get(target.key) ?? 0) <= started;
+        const ciRecoveryText = [target.lastAgentText, decision.reason, decision.message].filter(Boolean).join("\n");
+        const isCiRecoveryRespawn = /\b(?:ci\/rebase|merge-ready|failing checks|content-review)\b/i.test(`${playbookStr} ${decision.reason ?? ""} ${decision.message ?? ""}`);
+        const blockedByBillingCi = isCiRecoveryRespawn && isExternalBillingOrQuotaCiBlock(ciRecoveryText, item?.pr ?? null);
         const canRespawnPaseoClosed = this.mode === "auto"
+          && !blockedByBillingCi
           && String(target.key ?? "").startsWith("paseo:")
           && isActionableRespawnPlaybook
           && (hasUnsettledPr || hasActiveGoal || hasRecentSessionErrorCard)
@@ -21154,6 +21190,8 @@ Command preview: ${card.command ?? "(not supplied)"}`,
         const openPr = prs.get(openPrRef) ?? null;
         const fixable = agentFixablePrBlockers(openPr);
         if (!fixable.length) continue;
+        const openPrBlockerText = [targetThread.lastAgentText, openQ.body, openQ.askContext, openQ.originalMessage].filter(Boolean).join("\n");
+        if (isExternalBillingOrQuotaCiBlock(openPrBlockerText, openPr)) continue;
         if (targetThread.meta?.paseoClosed) {
           const respawnChain = store.failoverChainInfo?.(targetThread.key) ?? { recentHops: 0 };
           this._paseoClosedRespawnCooldown ??= new Map();

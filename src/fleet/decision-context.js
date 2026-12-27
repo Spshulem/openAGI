@@ -17,7 +17,7 @@
 
 import { iconsToWords, stripEmphasis, stripHandoffPreamble } from "./decision-view.js";
 import { isServiceTurn } from "./goal-contract.js";
-import { clampText, parsePrRef, redactSecrets } from "./contracts.js";
+import { SUPERVISOR_PREFIX, clampText, parsePrRef, redactSecrets } from "./contracts.js";
 
 const WORD_CHAR_RE = (() => {
   try { return new RegExp(String.raw`[\p{L}\p{N}]`, "u"); }
@@ -1636,7 +1636,7 @@ export function buildContextRequestMessage(ctx, { ownerName = null } = {}) {
   const ownerPossessive = owner === "the owner" ? "the owner's" : `${owner}'s`;
   const needed = ctx.missing.map((part) => `- ${PART_LABELS[part]}`).join("\n");
   return [
-    `[OpenAGI Supervisor] Before your question goes to ${owner}, it needs context so ${owner} can decide without opening this chat.`,
+    `${SUPERVISOR_PREFIX} Before your question goes to ${owner}, it needs context so ${owner} can decide without opening this chat.`,
     `Missing:\n${needed}`,
     "Reply with only facts from this chat and your own verification, in this exact block (no new work, no new question):",
     `${AGENT_CONTEXT_MARKER}`,
