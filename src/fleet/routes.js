@@ -3,6 +3,7 @@
 // { status, body }, or null for paths it does not own.
 
 import { THREAD_FILE_HTTP_STATUS } from "./thread-files.js";
+import { defaultPaseoLiveHub, parsePaseoThreadKey } from "./paseo-live-stream.js";
 import { randomBytes } from "node:crypto";
 import { MODES, THREAD_KEY_PATTERN, clampText, redactSecrets, withDeliveryOutcome } from "./contracts.js";
 import { AGENT_LOCATIONS } from "./preferences.js";
@@ -2149,6 +2150,7 @@ export function createFleetRoute({ supervisor, pendingActions, dataDir, actAnswe
           ...(files?.length ? { files } : {}),
           ...(idempotencyKey ? { idempotencyKey } : {}),
           ...(canLinkQuestion ? { questionId, questionAnswer: message } : {}),
+          ...(body?.fastAck === true ? { fastAck: true } : {}),
           actor: chatTurnAnswerActor(body) ?? answerActor,
           // Pinned to this chat (a local-file handoff relayed by the main):
           // refused rather than redirected after a provider failover.
@@ -2359,6 +2361,24 @@ export function createFleetRoute({ supervisor, pendingActions, dataDir, actAnswe
             }
           }
           return ok({ thread: detail });
+        }
+        if (parts[2] === "live-events") {
+          if (method !== "GET") return fail(405, "Use GET.");
+          const body = (await readObject(readBody).catch(() => null)) ?? {};
+          const rawAfter = url?.searchParams?.get("after") ?? body.after ?? 0;
+          const after = Number.isFinite(Number(rawAfter)) ? Math.max(0, Math.floor(Number(rawAfter))) : 0;
+          const rawWaitMs = url?.searchParams?.get("waitMs") ?? body.waitMs ?? 12_000;
+          const waitMs = Number.isFinite(Number(rawWaitMs)) ? Math.min(20_000, Math.max(0, Math.floor(Number(rawWaitMs)))) : 12_000;
+          if (!parsePaseoThreadKey(threadKey) || !supervisor.config?.paseo?.enabled) {
+            return ok({ ok: true, threadKey, cursor: after, events: [], unsupported: true });
+          }
+          const liveHub = supervisor.paseoLiveHub ?? defaultPaseoLiveHub;
+          const res = await liveHub.pollEvents(threadKey, {
+            config: supervisor.config,
+            after,
+            waitMs
+          });
+          return ok(res);
         }
         if (parts[2] === "settings") {
           if (method === "GET") {

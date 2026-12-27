@@ -435,6 +435,7 @@ public struct FleetThreadToolStep: Codable, Sendable, Equatable {
 public enum FleetThreadLiveEvent: Sendable, Equatable {
     case snapshot(status: String?, messages: [FleetConversationMessage], hasOlder: Bool, oldestMessageId: String?)
     case delta(text: String, ts: Date?)
+    case thinking(text: String, ts: Date?)
     case toolStep(FleetThreadToolStep)
     case message(FleetConversationMessage)
     case state(status: String, ts: Date?)
@@ -465,6 +466,14 @@ public enum FleetThreadLiveEvent: Sendable, Equatable {
             guard let p = try? decoder.decode(Payload.self, from: payload),
                   let text = p.text, !text.isEmpty else { return nil }
             return .delta(text: text, ts: p.ts)
+        case "thinking":
+            struct Payload: Decodable {
+                let text: String?
+                let ts: Date?
+            }
+            guard let p = try? decoder.decode(Payload.self, from: payload),
+                  let text = p.text, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
+            return .thinking(text: text, ts: p.ts)
         case "tool_step":
             guard let step = try? decoder.decode(FleetThreadToolStep.self, from: payload) else { return nil }
             return .toolStep(step)

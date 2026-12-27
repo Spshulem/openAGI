@@ -37,8 +37,8 @@ function relayAnswerActor(actor) {
   return { options: {}, body: {} };
 }
 
-const THREAD_ROUTE = new RegExp(String.raw`^\/fleet\/api\/(state|scan|reconcile|walkthrough|mode|send|owner-directive|delivery-hold|handoff-files|screen(?:\/website)?|click|feedback|diagnose|load-balancer|analytics|organ|hooks\/turn-settled|search|search\/(index|reindex)|workspaces|hierarchy|portfolio|requests|requests\/[A-Za-z0-9_-]{1,80}\/status|ask-supervisor|catch-up\/actions|active-work|active-work\/scan|active-work\/[A-Za-z0-9_-]{1,80}\/(act|verify)|cleanup\/(candidates|closeout|archive)|secrets\/deliver|projects|projects\/[A-Za-z0-9_.%-]{1,120}|themes\/sync|dispatch|repo-status|prs\/audit|preferences|checkin-job|stall-review-job|route|tasks\/claim|sessions\/(start|lifecycle|tag)|cards\/batch|cards\/[A-Za-z0-9:%_-]{1,160}\/(?:act|admin-merge)|suggestions|suggestions\/[A-Za-z0-9_-]{1,80}|fixes|fixes\/[A-Za-z0-9_-]{1,80}\/(stop|revise)|apps\/(conductor|codex)\/(open|quit|restart|running)|questions\/[A-Za-z0-9_-]{1,80}|actions\/[A-Za-z0-9_-]{1,80}\/send|threads\/(?:${THREAD_KIND_PATTERN})(:|%3A)[A-Za-z0-9_.-]{1,120}(\/(push|mute|unmute|transcript|organize|archive|unarchive|settings|failover|file|live))?)$`);
-const LIGHTWEIGHT_REMOTE_ROUTES = /^\/fleet\/api\/(checkin-job|stall-review-job|owner-directive|delivery-hold|load-balancer|analytics|hierarchy|search(?:\/index)?|workspaces|portfolio|active-work|suggestions|catch-up\/actions|fixes|feedback|requests(?:\/[A-Za-z0-9_-]{1,80}\/status)?|ask-supervisor|prs\/audit|repo-status|diagnose|organ|cleanup\/candidates|screen\/website|projects(?:\/[A-Za-z0-9_.%-]{1,120})?|threads\/[^/]+\/(?:transcript|organize|settings|file)|hooks\/turn-settled)$/;
+const THREAD_ROUTE = new RegExp(String.raw`^\/fleet\/api\/(state|scan|reconcile|walkthrough|mode|send|owner-directive|delivery-hold|handoff-files|screen(?:\/website)?|click|feedback|diagnose|load-balancer|analytics|organ|hooks\/turn-settled|search|search\/(index|reindex)|workspaces|hierarchy|portfolio|requests|requests\/[A-Za-z0-9_-]{1,80}\/status|ask-supervisor|catch-up\/actions|active-work|active-work\/scan|active-work\/[A-Za-z0-9_-]{1,80}\/(act|verify)|cleanup\/(candidates|closeout|archive)|secrets\/deliver|projects|projects\/[A-Za-z0-9_.%-]{1,120}|themes\/sync|dispatch|repo-status|prs\/audit|preferences|checkin-job|stall-review-job|route|tasks\/claim|sessions\/(start|lifecycle|tag)|cards\/batch|cards\/[A-Za-z0-9:%_-]{1,160}\/(?:act|admin-merge)|suggestions|suggestions\/[A-Za-z0-9_-]{1,80}|fixes|fixes\/[A-Za-z0-9_-]{1,80}\/(stop|revise)|apps\/(conductor|codex)\/(open|quit|restart|running)|questions\/[A-Za-z0-9_-]{1,80}|actions\/[A-Za-z0-9_-]{1,80}\/send|threads\/(?:${THREAD_KIND_PATTERN})(:|%3A)[A-Za-z0-9_.-]{1,120}(\/(push|mute|unmute|transcript|organize|archive|unarchive|settings|failover|file|live|live-events))?)$`);
+const LIGHTWEIGHT_REMOTE_ROUTES = /^\/fleet\/api\/(checkin-job|stall-review-job|owner-directive|delivery-hold|load-balancer|analytics|hierarchy|search(?:\/index)?|workspaces|portfolio|active-work|suggestions|catch-up\/actions|fixes|feedback|requests(?:\/[A-Za-z0-9_-]{1,80}\/status)?|ask-supervisor|prs\/audit|repo-status|diagnose|organ|cleanup\/candidates|screen\/website|projects(?:\/[A-Za-z0-9_.%-]{1,120})?|threads\/[^/]+\/(?:transcript|organize|settings|file|live-events)|hooks\/turn-settled)$/;
 
 // Exactly the fleet requests main may send this computer's capability. A
 // worker-only fleet computer serves this same set locally
@@ -1147,7 +1147,7 @@ export class RemoteFleetSupervisor {
     return (await this.request('POST', '/fleet/api/owner-directive', body, { actor: 'owner' }))?.receipt ?? null;
   }
 
-  async sendOwnerMessage(threadKey, message, { queue = undefined, images = null, idempotencyKey = null, files = null, exactThread = false, actor = null } = {}) {
+  async sendOwnerMessage(threadKey, message, { queue = undefined, images = null, idempotencyKey = null, files = null, exactThread = false, actor = null, fastAck = false } = {}) {
     // Text longer than a chat message crosses the link as a file, in chunks,
     // and the message becomes the same pointer the fleet computer would
     // write; nothing is cut or split.
@@ -1190,7 +1190,7 @@ export class RemoteFleetSupervisor {
       fileRefs = [...(fileRefs ?? []), ...uploaded];
       wireImages = null;
     }
-    const body = { threadKey, message, ...(typeof queue === 'boolean' ? { queue } : {}), ...(wireImages?.length ? { images: wireImages } : {}), ...(fileRefs ? { files: fileRefs } : {}), ...(idempotencyKey ? { idempotencyKey } : {}), ...(exactThread === true ? { exactThread: true } : {}), ...relay.body };
+    const body = { threadKey, message, ...(typeof queue === 'boolean' ? { queue } : {}), ...(wireImages?.length ? { images: wireImages } : {}), ...(fileRefs ? { files: fileRefs } : {}), ...(idempotencyKey ? { idempotencyKey } : {}), ...(exactThread === true ? { exactThread: true } : {}), ...(fastAck === true ? { fastAck: true } : {}), ...relay.body };
     const startedAt = Date.now();
     const known = new Set((Array.isArray(this.state.actions) ? this.state.actions : []).map((action) => action?.id).filter(Boolean));
     const attempts = [];
@@ -2660,6 +2660,34 @@ export class RemoteFleetSupervisor {
     if (!ownerId || ownerId === this.nodeId) return null;
     const peers = this.runtime?.nodeCapabilities?.list?.('fleet-supervisor') ?? [];
     return peers.some((n) => n?.nodeId === ownerId) ? ownerId : null;
+  }
+
+  async pollThreadLiveEvents(threadKey, { after = 0, waitMs = 12_000 } = {}) {
+    const cleanAfter = Number.isFinite(Number(after)) ? Math.max(0, Math.floor(Number(after))) : 0;
+    const boundedWait = Math.min(20_000, Math.max(0, Math.floor(Number(waitMs) || 12_000)));
+    const reqPath = `/fleet/api/threads/${encodeURIComponent(threadKey)}/live-events`;
+    const nodes = this.runtime?.nodeCapabilities;
+    const preferredPeerId = typeof nodes?.dispatch === 'function' ? this._preferredThreadOwner(threadKey) : null;
+    if (preferredPeerId) {
+      try {
+        const dispatched = await nodes.dispatch(
+          preferredPeerId,
+          'fleet-supervisor',
+          'request',
+          { method: 'GET', path: reqPath, body: { after: cleanAfter, waitMs: boundedWait }, lightweight: true },
+          { timeoutMs: boundedWait + 8_000 }
+        );
+        if (dispatched?.response?.status === 200 && dispatched.response.body?.ok === true) {
+          return dispatched.response.body;
+        }
+      } catch { /* fall back to primary fleet host */ }
+    }
+    return await this.request(
+      'GET',
+      reqPath,
+      { after: cleanAfter, waitMs: boundedWait },
+      { timeoutMs: boundedWait + 8_000 }
+    );
   }
 
   // A thread the computer's last scan does not have is null, not an outage.

@@ -1234,7 +1234,7 @@ public actor DaemonClient {
         let effectiveMessage = message.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !encodedImages.isEmpty
             ? "Please inspect the attached image(s)."
             : message
-        var body: [String: Any] = ["threadKey": threadKey, "message": effectiveMessage]
+        var body: [String: Any] = ["threadKey": threadKey, "message": effectiveMessage, "fastAck": true]
         if !encodedImages.isEmpty { body["images"] = encodedImages }
         request.httpBody = try JSONSerialization.data(withJSONObject: body)
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
