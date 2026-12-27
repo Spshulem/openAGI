@@ -13,17 +13,22 @@ struct InlineDecisionCardView: View {
     var onInspectThread: ((String) -> Void)? = nil
     var onOpenInInbox: ((String?) -> Void)? = nil
 
+    private var effectiveResolvedStatus: String? {
+        model.liveResolvedStatus(for: card)
+    }
+
     private var isResolved: Bool {
-        guard let status = card.resolvedStatus?.trimmingCharacters(in: .whitespacesAndNewlines),
+        guard let status = effectiveResolvedStatus?.trimmingCharacters(in: .whitespacesAndNewlines),
               !status.isEmpty else { return false }
         return true
     }
 
     private var resolvedLabel: String {
-        switch card.resolvedStatus?.lowercased() {
+        switch effectiveResolvedStatus?.lowercased() {
         case "answered": return "Answered in Inbox"
         case "dismissed": return "Dismissed"
         case "merged": return "Merged"
+        case "closed": return "Handled in Inbox"
         default: return "Resolved"
         }
     }

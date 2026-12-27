@@ -1019,6 +1019,48 @@ final class AppModel {
         }
     }
 
+    /// Live-reconciles a Supervisor chat decision pointer card against Inbox
+    /// tombstones and the latest fleet snapshot so handled/dismissed cards stop
+    /// showing an active "Review in Inbox" CTA immediately.
+    func liveResolvedStatus(for card: DecisionCardItem) -> String? {
+        if let existing = card.resolvedStatus?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !existing.isEmpty {
+            return existing
+        }
+        let tombstones = activeActedCardIDs
+        if tombstones.contains(card.id) { return "answered" }
+        let qid = card.questionId?.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let qid, !qid.isEmpty,
+           tombstones.contains(qid) || tombstones.contains("question:\(qid)") {
+            return "answered"
+        }
+        guard let fleet = latestFleetState else { return nil }
+        let openCards = ownerDecisions
+        let openQuestions = fleet.questions.filter(\.needsYou)
+        if let qid, !qid.isEmpty {
+            let stillOpenInCards = openCards.contains { c in
+                c.questionId == qid || c.id == qid || c.id == "question:\(qid)"
+            }
+            let stillOpenInQuestions = openQuestions.contains { $0.id == qid }
+            if !stillOpenInCards && !stillOpenInQuestions {
+                return "closed"
+            }
+            return nil
+        }
+        if card.id.hasPrefix("syn-") || card.id.hasPrefix("ac-") || card.id.hasPrefix("q-") {
+            let matchesID = openCards.contains { $0.id == card.id }
+            let tk = card.targetThreadKey?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let matchesThread: Bool = {
+                guard let tk, !tk.isEmpty else { return false }
+                return openCards.contains { $0.threadKey == tk || $0.threadKeys.contains(tk) }
+            }()
+            if !matchesID && !matchesThread {
+                return "closed"
+            }
+        }
+        return nil
+    }
+
     private func invalidateRefresh() {
         isActive = false
         todayRefresh?.cancel()
