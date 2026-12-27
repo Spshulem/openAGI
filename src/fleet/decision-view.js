@@ -446,26 +446,44 @@ export function stripLeadingOptionNumber(label) {
   return asText(label).replace(/^\s*\d{1,2}[.)]\s+/, "").trim();
 }
 
+function hasAffirmativeVerb(text, verbRe, extraNegRe = null) {
+  const negPrefixRe = /(?:\b(?:don'?t|do\s+not|not|never|no|without|skip|hold|wait|defer|avoid|cancel|pause|stop|keep|leave|only\s+if)\b[\s,—–-]{0,18})$/i;
+  for (const match of text.matchAll(new RegExp(verbRe.source, verbRe.flags.includes("g") ? verbRe.flags : `${verbRe.flags}g`))) {
+    const start = match.index ?? 0;
+    // Inspect only the words immediately preceding this match inside the same clause.
+    const rawBefore = text.slice(Math.max(0, start - 36), start);
+    const clauseBefore = rawBefore.split(/[.;!?]|\b(?:and|but|then|while)\b/i).at(-1) ?? "";
+    if (negPrefixRe.test(clauseBefore)) continue;
+    if (extraNegRe && extraNegRe.test(clauseBefore)) continue;
+    // For "merge ... manual" or "draft only" check only the same clause.
+    const clauseAfter = text.slice(start + match[0].length, start + match[0].length + 28).split(/[.;!?]|\b(?:and|but|then|while)\b/i)[0] ?? "";
+    if (/\b(?:draft\s+only|internal\s+only)\b/i.test(clauseAfter) && /\b(?:send|email|notify|outreach)\b/i.test(match[0])) continue;
+    if (/^\s+only\s+if\b/i.test(clauseAfter)) continue;
+    return true;
+  }
+  return false;
+}
+
 function classifyOptionEffects(label, actionOp = "answer", adminBypass = false) {
   const l = asText(label).toLowerCase();
   const op = asText(actionOp).toLowerCase();
   const effects = new Set();
-  if (op === "merge" || op === "merge_and_deploy" || /\b(?:merge|land)\b/.test(l) && !/\b(?:keep|don'?t|do\s+not|leave|manual|without|hold|wait|defer|no[—– -])\b/.test(l)) {
+  if (op === "merge" || op === "merge_and_deploy" || hasAffirmativeVerb(l, /\b(?:merge|land)\b/gi)) {
     effects.add("merge");
   }
-  if (op === "merge_and_deploy" || /\b(?:deploy|release|roll\s*out|ship\s+to\s+prod)\b/.test(l) && !/\b(?:hold|wait|don'?t|do\s+not|no[—– -]|skip)\b/.test(l)) {
+  if (op === "merge_and_deploy" || hasAffirmativeVerb(l, /\b(?:deploy|release|roll\s*out|ship\s+to\s+prod)\b/gi)) {
     effects.add("deploy");
   }
-  if (/\b(?:publish|upload\s+(?:the\s+)?(?:short|video|post)|schedule\s+(?:it|the\s+post)|post\s+(?:to|on)|submit\s+to\s+marketplace)\b/.test(l) && !/\b(?:don'?t|do\s+not|skip|hold|wait)\b/.test(l)) {
+  if (hasAffirmativeVerb(l, /\b(?:publish|upload\s+(?:the\s+)?(?:short|video|post)|schedule\s+(?:it|the\s+post)|post\s+(?:to|on)|submit\s+to\s+marketplace)\b/gi)) {
     effects.add("publish");
   }
-  if (/\b(?:boost|spend|\$\d|promote\s+(?:for|with))\b/.test(l) && !/\b(?:skip|don'?t|do\s+not|no[—– -])\b/.test(l)) {
+  if (hasAffirmativeVerb(l, /\b(?:boost|spend|\$\d|promote\s+(?:for|with))\b/gi)) {
     effects.add("spend");
   }
-  if (/\b(?:send|email|notify|outreach)\b/.test(l) && !/\b(?:don'?t|do\s+not|skip|hold|draft\s+only|internal)\b/.test(l)) {
+  if (hasAffirmativeVerb(l, /\b(?:send|email|notify|outreach)\b/gi)) {
     effects.add("send");
   }
-  if (/\b(?:delete|remove|drop|wipe|purge|destroy|archive)\b/.test(l) && !/\b(?:don'?t|do\s+not|keep|leave|only\s+if)\b/.test(l)) {
+  if (hasAffirmativeVerb(l, /\b(?:delete|remove|drop|wipe|purge|destroy|archive)\b/gi)) {
     effects.add("delete");
   }
   if (adminBypass || BYPASS_RE.test(l)) {

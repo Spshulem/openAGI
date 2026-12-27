@@ -764,7 +764,27 @@ struct DecisionContractSections: View {
             ?? DecisionContract.clean(view.status.blocked.first)
     }
 
+    private var legacyQuestionText: String? {
+        guard DecisionContract.clean(view.ask) == nil,
+              let q = DecisionContract.clean(view.decision.question),
+              q != todayText else { return nil }
+        return q
+    }
+
     var body: some View {
+        if let question = legacyQuestionText {
+            Section {
+                Text(question)
+                    .font(.headline)
+                    .foregroundStyle(Theme.ink)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .textSelection(.enabled)
+            } header: {
+                Text("Question")
+                    .accessibilityAddTraits(.isHeader)
+                    .accessibilityIdentifier("decision-section-question")
+            }
+        }
         if let today = todayText {
             Section {
                 Text(today)

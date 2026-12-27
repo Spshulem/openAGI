@@ -3356,8 +3356,14 @@ export function buildSupervisorDeck(
       dedupedAllQuestionCards.push(card);
       continue;
     }
+    const threadHostScope = (() => {
+      const tk = String(card?.threadKey ?? "");
+      const m = /^(paseo:[^.]+)\./i.exec(tk);
+      if (m) return m[1].toLowerCase();
+      return String(card?.signIn?.host ?? "").trim().toLowerCase();
+    })();
     const signInKey = card?.needsYou !== false && card?.decisionView?.kind === "sign_in" && card?.signIn?.dedupeKey
-      ? String(card.signIn.dedupeKey).trim().toLowerCase()
+      ? `${String(card.signIn.dedupeKey).trim().toLowerCase()}|${threadHostScope}`
       : null;
     if (signInKey) {
       const cardThreadKeys = Array.isArray(card.threadKeys) && card.threadKeys.length

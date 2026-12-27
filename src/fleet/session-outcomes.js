@@ -130,7 +130,12 @@ export function sessionOutcome(question, { thread, row, pr, goal, classified, ve
   const ask = classified?.ask?.text || section?.owner?.at(-1)?.text || lines.findLast(line => asksOwner(line)) || explicitDecisionLine;
   const owner = Boolean(step || ask || verified || source?.meta?.blockedOnOwner || states.includes("needs-human") || states.includes("blocked_on_owner"));
   const prClosedOrMerged = ["MERGED", "CLOSED"].includes(pr?.state);
-  const mergeAskOnClosedPr = prClosedOrMerged && ask && /^\s*(?:ready\s+to\s+merge|merge\??|should\s+(?:i|we)\s+merge)/i.test(String(ask));
+  const prRefNum = pr?.ref ? /#(\d+)$/.exec(String(pr.ref))?.[1] : null;
+  const askPrNums = ask ? [...String(ask).matchAll(/(?:\bPR\s*|#)(\d{1,7})\b/gi)].map((m) => m[1]) : [];
+  const askTargetsOtherPr = Boolean(prRefNum && askPrNums.length > 0 && !askPrNums.includes(prRefNum));
+  const mergeAskOnClosedPr = prClosedOrMerged && !askTargetsOtherPr && ask
+    && /^\s*(?:ready\s+to\s+merge\b[^?]*\??$|merge\s+(?:this|it|now|pr\s*#?\d+)?\s*\?$|should\s+(?:i|we)\s+merge\b)/i.test(String(ask))
+    && !/\b(?:deploy|release|prod(?:uction)?|publish|after\s+merge)\b/i.test(String(ask));
   const blocked = !mergeAskOnClosedPr && (owner || states.some(state => waiting.test(state)) || section?.items?.length
     || /\b(?:still blocked|blocked (?:on|by)|blocked:|waiting (?:on|for))\s/i.test(text));
   const isSignInCodeWaitEarly = SIGN_IN_CODE_WAIT_RE.test(text);

@@ -229,3 +229,64 @@ test("fleetChildEnv includes ~/.local/bin so headless hosts discover claude CLI"
   const localBin = path.join(os.homedir(), ".local", "bin");
   assert.ok(env.PATH.split(path.delimiter).includes(localBin));
 });
+
+test("sessionOutcome keeps deploy and other-PR merge asks on merged PR", () => {
+  const deployAsk = sessionOutcome(
+    { id: "q_d", prRef: "acme/repo#12930", threadKey: "paseo:srv_1.d", kind: "completed" },
+    {
+      thread: { lastAgentText: "Merge completed; should I deploy to production?" },
+      pr: { ref: "acme/repo#12930", state: "MERGED", ci: { state: "SUCCESS" } }
+    }
+  );
+  assert.equal(deployAsk.owner, true);
+
+  const otherPrAsk = sessionOutcome(
+    { id: "q_p", prRef: "acme/repo#12930", threadKey: "paseo:srv_1.p", kind: "completed" },
+    {
+      thread: { lastAgentText: "Should we merge PR #456?" },
+      pr: { ref: "acme/repo#12930", state: "MERGED", ci: { state: "SUCCESS" } }
+    }
+  );
+  assert.equal(otherPrAsk.owner, true);
+});
+
+test("buildSupervisorDeck keeps sign-in cards separate across distinct Paseo hosts", () => {
+  const q1 = {
+    id: "fq_ha", kind: "agent-card", status: "open",
+    title: "host A: verify staging Gmail passkey",
+    body: "Google requires passkey verification for qa@example.com to reconnect staging Gmail.",
+    options: ["Sign-in completed", "Later"], threadKey: "paseo:hostA.t0",
+    createdAt: "2026-12-26T20:00:00.000Z"
+  };
+  const q2 = {
+    id: "fq_hb", kind: "agent-card", status: "open",
+    title: "host B: reconnect Gmail passkey",
+    body: "Complete Google passkey sign-in for qa@example.com so Gmail can reconnect.",
+    options: ["Sign-in completed", "Later"], threadKey: "paseo:hostB.t1",
+    createdAt: "2026-12-26T20:05:00.000Z"
+  };
+  const deck = buildSupervisorDeck({ questions: [q1, q2], snapshot: { threads: [], prs: [] } });
+  const signInCards = (deck.cards ?? []).filter((c) => c.decisionView?.kind === "sign_in");
+  assert.equal(signInCards.length, 2);
+});
+
+test("classifyOptionEffects scopes negation to its own clause", () => {
+  const dv = buildDecisionView({
+    ctx: {
+      goal: "Clean up old backups",
+      decision: "Which action should I run?",
+      options: [
+        { label: "Delete the old backups and keep the latest one", consequence: "Removes old archives." },
+        { label: "Merge without deploying", consequence: "Merges to main only." }
+      ]
+    },
+    options: ["Delete the old backups and keep the latest one", "Merge without deploying"]
+  });
+  const del = dv.decision.options[0];
+  assert.ok(del.effects.includes("delete"), `expected delete in ${JSON.stringify(del.effects)}`);
+  assert.equal(del.undo, "impossible");
+
+  const mergeOnly = dv.decision.options[1];
+  assert.ok(mergeOnly.effects.includes("merge"), `expected merge in ${JSON.stringify(mergeOnly.effects)}`);
+  assert.ok(!mergeOnly.effects.includes("deploy"), `did not expect deploy in ${JSON.stringify(mergeOnly.effects)}`);
+});
