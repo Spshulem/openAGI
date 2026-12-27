@@ -320,3 +320,20 @@ test("sessionOutcome ignores negated or historical readiness in other-PR fallbac
   assert.equal(affirmative.owner, true);
   assert.match(affirmative.headline, /#456/);
 });
+
+test("findReviewOpt prefers exact matches over shorter prefix matches", () => {
+  const shortOpt = "Delete staging backups";
+  const longOpt = "Delete staging backups and production backups";
+  const dv = buildDecisionView({
+    ctx: { goal: "Clean backups", decision: "Which backups?", options: [{ label: shortOpt }, { label: longOpt }] },
+    options: [shortOpt, longOpt],
+    reviewBrief: {
+      optionConsequences: [
+        { option: shortOpt, title: shortOpt, after: "Only staging backups are deleted; production is kept." },
+        { option: longOpt, title: longOpt, after: "Both staging AND production backups are deleted permanently." }
+      ]
+    }
+  });
+  assert.match(dv.decision.options[0].after, /Only staging/);
+  assert.match(dv.decision.options[1].after, /Both staging AND production/);
+});

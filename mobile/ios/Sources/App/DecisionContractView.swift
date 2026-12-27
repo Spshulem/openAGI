@@ -844,8 +844,25 @@ struct DecisionBackgroundDisclosure: View {
     let originalTruncated: Bool
     @State private var expanded = false
 
+    private var fullQuestionFallback: String? {
+        guard let q = DecisionContract.clean(view.decision.question) else { return nil }
+        if let ask = DecisionContract.clean(view.ask), ask == q { return nil }
+        return q
+    }
+
+    private var recommendationFallback: String? {
+        guard !view.recommendation.unknown,
+              let why = DecisionContract.clean(view.recommendation.why) ?? DecisionContract.clean(view.recommendation.label) else {
+            return nil
+        }
+        let alreadyOnOption = view.decision.options.contains { opt in
+            DecisionContract.clean(opt.recommendedBecause) == why
+        }
+        return alreadyOnOption ? nil : why
+    }
+
     private var hasContent: Bool {
-        !view.goal.unknown || !view.status.unknown || !view.status.prs.isEmpty || (originalMessage?.isEmpty == false)
+        fullQuestionFallback != nil || recommendationFallback != nil || !view.goal.unknown || !view.status.unknown || !view.status.prs.isEmpty || (originalMessage?.isEmpty == false)
     }
 
     var body: some View {
@@ -853,6 +870,30 @@ struct DecisionBackgroundDisclosure: View {
             Section {
                 DisclosureGroup(isExpanded: $expanded) {
                     VStack(alignment: .leading, spacing: 12) {
+                        if let fullQuestion = fullQuestionFallback {
+                            VStack(alignment: .leading, spacing: 3) {
+                                Text("Full question")
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundStyle(Theme.muted)
+                                Text(fullQuestion)
+                                    .font(.subheadline)
+                                    .foregroundStyle(Theme.ink)
+                                    .fixedSize(horizontal: false, vertical: true)
+                                    .textSelection(.enabled)
+                            }
+                        }
+                        if let recWhy = recommendationFallback {
+                            VStack(alignment: .leading, spacing: 3) {
+                                Text("Recommendation")
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundStyle(Theme.muted)
+                                Text(recWhy)
+                                    .font(.subheadline)
+                                    .foregroundStyle(Theme.ink)
+                                    .fixedSize(horizontal: false, vertical: true)
+                                    .textSelection(.enabled)
+                            }
+                        }
                         if !view.goal.unknown {
                             VStack(alignment: .leading, spacing: 3) {
                                 Text("Goal")

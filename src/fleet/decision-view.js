@@ -654,15 +654,26 @@ export function buildDecisionView({
     .filter((o) => typeof o === "string" && !["dismiss", "open thread", "later"].includes(o.toLowerCase()));
   const reviewConsequences = Array.isArray(reviewBrief?.optionConsequences) ? reviewBrief.optionConsequences : [];
   const findReviewOpt = (value, label) => {
-    const vNorm = stripLeadingOptionNumber(value).replace(/…$/, "").trim().toLowerCase();
-    const lNorm = stripLeadingOptionNumber(label).replace(/…$/, "").trim().toLowerCase();
-    return reviewConsequences.find((oc) => {
-      const oNorm = stripLeadingOptionNumber(oc?.option ?? "").replace(/…$/, "").trim().toLowerCase();
+    const rawV = stripLeadingOptionNumber(value).trim().toLowerCase();
+    const rawL = stripLeadingOptionNumber(label).trim().toLowerCase();
+    const vNorm = rawV.replace(/…$/, "").trim();
+    const lNorm = rawL.replace(/…$/, "").trim();
+    const exact = reviewConsequences.find((oc) => {
+      const rawO = stripLeadingOptionNumber(oc?.option ?? "").trim().toLowerCase();
+      const oNorm = rawO.replace(/…$/, "").trim();
+      return Boolean(rawO) && (rawO === rawV || rawO === rawL || oNorm === rawV || oNorm === rawL || (!rawO.endsWith("…") && !rawV.endsWith("…") && (oNorm === vNorm || oNorm === lNorm)));
+    });
+    if (exact) return exact;
+    const matches = reviewConsequences.filter((oc) => {
+      const rawO = stripLeadingOptionNumber(oc?.option ?? "").trim().toLowerCase();
+      const oNorm = rawO.replace(/…$/, "").trim();
       if (!oNorm) return false;
-      return oNorm === vNorm || oNorm === lNorm
-        || (vNorm.length >= 10 && oNorm.startsWith(vNorm))
-        || (oNorm.length >= 10 && vNorm.startsWith(oNorm));
-    }) ?? null;
+      const vTrunc = rawV.endsWith("…");
+      const oTrunc = rawO.endsWith("…");
+      return (vTrunc && vNorm.length >= 10 && oNorm.startsWith(vNorm))
+        || (oTrunc && oNorm.length >= 10 && vNorm.startsWith(oNorm));
+    });
+    return matches.length === 1 ? matches[0] : null;
   };
   // Supervisor boilerplate ("'Merge now' if the caveats above look right",
   // "reply below with your call") is not a recommendation.
