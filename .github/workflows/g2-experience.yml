@@ -3,6 +3,10 @@ name: G2 experience
 on:
   pull_request:
     types: [opened, synchronize, reopened, ready_for_review]
+    paths:
+      - 'integration-clients/even-g2-overlay/**'
+      - 'src/integrations/g2-*'
+      - '.github/workflows/g2-experience.yml'
   push:
     branches: [main]
   schedule:
