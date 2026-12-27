@@ -375,3 +375,25 @@ test("applyOutcome derives irreversible undo from approval decision instead of h
   const hold = applied.decisionView.decision.options[1];
   assert.equal(hold.undo, "easy");
 });
+
+test("generic allow option inherits destructive risk from requested operation", () => {
+  const card = buildSupervisorCard(
+    {
+      id: "fq_perm_del",
+      kind: "prompt",
+      status: "open",
+      title: "Run SQL command",
+      body: "Allow DELETE FROM customers?",
+      options: ["allow", "deny"],
+      meta: { command: "DELETE FROM customers" },
+      threadKey: "paseo:srv_1.p"
+    },
+    { rowsByKey: new Map(), threadsByKey: new Map(), prsByKey: new Map() }
+  );
+  const allow = card.decisionView.decision.options.find((o) => o.value === "allow");
+  assert.ok(allow.effects.includes("delete"), `expected delete in ${JSON.stringify(allow.effects)}`);
+  assert.equal(allow.undo, "impossible");
+  const deny = card.decisionView.decision.options.find((o) => o.value === "deny");
+  assert.ok(!deny.effects.includes("delete"));
+  assert.equal(deny.undo, "easy");
+});

@@ -710,10 +710,13 @@ export function buildDecisionView({
       || (adminBypass ? ADMIN_BYPASS_NOTE : fallbackConsequence);
     const after = cleanDecisionProse(fromReview?.after || fromReview?.consequence || fromCtx?.consequence, { max: 320, dropRouting: false })
       || fallbackConsequence;
+    const isGenericAffirmative = /^(?:allow(?: once| always| this conversation)?|approve(?:\s*(?:&|and)\s*proceed)?|yes|proceed|continue|go ahead|run(?:\s+it)?|confirm|ok)$/i.test(label.trim())
+      || /^(?:allow(?: once| always| this conversation)?|approve(?:\s*(?:&|and)\s*proceed)?|yes|proceed|continue|go ahead|run(?:\s+it)?|confirm|ok)$/i.test(stripLeadingOptionNumber(value).trim());
     const effects = [...new Set([
       ...classifyOptionEffects(value, fromAction?.op ?? "answer", adminBypass),
       ...classifyOptionEffects(actionLabel, fromAction?.op ?? "answer", adminBypass),
-      ...classifyOptionEffects(label, fromAction?.op ?? "answer", adminBypass)
+      ...classifyOptionEffects(label, fromAction?.op ?? "answer", adminBypass),
+      ...(isGenericAffirmative ? classifyOptionEffects(`${asText(ctx?.decision)} ${asText(decisionText)}`, fromAction?.op ?? "answer", adminBypass) : [])
     ])];
     const undo = computeOptionUndo(effects, fromReview?.undo);
     const undoHow = cleanDecisionProse(fromReview?.undoHow, { max: 140, dropRouting: false })
