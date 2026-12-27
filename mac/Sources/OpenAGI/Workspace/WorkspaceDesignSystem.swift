@@ -738,11 +738,31 @@ enum WorkspaceMarkdownDisplayItem: Equatable, Hashable {
 }
 
 enum WorkspaceMarkdownSectionGrouper {
+  private static let approvalCodeRegex = try? NSRegularExpression(
+    pattern: #"\b(?:yes|no|approve|cancel|code)\s+(\d{1,6})\b"#,
+    options: [.caseInsensitive]
+  )
+
+  private final class GroupedItemsBox: NSObject {
+    let blocks: [WorkspaceMarkdownBlock]
+    let items: [WorkspaceMarkdownDisplayItem]
+    init(blocks: [WorkspaceMarkdownBlock], items: [WorkspaceMarkdownDisplayItem]) {
+      self.blocks = blocks
+      self.items = items
+    }
+  }
+
+  private static let groupCache: NSCache<NSNumber, GroupedItemsBox> = {
+    let c = NSCache<NSNumber, GroupedItemsBox>()
+    c.countLimit = 1024
+    return c
+  }()
+
   /// Extracts approval codes already rendered inside decision cards so the
   /// standalone button stack below does not repeat per-code Approve/Cancel rows.
   static func coveredApprovalCodes(from cards: [SyncedDecisionCard]) -> Set<String> {
     var codes = Set<String>()
-    let pattern = try? NSRegularExpression(pattern: #"\b(?:yes|no|approve|cancel|code)\s+(\d{1,6})\b"#, options: [.caseInsensitive])
+    let pattern = approvalCodeRegex
     func scan(_ text: String) {
       guard let pattern, !text.isEmpty else { return }
       let range = NSRange(text.startIndex..<text.endIndex, in: text)
@@ -764,6 +784,17 @@ enum WorkspaceMarkdownSectionGrouper {
   }
 
   static func group(_ blocks: [WorkspaceMarkdownBlock]) -> [WorkspaceMarkdownDisplayItem] {
+    guard !blocks.isEmpty else { return [] }
+    let key = NSNumber(value: blocks.hashValue)
+    if let hit = groupCache.object(forKey: key), hit.blocks == blocks {
+      return hit.items
+    }
+    let items = groupUncached(blocks)
+    groupCache.setObject(GroupedItemsBox(blocks: blocks, items: items), forKey: key)
+    return items
+  }
+
+  private static func groupUncached(_ blocks: [WorkspaceMarkdownBlock]) -> [WorkspaceMarkdownDisplayItem] {
     var result: [WorkspaceMarkdownDisplayItem] = []
     var statusCardCount = 0
     var ownerSectionLevel: Int?
@@ -1508,6 +1539,8 @@ struct WorkspaceMarkdownContent: View, Equatable {
     return .copyPath(raw)
   }
 
+  static let sharedOpenURLAction = OpenURLAction { handleMarkdownLink($0) }
+
   private static func handleMarkdownLink(_ url: URL) -> OpenURLAction.Result {
     switch resolveLinkAction(url) {
     case let .openExternal(target):
@@ -1535,7 +1568,7 @@ struct WorkspaceMarkdownContent: View, Equatable {
     .lineSpacing(4.5)
     .lineLimit(nil)
     .textSelection(.enabled)
-    .environment(\.openURL, OpenURLAction { Self.handleMarkdownLink($0) })
+    .environment(\.openURL, Self.sharedOpenURLAction)
   }
 
   @ViewBuilder
@@ -1545,12 +1578,10 @@ struct WorkspaceMarkdownContent: View, Equatable {
       Text(WorkspaceMarkdownParser.inline(raw))
         .font(bodyFont)
         .foregroundStyle(textColor)
-        .textSelection(.enabled)
     case let .heading(level, raw):
       Text(WorkspaceMarkdownParser.inline(raw))
         .font(headingFont(for: level))
         .foregroundStyle(textColor)
-        .textSelection(.enabled)
         .padding(.top, 8)
     case let .bulletList(items):
       VStack(alignment: .leading, spacing: 6) {
@@ -1585,7 +1616,6 @@ struct WorkspaceMarkdownContent: View, Equatable {
         Text(WorkspaceMarkdownParser.inline(raw))
           .font(bodyFont)
           .foregroundStyle(textColor.opacity(0.9))
-          .textSelection(.enabled)
           .fixedSize(horizontal: false, vertical: true)
           .frame(maxWidth: .infinity, alignment: .leading)
       }
@@ -1621,7 +1651,6 @@ struct WorkspaceMarkdownContent: View, Equatable {
       Text(WorkspaceMarkdownParser.inline(raw))
         .font(bodyFont)
         .foregroundStyle(textColor)
-        .textSelection(.enabled)
         .fixedSize(horizontal: false, vertical: true)
         .frame(maxWidth: .infinity, alignment: .leading)
     }
@@ -1677,7 +1706,6 @@ private struct WorkspaceMarkdownStatusCardView: View {
             Text(WorkspaceMarkdownParser.inline(row.body))
               .font(bodyFont)
               .foregroundStyle(textColor.opacity(0.95))
-              .textSelection(.enabled)
               .fixedSize(horizontal: false, vertical: true)
               .frame(maxWidth: .infinity, alignment: .leading)
           }
@@ -1717,7 +1745,6 @@ private struct WorkspaceMarkdownTableView: View {
             Text(WorkspaceMarkdownParser.inline(header))
               .font(bodyFont.weight(.semibold))
               .foregroundStyle(textColor)
-              .textSelection(.enabled)
               .padding(.horizontal, 10)
               .padding(.vertical, 7)
               .frame(maxWidth: .infinity, alignment: .leading)
@@ -1737,7 +1764,6 @@ private struct WorkspaceMarkdownTableView: View {
               Text(WorkspaceMarkdownParser.inline(cell))
                 .font(bodyFont)
                 .foregroundStyle(textColor)
-                .textSelection(.enabled)
                 .padding(.horizontal, 10)
                 .padding(.vertical, 6)
                 .frame(maxWidth: .infinity, alignment: .leading)

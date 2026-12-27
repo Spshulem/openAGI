@@ -112,7 +112,14 @@ struct NeedsYouRow: View {
       .contentShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
     }
     .buttonStyle(.plain)
-    .onHover { isHovering = $0 }
+    .onHover { hovering in
+      if hovering {
+        guard !WorkspaceScrollActivity.isLiveScrolling else { return }
+        isHovering = true
+      } else {
+        isHovering = false
+      }
+    }
     .accessibilityElement(children: .combine)
     .accessibilityAddTraits(isSelected ? [.isSelected] : [])
     .accessibilityHint("Opens it in the inspector")

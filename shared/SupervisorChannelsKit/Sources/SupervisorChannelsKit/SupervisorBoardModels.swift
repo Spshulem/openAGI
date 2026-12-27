@@ -173,9 +173,33 @@ public enum SupervisorMilestoneParser {
         pattern: #"(?i)\b(?:commit|pushed|head|at|sha)\s+`?([0-9a-f]{7,10})`?\b"#
     )
 
+    private final class MilestoneBox: NSObject {
+        let items: [SupervisorMilestoneItem]
+        init(_ items: [SupervisorMilestoneItem]) { self.items = items }
+    }
+
+    nonisolated(unsafe) private static let cache: NSCache<NSString, MilestoneBox> = {
+        let c = NSCache<NSString, MilestoneBox>()
+        c.countLimit = 512
+        return c
+    }()
+
     public static func parse(from text: String) -> [SupervisorMilestoneItem] {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return [] }
+        let cacheable = trimmed.utf8.count <= 131_072
+        let key = cacheable ? (trimmed as NSString) : nil
+        if let key, let cached = cache.object(forKey: key) {
+            return cached.items
+        }
+        let result = parseUncached(trimmed)
+        if let key {
+            cache.setObject(MilestoneBox(result), forKey: key)
+        }
+        return result
+    }
+
+    private static func parseUncached(_ trimmed: String) -> [SupervisorMilestoneItem] {
 
         var items: [SupervisorMilestoneItem] = []
         var seen = Set<String>()
