@@ -2,6 +2,7 @@ name: Windows and Linux downloads
 
 on:
   pull_request:
+    types: [labeled, synchronize, reopened]
     paths:
       - 'scripts/package-runtime.mjs'
       - 'scripts/smoke-runtime.mjs'
@@ -20,6 +21,13 @@ permissions:
 
 jobs:
   package:
+    if: >-
+      github.event_name == 'workflow_dispatch' || github.event_name == 'workflow_call' ||
+      github.event_name == 'push' ||
+      (github.event_name == 'pull_request' && !github.event.pull_request.draft && (
+        (github.event.action == 'labeled' && github.event.label.name == 'run-runtime-ci') ||
+        (github.event.action != 'labeled' && contains(github.event.pull_request.labels.*.name, 'run-runtime-ci'))
+      ))
     strategy:
       fail-fast: false
       matrix:
@@ -132,3 +140,17 @@ jobs:
           tag_name: ${{ github.ref_name }}
           files: downloads/*
           fail_on_unmatched_files: true
+
+  verify:
+    name: Runtime workflow
+    needs: [package]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - run: |
+          if [ "${{ needs.package.result }}" = failure ] || [ "${{ needs.package.result }}" = cancelled ]; then
+            echo "Runtime packaging failed: ${{ needs.package.result }}"
+            exit 1
+          fi
+          echo "Runtime packaging passed or was intentionally skipped."
