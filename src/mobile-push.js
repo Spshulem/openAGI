@@ -110,6 +110,30 @@ export function buildActivity(state, now = new Date()) {
     return typeof raw === "string" && raw.trim() ? capText(raw.trim().toLowerCase(), 16) : null;
   };
 
+  const PLACEHOLDER_DETAILS = new Set(["your answer", "owner", "waiting", "needs you", "review", "answer", "pending"]);
+  const UNSAFE_QUICK_ACTION_RE = /(?:merge|deploy|delete|remove|push|send_email|email|payment|charge|billing|transfer|submit|publish|prod)/i;
+  const SAFE_QUICK_OPS = new Set(["dismiss", "defer", "later", "nudge", "retry", "fix_ci", "primary", "answer"]);
+  const cleanDetail = (raw, max) => {
+    const cleaned = cleanLabel(raw, max);
+    return cleaned && !PLACEHOLDER_DETAILS.has(cleaned.toLowerCase()) ? cleaned : "";
+  };
+  const safeQuickAction = (card) => {
+    if (!card || card.usesLiveMerge || card.hasQuestionWalkthrough) return null;
+    const actions = Array.isArray(card.primaryActions) && card.primaryActions.length
+      ? card.primaryActions
+      : (Array.isArray(card.actions) ? card.actions : []);
+    for (const action of actions) {
+      if (!action || action.destructive || action.needsCustomInput) continue;
+      const op = typeof action.op === "string" ? action.op.trim().toLowerCase() : "";
+      const label = typeof action.label === "string" ? action.label.trim() : "";
+      const value = typeof action.value === "string" ? action.value.trim() : label;
+      if (!op || !label || label.length > 20 || !SAFE_QUICK_OPS.has(op)) continue;
+      if (UNSAFE_QUICK_ACTION_RE.test(`${op} ${label} ${value}`)) continue;
+      return { label, op, value };
+    }
+    return null;
+  };
+
   // `ci`: of the waiting sessions, those waiting on CI (not a fifth group).
   const counts = { you: 0, working: 0, waiting: 0, blocked: 0, ci: 0 };
   const rows = [];
@@ -138,14 +162,15 @@ export function buildActivity(state, now = new Date()) {
 
     let step = "";
     if (group === "you") {
-      step = cleanLabel(card?.decisionHeadline || q?.decisionHeadline || card?.headline || q?.title, 70)
-        || cleanLabel(thread.watch.waitingOn, 70);
+      step = cleanDetail(card?.decisionHeadline || q?.decisionHeadline || card?.summary || card?.headline || q?.title, 90)
+        || cleanDetail(thread.watch.waitingOn, 90)
+        || (prNumber ? `PR #${prNumber}` : "");
     } else if (group === "working") {
       const toolLabel = typeof thread?.currentTool === "string" ? thread.currentTool : (thread?.lastTool ? `Tool: ${thread.lastTool}` : "");
-      step = cleanLabel(thread?.currentStep || thread?.activeGoal || toolLabel || thread?.pr?.title || thread?.branch || thread?.reason, 70)
+      step = cleanDetail(thread?.currentStep || thread?.activeGoal || toolLabel || thread?.pr?.title || thread?.branch || thread?.reason, 90)
         || (prNumber ? `Working on PR #${prNumber}` : "Working");
     } else if (group === "blocked") {
-      step = cleanLabel(thread.reason || thread.blockers?.[0] || thread.watch.waitingOn, 70);
+      step = cleanDetail(thread.reason || thread.blockers?.[0] || thread.watch.waitingOn, 90);
     } else if (group === "waiting") {
       if (prNumber && progressTotal !== null) {
         step = `PR #${prNumber} · checks ${progressDone}/${progressTotal}`;
@@ -153,12 +178,14 @@ export function buildActivity(state, now = new Date()) {
         const ciState = typeof ciChecks?.state === "string" ? ciChecks.state.toLowerCase() : "";
         step = ciState ? `PR #${prNumber} · CI ${ciState}` : `Waiting on PR #${prNumber}`;
       } else {
-        step = cleanLabel(thread.watch.waitingOn || thread.reason, 70);
+        step = cleanDetail(thread.watch.waitingOn || thread.reason, 90);
       }
     }
-    const baseWaiting = typeof thread.watch.waitingOn === "string" ? thread.watch.waitingOn.trim() : "";
-    const waitingOn = baseWaiting ? capText(baseWaiting, WAITING_ON_MAX) : (step ? capText(step, WAITING_ON_MAX) : null);
+    const baseWaiting = cleanDetail(thread.watch.waitingOn, WAITING_ON_MAX);
+    const waitingOn = baseWaiting || (step ? capText(step, WAITING_ON_MAX) : null);
     const questionId = (group === "you" && typeof (q?.id ?? card?.questionId) === "string") ? (q?.id ?? card?.questionId) : null;
+    const cardId = (group === "you" && typeof card?.id === "string" && card.id) ? card.id : null;
+    const quick = group === "you" ? safeQuickAction(card) : null;
     rows.push({
       key,
       title: capText(title, ROW_TITLE_MAX),
@@ -169,6 +196,8 @@ export function buildActivity(state, now = new Date()) {
       ...(step ? { step } : {}),
       ...(harness ? { harness } : {}),
       ...(questionId ? { questionId } : {}),
+      ...(cardId ? { cardId } : {}),
+      ...(quick ? { primaryLabel: quick.label, primaryOp: quick.op, primaryValue: quick.value, canQuickAct: true } : {}),
       ...(progressTotal !== null ? { progressDone, progressTotal } : {})
     });
   }
@@ -181,15 +210,14 @@ export function buildActivity(state, now = new Date()) {
   });
   const topRows = rows.slice(0, ROWS_MAX);
   const lead = topRows[0] ?? null;
-  const leadProject = lead?.project ? ` · ${lead.project}` : "";
   const headline = counts.you > 0
-    ? capText(`${counts.you} need${counts.you === 1 ? "s" : ""} you${leadProject}`, 56)
+    ? "Needs you"
     : counts.blocked > 0
-      ? capText(`${counts.blocked} blocked${leadProject}`, 56)
+      ? "Blocked"
       : counts.working > 0
-        ? capText(`${counts.working} working${leadProject}`, 56)
+        ? "Working"
         : counts.waiting > 0
-          ? capText(`${counts.waiting} waiting${leadProject}`, 56)
+          ? "Waiting"
           : "Agent sessions";
   return {
     at: now.toISOString(), counts, rows: topRows,

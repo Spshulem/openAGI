@@ -117,12 +117,28 @@ public struct SupervisorActivityPlaintext: Codable, Sendable, Equatable {
         public var questionId: String?
         public var progressDone: Int?
         public var progressTotal: Int?
+        public var cardId: String?
+        public var primaryLabel: String?
+        public var primaryOp: String?
+        public var primaryValue: String?
+        public var canQuickAct: Bool?
+
+        private static let placeholderDetails: Set<String> = [
+            "your answer", "owner", "waiting", "needs you", "review", "answer", "pending"
+        ]
+
+        public static func meaningfulDetail(_ raw: String?) -> String? {
+            guard let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !trimmed.isEmpty else { return nil }
+            if placeholderDetails.contains(trimmed.lowercased()) { return nil }
+            return trimmed
+        }
 
         public var id: String { key }
         public var sinceDate: Date? { since.flatMap(PushDates.parse) }
         public var detailLine: String? {
-            if let s = step?.trimmingCharacters(in: .whitespacesAndNewlines), !s.isEmpty { return s }
-            if let w = waitingOn?.trimmingCharacters(in: .whitespacesAndNewlines), !w.isEmpty { return w }
+            if let s = Self.meaningfulDetail(step) { return s }
+            if let w = Self.meaningfulDetail(waitingOn) { return w }
             return nil
         }
 
@@ -137,7 +153,12 @@ public struct SupervisorActivityPlaintext: Codable, Sendable, Equatable {
             harness: String? = nil,
             questionId: String? = nil,
             progressDone: Int? = nil,
-            progressTotal: Int? = nil
+            progressTotal: Int? = nil,
+            cardId: String? = nil,
+            primaryLabel: String? = nil,
+            primaryOp: String? = nil,
+            primaryValue: String? = nil,
+            canQuickAct: Bool? = nil
         ) {
             self.key = key
             self.title = title
@@ -150,6 +171,11 @@ public struct SupervisorActivityPlaintext: Codable, Sendable, Equatable {
             self.questionId = questionId
             self.progressDone = progressDone
             self.progressTotal = progressTotal
+            self.cardId = cardId
+            self.primaryLabel = primaryLabel
+            self.primaryOp = primaryOp
+            self.primaryValue = primaryValue
+            self.canQuickAct = canQuickAct
         }
     }
 
@@ -166,11 +192,12 @@ public struct SupervisorActivityPlaintext: Codable, Sendable, Equatable {
     public var observedDate: Date? { observedAt.flatMap(PushDates.parse) }
 
     public var displayHeadline: String {
+        if counts.you > 0 { return "Needs you" }
+        if counts.blocked > 0 { return "Blocked" }
+        if counts.working > 0 { return "Working" }
+        if counts.waiting > 0 { return "Waiting" }
         if let h = headline?.trimmingCharacters(in: .whitespacesAndNewlines), !h.isEmpty { return h }
-        if let project = rows.first?.project, !project.isEmpty {
-            return "\(project) · \(countsLine)"
-        }
-        return countsLine.isEmpty ? "Agent sessions" : countsLine
+        return "Agent sessions"
     }
 
     public init(
