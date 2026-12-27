@@ -58,7 +58,7 @@ final class StoreScreenshotTests: XCTestCase {
         let row = element(id, app: app)
         let container = element(containerID, app: app)
         XCTAssertTrue(container.waitForExistence(timeout: 5), "Missing container \(containerID)")
-        for _ in 0..<8 {
+        for _ in 0..<16 {
             let viewport = container.frame.insetBy(dx: 16, dy: 88)
             if row.exists && row.isHittable && viewport.contains(row.frame) {
                 row.tap()
@@ -138,16 +138,26 @@ final class StoreScreenshotTests: XCTestCase {
         XCTAssertTrue(requestsButton.waitForExistence(timeout: 10), "Missing Requests toolbar button")
         requestsButton.tap()
         XCTAssertTrue(element("owner-requests-sheet", app: app).waitForExistence(timeout: 10), "Requests sheet did not appear")
+        let confirmChip = app.buttons.matching(NSPredicate(format: "label CONTAINS %@ OR label CONTAINS %@", "Confirm Done", "Looks done? Confirm")).firstMatch
+        let requestsSheet = element("owner-requests-sheet", app: app)
+        for _ in 0..<6 where !(confirmChip.exists && confirmChip.isHittable) {
+            if requestsSheet.exists { requestsSheet.swipeUp() } else { app.swipeUp() }
+        }
         XCTAssertTrue(
-            app.buttons.matching(NSPredicate(format: "label CONTAINS %@ OR label CONTAINS %@", "Confirm Done", "Looks done? Confirm")).firstMatch.waitForExistence(timeout: 10),
+            confirmChip.waitForExistence(timeout: 10),
             "Requests Confirm chip did not appear"
         )
         capture("03-requests", app: app)
         let requestsDone = app.navigationBars["Requests"].buttons["Done"].firstMatch
+        for _ in 0..<4 where !(requestsDone.exists && requestsDone.isHittable) && !app.buttons["Done"].firstMatch.isHittable {
+            if requestsSheet.exists { requestsSheet.swipeDown() } else { app.swipeDown() }
+        }
         if requestsDone.exists && requestsDone.isHittable {
             requestsDone.tap()
-        } else {
+        } else if app.buttons["Done"].firstMatch.isHittable {
             app.buttons["Done"].firstMatch.tap()
+        } else if requestsSheet.exists {
+            requestsSheet.swipeDown()
         }
 
         // 04: Unified Coding Workspace / Search across Claude Code, Codex, Paseo, Antigravity
@@ -293,8 +303,16 @@ final class StoreScreenshotTests: XCTestCase {
             app.staticTexts["OpenAGI Pulse"].waitForExistence(timeout: 12),
             "OpenAGI Pulse card did not load on Today"
         )
+        let allProjectsButton = element("today-all-projects-button", app: app)
+        let todayCollection = app.collectionViews.firstMatch
+        for _ in 0..<10 where !(allProjectsButton.exists && allProjectsButton.isHittable) {
+            let scroller = todayCollection.exists ? todayCollection : app
+            let start = scroller.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.70))
+            let end = scroller.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.40))
+            start.press(forDuration: 0.05, thenDragTo: end)
+        }
         XCTAssertTrue(
-            element("today-all-projects-button", app: app).waitForExistence(timeout: 10),
+            allProjectsButton.waitForExistence(timeout: 10),
             "Live Projects card did not load on Today"
         )
         capture("08-today-light", app: app)

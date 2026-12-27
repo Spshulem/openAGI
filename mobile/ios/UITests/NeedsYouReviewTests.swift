@@ -62,6 +62,11 @@ final class NeedsYouReviewTests: XCTestCase {
         let browser = element(app, "conversation-browser")
         XCTAssertTrue(browser.waitForExistence(timeout: 10), "Missing conversation-browser")
         let row = element(app, "conversation-supervisor")
+        let lower = browser.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.65))
+        let upper = browser.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.35))
+        for _ in 0..<8 where !row.exists {
+            lower.press(forDuration: 0.1, thenDragTo: upper)
+        }
         XCTAssertTrue(row.waitForExistence(timeout: 10), "Missing conversation-supervisor")
         // At the largest text sizes on a 6.9" iPhone the Supervisor row
         // starts below the fold, under the floating search field, with a
@@ -69,8 +74,6 @@ final class NeedsYouReviewTests: XCTestCase {
         // stayed open. Scroll the row into the clear first, as a person
         // would. Short drags without a fling, so the row cannot overshoot
         // past the top.
-        let lower = browser.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.65))
-        let upper = browser.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.35))
         for _ in 0..<8 where !isClear(row, in: browser, app: app) {
             if row.exists && row.frame.minY < browser.frame.minY {
                 upper.press(forDuration: 0.1, thenDragTo: lower)
@@ -106,7 +109,7 @@ final class NeedsYouReviewTests: XCTestCase {
         XCTAssertTrue(element(app, "needs-you-detail").waitForExistence(timeout: 5))
         capture("owner-decision", app: app)
         let openChat = element(app, "needs-you-open-agent-chat")
-        scrollUntilHittable(openChat, in: app)
+        scrollUntilHittable(openChat, in: app, attempts: 10)
         XCTAssertTrue(openChat.isHittable)
     }
 
@@ -184,6 +187,7 @@ final class NeedsYouReviewTests: XCTestCase {
         let app = launch(["-UIPreferredContentSizeCategoryName", "UICTContentSizeCategoryAccessibilityXXXL"])
         openNeedsYou(app)
         let row = element(app, "needs-you-row-ny-deploy")
+        scrollUntilHittable(row, in: app, attempts: 10)
         XCTAssertTrue(row.waitForExistence(timeout: 10))
         XCTAssertTrue(row.isHittable)
         capture("needs-you-list-ax-xxxl", app: app)
@@ -198,8 +202,14 @@ final class NeedsYouReviewTests: XCTestCase {
         root.descendants(matching: .staticText).matching(NSPredicate(format: "label CONTAINS %@", "|"))
     }
 
-    private func scrollUntilHittable(_ target: XCUIElement, in app: XCUIApplication, attempts: Int = 6) {
-        for _ in 0..<attempts where !(target.exists && target.isHittable) { app.swipeUp() }
+    private func scrollUntilHittable(_ target: XCUIElement, in app: XCUIApplication, attempts: Int = 12) {
+        let collection = app.collectionViews.firstMatch
+        for _ in 0..<attempts where !(target.exists && target.isHittable) {
+            let scroller = collection.exists ? collection : app
+            let start = scroller.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.70))
+            let end = scroller.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.40))
+            start.press(forDuration: 0.05, thenDragTo: end)
+        }
     }
 
     private func backFromDecision(_ app: XCUIApplication) {
@@ -299,7 +309,7 @@ final class NeedsYouReviewTests: XCTestCase {
         tapButton(app, "needs-you-row-fq_release")
         XCTAssertTrue(element(app, "needs-you-detail").waitForExistence(timeout: 10))
         let review = element(app, "needs-you-review-items")
-        scrollUntilHittable(review, in: app, attempts: 8)
+        scrollUntilHittable(review, in: app, attempts: 14)
         XCTAssertTrue(review.waitForExistence(timeout: 5), "The ten-question ask offers a walkthrough")
         XCTAssertEqual(review.label, "Review 10 questions")
         assertNoGroupAnswer(app, "decision screen")

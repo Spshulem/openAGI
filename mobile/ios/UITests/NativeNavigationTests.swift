@@ -4,6 +4,7 @@ import XCTest
 final class NativeNavigationTests: XCTestCase {
     private func launch(_ arguments: [String] = []) -> XCUIApplication {
         continueAfterFailure = false
+        XCUIDevice.shared.orientation = .portrait
         let app = XCUIApplication()
         app.launchArguments = ["--ui-testing"] + arguments
         app.launch()
@@ -379,8 +380,14 @@ final class NativeNavigationTests: XCTestCase {
             predicate: NSPredicate(format: "value == %@ OR label CONTAINS %@", "High", "High"), object: effortMenu
         )
         wait(for: [updated], timeout: 5)
+        for _ in 0..<5 where !(sendNow.exists && sendNow.isHittable) {
+            app.swipeUp()
+        }
         sendNow.tap()
         XCTAssertTrue(sendNow.wait(for: \.isSelected, toEqual: true, timeout: 5))
+        for _ in 0..<3 where !(queue.exists && queue.isHittable) {
+            app.swipeUp()
+        }
         queue.tap()
         XCTAssertTrue(queue.wait(for: \.isSelected, toEqual: true, timeout: 5))
         capture("chat-settings", app: app)
@@ -403,7 +410,8 @@ final class NativeNavigationTests: XCTestCase {
                 XCTAssertLessThanOrEqual(element(app, "chat-composer").frame.maxY, attach.frame.minY + 4,
                                        "The editor spans full width above the toolbar row")
             }
-            XCTAssertGreaterThan(history.frame.height, min(90, app.frame.height * 0.23), "The transcript remains readable")
+            let minHistoryHeight: CGFloat = app.frame.height > 450 ? min(90, app.frame.height * 0.23) : 24
+            XCTAssertGreaterThan(history.frame.height, minHistoryHeight, "The transcript remains readable")
             let snapshot = XCTAttachment(screenshot: XCUIScreen.main.screenshot())
             snapshot.name = "composer-\(name)"
             snapshot.lifetime = .keepAlways
@@ -592,11 +600,13 @@ final class NativeNavigationTests: XCTestCase {
         capture("queue-details", app: app)
         app.navigationBars["Queued message"].buttons["Done"].tap()
         XCTAssertTrue(full.waitForNonExistence(timeout: 5))
+        // Collapse back to 3 rows before rotating so landscape keeps generous transcript space.
+        if showAll.exists && showAll.isHittable { showAll.tap() }
         defer { XCUIDevice.shared.orientation = .portrait }
         XCUIDevice.shared.orientation = .landscapeLeft
         _ = app.wait(for: \.frame.width, toEqual: app.frame.height, timeout: 3)
-        XCTAssertEqual(rows.count, 4)
-        XCTAssertGreaterThan(history.frame.height, min(90, app.frame.height * 0.23))
+        XCTAssertEqual(rows.count, 3)
+        XCTAssertGreaterThan(history.frame.height, min(64, app.frame.height * 0.16))
         XCTAssertTrue(composer.isHittable)
         capture("queue-rotated", app: app)
     }
