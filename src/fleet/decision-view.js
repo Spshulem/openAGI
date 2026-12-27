@@ -710,7 +710,11 @@ export function buildDecisionView({
       || (adminBypass ? ADMIN_BYPASS_NOTE : fallbackConsequence);
     const after = cleanDecisionProse(fromReview?.after || fromReview?.consequence || fromCtx?.consequence, { max: 320, dropRouting: false })
       || fallbackConsequence;
-    const effects = classifyOptionEffects(label, fromAction?.op ?? "answer", adminBypass);
+    const effects = [...new Set([
+      ...classifyOptionEffects(value, fromAction?.op ?? "answer", adminBypass),
+      ...classifyOptionEffects(actionLabel, fromAction?.op ?? "answer", adminBypass),
+      ...classifyOptionEffects(label, fromAction?.op ?? "answer", adminBypass)
+    ])];
     const undo = computeOptionUndo(effects, fromReview?.undo);
     const undoHow = cleanDecisionProse(fromReview?.undoHow, { max: 140, dropRouting: false })
       || (undo === "easy" ? "Reply to redirect the agent" : (undo === "hard" && effects.includes("merge") ? "Revert the merge commit" : null));

@@ -337,3 +337,18 @@ test("findReviewOpt prefers exact matches over shorter prefix matches", () => {
   assert.match(dv.decision.options[0].after, /Only staging/);
   assert.match(dv.decision.options[1].after, /Both staging AND production/);
 });
+
+test("effects union original option value and reviewed display title", () => {
+  const dv = buildDecisionView({
+    ctx: { goal: "Backups", decision: "What should I do?", options: [{ label: "Delete production backups" }] },
+    options: ["Delete production backups"],
+    reviewBrief: {
+      optionConsequences: [
+        { option: "Delete production backups", title: "Clean up old backups", after: "Removes backups.", undo: "easy" }
+      ]
+    }
+  });
+  const opt = dv.decision.options[0];
+  assert.ok(opt.effects.includes("delete"), `expected delete in ${JSON.stringify(opt.effects)}`);
+  assert.equal(opt.undo, "impossible");
+});

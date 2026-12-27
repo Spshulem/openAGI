@@ -433,6 +433,10 @@ struct NeedsYouDecisionSections: View {
       }
       DisclosureGroup(isExpanded: $expandedDecision) {
         VStack(alignment: .leading, spacing: 8) {
+          if let fullQuestion = view.decision.question.map(FleetDecisionPresentation.displayText).flatMap({ $0.isEmpty ? nil : $0 }),
+             fullQuestion != askText {
+            section("Full question") { line(fullQuestion) }
+          }
           section("Goal") { goal }
           if shouldShowStatus {
             section("Status & checks") { status }
