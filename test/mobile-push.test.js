@@ -108,7 +108,7 @@ test("activity rows: active groups only, you → working → waiting, newest fir
   assert.equal(activity.at, "2026-10-15T12:00:00.000Z");
   assert.deepEqual(activity.counts, { you: 1, working: 3, waiting: 2, blocked: 0, ci: 0 });
   assert.deepEqual(activity.rows.map((r) => r.key), ["codex:y", "codex:k2", "codex:k1"]);
-  assert.deepEqual(activity.rows[0], { key: "codex:y", title: "T codex:y", group: "you", waitingOn: "your answer", since: "2026-10-15T11:58:00.000Z", step: "your answer" });
+  assert.deepEqual(activity.rows[0], { key: "codex:y", title: "T codex:y", group: "you", waitingOn: null, since: "2026-10-15T11:58:00.000Z" });
 
   const all = buildActivity({ snapshot: { threads: [state.snapshot.threads[7], thread("codex:w2", "waiting")] } }, new Date(T0));
   const long = all.rows.find((r) => r.key === "codex:long");
@@ -860,7 +860,7 @@ test("buildActivity includes rich project, step, harness, progress, headline, an
   assert.equal(activity.counts.you, 1);
   assert.equal(activity.topQuestionId, "q-88");
   assert.equal(activity.topThreadKey, "codex:live1");
-  assert.match(activity.headline, /1 needs you · openagi/);
+  assert.equal(activity.headline, "Needs you");
   assert.equal(activity.rows[0].project, "openagi");
   assert.equal(activity.rows[0].harness, "codex");
   assert.equal(activity.rows[0].questionId, "q-88");

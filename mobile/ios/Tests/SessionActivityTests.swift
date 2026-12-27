@@ -62,4 +62,25 @@ final class SessionActivityTests: XCTestCase {
         XCTAssertNil(router.pendingThreadKey)
         XCTAssertTrue(router.dismissesSheets, "overview requests must also dismiss an existing session")
     }
+
+    func testMeaningfulDetailFiltersPlaceholdersAndCleanHeadlineAvoidsDuplicates() {
+        let row = SupervisorActivityPlaintext.Row(
+            key: "paseo:srv.1",
+            title: "Bob unified chat experience",
+            group: "you",
+            waitingOn: "your answer",
+            step: "your answer",
+            cardId: "syn-1",
+            primaryLabel: "Dismiss",
+            primaryOp: "dismiss",
+            primaryValue: "dismiss",
+            canQuickAct: true
+        )
+        XCTAssertNil(row.detailLine, "placeholder 'your answer' should not render in Live Activity")
+        let activity = SupervisorActivityPlaintext(
+            counts: .init(you: 38),
+            rows: [row]
+        )
+        XCTAssertEqual(activity.displayHeadline, "Needs you")
+    }
 }
