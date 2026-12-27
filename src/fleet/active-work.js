@@ -46,6 +46,42 @@ import { buildDecisionContext, renderDecisionContext } from "./decision-context.
 import { observedWorkSession, workCheckDue } from "./work-check.js";
 
 const HOUR_MS = 60 * 60_000;
+const GENERIC_PROJECT_TOKENS = new Set(["", "general", "default", "uncategorized", "unknown", "other", "misc", "main"]);
+
+function escapeRegExpSimple(text) {
+  return String(text ?? "").replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+// Reject cross-project / cross-repo goals before binding or injecting a
+// Tracked Goal into a failover/respawn prompt (including already-corrupted
+// records whose `project` belongs to one product while `repo`/`prRef` point elsewhere).
+export function isGoalCompatibleWithThread(item, { repo = null, prRef = null, title = null } = {}) {
+  if (!item || typeof item !== "object") return false;
+  const parsedTargetPr = parsePrRef(prRef);
+  const targetRepo = String(parsedTargetPr?.repo || repo || "").trim().toLowerCase();
+  const targetPrNum = parsedTargetPr?.number ?? null;
+  const targetRepoBase = targetRepo.includes("/") ? targetRepo.split("/").pop() : targetRepo;
+  const parsedItemPr = parsePrRef(item.prRef);
+  const itemRepo = String(item.repo || parsedItemPr?.repo || "").trim().toLowerCase();
+  if (targetRepo && itemRepo && targetRepo !== itemRepo) {
+    return false;
+  }
+  const projectNorm = String(item.project || "").trim().toLowerCase().replace(/[^a-z0-9]+/g, "");
+  if (targetRepo && !GENERIC_PROJECT_TOKENS.has(projectNorm)) {
+    const targetBaseNorm = targetRepoBase.replace(/[^a-z0-9]+/g, "");
+    const targetHay = `${targetRepo} ${targetRepoBase} ${title || ""}`.toLowerCase().replace(/[^a-z0-9]+/g, "");
+    const goalHay = String(item.goal || "").toLowerCase();
+    const projectMatchesTarget = targetHay.includes(projectNorm)
+      || (targetBaseNorm.length >= 3 && projectNorm.includes(targetBaseNorm));
+    const goalNamesRepo = targetBaseNorm.length >= 4
+      && new RegExp(`\\b${escapeRegExpSimple(targetRepoBase)}\\b`, "i").test(goalHay);
+    const goalNamesPr = Boolean(targetPrNum && new RegExp(`#${targetPrNum}\\b`).test(goalHay));
+    if (!projectMatchesTarget && !goalNamesRepo && !goalNamesPr) {
+      return false;
+    }
+  }
+  return true;
+}
 const ACTIVE_WORK_FILE = "active-work.json";
 const MAX_ITEMS = 400;
 // History and automatic PR discovery must not crowd out delegated work.
@@ -1519,15 +1555,19 @@ export class ActiveWorkManager {
     };
   }
 
-  findActiveGoalForThread(threadKey = null, prRef = null) {
+  findActiveGoalForThread(threadKey = null, prRef = null, { repo = null, title = null } = {}) {
     const cleanKey = typeof threadKey === "string" ? threadKey.trim() : "";
     const cleanPr = typeof prRef === "string" ? prRef.trim().toLowerCase() : "";
+    const hasScope = Boolean(cleanPr || (typeof repo === "string" && repo.trim()) || (typeof title === "string" && title.trim()));
     if (!cleanKey && !cleanPr) return null;
-    // Pass 1: exact session ownership always wins over any PR fallback.
+    // Pass 1: exact session ownership always wins over any PR fallback,
+    // while still refusing cross-project/cross-repo corrupted bindings.
     if (cleanKey) {
       for (const item of this.state.items) {
         if (!item || item.state === "done" || item.outcomeVerified) continue;
-        if (item.owner?.threadKey === cleanKey) return item;
+        if (item.owner?.threadKey !== cleanKey) continue;
+        if (hasScope && !isGoalCompatibleWithThread(item, { repo, prRef, title })) continue;
+        return item;
       }
     }
     // Pass 2: PR fallback only matches goals that are unowned (or already owned
@@ -1537,7 +1577,9 @@ export class ActiveWorkManager {
       for (const item of this.state.items) {
         if (!item || item.state === "done" || item.outcomeVerified) continue;
         if (cleanKey && item.owner?.threadKey && item.owner.threadKey !== cleanKey) continue;
-        if (item.prRef && String(item.prRef).toLowerCase() === cleanPr) return item;
+        if (!item.prRef || String(item.prRef).toLowerCase() !== cleanPr) continue;
+        if (hasScope && !isGoalCompatibleWithThread(item, { repo, prRef, title })) continue;
+        return item;
       }
     }
     return null;

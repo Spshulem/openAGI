@@ -78,4 +78,21 @@ final class DaemonHealthTests: XCTestCase {
       backoffCount: 2
     ))
   }
+
+  func testShouldDisableLocalFleetSupervisorWhenConnectedToRemoteHub() {
+    XCTAssertTrue(DaemonController.shouldDisableLocalFleetSupervisor(
+      outreachRemoteURL: "https://hub.tailnet.ts.net:8443"
+    ))
+    XCTAssertTrue(DaemonController.shouldDisableLocalFleetSupervisor(
+      outreachRemoteURL: "http://100.100.20.30:43210"
+    ))
+    XCTAssertFalse(DaemonController.shouldDisableLocalFleetSupervisor(
+      outreachRemoteURL: "https://hub.tailnet.ts.net:8443",
+      allowLocalOverride: true
+    ))
+    XCTAssertFalse(DaemonController.shouldDisableLocalFleetSupervisor(outreachRemoteURL: ""))
+    XCTAssertFalse(DaemonController.shouldDisableLocalFleetSupervisor(outreachRemoteURL: "http://127.0.0.1:43210"))
+    XCTAssertFalse(DaemonController.shouldDisableLocalFleetSupervisor(outreachRemoteURL: "http://localhost:43210"))
+    XCTAssertFalse(DaemonController.shouldDisableLocalFleetSupervisor(outreachRemoteURL: "http://[::1]:43210"))
+  }
 }

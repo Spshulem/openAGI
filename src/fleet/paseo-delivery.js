@@ -4,6 +4,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
 import { writeJsonAtomic } from "../file-utils.js";
 import { clampText, redactSecrets, shortHash } from "./contracts.js";
+import { isGoalCompatibleWithThread } from "./active-work.js";
 import { withPaseo, hostApi, providerLimitNotice } from "./sources/paseo.js";
 import { attachmentManifest, filesFingerprint } from "./handoff-blobs.js";
 import { enforceCreatedPaseoSessionSettings } from "./paseo-settings.js";
@@ -843,8 +844,13 @@ export async function failoverPaseoSessionProvider({
     }
 
     const prLine = thread?.prRefs?.length ? `Linked PR(s): ${thread.prRefs.slice(0, 3).join(", ")}\n` : "";
-    const goalLine = goalContext?.goal
-      ? `Tracked Goal: ${formatFailoverExcerpt(goalContext.goal, 1500)}\nDefinition of Done: ${formatFailoverExcerpt(goalContext.doneCriteria || "Verify all in-scope work is complete.", 2000)}\n`
+    const compatibleGoal = goalContext?.goal && isGoalCompatibleWithThread(goalContext, {
+      repo: thread?.repo ?? null,
+      prRef: thread?.prRefs?.[0] ?? null,
+      title: thread?.title ?? null
+    }) ? goalContext : null;
+    const goalLine = compatibleGoal
+      ? `Tracked Goal: ${formatFailoverExcerpt(compatibleGoal.goal, 1500)}\nDefinition of Done: ${formatFailoverExcerpt(compatibleGoal.doneCriteria || "Verify all in-scope work is complete.", 2000)}\n`
       : "";
     const prompt = [
       healthySleepingRespawn

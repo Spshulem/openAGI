@@ -154,9 +154,9 @@ function isDirectory(dir) {
   }
 }
 
-function withPrefix(message) {
+export function withPrefix(message) {
   const text = String(message ?? "").trim();
-  return text.startsWith(MESSAGE_PREFIX.trim()) ? text : `${MESSAGE_PREFIX}${text}`;
+  return /^\[OpenAGI\s+supervisor\]/i.test(text) ? text : `${MESSAGE_PREFIX}${text}`;
 }
 
 // Spawns a long-running child without holding its whole output. Never throws.
