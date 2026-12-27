@@ -252,6 +252,14 @@ final class FleetDecisionViewTests: XCTestCase {
     XCTAssertEqual(out.map(\.value), ["delete Feature", "delete feature"])
   }
 
+  func testNumberedOptionsSharingCleanedDisplayLabelStayDistinct() {
+    let out = FleetDecisionPresentation.orderedUnique([
+      FleetDecisionButton(value: "1. Route all requests to the primary…", label: "Route all requests to the primary…", recommended: false, adminBypass: false),
+      FleetDecisionButton(value: "2. Route all requests to the primary…", label: "Route all requests to the primary…", recommended: false, adminBypass: false)
+    ])
+    XCTAssertEqual(out.map(\.value), ["1. Route all requests to the primary…", "2. Route all requests to the primary…"])
+  }
+
   func testV2DecisionViewDecodesStoryBlockerAndTailscaleURLPolicy() throws {
     let json = """
     {"id": "fq_v2", "questionId": "fq_v2", "kind": "approval",

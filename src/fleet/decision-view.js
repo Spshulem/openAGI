@@ -464,7 +464,7 @@ function hasAffirmativeVerb(text, verbRe, extraNegRe = null) {
   return false;
 }
 
-function classifyOptionEffects(label, actionOp = "answer", adminBypass = false) {
+export function classifyOptionEffects(label, actionOp = "answer", adminBypass = false) {
   const l = asText(label).toLowerCase();
   const op = asText(actionOp).toLowerCase();
   const effects = new Set();
@@ -492,7 +492,7 @@ function classifyOptionEffects(label, actionOp = "answer", adminBypass = false) 
   return [...effects];
 }
 
-function computeOptionUndo(effects, llmUndo = null) {
+export function computeOptionUndo(effects, llmUndo = null) {
   let base = "easy";
   if (effects.some((e) => e === "send" || e === "spend" || e === "delete" || e === "bypass_checks")) {
     base = "impossible";

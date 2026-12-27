@@ -352,3 +352,26 @@ test("effects union original option value and reviewed display title", () => {
   assert.ok(opt.effects.includes("delete"), `expected delete in ${JSON.stringify(opt.effects)}`);
   assert.equal(opt.undo, "impossible");
 });
+
+test("applyOutcome derives irreversible undo from approval decision instead of hardcoding easy", () => {
+  const applied = applyOutcome(
+    { id: "q_email", threadKey: "paseo:srv_1.e" },
+    {
+      kind: "blocker",
+      owner: true,
+      device: false,
+      headline: "Support email",
+      summary: "Draft ready.",
+      fact: "Waiting on owner approval.",
+      decision: "Next owner decision is approve sending the support email.",
+      recommendation: "Approve or hold.",
+      options: ["Approve & proceed", "Hold / give feedback"],
+      primary: { op: "answer", label: "Approve & proceed", value: "Approve & proceed" }
+    }
+  );
+  const approve = applied.decisionView.decision.options[0];
+  assert.ok(approve.effects.includes("send"));
+  assert.equal(approve.undo, "impossible");
+  const hold = applied.decisionView.decision.options[1];
+  assert.equal(hold.undo, "easy");
+});

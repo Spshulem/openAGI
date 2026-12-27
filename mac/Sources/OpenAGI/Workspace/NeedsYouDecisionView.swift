@@ -210,8 +210,11 @@ struct FleetDecisionPresentation: Equatable {
     var seen = Set<String>()
     var out: [FleetDecisionButton] = []
     for button in ordered {
-      // Exact identity: answers that differ only in case are different.
-      let keys = [identity(button.value), identity(button.label)]
+      // Exact identity: answers that differ only in case or leading numbering are different.
+      let valueKey = identity(button.value)
+      let numPrefix = valueKey.range(of: #"^\d{1,2}[.)]\s+"#, options: .regularExpression).map { String(valueKey[$0]).trimmingCharacters(in: .whitespaces) }
+      let labelKey = numPrefix.map { "\($0):\(identity(button.label))" } ?? identity(button.label)
+      let keys = [valueKey, labelKey]
       if keys.contains(where: { seen.contains($0) }) { continue }
       keys.forEach { seen.insert($0) }
       out.append(button)

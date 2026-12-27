@@ -2,6 +2,7 @@
 // current turn, never a previous ask or a PR shared with another session.
 import { asksOwner, blockedOnSection } from "./classify.js";
 import { clampText, parsePaseoThreadKey, parsePrRef, prUrlForRef, redactSecrets } from "./contracts.js";
+import { classifyOptionEffects, computeOptionUndo } from "./decision-view.js";
 
 export const DEVICE_RETRY = "Done, retry";
 export const DEVICE_MESSAGE = "I completed the device step. Check the device connection again and retry the blocked verification. Report the result. This is not approval to merge, deploy or release.";
@@ -236,20 +237,32 @@ export function applyOutcome(card, outcome) {
         },
         decision: {
           question: decision || headline,
-          options: cleanOptions.map((label) => ({
-            value: label,
-            label,
-            consequence: outcome.device ? "Tells the agent the device is ready so it retries verification." : null,
-            after: outcome.device ? "The agent checks the device connection again and retries the blocked step." : null,
-            tradeoff: null,
-            undo: "easy",
-            undoHow: "Reply to redirect the agent",
-            notChecked: null,
-            recommendedBecause: null,
-            effects: [],
-            adminBypass: false,
-            recommended: false
-          })),
+          options: cleanOptions.map((label) => {
+            const isHold = /^(?:hold|wait|later)\b/i.test(label);
+            const effects = (outcome.device || isHold)
+              ? []
+              : classifyOptionEffects(`${label} ${decision || ""}`, "answer", false);
+            const undo = outcome.device || isHold
+              ? "easy"
+              : (effects.length ? computeOptionUndo(effects) : null);
+            const undoHow = undo === "easy"
+              ? "Reply to redirect the agent"
+              : (undo === "hard" && effects.includes("merge") ? "Revert the merge commit" : null);
+            return {
+              value: label,
+              label,
+              consequence: outcome.device ? "Tells the agent the device is ready so it retries verification." : null,
+              after: outcome.device ? "The agent checks the device connection again and retries the blocked step." : null,
+              tradeoff: null,
+              undo,
+              undoHow,
+              notChecked: null,
+              recommendedBecause: null,
+              effects,
+              adminBypass: false,
+              recommended: false
+            };
+          }),
           unknown: !decision
         },
         recommendation: {
