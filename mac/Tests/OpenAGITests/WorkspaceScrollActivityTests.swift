@@ -43,4 +43,30 @@ final class WorkspaceScrollActivityTests: XCTestCase {
     try await Task.sleep(nanoseconds: 120_000_000)
     XCTAssertFalse(activity.isLiveScrolling)
   }
+
+  func testDeferHoverRunsOnlyLatestRestingTargetOnSettleAndSupportsCancel() async throws {
+    let center = NotificationCenter()
+    let activity = WorkspaceScrollActivity(notificationCenter: center, settleNanoseconds: 50_000_000)
+    let scroll = NSScrollView()
+    var fired: [String] = []
+
+    center.post(name: NSScrollView.willStartLiveScrollNotification, object: scroll)
+    activity.deferHover(id: "row-1") { fired.append("row-1") }
+    activity.deferHover(id: "row-2") { fired.append("row-2") }
+    activity.cancelDeferredHover(id: "row-1") // must not cancel row-2
+    XCTAssertTrue(fired.isEmpty)
+
+    center.post(name: NSScrollView.didEndLiveScrollNotification, object: scroll)
+    try await Task.sleep(nanoseconds: 90_000_000)
+    XCTAssertEqual(fired, ["row-2"])
+
+    // Cancelling the active resting target clears it completely.
+    fired.removeAll()
+    center.post(name: NSScrollView.willStartLiveScrollNotification, object: scroll)
+    activity.deferHover(id: "row-3") { fired.append("row-3") }
+    activity.cancelDeferredHover(id: "row-3")
+    center.post(name: NSScrollView.didEndLiveScrollNotification, object: scroll)
+    try await Task.sleep(nanoseconds: 90_000_000)
+    XCTAssertTrue(fired.isEmpty)
+  }
 }

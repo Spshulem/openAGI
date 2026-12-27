@@ -197,6 +197,7 @@ struct MacQuotableMessageBlocksView: View, Equatable {
     VStack(alignment: .leading, spacing: 5) {
       ForEach(blocks) { block in
         QuotableBlockRow(
+          messageId: messageId,
           block: block,
           hasDraftSpans: hasDraftSpans,
           surfaceScheme: surfaceScheme,
@@ -212,6 +213,7 @@ struct MacQuotableMessageBlocksView: View, Equatable {
 }
 
 private struct QuotableBlockRow: View, Equatable {
+  let messageId: String
   let block: WorkspaceReplyBlock
   let hasDraftSpans: Bool
   let surfaceScheme: WorkspaceSurfaceScheme
@@ -221,19 +223,32 @@ private struct QuotableBlockRow: View, Equatable {
 
   @State private var isHovered = false
 
+  private var hoverID: String { "quotable:\(messageId):\(block.blockPath)" }
+
   static func == (lhs: QuotableBlockRow, rhs: QuotableBlockRow) -> Bool {
-    lhs.block == rhs.block
+    lhs.messageId == rhs.messageId
+      && lhs.block == rhs.block
       && lhs.hasDraftSpans == rhs.hasDraftSpans
       && lhs.surfaceScheme == rhs.surfaceScheme
       && lhs.accentTheme == rhs.accentTheme
   }
 
-  private static func isPlainInlineBlock(_ text: String) -> Bool {
+  static func isPlainInlineBlock(_ text: String) -> Bool {
     if text.contains("\n") { return false }
-    if text.hasPrefix("#") || text.hasPrefix(">") || text.hasPrefix("```") || text.hasPrefix("|") || text.hasPrefix("![") {
+    let trimmed = text.trimmingCharacters(in: .whitespaces)
+    if trimmed.isEmpty { return true }
+    if trimmed.hasPrefix("#") || trimmed.hasPrefix(">") || trimmed.hasPrefix("```") || trimmed.hasPrefix("|") || trimmed.hasPrefix("![") {
       return false
     }
-    if text.contains("![") && text.contains("](") { return false }
+    if trimmed.hasPrefix("+ ") || trimmed.hasPrefix("- ") || trimmed.hasPrefix("* ") {
+      return false
+    }
+    let compact = trimmed.filter { !$0.isWhitespace }
+    if compact.count >= 3, let marker = compact.first, marker == "-" || marker == "*" || marker == "_",
+       compact.allSatisfy({ $0 == marker }) {
+      return false
+    }
+    if trimmed.contains("![") && trimmed.contains("](") { return false }
     return true
   }
 
@@ -280,14 +295,26 @@ private struct QuotableBlockRow: View, Equatable {
     .contentShape(Rectangle())
     .onHover { hovering in
       if hovering {
-        guard !WorkspaceScrollActivity.isLiveScrolling else { return }
+        if WorkspaceScrollActivity.isLiveScrolling {
+          let rowHoverID = hoverID
+          WorkspaceScrollActivity.shared.deferHover(id: rowHoverID) {
+            if !isHovered {
+              isHovered = true
+              onHoverChange?(block)
+            }
+          }
+          return
+        }
         if !isHovered {
           isHovered = true
           onHoverChange?(block)
         }
-      } else if isHovered {
-        isHovered = false
-        onHoverChange?(nil)
+      } else {
+        WorkspaceScrollActivity.shared.cancelDeferredHover(id: hoverID)
+        if isHovered {
+          isHovered = false
+          onHoverChange?(nil)
+        }
       }
     }
     .contextMenu {

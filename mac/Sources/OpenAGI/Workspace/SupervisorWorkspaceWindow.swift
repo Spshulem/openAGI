@@ -6585,12 +6585,15 @@ struct SupervisorWorkspaceView: View {
     text: String,
     showSpeakerHeader: Bool
   ) -> some View {
-    AgentChatMessageRowView(
+    let relativeTime: String? = atISO.flatMap(FleetWatching.parseDate).map {
+      FleetThreadSummary.ago($0, now: Date())
+    }
+    return AgentChatMessageRowView(
       id: id,
       speaker: speaker,
       senderNote: senderNote,
       isOwner: isOwner,
-      atISO: atISO,
+      relativeTime: relativeTime,
       text: text,
       showSpeakerHeader: showSpeakerHeader,
       isExpanded: !isOwner || !Self.isLongUserMessage(text) || expandedUserMessageIDs.contains(id),
@@ -10092,7 +10095,7 @@ private struct AgentChatMessageRowView: View, Equatable {
   let speaker: String
   let senderNote: String?
   let isOwner: Bool
-  let atISO: String?
+  let relativeTime: String?
   let text: String
   let showSpeakerHeader: Bool
   let isExpanded: Bool
@@ -10107,7 +10110,7 @@ private struct AgentChatMessageRowView: View, Equatable {
       && lhs.speaker == rhs.speaker
       && lhs.senderNote == rhs.senderNote
       && lhs.isOwner == rhs.isOwner
-      && lhs.atISO == rhs.atISO
+      && lhs.relativeTime == rhs.relativeTime
       && lhs.text == rhs.text
       && lhs.showSpeakerHeader == rhs.showSpeakerHeader
       && lhs.isExpanded == rhs.isExpanded
@@ -10117,9 +10120,6 @@ private struct AgentChatMessageRowView: View, Equatable {
   }
 
   var body: some View {
-    let relativeTime: String? = atISO.flatMap(FleetWatching.parseDate).map {
-      FleetThreadSummary.ago($0, now: Date())
-    }
     if isOwner {
       let displayText = isExpanded ? text : SupervisorWorkspaceView.collapsedUserPreview(text)
       let headerLabel: String = {
