@@ -356,7 +356,8 @@ export function slimHttpState(raw) {
 // it and its callers read only named fields of the body (error, activeWork,
 // result, delivery, question, ...). A main's own route (its apps and web
 // page) keeps them.
-export function createFleetRoute({ supervisor, pendingActions, dataDir, actAnswerMs = CARD_ACT_ANSWER_MS, getSupervisorChatMessages = null, cron = null, runtime = null, bodyState = true, captureWebsiteScreenshot = captureWebsiteScreenshotBuffer } = {}) {
+export function createFleetRoute({ supervisor, pendingActions, dataDir, actAnswerMs = CARD_ACT_ANSWER_MS, getSupervisorChatMessages = null, cron = null, runtime = null, bodyState = true, captureWebsiteScreenshot = captureWebsiteScreenshotBuffer, now: nowFn = null } = {}) {
+  const resolveNow = () => (typeof nowFn === "function" ? nowFn() : (typeof supervisor?.now === "function" ? supervisor.now() : (typeof supervisor?.deps?.now === "function" ? supervisor.deps.now() : Date.now())));
   const resolveCron = () => cron ?? runtime?.cron ?? supervisor?.runtime?.cron ?? null;
   const resolveRuntime = () => runtime ?? supervisor?.runtime ?? null;
   const walkthrough = supervisor ? new SupervisorWalkthrough({ dataDir: dataDir ?? supervisor.dataDir }) : null;
@@ -634,7 +635,7 @@ export function createFleetRoute({ supervisor, pendingActions, dataDir, actAnswe
         if (!["7", "30"].includes(days) || !["day", "week"].includes(group) || project.length > 80) {
           return fail(400, "Use 7 or 30 days, day or week, and a project of at most 80 characters.");
         }
-        const now = typeof supervisor?.now === "function" ? supervisor.now() : Date.now();
+        const now = resolveNow();
         return ok(summarizeSupervisorActivity({
           receipts: pendingActions?.activityReceipts?.() ?? null,
           evidence: supervisor?.activityEvidence?.(now) ?? {},
@@ -662,7 +663,7 @@ export function createFleetRoute({ supervisor, pendingActions, dataDir, actAnswe
           return fail(503, "The fleet computer could not provide analytics. Check its connection, and that it runs this version of OpenAGI.");
         }
         if (items) return ok(report);
-        const now = typeof supervisor.now === "function" ? supervisor.now() : Date.now();
+        const now = resolveNow();
         return ok({ ...report, ...localAnalytics({
           receipts: pendingActions?.activityReceipts?.() ?? null,
           budgetDays: resolveRuntime()?.budget?.state?.days ?? null,
@@ -691,7 +692,7 @@ export function createFleetRoute({ supervisor, pendingActions, dataDir, actAnswe
           // in the background, but it must never make the health/catalog read
           // look like a dead load balancer.
           topConsumersBudgetMs: 1000,
-          ...(typeof supervisor?.now === "function" ? { now: supervisor.now() } : {}),
+          ...(typeof nowFn === "function" || typeof supervisor?.now === "function" ? { now: resolveNow() } : {}),
           forceRefresh
         }));
       }
@@ -888,7 +889,7 @@ export function createFleetRoute({ supervisor, pendingActions, dataDir, actAnswe
         return ok(result);
       }
       if (parts[0] === "requests" && (parts.length === 1 || (parts.length === 3 && parts[2] === "status"))) {
-        const clock = () => (typeof supervisor?.now === "function" ? supervisor.now() : (typeof supervisor?.deps?.now === "function" ? supervisor.deps.now() : Date.now()));
+        const clock = resolveNow;
         if (parts.length === 1) {
           if (method !== "GET") return fail(405, "Use GET.");
           const limit = Number(url?.searchParams?.get("limit") ?? 250);
@@ -975,7 +976,6 @@ export function createFleetRoute({ supervisor, pendingActions, dataDir, actAnswe
               portfolio,
               activeWork,
               followThroughWatches: supervisor.store?.state?.followThroughWatches ?? [],
-              ...(typeof supervisor.now === "function" ? { now: supervisor.now() } : {}),
               limit,
               statusFilter: status || null,
               projectFilter: project || null,
@@ -1029,7 +1029,7 @@ export function createFleetRoute({ supervisor, pendingActions, dataDir, actAnswe
         let outcomesComplete = true;
         const seen = catchUpCursor.read();
         // The supervisor's own clock (tests pin it), else the wall clock.
-        const clock = () => (typeof supervisor.now === "function" ? supervisor.now() : (typeof supervisor.deps?.now === "function" ? supervisor.deps.now() : Date.now()));
+        const clock = resolveNow;
         const outcomesReadAt = clock();
         if (typeof supervisor.getActiveWork === "function") {
           try {
