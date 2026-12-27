@@ -1,4 +1,5 @@
 import XCTest
+import SupervisorChannelsKit
 @testable import OpenAGI
 
 /// The decision contract (card.decisionView, src/fleet/decision-view.js):
@@ -198,6 +199,86 @@ final class DecisionViewDecodingTests: XCTestCase {
         """
         let card = try JSONDecoder().decode(SupervisorCard.self, from: Data(json.utf8))
         XCTAssertEqual(DecisionContract.choices(for: card).map { $0.action.value ?? "" }, ["delete Feature", "delete feature"])
+    }
+
+    func testV2DecisionViewDecodesFullOptionStoryAndBlocker() throws {
+        let json = """
+        {"id": "fq_v2", "kind": "approval", "headline": "Authorize handoff?", "options": ["Identify owner first"],
+         "primaryAction": {"op": "answer", "label": "Identify the agent owner first and require approval per bug", "value": "1. Identify the agent owner first.…"},
+         "secondaryAction": {"op": "defer", "label": "Later", "value": "dismiss"},
+         "extraActions": [],
+         "decisionView": {
+           "version": 2,
+           "kind": "sign_in",
+           "ask": "Reconnect staging mailbox?",
+           "today": "Inbox polling stopped after passkey expired.",
+           "heldUp": "Email QA verification",
+           "goal": {"title": "Email QA", "text": "Verify inbox sync", "unknown": false},
+           "status": {"done": ["Drafted patch"], "blocked": ["Passkey required"], "unverified": [], "prs": [], "unknown": false},
+           "blocker": {
+             "need": "Google passkey check",
+             "usedFor": "Reconnecting the staging mailbox",
+             "whyYou": "Requires your physical passkey",
+             "tried": ["Reused saved session"],
+             "site": "https://accounts.google.com",
+             "account": "qa@example.com",
+             "window": "Browser tab",
+             "completableFrom": ["iphone", "mac"],
+             "resume": "Agent retries sync immediately",
+             "unblocksCount": 2
+           },
+           "decision": {
+             "question": "Reconnect staging mailbox?",
+             "options": [{
+               "value": "1. Identify the agent owner first.…",
+               "label": "1. Identify the agent owner first.…",
+               "consequence": "Requires owner approval.",
+               "after": "Each bug goes to its owner before starting.",
+               "tradeoff": "Unowned bugs wait.",
+               "undo": "easy",
+               "undoHow": "Switch back in settings",
+               "notChecked": "Live load test",
+               "recommendedBecause": "Safest default",
+               "effects": ["No auto-merges"],
+               "adminBypass": false,
+               "recommended": true
+             }],
+             "unknown": false
+           },
+           "recommendation": {"option": "1. Identify the agent owner first.…", "label": "Identify owner", "why": "Safest default", "unknown": false},
+           "unknowns": [],
+           "evidence": [{"label": "Audio preview", "url": "http://100.100.20.30:8793/listen.html"}]
+         }}
+        """
+        let card = try JSONDecoder().decode(SupervisorCard.self, from: Data(json.utf8))
+        let dv = try XCTUnwrap(card.decisionView)
+        XCTAssertEqual(dv.version, 2)
+        XCTAssertEqual(dv.kind, "sign_in")
+        XCTAssertEqual(dv.ask, "Reconnect staging mailbox?")
+        XCTAssertEqual(dv.today, "Inbox polling stopped after passkey expired.")
+        XCTAssertEqual(dv.heldUp, "Email QA verification")
+        XCTAssertEqual(dv.blocker?.whyYou, "Requires your physical passkey")
+        XCTAssertEqual(dv.blocker?.tried, ["Reused saved session"])
+        XCTAssertEqual(dv.blocker?.site, "https://accounts.google.com")
+        XCTAssertEqual(dv.blocker?.account, "qa@example.com")
+        XCTAssertEqual(dv.blocker?.unblocksCount, 2)
+        let opt = try XCTUnwrap(dv.decision.options.first)
+        XCTAssertEqual(opt.after, "Each bug goes to its owner before starting.")
+        XCTAssertEqual(opt.tradeoff, "Unowned bugs wait.")
+        XCTAssertEqual(opt.undo, "easy")
+        XCTAssertEqual(opt.undoHow, "Switch back in settings")
+        XCTAssertEqual(opt.notChecked, "Live load test")
+        XCTAssertEqual(opt.recommendedBecause, "Safest default")
+        XCTAssertEqual(opt.effects, ["No auto-merges"])
+        // Legacy truncated option label must never overwrite the fuller action label.
+        let choice = try XCTUnwrap(DecisionContract.choices(for: card).first)
+        XCTAssertEqual(choice.label, "Identify the agent owner first and require approval per bug")
+        // Strict Tailscale URL policy.
+        XCTAssertTrue(TailscaleURLPolicy.isAllowedPreviewURLString("https://example.com/pr/1"))
+        XCTAssertTrue(TailscaleURLPolicy.isAllowedPreviewURLString("http://100.100.20.30:8793/listen.html"))
+        XCTAssertTrue(TailscaleURLPolicy.isAllowedPreviewURLString("http://box.tailnet-abc.ts.net/preview"))
+        XCTAssertFalse(TailscaleURLPolicy.isAllowedPreviewURLString("http://example.com/insecure"))
+        XCTAssertFalse(TailscaleURLPolicy.isAllowedPreviewURLString("javascript:alert(1)"))
     }
 
 }

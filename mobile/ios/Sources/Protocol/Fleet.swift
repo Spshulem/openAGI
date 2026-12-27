@@ -1253,6 +1253,13 @@ public struct SupervisorDecisionView: Codable, Sendable, Equatable {
         public var value: String
         public var label: String
         public var consequence: String?
+        public var after: String?
+        public var tradeoff: String?
+        public var undo: String?
+        public var undoHow: String?
+        public var notChecked: String?
+        public var recommendedBecause: String?
+        public var effects: [String]
         public var adminBypass: Bool
         public var recommended: Bool
         public var requiresInput: Bool?
@@ -1262,11 +1269,21 @@ public struct SupervisorDecisionView: Codable, Sendable, Equatable {
         public var id: String { value.isEmpty ? label : value }
 
         public init(value: String, label: String, consequence: String? = nil,
+                    after: String? = nil, tradeoff: String? = nil, undo: String? = nil,
+                    undoHow: String? = nil, notChecked: String? = nil, recommendedBecause: String? = nil,
+                    effects: [String] = [],
                     adminBypass: Bool = false, recommended: Bool = false,
                     requiresInput: Bool? = nil, inputPrompt: String? = nil, inputPlaceholder: String? = nil) {
             self.value = value
             self.label = label
             self.consequence = consequence
+            self.after = after
+            self.tradeoff = tradeoff
+            self.undo = undo
+            self.undoHow = undoHow
+            self.notChecked = notChecked
+            self.recommendedBecause = recommendedBecause
+            self.effects = effects
             self.adminBypass = adminBypass
             self.recommended = recommended
             self.requiresInput = requiresInput
@@ -1275,8 +1292,8 @@ public struct SupervisorDecisionView: Codable, Sendable, Equatable {
         }
 
         private enum CodingKeys: String, CodingKey {
-            case value, label, consequence, adminBypass, recommended
-            case requiresInput, inputPrompt, inputPlaceholder
+            case value, label, consequence, after, tradeoff, undo, undoHow, notChecked, recommendedBecause, effects
+            case adminBypass, recommended, requiresInput, inputPrompt, inputPlaceholder
         }
 
         public init(from decoder: Decoder) throws {
@@ -1286,11 +1303,65 @@ public struct SupervisorDecisionView: Codable, Sendable, Equatable {
             label = rawLabel ?? rawValue ?? ""
             value = rawValue ?? rawLabel ?? ""
             consequence = c.lenient(String.self, .consequence)
+            after = c.lenient(String.self, .after)
+            tradeoff = c.lenient(String.self, .tradeoff)
+            undo = c.lenient(String.self, .undo)
+            undoHow = c.lenient(String.self, .undoHow)
+            notChecked = c.lenient(String.self, .notChecked)
+            recommendedBecause = c.lenient(String.self, .recommendedBecause)
+            effects = c.lenientList(String.self, .effects)
             adminBypass = c.lenient(Bool.self, .adminBypass) ?? false
             recommended = c.lenient(Bool.self, .recommended) ?? false
             requiresInput = c.lenient(Bool.self, .requiresInput)
             inputPrompt = c.lenient(String.self, .inputPrompt)
             inputPlaceholder = c.lenient(String.self, .inputPlaceholder)
+        }
+    }
+
+    public struct Blocker: Codable, Sendable, Equatable {
+        public var need: String?
+        public var usedFor: String?
+        public var whyYou: String?
+        public var tried: [String]
+        public var site: String?
+        public var account: String?
+        public var window: String?
+        public var completableFrom: [String]
+        public var resume: String?
+        public var unblocksCount: Int?
+
+        public init(need: String? = nil, usedFor: String? = nil, whyYou: String? = nil,
+                    tried: [String] = [], site: String? = nil, account: String? = nil,
+                    window: String? = nil, completableFrom: [String] = [],
+                    resume: String? = nil, unblocksCount: Int? = nil) {
+            self.need = need
+            self.usedFor = usedFor
+            self.whyYou = whyYou
+            self.tried = tried
+            self.site = site
+            self.account = account
+            self.window = window
+            self.completableFrom = completableFrom
+            self.resume = resume
+            self.unblocksCount = unblocksCount
+        }
+
+        private enum CodingKeys: String, CodingKey {
+            case need, usedFor, whyYou, tried, site, account, window, completableFrom, resume, unblocksCount
+        }
+
+        public init(from decoder: Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            need = c.lenient(String.self, .need)
+            usedFor = c.lenient(String.self, .usedFor)
+            whyYou = c.lenient(String.self, .whyYou)
+            tried = c.lenientList(String.self, .tried)
+            site = c.lenient(String.self, .site)
+            account = c.lenient(String.self, .account)
+            window = c.lenient(String.self, .window)
+            completableFrom = c.lenientList(String.self, .completableFrom)
+            resume = c.lenient(String.self, .resume)
+            unblocksCount = c.lenient(Int.self, .unblocksCount)
         }
     }
 
@@ -1388,6 +1459,11 @@ public struct SupervisorDecisionView: Codable, Sendable, Equatable {
     }
 
     public var version: Int
+    public var kind: String?
+    public var ask: String?
+    public var today: String?
+    public var heldUp: String?
+    public var blocker: Blocker?
     public var goal: Goal
     public var status: Status
     public var decision: Decision
@@ -1396,10 +1472,17 @@ public struct SupervisorDecisionView: Codable, Sendable, Equatable {
     public var evidence: [Evidence]
     public var media: [Media]
 
-    public init(version: Int = 1, goal: Goal = Goal(unknown: true), status: Status = Status(unknown: true),
+    public init(version: Int = 1, kind: String? = nil, ask: String? = nil, today: String? = nil, heldUp: String? = nil,
+                blocker: Blocker? = nil,
+                goal: Goal = Goal(unknown: true), status: Status = Status(unknown: true),
                 decision: Decision = Decision(unknown: true), recommendation: Recommendation = Recommendation(unknown: true),
                 unknowns: [String] = [], evidence: [Evidence] = [], media: [Media] = []) {
         self.version = version
+        self.kind = kind
+        self.ask = ask
+        self.today = today
+        self.heldUp = heldUp
+        self.blocker = blocker
         self.goal = goal
         self.status = status
         self.decision = decision
@@ -1409,11 +1492,16 @@ public struct SupervisorDecisionView: Codable, Sendable, Equatable {
         self.media = media
     }
 
-    private enum CodingKeys: String, CodingKey { case version, goal, status, decision, recommendation, unknowns, evidence, media }
+    private enum CodingKeys: String, CodingKey { case version, kind, ask, today, heldUp, blocker, goal, status, decision, recommendation, unknowns, evidence, media }
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         version = c.lenient(Int.self, .version) ?? 1
+        kind = c.lenient(String.self, .kind)
+        ask = c.lenient(String.self, .ask)
+        today = c.lenient(String.self, .today)
+        heldUp = c.lenient(String.self, .heldUp)
+        blocker = c.lenient(Blocker.self, .blocker)
         // A missing section is an unknown one: labelled, never dropped.
         goal = c.lenient(Goal.self, .goal) ?? Goal(unknown: true)
         status = c.lenient(Status.self, .status) ?? Status(unknown: true)

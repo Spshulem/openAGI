@@ -346,9 +346,13 @@ function cleanOwnerCopy(value, max = 220) {
 }
 
 function firstUsefulSentence(value) {
-  const text = cleanOwnerCopy(value, 360);
+  const raw = String(value ?? "")
+    // Strip trailing numbered option lists ("1. Foo 2. Bar") before splitting sentences.
+    .replace(/\n\s*\d{1,2}[.)]\s+[\s\S]*$/, "")
+    .replace(/\s+1[.)]\s+\S[\s\S]*$/, "");
+  const text = cleanOwnerCopy(raw, 360);
   if (!text) return null;
-  return (text.split(/(?<=[.!?])\s+/).find((part) => part.trim()) ?? text).trim();
+  return (text.split(/(?<=[.!?])\s+/).find((part) => part.trim()) ?? text).replace(/\s+\d{1,2}[.)]\s*$/, "").trim();
 }
 
 function ownerActionHeadline(question, { kind = null } = {}) {
@@ -363,22 +367,31 @@ function ownerActionHeadline(question, { kind = null } = {}) {
 
   // Preserve a specific project/PR-scoped question title (e.g.
   // "BuildBetter workspace: approve desktop release", "BuildBetter #11142: provide Windows QA access")
-  // instead of downgrading it to a generic label like "Approve deployment & QA" or
-  // "Sign in to the requested portals". Still rewrite completed-status or unscoped titles.
+  // instead of downgrading it to a generic label.
   const specificCandidate = (itemQuestion || title || "")
     .replace(/^(?:please|can you|could you|would you)\s+/i, "")
     .replace(/\s*\(\d+\s+open\)\s*$/i, "")
     .replace(/^(?:question\s+\d+|needs? your (?:call|decision))[: -]*/i, "")
+    .replace(/\s+\d{1,2}[.)]\s*$/, "")
     .trim();
   const isProjectOrPrScoped = kind !== "completed" && (/:/.test(specificCandidate) || /#\d+\b/.test(specificCandidate));
   if (specificCandidate && isProjectOrPrScoped && !GENERIC_QUESTION_TITLE_RE.test(specificCandidate)) {
     return clampText(specificCandidate, 200);
   }
 
-  const signIn = /\b(?:browser\s+)?sign[ -]?ins?\b|\blog(?:ged)?[ -]?in\b|\bportals?\b/i.test(source);
-  if (signIn) return /\b(?:publisher|listing|submission)s?\b/i.test(source)
-    ? "Sign in to the publisher portals"
-    : "Sign in to the requested portals";
+  // Only treat as a sign-in headline when the blocker itself asks for a login/passkey/CAPTCHA,
+  // never when a project is merely named "Sign in with ChatGPT" on a usage-limit card.
+  const isUsageLimitCard = question?.kind === "work-blocker" && /\busage\s+limit|out\s+of\s+credits|rate\s+limit\b/i.test(`${body ?? ""} ${question?.askContext ?? ""}`);
+  const signIn = !isUsageLimitCard && /\b(?:browser\s+)?(?:sign[ -]?in|log[ -]?in|passkey|recaptcha|captcha|2fa)\b/i.test(`${body ?? ""} ${itemQuestion ?? ""}`);
+  if (signIn) {
+    if (/\bgoogle\b.*\bpasskey\b|\bpasskey\b.*\bgoogle\b/i.test(source)) {
+      return /\bgmail\b/i.test(source) ? "Complete Google passkey sign-in for Gmail" : "Complete Google passkey sign-in";
+    }
+    if (/\bslack\b/i.test(source)) return "Complete Slack sign-in / CAPTCHA";
+    return /\b(?:publisher|listing|submission)s?\b/i.test(source)
+      ? "Sign in to the publisher portals"
+      : "Sign in to the requested portal";
+  }
   const release = /\b(?:release|deploy|cut)\b/i.test(source) && /\b(?:authori[sz]\w*|approv\w*|sign[ -]?off|owner)\b/i.test(source);
   if (release) {
     const explicitNonProd = question?.meta?.requiresProdDeploy === "false" || question?.meta?.requiresProdDeploy === false;
@@ -397,17 +410,20 @@ function ownerActionHeadline(question, { kind = null } = {}) {
     .replace(/^(?:please|can you|could you|would you)\s+/i, "")
     .replace(/\s*\(\d+\s+open\)\s*$/i, "")
     .replace(/^(?:question\s+\d+|needs? your (?:call|decision))[: -]*/i, "")
+    .replace(/\s+\d{1,2}[.)]\s*$/, "")
     .trim();
   return clampText(stripped || "Review this decision", 200);
 }
 
 function ownerDecisionFact(question, { kind = null, hasVerifiedOwnerBlocker = false } = {}) {
-  const body = cleanOwnerCopy(question?.body, 500);
-  const context = cleanOwnerCopy(question?.askContext, 500);
+  const cleanRaw = (v) => cleanOwnerCopy(String(v ?? "").replace(/\n\s*\d{1,2}[.)]\s+[\s\S]*$/, "").replace(/\s+\d{1,2}[.)]\s*$/, ""), 500);
+  const body = cleanRaw(question?.body);
+  const context = cleanRaw(question?.askContext);
   const candidates = [body, context].filter(Boolean);
   for (const source of candidates) {
-    const sentences = source.split(/(?<=[.!?])\s+/).map((part) => part.trim()).filter(Boolean);
-    const consequence = sentences.find((part) => /\b(?:can't|cannot|won't|stops?|blocked|paused|waiting|until|requires?|needs?|failing|failed|error|hanging|approval|approve|confirm|provide)\b/i.test(part));
+    const sentences = source.split(/(?<=[.!?])\s+/).map((part) => part.replace(/\s+\d{1,2}[.)]\s*$/, "").trim()).filter(Boolean);
+    const consequence = sentences.find((part) => part.length >= 16 && !/^\d{1,2}[.)]\s/.test(part)
+      && /\b(?:can't|cannot|won't|stops?|blocked|paused|waiting|until|requires?|needs?|failing|failed|error|hanging|approval|approve|confirm|provide)\b/i.test(part));
     if (consequence) return clampText(consequence, 260);
   }
   // Never replace substantive body/askContext prose with empty generic boilerplate.
@@ -696,6 +712,17 @@ function isMergeReadyQuestion(question, row, prRef, prMeta = null) {
     : (rowMatchesPr && typeof row?.pr?.isDraft === "boolean" ? row.pr.isDraft : null);
   const firstOpt = Array.isArray(question.options) ? String(question.options[0] ?? "").trim() : "";
   const askText = `${question.title ?? ""} ${question.body ?? ""}`;
+  const evidenceText = `${askText}\n${prMeta?.bodySummary ?? ""}\n${question.originalMessage ?? ""}`;
+  // Never classify a PR as merge-ready when its body/review explicitly says do not merge
+  // or flags real personal data/privacy cleanup before merging.
+  if (/\b(?:do\s+not\s+merge|neither\s+is\s+ready\s+to\s+merge|fix\s+before\s+merge|real\s+(?:lead|customer|contact)\s+(?:profiles?|details?|data))\b/i.test(evidenceText)) {
+    return false;
+  }
+  // Non-merge explicit choices (e.g. "close and open sanitized PR" / "clean worktree") mean
+  // the agent is asking for a cleanup path, not a Merge button.
+  if (question.kind === "agent-ask" && Array.isArray(question.options) && question.options.some((o) => /\b(?:sanitized|clean\s+worktree|close\s+and\s+open)\b/i.test(String(o ?? "")))) {
+    return false;
+  }
   const statusActionMatch = knownIsDraft === false
     ? CONVERT_TO_DRAFT_ACTION.test(askText)
     : DRAFT_STATUS_ACTION.test(askText);
@@ -887,12 +914,21 @@ function cleanBriefProse(text) {
 const LATER_ACTION = Object.freeze({ op: "defer", label: "Later", value: null, destructive: false });
 const DISMISS_ACTION = Object.freeze({ op: "dismiss", label: "Dismiss", value: "dismiss", destructive: false });
 
-function buildActionsForQuestion(question, row, prRef, prMeta = null) {
-  if (question.kind === "work-blocker") return {
-    primaryAction: { op: "answer", label: "Ask Supervisor to fix", value: "Ask Supervisor to fix", destructive: false },
-    secondaryAction: { ...LATER_ACTION },
-    extraActions: []
-  };
+function buildActionsForQuestion(question, row, prRef, prMeta = null, { canReply = true } = {}) {
+  if (question.kind === "work-blocker") {
+    if (!canReply) {
+      return {
+        primaryAction: { op: "dismiss", label: "Dismiss stale blocker", value: "dismiss", destructive: false },
+        secondaryAction: { ...LATER_ACTION },
+        extraActions: []
+      };
+    }
+    return {
+      primaryAction: { op: "answer", label: "Ask Supervisor to fix", value: "Ask Supervisor to fix", destructive: false },
+      secondaryAction: { ...LATER_ACTION },
+      extraActions: []
+    };
+  }
   const options = Array.isArray(question.options) ? question.options.filter(Boolean) : [];
   const ciState = prMeta?.ciState ?? row?.pr?.ci?.state ?? null;
   const mergeState = prMeta?.mergeState ?? row?.pr?.mergeState ?? null;
@@ -1651,9 +1687,13 @@ export function extractSignInMeta(question, row) {
     .filter((v) => typeof v === "string" && v.trim())
     .join("\n");
   if (!blob || (!SIGN_IN_ASK_RE.test(blob) && !/\b(?:youtube\s+studio|studio\s+access|app\s+store\s+connect)\b/i.test(blob))) return null;
-  const urlMatch = /https:\/\/[^\s)>\]"'`]+/i.exec(blob);
+  // Never treat a GitHub PR/issue/commit/actions link as a sign-in portal URL.
+  const allUrls = [...blob.matchAll(/https:\/\/[^\s)>\]"'`]+/gi)]
+    .map((m) => m[0].replace(/[.,;!?]+$/, ""))
+    .filter((u) => !/github\.com\/[^/]+\/[^/]+\/(?:pull|issues|commit|actions)\//i.test(u));
   const ssoCodeMatch = /\b([A-Z]{4}-[A-Z]{4})\b/.exec(blob);
   const emailMatch = /\b([a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,})\b/i.exec(blob);
+  const isGoogle = /\b(?:google|gmail)\b[^.\n]{0,60}\b(?:sign[- ]?in|log[- ]?in|passkey|reconnect|oauth)\b|\bpasskey\b[^.\n]{0,40}\b(?:google|gmail)\b/i.test(blob);
   const isPlayConsole = /\bplay\s+console|google\s+play|closed[- ]test\s+(?:submission|upload)\b/i.test(blob);
   const isAwsSso = /\baws\s+sso|buildbetterprodoperator|awsapps\.com\b/i.test(blob);
   const isYouTubeStudio = /\byoutube\s+studio|studio\.youtube\.com|studio\s+access|@buildbetterai\b/i.test(blob);
@@ -1665,22 +1705,39 @@ export function extractSignInMeta(question, row) {
   const isZoomMarketplace = /\bzoom\b[^.\n]{0,60}\b(?:marketplace|declaration|review|app)\b|\bmarketplace\.zoom\.us\b/i.test(blob);
   const defaultUrl = isPlayConsole
     ? "https://play.google.com/console"
-    : (isYouTubeStudio ? "https://studio.youtube.com"
-      : (isAppStoreConnect ? "https://appstoreconnect.apple.com"
-        : (isSlackApps ? "https://api.slack.com/apps"
-          : (isOpenAI ? "https://platform.openai.com"
-            : (isAnthropic ? "https://console.anthropic.com"
-              : (isGoodreads ? "https://www.goodreads.com/ap/signin"
-                : (isZoomMarketplace ? "https://marketplace.zoom.us" : null)))))));
-  const url = urlMatch ? urlMatch[0].replace(/[.,;!?]+$/, "") : defaultUrl;
+    : (isGoogle ? "https://accounts.google.com"
+      : (isYouTubeStudio ? "https://studio.youtube.com"
+        : (isAppStoreConnect ? "https://appstoreconnect.apple.com"
+          : (isSlackApps ? "https://api.slack.com/apps"
+            : (isOpenAI ? "https://platform.openai.com"
+              : (isAnthropic ? "https://console.anthropic.com"
+                : (isGoodreads ? "https://www.goodreads.com/ap/signin"
+                  : (isZoomMarketplace ? "https://marketplace.zoom.us" : null))))))));
+  const url = allUrls[0] ?? defaultUrl;
   const ssoCode = ssoCodeMatch ? ssoCodeMatch[1] : null;
   const email = emailMatch ? emailMatch[1] : null;
-  const host = /\bbuildbot\s*3\b/i.test(blob) ? "buildbot3" : (/\bchrome\b/i.test(blob) ? "Chrome on your Mac" : (/\bsafari\b/i.test(blob) ? "Safari on your Mac" : null));
-  if (!url && !ssoCode && !email && !host && !isPlayConsole && !isAwsSso && !isYouTubeStudio && !isAppStoreConnect && !isSlackApps && !isOpenAI && !isAnthropic && !isGoodreads && !isZoomMarketplace) return null;
+  const host = (typeof row?.host === "string" && row.host.trim() ? row.host.trim() : null)
+    ?? (/\bpaseo\s+(?:browser|tab)\b/i.test(blob) ? "Paseo browser"
+      : (/\bchrome\b/i.test(blob) ? "Chrome on your Mac"
+        : (/\bsafari\b/i.test(blob) ? "Safari on your Mac" : null)));
+  if (!url && !ssoCode && !email && !host && !isGoogle && !isPlayConsole && !isAwsSso && !isYouTubeStudio && !isAppStoreConnect && !isSlackApps && !isOpenAI && !isAnthropic && !isGoodreads && !isZoomMarketplace) return null;
   const requiresBrowserTakeover = /\b(?:sign[- ]?in|log[- ]?in|captcha|recaptcha|cloudflare|passkey|human\s+verification|2fa|re-?auth|paseo\s+browser|browser\s+tabs?|signed-in\s+session|verify[^.\n]{0,40}dashboard)\b/i.test(blob);
+  const site = isPlayConsole ? "play-console"
+    : (isGoogle ? (/\bgmail\b/i.test(blob) ? "google-gmail" : "google")
+      : (isAwsSso ? "aws-sso"
+        : (isYouTubeStudio ? "youtube-studio"
+          : (isAppStoreConnect ? "app-store-connect"
+            : (isSlackApps ? "slack-apps"
+              : (isOpenAI ? "openai"
+                : (isAnthropic ? "anthropic"
+                  : (isGoodreads ? "goodreads"
+                    : (isZoomMarketplace ? "zoom-marketplace"
+                      : (url ? (() => { try { return new URL(url).hostname.toLowerCase(); } catch { return null; } })() : null))))))))));
   const label = isPlayConsole
     ? "Open Google Play Console"
-    : (isAwsSso
+    : (isGoogle
+      ? (/\bpasskey\b/i.test(blob) ? "Complete Google sign-in" : "Open Google sign-in")
+      : (isAwsSso
         ? `Open AWS SSO${ssoCode ? ` (${ssoCode})` : ""}`
         : (isYouTubeStudio ? "Open YouTube Studio"
           : (isAppStoreConnect ? "Open App Store Connect"
@@ -1688,8 +1745,9 @@ export function extractSignInMeta(question, row) {
               : (isOpenAI ? "Open OpenAI Console"
                 : (isAnthropic ? "Open Anthropic Console"
                   : (isGoodreads ? "Open Goodreads Sign-in"
-                    : (isZoomMarketplace ? "Open Zoom Marketplace" : "Open sign-in page"))))))));
-  return { url, ssoCode, email, host, isPlayConsole, isAwsSso, isYouTubeStudio, isAppStoreConnect, requiresBrowserTakeover, label };
+                    : (isZoomMarketplace ? "Open Zoom Marketplace" : "Open sign-in page")))))))));
+  const dedupeKey = site ? `${site}:${String(email ?? "").toLowerCase()}` : null;
+  return { url, ssoCode, email, host, site, dedupeKey, isPlayConsole, isAwsSso, isYouTubeStudio, isAppStoreConnect, requiresBrowserTakeover, label };
 }
 
 function buildSignInActionHint(question, row) {
@@ -2024,7 +2082,13 @@ export function buildSupervisorCard(
   } : null;
 
   const { kind, kindLabel, rank } = classifyCardKind(question, row, prRef, prMeta);
-  const { primaryAction, secondaryAction, extraActions } = buildActionsForQuestion(question, row, prRef, prMeta);
+  const answerIn = question.answerIn ?? "here";
+  const canReply = Boolean(primaryKey)
+    && question.canReply !== false
+    && !["suggestion", "self-fix", "preference"].includes(String(question.kind ?? ""))
+    && !((question.threadKeys ?? []).length > 1)
+    && answerIn === "here";
+  const { primaryAction, secondaryAction, extraActions } = buildActionsForQuestion(question, row, prRef, prMeta, { canReply });
   const ownerDecision = buildOwnerDecision(question, { kind, primaryAction });
   const distinctTitle = cleanSessionTitle(row?.title)
     || cleanSessionTitle(thread?.title)
@@ -2123,18 +2187,12 @@ export function buildSupervisorCard(
   } : null;
 
   const openChat = resolveOpenChat(question, row, primaryKey, sessionTitle);
-  const answerIn = question.answerIn ?? "here";
-  const canReply = Boolean(primaryKey)
-    && question.canReply !== false
-    && !["suggestion", "self-fix", "preference"].includes(String(question.kind ?? ""))
-    && !((question.threadKeys ?? []).length > 1)
-    && answerIn === "here";
   const activeGoal = !conflict && typeof activeGoalResolver === "function"
     ? activeGoalResolver(primaryKey, prRef)
     : null;
   const isOutcome = ["completed", "owner-step"].includes(question.kind);
   const outcome = isOutcome ? sessionOutcome(question, { thread, row, pr: livePr ?? rowPr ?? snapPr,
-    goal: activeGoal, verified: questionHasVerifiedOwnerBlocker({ ...question, askContext: null, card: null,
+    goal: activeGoal, now, verified: questionHasVerifiedOwnerBlocker({ ...question, askContext: null, card: null,
       body: thread?.lastAgentText || row?.lastAgentText || question.body }, { kind: question.kind }) }) : null;
   if (isOutcome && !outcome) return null;
   let recommendation = buildRecommendation(question, row, prRef, prefs, prMeta, thread);
@@ -2212,7 +2270,8 @@ export function buildSupervisorCard(
     suggestedReplies = buildSuggestedReplies(question, { kind, canReply, recommendation });
   }
   const heldForContext = shouldHoldForContext(question, decisionContext, Number(now) || Date.now());
-  // The Needs You contract (goal, status, decision, recommendation), with
+  const signInMeta = extractSignInMeta(question, row);
+  // The Needs You contract (goal, status, decision, recommendation, plus v2 ask/today/options/blocker), with
   // actions and replies made consistent with it for every client.
   const decisionView = buildDecisionView({
     ctx: decisionContext,
@@ -2229,7 +2288,12 @@ export function buildSupervisorCard(
     ].filter((t) => typeof t === "string" && !isDecisionRecap(t)).map((t) => redactSecrets(t)))],
     statusTexts: groupedQuestion ? [] : transcript.statusTexts
       .filter((text) => typeof text === "string" && !isDecisionRecap(text)).map(redactSecrets),
-    itemName: decisionContext.itemName ?? sessionTitle
+    itemName: decisionContext.itemName ?? sessionTitle,
+    reviewBrief: activeReviewBrief(question),
+    signIn: signInMeta,
+    questionBody: redactSecrets(String(question.body ?? "")),
+    questionKind: kind,
+    cardActions: [primaryAction, secondaryAction, ...extraActions].filter(Boolean)
   });
   redactStringsInPlace(decisionView);
   let aligned = alignActionsWithDecisionView(decisionView, { primaryAction, secondaryAction, extraActions }, {
@@ -2445,27 +2509,21 @@ export function buildSupervisorCard(
     extraActions: aligned.extraActions,
     timeline: buildTimeline(question, row, actions, prMeta),
     resources: buildResources(question, row, prRef, { openChat, sessionTitle, prUrlOverride: prUrl }),
-    signIn: (() => {
-      const meta = extractSignInMeta(question, row);
-      if (!meta) return null;
-      return {
-        url: meta.url ?? null,
-        ssoCode: meta.ssoCode ?? null,
-        email: meta.email ?? null,
-        host: meta.host ?? null,
-        label: meta.label ?? "Open sign-in page",
-        requiresBrowserTakeover: Boolean(meta.requiresBrowserTakeover)
-      };
-    })(),
-    browserTakeover: (() => {
-      const meta = extractSignInMeta(question, row);
-      if (!meta || !meta.requiresBrowserTakeover) return null;
-      return {
-        url: meta.url ?? null,
-        label: meta.label ?? "Take Over Browser",
-        requiresBrowserTakeover: true
-      };
-    })(),
+    signIn: signInMeta ? {
+      url: signInMeta.url ?? null,
+      ssoCode: signInMeta.ssoCode ?? null,
+      email: signInMeta.email ?? null,
+      host: signInMeta.host ?? null,
+      site: signInMeta.site ?? null,
+      dedupeKey: signInMeta.dedupeKey ?? null,
+      label: signInMeta.label ?? "Open sign-in page",
+      requiresBrowserTakeover: Boolean(signInMeta.requiresBrowserTakeover)
+    } : null,
+    browserTakeover: (signInMeta && signInMeta.requiresBrowserTakeover) ? {
+      url: signInMeta.url ?? null,
+      label: signInMeta.label ?? "Take Over Browser",
+      requiresBrowserTakeover: true
+    } : null,
     openChat,
     project,
     actorLabel,
@@ -3290,12 +3348,36 @@ export function buildSupervisorDeck(
   const actionableCardByPr = new Map(); // canonicalPr -> richer actionable card
   const seenSnagGroups = new Map(); // groupKey -> { card, threadKeys: Set, titles: Set, questionIds: Set }
   let bwrapGroup = null; // Single grouped infra card for all sandbox/bwrap namespace failures
+  const seenSignInGroups = new Map(); // signIn.dedupeKey -> { card, threadKeys: Set, titles: Set, questionIds: Set }
   const dedupedAllQuestionCards = [];
   for (const card of allQuestionCards) {
     const srcQ = questionById.get(card?.questionId ?? card?.id) ?? null;
     if (srcQ?.kind === "native-command-handoff") {
       dedupedAllQuestionCards.push(card);
       continue;
+    }
+    const signInKey = card?.needsYou !== false && card?.decisionView?.kind === "sign_in" && card?.signIn?.dedupeKey
+      ? String(card.signIn.dedupeKey).trim().toLowerCase()
+      : null;
+    if (signInKey) {
+      const cardThreadKeys = Array.isArray(card.threadKeys) && card.threadKeys.length
+        ? card.threadKeys
+        : (card.threadKey ? [card.threadKey] : []);
+      const cardRow = card.threadKey ? rowsByKey.get(card.threadKey) : null;
+      const cardTitleLabel = card.sessionTitle || cleanSessionTitle(cardRow?.title) || cleanWorkspaceName(cardRow?.workspace) || null;
+      const existingSignIn = seenSignInGroups.get(signInKey);
+      if (existingSignIn) {
+        for (const tk of cardThreadKeys) if (tk) existingSignIn.threadKeys.add(tk);
+        if (cardTitleLabel) existingSignIn.titles.add(cardTitleLabel);
+        if (card.questionId) existingSignIn.questionIds.add(card.questionId);
+        continue;
+      }
+      seenSignInGroups.set(signInKey, {
+        card,
+        threadKeys: new Set(cardThreadKeys.filter(Boolean)),
+        titles: new Set(cardTitleLabel ? [cardTitleLabel] : []),
+        questionIds: new Set(card.questionId ? [card.questionId] : [])
+      });
     }
     if (isSandboxBwrapFailure(srcQ, card)) {
       const cardThreadKeys = Array.isArray(card.threadKeys) && card.threadKeys.length
@@ -3432,6 +3514,22 @@ export function buildSupervisorDeck(
       }
     }
     dedupedAllQuestionCards.push(card);
+  }
+  // Annotate any coalesced sign-in cards sharing the same (site, account).
+  for (const entry of seenSignInGroups.values()) {
+    if (entry.questionIds.size <= 1) continue;
+    const mergedKeys = [...entry.threadKeys];
+    const count = Math.max(mergedKeys.length, entry.questionIds.size);
+    const titles = [...entry.titles].slice(0, 4);
+    entry.card.threadKeys = mergedKeys;
+    entry.card.groupedCount = count;
+    entry.card.groupedThreads = titles.map((title, idx) => ({ threadKey: mergedKeys[idx] ?? title, title }));
+    entry.card.affectedThreadCount = count;
+    entry.card.affectedThreads = titles;
+    entry.card.collapsedQuestionIds = [...entry.questionIds];
+    if (entry.card.decisionView) {
+      entry.card.decisionView.blocker = { ...(entry.card.decisionView.blocker ?? {}), unblocksCount: count };
+    }
   }
   // Annotate any collapsed stuck/deliver cards with the merged thread count & titles.
   const annotatedGroups = new Set();

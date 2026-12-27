@@ -1083,7 +1083,7 @@ const CHOICE_LEAD = /^(?:option\s+\w+\b|[a-c][.):]\s|or\b|(?:merge|ship|keep|dro
 function alternatives(options) {
   const labels = [...new Set(options.map((option) => String(option).trim()).filter(Boolean))];
   if (labels.length < 2 || labels.length > 3) return [];
-  return labels.every((label) => label.length <= 40 && CHOICE_LEAD.test(label)) ? labels : [];
+  return labels.every((label) => label.length <= 160 && CHOICE_LEAD.test(label)) ? labels : [];
 }
 
 // "Both need your call." over a list elsewhere in the report.
@@ -1131,7 +1131,7 @@ function blockedAsk(blocked, full = "") {
   const owner = blocked.owner;
   const pointed = pointedSection(owner, full, blocked.start);
   const own = owner.length === 1 ? alternatives(owner[0].options) : [];
-  const labels = (own.length ? own : alternatives(pointed?.bullets ?? [])).map((option) => clampText(option, 40));
+  const labels = (own.length ? own : alternatives(pointed?.bullets ?? [])).map((option) => clampText(option, 180));
   const text = owner.map((item) => item.text.replace(/[.;,\s]+$/, "")).join(" / ");
   const context = pointed ? pointed.bullets.slice(0, 3).map((bullet) => clampText(bullet, 90)).join(" | ") : "";
   // The choices are part of the ask: the same generic blocker over other

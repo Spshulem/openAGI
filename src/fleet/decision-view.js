@@ -428,17 +428,111 @@ function extractConcreteRecommendationItems(agentTexts = [], recText = "") {
   return items;
 }
 
-export function buildDecisionView({ ctx = null, options = [], recommendation = null, prContext = null, prRef = null, agentTexts = [], statusTexts = agentTexts, itemName = null, knownPrRefs = [] } = {}) {
+export function stripPromptBoilerplate(text) {
+  let out = asText(text);
+  if (!out) return "";
+  // Strip raw `/goal ... A session-scoped Stop hook is now active...` directive boilerplate.
+  out = out.replace(/^\s*\/goal\s+([\s\S]*?)\s*A\s+session-scoped\s+Stop\s+hook\s+is\s+now\s+active[^.]*\.\s*(?:Briefly\s+acknowledge[^.]*\.?\s*)?/i, "$1 ");
+  out = out.replace(/A\s+session-scoped\s+Stop\s+hook\s+is\s+now\s+active[\s\S]*?(?:do\s+not\s+pause\s+to\s+ask\s+the\s+user[^.]*\.?|$)/gi, " ");
+  // Strip internal brief/charter preambles.
+  out = out.replace(/^\s*Read\s+(?:the\s+saved\s+file\s+\([^)]+\)|[\w./-]+\.md)\s+in\s+full\s+and\s+follow\s+EVERY\s+hard\s+safety\s+rule[^.]*\.?\s*/i, "");
+  out = out.replace(/^\s*\[Project\s+Charter:[^\]]*\]\s*(?:Goal:\s*)?/i, "");
+  // Clean empty markdown links `[All 35 drafts]( )` -> `All 35 drafts`.
+  out = out.replace(/(?<!!)\[([^\]\n]{1,120})\]\(\s*\)/g, "$1");
+  return out.replace(/\s+/g, " ").trim();
+}
+
+export function stripLeadingOptionNumber(label) {
+  return asText(label).replace(/^\s*\d{1,2}[.)]\s+/, "").trim();
+}
+
+function classifyOptionEffects(label, actionOp = "answer", adminBypass = false) {
+  const l = asText(label).toLowerCase();
+  const op = asText(actionOp).toLowerCase();
+  const effects = new Set();
+  if (op === "merge" || op === "merge_and_deploy" || /\b(?:merge|land)\b/.test(l) && !/\b(?:keep|don'?t|do\s+not|leave|manual|without|hold|wait|defer|no[—– -])\b/.test(l)) {
+    effects.add("merge");
+  }
+  if (op === "merge_and_deploy" || /\b(?:deploy|release|roll\s*out|ship\s+to\s+prod)\b/.test(l) && !/\b(?:hold|wait|don'?t|do\s+not|no[—– -]|skip)\b/.test(l)) {
+    effects.add("deploy");
+  }
+  if (/\b(?:publish|upload\s+(?:the\s+)?(?:short|video|post)|schedule\s+(?:it|the\s+post)|post\s+(?:to|on)|submit\s+to\s+marketplace)\b/.test(l) && !/\b(?:don'?t|do\s+not|skip|hold|wait)\b/.test(l)) {
+    effects.add("publish");
+  }
+  if (/\b(?:boost|spend|\$\d|promote\s+(?:for|with))\b/.test(l) && !/\b(?:skip|don'?t|do\s+not|no[—– -])\b/.test(l)) {
+    effects.add("spend");
+  }
+  if (/\b(?:send|email|notify|outreach)\b/.test(l) && !/\b(?:don'?t|do\s+not|skip|hold|draft\s+only|internal)\b/.test(l)) {
+    effects.add("send");
+  }
+  if (/\b(?:delete|remove|drop|wipe|purge|destroy|archive)\b/.test(l) && !/\b(?:don'?t|do\s+not|keep|leave|only\s+if)\b/.test(l)) {
+    effects.add("delete");
+  }
+  if (adminBypass || BYPASS_RE.test(l)) {
+    effects.add("bypass_checks");
+  }
+  return [...effects];
+}
+
+function computeOptionUndo(effects, llmUndo = null) {
+  let base = "easy";
+  if (effects.some((e) => e === "send" || e === "spend" || e === "delete" || e === "bypass_checks")) {
+    base = "impossible";
+  } else if (effects.some((e) => e === "merge" || e === "deploy" || e === "publish")) {
+    base = "hard";
+  }
+  const rank = { easy: 0, hard: 1, impossible: 2 };
+  const candidate = ["easy", "hard", "impossible"].includes(String(llmUndo ?? "").toLowerCase())
+    ? String(llmUndo).toLowerCase()
+    : null;
+  // LLM may raise risk, never lower it.
+  if (candidate && rank[candidate] > rank[base]) return candidate;
+  return base;
+}
+
+function isCrossPrSentence(sentence, activePrNum, allowedPrNums) {
+  if (!activePrNum) return false;
+  const refs = [...asText(sentence).matchAll(/(?:\bPR\s*|#)(\d{3,7})\b/gi)].map((m) => m[1]);
+  if (!refs.length) return false;
+  if (refs.includes(activePrNum)) return false;
+  return refs.some((n) => !allowedPrNums.has(n));
+}
+
+function cleanQuestionHeadline(text, fallback = null) {
+  const cleaned = cleanDecisionProse(stripPromptBoilerplate(text), { max: 180, dropRouting: false });
+  const base = cleaned || (fallback ? cleanDecisionProse(stripPromptBoilerplate(fallback), { max: 180, dropRouting: false }) : null);
+  if (!base) return null;
+  return base.replace(/\s+\d+[.)]\s*$/, "").trim();
+}
+
+export function buildDecisionView({
+  ctx = null,
+  options = [],
+  recommendation = null,
+  prContext = null,
+  prRef = null,
+  agentTexts = [],
+  statusTexts = agentTexts,
+  itemName = null,
+  knownPrRefs = [],
+  reviewBrief = null,
+  signIn = null,
+  questionBody = null,
+  questionKind = null,
+  cardActions = [],
+  unblocksCount = 0
+} = {}) {
   const unknowns = [];
 
-  // 1. Goal.
+  // 1. Goal (with prompt/charter boilerplate stripped).
   const prTitleClean = cleanDecisionProse(prContext?.title, { max: 140 });
   const prNumLabel = (() => {
     const m = QUALIFIED_PR_RE.exec(String(prContext?.ref ?? prRef ?? ""));
     return m ? `PR #${m[2]}` : null;
   })();
-  const rawGoalText = cleanDecisionProse(stripHandoffPreamble(ctx?.goal), { max: 900 })
-    || cleanDecisionProse(stripHandoffPreamble(ctx?.assignment), { max: 900 })
+  const activePrNum = prNumLabel ? prNumLabel.replace(/^PR #/, "") : null;
+  const rawGoalText = cleanDecisionProse(stripPromptBoilerplate(stripHandoffPreamble(ctx?.goal)), { max: 900 })
+    || cleanDecisionProse(stripPromptBoilerplate(stripHandoffPreamble(ctx?.assignment)), { max: 900 })
     || (prTitleClean ? `${prNumLabel ? `${prNumLabel}: ` : ""}${prTitleClean}` : null);
   const goalMentionsPr = Boolean(prNumLabel && new RegExp(`#${prNumLabel.replace(/^PR #/, "")}\\b`).test(rawGoalText ?? ""));
   const prSuffix = prTitleClean
@@ -447,16 +541,22 @@ export function buildDecisionView({ ctx = null, options = [], recommendation = n
   const goalText = rawGoalText && prSuffix && !rawGoalText.toLowerCase().includes(prTitleClean.toLowerCase().slice(0, 24))
     ? clamp(`${rawGoalText.replace(/[.!?]+$/, "")} (${prSuffix}).`, 900)
     : rawGoalText;
-  const name = cleanDecisionProse(ctx?.itemName || itemName, { max: 140 });
+  const name = cleanDecisionProse(stripPromptBoilerplate(ctx?.itemName || itemName), { max: 140 });
   const goal = { title: name || null, text: goalText || null, unknown: !goalText };
   if (!goalText) unknowns.push("Goal: not stated in the source");
 
   // 2. Status: done, blocked, unverified, per-PR facts.
+  const prs = prFacts({ texts: statusTexts, prContext, prRef, knownPrRefs });
+  const allowedPrNums = new Set([
+    ...(activePrNum ? [activePrNum] : []),
+    ...prs.map((p) => /#(\d{1,7})\b/.exec(String(p.ref ?? ""))?.[1]).filter(Boolean)
+  ]);
   const statusSentences = [ctx?.verified, ctx?.changed, ctx?.status]
-    .flatMap((t) => splitSentences(cleanDecisionProse(t, { max: 1200 })))
+    .flatMap((t) => splitSentences(cleanDecisionProse(stripPromptBoilerplate(t), { max: 1200 })))
     .filter(s => !/^Supervisor review:/i.test(s))
     .map((s) => s.replace(/^(?:Supervisor review|Verified|Changed|Agent's latest update)\s*:\s*/i, "").replace(/^At \d{4}-\d{2}-\d{2}T[\d:]+Z,\s*/, ""))
     .filter((s) => !INTERNAL_SUPERVISOR_STATUS_RE.test(s) && !TRUNCATED_FRAGMENT_RE.test(s))
+    .filter((s) => !isCrossPrSentence(s, activePrNum, allowedPrNums))
     .map(sentenceCase)
     .filter((s) => s.length > 3);
   const seen = new Set();
@@ -469,18 +569,17 @@ export function buildDecisionView({ ctx = null, options = [], recommendation = n
   // What is still unverified is often only in the agent's latest message.
   // Newest first (the live message, then the ask, then the saved summary).
   const agentSentences = [...statusTexts].reverse()
-    .flatMap((t) => splitSentences(cleanDecisionProse(t, { max: 4000 })))
-    .filter((s) => !/\?\s*$/.test(s));
-  
+    .flatMap((t) => splitSentences(cleanDecisionProse(stripPromptBoilerplate(t), { max: 4000 })))
+    .filter((s) => !/\?\s*$/.test(s) && !isCrossPrSentence(s, activePrNum, allowedPrNums));
 
-  const prs = prFacts({ texts: statusTexts, prContext, prRef, knownPrRefs });
   // A PR's table row is shown once, as that PR's facts.
   const isPrRow = (s) => prs.some((p) => [p.ref, `#${p.ref.split("#")[1]}`].some((r) => s.startsWith(`${r} `) || s.startsWith(`${r}:`)) && /:\s/.test(s));
   const isDanglingOrOptionNote = (s) => /:\s*$/.test(s.trim()) || /^decision\s+\d+\s*,/i.test(s.trim());
+  const isPureGreenPrBanner = (s) => /^(?:Draft\s+)?PR\s*#\d+:?\s+.+·\s*CI\s+green\.?$/i.test(s.trim());
   const blockedList = uniq([
-    ...(ctx?.blocked ? splitSentences(cleanDecisionProse(ctx.blocked, { max: 400 })) : []),
+    ...(ctx?.blocked ? splitSentences(cleanDecisionProse(stripPromptBoilerplate(ctx.blocked), { max: 400 })) : []),
     ...statusSentences.filter((s) => (BLOCKED_RE.test(s) || isFailure(s)) && !UNVERIFIED_RE.test(s) && !isPrRow(s))
-  ].filter((s) => s && !isDanglingOrOptionNote(s))).slice(0, 3);
+  ].filter((s) => s && !isDanglingOrOptionNote(s) && !isPureGreenPrBanner(s))).slice(0, 3);
   const unverified = uniq([...statusSentences, ...agentSentences].filter((s) => UNVERIFIED_RE.test(s) && !isPrRow(s))).slice(0, 3);
   const mereVerdict = /^(?:(?:the )?(?:PR|pull request|change|work)\s*(?:#\d+)?\s*(?:is )?)?(?:ready (?:for (?:review|merge)|to merge)|(?:all |the )*(?:requested )?(?:tasks?|work|steps?) (?:are |is |have been )?(?:complete[d]?|done))(?:[.!]| (?:because|as|since) .*(?:complete[d]?|done)[.!]?)?$/i;
   const doneRaw = uniq(statusSentences.filter((s) => !/\?$/.test(s) && !mereVerdict.test(s)
@@ -501,9 +600,7 @@ export function buildDecisionView({ ctx = null, options = [], recommendation = n
     }
   }
   // 3. Decision: exact choice, each option with its consequence.
-  // The decision is shown as the source states it: a permission prompt's
-  // command and paths are the decision, not routing.
-  const question = cleanDecisionProse(ctx?.decision, { max: 1400, dropRouting: false });
+  const question = cleanDecisionProse(stripPromptBoilerplate(ctx?.decision), { max: 1400, dropRouting: false });
 
   // When explicit status fields are empty, salvage up to 2 concrete factual
   // sentences from the owning agent's prose (excluding the question itself)
@@ -512,7 +609,7 @@ export function buildDecisionView({ ctx = null, options = [], recommendation = n
     const qPrefix = (question ?? "").toLowerCase().slice(0, 36);
     const salvaged = uniq([...agentSentences]
       .filter((s) => s.length >= 16 && s.length <= 320)
-      .filter((s) => !INTERNAL_SUPERVISOR_STATUS_RE.test(s) && !TRUNCATED_FRAGMENT_RE.test(s) && !isDanglingOrOptionNote(s) && !isPrRow(s))
+      .filter((s) => !INTERNAL_SUPERVISOR_STATUS_RE.test(s) && !TRUNCATED_FRAGMENT_RE.test(s) && !isDanglingOrOptionNote(s) && !isPrRow(s) && !isPureGreenPrBanner(s))
       .filter((s) => !UNVERIFIED_RE.test(s) && !mereVerdict.test(s))
       .filter((s) => !qPrefix || !s.toLowerCase().startsWith(qPrefix)))
       .slice(0, 2);
@@ -537,27 +634,73 @@ export function buildDecisionView({ ctx = null, options = [], recommendation = n
   const ctxOptions = Array.isArray(ctx?.options) ? ctx.options : [];
   const rawOptions = (options.length ? options : ctxOptions.map((o) => o.label))
     .filter((o) => typeof o === "string" && !["dismiss", "open thread", "later"].includes(o.toLowerCase()));
+  const reviewConsequences = Array.isArray(reviewBrief?.optionConsequences) ? reviewBrief.optionConsequences : [];
+  const findReviewOpt = (value, label) => {
+    const vNorm = stripLeadingOptionNumber(value).replace(/…$/, "").trim().toLowerCase();
+    const lNorm = stripLeadingOptionNumber(label).replace(/…$/, "").trim().toLowerCase();
+    return reviewConsequences.find((oc) => {
+      const oNorm = stripLeadingOptionNumber(oc?.option ?? "").replace(/…$/, "").trim().toLowerCase();
+      if (!oNorm) return false;
+      return oNorm === vNorm || oNorm === lNorm
+        || (vNorm.length >= 10 && oNorm.startsWith(vNorm))
+        || (oNorm.length >= 10 && vNorm.startsWith(oNorm));
+    }) ?? null;
+  };
   // Supervisor boilerplate ("'Merge now' if the caveats above look right",
   // "reply below with your call") is not a recommendation.
   const rawRec = asText(recommendation);
   const recText = GENERIC_REC_RE.test(rawRec) ? null : cleanDecisionProse(rawRec.replace(SECTION_PREFIX_RE, "").replace(/^Recommend:\s*/i, ""), { max: 400, dropRouting: false });
-  const viewOptions = rawOptions.map((value) => {
+  const actionsList = Array.isArray(cardActions) ? cardActions.filter(Boolean) : [];
+  const viewOptions = rawOptions.map((value, idx) => {
     const fromCtx = ctxOptions.find((o) => asText(o.label).toLowerCase() === value.toLowerCase());
-    const adminBypass = isAdminBypassOption(value, decisionText);
+    const fromAction = actionsList.find((a) => String(a?.value ?? "").trim() === String(value).trim())
+      ?? (idx < actionsList.length && actionsList[idx]?.op === "answer" ? actionsList[idx] : null);
+    const baseRawLabel = fromCtx?.label || value;
+    const actionLabel = asText(fromAction?.label).trim();
+    // Never let a truncated legacy `…` option overwrite a full action label.
+    const preferredRawLabel = actionLabel && (baseRawLabel.endsWith("…") || actionLabel.length > baseRawLabel.length) && !actionLabel.endsWith("…")
+      ? actionLabel
+      : baseRawLabel;
+    const fromReview = findReviewOpt(value, preferredRawLabel);
+    const rawDisplayLabel = fromReview?.title && !fromReview.title.endsWith("…") ? fromReview.title : preferredRawLabel;
+    const label = sentenceCase(stripLeadingOptionNumber(rawDisplayLabel) || rawDisplayLabel);
+    const adminBypass = isAdminBypassOption(value, decisionText) || isAdminBypassOption(label, decisionText);
     const prTarget = prNumLabel ? `${prContext?.isDraft ? "draft " : ""}${prNumLabel}` : "this work";
-    const fallbackConsequence = /^(?:wait|hold(?: off)?)$/i.test(value.trim())
+    const fallbackConsequence = /^(?:wait|hold(?: off)?)$/i.test(label.trim())
       ? `Keeps ${prTarget} paused with no changes or merge until you decide or checks are green.`
-      : (/^(?:go ahead|proceed|continue)$/i.test(value.trim())
+      : (/^(?:go ahead|proceed|continue)$/i.test(label.trim())
         ? `Instructs the agent to move forward on ${prTarget} now.`
-        : null);
-    const consequence = cleanDecisionProse(fromCtx?.consequence, { max: 240, dropRouting: false })
+        : (/^keep draft$/i.test(label.trim())
+          ? `Leaves ${prTarget} as a draft and out of main until you request review or merge.`
+          : (/^mark ready and merge$/i.test(label.trim())
+            ? `Marks ${prTarget} ready for review and merges it into main.`
+            : (/^leave gmail disconnected$/i.test(label.trim())
+              ? "Leaves the mailbox disconnected and pauses mailbox QA until you reconnect."
+              : null))));
+    const consequence = cleanDecisionProse(fromReview?.consequence || fromCtx?.consequence, { max: 320, dropRouting: false })
       || (adminBypass ? ADMIN_BYPASS_NOTE : fallbackConsequence);
-    const label = sentenceCase(fromCtx?.label || value);
+    const after = cleanDecisionProse(fromReview?.after || fromReview?.consequence || fromCtx?.consequence, { max: 320, dropRouting: false })
+      || fallbackConsequence;
+    const effects = classifyOptionEffects(label, fromAction?.op ?? "answer", adminBypass);
+    const undo = computeOptionUndo(effects, fromReview?.undo);
+    const undoHow = cleanDecisionProse(fromReview?.undoHow, { max: 140, dropRouting: false })
+      || (undo === "easy" ? "Reply to redirect the agent" : (undo === "hard" && effects.includes("merge") ? "Revert the merge commit" : null));
+    const tradeoff = cleanDecisionProse(fromReview?.tradeoff, { max: 200, dropRouting: false })
+      || (adminBypass ? "Skips required review checks." : null);
+    const notChecked = cleanDecisionProse(fromReview?.notChecked, { max: 180, dropRouting: false })
+      || (effects.includes("merge") && unverified.length ? clamp(unverified[0], 180) : null);
     const requiresInput = isInputSeekingActionLabel(value) || isInputSeekingActionLabel(label);
     return {
       value,
       label,
       consequence,
+      after,
+      tradeoff,
+      undo,
+      undoHow,
+      notChecked,
+      recommendedBecause: null,
+      effects,
       adminBypass,
       recommended: false,
       ...(requiresInput ? {
@@ -575,7 +718,7 @@ export function buildDecisionView({ ctx = null, options = [], recommendation = n
   if (recommendedOption) recommendedOption.recommended = true;
   const decision = { question: question || null, options: viewOptions, unknown: !question || !viewOptions.length };
   if (!question) unknowns.push("Decision: the exact choice is not stated in the source");
-  if (viewOptions.length && viewOptions.every((o) => !o.consequence)) unknowns.push("Consequences: not stated for any option");
+  if (viewOptions.length && viewOptions.every((o) => !o.consequence && !o.after)) unknowns.push("Consequences: not stated for any option");
 
   // 4. Recommendation: which option and why.
   const baseWhy = recText && recommendedOption
@@ -585,6 +728,7 @@ export function buildDecisionView({ ctx = null, options = [], recommendation = n
   const why = baseWhy && recItems.length >= 2
     ? clamp(`${baseWhy.replace(/[.!?]+$/, "")} — ${recItems.join("; ")}.`, 520)
     : baseWhy;
+  if (recommendedOption && why) recommendedOption.recommendedBecause = clamp(why, 220);
   const rec = {
     option: recommendedOption?.value ?? null,
     label: recommendedOption?.label ?? null,
@@ -607,17 +751,18 @@ export function buildDecisionView({ ctx = null, options = [], recommendation = n
   for (const s of (Array.isArray(ctx?.sources) ? ctx.sources : [])) {
     pushEvidence(s?.url, s?.label);
   }
-  // Surface clickable preview/deploy/Tailscale/screenshot links from status &
-  // agent text into Evidence (since raw markdown links are stripped from Status prose).
+  // Surface clickable preview/deploy/Tailscale/screenshot links from decision,
+  // question body, status & agent text into Evidence.
   const tailscaleEvidenceLabel = (rawUrl) => {
     const clean = String(rawUrl ?? "").split(/[?#]/)[0];
     const base = clean.split("/").filter(Boolean).pop() ?? "";
     if (VIDEO_URL_EXT_RE.test(rawUrl)) return base ? `Watch ${base} (Tailscale)` : "Watch video (Tailscale)";
     if (AUDIO_URL_EXT_RE.test(rawUrl)) return base ? `Listen to ${base} (Tailscale)` : "Listen to audio (Tailscale)";
     if (IMAGE_URL_EXT_RE.test(rawUrl)) return base ? `View ${base} (Tailscale)` : "View image (Tailscale)";
+    if (/\.html?$/i.test(clean)) return base ? `Open ${base} (Tailscale)` : "Open Tailscale preview";
     return "Tailscale preview";
   };
-  for (const raw of [...agentTexts, ctx?.verified, ctx?.changed, ctx?.status]) {
+  for (const raw of [ctx?.decision, questionBody, ...agentTexts, ctx?.verified, ctx?.changed, ctx?.status]) {
     const str = asText(raw);
     if (!str) continue;
     for (const m of str.matchAll(/(?<!!)\[([^\]\n]{1,80})\]\((https?:\/\/[^\s)>"']+)\)/g)) {
@@ -631,9 +776,72 @@ export function buildDecisionView({ ctx = null, options = [], recommendation = n
     }
   }
 
-  const media = extractDecisionMedia({ texts: [...agentTexts, ctx?.verified, ctx?.changed, ctx?.status], sources: evidence });
+  const media = extractDecisionMedia({ texts: [ctx?.decision, questionBody, ...agentTexts, ctx?.verified, ctx?.changed, ctx?.status], sources: evidence });
 
-  return { version: 1, goal, status, decision, recommendation: rec, unknowns, evidence, ...(media.length ? { media } : {}) };
+  // v2 fields: Ask / Today (Before) / Held Up / Kind / Structured Blocker.
+  const hasSignIn = Boolean(signIn && (signIn.requiresBrowserTakeover || signIn.url || signIn.email || signIn.ssoCode));
+  const allOptionsNeedInput = viewOptions.length > 0 && viewOptions.every((o) => o.requiresInput);
+  const v2Kind = hasSignIn ? "sign_in"
+    : allOptionsNeedInput ? "supply"
+    : /\b(?:playtest|listen|watch|device|wireless\s+debugging)\b/i.test(`${question ?? ""} ${name ?? ""}`) ? "hands_on"
+    : (questionKind === "merge_ready" || questionKind === "permission") ? "approve"
+    : "choose";
+
+  const ask = cleanQuestionHeadline(reviewBrief?.ask, question || name);
+  const todayCandidates = [
+    reviewBrief?.today,
+    goalText,
+    blockedList[0],
+    doneCapped[0]
+  ].map((s) => cleanDecisionProse(stripPromptBoilerplate(s), { max: 320 })).filter(Boolean);
+  const today = todayCandidates.find((s) => s.length >= 16) ?? todayCandidates[0] ?? null;
+  const heldUp = cleanDecisionProse(stripPromptBoilerplate(reviewBrief?.heldUp), { max: 100 })
+    || (prNumLabel && prTitleClean ? `${prNumLabel}: ${clamp(prTitleClean, 56)}` : null)
+    || (name ? clamp(name, 80) : null);
+
+  const reviewBlocker = reviewBrief?.blocker && typeof reviewBrief.blocker === "object" ? reviewBrief.blocker : null;
+  const blocker = (reviewBlocker || hasSignIn || allOptionsNeedInput)
+    ? {
+        need: cleanDecisionProse(reviewBlocker?.need, { max: 220, dropRouting: false })
+          || (hasSignIn ? (signIn?.label || "Complete browser sign-in") : (ask || name || "Provide the requested input")),
+        usedFor: cleanDecisionProse(reviewBlocker?.usedFor, { max: 220 }) || goalText || null,
+        whyYou: cleanDecisionProse(reviewBlocker?.whyYou, { max: 240 })
+          || (hasSignIn
+            ? (/\bpasskey\b/i.test(decisionText) ? "Passkey / identity verification requires you in person; agents cannot pass it."
+              : (/\b(?:re)?captcha|cloudflare\b/i.test(decisionText) ? "Anti-bot CAPTCHA requires a human; agents will not bypass it."
+                : "Sign-in requires your personal credentials or active browser session."))
+            : (allOptionsNeedInput ? "The agent could not find this file or value in the workspace." : null)),
+        tried: Array.isArray(reviewBlocker?.tried) && reviewBlocker.tried.length
+          ? reviewBlocker.tried.slice(0, 5)
+          : doneCapped.slice(0, 2),
+        site: cleanDecisionProse(reviewBlocker?.site, { max: 120, dropRouting: false }) || (signIn?.site ?? null),
+        account: cleanDecisionProse(reviewBlocker?.account, { max: 120, dropRouting: false }) || (signIn?.email ?? null),
+        window: cleanDecisionProse(reviewBlocker?.window, { max: 140, dropRouting: false }) || (signIn?.host ?? null),
+        completableFrom: Array.isArray(reviewBlocker?.completableFrom) && reviewBlocker.completableFrom.length
+          ? reviewBlocker.completableFrom
+          : (/\bpasskey\b/i.test(decisionText) ? ["mac"] : ["iphone", "mac"]),
+        resume: cleanDecisionProse(reviewBlocker?.resume, { max: 220 })
+          || (hasSignIn ? "Once you sign in, the agent resumes verification automatically." : "Once provided, the agent continues the blocked step."),
+        ...(signIn?.dedupeKey ? { dedupeKey: signIn.dedupeKey } : {}),
+        ...(unblocksCount > 1 ? { unblocksCount } : {})
+      }
+    : null;
+
+  return {
+    version: 2,
+    kind: v2Kind,
+    ask,
+    today,
+    heldUp,
+    ...(blocker ? { blocker } : {}),
+    goal,
+    status,
+    decision,
+    recommendation: rec,
+    unknowns,
+    evidence,
+    ...(media.length ? { media } : {})
+  };
 }
 
 const IMAGE_URL_EXT_RE = /\.(?:png|jpe?g|webp|gif)(?:[?#].*)?$/i;

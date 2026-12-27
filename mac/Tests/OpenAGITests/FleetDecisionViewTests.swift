@@ -1,4 +1,5 @@
 import XCTest
+import SupervisorChannelsKit
 @testable import OpenAGI
 
 /// The four-part Needs You decision (Goal, Status, Decision, Recommendation):
@@ -249,6 +250,76 @@ final class FleetDecisionViewTests: XCTestCase {
       FleetDecisionButton(value: "delete feature", label: "Delete feature", recommended: false, adminBypass: false)
     ])
     XCTAssertEqual(out.map(\.value), ["delete Feature", "delete feature"])
+  }
+
+  func testV2DecisionViewDecodesStoryBlockerAndTailscaleURLPolicy() throws {
+    let json = """
+    {"id": "fq_v2", "questionId": "fq_v2", "kind": "approval",
+     "primaryAction": {"op": "answer", "label": "Identify the agent owner first and require approval per bug", "value": "1. Identify the agent owner first.…"},
+     "extraActions": [],
+     "decisionView": {
+       "version": 2,
+       "kind": "choose",
+       "ask": "Who can authorize bug handoffs?",
+       "today": "Anyone can start an agent today.",
+       "heldUp": "Automated bug handoffs",
+       "goal": {"title": "Handoffs", "text": "Guard automated starts", "unknown": false},
+       "status": {"done": ["Drafted rule"], "blocked": ["Policy pending"], "unverified": [], "prs": [], "unknown": false},
+       "blocker": {
+         "need": "Owner sign-in",
+         "usedFor": "Checking staging inbox",
+         "whyYou": "Needs your passkey",
+         "tried": ["Saved cookie"],
+         "site": "https://accounts.google.com",
+         "account": "qa@example.com",
+         "unblocksCount": 2
+       },
+       "decision": {
+         "question": "Who can authorize bug handoffs?",
+         "options": [{
+           "value": "1. Identify the agent owner first.…",
+           "label": "1. Identify the agent owner first.…",
+           "consequence": "Manual per-bug approval.",
+           "after": "Only the owner approves each bug before start.",
+           "tradeoff": "Unowned bugs wait.",
+           "undo": "easy",
+           "undoHow": "Change policy toggle",
+           "notChecked": "Load spike",
+           "recommendedBecause": "Safest default",
+           "effects": ["No auto-start"],
+           "adminBypass": false,
+           "recommended": true
+         }],
+         "unknown": false
+       },
+       "recommendation": {"option": "1. Identify the agent owner first.…", "label": "Owner approval", "why": "Safest default", "unknown": false},
+       "unknowns": [],
+       "evidence": [{"label": "Preview", "url": "http://100.100.20.30:8793/listen.html"}]
+     }}
+    """
+    let card = try JSONDecoder().decode(FleetCardBrief.self, from: Data(json.utf8))
+    let dv = try XCTUnwrap(card.decisionView)
+    XCTAssertEqual(dv.version, 2)
+    XCTAssertEqual(dv.kind, "choose")
+    XCTAssertEqual(dv.ask, "Who can authorize bug handoffs?")
+    XCTAssertEqual(dv.today, "Anyone can start an agent today.")
+    XCTAssertEqual(dv.heldUp, "Automated bug handoffs")
+    XCTAssertEqual(dv.blocker?.whyYou, "Needs your passkey")
+    XCTAssertEqual(dv.blocker?.tried, ["Saved cookie"])
+    XCTAssertEqual(dv.blocker?.unblocksCount, 2)
+    let opt = try XCTUnwrap(dv.decision.options.first)
+    XCTAssertEqual(opt.after, "Only the owner approves each bug before start.")
+    XCTAssertEqual(opt.tradeoff, "Unowned bugs wait.")
+    XCTAssertEqual(opt.undo, "easy")
+    XCTAssertEqual(opt.undoHow, "Change policy toggle")
+    XCTAssertEqual(opt.notChecked, "Load spike")
+    XCTAssertEqual(opt.recommendedBecause, "Safest default")
+    XCTAssertEqual(opt.effects, ["No auto-start"])
+    XCTAssertTrue(TailscaleURLPolicy.isAllowedPreviewURLString("https://example.com"))
+    XCTAssertTrue(TailscaleURLPolicy.isAllowedPreviewURLString("http://100.100.20.30:8793/listen.html"))
+    XCTAssertTrue(TailscaleURLPolicy.isAllowedPreviewURLString("http://node.tailnet.ts.net/app"))
+    XCTAssertFalse(TailscaleURLPolicy.isAllowedPreviewURLString("http://example.com"))
+    XCTAssertFalse(TailscaleURLPolicy.isAllowedPreviewURLString("javascript:alert(1)"))
   }
 
 }

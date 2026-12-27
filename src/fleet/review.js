@@ -19,11 +19,11 @@ import { GROUP_OPTION_RE, extractQuestionItems, inferChoices } from "./decision-
 
 export const REVIEW_CATEGORIES = Object.freeze(["live", "stale", "junk", "duplicate", "done-elsewhere"]);
 const CLOSE_CATEGORIES = new Set(["stale", "junk", "duplicate", "done-elsewhere"]);
-// One call stays bounded; the rest wait for the next review.
-const MAX_QUESTIONS = 15;
+// One call stays bounded; smaller batches finish reliably before timeout.
+const MAX_QUESTIONS = 8;
 // The most questions one review call sends (the usage meter reads it).
 export const REVIEW_MAX_QUESTIONS = MAX_QUESTIONS;
-const PROMPT_MAX_CHARS = 150_000;
+const PROMPT_MAX_CHARS = 90_000;
 // Open questions outside the batch, listed briefly as duplicate targets.
 const OTHERS_MAX = 40;
 const ASK_CONTEXT_CHARS = 600;
@@ -33,10 +33,13 @@ const RELATED_MAX = 4;
 const RELATED_TAIL_CHARS = 300;
 const USER_TEXT_CHARS = 400;
 const RELATED_USER_CHARS = 160;
-const TITLE_MAX = 60;
-const OPTION_MAX = 40;
+const TITLE_MAX = 120;
+const OPTION_MAX = 160;
 const OPTIONS_MAX = 4;
 const REASON_MAX = 160;
+const ASK_MAX = 160;
+const TODAY_MAX = 320;
+const HELD_UP_MAX = 100;
 const BRIEF_CONTEXT_MAX = 600;
 const BRIEF_SUMMARY_MAX = 1200;
 const BRIEF_DECISION_MAX = 600;
@@ -85,6 +88,23 @@ const REVIEW_ITEM_SCHEMA = Object.freeze({
   additionalProperties: false
 });
 
+const REVIEW_BLOCKER_SCHEMA = Object.freeze({
+  type: "object",
+  properties: {
+    need: { type: "string" },
+    usedFor: { type: "string" },
+    whyYou: { type: "string" },
+    tried: { type: "array", items: { type: "string" } },
+    site: { type: "string" },
+    account: { type: "string" },
+    window: { type: "string" },
+    completableFrom: { type: "array", items: { type: "string" } },
+    resume: { type: "string" }
+  },
+  required: ["need", "whyYou"],
+  additionalProperties: false
+});
+
 export const REVIEW_SCHEMA = Object.freeze({
   type: "object",
   properties: {
@@ -101,6 +121,10 @@ export const REVIEW_SCHEMA = Object.freeze({
           options: { type: "array", items: { type: "string" } },
           duplicateOf: { type: "string" },
           sameDecisionAs: { type: "string" },
+          ask: { type: "string" },
+          today: { type: "string" },
+          heldUp: { type: "string" },
+          blocker: REVIEW_BLOCKER_SCHEMA,
           briefContext: { type: "string" },
           briefSummary: { type: "string" },
           briefDecision: { type: "string" },
@@ -110,7 +134,13 @@ export const REVIEW_SCHEMA = Object.freeze({
               type: "object",
               properties: {
                 option: { type: "string" },
-                consequence: { type: "string" }
+                consequence: { type: "string" },
+                title: { type: "string" },
+                after: { type: "string" },
+                tradeoff: { type: "string" },
+                undo: { type: "string", enum: ["easy", "hard", "impossible"] },
+                undoHow: { type: "string" },
+                notChecked: { type: "string" }
               },
               required: ["option", "consequence"],
               additionalProperties: false
@@ -158,7 +188,7 @@ export function toCodexStrictSchema(node) {
   return node;
 }
 
-const REVIEW_OPTIONAL = new Set(["title", "options", "duplicateOf", "sameDecisionAs", "briefContext", "briefSummary", "briefDecision", "optionConsequences", "recommendation", "suggestedReplies", "items"]);
+const REVIEW_OPTIONAL = new Set(["title", "options", "duplicateOf", "sameDecisionAs", "ask", "today", "heldUp", "blocker", "briefContext", "briefSummary", "briefDecision", "optionConsequences", "recommendation", "suggestedReplies", "items"]);
 export const REVIEW_SCHEMA_CODEX = Object.freeze(toCodexStrictSchema(REVIEW_SCHEMA));
 
 export const REVIEW_SYSTEM_PROMPT = [
@@ -184,15 +214,25 @@ export const REVIEW_SYSTEM_PROMPT = [
   "- kind ready asks the owner to merge a green PR: keep it while that PR is OPEN, not draft, CI green and at the head named in the body, whatever its thread is doing now (the thread may be on another branch).",
   "",
   "For every agent-ask you keep, also write:",
-  "- title: at most 60 characters, plain words, naming the repo and #PR (or the workspace) and saying what is asked. Example: \"buildbetter #6899: mark ready and merge?\"",
-  "- options: 2 to 4 concrete, directly actionable answers under 40 characters the agent can act on verbatim (like \"merge now\", \"use app.example.com\", or \"wait\"). Always propose concrete choice options from the thread whenever choices exist rather than emitting bare meta-verb placeholder buttons like \"Choose a domain\", \"Pick a branch\", \"Name Studio owner\", \"Identify TikTok owner\", \"Provide API key\", or \"Specify target\". Keep the agent's own concrete choices when they fit. Use [\"open thread\"] when the answer truly needs free-form typing and no concrete choices exist.",
+  "- title: at most 90 characters, plain words, naming the repo and #PR (or the workspace) and saying what is asked. Example: \"api #6899: mark ready and merge?\". Never truncate with '...' or end with ' 1.'.",
+  "- options: 2 to 4 complete, self-contained action titles (under 100 characters, never truncated with '...', no leading '1.' numbering) the agent can act on verbatim (like \"merge now\", \"close and open sanitized PR\", \"use app.example.com\", or \"wait\"). Always propose concrete choice options from the thread whenever choices exist rather than emitting bare meta-verb placeholder buttons like \"Choose a domain\", \"Pick a branch\", \"Name owner\", \"Provide API key\", or \"Specify target\". Keep the agent's own concrete choices when they fit. Use [\"open thread\"] when the answer truly needs free-form typing and no concrete choices exist.",
   "Other kinds keep the supervisor's own title and buttons: leave title and options out for them.",
   "",
-  "For EVERY question you keep (all kinds: ready, agent-ask, agent-card, prompt, stuck), also write a crisp 4-part executive decision brief so the owner has 100% of the context on the card without opening the chat:",
+  "For EVERY question you keep (all kinds: ready, agent-ask, agent-card, prompt, stuck), write a crisp executive decision card so the owner with ZERO prior context can decide in 10 seconds without opening the chat:",
+  "- ask (<= 120 chars): One complete plain-English question naming the exact thing to decide (no '...', no leading '1.').",
+  "- today (<= 260 chars): The BEFORE user story in 1-2 plain sentences: who is affected, what happens today, and why this decision came up. NEVER copy raw '/goal', Stop-hook text, 'BRIEF.md' rules, '[Project Charter: ...]', raw server paths, or facts from a different PR.",
+  "- heldUp (<= 80 chars): The concrete feature/workflow waiting on this answer (e.g. 'Automated bug handoffs in Workbench').",
   "- briefContext (<= 220 chars): [1. Agent Goal] Plain-English Goal understandable by someone with zero prior context ('What are we trying to ship/approve and why?'). Never copy user typos or @mention PR comments or write 'You asked: Resume working'.",
-  "- briefSummary (<= 460 chars): [2. Where It Is & 3. What to Know] Clearly separate what is already completed/verified from what is currently blocking the goal; never present paused/unapproved steps as done; never paste raw /home/... paths without describing what the file says.",
+  "- briefSummary (<= 460 chars): [2. Where It Is & 3. What to Know] Clearly separate what is already completed/verified from what is currently blocking the goal; never present paused/unapproved steps as done; never paste raw /home/... paths without describing what the file says; never mix in facts from another PR.",
   "- briefDecision (<= 240 chars): Exact decision or choice needed from the owner right now, naming the concrete options and tradeoffs.",
-  "- optionConsequences: For EVERY option, return { option, consequence } explaining in plain English what happens if the owner picks it, why it is needed, and its outcome/impact (no vague boilerplate).",
+  "- optionConsequences: For EVERY option, return { option, title, after, consequence, tradeoff, undo, undoHow, notChecked }:",
+  "  - title: complete human-readable label (no leading '1.', no '...')",
+  "  - after: the AFTER user story (what concretely changes when tapped — never merely repeat the option title)",
+  "  - consequence: concise plain-English impact summary matching after",
+  "  - tradeoff: cost, risk, or what you give up",
+  "  - undo: 'easy', 'hard', or 'impossible' (and undoHow explaining how to revert if reversible)",
+  "  - notChecked: anything unverified/risky that affects this specific option (e.g. 'old commits may still be viewable until purged')",
+  "- blocker (optional, REQUIRED for sign-in, CAPTCHA, passkey, supply-info, and hands-on blockers): { need, usedFor, whyYou, tried, site, account, window, completableFrom, resume }. Explain WHY the agent could not do it itself (whyYou), what it already checked (tried[]), the exact portal/account/window (never a GitHub PR URL), whether it can be done from ['iphone', 'mac'] or ['mac'], and what the agent does immediately after (resume).",
   "- recommendation (<= 400 chars): [4. Default Recommendation] Always start with a concrete default call ('Recommend: Merge PR #350...', 'Recommend: Allow — read-only repo check...', 'Recommend: Hold merge until Mac QA...', 'Recommend: Option 1...'). Never write generic UI instructions like 'Reply below' or leave the owner guessing what you recommend.",
   "- suggestedReplies: 2 to 4 concrete, specific quick replies (each <= 100 chars) naming the action (never write vague 'Go ahead with your recommendation' without naming what it does).",
   "- items (optional array): when an ask contains multiple independent questions (or needs clean standalone phrasing), return one structured item per question with { header, question, whyPaused, context, options: [{ label, consequence }], recommendedOption, recommendation, unblocks, allowFreeText, prStories: [{ ref, userStory }] }. Every question must start with a letter or digit, stand alone with zero stray '**', and have unique option labels (never duplicate prefixes like 'New issues' twice, never bulk options like 'Approve all'). When referencedPrs is present on the entry, write one prStories entry per referenced PR strictly from its title/body using the exact ref from referencedPrs (never invent a story; use 'No user story in the PR' when the body has none).",
@@ -261,7 +301,7 @@ export function reviewFingerprint(question, { threads = new Map(), prs = new Map
   // Every close one, uncapped: the review shows the newest of them, so any
   // of them can become what it sees.
   const source = decisionSource(question, threads.get(question.threadKey), 4500);
-  return shortHash(JSON.stringify([asked.title ?? "", question?.body ?? "", asked.options ?? [], activity, prStates, ...(related.length ? [related] : []), ...(source ? [source] : [])]));
+  return shortHash(JSON.stringify(["v2", asked.title ?? "", question?.body ?? "", asked.options ?? [], activity, prStates, ...(related.length ? [related] : []), ...(source ? [source] : [])]));
 }
 
 function lastUser(thread, max) {
@@ -595,19 +635,82 @@ function cleanVerdict(raw, entry, ids) {
     return { id: entry.id, decision: "close", category: raw.category, reason, ...(duplicateOf ? { duplicateOf } : {}) };
   }
   const verdict = { id: entry.id, decision: "keep", category: "live", reason: reason || "still needs you" };
+  const ask = text(raw.ask, ASK_MAX);
+  const today = text(raw.today, TODAY_MAX);
+  const heldUp = text(raw.heldUp, HELD_UP_MAX);
   const briefContext = text(raw.briefContext, BRIEF_CONTEXT_MAX);
   const briefSummary = clampText(redactSecrets(raw.briefSummary ?? ""), BRIEF_SUMMARY_MAX);
   const briefDecision = text(raw.briefDecision, BRIEF_DECISION_MAX);
+  const blocker = isObject(raw.blocker)
+    ? (() => {
+        const need = text(raw.blocker.need, 240);
+        const whyYou = text(raw.blocker.whyYou, 260);
+        const usedFor = text(raw.blocker.usedFor, 240);
+        const tried = Array.isArray(raw.blocker.tried)
+          ? raw.blocker.tried.map((t) => text(t, 180)).filter(Boolean).slice(0, 5)
+          : [];
+        const site = text(raw.blocker.site, 120);
+        const account = text(raw.blocker.account, 120);
+        const windowLabel = text(raw.blocker.window, 140);
+        const completableFrom = Array.isArray(raw.blocker.completableFrom)
+          ? [...new Set(raw.blocker.completableFrom.map((v) => String(v ?? "").trim().toLowerCase()).filter((v) => v === "iphone" || v === "mac"))]
+          : [];
+        const resume = text(raw.blocker.resume, 240);
+        if (!need && !whyYou && !tried.length && !resume) return null;
+        return {
+          ...(need ? { need } : {}),
+          ...(usedFor ? { usedFor } : {}),
+          ...(whyYou ? { whyYou } : {}),
+          tried,
+          ...(site ? { site } : {}),
+          ...(account ? { account } : {}),
+          ...(windowLabel ? { window: windowLabel } : {}),
+          ...(completableFrom.length ? { completableFrom } : {}),
+          ...(resume ? { resume } : {})
+        };
+      })()
+    : null;
   const optionConsequences = Array.isArray(raw.optionConsequences)
     ? raw.optionConsequences
-        .filter((item) => isObject(item) && typeof item.option === "string" && item.option.trim() && typeof item.consequence === "string" && item.consequence.trim())
+        .filter((item) => isObject(item) && typeof item.option === "string" && item.option.trim()
+          && ((typeof item.consequence === "string" && item.consequence.trim()) || (typeof item.after === "string" && item.after.trim())))
         .slice(0, 5)
-        .map((item) => ({ option: text(item.option, 80), consequence: text(item.consequence, 240) }))
+        .map((item) => {
+          const optName = text(item.option, 160);
+          const rawTitle = text(item.title, 160);
+          const titleClean = rawTitle ? rawTitle.replace(/^\d+[.)]\s+/, "").trim() : null;
+          const afterRaw = text(item.after, 320);
+          const consRaw = text(item.consequence, 320);
+          const repeatsTitle = (val) => val && val.toLowerCase().replace(/[^a-z0-9]+/g, " ").trim()
+            === String(titleClean || optName).toLowerCase().replace(/^\d+[.)]\s+/, "").replace(/[^a-z0-9]+/g, " ").trim();
+          const after = afterRaw && !repeatsTitle(afterRaw) ? afterRaw : (consRaw && !repeatsTitle(consRaw) ? consRaw : null);
+          const consequence = consRaw || after || text(item.consequence, 240);
+          const undo = ["easy", "hard", "impossible"].includes(String(item.undo ?? "").toLowerCase())
+            ? String(item.undo).toLowerCase()
+            : null;
+          const tradeoff = text(item.tradeoff, 200);
+          const undoHow = text(item.undoHow, 140);
+          const notChecked = text(item.notChecked, 180);
+          return {
+            option: optName,
+            consequence,
+            ...(titleClean ? { title: titleClean } : {}),
+            ...(after ? { after } : {}),
+            ...(tradeoff ? { tradeoff } : {}),
+            ...(undo ? { undo } : {}),
+            ...(undoHow ? { undoHow } : {}),
+            ...(notChecked ? { notChecked } : {})
+          };
+        })
     : null;
   const recommendation = text(raw.recommendation, RECOMMENDATION_MAX);
   const suggestedReplies = cleanSuggestedReplies(raw.suggestedReplies);
-  if (briefContext || briefSummary || briefDecision || (optionConsequences && optionConsequences.length)) {
+  if (ask || today || heldUp || blocker || briefContext || briefSummary || briefDecision || (optionConsequences && optionConsequences.length)) {
     verdict.brief = {
+      ...(ask ? { ask } : {}),
+      ...(today ? { today } : {}),
+      ...(heldUp ? { heldUp } : {}),
+      ...(blocker ? { blocker } : {}),
       context: briefContext || null,
       whatChanged: briefSummary || null,
       decision: briefDecision || null,

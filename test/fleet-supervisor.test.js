@@ -2348,30 +2348,36 @@ test("a backlog past the batch cap is reviewed oldest first and never calls the 
   const { supervisor, notified } = fixture(t, { threads, prs: new Map(), now: () => now, review: REVIEW_RECHECK, deps: { runModel: model.runModel } });
   await supervisor.tick();
   assert.equal(model.calls.length, 1);
-  assert.equal(model.calls[0].entries.length, 15);
-  // The five it could not fit wait for the next review, off every surface.
-  assert.equal(notified.length, 15);
-  assert.equal(supervisor.getState().questions.length, 15);
+  assert.equal(model.calls[0].entries.length, 8);
+  // The remaining twelve wait for the next reviews, off every surface.
+  assert.equal(notified.length, 8);
+  assert.equal(supervisor.getState().questions.length, 8);
   const first = new Set(model.calls[0].entries.map((e) => e.id));
   now += 5 * MIN;
   await supervisor.tick();
   assert.equal(model.calls.length, 2, "a new question never waits for the gap");
-  assert.equal(model.calls[1].entries.length, 5);
+  assert.equal(model.calls[1].entries.length, 8);
   assert.ok(model.calls[1].entries.every((e) => !first.has(e.id)));
+  const second = new Set(model.calls[1].entries.map((e) => e.id));
+  now += 5 * MIN;
+  await supervisor.tick();
+  assert.equal(model.calls.length, 3, "the remaining four run next");
+  assert.equal(model.calls[2].entries.length, 4);
+  assert.ok(model.calls[2].entries.every((e) => !first.has(e.id) && !second.has(e.id)));
   // The notifier is called each tick (it skips what it already posted).
   assert.deepEqual(new Set(notified.map((q) => q.id)).size, 20);
   // Two hours of ticks: each question re-checked on its interval, which
   // doubles while nothing changes; at most one call per ten minutes.
   const at = [];
-  for (let minute = 10; minute <= 120; minute += 5) {
+  for (let minute = 15; minute <= 120; minute += 5) {
     now = NOW + minute * MIN;
     const before = model.calls.length;
     await supervisor.tick();
     if (model.calls.length > before) at.push([minute, model.calls.at(-1).entries.length]);
   }
-  assert.deepEqual(at, [[30, 15], [40, 5], [90, 15], [100, 5]]);
+  assert.deepEqual(at, [[30, 8], [40, 8], [50, 4], [90, 8], [100, 8], [110, 4]]);
   // The first batch comes back first, the oldest review first.
-  assert.deepEqual(new Set(model.calls[2].entries.map((e) => e.id)), first);
+  assert.deepEqual(new Set(model.calls[3].entries.map((e) => e.id)), first);
 });
 
 test("a mass close is capped: the rest stay held and are reviewed on the next tick", async (t) => {
@@ -2386,14 +2392,20 @@ test("a mass close is capped: the rest stay held and are reviewed on the next ti
   assert.equal(supervisor.getState().reviewClosed.length, 3);
   assert.equal(supervisor.getState().questions.length, 0, "the deferred nine are still unreviewed");
   assert.equal(notified.length, 0);
-  assert.match(reviewActions(supervisor).find((a) => Array.isArray(a.decisions)).reason, /reviewed 3: 3 closed, 0 kept, 9 closes deferred/);
+  assert.match(reviewActions(supervisor).find((a) => Array.isArray(a.decisions)).reason, /reviewed 3: 3 closed, 0 kept, 5 closes deferred/);
   verdict = "keep";
   now += 5 * MIN;
   await supervisor.tick();
   assert.equal(model.calls.length, 2);
-  assert.equal(model.calls[1].entries.length, 9);
+  assert.equal(model.calls[1].entries.length, 8);
+  assert.equal(supervisor.getState().questions.length, 8);
+  assert.equal(notified.length, 8);
+  now += 5 * MIN;
+  await supervisor.tick();
+  assert.equal(model.calls.length, 3);
+  assert.equal(model.calls[2].entries.length, 1);
   assert.equal(supervisor.getState().questions.length, 9);
-  assert.equal(notified.length, 9);
+  assert.equal(new Set(notified.map((q) => q.id)).size, 9);
 });
 
 test("a review close of an agent's ask is not raised again on a clock; an unreadable PR does not drop it from the Cleared list", async (t) => {

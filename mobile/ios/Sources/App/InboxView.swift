@@ -534,27 +534,54 @@ struct InboxView: View {
 
     private func fleetCardRow(_ card: SupervisorCard) -> some View {
         let busy = busyActionIDs.contains(card.id)
+        let askTitle = card.decisionView?.ask ?? card.decisionHeadline ?? card.headline
+        let holdingUp = card.decisionView?.heldUp?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let kindShort: String = {
+            switch card.decisionView?.kind {
+            case "sign_in": return "Sign in"
+            case "supply": return "Needs input"
+            case "hands_on": return "Hands-on"
+            case "approve": return "Approve"
+            case "choose": return "Choose"
+            default: return card.kindLabel ?? "Decision"
+            }
+        }()
         let meta = [
+            kindShort,
             card.project,
-            card.kindLabel,
-            card.prRef,
             MobileSearchRanking.relativeAge(card.noticedAt)
         ]
             .compactMap { $0 }
             .filter { !$0.isEmpty }
             .joined(separator: " · ")
-        let rowChoices = isUITesting ? [] : quickChoices(for: card)
 
-        return VStack(alignment: .leading, spacing: 6) {
-            Button {
-                selection = .decision(card.id)
-            } label: {
-                VStack(alignment: .leading, spacing: 5) {
-                    inboxRow(
-                        title: card.decisionHeadline ?? card.headline,
-                        secondary: meta.isEmpty ? "Needs your decision" : meta,
-                        busy: busy
-                    )
+        return Button {
+            selection = .decision(card.id)
+        } label: {
+            VStack(alignment: .leading, spacing: 4) {
+                HStack(alignment: .top, spacing: 8) {
+                    Text(askTitle)
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(Theme.ink)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .multilineTextAlignment(.leading)
+                    if busy {
+                        Spacer(minLength: 4)
+                        ProgressView()
+                    }
+                }
+                if let holdingUp, !holdingUp.isEmpty {
+                    Text("Holding up: \(holdingUp)")
+                        .font(.footnote)
+                        .foregroundStyle(Theme.muted)
+                        .lineLimit(2)
+                        .multilineTextAlignment(.leading)
+                }
+                HStack(spacing: 6) {
+                    Text(meta)
+                        .font(.caption)
+                        .foregroundStyle(Theme.muted)
+                        .fixedSize(horizontal: false, vertical: true)
                     if let groupedLabel = InboxGroupedThreadsLabel.format(
                         count: card.groupedCount,
                         titles: card.groupedThreads.compactMap(\.title)
@@ -565,47 +592,14 @@ struct InboxView: View {
                             .lineLimit(1)
                             .accessibilityIdentifier("inbox-grouped-pill-\(card.id)")
                     }
-                    if let summary = (card.summary ?? card.agentSummary)?.trimmingCharacters(in: .whitespacesAndNewlines),
-                       !summary.isEmpty {
-                        Text(summary)
-                            .font(.caption)
-                            .foregroundStyle(Theme.muted)
-                            .lineLimit(2)
-                            .multilineTextAlignment(.leading)
-                    }
-                }
-                .contentShape(.rect)
-            }
-            .buttonStyle(.plain)
-            .accessibilityIdentifier("inbox-fleet-\(card.id)")
-
-            if !rowChoices.isEmpty {
-                ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 6) {
-                        ForEach(rowChoices) { choice in
-                            Button {
-                                if choice.action.needsCustomInput {
-                                    quickComposerRequest = NeedsYouAnswerComposerRequest(card: card, action: choice.action)
-                                } else {
-                                    Task { await quickActFleetCard(card, action: choice.action) }
-                                }
-                            } label: {
-                                Text(choice.label)
-                                    .font(.caption.weight(choice.recommended ? .semibold : .medium))
-                                    .lineLimit(1)
-                                    .padding(.horizontal, 10)
-                                    .padding(.vertical, 5)
-                                    .background(choice.recommended ? accentPalette.color : Theme.surfaceFill, in: Capsule())
-                                    .foregroundStyle(choice.recommended ? accentPalette.onAccentColor : Theme.ink)
-                            }
-                            .buttonStyle(.borderless)
-                            .disabled(busy)
-                        }
-                    }
                 }
             }
+            .padding(.vertical, 3)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .contentShape(.rect)
         }
-        .padding(.vertical, 2)
+        .buttonStyle(.plain)
+        .accessibilityIdentifier("inbox-fleet-\(card.id)")
     }
 
     private func openAgentChat(for threadKey: String) {

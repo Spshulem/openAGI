@@ -22,6 +22,14 @@ struct FleetDecisionButton: Equatable, Identifiable {
   let label: String
   let recommended: Bool
   let adminBypass: Bool
+  var after: String? = nil
+  var consequence: String? = nil
+  var tradeoff: String? = nil
+  var undo: String? = nil
+  var undoHow: String? = nil
+  var notChecked: String? = nil
+  var recommendedBecause: String? = nil
+  var effects: [String] = []
   var requiresInput: Bool? = nil
   var inputPrompt: String? = nil
   var inputPlaceholder: String? = nil
@@ -29,6 +37,26 @@ struct FleetDecisionButton: Equatable, Identifiable {
 
   var needsCustomInput: Bool {
     NeedsYouInputDetector.requiresCustomInput(label: label, explicitFlag: requiresInput)
+  }
+
+  var needsConfirm: Bool {
+    adminBypass || !effects.isEmpty || undo == "hard" || undo == "impossible"
+  }
+
+  var outcomeText: String? {
+    let a = after?.trimmingCharacters(in: .whitespacesAndNewlines)
+    if let a, !a.isEmpty { return a }
+    let c = consequence?.trimmingCharacters(in: .whitespacesAndNewlines)
+    return (c?.isEmpty == false) ? c : nil
+  }
+
+  var undoCaption: String? {
+    switch undo {
+    case "easy": return undoHow.map { "Easy to undo · \($0)" } ?? "Easy to undo"
+    case "hard": return undoHow.map { "Hard to undo · \($0)" } ?? "Hard to undo"
+    case "impossible": return undoHow.map { "Permanent · \($0)" } ?? "Permanent — cannot be undone"
+    default: return nil
+    }
   }
 }
 
@@ -78,9 +106,17 @@ struct FleetDecisionPresentation: Equatable {
         let recommended = option.recommended || action?.recommended == true || recommendedKey == identity(option.value)
         candidates.append(FleetDecisionButton(
           value: option.value,
-          label: buttonLabel(action?.label ?? option.label, adminBypass: bypass),
+          label: preferredButtonLabel(optionLabel: option.label, actionLabel: action?.label, adminBypass: bypass),
           recommended: recommended,
           adminBypass: bypass,
+          after: option.after,
+          consequence: option.consequence,
+          tradeoff: option.tradeoff,
+          undo: option.undo,
+          undoHow: option.undoHow,
+          notChecked: option.notChecked,
+          recommendedBecause: option.recommendedBecause,
+          effects: option.effects,
           requiresInput: action?.requiresInput ?? option.requiresInput,
           inputPrompt: action?.inputPrompt ?? option.inputPrompt,
           inputPlaceholder: action?.inputPlaceholder ?? option.inputPlaceholder
@@ -115,6 +151,14 @@ struct FleetDecisionPresentation: Equatable {
           label: button.label,
           recommended: button.recommended,
           adminBypass: button.adminBypass,
+          after: button.after,
+          consequence: button.consequence,
+          tradeoff: button.tradeoff,
+          undo: button.undo,
+          undoHow: button.undoHow,
+          notChecked: button.notChecked,
+          recommendedBecause: button.recommendedBecause,
+          effects: button.effects,
           requiresInput: button.requiresInput,
           inputPrompt: button.inputPrompt,
           inputPlaceholder: button.inputPlaceholder
@@ -147,6 +191,14 @@ struct FleetDecisionPresentation: Equatable {
             label: button.label,
             recommended: false,
             adminBypass: button.adminBypass,
+            after: button.after,
+            consequence: button.consequence,
+            tradeoff: button.tradeoff,
+            undo: button.undo,
+            undoHow: button.undoHow,
+            notChecked: button.notChecked,
+            recommendedBecause: button.recommendedBecause,
+            effects: button.effects,
             requiresInput: button.requiresInput,
             inputPrompt: button.inputPrompt,
             inputPlaceholder: button.inputPlaceholder
@@ -201,11 +253,25 @@ struct FleetDecisionPresentation: Equatable {
   /// button ("Admin bypass — skips required review"), as on the phone, so a
   /// server-side "(admin bypass)" suffix is not repeated in the label.
   static func buttonLabel(_ label: String, adminBypass: Bool) -> String {
-    let trimmed = label.trimmingCharacters(in: .whitespacesAndNewlines)
+    let trimmed = label
+      .replacingOccurrences(of: #"^\s*\d{1,2}[.)]\s+"#, with: "", options: .regularExpression)
+      .trimmingCharacters(in: .whitespacesAndNewlines)
     guard adminBypass else { return trimmed }
     return trimmed
       .replacingOccurrences(of: #"\s*\(\s*admin bypass\s*\)"#, with: "", options: [.regularExpression, .caseInsensitive])
       .trimmingCharacters(in: .whitespacesAndNewlines)
+  }
+
+  static func preferredButtonLabel(optionLabel: String, actionLabel: String?, adminBypass: Bool) -> String {
+    let opt = buttonLabel(optionLabel, adminBypass: adminBypass)
+    let act = buttonLabel(actionLabel ?? "", adminBypass: adminBypass)
+    if opt.isEmpty { return act }
+    if act.isEmpty { return opt }
+    let optTrunc = opt.hasSuffix("…") || opt.hasSuffix("...")
+    let actTrunc = act.hasSuffix("…") || act.hasSuffix("...")
+    if optTrunc && !actTrunc { return act }
+    if actTrunc && !optTrunc { return opt }
+    return act.count > opt.count ? act : opt
   }
 
   /// Lowercased, single-spaced, without a trailing "(admin bypass)".
@@ -330,51 +396,69 @@ struct NeedsYouDecisionSections: View {
 
   var body: some View {
     VStack(alignment: .leading, spacing: isCompact ? 6 : WorkspaceTheme.Spacing.x3) {
-      section("Goal") { goal }
-      if shouldShowStatus {
-        section("Status") { status }
+      if let today = (view.today ?? view.goal.text).map(FleetDecisionPresentation.displayText).flatMap({ $0.isEmpty ? nil : $0 }) {
+        section("Today") { line(today) }
       }
       if !view.media.isEmpty {
-        section("Screenshots") {
+        section("Look first") {
           NeedsYouMediaGallery(media: view.media, compact: isCompact)
         }
       }
-      section("Decision") { decision }
-      if shouldShowRecommendation {
-        section("Recommendation") { recommendation }
-      }
-      if expandedDecision {
-        if let body = cleanedFullBody {
-          section("Full decision details") {
-            WorkspaceMarkdownContent(
-              blocks: WorkspaceMarkdownParser.parse(body),
-              bodyFont: bodyFont,
-              textColor: WorkspaceTheme.ink
-            )
-          }
-        }
-        if let context = cleanedAskContext, context != cleanedFullBody {
-          section("Additional context") {
-            WorkspaceMarkdownContent(
-              blocks: WorkspaceMarkdownParser.parse(context),
-              bodyFont: bodyFont,
-              textColor: WorkspaceTheme.muted
-            )
+      if let blocker = view.blocker {
+        section("Why it needs you") {
+          VStack(alignment: .leading, spacing: 4) {
+            if let need = blocker.need { line(need, weight: .semibold) }
+            if let whyYou = blocker.whyYou { line("Why you: \(whyYou)") }
+            let whereParts = [blocker.site, blocker.account, blocker.window].compactMap { $0 }
+            if !whereParts.isEmpty {
+              Text(whereParts.joined(separator: " · "))
+                .font(smallFont)
+                .foregroundStyle(WorkspaceTheme.muted)
+            }
+            if !blocker.tried.isEmpty {
+              Text("Already tried: \(blocker.tried.joined(separator: "; "))")
+                .font(smallFont)
+                .foregroundStyle(WorkspaceTheme.muted)
+            }
+            if let resume = blocker.resume {
+              line("After: \(resume)", color: WorkspaceTheme.live)
+            }
           }
         }
       }
-      if hasExpandableContent {
-        Button {
-          expandedDecision.toggle()
-        } label: {
-          Label(
-            expandedDecision ? "Show less" : "Show full decision",
-            systemImage: expandedDecision ? "chevron.up" : "chevron.down"
-          )
+      DisclosureGroup(isExpanded: $expandedDecision) {
+        VStack(alignment: .leading, spacing: 8) {
+          section("Goal") { goal }
+          if shouldShowStatus {
+            section("Status & checks") { status }
+          }
+          if shouldShowRecommendation {
+            section("Recommendation") { recommendation }
+          }
+          if let body = cleanedFullBody {
+            section("Full decision details") {
+              WorkspaceMarkdownContent(
+                blocks: WorkspaceMarkdownParser.parse(body),
+                bodyFont: bodyFont,
+                textColor: WorkspaceTheme.ink
+              )
+            }
+          }
+          if let context = cleanedAskContext, context != cleanedFullBody {
+            section("Additional context") {
+              WorkspaceMarkdownContent(
+                blocks: WorkspaceMarkdownParser.parse(context),
+                bodyFont: bodyFont,
+                textColor: WorkspaceTheme.muted
+              )
+            }
+          }
+        }
+        .padding(.top, 4)
+      } label: {
+        Text("Background & full message")
           .font(smallFont.weight(.medium))
-          .foregroundStyle(WorkspaceTheme.live)
-        }
-        .buttonStyle(.plain)
+          .foregroundStyle(WorkspaceTheme.muted)
       }
     }
     .frame(maxWidth: .infinity, alignment: .leading)
@@ -581,52 +665,146 @@ struct NeedsYouAdminBypassCaption: View {
   }
 }
 
-/// The answer buttons, recommended first and prominent, side by side when
-/// they fit, else one per line. The caller disables them while busy.
+/// Option cards stacked vertically: Recommended first, full wrapping title,
+/// After outcome, Tradeoff, Not checked, Why recommended, undo caption, and
+/// inline Confirm tier for high-impact choices.
 struct NeedsYouDecisionButtons: View {
   let buttons: [FleetDecisionButton]
   var inFlightOption: String? = nil
   let onAnswer: (FleetDecisionButton) -> Void
 
   var body: some View {
-    ViewThatFits(in: .horizontal) {
-      HStack(alignment: .top, spacing: 8) { cells }
-      VStack(alignment: .leading, spacing: 6) { cells }
+    VStack(alignment: .leading, spacing: 8) {
+      ForEach(Array(buttons.enumerated()), id: \.element.id) { index, button in
+        NeedsYouOptionCardRow(
+          button: button,
+          index: index,
+          isSendingThis: inFlightOption == button.value,
+          disabled: inFlightOption != nil,
+          onAnswer: { onAnswer(button) }
+        )
+      }
     }
+    .frame(maxWidth: 620, alignment: .leading)
+  }
+}
+
+private struct NeedsYouOptionCardRow: View {
+  let button: FleetDecisionButton
+  let index: Int
+  let isSendingThis: Bool
+  let disabled: Bool
+  let onAnswer: () -> Void
+
+  @State private var awaitingConfirm = false
+
+  private var confirmPrompt: String {
+    if button.adminBypass { return "Admin bypass skips required review checks. Confirm?" }
+    if !button.effects.isEmpty {
+      return "This will: \(button.effects.map { $0.replacingOccurrences(of: "_", with: " ") }.joined(separator: ", ")). Confirm?"
+    }
+    return "This action is hard to undo. Confirm?"
   }
 
-  @ViewBuilder private var cells: some View {
-    ForEach(buttons) { button in
-      let isSendingThis = inFlightOption == button.value
-      VStack(alignment: .leading, spacing: 4) {
-        let hint: String = button.adminBypass ? "Admin bypass: skips required review" : ""
-        WorkspaceActionButton(prominent: button.recommended, small: true) {
-          onAnswer(button)
-        } label: {
-          if isSendingThis {
-            HStack(spacing: 5) {
-              ProgressView()
-                .controlSize(.mini)
-              Text("Sending…")
-            }
-          } else {
-            HStack(spacing: 4) {
-              Text(button.label)
-                .lineLimit(2)
-                .fixedSize(horizontal: false, vertical: true)
-              if button.needsCustomInput {
-                Image(systemName: "pencil.line")
-                  .font(.caption2.weight(.semibold))
-                  .accessibilityHidden(true)
-              }
-            }
-          }
-        }
-        .accessibilityHint(hint)
+  var body: some View {
+    VStack(alignment: .leading, spacing: 6) {
+      HStack(spacing: 6) {
         if button.recommended { NeedsYouRecommendedTag() }
         if button.adminBypass { NeedsYouAdminBypassCaption() }
       }
+      Text(button.label)
+        .font(WorkspaceTheme.Typography.body.weight(.semibold))
+        .foregroundStyle(WorkspaceTheme.ink)
+        .fixedSize(horizontal: false, vertical: true)
+      if let outcome = button.outcomeText {
+        Text("After: \(FleetDecisionPresentation.displayText(outcome))")
+          .font(WorkspaceTheme.Typography.secondary)
+          .foregroundStyle(WorkspaceTheme.ink.opacity(0.9))
+          .fixedSize(horizontal: false, vertical: true)
+      }
+      if let tradeoff = button.tradeoff, !tradeoff.isEmpty {
+        Label(FleetDecisionPresentation.displayText(tradeoff), systemImage: "arrow.left.arrow.right")
+          .font(.caption)
+          .foregroundStyle(WorkspaceTheme.muted)
+          .fixedSize(horizontal: false, vertical: true)
+      }
+      if let notChecked = button.notChecked, !notChecked.isEmpty {
+        Label("Not checked: \(FleetDecisionPresentation.displayText(notChecked))", systemImage: "exclamationmark.circle")
+          .font(.caption)
+          .foregroundStyle(WorkspaceTheme.caution)
+          .fixedSize(horizontal: false, vertical: true)
+      }
+      if let why = button.recommendedBecause, button.recommended, !why.isEmpty {
+        Label("Why: \(FleetDecisionPresentation.displayText(why))", systemImage: "sparkles")
+          .font(.caption)
+          .foregroundStyle(WorkspaceTheme.live)
+          .fixedSize(horizontal: false, vertical: true)
+      }
+      if awaitingConfirm {
+        HStack(spacing: 8) {
+          Text(confirmPrompt)
+            .font(.caption.weight(.semibold))
+            .foregroundStyle(button.adminBypass ? WorkspaceTheme.caution : WorkspaceTheme.ink)
+            .fixedSize(horizontal: false, vertical: true)
+          Spacer(minLength: 4)
+          WorkspaceActionButton(prominent: true, small: true) {
+            awaitingConfirm = false
+            onAnswer()
+          } label: {
+            Text("Confirm")
+          }
+          Button("Cancel") { awaitingConfirm = false }
+            .buttonStyle(.borderless)
+            .font(.caption)
+            .foregroundStyle(WorkspaceTheme.muted)
+        }
+      } else {
+        HStack(spacing: 8) {
+          WorkspaceActionButton(prominent: button.recommended, small: true) {
+            if button.needsConfirm && !button.needsCustomInput {
+              awaitingConfirm = true
+            } else {
+              onAnswer()
+            }
+          } label: {
+            if isSendingThis {
+              HStack(spacing: 5) {
+                ProgressView().controlSize(.mini)
+                Text("Sending…")
+              }
+            } else {
+              HStack(spacing: 4) {
+                Text(button.needsCustomInput ? "Provide answer…" : (button.recommended ? "Choose recommended" : "Choose this"))
+                if button.needsCustomInput {
+                  Image(systemName: "pencil.line").font(.caption2.weight(.semibold)).accessibilityHidden(true)
+                }
+              }
+            }
+          }
+          .disabled(disabled)
+          .accessibilityLabel(button.label)
+          .accessibilityHint(button.adminBypass ? "Admin bypass: skips required review" : "")
+          if let undoCaption = button.undoCaption {
+            Text(undoCaption)
+              .font(.caption)
+              .foregroundStyle(WorkspaceTheme.muted)
+          }
+        }
+      }
     }
+    .padding(10)
+    .frame(maxWidth: .infinity, alignment: .leading)
+    .background(
+      RoundedRectangle(cornerRadius: 10, style: .continuous)
+        .fill(button.recommended ? WorkspaceTheme.live.opacity(0.06) : WorkspaceTheme.surfaceFill.opacity(0.45))
+    )
+    .overlay(
+      RoundedRectangle(cornerRadius: 10, style: .continuous)
+        .stroke(
+          button.adminBypass ? WorkspaceTheme.caution.opacity(0.6) : (button.recommended ? WorkspaceTheme.live.opacity(0.45) : WorkspaceTheme.edge.opacity(0.55)),
+          lineWidth: 1
+        )
+    )
   }
 }
 

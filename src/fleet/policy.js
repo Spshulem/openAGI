@@ -680,9 +680,10 @@ function cardIntent(ctx, card) {
   const rawChoices = card.app === "paseo" && item.options.length > 0 && !item.multiSelect
     ? item.options.slice(0, 4)
     : [];
-  const clampedChoices = rawChoices.map((opt) => clampText(opt, 40));
-  const needsNumberPrefix = rawChoices.some((opt, idx) => opt.length > 40 || clampedChoices.indexOf(clampedChoices[idx]) !== idx);
-  const formattedChoices = rawChoices.map((opt, idx) => (needsNumberPrefix ? clampText(`${idx + 1}. ${opt}`, 40) : opt));
+  const clampedChoices = rawChoices.map((opt) => clampText(opt, 240));
+  const lowerChoices = clampedChoices.map((opt) => opt.toLowerCase());
+  const needsNumberPrefix = lowerChoices.some((opt, idx) => lowerChoices.indexOf(opt) !== idx);
+  const formattedChoices = clampedChoices.map((opt, idx) => (needsNumberPrefix ? clampText(`${idx + 1}. ${opt}`, 240) : opt));
   const inlineOptions = card.app === "paseo"
     ? (formattedChoices.length > 0
         ? (formattedChoices.some((opt) => opt.trim().toLowerCase() === "dismiss") ? formattedChoices : [...formattedChoices, "Dismiss"])
@@ -1905,7 +1906,7 @@ function clampQuestion(q, limits) {
   return {
     title: clampText(q.title, limits.titleMax),
     body: clampText(q.body, limits.bodyMax),
-    options: q.options.map((option) => clampText(option, 40)),
+    options: q.options.map((option) => clampText(option, 240)),
     dedupeKey: q.dedupeKey,
     kind: q.kind
   };
