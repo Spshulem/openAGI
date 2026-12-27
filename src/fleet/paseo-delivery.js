@@ -402,6 +402,81 @@ export function titlesMatchForFailover(sourceTitle, candidateTitle) {
   return false;
 }
 
+const paseoAutoResumeCache = new Map();
+const PASEO_AUTO_RESUME_ERROR_CACHE_MS = 15_000;
+
+export function clearPaseoAutoResumeCache() {
+  paseoAutoResumeCache.clear();
+}
+
+// Checks whether the Paseo `auto-resume` plugin is enabled and running on the
+// target host. Returns { active: true } when confirmed running, { active: false }
+// when plugin listing succeeded for that host and `auto-resume` is missing,
+// disabled, or failed, and { active: null } when plugin state cannot be verified
+// (so callers safely fail closed and avoid double-switching).
+export async function checkPaseoAutoResumeActive({
+  config,
+  serverId = "local",
+  factory,
+  now = Date.now(),
+  cacheMs = 60_000,
+  forceRefresh = false
+} = {}) {
+  if (!config?.paseo?.enabled) {
+    return { active: null, detail: "Paseo is not enabled." };
+  }
+  const targetServerId = String(serverId ?? "").trim() || "local";
+  const cacheKey = `${config.paseo.url ?? "ws://127.0.0.1:6767/ws"}|${targetServerId}`;
+  const useCache = !factory && cacheMs > 0;
+  if (useCache && !forceRefresh) {
+    const cached = paseoAutoResumeCache.get(cacheKey);
+    if (cached && now >= cached.at && (now - cached.at) < cached.ttlMs) {
+      return cached.result;
+    }
+  }
+  let result;
+  try {
+    result = await withPaseo(config, async (client, signal) => {
+      const selfServerId = client?.getLastServerInfoMessage?.()?.serverId ?? null;
+      let api = null;
+      if (typeof client?.hosts?.list === "function") {
+        api = await hostApi(client, targetServerId);
+      } else if (targetServerId === "local" || (selfServerId && selfServerId === targetServerId)) {
+        api = client;
+      } else {
+        return { active: null, detail: "plugin list unavailable for remote host" };
+      }
+      if (api === client && targetServerId !== "local" && selfServerId && selfServerId !== targetServerId) {
+        return { active: null, detail: "plugin list unavailable for remote host" };
+      }
+      if (typeof api?.listPlugins !== "function") {
+        return { active: null, detail: targetServerId === "local" ? "plugin list unavailable" : "plugin list unavailable for remote host" };
+      }
+      const plugins = await api.listPlugins();
+      signal?.throwIfAborted?.();
+      if (!Array.isArray(plugins)) {
+        return { active: null, detail: "unexpected plugin list response" };
+      }
+      const plugin = plugins.find((p) => p?.id === "auto-resume");
+      if (!plugin) {
+        return { active: false, detail: "auto-resume plugin not installed on host" };
+      }
+      if (plugin.enabled !== false && plugin.status === "running") {
+        return { active: true, detail: "auto-resume plugin running on host" };
+      }
+      const state = plugin.enabled === false ? "disabled" : (plugin.status || "inactive");
+      return { active: false, detail: `auto-resume plugin is ${state} on host` };
+    }, factory);
+  } catch (err) {
+    result = { active: null, detail: clampText(redactSecrets(String(err?.message ?? "plugin check failed")), 160) };
+  }
+  if (useCache) {
+    const ttlMs = result.active === null ? Math.min(cacheMs, PASEO_AUTO_RESUME_ERROR_CACHE_MS) : cacheMs;
+    paseoAutoResumeCache.set(cacheKey, { at: now, ttlMs, result });
+  }
+  return result;
+}
+
 // Reads one Paseo session by id, whatever its age or place in a list.
 // ok:false means its state is unknown (host offline, read failed, no such
 // session returned): the caller must not treat that as "gone".

@@ -101,11 +101,34 @@ import { cleanTranscriptMessageText, getTransferredPaseoRefs, isPaseoThreadTrans
 import { syncChatFromLocalTranscript } from "../coding/importers/index.js";
 import { buildRedactedHandoffBrief } from "../coding/failover.js";
 import { verifyCodexCliStatus } from "../cli-subscription-providers.js";
-import { extractMentionedModelId, getModelDegradationPenalty, inferProviderFamilyFromModel, isModelUnavailableError, isProviderFailoverErrorReason, isRateLimitOrCooldownError, latestProxyModelsByProvider, pickHealthyProviderAndModel, probeProxyAvailableProviders, recordModelTransientFailure } from "./proxy-health.js";
+import { POOL_COOLDOWN_ERROR_RE, extractMentionedModelId, getModelDegradationPenalty, inferProviderFamilyFromModel, isModelUnavailableError, isProviderFailoverErrorReason, isRateLimitOrCooldownError, latestProxyModelsByProvider, parseRetryAfterMs, pickHealthyProviderAndModel, probeProxyAvailableProviders, recordModelTransientFailure, recordProviderCooldown } from "./proxy-health.js";
 import { readExhaustedLoadBalancerProviders } from "./lb-status.js";
 import { autoResumeOwnsPaseoFailover, priorityModelFor } from "./provider-priority.js";
 import { WORD_OF_MODEL_CACHE_TTL_MS, refreshWordOfModelCache } from "./word-of-model.js";
-import { checkPaseoReceipt, failoverPaseoSessionProvider, paseoAgentState, paseoImagesHash, readPaseoAgent, titlesMatchForFailover } from "./paseo-delivery.js";
+import { checkPaseoAutoResumeActive, checkPaseoReceipt, failoverPaseoSessionProvider, paseoAgentState, paseoImagesHash, readPaseoAgent, titlesMatchForFailover } from "./paseo-delivery.js";
+
+async function shouldYieldPaseoFailoverToAutoResume(sup, serverId) {
+  if (!autoResumeOwnsPaseoFailover(sup.store?.preferences?.())) {
+    return { skip: false, reason: null };
+  }
+  const checkFn = sup.deps?.checkPaseoAutoResumeActive ?? checkPaseoAutoResumeActive;
+  if (!sup.deps?.checkPaseoAutoResumeActive && !sup.config?.paseo?.enabled) {
+    return { skip: true, reason: null };
+  }
+  try {
+    const res = await checkFn({
+      config: sup.config,
+      serverId: serverId || "local",
+      factory: sup.deps?.paseoFactory
+    });
+    if (res?.active === false) {
+      return { skip: false, reason: res.detail ?? "auto-resume plugin inactive on host" };
+    }
+    return { skip: true, reason: res?.detail ?? null };
+  } catch {
+    return { skip: true, reason: null };
+  }
+}
 // How long an unconfirmed handoff is still checked for a late-starting turn.
 import { localModels } from "../supervisor-catalog.js";
 import { cliModelCatalog } from "../cli-model-catalog.js";
@@ -14469,9 +14492,13 @@ Command preview: ${card.command ?? "(not supplied)"}`,
       return { ok: false, status: "unsupported", detail: "Only Paseo coding sessions (`paseo:<serverId>.<agentId>`) support automatic provider failover." };
     }
     // The Paseo auto-resume plugin switches providers inside the same chat; two
-    // systems must never switch one chat. Owner-initiated switches still run.
-    if (manual !== true && respawnSleeping !== true && autoResumeOwnsPaseoFailover(this.store.preferences())) {
-      return { ok: false, status: "skipped", skippedByOwner: true, detail: "Paseo auto-resume owns provider failover for Paseo sessions (paseoFailoverOwner=auto-resume)." };
+    // systems must never switch one chat. Only skip when the host confirms
+    // auto-resume is running (or cannot be verified). Owner-initiated switches still run.
+    if (manual !== true && respawnSleeping !== true) {
+      const autoResumeYield = await shouldYieldPaseoFailoverToAutoResume(this, parsed.serverId);
+      if (autoResumeYield.skip) {
+        return { ok: false, status: "skipped", skippedByOwner: true, detail: "Paseo auto-resume owns provider failover for Paseo sessions (paseoFailoverOwner=auto-resume)." };
+      }
     }
     const matchingOpen = this.store.openQuestions().find((q) => q.threadKey === cleanKey || (q.threadKeys ?? []).includes(cleanKey)) ?? null;
     const thread = this.lastThreads.get(cleanKey)
@@ -18617,6 +18644,22 @@ Command preview: ${card.command ?? "(not supplied)"}`,
             recordModelTransientFailure(curProv, curMod, failKind, errorAtMs > 0 ? errorAtMs : started);
           }
         }
+        const isPoolCooldownErr = isRateLimitOrCooldownError(errTextForOverload)
+          && POOL_COOLDOWN_ERROR_RE.test(errTextForOverload);
+        if (isPoolCooldownErr && curProv && thread.meta?.isLocalHost !== false) {
+          const cdAt = errorAtMs > 0 ? errorAtMs : started;
+          const retryAfterMs = parseRetryAfterMs(errTextForOverload);
+          if (cdAt + retryAfterMs > started) {
+            const cdSig = `cd|${thread.key}|${sig}`;
+            if (!this._recordedFailureSigs.has(cdSig)) {
+              this._recordedFailureSigs.add(cdSig);
+              if (this._recordedFailureSigs.size > 500) {
+                this._recordedFailureSigs.delete(this._recordedFailureSigs.values().next().value);
+              }
+              recordProviderCooldown(curProv, { retryAfterMs, reason: "rate_limit", now: cdAt });
+            }
+          }
+        }
 
         const ledgerForFailover = store.ledgerFor(thread.key);
         const overloadedAttempts = Number(ledgerForFailover?.attemptsWithoutProgress ?? 0);
@@ -18675,8 +18718,11 @@ Command preview: ${card.command ?? "(not supplied)"}`,
           && !canAutoFailoverProviderAuth
         ) continue;
         // Paseo auto-resume owns provider switching for Paseo chats (same chat,
-        // no continuation); only the in-place Ultrafast tier downgrade stays here.
-        if (thread.kind === "paseo" && !isCodexUltrafastAuth && autoResumeOwnsPaseoFailover(store.preferences())) continue;
+        // no continuation) when running on that host; only the in-place Ultrafast tier downgrade stays here.
+        if (thread.kind === "paseo" && !isCodexUltrafastAuth) {
+          const autoResumeYield = await shouldYieldPaseoFailoverToAutoResume(this, thread.meta?.serverId ?? parsePaseoThreadKey(thread.key)?.serverId);
+          if (autoResumeYield.skip) continue;
+        }
 
         const resetAtMs = Date.parse(thread.error?.resetAt ?? "");
         if (Number.isFinite(resetAtMs) && resetAtMs > started && resetAtMs - started <= 20 * MIN) continue;

@@ -11,7 +11,7 @@ import path from "node:path";
 import readline from "node:readline";
 import { promisify } from "node:util";
 import { clampText, redactSecrets, toIso } from "./contracts.js";
-import { clearProxyHealthCache, isPrivateProxyUrl, probeProxyAvailableProviders, proxyCacheKey } from "./proxy-health.js";
+import { clearProxyHealthCache, getCoolingProviders, getProviderCooldown, isPrivateProxyUrl, probeProxyAvailableProviders, proxyCacheKey } from "./proxy-health.js";
 
 const execFileAsync = promisify(execFile);
 
@@ -84,7 +84,7 @@ export async function readExhaustedLoadBalancerProviders({
 } = {}) {
   const cached = exhaustedProvidersCache.get(homeDir);
   if (!forceRefresh && cached && now >= cached.at && (now - cached.at) < FULL_CACHE_TTL_MS) {
-    return [...cached.value];
+    return [...new Set([...cached.value, ...getCoolingProviders(now)])];
   }
   const [authById, quotaGuard] = await Promise.all([
     readCliproxyAuthMetadata(homeDir),
@@ -117,7 +117,27 @@ export async function readExhaustedLoadBalancerProviders({
     }
   }
   exhaustedProvidersCache.set(homeDir, { at: now, value: exhausted });
-  return [...exhausted];
+  return [...new Set([...exhausted, ...getCoolingProviders(now)])];
+}
+
+function applyProviderCooldowns(providers, now) {
+  return providers.map((p) => {
+    const cd = getProviderCooldown(p.id, now);
+    if (!cd) return p;
+    const cooldownUntil = new Date(cd.until).toISOString();
+    const existingMs = Date.parse(p.nextResetAt ?? "");
+    const nextResetAt = Number.isFinite(existingMs) && existingMs > now && existingMs < cd.until
+      ? p.nextResetAt
+      : cooldownUntil;
+    const status = p.status === "healthy" || p.status === "unknown" ? "degraded" : p.status;
+    return {
+      ...p,
+      status,
+      nextResetAt,
+      coolingDown: true,
+      cooldownUntil
+    };
+  });
 }
 
 function getCachedSessionMetrics(filePath, size, mtimeMs) {
@@ -1124,6 +1144,7 @@ export async function collectLoadBalancerStatus({
   if (!forceRefresh && cached && now >= cached.at && (now - cached.at) < FULL_CACHE_TTL_MS) {
     return {
       ...cached.value,
+      providers: applyProviderCooldowns(cached.value.providers, now),
       smartModelRouting
     };
   }
@@ -1218,5 +1239,8 @@ export async function collectLoadBalancerStatus({
   };
 
   fullStatusCache.set(cacheKey, { at: now, value: payload });
-  return payload;
+  return {
+    ...payload,
+    providers: applyProviderCooldowns(payload.providers, now)
+  };
 }
