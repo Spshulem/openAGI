@@ -55,6 +55,7 @@ import { CodingWriteRouter } from "./coding/write-router.js";
 import { hasOwnerDirectiveLanguage } from "./fleet/owner-directives.js";
 import { CodingChatQueue } from "./coding/queue.js";
 import { PaseoStreamBridge } from "./coding/paseo-stream.js";
+import { defaultPaseoLiveHub, parsePaseoThreadKey } from "./fleet/paseo-live-stream.js";
 import { CODING_DIRECT_CAPABILITY_ID, DirectRunnerManager, createCodingDirectCapability } from "./coding/direct-runner/index.js";
 import { CodingAuthBroker } from "./coding/auth-broker.js";
 import { BrowserSessionBroker } from "./coding/browser/broker.js";
@@ -5376,6 +5377,11 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
             if (text) writeEvent("delta", { threadKey, text, ts });
             return;
           }
+          if (data.type === "thinking") {
+            const text = typeof data.text === "string" ? data.text : "";
+            if (text.trim()) writeEvent("thinking", { threadKey, text, ts });
+            return;
+          }
           if (data.type === "tool_step") {
             writeEvent("tool_step", {
               threadKey,
@@ -5410,9 +5416,15 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
           }
         };
 
+        let paseoLiveUnsub = null;
+        let remoteLiveStop = false;
+        let remoteFallbackActive = false;
         const cleanup = () => {
           if (closed) return;
           closed = true;
+          remoteLiveStop = true;
+          try { paseoLiveUnsub?.(); } catch { /* ignore */ }
+          paseoLiveUnsub = null;
           (runtime.events ?? events).off("coding-event", onCodingEvent);
           if (pollTimer) { clearInterval(pollTimer); pollTimer = null; }
           if (heartbeatTimer) { clearInterval(heartbeatTimer); heartbeatTimer = null; }
@@ -5464,12 +5476,62 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
         if (closed) return;
         (runtime.events ?? events).on("coding-event", onCodingEvent);
 
+        const isPaseoThread = Boolean(parsePaseoThreadKey(threadKey));
+        if (isPaseoThread && !supervisor.isRemote && supervisor.config?.paseo?.enabled) {
+          const liveHub = options.paseoLiveHub ?? defaultPaseoLiveHub;
+          const sub = liveHub.subscribe(
+            threadKey,
+            { config: supervisor.config, factory: options.paseoLiveFactory ?? null },
+            (evName, data) => {
+              if (closed) return;
+              if (evName === "state" && data?.status) lastStatus = data.status;
+              if (evName === "message" && data?.message && !recordSeen(data.message)) return;
+              writeEvent(evName, { threadKey, ...data });
+            }
+          );
+          paseoLiveUnsub = sub.unsubscribe;
+        } else if (isPaseoThread && supervisor.isRemote && typeof supervisor.pollThreadLiveEvents === "function") {
+          void (async () => {
+            let remoteCursor = 0;
+            while (!closed && !remoteLiveStop) {
+              try {
+                const res = await supervisor.pollThreadLiveEvents(threadKey, { after: remoteCursor, waitMs: 12_000 });
+                if (closed || remoteLiveStop) break;
+                if (res?.unsupported === true) {
+                  remoteFallbackActive = true;
+                  break;
+                }
+                if (Number.isInteger(res?.cursor) && res.cursor > remoteCursor) {
+                  remoteCursor = res.cursor;
+                }
+                const evs = Array.isArray(res?.events) ? res.events : [];
+                for (const ev of evs) {
+                  if (!ev?.event) continue;
+                  const payload = ev.data ?? {};
+                  if (ev.event === "state" && payload.status) lastStatus = payload.status;
+                  if (ev.event === "message" && payload.message && !recordSeen(payload.message)) continue;
+                  writeEvent(ev.event, { threadKey, ...payload });
+                }
+                if (evs.length === 0) {
+                  await new Promise((r) => setTimeout(r, 100));
+                }
+              } catch {
+                if (closed || remoteLiveStop) break;
+                remoteFallbackActive = true;
+                await new Promise((r) => setTimeout(r, 1_500));
+              }
+            }
+          })();
+        }
+
         // Event-driven updates + low-frequency fallback poll for remote/non-coding
         // threads instead of hitting getState()/Paseo WS every 2.5s unconditionally.
         let lastLiveRefreshAt = Date.now();
         const runThreadPoll = async () => {
           if (closed || pollInFlight) return;
           if (matchChatIds.size > 0 && !supervisor.isRemote) return;
+          if (isPaseoThread && supervisor.isRemote && !remoteFallbackActive) return;
+          if (paseoLiveUnsub) return;
           pollInFlight = true;
           try {
             const detail = typeof supervisor.threadDetail === "function"

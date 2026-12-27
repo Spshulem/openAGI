@@ -1502,7 +1502,7 @@ export async function deliverPaseo(args = {}) {
   return receipt.files && result?.status === "sent" ? { ...result, uploadedFiles: receipt.files } : result;
 }
 
-async function deliverPaseoOnce({ config, thread, text, store, actionId, base, factory, ownerChoice = null, expectedPermissionId = null, images = null, recoverDisconnected = true, queue = false, holdOnPermission = false, noPermissionReply = false, supervisorOwnAnswer = false, files = null, blobs = null, receiptHolder = null } = {}) {
+async function deliverPaseoOnce({ config, thread, text, store, actionId, base, factory, ownerChoice = null, expectedPermissionId = null, images = null, recoverDisconnected = true, queue = false, holdOnPermission = false, noPermissionReply = false, supervisorOwnAnswer = false, files = null, blobs = null, receiptHolder = null, fastAck = false } = {}) {
   const blocked = detail => ({ status: "blocked", route: "paseo-send", actionId, detail });
   const ownerInitiated = OWNER_PLAYBOOKS.has(base?.playbook);
   const silentStuckRecovery = !ownerInitiated
@@ -1894,6 +1894,32 @@ async function deliverPaseoOnce({ config, thread, text, store, actionId, base, f
         ...(nonEmpty(response?.turnId) ? { turnId: response.turnId } : {}),
       };
       writeJsonAtomic(file, correlated);
+      if (ownerInitiated && fastAck === true && !statusCheckFor) {
+        const ackMessageId = correlated.clientMessageId ?? messageId;
+        const bgTimer = setTimeout(() => {
+          checkPaseoReceipt({
+            config,
+            thread,
+            store,
+            messageHash: correlated.messageHash,
+            messageId: ackMessageId,
+            factory,
+            timeoutMs: 20_000
+          }).catch(() => {});
+        }, 1_500);
+        bgTimer.unref?.();
+        return {
+          status: "sent",
+          route: "paseo-send",
+          actionId,
+          messageId: ackMessageId,
+          fastAck: true,
+          ...(correlated.providerMessageId ? { providerMessageId: correlated.providerMessageId } : {}),
+          ...(correlated.turnId ? { turnId: correlated.turnId } : {}),
+          ...(normalizedImages.length ? { attachedImages: normalizedImages.length } : {}),
+          detail: normalizedImages.length ? `Sent ${normalizedImages.length} image(s) to agent.` : "Sent to agent."
+        };
+      }
       const turnOutcome = await waitForPaseoTurn(ref, correlated, signal, save, {
         ownerInitiated: ownerInitiated || silentStuckRecovery,
         onSawOwn: () => { sawOwnBeforeAbort = true; }

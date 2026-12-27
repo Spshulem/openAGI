@@ -8983,7 +8983,7 @@ Command preview: ${card.command ?? "(not supplied)"}`,
     return resolved;
   }
 
-  async _deliverOwnerMessage(threadKey, text, { deadlineAt = null, queue = null, images = null, files = null, recoverDisconnected = false, goalId = null, ownerChoice = null, key = null, resume = false, questionId = null, questionAnswer = null, questionItemIds = null, exactThread = false, noDurableHold = false, sensitive = false, originMessageId = null, replyToMessageId = null, threadRootId = null, originTextSnippet = null, actor = null } = {}) {
+  async _deliverOwnerMessage(threadKey, text, { deadlineAt = null, queue = null, images = null, files = null, recoverDisconnected = false, goalId = null, ownerChoice = null, key = null, resume = false, questionId = null, questionAnswer = null, questionItemIds = null, exactThread = false, noDurableHold = false, sensitive = false, originMessageId = null, replyToMessageId = null, threadRootId = null, originTextSnippet = null, actor = null, fastAck = false } = {}) {
     const held = (questionId ? this.questionDirective(this.store.question(questionId), "act") : null) ?? this.ownerDirective({ threadKey }, "act");
     if (held) return { delivery: { status: "blocked", route: null, detail: directiveReason(held.kind) } };
     const blockDurableText = noDurableHold === true || sensitive === true;
@@ -9352,7 +9352,8 @@ Command preview: ${card.command ?? "(not supplied)"}`,
       // A prompt that opened after the last scan: the live check holds the
       // words (status busy, permissionRequired) instead of refusing them.
       ...(isPaseoSend && !resume && ownerChoice == null ? { holdOnPermission: blockDurableText ? true : "tool" } : {}),
-      ...(resume || blockDurableText ? { noPermissionReply: true } : {})
+      ...(resume || blockDurableText ? { noPermissionReply: true } : {}),
+      ...(fastAck === true ? { fastAck: true } : {})
     }).catch((error) => ({ status: "blocked", unconfirmed: true, route,
       detail: `the send stopped before it was confirmed (${clampText(redactSecrets(String(error?.message ?? error ?? "unknown error")), 120)}); it may have reached the agent. Not sent again so it cannot arrive twice` }));
     if (isPaseoSend && !resume && ownerChoice == null && delivery?.status === "busy" && delivery?.permissionRequired === true) {
