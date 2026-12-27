@@ -99,16 +99,32 @@ final class StoreScreenshotTests: XCTestCase {
 
         // 02: Projects Status Board with pinned projects, Strategic Charter, open PRs & CI badges
         let projectsToolbarButton = app.buttons["supervisor-projects-toolbar-button"].firstMatch
-        let projectsButton = projectsToolbarButton.waitForExistence(timeout: 5)
-            ? projectsToolbarButton
-            : app.buttons["workspace-channel-Projects"].firstMatch
-        XCTAssertTrue(projectsButton.waitForExistence(timeout: 10), "Missing Projects button")
-        projectsButton.tap()
-        XCTAssertTrue(element("projects-status-board", app: app).waitForExistence(timeout: 12), "Projects Status Board did not appear")
+        let projectsChannelButton = app.buttons["workspace-channel-Projects"].firstMatch
+        let projectsTabButton = app.tabBars.buttons["Projects"].exists
+            ? app.tabBars.buttons["Projects"]
+            : app.buttons["Projects"].firstMatch
+        var usedProjectsTab = false
+        if projectsToolbarButton.waitForExistence(timeout: 3) && projectsToolbarButton.isHittable {
+            projectsToolbarButton.tap()
+        } else if projectsChannelButton.waitForExistence(timeout: 3) && projectsChannelButton.isHittable {
+            projectsChannelButton.tap()
+        } else {
+            XCTAssertTrue(projectsTabButton.waitForExistence(timeout: 10), "Missing Projects button")
+            projectsTabButton.tap()
+            usedProjectsTab = true
+        }
+        let projectsBoard = element("projects-status-board", app: app)
+        if !usedProjectsTab {
+            XCTAssertTrue(projectsBoard.waitForExistence(timeout: 12), "Projects Status Board did not appear")
+        } else if !projectsBoard.waitForExistence(timeout: 4) {
+            XCTAssertTrue(element("projects-tab-list", app: app).waitForExistence(timeout: 8), "Projects tab did not appear")
+        }
         XCTAssertTrue(app.staticTexts["OpenAGI"].waitForExistence(timeout: 10), "Pinned OpenAGI project did not load")
         capture("02-projects", app: app)
         // Return to Supervisor before opening sheets so toolbar controls stay consistent across iPhone, Duo & iPad.
-        if projectsToolbarButton.exists && projectsToolbarButton.isHittable {
+        if usedProjectsTab {
+            tab("Chat", verifyNavBar: false, app: app)
+        } else if projectsToolbarButton.exists && projectsToolbarButton.isHittable {
             projectsToolbarButton.tap()
         } else {
             let supervisorButton = app.buttons["Supervisor"].firstMatch

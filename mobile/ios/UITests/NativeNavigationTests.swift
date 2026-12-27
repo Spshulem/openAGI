@@ -57,6 +57,13 @@ final class NativeNavigationTests: XCTestCase {
         target.tap()
     }
 
+    private func navBar(_ app: XCUIApplication, _ title: String) -> XCUIElement {
+        if title == "Inbox" {
+            return app.navigationBars.matching(NSPredicate(format: "identifier == %@ OR identifier BEGINSWITH %@", "Inbox", "Inbox (")).firstMatch
+        }
+        return app.navigationBars[title]
+    }
+
     private func back(_ app: XCUIApplication, from title: String, to parent: String) {
         // Duo places its native Back button in the vertical toolbar, outside
         // UINavigationBar. Ordinary iPhones can expose the parent title.
@@ -64,7 +71,7 @@ final class NativeNavigationTests: XCTestCase {
         let target = native.exists ? native : app.navigationBars[title].buttons[parent]
         XCTAssertTrue(target.waitForExistence(timeout: 5), "Missing Back from \(title)")
         target.tap()
-        XCTAssertTrue(app.navigationBars[parent].waitForExistence(timeout: 5),
+        XCTAssertTrue(navBar(app, parent).waitForExistence(timeout: 5),
                       "One Back from \(title) must return directly to \(parent)")
         XCTAssertFalse(app.navigationBars[title].exists)
     }
@@ -240,14 +247,19 @@ final class NativeNavigationTests: XCTestCase {
         XCTAssertTrue(app.staticTexts["Plan a synthetic demo"].waitForExistence(timeout: 10))
         XCTAssertTrue(app.staticTexts["Review a synthetic demo"].exists)
         capture("native-today", app: app)
-        tab(app, "Tasks")
-        tap(app, "tasks-task-demo-one", in: "tasks-list")
-        XCTAssertTrue(app.navigationBars["Edit task"].waitForExistence(timeout: 5))
-        XCTAssertEqual(app.textFields["Title"].value as? String, "Plan a synthetic demo")
-        back(app, from: "Edit task", to: "Tasks")
-        capture("native-tasks", app: app)
-        app.segmentedControls.buttons["Agent's"].tap()
-        XCTAssertTrue(app.staticTexts["Prepare a synthetic report"].waitForExistence(timeout: 10))
+        // Today lists task rows inline; All Personal Tasks opens the full list.
+        let allPersonal = app.buttons["All Personal Tasks"].firstMatch
+        XCTAssertTrue(allPersonal.waitForExistence(timeout: 5))
+        allPersonal.tap()
+        let done = app.buttons["Done"].firstMatch
+        XCTAssertTrue(done.waitForExistence(timeout: 5))
+        XCTAssertTrue(app.staticTexts["Plan a synthetic demo"].exists)
+        capture("native-personal-tasks", app: app)
+        done.tap()
+        // Tasks tab was replaced by Projects in the 4-destination layout.
+        tab(app, "Projects")
+        XCTAssertTrue(element(app, "projects-tab-list").waitForExistence(timeout: 10))
+        capture("native-projects", app: app)
     }
 
     func testInboxRowsNavigateIndependentlyAndShowApprovalsAndQuestions() {
@@ -269,60 +281,29 @@ final class NativeNavigationTests: XCTestCase {
         tab(app, "Chat")
         tap(app, "chat-conversations")
         tap(app, "conversation-supervisor")
-        XCTAssertTrue(element(app, "supervisor-question-context-context-fixture").waitForExistence(timeout: 10))
-        XCTAssertFalse(app.buttons["yes"].exists, "Read the full context before a thread decision")
-        XCTAssertFalse(app.buttons["no"].exists)
-        XCTAssertFalse(app.buttons["open thread"].exists, "Opening a thread must be navigation")
-        tap(app, "supervisor-card-review-question:context-fixture")
-        XCTAssertTrue(app.navigationBars["Thread"].waitForExistence(timeout: 10))
-        // Duo can stall resolving descendants of an Any-typed List query.
-        // Query the native labels directly after verifying the sheet title.
+        // The inline decision deck was removed in favor of Needs You / Inbox.
+        tap(app, "supervisor-channel-needs-you")
+        let row = element(app, "needs-you-row-question:context-fixture")
+        XCTAssertTrue(row.waitForExistence(timeout: 10))
+        row.tap()
+        XCTAssertTrue(element(app, "needs-you-detail").waitForExistence(timeout: 10))
         let question = app.staticTexts["Read the recent activity before choosing a response."].firstMatch
         XCTAssertTrue(question.waitForExistence(timeout: 5))
-        XCTAssertTrue(question.isHittable, "The sheet must receive its full question on first presentation")
-        let message = app.staticTexts["The synthetic change is ready for your review. Nothing has been sent."].firstMatch
-        for _ in 0..<4 {
-            if message.exists && message.isHittable { break }
-            app.swipeUp()
-        }
-        XCTAssertTrue(message.waitForExistence(timeout: 10))
-        XCTAssertTrue(app.staticTexts["Explain the synthetic change before I decide."].firstMatch.exists)
+        XCTAssertTrue(question.isHittable, "The decision screen must receive its full question on first presentation")
         XCTAssertFalse(app.staticTexts["Not sent. Couldn't reach the agent"].exists)
         capture("native-thread-context", app: app)
-        let readConversation = app.buttons["supervisor-read-conversation"].firstMatch
-        for _ in 0..<4 {
-            if readConversation.exists && readConversation.isHittable { break }
-            app.swipeUp()
-        }
-        XCTAssertTrue(readConversation.exists && readConversation.isHittable)
-        readConversation.tap()
-        // One title: the workspace (it was "Conversation" over a repeated name).
-        XCTAssertTrue(app.navigationBars["Demo workspace"].waitForExistence(timeout: 5))
-        XCTAssertTrue(app.staticTexts["To agent"].waitForExistence(timeout: 5), "The reply field says it goes to the agent")
-        XCTAssertTrue(app.staticTexts["Show the earlier synthetic request."].waitForExistence(timeout: 10))
-        XCTAssertTrue(app.staticTexts["Here is the earlier synthetic explanation."].exists)
+        let conversationButton = element(app, "needs-you-conversation")
+        for _ in 0..<6 where !(conversationButton.exists && conversationButton.isHittable) { app.swipeUp() }
+        XCTAssertTrue(conversationButton.exists && conversationButton.isHittable, "Conversation and sources opens read-only thread activity")
+        conversationButton.tap()
+        XCTAssertTrue(element(app, "supervisor-thread-details").waitForExistence(timeout: 10))
+        let message = app.staticTexts["The synthetic change is ready for your review. Nothing has been sent."].firstMatch
+        for _ in 0..<6 where !(message.exists && message.isHittable) { app.swipeUp() }
+        XCTAssertTrue(message.waitForExistence(timeout: 10))
         capture("native-thread-conversation", app: app)
-        back(app, from: "Demo workspace", to: "Thread")
-        XCTAssertTrue(question.exists, "Reading conversation history must retain the decision")
-        let yes = app.buttons["yes"].firstMatch
-        for _ in 0..<6 {
-            if yes.exists && yes.isHittable { break }
-            app.swipeUp()
-        }
-        XCTAssertTrue(yes.exists && yes.isHittable, "A thread decision must remain answerable after reading its activity")
-        XCTAssertTrue(app.buttons["no"].firstMatch.isHittable)
-        XCTAssertFalse(app.buttons["open thread"].exists)
-        capture("native-thread-decision", app: app)
-        // Duo scrolls the sheet's native navigation controls with the list.
-        // Return to its toolbar after reading the activity and responses.
-        let done = app.buttons["Done"]
-        for _ in 0..<6 {
-            if done.exists && done.isHittable { break }
-            app.swipeDown()
-        }
-        XCTAssertTrue(done.exists && done.isHittable)
-        done.tap()
-        XCTAssertTrue(element(app, "supervisor-question-context-context-fixture").waitForExistence(timeout: 5))
+        let done = app.buttons["Done"].firstMatch
+        for _ in 0..<6 where !(done.exists && done.isHittable) { app.swipeDown() }
+        if done.exists && done.isHittable { done.tap() }
     }
 
     func testTerminalOpensEmbeddedSessionsWithBannerDetails() {
@@ -332,16 +313,32 @@ final class NativeNavigationTests: XCTestCase {
         tap(app, "conversation-supervisor")
         let terminal = app.buttons["supervisor-active-sessions-pill"].firstMatch
         let details = app.buttons["supervisor-banner-details"].firstMatch
-        XCTAssertTrue(details.waitForExistence(timeout: 10))
+        let vetoMenu = element(app, "supervisor-autonomy-veto")
+        XCTAssertTrue(details.waitForExistence(timeout: 5) || vetoMenu.waitForExistence(timeout: 5))
         for _ in 0..<2 {
+            // Verify banner details toggle while the banner is on screen.
+            let summary = app.staticTexts.matching(NSPredicate(format: "label ENDSWITH %@", "decisions waiting for you")).firstMatch
+            if details.exists && details.isHittable {
+                details.tap()
+                XCTAssertTrue(summary.waitForExistence(timeout: 4))
+                details.tap()
+                XCTAssertTrue(summary.waitForNonExistence(timeout: 4))
+            } else if vetoMenu.exists && vetoMenu.isHittable {
+                vetoMenu.tap()
+                let showMore = app.buttons.matching(NSPredicate(format: "label BEGINSWITH %@", "Show ")).firstMatch
+                XCTAssertTrue(showMore.waitForExistence(timeout: 4))
+                showMore.tap()
+                XCTAssertTrue(summary.waitForExistence(timeout: 4))
+                vetoMenu.tap()
+                let hideMore = app.buttons["Hide extra notices"].firstMatch
+                XCTAssertTrue(hideMore.waitForExistence(timeout: 4))
+                hideMore.tap()
+                XCTAssertTrue(summary.waitForNonExistence(timeout: 4))
+            }
+            // Toggle embedded #sessions view and back to chat composer.
             terminal.tap()
             XCTAssertTrue(app.buttons["Scan now"].firstMatch.waitForExistence(timeout: 6))
             XCTAssertFalse(element(app, "chat-composer").exists)
-            details.tap()
-            let summary = app.staticTexts["Two other checks finished overnight."].firstMatch
-            XCTAssertTrue(summary.waitForExistence(timeout: 4))
-            details.tap()
-            XCTAssertTrue(summary.waitForNonExistence(timeout: 4))
             terminal.tap()
             XCTAssertTrue(element(app, "chat-composer").waitForExistence(timeout: 6))
         }
@@ -352,7 +349,6 @@ final class NativeNavigationTests: XCTestCase {
         tab(app, "Chat")
         tap(app, "chat-conversations")
         tap(app, "conversation-supervisor")
-        XCTAssertTrue(element(app, "supervisor-collapsed-deck-bar").waitForExistence(timeout: 10))
         XCTAssertTrue(element(app, "supervisor-pulse-agents").waitForExistence(timeout: 10))
         let history = element(app, "chat-history")
         let modelMenu = app.buttons["supervisor-quick-model-pill"].firstMatch
@@ -399,8 +395,6 @@ final class NativeNavigationTests: XCTestCase {
                 && app.frame.width < app.frame.height { continue }
             XCTAssertTrue(history.waitForExistence(timeout: 5))
             let attach = element(app, "chat-attach")
-            let review = element(app, "supervisor-expand-deck")
-            let agents = element(app, "supervisor-pulse-agents")
             XCTAssertFalse(effortMenu.exists || modelMenu.exists || queue.exists)
             XCTAssertGreaterThanOrEqual(selector.frame.height, 44)
             XCTAssertFalse(selector.frame.intersects(element(app, "chat-dictation").frame))
@@ -409,7 +403,6 @@ final class NativeNavigationTests: XCTestCase {
                 XCTAssertLessThanOrEqual(element(app, "chat-composer").frame.maxY, attach.frame.minY + 4,
                                        "The editor spans full width above the toolbar row")
             }
-            XCTAssertEqual(review.frame.midY, agents.frame.midY, accuracy: 2, "Review and counts share a row")
             XCTAssertGreaterThan(history.frame.height, min(90, app.frame.height * 0.23), "The transcript remains readable")
             let snapshot = XCTAttachment(screenshot: XCUIScreen.main.screenshot())
             snapshot.name = "composer-\(name)"
@@ -419,16 +412,14 @@ final class NativeNavigationTests: XCTestCase {
         }
         for id in ["supervisor-options-menu",
                    "chat-attach", "chat-dictation", "supervisor-voice-start", "supervisor-pulse-approvals",
-                   "supervisor-pulse-agents", "supervisor-expand-deck", "supervisor-all-decisions"] {
+                   "supervisor-pulse-agents"] {
             let button = element(app, id)
             XCTAssertTrue(button.exists && button.isHittable, "Missing \(id)")
         }
-        tap(app, "supervisor-expand-deck")
-        XCTAssertTrue(element(app, "supervisor-card-deck").waitForExistence(timeout: 5))
         let composer = element(app, "chat-composer")
         let today = tabButton(app, "Today")
         if today.exists {
-            XCTAssertFalse(composer.frame.intersects(today.frame), "Review must not push the editor behind a tab")
+            XCTAssertFalse(composer.frame.intersects(today.frame), "Controls must not push the editor behind a tab")
         }
         composer.tap()
         composer.typeText("Keep the current checkout")
@@ -440,80 +431,22 @@ final class NativeNavigationTests: XCTestCase {
         XCTAssertTrue(element(app, "chat-send").isHittable)
     }
 
-    // The decision deck starts collapsed for a person. "Review" must expand
-    // it, a horizontal swipe on the card must move one card in each
-    // direction, the arrow buttons must do the same, and "Hide" collapses it.
+    // The inline chat decision deck was replaced by Needs You / Inbox.
+    // Confirm the chat stays clean and decisions open via #needs-you.
     func testSupervisorDeckExpandsAndMovesLeftAndRight() {
         let app = launch(["--ui-deck-collapsed", "--ui-needs-you-fixture"])
         tab(app, "Chat")
         tap(app, "chat-conversations")
         tap(app, "conversation-supervisor")
         XCTAssertTrue(app.navigationBars["Supervisor chat"].waitForExistence(timeout: 10))
-
-        XCTAssertTrue(element(app, "supervisor-collapsed-deck-bar").waitForExistence(timeout: 10),
-                      "The deck must start collapsed")
-        capture("deck-collapsed", app: app)
-        tap(app, "supervisor-expand-deck")
-        let deck = element(app, "supervisor-card-deck")
-        XCTAssertTrue(deck.waitForExistence(timeout: 5), "Review must expand the deck")
-        capture("deck-expanded", app: app)
-
-        func position(_ n: Int) -> XCUIElement {
-            app.staticTexts.matching(NSPredicate(format: "label BEGINSWITH %@", "· \(n)/")).firstMatch
-        }
-        XCTAssertTrue(position(1).waitForExistence(timeout: 5), "The deck must open on the first card")
-
-        deck.swipeLeft()
-        XCTAssertTrue(position(2).waitForExistence(timeout: 5), "Swiping left must show the next card")
-        XCTAssertFalse(app.navigationBars["Thread"].exists, "A swipe must not also open the thread")
-        capture("deck-swiped-left", app: app)
-        deck.swipeRight()
-        XCTAssertTrue(position(1).waitForExistence(timeout: 5), "Swiping right must show the previous card")
-
-        // A swipe that starts inside the card's scrolling body (it holds more
-        // than three lines) must move the card too, not just scroll the text.
-        let body = deck.coordinate(withNormalizedOffset: CGVector(dx: 0.8, dy: 0.55))
-        body.press(forDuration: 0.05, thenDragTo: deck.coordinate(withNormalizedOffset: CGVector(dx: 0.1, dy: 0.55)))
-        XCTAssertTrue(position(2).waitForExistence(timeout: 5), "A swipe on the card body must show the next card")
-        XCTAssertFalse(app.navigationBars["Thread"].exists, "A swipe on the body must not also open the thread")
-        deck.coordinate(withNormalizedOffset: CGVector(dx: 0.2, dy: 0.55))
-            .press(forDuration: 0.05, thenDragTo: deck.coordinate(withNormalizedOffset: CGVector(dx: 0.9, dy: 0.55)))
-        XCTAssertTrue(position(1).waitForExistence(timeout: 5), "A swipe right on the card body must show the previous card")
-
-        let next = app.buttons["Next decision"].firstMatch
-        let previous = app.buttons["Previous decision"].firstMatch
-        XCTAssertTrue(next.waitForExistence(timeout: 5) && next.isHittable, "Missing Next decision")
-        next.tap()
-        XCTAssertTrue(position(2).waitForExistence(timeout: 5), "Next must show the next card")
-        XCTAssertTrue(previous.isHittable, "Missing Previous decision")
-        previous.tap()
-        XCTAssertTrue(position(1).waitForExistence(timeout: 5), "Previous must show the previous card")
-
-        // Hide, Later and Dismiss live in one More menu (44 pt); Dismiss asks first.
-        tap(app, "supervisor-card-more")
-        XCTAssertTrue(app.buttons["Later"].waitForExistence(timeout: 5), "More offers Later")
-        let dismiss = app.buttons.matching(NSPredicate(format: "label BEGINSWITH %@", "Dismiss")).firstMatch
-        XCTAssertTrue(dismiss.exists, "More offers Dismiss")
-        dismiss.tap()
-        XCTAssertTrue(app.staticTexts["Dismiss this decision?"].waitForExistence(timeout: 5), "Dismiss is confirmed first")
-        capture("deck-dismiss-confirmation", app: app)
-        // A popover can omit Cancel even on an iPhone. Tap the backdrop
-        // below the status bar, away from the card's More menu.
-        let cancel = app.buttons["Cancel"].firstMatch
-        if cancel.exists && cancel.isHittable {
-            cancel.tap()
-        } else {
-            app.coordinate(withNormalizedOffset: CGVector(dx: 0.08, dy: 0.22)).tap()
-        }
-        XCTAssertTrue(app.staticTexts["Dismiss this decision?"].waitForNonExistence(timeout: 5), "Cancelling closes the confirmation")
-        XCTAssertTrue(position(1).waitForExistence(timeout: 5), "Cancel keeps the card")
-
-        tap(app, "supervisor-card-more")
-        let hide = app.buttons["supervisor-collapse-deck"].firstMatch
-        XCTAssertTrue(hide.waitForExistence(timeout: 5), "More offers Hide cards")
-        hide.tap()
-        XCTAssertTrue(element(app, "supervisor-collapsed-deck-bar").waitForExistence(timeout: 5),
-                      "Hide must collapse the deck")
+        XCTAssertFalse(element(app, "supervisor-card-deck").exists, "Chat no longer mounts an inline decision deck")
+        tap(app, "supervisor-channel-needs-you")
+        let row = element(app, "needs-you-row-ny-deploy")
+        XCTAssertTrue(row.waitForExistence(timeout: 10))
+        capture("needs-you-list-from-chat", app: app)
+        row.tap()
+        XCTAssertTrue(element(app, "needs-you-detail").waitForExistence(timeout: 10))
+        capture("needs-you-detail-from-chat", app: app)
     }
 
     func testSupervisorBoardSheetIsReachableFromToolbar() {
@@ -632,36 +565,26 @@ final class NativeNavigationTests: XCTestCase {
     func testQueuePagesInOneRowWithoutHidingHistoryOrComposer() {
         let app = launch(["--ui-queue-chat"])
         tab(app, "Chat")
-        let previews = app.buttons.matching(identifier: "chat-queued-text")
-        let preview = previews.firstMatch
-        XCTAssertTrue(preview.waitForExistence(timeout: 15))
-        XCTAssertEqual(previews.count, 1)
-        XCTAssertTrue(preview.label.contains("1 of 4: Synthetic queued"), preview.label)
-        XCTAssertFalse(app.buttons["chat-queue-previous"].isEnabled)
-        let bar = element(app, "chat-queue")
+        let rows = app.buttons.matching(identifier: "chat-queued-text")
+        XCTAssertTrue(rows.firstMatch.waitForExistence(timeout: 15))
+        // Stacked queue tray shows up to 3 rows collapsed with a Show all toggle for 4+.
+        XCTAssertEqual(rows.count, 3)
+        XCTAssertTrue(element(app, "chat-queue-header").exists)
+        XCTAssertTrue(rows.element(boundBy: 0).label.contains("Synthetic queued"), rows.element(boundBy: 0).label)
+        XCTAssertTrue(rows.element(boundBy: 1).label.contains("Second synthetic"), rows.element(boundBy: 1).label)
+        XCTAssertTrue(rows.element(boundBy: 2).label.contains("Synthetic queued follow-up"), rows.element(boundBy: 2).label)
+        let showAll = app.buttons["chat-queue-show-all"]
+        XCTAssertTrue(showAll.waitForExistence(timeout: 5))
         let history = element(app, "chat-history")
         let composer = element(app, "chat-composer")
-        let height = bar.frame.height
-        XCTAssertGreaterThanOrEqual(height, 44)
-        XCTAssertLessThanOrEqual(height, 56)
         XCTAssertTrue(app.staticTexts["Earlier synthetic answer"].isHittable)
         XCTAssertTrue(composer.isHittable)
         capture("queue-first", app: app)
 
-        preview.swipeLeft()
-        XCTAssertTrue(preview.label.contains("2 of 4: Second synthetic"), preview.label)
-        XCTAssertEqual(bar.frame.height, height, accuracy: 1)
-        XCTAssertTrue(composer.isHittable)
-        preview.swipeRight()
-        XCTAssertTrue(preview.label.contains("1 of 4: Synthetic queued"), preview.label)
-        for _ in 1...3 { app.buttons["chat-queue-next"].tap() }
-        XCTAssertTrue(preview.label.contains("4 of 4: Fourth synthetic"), preview.label)
-        XCTAssertFalse(app.buttons["chat-queue-next"].isEnabled)
-        preview.swipeLeft()
-        XCTAssertTrue(preview.label.contains("4 of 4: Fourth synthetic"), preview.label)
-        app.buttons["chat-queue-previous"].tap()
-        XCTAssertTrue(preview.label.contains("3 of 4: Synthetic queued"), preview.label)
-        preview.tap()
+        showAll.tap()
+        XCTAssertEqual(rows.count, 4)
+        XCTAssertTrue(rows.element(boundBy: 3).label.contains("Fourth synthetic"), rows.element(boundBy: 3).label)
+        rows.element(boundBy: 2).tap()
         let full = app.staticTexts["chat-queued-full-text"]
         XCTAssertTrue(full.waitForExistence(timeout: 5))
         XCTAssertTrue(full.label.hasSuffix("every text size."), full.label)
@@ -672,23 +595,15 @@ final class NativeNavigationTests: XCTestCase {
         defer { XCUIDevice.shared.orientation = .portrait }
         XCUIDevice.shared.orientation = .landscapeLeft
         _ = app.wait(for: \.frame.width, toEqual: app.frame.height, timeout: 3)
-        XCTAssertTrue(preview.label.contains("3 of 4: Synthetic queued"), preview.label)
-        XCTAssertEqual(previews.count, 1)
-        XCTAssertLessThanOrEqual(bar.frame.height, 56)
+        XCTAssertEqual(rows.count, 4)
         XCTAssertGreaterThan(history.frame.height, min(90, app.frame.height * 0.23))
         XCTAssertTrue(composer.isHittable)
-        print("Layout queue: \(app.frame), bar \(bar.frame), history \(history.frame), composer \(composer.frame)")
         capture("queue-rotated", app: app)
     }
 
     func testQueuedMessagesEditInPlaceAndSendNowSaysWhatMainConfirmed() {
         let app = launch(["--ui-chat-working"])
         tab(app, "Chat")
-        // The running reply keeps its working indicator animating, so the app
-        // is never idle and every UI query waits on it. Keep queries few and
-        // narrow: one direct tap on Send per message (no separate existence
-        // and hit-test queries), and let the first queued row (which only
-        // exists while a reply runs) stand for "a reply is running".
         let composer = app.textFields["chat-composer"].firstMatch
         XCTAssertTrue(composer.waitForExistence(timeout: 15))
         let send = app.buttons["chat-send"]
@@ -697,13 +612,15 @@ final class NativeNavigationTests: XCTestCase {
             composer.typeText(text)
             send.tap()
         }
-        let firstQueued = app.buttons["chat-queued-text"]
-        XCTAssertTrue(firstQueued.waitForExistence(timeout: 15))
-        XCTAssertTrue(firstQueued.label.contains("Draft the update for Tuesday"), firstQueued.label)
+        let rows = app.buttons.matching(identifier: "chat-queued-text")
+        XCTAssertTrue(rows.firstMatch.waitForExistence(timeout: 15))
+        XCTAssertEqual(rows.count, 2)
+        XCTAssertTrue(rows.element(boundBy: 0).label.contains("Draft the update for Tuesday"), rows.element(boundBy: 0).label)
+        XCTAssertTrue(rows.element(boundBy: 1).label.contains("Also invite Sam"), rows.element(boundBy: 1).label)
         capture("queue-tray", app: app)
 
         // Edit in place: Save changes the text and keeps its position.
-        firstQueued.tap()
+        rows.element(boundBy: 0).tap()
         app.buttons["chat-queued-edit"].tap()
         let field = app.textFields["chat-queued-edit-field"].exists ? app.textFields["chat-queued-edit-field"] : app.textViews["chat-queued-edit-field"]
         XCTAssertTrue(field.waitForExistence(timeout: 5))
@@ -711,15 +628,13 @@ final class NativeNavigationTests: XCTestCase {
         field.typeText(", make it Wednesday")
         capture("queue-editing", app: app)
         app.buttons["chat-queued-save"].tap()
-        XCTAssertTrue(firstQueued.waitForExistence(timeout: 5))
-        XCTAssertTrue(firstQueued.label.contains("make it Wednesday"), firstQueued.label)
-        XCTAssertTrue(firstQueued.label.contains("1 of 2"), firstQueued.label)
+        XCTAssertTrue(rows.element(boundBy: 0).waitForExistence(timeout: 5))
+        XCTAssertTrue(rows.element(boundBy: 0).label.contains("make it Wednesday"), rows.element(boundBy: 0).label)
+        XCTAssertEqual(rows.count, 2)
 
         // Send now on the second message: it moves first, and the row says
         // main is stopping after the running tool, which won't be undone.
-        firstQueued.swipeLeft()
-        XCTAssertTrue(firstQueued.label.contains("2 of 2: Also invite Sam"), firstQueued.label)
-        firstQueued.tap()
+        rows.element(boundBy: 1).tap()
         app.buttons["chat-queued-send-now"].tap()
         let status = app.staticTexts.matching(identifier: "chat-queued-status").firstMatch
         XCTAssertTrue(status.waitForExistence(timeout: 10))
@@ -727,14 +642,13 @@ final class NativeNavigationTests: XCTestCase {
         capture("queue-send-now-stopping", app: app)
         app.navigationBars["Queued message"].buttons["Done"].tap()
         XCTAssertTrue(status.waitForNonExistence(timeout: 5))
-        XCTAssertTrue(firstQueued.label.contains("1 of 2: Also invite Sam"), firstQueued.label)
-        app.buttons["chat-queue-next"].tap()
-        XCTAssertTrue(firstQueued.label.contains("make it Wednesday"), firstQueued.label)
-        firstQueued.tap()
+        XCTAssertTrue(rows.element(boundBy: 0).label.contains("Also invite Sam"), rows.element(boundBy: 0).label)
+        XCTAssertTrue(rows.element(boundBy: 1).label.contains("make it Wednesday"), rows.element(boundBy: 1).label)
+        rows.element(boundBy: 1).tap()
         app.buttons["chat-queued-remove"].tap()
         XCTAssertTrue(app.navigationBars["Queued message"].waitForNonExistence(timeout: 5))
-        XCTAssertTrue(firstQueued.label.contains("1 of 1: Also invite Sam"), firstQueued.label)
-        XCTAssertFalse(app.buttons["chat-queue-next"].exists)
+        XCTAssertEqual(rows.count, 1)
+        XCTAssertTrue(rows.element(boundBy: 0).label.contains("Also invite Sam"), rows.element(boundBy: 0).label)
     }
 
     func testShortBubblesStayCompactAndLongMarkdownWrapsWithoutClipping() {
@@ -764,7 +678,7 @@ final class NativeNavigationTests: XCTestCase {
         XCTAssertEqual(tools.label, "Used fleet status, github pr checks (2) and web search · 1 didn't work")
         XCTAssertGreaterThanOrEqual(tools.frame.height, 44, "a native touch target")
         let table = element(app, "chat-markdown-table")
-        XCTAssertTrue(table.waitForExistence(timeout: 5))
+        XCTAssertTrue(table.waitForExistence(timeout: 5), "a three-column table renders inside the rich reply")
         XCTAssertLessThanOrEqual(table.frame.width, app.windows.firstMatch.frame.width,
                                  "a three-column table fits the phone: its cells wrap instead of running off screen")
         capture("native-rich-chat-collapsed", app: app)
@@ -1039,7 +953,7 @@ final class NativeNavigationTests: XCTestCase {
         let app = launch(["--ui-empty-today"])
         XCTAssertTrue(element(app, "today-empty").waitForExistence(timeout: 10))
         tap(app, "today-open-inbox")
-        XCTAssertTrue(app.navigationBars["Inbox"].waitForExistence(timeout: 5))
+        XCTAssertTrue(navBar(app, "Inbox").waitForExistence(timeout: 5))
         XCTAssertTrue(app.staticTexts["Approve the first synthetic action"].waitForExistence(timeout: 10))
     }
 

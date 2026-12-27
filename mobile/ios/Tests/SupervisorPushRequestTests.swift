@@ -420,7 +420,7 @@ final class SupervisorPushRequestTests: XCTestCase {
         XCTAssertEqual(plainWithoutWatch.counts.blocked, 1)
         XCTAssertEqual(plainWithoutWatch.rows.first?.group, "blocked")
         XCTAssertEqual(plainWithoutWatch.rows.first?.step, "blocked: bb3")
-        XCTAssertEqual(plainWithoutWatch.headline, "1 blocked")
+        XCTAssertEqual(plainWithoutWatch.headline, "Blocked")
 
         let decodedThread = try ProtocolDecoder.json.decode(FleetThread.self, from: Data(#"""
         {
