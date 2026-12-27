@@ -328,6 +328,20 @@ final class AppModel {
     }
 
     @discardableResult
+    func acceptPendingActions(_ actions: [PendingAction], now: Date = Date()) -> [PendingAction] {
+        pruneExpiredTombstones(now: now)
+        let filtered = Self.filterPendingActions(actions, tombstones: activeActedApprovalIDs)
+        workspace.pendingActions = filtered
+        pendingActionsCount = filtered.count
+        return filtered
+    }
+
+    func retainConsumedApproval(_ action: PendingAction, now: Date = Date()) {
+        retainedApproval = action
+        _ = markApprovalActedOptimistically(id: action.id, now: now)
+    }
+
+    @discardableResult
     func markApprovalActedOptimistically(id: String, now: Date = Date()) -> OptimisticApprovalRollback {
         pruneExpiredTombstones(now: now)
         recentlyActedApprovalIDs[id] = now
@@ -859,10 +873,7 @@ final class AppModel {
         do {
             let actions = try await client.pendingActions(status: "pending")
             guard isActive, !Task.isCancelled else { return }
-            pruneExpiredTombstones()
-            let filtered = Self.filterPendingActions(actions, tombstones: activeActedApprovalIDs)
-            workspace.pendingActions = filtered
-            pendingActionsCount = filtered.count
+            _ = acceptPendingActions(actions)
             pendingActionsError = nil
         } catch {
             guard isActive, !Task.isCancelled else { return }

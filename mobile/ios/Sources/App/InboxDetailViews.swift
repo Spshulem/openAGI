@@ -222,7 +222,7 @@ struct ApprovalDetailView: View {
                 model.markApprovalActedOptimistically(id: action.id)
                 resultMessage = "Approved."
             } else {
-                model.retainedApproval = action
+                model.retainConsumedApproval(action)
                 if outcome.error?.contains("no longer online and control-ready") == true {
                     resultMessage = "The selected computer is unavailable. Open OpenAGI on that computer and check its connection, then ask your agent for a new access request. This approval has been used and will not run again."
                 } else {
@@ -257,7 +257,7 @@ struct ApprovalDetailView: View {
             default: false
             }
             if isTerminal {
-                model.retainedApproval = action
+                model.retainConsumedApproval(action)
                 decisionConsumed = true
                 await onDecided(false)
                 return
