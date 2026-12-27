@@ -547,7 +547,6 @@ struct SupervisorWorkspaceView: View {
   @State private var expandedMessageTraces: Set<String> = []
   @State private var expandedUserMessageIDs: Set<String> = []
   @State private var newProjectName: String = ""
-  @State private var isSupervisorScrollAtBottom: Bool = true
   @State private var isAgentScrollAtBottom: Bool = true
   @State private var newProjectTheme: String = ""
   @State private var newProjectAlias: String = ""
@@ -570,10 +569,10 @@ struct SupervisorWorkspaceView: View {
   @State private var showPulseAgentsPopover: Bool = false
   @State private var requestedScrollMessageID: String? = nil
   @State private var highlightedMessageID: String? = nil
-  @State private var transcriptLayout: TranscriptLayout?
   @State private var cachedChatPulse: SupervisorChatPulseSnapshot = .init(pendingApprovals: [], workingAgents: [])
   @State private var cachedBackgroundWatches: [SupervisorBackgroundWatch] = []
   @State private var cachedSessionBriefs: [SupervisorSessionBrief] = []
+  @State private var cachedStatusBuckets: [SupervisorStatusBucketGroup] = []
   @State private var cachedThreadsByKey: [String: FleetThread] = [:]
   @State private var cachedProjectsSummary: ProjectsBoardSummary = .empty
 
@@ -596,6 +595,10 @@ struct SupervisorWorkspaceView: View {
 
   private var projectsSummaryCacheKey: String {
     "\(fleet.stateRevision):\(fleet.hierarchyRevision):\(fleet.portfolioRevision):\(fleet.threads.count):\(fleet.questions.count):\(fleet.hierarchyProjects.count)"
+  }
+
+  private var statusBucketsCacheKey: String {
+    "\(sessionBriefsCacheKey):\(fleet.questions.count):\(pinnedProjectKeys.sorted().joined(separator: ","))"
   }
 
   private var activeChannel: WorkspaceChannel {
@@ -1276,6 +1279,18 @@ struct SupervisorWorkspaceView: View {
     .onChange(of: sessionBriefsCacheKey, initial: true) { _, _ in
       cachedSessionBriefs = computeSessionBriefs()
     }
+    .onChange(of: statusBucketsCacheKey, initial: true) { _, _ in
+      cachedStatusBuckets = SupervisorChannelGrouping.statusBucketGroups(
+        from: cachedSessionBriefs,
+        openQuestionThreadKeys: openQuestionThreadKeys,
+        readyReviewThreadKeys: readyReviewThreadKeys,
+        failedThreadKeys: failedThreadKeys,
+        displayMap: projectDisplayNameMap,
+        pinnedProjects: pinnedProjectKeys,
+        authoritativeNeedsYou: true,
+        now: Date()
+      )
+    }
     .onChange(of: projectsSummaryCacheKey, initial: true) { _, _ in
       cachedProjectsSummary = ProjectsBoardBuilder.build(
         portfolio: fleet.portfolio,
@@ -1649,32 +1664,32 @@ struct SupervisorWorkspaceView: View {
             .help(sidebarPinnedCollapsed ? "Expand Pinned section" : "Collapse Pinned section")
 
             if !sidebarPinnedCollapsed {
-              LazyVStack(alignment: .leading, spacing: 3) {
-                ForEach(cachedPinnedProjects) { summary in
-                  let projName = projectName(for: summary)
-                  let isSelected = activeSidebarRowID == "pinned-project:\(projName.lowercased())"
-                  WorkspaceSidebarHoverRow(isActive: isSelected, verticalPadding: 6) {
-                    nav.selectedChannel = .project(projName)
-                  } content: {
-                    sidebarPinnedProjectRow(summary, projectName: projName, isActive: isSelected)
-                  }
-                  .contextMenu {
-                    Button("Unpin Project", systemImage: "pin.slash") {
-                      Task { _ = await fleet.upsertProject(name: projName, pinned: false) }
-                    }
+              ForEach(cachedPinnedProjects) { summary in
+                let projName = projectName(for: summary)
+                let isSelected = activeSidebarRowID == "pinned-project:\(projName.lowercased())"
+                WorkspaceSidebarHoverRow(isActive: isSelected, verticalPadding: 6) {
+                  nav.selectedChannel = .project(projName)
+                } content: {
+                  sidebarPinnedProjectRow(summary, projectName: projName, isActive: isSelected)
+                }
+                .padding(.bottom, 3)
+                .contextMenu {
+                  Button("Unpin Project", systemImage: "pin.slash") {
+                    Task { _ = await fleet.upsertProject(name: projName, pinned: false) }
                   }
                 }
+              }
 
-                ForEach(cachedPinnedSessions) { session in
-                  let isSelected = activeSidebarRowID == "pinned-session:\(session.id)"
-                  WorkspaceSidebarHoverRow(isActive: isSelected, verticalPadding: 6) {
-                    nav.selectedChannel = .agentChat(session.id)
-                  } content: {
-                    sidebarAgentRow(session, showProjectTag: true, isActive: isSelected)
-                  }
-                  .contextMenu {
-                    agentRowContextMenu(session)
-                  }
+              ForEach(cachedPinnedSessions) { session in
+                let isSelected = activeSidebarRowID == "pinned-session:\(session.id)"
+                WorkspaceSidebarHoverRow(isActive: isSelected, verticalPadding: 6) {
+                  nav.selectedChannel = .agentChat(session.id)
+                } content: {
+                  sidebarAgentRow(session, showProjectTag: true, isActive: isSelected)
+                }
+                .padding(.bottom, 3)
+                .contextMenu {
+                  agentRowContextMenu(session)
                 }
               }
             }
@@ -1716,17 +1731,16 @@ struct SupervisorWorkspaceView: View {
             .help(sidebarRecentsCollapsed ? "Expand Recents section" : "Collapse Recents section")
 
             if !sidebarRecentsCollapsed {
-              LazyVStack(alignment: .leading, spacing: 3) {
-                ForEach(cachedRecentSessions) { session in
-                  let isSelected = activeSidebarRowID == "recent-session:\(session.id)"
-                  WorkspaceSidebarHoverRow(isActive: isSelected, verticalPadding: 6) {
-                    nav.selectedChannel = .agentChat(session.id)
-                  } content: {
-                    sidebarAgentRow(session, showProjectTag: true, isActive: isSelected)
-                  }
-                  .contextMenu {
-                    agentRowContextMenu(session)
-                  }
+              ForEach(cachedRecentSessions) { session in
+                let isSelected = activeSidebarRowID == "recent-session:\(session.id)"
+                WorkspaceSidebarHoverRow(isActive: isSelected, verticalPadding: 6) {
+                  nav.selectedChannel = .agentChat(session.id)
+                } content: {
+                  sidebarAgentRow(session, showProjectTag: true, isActive: isSelected)
+                }
+                .padding(.bottom, 3)
+                .contextMenu {
+                  agentRowContextMenu(session)
                 }
               }
             }
@@ -1831,33 +1845,21 @@ struct SupervisorWorkspaceView: View {
           .padding(.bottom, 5)
 
           if sidebarGroupModeRaw == "status" {
-            let statusBuckets = SupervisorChannelGrouping.statusBucketGroups(
-              from: cachedBriefs,
-              openQuestionThreadKeys: cachedOpenKeys,
-              readyReviewThreadKeys: readyReviewThreadKeys,
-              failedThreadKeys: failedThreadKeys,
-              displayMap: projectDisplayNameMap,
-              pinnedProjects: pinnedProjectKeys,
-              authoritativeNeedsYou: true,
-              now: Date()
-            )
-            LazyVStack(alignment: .leading, spacing: 4) {
-              ForEach(statusBuckets) { group in
-                statusBucketSidebarSection(group)
-              }
+            ForEach(cachedStatusBuckets) { group in
+              statusBucketSidebarSection(group)
+                .padding(.bottom, 4)
             }
           } else {
-            LazyVStack(alignment: .leading, spacing: 3) {
-              ForEach(cachedProjects) { summary in
-                projectSidebarRows(summary, briefs: cachedBriefs, openKeys: cachedOpenKeys)
-              }
-              if cachedProjects.isEmpty {
-                Text("No active projects yet — click + to organize.")
-                  .font(.system(size: 11.5))
-                  .foregroundStyle(appearance.muted)
-                  .padding(.horizontal, 8)
-                  .padding(.vertical, 4)
-              }
+            ForEach(cachedProjects) { summary in
+              projectSidebarRows(summary, briefs: cachedBriefs, openKeys: cachedOpenKeys)
+                .padding(.bottom, 3)
+            }
+            if cachedProjects.isEmpty {
+              Text("No active projects yet — click + to organize.")
+                .font(.system(size: 11.5))
+                .foregroundStyle(appearance.muted)
+                .padding(.horizontal, 8)
+                .padding(.vertical, 4)
             }
           }
         }
@@ -2892,6 +2894,42 @@ struct SupervisorWorkspaceView: View {
         } else if activeChannel == .needsYou {
           needsYouMasterDetailStage
             .frame(maxWidth: .infinity, maxHeight: .infinity)
+        } else if activeChannel == .projects {
+          ProjectsStatusBoardView(
+            fleet: fleet,
+            selectedProjectId: selectedBoardProjectId,
+            onSelectProject: { projectId in
+              selectedBoardProjectId = projectId
+              inspectorSelection = nil
+              isInspectorOpen = true
+            },
+            onOpenProject: { projectName in
+              previousChannelWasProjects = true
+              nav.selectedChannel = .project(projectName)
+            },
+            onOpenNeedsYou: { questionId in
+              nav.selectedChannel = .needsYou
+              if let questionId {
+                openInspector(.question(questionId))
+              }
+            },
+            onOpenThread: { threadKey in
+              previousChannelWasProjects = true
+              nav.selectedChannel = .agentChat(threadKey)
+            },
+            onAskSupervisorForBrief: { prompt in
+              nav.selectedChannel = .general
+              Task {
+                _ = await supervisor.sendMessage(
+                  prompt,
+                  attachments: [],
+                  override: nil,
+                  parallel: false
+                )
+              }
+            }
+          )
+          .frame(maxWidth: .infinity, maxHeight: .infinity)
         } else if activeChannel == .general {
           VStack(spacing: 0) {
             supervisorTranscript
@@ -2905,40 +2943,7 @@ struct SupervisorWorkspaceView: View {
                 case .needsYou:
                   needsYouStage
                 case .projects:
-                  ProjectsStatusBoardView(
-                    fleet: fleet,
-                    selectedProjectId: selectedBoardProjectId,
-                    onSelectProject: { projectId in
-                      selectedBoardProjectId = projectId
-                      inspectorSelection = nil
-                      isInspectorOpen = true
-                    },
-                    onOpenProject: { projectName in
-                      previousChannelWasProjects = true
-                      nav.selectedChannel = .project(projectName)
-                    },
-                    onOpenNeedsYou: { questionId in
-                      nav.selectedChannel = .needsYou
-                      if let questionId {
-                        openInspector(.question(questionId))
-                      }
-                    },
-                    onOpenThread: { threadKey in
-                      previousChannelWasProjects = true
-                      nav.selectedChannel = .agentChat(threadKey)
-                    },
-                    onAskSupervisorForBrief: { prompt in
-                      nav.selectedChannel = .general
-                      Task {
-                        _ = await supervisor.sendMessage(
-                          prompt,
-                          attachments: [],
-                          override: nil,
-                          parallel: false
-                        )
-                      }
-                    }
-                  )
+                  EmptyView()
                 case .tasks:
                   tasksStage
                 case .sessions:
@@ -2983,99 +2988,17 @@ struct SupervisorWorkspaceView: View {
     .background(appearance.canvas)
   }
 
-  /// Keep pixel-by-pixel scroll offsets out of workspace state. A change to
-  /// either size is layout work, not the reader deciding to leave the bottom.
-  private struct TranscriptLayout: Equatable {
-    let content: CGSize
-    let viewport: CGSize
-    let atBottom: Bool
-  }
-
   private var supervisorTranscript: some View {
-    ScrollViewReader { proxy in
-      ZStack(alignment: .bottomTrailing) {
-        ScrollView {
-          // Keep the bottom anchor on the padded container so scrollTo(.bottom)
-          // lands at the true document bottom (gap == 0) across reflows/resizes.
-          // Individual message rows already use Equatable Markdown + NSCache.
-          VStack(alignment: .leading, spacing: WorkspaceTheme.Spacing.x4) {
-            generalStage
-          }
-          .padding(.horizontal, WorkspaceTheme.Spacing.x6)
-          .padding(.top, WorkspaceTheme.Spacing.x4)
-          .padding(.bottom, WorkspaceTheme.Spacing.x5)
-          .frame(maxWidth: 780, alignment: .leading)
-          .frame(maxWidth: .infinity)
-          .id("workspace-bottom-anchor")
-          .onGeometryChange(for: TranscriptLayout?.self) { geometry in
-            guard let visible = geometry.bounds(of: .scrollView) else { return nil }
-            return TranscriptLayout(content: geometry.size, viewport: visible.size,
-                                    atBottom: visible.maxY >= geometry.size.height - 8)
-          } action: { layout in
-            guard let layout else { return }
-            let resized = layout.content != transcriptLayout?.content || layout.viewport != transcriptLayout?.viewport
-            transcriptLayout = layout
-            if resized && isSupervisorScrollAtBottom && !layout.atBottom {
-              proxy.scrollTo("workspace-bottom-anchor", anchor: .bottom)
-            } else {
-              isSupervisorScrollAtBottom = layout.atBottom
-            }
-          }
-        }
-
-        if !isSupervisorScrollAtBottom {
-          Button {
-            isSupervisorScrollAtBottom = true
-            withAnimation(.easeOut(duration: 0.18)) {
-              proxy.scrollTo("workspace-bottom-anchor", anchor: .bottom)
-            }
-          } label: {
-            HStack(spacing: 5) {
-              Image(systemName: "arrow.down")
-                .font(.system(size: 11, weight: .semibold))
-              Text("Latest")
-                .font(.system(size: 11.5, weight: .medium))
-            }
-            .foregroundStyle(appearance.ink)
-            .padding(.horizontal, 10)
-            .padding(.vertical, 6)
-            .background(appearance.elevated, in: Capsule())
-            .overlay(Capsule().strokeBorder(appearance.edgeStrong, lineWidth: 1))
-          }
-          .buttonStyle(.plain)
-          .padding(.trailing, 18)
-          .padding(.bottom, 12)
-          .help("Jump to latest messages")
-        }
-      }
-      .onChange(of: nav.supervisorPresentation, initial: true) { _, _ in
-        if let pending = requestedScrollMessageID {
-          performSupervisorMessageJump(pending, proxy: proxy)
-        } else {
-          isSupervisorScrollAtBottom = true
-          proxy.scrollTo("workspace-bottom-anchor", anchor: .bottom)
-        }
-      }
-      .onChange(of: supervisor.messages.map(\.id)) { old, new in
-        guard !new.isEmpty, requestedScrollMessageID == nil else { return }
-        if Set(old).isDisjoint(with: new) {
-          isSupervisorScrollAtBottom = true
-        }
-        if isSupervisorScrollAtBottom && old.last != new.last {
-          proxy.scrollTo("workspace-bottom-anchor", anchor: .bottom)
-        }
-      }
-      .onChange(of: requestedScrollMessageID) { _, messageId in
-        guard let messageId else { return }
-        performSupervisorMessageJump(messageId, proxy: proxy)
-      }
-      .overlay {
-        if let rootId = focusedThreadRootID {
-          focusedThreadOverlay(rootId: rootId)
-            .transition(.opacity.combined(with: .scale(scale: 0.97)))
-        }
-      }
-    }
+    SupervisorTranscriptScrollView(
+      presentation: nav.supervisorPresentation,
+      messageIDs: supervisor.messages.map(\.id),
+      requestedScrollMessageID: $requestedScrollMessageID,
+      highlightedMessageID: $highlightedMessageID,
+      focusedThreadRootID: focusedThreadRootID,
+      appearance: appearance,
+      content: { generalStage },
+      threadOverlay: { rootId in focusedThreadOverlay(rootId: rootId) }
+    )
   }
 
   /// Single unified `40pt` top header across the right canvas (replaces macOS
@@ -4230,7 +4153,7 @@ struct SupervisorWorkspaceView: View {
     return HStack(spacing: 0) {
       ScrollViewReader { proxy in
         ScrollView {
-          VStack(alignment: .leading, spacing: WorkspaceTheme.Spacing.x3) {
+          LazyVStack(alignment: .leading, spacing: WorkspaceTheme.Spacing.x3) {
             if let stopped = health.inboxHeaderWarning {
               HStack(spacing: 6) {
                 Image(systemName: "exclamationmark.triangle.fill")
@@ -6653,7 +6576,6 @@ struct SupervisorWorkspaceView: View {
     .opacity(opt.status == .sending ? 0.88 : 1.0)
   }
 
-  @ViewBuilder
   private func agentChatMessageRow(
     id: String,
     speaker: String,
@@ -6663,106 +6585,30 @@ struct SupervisorWorkspaceView: View {
     text: String,
     showSpeakerHeader: Bool
   ) -> some View {
-    let relativeTime: String? = atISO.flatMap(FleetWatching.parseDate).map {
-      FleetThreadSummary.ago($0, now: Date())
-    }
-    if isOwner {
-      let isLong = Self.isLongUserMessage(text)
-      let isExpanded = !isLong || expandedUserMessageIDs.contains(id)
-      let displayText = isExpanded ? text : Self.collapsedUserPreview(text)
-      let headerLabel: String = {
-        let base = senderNote ?? (speaker.isEmpty ? "You" : speaker)
-        if let relativeTime {
-          return "\(base) · \(relativeTime)"
-        }
-        return base
-      }()
-
-      VStack(alignment: .leading, spacing: 6) {
-        HStack(spacing: 6) {
-          Text(headerLabel)
-            .font(.system(size: 11.5, weight: .medium))
-            .foregroundStyle(appearance.muted)
-            .lineLimit(1)
-          Spacer(minLength: 0)
-        }
-        WorkspaceMarkdownContent(
-          blocks: WorkspaceMarkdownParser.parse(displayText),
-          bodyFont: WorkspaceTheme.Typography.chatBody,
-          textColor: WorkspaceTheme.ink
-        )
-        .equatable()
-        .textSelection(.enabled)
-
-        if isLong {
-          Button {
-            withAnimation(.easeInOut(duration: 0.18)) {
-              if expandedUserMessageIDs.contains(id) {
-                expandedUserMessageIDs.remove(id)
-              } else {
-                expandedUserMessageIDs.insert(id)
-              }
-            }
-          } label: {
-            HStack(spacing: 4) {
-              Text(isExpanded ? "Show less" : "Show more")
-              Image(systemName: isExpanded ? "chevron.up" : "chevron.down")
-                .font(.system(size: 9.5, weight: .semibold))
-            }
-            .font(.system(size: 11.5, weight: .medium))
-            .foregroundStyle(appearance.inkSecondary)
-            .padding(.top, 2)
-          }
-          .buttonStyle(.plain)
-        }
-      }
-      .padding(.horizontal, 15)
-      .padding(.vertical, 12)
-      .frame(maxWidth: .infinity, alignment: .leading)
-      .background(
-        appearance.surface,
-        in: RoundedRectangle(cornerRadius: 10, style: .continuous)
-      )
-      .overlay(
-        RoundedRectangle(cornerRadius: 10, style: .continuous)
-          .strokeBorder(appearance.edge, lineWidth: 0.5)
-      )
-      .contextMenu {
-        Button("Copy") { copyText(text) }
-      }
-    } else {
-      // Full-bleed Paseo-style borderless prose directly on the canvas
-      let milestones = SupervisorMilestoneParser.parse(from: text)
-      VStack(alignment: .leading, spacing: 6) {
-        if showSpeakerHeader {
-          HStack(spacing: 8) {
-            Text(senderNote ?? speaker)
-              .font(.system(size: 11.5, weight: .medium))
-              .foregroundStyle(appearance.muted)
-              .lineLimit(1)
-            if let relativeTime {
-              Text(relativeTime)
-                .font(WorkspaceTheme.Typography.dataMono)
-                .foregroundStyle(appearance.muted.opacity(0.8))
-            }
-            Spacer(minLength: 0)
+    AgentChatMessageRowView(
+      id: id,
+      speaker: speaker,
+      senderNote: senderNote,
+      isOwner: isOwner,
+      atISO: atISO,
+      text: text,
+      showSpeakerHeader: showSpeakerHeader,
+      isExpanded: !isOwner || !Self.isLongUserMessage(text) || expandedUserMessageIDs.contains(id),
+      isLongUser: isOwner && Self.isLongUserMessage(text),
+      surfaceScheme: appearance.surfaceScheme,
+      accentTheme: appearance.accentTheme,
+      onToggleExpand: {
+        withAnimation(.easeInOut(duration: 0.18)) {
+          if expandedUserMessageIDs.contains(id) {
+            expandedUserMessageIDs.remove(id)
+          } else {
+            expandedUserMessageIDs.insert(id)
           }
         }
-        WorkspaceMilestoneStrip(milestones: milestones)
-        WorkspaceMarkdownContent(
-          blocks: WorkspaceMarkdownParser.parse(text),
-          bodyFont: WorkspaceTheme.Typography.chatBody,
-          textColor: WorkspaceTheme.ink
-        )
-        .equatable()
-        .textSelection(.enabled)
-      }
-      .padding(.vertical, 2)
-      .frame(maxWidth: .infinity, alignment: .leading)
-      .contextMenu {
-        Button("Copy") { copyText(text) }
-      }
-    }
+      },
+      onCopy: { copyText(text) }
+    )
+    .equatable()
   }
 
   private func sessionCardView(_ session: SupervisorSessionBrief, showProjectTag: Bool) -> some View {
@@ -7378,7 +7224,6 @@ struct SupervisorWorkspaceView: View {
         }
       }
     }
-    Color.clear.frame(height: 20)
   }
 
   private func focusedThreadDictationSlot(_ rootID: String) -> String { "supervisor-thread:\(rootID)" }
@@ -7652,6 +7497,8 @@ struct SupervisorWorkspaceView: View {
           messageId: msg.id,
           blocks: quotableBlocks,
           hasDraftSpans: !supervisor.draftReplySpans.isEmpty,
+          surfaceScheme: appearance.surfaceScheme,
+          accentTheme: appearance.accentTheme,
           onReplyBlock: { block in
             supervisor.addReplySpan(ReplySpan(
               messageId: msg.id,
@@ -7662,6 +7509,7 @@ struct SupervisorWorkspaceView: View {
             composerFocused = true
           }
         )
+        .equatable()
       } else {
         let parsedBlocks = WorkspaceMarkdownParser.parse(msg.text)
         WorkspaceMarkdownContent(blocks: parsedBlocks)
@@ -9773,7 +9621,6 @@ struct SupervisorWorkspaceView: View {
     if SupervisorChatPulseCalculator.shouldClearSearchForJump(searchQuery: searchQuery, message: targetMsg) {
       searchQuery = ""
     }
-    isSupervisorScrollAtBottom = false
     if activeChannel != .general {
       requestedScrollMessageID = resolvedId
       nav.selectedChannel = .general
@@ -9796,25 +9643,6 @@ struct SupervisorWorkspaceView: View {
     Task { @MainActor in
       let targetMsg = await supervisor.loadMessagesUntil(matching: messageId, maxPages: 8)
       triggerSupervisorMessageJump(resolvedId: targetMsg?.id ?? messageId, targetMsg: targetMsg)
-    }
-  }
-
-  private func performSupervisorMessageJump(_ messageId: String, proxy: ScrollViewProxy) {
-    isSupervisorScrollAtBottom = false
-    highlightedMessageID = messageId
-    requestedScrollMessageID = nil
-    let anchor = SupervisorChatPulseCalculator.messageScrollAnchorID(for: messageId)
-    Task { @MainActor in
-      await Task.yield()
-      // Instant non-animated jump avoids animating through
-      // hundreds of variable-height Markdown rows on the main thread.
-      proxy.scrollTo(anchor, anchor: .center)
-      try? await Task.sleep(nanoseconds: 90_000_000)
-      proxy.scrollTo(anchor, anchor: .center)
-      try? await Task.sleep(nanoseconds: 2_800_000_000)
-      if highlightedMessageID == messageId {
-        highlightedMessageID = nil
-      }
     }
   }
 
@@ -10011,7 +9839,6 @@ struct SupervisorWorkspaceView: View {
 }
 
 private struct WorkspaceSidebarHoverRow<Content: View>: View {
-  @ObservedObject private var appearance = WorkspaceAppearanceStore.shared
   let isActive: Bool
   var verticalPadding: CGFloat = 6
   let action: () -> Void
@@ -10027,14 +9854,21 @@ private struct WorkspaceSidebarHoverRow<Content: View>: View {
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(
           isActive
-            ? appearance.surfaceActive
-            : (isHovering ? appearance.surfaceHover : Color.clear),
+            ? WorkspaceTheme.surfaceActive
+            : (isHovering ? WorkspaceTheme.surfaceHover : Color.clear),
           in: RoundedRectangle(cornerRadius: 7, style: .continuous)
         )
         .contentShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
     }
     .buttonStyle(.plain)
-    .onHover { isHovering = $0 }
+    .onHover { hovering in
+      if hovering {
+        guard !WorkspaceScrollActivity.isLiveScrolling else { return }
+        isHovering = true
+      } else {
+        isHovering = false
+      }
+    }
   }
 }
 
@@ -10063,7 +9897,14 @@ private struct WorkspaceHeaderIconButton: View {
         .contentShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
     }
     .buttonStyle(.plain)
-    .onHover { isHovering = $0 }
+    .onHover { hovering in
+      if hovering {
+        guard !WorkspaceScrollActivity.isLiveScrolling else { return }
+        isHovering = true
+      } else {
+        isHovering = false
+      }
+    }
     .help(help)
   }
 }
@@ -10105,8 +9946,264 @@ private struct WorkspaceAgentTabButton: View {
       .contentShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
     }
     .buttonStyle(.plain)
-    .onHover { isHovering = $0 }
+    .onHover { hovering in
+      if hovering {
+        guard !WorkspaceScrollActivity.isLiveScrolling else { return }
+        isHovering = true
+      } else {
+        isHovering = false
+      }
+    }
     .help(help)
+  }
+}
+
+private struct TranscriptLayout: Equatable {
+  let content: CGSize
+  let viewport: CGSize
+  let atBottom: Bool
+}
+
+/// Owns all pixel/scroll-bottom state locally so scrolling never invalidates
+/// the root `SupervisorWorkspaceView` (Sidebar, Top Header, or Right Rail).
+/// Uses a `VStack` with the bottom anchor on the padded container so scrollTo(.bottom)
+/// lands at exact gap == 0 across reflows/resizes without `LazyVStack` height oscillation;
+/// heavy row cost is eliminated by `MacQuotableMessageBlocksView` + `Equatable` Markdown + `NSCache`.
+private struct SupervisorTranscriptScrollView<Content: View, ThreadOverlay: View>: View {
+  let presentation: Int
+  let messageIDs: [String]
+  @Binding var requestedScrollMessageID: String?
+  @Binding var highlightedMessageID: String?
+  let focusedThreadRootID: String?
+  let appearance: WorkspaceAppearanceStore
+  @ViewBuilder let content: () -> Content
+  @ViewBuilder let threadOverlay: (String) -> ThreadOverlay
+
+  @State private var transcriptLayout: TranscriptLayout?
+  @State private var isAtBottom = true
+
+  var body: some View {
+    ScrollViewReader { proxy in
+      ZStack(alignment: .bottomTrailing) {
+        ScrollView {
+          VStack(alignment: .leading, spacing: WorkspaceTheme.Spacing.x4) {
+            content()
+          }
+          .padding(.horizontal, WorkspaceTheme.Spacing.x6)
+          .padding(.top, WorkspaceTheme.Spacing.x4)
+          .padding(.bottom, WorkspaceTheme.Spacing.x5)
+          .frame(maxWidth: 780, alignment: .leading)
+          .frame(maxWidth: .infinity)
+          .id("workspace-bottom-anchor")
+          .onGeometryChange(for: TranscriptLayout?.self) { geometry in
+            guard let visible = geometry.bounds(of: .scrollView) else { return nil }
+            return TranscriptLayout(
+              content: geometry.size,
+              viewport: visible.size,
+              atBottom: visible.maxY >= geometry.size.height - 8
+            )
+          } action: { layout in
+            guard let layout else { return }
+            let resized = layout.content != transcriptLayout?.content || layout.viewport != transcriptLayout?.viewport
+            transcriptLayout = layout
+            if resized && isAtBottom && !layout.atBottom {
+              proxy.scrollTo("workspace-bottom-anchor", anchor: .bottom)
+            } else {
+              isAtBottom = layout.atBottom
+            }
+          }
+        }
+
+        if !isAtBottom {
+          Button {
+            isAtBottom = true
+            withAnimation(.easeOut(duration: 0.18)) {
+              proxy.scrollTo("workspace-bottom-anchor", anchor: .bottom)
+            }
+          } label: {
+            HStack(spacing: 5) {
+              Image(systemName: "arrow.down")
+                .font(.system(size: 11, weight: .semibold))
+              Text("Latest")
+                .font(.system(size: 11.5, weight: .medium))
+            }
+            .foregroundStyle(appearance.ink)
+            .padding(.horizontal, 10)
+            .padding(.vertical, 6)
+            .background(appearance.elevated, in: Capsule())
+            .overlay(Capsule().strokeBorder(appearance.edgeStrong, lineWidth: 1))
+          }
+          .buttonStyle(.plain)
+          .padding(.trailing, 18)
+          .padding(.bottom, 12)
+          .help("Jump to latest messages")
+        }
+      }
+      .onChange(of: presentation, initial: true) { _, _ in
+        if let pending = requestedScrollMessageID {
+          performJump(pending, proxy: proxy)
+        } else {
+          isAtBottom = true
+          proxy.scrollTo("workspace-bottom-anchor", anchor: .bottom)
+        }
+      }
+      .onChange(of: messageIDs) { old, new in
+        guard !new.isEmpty, requestedScrollMessageID == nil else { return }
+        if Set(old).isDisjoint(with: new) {
+          isAtBottom = true
+        }
+        if isAtBottom && old.last != new.last {
+          proxy.scrollTo("workspace-bottom-anchor", anchor: .bottom)
+        }
+      }
+      .onChange(of: requestedScrollMessageID) { _, messageId in
+        guard let messageId else { return }
+        performJump(messageId, proxy: proxy)
+      }
+      .overlay {
+        if let rootId = focusedThreadRootID {
+          threadOverlay(rootId)
+            .transition(.opacity.combined(with: .scale(scale: 0.97)))
+        }
+      }
+    }
+  }
+
+  private func performJump(_ messageId: String, proxy: ScrollViewProxy) {
+    isAtBottom = false
+    highlightedMessageID = messageId
+    requestedScrollMessageID = nil
+    let anchor = SupervisorChatPulseCalculator.messageScrollAnchorID(for: messageId)
+    Task { @MainActor in
+      await Task.yield()
+      proxy.scrollTo(anchor, anchor: .center)
+      try? await Task.sleep(nanoseconds: 90_000_000)
+      proxy.scrollTo(anchor, anchor: .center)
+      try? await Task.sleep(nanoseconds: 2_800_000_000)
+      if highlightedMessageID == messageId {
+        highlightedMessageID = nil
+      }
+    }
+  }
+}
+
+private struct AgentChatMessageRowView: View, Equatable {
+  let id: String
+  let speaker: String
+  let senderNote: String?
+  let isOwner: Bool
+  let atISO: String?
+  let text: String
+  let showSpeakerHeader: Bool
+  let isExpanded: Bool
+  let isLongUser: Bool
+  let surfaceScheme: WorkspaceSurfaceScheme
+  let accentTheme: WorkspaceAccentTheme
+  let onToggleExpand: () -> Void
+  let onCopy: () -> Void
+
+  static func == (lhs: AgentChatMessageRowView, rhs: AgentChatMessageRowView) -> Bool {
+    lhs.id == rhs.id
+      && lhs.speaker == rhs.speaker
+      && lhs.senderNote == rhs.senderNote
+      && lhs.isOwner == rhs.isOwner
+      && lhs.atISO == rhs.atISO
+      && lhs.text == rhs.text
+      && lhs.showSpeakerHeader == rhs.showSpeakerHeader
+      && lhs.isExpanded == rhs.isExpanded
+      && lhs.isLongUser == rhs.isLongUser
+      && lhs.surfaceScheme == rhs.surfaceScheme
+      && lhs.accentTheme == rhs.accentTheme
+  }
+
+  var body: some View {
+    let relativeTime: String? = atISO.flatMap(FleetWatching.parseDate).map {
+      FleetThreadSummary.ago($0, now: Date())
+    }
+    if isOwner {
+      let displayText = isExpanded ? text : SupervisorWorkspaceView.collapsedUserPreview(text)
+      let headerLabel: String = {
+        let base = senderNote ?? (speaker.isEmpty ? "You" : speaker)
+        if let relativeTime {
+          return "\(base) · \(relativeTime)"
+        }
+        return base
+      }()
+
+      VStack(alignment: .leading, spacing: 6) {
+        HStack(spacing: 6) {
+          Text(headerLabel)
+            .font(.system(size: 11.5, weight: .medium))
+            .foregroundStyle(WorkspaceTheme.muted)
+            .lineLimit(1)
+          Spacer(minLength: 0)
+        }
+        WorkspaceMarkdownContent(
+          blocks: WorkspaceMarkdownParser.parse(displayText),
+          bodyFont: WorkspaceTheme.Typography.chatBody,
+          textColor: WorkspaceTheme.ink
+        )
+        .equatable()
+
+        if isLongUser {
+          Button(action: onToggleExpand) {
+            HStack(spacing: 4) {
+              Text(isExpanded ? "Show less" : "Show more")
+              Image(systemName: isExpanded ? "chevron.up" : "chevron.down")
+                .font(.system(size: 9.5, weight: .semibold))
+            }
+            .font(.system(size: 11.5, weight: .medium))
+            .foregroundStyle(WorkspaceTheme.inkSecondary)
+            .padding(.top, 2)
+          }
+          .buttonStyle(.plain)
+        }
+      }
+      .padding(.horizontal, 15)
+      .padding(.vertical, 12)
+      .frame(maxWidth: .infinity, alignment: .leading)
+      .background(
+        WorkspaceTheme.surface(for: surfaceScheme),
+        in: RoundedRectangle(cornerRadius: 10, style: .continuous)
+      )
+      .overlay(
+        RoundedRectangle(cornerRadius: 10, style: .continuous)
+          .strokeBorder(WorkspaceTheme.edge(for: surfaceScheme), lineWidth: 0.5)
+      )
+      .contextMenu {
+        Button("Copy") { onCopy() }
+      }
+    } else {
+      let milestones = SupervisorMilestoneParser.parse(from: text)
+      VStack(alignment: .leading, spacing: 6) {
+        if showSpeakerHeader {
+          HStack(spacing: 8) {
+            Text(senderNote ?? speaker)
+              .font(.system(size: 11.5, weight: .medium))
+              .foregroundStyle(WorkspaceTheme.muted)
+              .lineLimit(1)
+            if let relativeTime {
+              Text(relativeTime)
+                .font(WorkspaceTheme.Typography.dataMono)
+                .foregroundStyle(WorkspaceTheme.muted.opacity(0.8))
+            }
+            Spacer(minLength: 0)
+          }
+        }
+        WorkspaceMilestoneStrip(milestones: milestones)
+        WorkspaceMarkdownContent(
+          blocks: WorkspaceMarkdownParser.parse(text),
+          bodyFont: WorkspaceTheme.Typography.chatBody,
+          textColor: WorkspaceTheme.ink
+        )
+        .equatable()
+      }
+      .padding(.vertical, 2)
+      .frame(maxWidth: .infinity, alignment: .leading)
+      .contextMenu {
+        Button("Copy") { onCopy() }
+      }
+    }
   }
 }
 

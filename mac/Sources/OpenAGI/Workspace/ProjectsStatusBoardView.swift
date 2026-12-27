@@ -1429,41 +1429,46 @@ struct ProjectsStatusBoardView: View {
     let snapshot = board
     let visible = filteredItems
 
-    VStack(alignment: .leading, spacing: WorkspaceTheme.Spacing.x4) {
-      headerSection(summary: snapshot.summary)
-      summaryStrip(summary: snapshot.summary)
+    ScrollView {
+      LazyVStack(alignment: .leading, spacing: 6) {
+        VStack(alignment: .leading, spacing: WorkspaceTheme.Spacing.x4) {
+          headerSection(summary: snapshot.summary)
+          summaryStrip(summary: snapshot.summary)
 
-      if let err = fleet.portfolioError {
-        HStack(spacing: 8) {
-          Image(systemName: "exclamationmark.triangle.fill")
-            .font(.system(size: 11.5))
-            .foregroundStyle(appearance.caution)
-          Text(err)
-            .font(WorkspaceTheme.Typography.caption)
-            .foregroundStyle(appearance.inkSecondary)
-          Spacer()
+          if let err = fleet.portfolioError {
+            HStack(spacing: 8) {
+              Image(systemName: "exclamationmark.triangle.fill")
+                .font(.system(size: 11.5))
+                .foregroundStyle(appearance.caution)
+              Text(err)
+                .font(WorkspaceTheme.Typography.caption)
+                .foregroundStyle(appearance.inkSecondary)
+              Spacer()
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 8)
+            .background(appearance.caution.opacity(0.08), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+            .overlay(
+              RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .strokeBorder(appearance.caution.opacity(0.28), lineWidth: 0.5)
+            )
+          }
+
+          filterAndSearchBar(visibleCount: visible.count, totalCount: snapshot.items.count)
         }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 8)
-        .background(appearance.caution.opacity(0.08), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-        .overlay(
-          RoundedRectangle(cornerRadius: 8, style: .continuous)
-            .strokeBorder(appearance.caution.opacity(0.28), lineWidth: 0.5)
-        )
-      }
+        .padding(.bottom, WorkspaceTheme.Spacing.x4 - 6)
 
-      filterAndSearchBar(visibleCount: visible.count, totalCount: snapshot.items.count)
-
-      if visible.isEmpty {
-        emptyStateView(totalCount: snapshot.items.count)
-      } else {
-        LazyVStack(alignment: .leading, spacing: 6) {
+        if visible.isEmpty {
+          emptyStateView(totalCount: snapshot.items.count)
+        } else {
           ForEach(visible) { item in
             let isSelected = selectedProjectId == item.id
             let isExpanded = expandedProjectIds.contains(item.id)
             ProjectCompactRowView(
               item: item,
               appearance: appearance,
+              surfaceScheme: appearance.surfaceScheme,
+              accentTheme: appearance.accentTheme,
               isSelected: isSelected,
               isExpanded: isExpanded,
               showWaitingCIDetail: selectedFilter == .waitingCI,
@@ -1481,9 +1486,15 @@ struct ProjectsStatusBoardView: View {
               onOpenThread: onOpenThread,
               onAskSupervisor: onAskSupervisorForBrief
             )
+            .equatable()
           }
         }
       }
+      .padding(.horizontal, WorkspaceTheme.Spacing.x6)
+      .padding(.top, WorkspaceTheme.Spacing.x4)
+      .padding(.bottom, WorkspaceTheme.Spacing.x5)
+      .frame(maxWidth: 1040, alignment: .leading)
+      .frame(maxWidth: .infinity)
     }
     .task {
       async let p: Void = fleet.fetchPortfolio()
@@ -1889,9 +1900,11 @@ struct ProjectsStatusBoardView: View {
 
 // MARK: - Compact 1-Line Project Row + Micro-Expand
 
-private struct ProjectCompactRowView: View {
+private struct ProjectCompactRowView: View, Equatable {
   let item: ProjectBoardItem
-  @ObservedObject var appearance: WorkspaceAppearanceStore
+  let appearance: WorkspaceAppearanceStore
+  let surfaceScheme: WorkspaceSurfaceScheme
+  let accentTheme: WorkspaceAccentTheme
   let isSelected: Bool
   let isExpanded: Bool
   let showWaitingCIDetail: Bool
@@ -1902,6 +1915,15 @@ private struct ProjectCompactRowView: View {
   let onAskSupervisor: (String) -> Void
 
   @State private var isHovering = false
+
+  static func == (lhs: ProjectCompactRowView, rhs: ProjectCompactRowView) -> Bool {
+    lhs.item == rhs.item
+      && lhs.surfaceScheme == rhs.surfaceScheme
+      && lhs.accentTheme == rhs.accentTheme
+      && lhs.isSelected == rhs.isSelected
+      && lhs.isExpanded == rhs.isExpanded
+      && lhs.showWaitingCIDetail == rhs.showWaitingCIDetail
+  }
 
   private var stageColor: Color {
     item.stage.color(for: appearance)
@@ -1996,7 +2018,14 @@ private struct ProjectCompactRowView: View {
       RoundedRectangle(cornerRadius: 8, style: .continuous)
         .strokeBorder(rowBorder, lineWidth: isSelected ? 1 : 0.5)
     )
-    .onHover { isHovering = $0 }
+    .onHover { hovering in
+      if hovering {
+        guard !WorkspaceScrollActivity.isLiveScrolling else { return }
+        isHovering = true
+      } else {
+        isHovering = false
+      }
+    }
   }
 
   private var rowFill: Color {

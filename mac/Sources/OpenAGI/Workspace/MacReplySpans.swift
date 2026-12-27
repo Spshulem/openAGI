@@ -158,76 +158,161 @@ struct MacReplySpansComposerBar: View {
 /// Renders individually quotable Markdown blocks on macOS with a trailing
 /// hover reply arrow and right-click context menu (`Reply` / `Add to reply`,
 /// `Copy`). Supports the `R` keyboard shortcut via `onHoverChange`.
-struct MacQuotableMessageBlocksView: View {
+struct MacQuotableMessageBlocksView: View, Equatable {
   let messageId: String
   let blocks: [WorkspaceReplyBlock]
   let hasDraftSpans: Bool
+  let surfaceScheme: WorkspaceSurfaceScheme
+  let accentTheme: WorkspaceAccentTheme
   let onReplyBlock: (WorkspaceReplyBlock) -> Void
   var onHoverChange: ((WorkspaceReplyBlock?) -> Void)? = nil
 
-  @ObservedObject private var appearance = WorkspaceAppearanceStore.shared
-  @State private var hoveredBlockPath: String? = nil
+  init(
+    messageId: String,
+    blocks: [WorkspaceReplyBlock],
+    hasDraftSpans: Bool,
+    surfaceScheme: WorkspaceSurfaceScheme = .oled,
+    accentTheme: WorkspaceAccentTheme = .emerald,
+    onReplyBlock: @escaping (WorkspaceReplyBlock) -> Void,
+    onHoverChange: ((WorkspaceReplyBlock?) -> Void)? = nil
+  ) {
+    self.messageId = messageId
+    self.blocks = blocks
+    self.hasDraftSpans = hasDraftSpans
+    self.surfaceScheme = surfaceScheme
+    self.accentTheme = accentTheme
+    self.onReplyBlock = onReplyBlock
+    self.onHoverChange = onHoverChange
+  }
+
+  static func == (lhs: MacQuotableMessageBlocksView, rhs: MacQuotableMessageBlocksView) -> Bool {
+    lhs.messageId == rhs.messageId
+      && lhs.blocks == rhs.blocks
+      && lhs.hasDraftSpans == rhs.hasDraftSpans
+      && lhs.surfaceScheme == rhs.surfaceScheme
+      && lhs.accentTheme == rhs.accentTheme
+  }
 
   var body: some View {
     VStack(alignment: .leading, spacing: 5) {
       ForEach(blocks) { block in
-        let isHovered = hoveredBlockPath == block.blockPath
-        HStack(alignment: .top, spacing: 6) {
-          Group {
-            if let num = block.itemNumber {
-              HStack(alignment: .top, spacing: 5) {
-                Text("\(num).")
-                  .font(WorkspaceTheme.Typography.chatBody.monospacedDigit())
-                  .foregroundStyle(appearance.muted)
-                WorkspaceMarkdownContent(blocks: WorkspaceMarkdownParser.parse(block.text)).equatable()
-              }
-            } else {
-              WorkspaceMarkdownContent(blocks: WorkspaceMarkdownParser.parse(block.text)).equatable()
-            }
-          }
-          .frame(maxWidth: .infinity, alignment: .leading)
-
-          Button {
-            onReplyBlock(block)
-          } label: {
-            Image(systemName: "arrowshape.turn.up.left")
-              .font(.system(size: 11, weight: .medium))
-              .foregroundStyle(isHovered ? appearance.accent : appearance.muted.opacity(0.01))
-              .frame(width: 22, height: 22)
-              .background(
-                isHovered ? appearance.surfaceActive : Color.clear,
-                in: RoundedRectangle(cornerRadius: 5, style: .continuous)
-              )
-          }
-          .buttonStyle(.plain)
-          .opacity(isHovered ? 1 : 0)
-          .help(hasDraftSpans ? "Add to reply (R)" : "Reply to this line (R)")
-        }
-        .padding(.vertical, 1)
-        .padding(.horizontal, 3)
-        .background(
-          isHovered ? appearance.surface.opacity(0.6) : Color.clear,
-          in: RoundedRectangle(cornerRadius: 5, style: .continuous)
+        QuotableBlockRow(
+          block: block,
+          hasDraftSpans: hasDraftSpans,
+          surfaceScheme: surfaceScheme,
+          accentTheme: accentTheme,
+          onReplyBlock: onReplyBlock,
+          onHoverChange: onHoverChange
         )
-        .onHover { hovering in
-          if hovering {
-            hoveredBlockPath = block.blockPath
-            onHoverChange?(block)
-          } else if hoveredBlockPath == block.blockPath {
-            hoveredBlockPath = nil
-            onHoverChange?(nil)
-          }
-        }
-        .contextMenu {
-          Button(hasDraftSpans ? "Add to reply" : "Reply", systemImage: "arrowshape.turn.up.left") {
-            onReplyBlock(block)
-          }
-          Button("Copy", systemImage: "doc.on.doc") {
-            NSPasteboard.general.clearContents()
-            NSPasteboard.general.setString(block.text, forType: .string)
-          }
-        }
+        .equatable()
       }
+    }
+    .environment(\.openURL, WorkspaceMarkdownContent.sharedOpenURLAction)
+  }
+}
+
+private struct QuotableBlockRow: View, Equatable {
+  let block: WorkspaceReplyBlock
+  let hasDraftSpans: Bool
+  let surfaceScheme: WorkspaceSurfaceScheme
+  let accentTheme: WorkspaceAccentTheme
+  let onReplyBlock: (WorkspaceReplyBlock) -> Void
+  let onHoverChange: ((WorkspaceReplyBlock?) -> Void)?
+
+  @State private var isHovered = false
+
+  static func == (lhs: QuotableBlockRow, rhs: QuotableBlockRow) -> Bool {
+    lhs.block == rhs.block
+      && lhs.hasDraftSpans == rhs.hasDraftSpans
+      && lhs.surfaceScheme == rhs.surfaceScheme
+      && lhs.accentTheme == rhs.accentTheme
+  }
+
+  private static func isPlainInlineBlock(_ text: String) -> Bool {
+    if text.contains("\n") { return false }
+    if text.hasPrefix("#") || text.hasPrefix(">") || text.hasPrefix("```") || text.hasPrefix("|") || text.hasPrefix("![") {
+      return false
+    }
+    if text.contains("![") && text.contains("](") { return false }
+    return true
+  }
+
+  var body: some View {
+    Group {
+      if let num = block.itemNumber {
+        HStack(alignment: .top, spacing: 5) {
+          Text("\(num).")
+            .font(WorkspaceTheme.Typography.chatBody.monospacedDigit())
+            .foregroundStyle(WorkspaceTheme.muted)
+          blockTextView
+        }
+      } else {
+        blockTextView
+      }
+    }
+    .frame(maxWidth: .infinity, alignment: .leading)
+    .padding(.vertical, 1)
+    .padding(.leading, 3)
+    .padding(.trailing, 28)
+    .background(
+      isHovered ? WorkspaceTheme.surface(for: surfaceScheme).opacity(0.6) : Color.clear,
+      in: RoundedRectangle(cornerRadius: 5, style: .continuous)
+    )
+    .overlay(alignment: .topTrailing) {
+      if isHovered {
+        Button {
+          onReplyBlock(block)
+        } label: {
+          Image(systemName: "arrowshape.turn.up.left")
+            .font(.system(size: 11, weight: .medium))
+            .foregroundStyle(WorkspaceTheme.accent(for: accentTheme))
+            .frame(width: 22, height: 22)
+            .background(
+              WorkspaceTheme.surfaceActive(for: surfaceScheme),
+              in: RoundedRectangle(cornerRadius: 5, style: .continuous)
+            )
+        }
+        .buttonStyle(.plain)
+        .padding(.trailing, 2)
+        .help(hasDraftSpans ? "Add to reply (R)" : "Reply to this line (R)")
+      }
+    }
+    .contentShape(Rectangle())
+    .onHover { hovering in
+      if hovering {
+        guard !WorkspaceScrollActivity.isLiveScrolling else { return }
+        if !isHovered {
+          isHovered = true
+          onHoverChange?(block)
+        }
+      } else if isHovered {
+        isHovered = false
+        onHoverChange?(nil)
+      }
+    }
+    .contextMenu {
+      Button(hasDraftSpans ? "Add to reply" : "Reply", systemImage: "arrowshape.turn.up.left") {
+        onReplyBlock(block)
+      }
+      Button("Copy", systemImage: "doc.on.doc") {
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(block.text, forType: .string)
+      }
+    }
+  }
+
+  @ViewBuilder
+  private var blockTextView: some View {
+    if Self.isPlainInlineBlock(block.text) {
+      Text(WorkspaceMarkdownParser.inline(block.text))
+        .font(WorkspaceTheme.Typography.chatBody)
+        .foregroundStyle(WorkspaceTheme.ink)
+        .lineSpacing(4.5)
+        .textSelection(.enabled)
+        .fixedSize(horizontal: false, vertical: true)
+        .frame(maxWidth: .infinity, alignment: .leading)
+    } else {
+      WorkspaceMarkdownContent(blocks: WorkspaceMarkdownParser.parse(block.text)).equatable()
     }
   }
 }

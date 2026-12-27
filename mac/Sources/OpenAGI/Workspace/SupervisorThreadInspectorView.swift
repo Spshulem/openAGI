@@ -1318,7 +1318,7 @@ struct SupervisorThreadInspectorView: View {
   private var transcriptBody: some View {
     ScrollViewReader { proxy in
       ScrollView {
-        VStack(alignment: .leading, spacing: WorkspaceTheme.Spacing.x3) {
+        LazyVStack(alignment: .leading, spacing: WorkspaceTheme.Spacing.x3) {
           if let q = resolvedQuestion, !q.body.isEmpty {
             WorkspaceMarkdownContent(
               blocks: WorkspaceMarkdownParser.parse(Self.sanitizeTranscriptText(q.body)),
