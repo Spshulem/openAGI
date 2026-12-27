@@ -63,19 +63,26 @@ enum DecisionContract {
 
     /// Lowercased, trimmed, without the hub's "(admin bypass)" suffix: how
     /// two spellings of one option are recognised as the same option.
+    /// Keeps leading numbering so legacy numbered options stay distinct.
     static func normalized(_ text: String?) -> String {
-        cleanLabel(text ?? "").lowercased()
+        stripBypassSuffix(text ?? "").lowercased()
     }
 
     /// Exact identity of an answer: trimmed, without the "(admin bypass)"
-    /// suffix, case kept ("delete Feature" and "delete feature" differ).
+    /// suffix, case and leading numbering kept ("1. X…" and "2. X…" differ).
     static func identity(_ text: String?) -> String {
-        cleanLabel(text ?? "").replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression)
+        stripBypassSuffix(text ?? "").replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression)
     }
 
-    static func cleanLabel(_ label: String) -> String {
+    static func stripBypassSuffix(_ label: String) -> String {
         label
             .replacingOccurrences(of: #"\s*\(admin bypass\)\s*$"#, with: "", options: [.regularExpression, .caseInsensitive])
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    /// Display-only label cleaner: removes "(admin bypass)" and leading "1. " numbering.
+    static func cleanLabel(_ label: String) -> String {
+        stripBypassSuffix(label)
             .replacingOccurrences(of: #"^\s*\d{1,2}[.)]\s+"#, with: "", options: .regularExpression)
             .trimmingCharacters(in: .whitespacesAndNewlines)
     }

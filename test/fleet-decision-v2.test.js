@@ -290,3 +290,33 @@ test("classifyOptionEffects scopes negation to its own clause", () => {
   assert.ok(mergeOnly.effects.includes("merge"), `expected merge in ${JSON.stringify(mergeOnly.effects)}`);
   assert.ok(!mergeOnly.effects.includes("deploy"), `did not expect deploy in ${JSON.stringify(mergeOnly.effects)}`);
 });
+
+test("sessionOutcome ignores negated or historical readiness in other-PR fallback", () => {
+  const negated = sessionOutcome(
+    { id: "q_neg", prRef: "acme/repo#123", threadKey: "paseo:srv_1.neg", kind: "completed" },
+    {
+      thread: { lastAgentText: "PR #123 is done. acme/repo#456 is not ready for merge." },
+      pr: { ref: "acme/repo#123", state: "MERGED", ci: { state: "SUCCESS" } }
+    }
+  );
+  assert.equal(negated.owner, false);
+
+  const historical = sessionOutcome(
+    { id: "q_hist", prRef: "acme/repo#123", threadKey: "paseo:srv_1.hist", kind: "completed" },
+    {
+      thread: { lastAgentText: "PR #123 is done. acme/repo#456 was ready for merge, but is now closed." },
+      pr: { ref: "acme/repo#123", state: "MERGED", ci: { state: "SUCCESS" } }
+    }
+  );
+  assert.equal(historical.owner, false);
+
+  const affirmative = sessionOutcome(
+    { id: "q_aff", prRef: "acme/repo#123", threadKey: "paseo:srv_1.aff", kind: "completed" },
+    {
+      thread: { lastAgentText: "PR #123 merged. acme/repo#456 is ready for your merge." },
+      pr: { ref: "acme/repo#123", state: "MERGED", ci: { state: "SUCCESS" } }
+    }
+  );
+  assert.equal(affirmative.owner, true);
+  assert.match(affirmative.headline, /#456/);
+});

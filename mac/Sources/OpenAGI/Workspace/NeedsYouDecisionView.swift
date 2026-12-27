@@ -395,9 +395,14 @@ struct NeedsYouDecisionSections: View {
   }
 
   var body: some View {
+    let askText = (view.ask ?? view.decision.question).map(FleetDecisionPresentation.displayText).flatMap { $0.isEmpty ? nil : $0 }
+    let todayText = (view.today ?? view.goal.text).map(FleetDecisionPresentation.displayText).flatMap { $0.isEmpty ? nil : $0 }
     VStack(alignment: .leading, spacing: isCompact ? 6 : WorkspaceTheme.Spacing.x3) {
-      if let today = (view.today ?? view.goal.text).map(FleetDecisionPresentation.displayText).flatMap({ $0.isEmpty ? nil : $0 }) {
-        section("Today") { line(today) }
+      if let askText, askText != todayText {
+        section("Question") { line(askText, weight: .semibold) }
+      }
+      if let todayText {
+        section("Today") { line(todayText) }
       }
       if !view.media.isEmpty {
         section("Look first") {

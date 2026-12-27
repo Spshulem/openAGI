@@ -281,4 +281,24 @@ final class DecisionViewDecodingTests: XCTestCase {
         XCTAssertFalse(TailscaleURLPolicy.isAllowedPreviewURLString("javascript:alert(1)"))
     }
 
+    func testNumberedLegacyOptionsSharingTruncatedPrefixStayDistinct() throws {
+        let json = """
+        {"id": "fq_num", "kind": "approval", "headline": "Routing rule?",
+         "options": ["1. Route all requests to the primary…", "2. Route all requests to the primary…"],
+         "primaryAction": {"op": "answer", "label": "1. Route all requests to the primary…", "value": "1. Route all requests to the primary…"},
+         "secondaryAction": {"op": "answer", "label": "2. Route all requests to the primary…", "value": "2. Route all requests to the primary…"},
+         "extraActions": [],
+         "decisionView": {"version": 1, "goal": {"title": null, "text": "Pick routing", "unknown": false},
+           "status": {"done": [], "blocked": [], "unverified": [], "prs": [], "unknown": true},
+           "decision": {"question": "Which routing mode?", "options": [
+             {"value": "1. Route all requests to the primary…", "label": "1. Route all requests to the primary…", "consequence": null, "adminBypass": false, "recommended": false},
+             {"value": "2. Route all requests to the primary…", "label": "2. Route all requests to the primary…", "consequence": null, "adminBypass": false, "recommended": false}], "unknown": false},
+           "recommendation": {"option": null, "label": null, "why": null, "unknown": true}, "unknowns": [], "evidence": []}}
+        """
+        let card = try JSONDecoder().decode(SupervisorCard.self, from: Data(json.utf8))
+        let choices = DecisionContract.choices(for: card)
+        XCTAssertEqual(choices.count, 2)
+        XCTAssertEqual(choices.map { $0.action.value ?? "" }, ["1. Route all requests to the primary…", "2. Route all requests to the primary…"])
+    }
+
 }

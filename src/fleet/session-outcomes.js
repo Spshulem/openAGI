@@ -191,10 +191,13 @@ export function sessionOutcome(question, { thread, row, pr, goal, classified, ve
   // verdict is useful even when the final agent message is just "Done".
   if ((!result || receipt.test(text)) && !(ref && verdict)) return null;
   if (!ref && (!parsePaseoThreadKey(question.threadKey) || source?.archived)) return null;
-  // Never bury a fresh merge-ready report for a DIFFERENT open PR inside an older merged PR's completed card.
-  const otherOpenPrMatch = /\b#(\d{3,7})\b[^\n]{0,80}\bready\s+for\s+(?:your\s+)?merge\b/i.exec(text);
+  // Never bury a fresh affirmative merge-ready report for a DIFFERENT open PR inside an older merged PR's completed card.
+  const otherOpenPrMatch = /\b#(\d{3,7})\b([^.!?\n]{0,80})\bready\s+for\s+(?:your\s+)?merge\b([^.!?\n]{0,50})/i.exec(text);
+  const otherPrAffirmative = Boolean(otherOpenPrMatch
+    && !/\b(?:not|isn'?t|aren'?t|was|were|no\s+longer|never|already|merged|closed|blocked|until|before|if|whether)\b/i.test(otherOpenPrMatch[2])
+    && !/\b(?:but\s+is\s+now\s+closed|now\s+closed|already\s+merged|merged|not\s+yet)\b/i.test(otherOpenPrMatch[3]));
   const refNum = ref ? /#(\d+)$/.exec(ref)?.[1] : null;
-  if (prClosedOrMerged && otherOpenPrMatch && otherOpenPrMatch[1] !== refNum) {
+  if (prClosedOrMerged && otherPrAffirmative && otherOpenPrMatch[1] !== refNum) {
     return { kind: "blocker", owner: true, headline: `PR #${otherOpenPrMatch[1]} is ready for your merge`, device: false,
       summary: clampSentences(result || text, 360), fact: `PR #${otherOpenPrMatch[1]} is open and ready for your merge decision.`,
       decision: `Review and merge PR #${otherOpenPrMatch[1]}?`, recommendation: `Open PR #${otherOpenPrMatch[1]} to review and approve the merge.`,
