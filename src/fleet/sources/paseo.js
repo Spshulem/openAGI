@@ -326,7 +326,7 @@ function normalizePaseoPermission(blocking) {
           .slice(0, 4)
           .map((a) => ({
             id: String(a?.id ?? ""),
-            label: clampText(redactSecrets(String(a?.label ?? "")), 40),
+            label: clampText(redactSecrets(String(a?.label ?? "")), 180),
             behavior: a?.behavior === "deny" ? "deny" : "allow"
           }))
           .filter((a) => a.label)

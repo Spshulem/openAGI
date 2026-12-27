@@ -99,7 +99,7 @@ function askDecision(rule, { title, body, options, meta, reason }) {
     reason, route: null, notBefore: null, targetKey: null, progressMark: null,
     question: {
       dedupeKey: `${KEY_PREFIX}:${rule}`, kind: "storage", threadKey: null,
-      title: clampText(title, 100), body: clampText(body, 220), options: options.map((option) => clampText(option, 40)), meta
+      title: clampText(title, 100), body: clampText(body, 220), options: options.map((option) => clampText(option, 160)), meta
     }
   };
 }

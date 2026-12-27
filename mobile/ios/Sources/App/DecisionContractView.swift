@@ -1,23 +1,53 @@
+import SupervisorChannelsKit
 import SwiftUI
 
 // The decision contract on iPhone (card.decisionView, src/fleet/decision-view.js):
-// every decision shows Goal, Status, Decision and Recommendation, in that
-// order, before any button. The same pieces render compactly on the Needs
-// You deck card and in full on the decision screen and the Thread sheet.
-// A section the source did not state reads "Not stated"; nothing is hidden
-// or invented. Cards from older hubs carry no decisionView and keep their
-// previous rendering.
+// v2 renders a scannable 6-block flow: Ask -> Today (Before) -> Look first
+// (media & Tailscale/PR evidence) -> Blocker card (if sign-in/supply) ->
+// Full Option Cards (After, tradeoff, undo, confirm tier inside the card) ->
+// Collapsed Background disclosure (done, checks, goal, full last message).
 
 /// One option the owner can pick, merged from the card's actions (what is
-/// sent) and the contract's options (label, consequence, flags).
+/// sent) and the contract's options (label, after/consequence, tradeoff, undo, flags).
 struct DecisionChoice: Equatable, Identifiable {
     let action: SupervisorCardAction
     let label: String
     let consequence: String?
+    var after: String? = nil
+    var tradeoff: String? = nil
+    var undo: String? = nil
+    var undoHow: String? = nil
+    var notChecked: String? = nil
+    var recommendedBecause: String? = nil
+    var effects: [String] = []
     let recommended: Bool
     let adminBypass: Bool
 
     var id: String { "\(action.op):\(DecisionContract.identity(action.value ?? label))" }
+
+    var needsConfirm: Bool {
+        adminBypass || !effects.isEmpty || undo == "hard" || undo == "impossible"
+    }
+
+    var outcomeText: String? {
+        let a = after?.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let a, !a.isEmpty { return a }
+        let c = consequence?.trimmingCharacters(in: .whitespacesAndNewlines)
+        return (c?.isEmpty == false) ? c : nil
+    }
+
+    var undoCaption: String? {
+        switch undo {
+        case "easy":
+            return undoHow.map { "Easy to undo · \($0)" } ?? "Easy to undo"
+        case "hard":
+            return undoHow.map { "Hard to undo · \($0)" } ?? "Hard to undo"
+        case "impossible":
+            return undoHow.map { "Permanent · \($0)" } ?? "Permanent — cannot be undone"
+        default:
+            return nil
+        }
+    }
 
     /// What VoiceOver reads after the label, and what UI tests assert on.
     var accessibilityValue: String {
@@ -33,20 +63,41 @@ enum DecisionContract {
 
     /// Lowercased, trimmed, without the hub's "(admin bypass)" suffix: how
     /// two spellings of one option are recognised as the same option.
+    /// Keeps leading numbering so legacy numbered options stay distinct.
     static func normalized(_ text: String?) -> String {
-        cleanLabel(text ?? "").lowercased()
+        stripBypassSuffix(text ?? "").lowercased()
     }
 
     /// Exact identity of an answer: trimmed, without the "(admin bypass)"
-    /// suffix, case kept ("delete Feature" and "delete feature" differ).
+    /// suffix, case and leading numbering kept ("1. X…" and "2. X…" differ).
     static func identity(_ text: String?) -> String {
-        cleanLabel(text ?? "").replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression)
+        stripBypassSuffix(text ?? "").replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression)
     }
 
-    static func cleanLabel(_ label: String) -> String {
+    static func stripBypassSuffix(_ label: String) -> String {
         label
             .replacingOccurrences(of: #"\s*\(admin bypass\)\s*$"#, with: "", options: [.regularExpression, .caseInsensitive])
             .trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    /// Display-only label cleaner: removes "(admin bypass)" and leading "1. " numbering.
+    static func cleanLabel(_ label: String) -> String {
+        stripBypassSuffix(label)
+            .replacingOccurrences(of: #"^\s*\d{1,2}[.)]\s+"#, with: "", options: .regularExpression)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    /// Never let a truncated legacy `…` option overwrite a full action label.
+    fileprivate static func preferredLabel(optionLabel: String?, actionLabel: String?) -> String {
+        let opt = cleanLabel(optionLabel ?? "")
+        let act = cleanLabel(actionLabel ?? "")
+        if opt.isEmpty { return act }
+        if act.isEmpty { return opt }
+        let optTrunc = opt.hasSuffix("…") || opt.hasSuffix("...")
+        let actTrunc = act.hasSuffix("…") || act.hasSuffix("...")
+        if optTrunc && !actTrunc { return act }
+        if actTrunc && !optTrunc { return opt }
+        return act.count > opt.count ? act : opt
     }
 
     /// Operations that do more than record an answer (guarded merges, CI
@@ -134,7 +185,7 @@ enum DecisionContract {
         }
         for action in actions {
             let option = options.first { matches($0, action) }
-            let label = option?.label ?? cleanLabel(action.label)
+            let label = preferredLabel(optionLabel: option?.label, actionLabel: action.label)
             // An operation other than a plain answer is its own choice even
             // when it shares a target (Merge PR / Merge & Deploy on one PR).
             let op = action.op.lowercased()
@@ -149,12 +200,20 @@ enum DecisionContract {
             let reqInput = action.requiresInput ?? option?.requiresInput
             let prompt = action.inputPrompt ?? option?.inputPrompt
             let placeholder = action.inputPlaceholder ?? option?.inputPlaceholder
+            let effects = option?.effects ?? (op == "merge_and_deploy" ? ["merge", "deploy"] : (op == "merge" ? ["merge"] : []))
             out.append(DecisionChoice(
                 action: SupervisorCardAction(op: action.op, label: label, value: action.value ?? option?.value,
                                              destructive: action.destructive, recommended: recommended, adminBypass: bypass,
                                              requiresInput: reqInput, inputPrompt: prompt, inputPlaceholder: placeholder),
                 label: label,
                 consequence: clean(option?.consequence),
+                after: clean(option?.after),
+                tradeoff: clean(option?.tradeoff),
+                undo: option?.undo,
+                undoHow: clean(option?.undoHow),
+                notChecked: clean(option?.notChecked),
+                recommendedBecause: clean(option?.recommendedBecause),
+                effects: effects,
                 recommended: recommended,
                 adminBypass: bypass
             ))
@@ -166,12 +225,19 @@ enum DecisionContract {
             seen.formUnion(keys)
             let recommended = option.recommended || isRecommendedKey(keys)
             out.append(DecisionChoice(
-                action: SupervisorCardAction(op: "answer", label: option.label, value: option.value,
+                action: SupervisorCardAction(op: "answer", label: cleanLabel(option.label), value: option.value,
                                              recommended: recommended, adminBypass: option.adminBypass,
                                              requiresInput: option.requiresInput, inputPrompt: option.inputPrompt,
                                              inputPlaceholder: option.inputPlaceholder),
-                label: option.label,
+                label: cleanLabel(option.label),
                 consequence: clean(option.consequence),
+                after: clean(option.after),
+                tradeoff: clean(option.tradeoff),
+                undo: option.undo,
+                undoHow: clean(option.undoHow),
+                notChecked: clean(option.notChecked),
+                recommendedBecause: clean(option.recommendedBecause),
+                effects: option.effects,
                 recommended: recommended,
                 adminBypass: option.adminBypass
             ))
@@ -355,75 +421,220 @@ private struct DecisionNotStated: View {
     }
 }
 
-/// One option as a button. The recommended option is filled and tagged; the
-/// rest are outlined. A bypass carries its caption and is never filled
-/// unless the hub recommended it. Labels wrap; they are never truncated.
+/// One option as a full-context card (zero truncation):
+/// Recommended / Bypass tag, full title, After outcome, Tradeoff, Not checked,
+/// Why recommended, and a dedicated >=50pt button with inline Confirm tier
+/// for high-impact effects so scrolling never misfires.
 struct DecisionChoiceButton: View {
     let choice: DecisionChoice
     var enabled = true
     var fullWidth = false
-    /// Use intrinsic single-line width when the button is inside a horizontal
-    /// option strip. The deck can then keep long choices readable without
-    /// adding one wrapped row per option.
     var horizontallyScrollable = false
     let action: () -> Void
 
+    @State private var awaitingConfirm = false
+
+    private var buttonLabel: String {
+        if choice.action.needsCustomInput { return "Provide answer…" }
+        switch choice.action.op.lowercased() {
+        case "merge": return "Merge pull request"
+        case "merge_and_deploy": return "Merge & deploy"
+        case "fix_ci": return "Have agent fix CI"
+        default: return choice.recommended ? "Choose recommended" : "Choose this"
+        }
+    }
+
+    private var confirmPrompt: String {
+        if choice.adminBypass {
+            return "Admin bypass skips required review checks. Confirm?"
+        }
+        if !choice.effects.isEmpty {
+            let joined = choice.effects.map { $0.replacingOccurrences(of: "_", with: " ") }.joined(separator: ", ")
+            return "This will: \(joined). Confirm?"
+        }
+        return "This action is hard to undo. Confirm?"
+    }
+
     var body: some View {
+        if horizontallyScrollable {
+            compactButton
+        } else {
+            fullOptionCard
+        }
+    }
+
+    private var compactButton: some View {
         Button(action: action) {
-            VStack(alignment: .leading, spacing: 3) {
-                HStack(spacing: 6) {
-                    Text(choice.label)
-                        .font(.subheadline.weight(choice.recommended ? .semibold : .medium))
-                        .foregroundStyle(choice.recommended ? Color.white : (enabled ? Theme.ink : Theme.muted))
-                        .multilineTextAlignment(.leading)
-                        .lineLimit(horizontallyScrollable ? 1 : nil)
-                        .fixedSize(horizontal: horizontallyScrollable, vertical: !horizontallyScrollable)
-                    if choice.action.needsCustomInput {
-                        Image(systemName: "pencil.line")
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(choice.recommended ? Color.white.opacity(0.9) : Theme.muted)
-                            .accessibilityHidden(true)
+            Text(choice.label)
+                .font(.subheadline.weight(choice.recommended ? .semibold : .medium))
+                .foregroundStyle(choice.recommended ? Color.white : (enabled ? Theme.ink : Theme.muted))
+                .lineLimit(1)
+                .fixedSize(horizontal: true, vertical: false)
+                .padding(.horizontal, 12)
+                .padding(.vertical, 8)
+                .frame(minHeight: 44)
+                .background(
+                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        .fill(choice.recommended ? Theme.live.opacity(enabled ? 1 : 0.45) : Color.clear)
+                )
+                .overlay {
+                    if !choice.recommended {
+                        RoundedRectangle(cornerRadius: 12, style: .continuous)
+                            .strokeBorder((choice.adminBypass ? Theme.caution : Theme.edge).opacity(enabled ? 0.9 : 0.35), lineWidth: 1)
                     }
                 }
-                // Said once, in the button's accessibility value.
-                if choice.recommended {
-                    DecisionRecommendedTag(onFilled: true)
-                        .accessibilityHidden(true)
-                }
-                if choice.adminBypass {
-                    DecisionBypassCaption()
-                        .accessibilityHidden(true)
-                        .padding(.horizontal, choice.recommended ? 4 : 0)
-                        .background {
-                            if choice.recommended {
-                                RoundedRectangle(cornerRadius: 4, style: .continuous).fill(Color(uiColor: .systemBackground))
-                            }
-                        }
-                }
-            }
-            .padding(.horizontal, 12)
-            .padding(.vertical, 8)
-            .frame(minHeight: 44)
-            .frame(maxWidth: fullWidth ? .infinity : nil, alignment: .leading)
-            .background {
-                RoundedRectangle(cornerRadius: 12, style: .continuous)
-                    .fill(choice.recommended ? Theme.live.opacity(enabled ? 1 : 0.45) : Color.clear)
-            }
-            .overlay {
-                if !choice.recommended {
-                    RoundedRectangle(cornerRadius: 12, style: .continuous)
-                        .strokeBorder((choice.adminBypass ? Theme.caution : Theme.edge).opacity(enabled ? 0.9 : 0.35), lineWidth: 1)
-                }
-            }
-            .contentShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
         }
         .buttonStyle(.plain)
         .disabled(!enabled)
-        // One accessible button: its label is the option, its value carries
-        // "Recommended" / "Admin bypass". Wrapping the Button in another
-        // element exposed the same option twice to VoiceOver.
         .accessibilityLabel(choice.label)
         .accessibilityValue(choice.accessibilityValue)
+    }
+
+    private var fullOptionCard: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            if choice.recommended {
+                DecisionRecommendedTag(onFilled: false)
+            }
+            if choice.adminBypass {
+                DecisionBypassCaption()
+            }
+
+            Text(choice.label)
+                .font(.headline)
+                .foregroundStyle(enabled ? Theme.ink : Theme.muted)
+                .multilineTextAlignment(.leading)
+                .fixedSize(horizontal: false, vertical: true)
+
+            if let outcome = choice.outcomeText {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("After")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(Theme.muted)
+                    Text(outcome)
+                        .font(.subheadline)
+                        .foregroundStyle(Theme.ink.opacity(0.92))
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+
+            if let tradeoff = choice.tradeoff, !tradeoff.isEmpty {
+                Label(tradeoff, systemImage: "arrow.left.arrow.right")
+                    .font(.footnote)
+                    .foregroundStyle(Theme.muted)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+            if let notChecked = choice.notChecked, !notChecked.isEmpty {
+                Label("Not checked: \(notChecked)", systemImage: "exclamationmark.circle")
+                    .font(.footnote)
+                    .foregroundStyle(Theme.caution)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+            if let why = choice.recommendedBecause, choice.recommended, !why.isEmpty {
+                Label("Why: \(why)", systemImage: "sparkles")
+                    .font(.footnote)
+                    .foregroundStyle(Theme.live)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+            if awaitingConfirm {
+                VStack(alignment: .leading, spacing: 8) {
+                    Text(confirmPrompt)
+                        .font(.footnote.weight(.semibold))
+                        .foregroundStyle(choice.adminBypass ? Theme.caution : Theme.ink)
+                        .fixedSize(horizontal: false, vertical: true)
+                    HStack(spacing: 10) {
+                        Button {
+                            awaitingConfirm = false
+                            action()
+                        } label: {
+                            Text("Confirm")
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(.white)
+                                .frame(maxWidth: .infinity, minHeight: 46)
+                                .background(
+                                    RoundedRectangle(cornerRadius: 11, style: .continuous)
+                                        .fill(choice.adminBypass ? Theme.caution : Theme.live)
+                                )
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(!enabled)
+
+                        Button {
+                            awaitingConfirm = false
+                        } label: {
+                            Text("Cancel")
+                                .font(.subheadline.weight(.medium))
+                                .foregroundStyle(Theme.ink)
+                                .frame(maxWidth: .infinity, minHeight: 46)
+                                .background(
+                                    RoundedRectangle(cornerRadius: 11, style: .continuous)
+                                        .fill(Theme.surfaceFill)
+                                )
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+                .padding(.top, 2)
+            } else {
+                Button {
+                    if choice.needsConfirm && !choice.action.needsCustomInput {
+                        awaitingConfirm = true
+                    } else {
+                        action()
+                    }
+                } label: {
+                    HStack(spacing: 6) {
+                        Spacer(minLength: 0)
+                        if choice.action.needsCustomInput {
+                            Image(systemName: "pencil.line")
+                                .font(.subheadline.weight(.semibold))
+                                .accessibilityHidden(true)
+                        }
+                        Text(buttonLabel)
+                            .font(.subheadline.weight(.semibold))
+                        Spacer(minLength: 0)
+                    }
+                    .foregroundStyle(choice.recommended ? Color.white : (choice.adminBypass ? Theme.caution : Theme.ink))
+                    .frame(maxWidth: .infinity, minHeight: 50)
+                    .background(
+                        RoundedRectangle(cornerRadius: 12, style: .continuous)
+                            .fill(choice.recommended ? Theme.live.opacity(enabled ? 1 : 0.45) : Theme.surfaceFill.opacity(enabled ? 0.9 : 0.4))
+                    )
+                    .overlay {
+                        if !choice.recommended {
+                            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                .strokeBorder((choice.adminBypass ? Theme.caution : Theme.edge).opacity(enabled ? 0.9 : 0.35), lineWidth: 1)
+                        }
+                    }
+                }
+                .buttonStyle(.plain)
+                .disabled(!enabled)
+                .accessibilityLabel(choice.label)
+                .accessibilityValue(choice.accessibilityValue)
+            }
+
+            if let undoCaption = choice.undoCaption {
+                Text(undoCaption)
+                    .font(.caption)
+                    .foregroundStyle(Theme.muted)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+        .padding(14)
+        .frame(maxWidth: fullWidth ? .infinity : 620, alignment: .leading)
+        .background(
+            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                .fill(choice.recommended ? Theme.live.opacity(0.06) : Theme.surfaceFill.opacity(0.45))
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                .strokeBorder(
+                    choice.adminBypass ? Theme.caution.opacity(0.65) : (choice.recommended ? Theme.live.opacity(0.45) : Theme.edge.opacity(0.45)),
+                    lineWidth: choice.recommended ? 1.25 : 0.75
+                )
+        )
     }
 }
 
@@ -488,61 +699,133 @@ struct DecisionContractView: View {
     }
 }
 
-/// The same four sections as grouped List sections, for the decision screen.
+/// Structured blocker details (Why you, Already tried, Where, What happens next).
+struct DecisionBlockerCard: View {
+    let blocker: SupervisorDecisionView.Blocker
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            if let need = DecisionContract.clean(blocker.need) {
+                Text(need)
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(Theme.ink)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            if !blocker.completableFrom.isEmpty && !blocker.completableFrom.contains("iphone") {
+                Label("Needs you at the Mac", systemImage: "laptopcomputer")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(Theme.caution)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 3)
+                    .background(Theme.caution.opacity(0.14), in: Capsule())
+            }
+            let whereParts = [blocker.site, blocker.account, blocker.window]
+                .compactMap { DecisionContract.clean($0) }
+            if !whereParts.isEmpty {
+                Label(whereParts.joined(separator: " · "), systemImage: "globe")
+                    .font(.footnote)
+                    .foregroundStyle(Theme.muted)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            if let whyYou = DecisionContract.clean(blocker.whyYou) {
+                Label("Why you: \(whyYou)", systemImage: "person.badge.key")
+                    .font(.footnote)
+                    .foregroundStyle(Theme.ink.opacity(0.92))
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            if !blocker.tried.isEmpty {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Already tried")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(Theme.muted)
+                    ForEach(blocker.tried, id: \.self) { step in
+                        Text("• \(step)")
+                            .font(.footnote)
+                            .foregroundStyle(Theme.ink.opacity(0.9))
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+            }
+            if let resume = DecisionContract.clean(blocker.resume) {
+                Label("After: \(resume)", systemImage: "arrow.forward.circle")
+                    .font(.footnote)
+                    .foregroundStyle(Theme.live)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("decision-blocker-card")
+    }
+}
+
+/// Today (Before story) + Look first (Media / Evidence) sections rendered ABOVE Options.
+/// Background (Goal, Status, PR facts, Unverified) lives inside a collapsed DisclosureGroup.
 struct DecisionContractSections: View {
     let view: SupervisorDecisionView
     let choices: [DecisionChoice]
     var suppressNoOptionsHint: Bool = false
 
-    private var isAllUnknown: Bool {
-        view.goal.unknown && view.status.unknown && view.decision.unknown && view.recommendation.unknown
+    private var todayText: String? {
+        DecisionContract.clean(view.today)
+            ?? DecisionContract.clean(view.goal.text)
+            ?? DecisionContract.clean(view.status.blocked.first)
     }
 
-    private var shouldShowStatus: Bool {
-        if isAllUnknown { return true }
-        return !(view.status.unknown && view.status.done.isEmpty && view.status.blocked.isEmpty && view.status.unverified.isEmpty && view.status.prs.isEmpty)
-    }
-
-    private var shouldShowRecommendation: Bool {
-        if isAllUnknown { return true }
-        let rec = view.recommendation
-        let label = DecisionContract.clean(rec.label) ?? DecisionContract.clean(rec.option)
-        let why = DecisionContract.clean(rec.why)
-        return !(rec.unknown || (label == nil && why == nil))
+    private var legacyQuestionText: String? {
+        guard DecisionContract.clean(view.ask) == nil,
+              let q = DecisionContract.clean(view.decision.question),
+              q != todayText else { return nil }
+        return q
     }
 
     var body: some View {
-        Section {
-            DecisionGoalBody(view: view, compact: false)
-        } header: {
-            header(.goal)
-        }
-        if shouldShowStatus {
+        if let question = legacyQuestionText {
             Section {
-                DecisionStatusBody(view: view, compact: false)
+                Text(question)
+                    .font(.headline)
+                    .foregroundStyle(Theme.ink)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .textSelection(.enabled)
             } header: {
-                header(.status)
-            }
-        }
-        if !view.media.isEmpty {
-            Section {
-                DecisionMediaGallery(media: view.media, compact: false)
-            } header: {
-                Text("Screenshots")
+                Text("Question")
                     .accessibilityAddTraits(.isHeader)
-                    .accessibilityIdentifier("decision-section-screenshots")
+                    .accessibilityIdentifier("decision-section-question")
             }
         }
-        Section {
-            DecisionOptionsBody(view: view, choices: choices, compact: false, suppressNoOptionsHint: suppressNoOptionsHint)
-        } header: {
-            header(.decision)
-        }
-        if shouldShowRecommendation {
+        if let today = todayText {
             Section {
-                DecisionRecommendationBody(view: view, choices: choices, compact: false)
+                Text(today)
+                    .font(.subheadline)
+                    .foregroundStyle(Theme.ink.opacity(0.95))
+                    .fixedSize(horizontal: false, vertical: true)
+                    .textSelection(.enabled)
             } header: {
-                header(.recommendation)
+                Text("Today")
+                    .accessibilityAddTraits(.isHeader)
+                    .accessibilityIdentifier("decision-section-today")
+            }
+        }
+        if !view.media.isEmpty || !view.evidence.isEmpty {
+            Section {
+                if !view.media.isEmpty {
+                    DecisionMediaGallery(media: view.media, compact: false)
+                }
+                if !view.evidence.isEmpty {
+                    DecisionEvidenceLinks(evidence: view.evidence)
+                }
+            } header: {
+                Text("Look first")
+                    .accessibilityAddTraits(.isHeader)
+                    .accessibilityIdentifier("decision-section-look-first")
+            }
+        }
+        if let blocker = view.blocker {
+            Section {
+                DecisionBlockerCard(blocker: blocker)
+            } header: {
+                Text("Why it needs you")
+                    .accessibilityAddTraits(.isHeader)
+                    .accessibilityIdentifier("decision-section-blocker")
             }
         }
     }
@@ -551,6 +834,95 @@ struct DecisionContractSections: View {
         Text(section.title)
             .accessibilityAddTraits(.isHeader)
             .accessibilityIdentifier("decision-section-\(section.title.lowercased())")
+    }
+}
+
+/// Collapsed Background section: Goal, Done/Blocked/Unverified, PR checks, and full agent message.
+struct DecisionBackgroundDisclosure: View {
+    let view: SupervisorDecisionView
+    let originalMessage: String?
+    let originalTruncated: Bool
+    @State private var expanded = false
+
+    private var fullQuestionFallback: String? {
+        guard let q = DecisionContract.clean(view.decision.question) else { return nil }
+        if let ask = DecisionContract.clean(view.ask), ask == q { return nil }
+        return q
+    }
+
+    private var recommendationFallback: String? {
+        guard !view.recommendation.unknown,
+              let why = DecisionContract.clean(view.recommendation.why) ?? DecisionContract.clean(view.recommendation.label) else {
+            return nil
+        }
+        let alreadyOnOption = view.decision.options.contains { opt in
+            DecisionContract.clean(opt.recommendedBecause) == why
+        }
+        return alreadyOnOption ? nil : why
+    }
+
+    private var hasContent: Bool {
+        fullQuestionFallback != nil || recommendationFallback != nil || !view.goal.unknown || !view.status.unknown || !view.status.prs.isEmpty || (originalMessage?.isEmpty == false)
+    }
+
+    var body: some View {
+        if hasContent {
+            Section {
+                DisclosureGroup(isExpanded: $expanded) {
+                    VStack(alignment: .leading, spacing: 12) {
+                        if let fullQuestion = fullQuestionFallback {
+                            VStack(alignment: .leading, spacing: 3) {
+                                Text("Full question")
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundStyle(Theme.muted)
+                                Text(fullQuestion)
+                                    .font(.subheadline)
+                                    .foregroundStyle(Theme.ink)
+                                    .fixedSize(horizontal: false, vertical: true)
+                                    .textSelection(.enabled)
+                            }
+                        }
+                        if let recWhy = recommendationFallback {
+                            VStack(alignment: .leading, spacing: 3) {
+                                Text("Recommendation")
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundStyle(Theme.muted)
+                                Text(recWhy)
+                                    .font(.subheadline)
+                                    .foregroundStyle(Theme.ink)
+                                    .fixedSize(horizontal: false, vertical: true)
+                                    .textSelection(.enabled)
+                            }
+                        }
+                        if !view.goal.unknown {
+                            VStack(alignment: .leading, spacing: 3) {
+                                Text("Goal")
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundStyle(Theme.muted)
+                                DecisionGoalBody(view: view, compact: false)
+                            }
+                        }
+                        if !view.status.unknown || !view.status.prs.isEmpty {
+                            VStack(alignment: .leading, spacing: 3) {
+                                Text("Status & checks")
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundStyle(Theme.muted)
+                                DecisionStatusBody(view: view, compact: false)
+                            }
+                        }
+                        if let original = originalMessage, !original.isEmpty {
+                            AgentDecisionSource(original, excerpt: originalTruncated)
+                        }
+                    }
+                    .padding(.vertical, 4)
+                } label: {
+                    Label("Background & full message", systemImage: "doc.text.magnifyingglass")
+                        .font(.subheadline.weight(.medium))
+                        .foregroundStyle(Theme.muted)
+                }
+                .accessibilityIdentifier("decision-background-disclosure")
+            }
+        }
     }
 }
 
@@ -763,15 +1135,16 @@ private struct DecisionRecommendationBody: View {
     }
 }
 
-/// Evidence links, kept apart from the decision. Only https links open.
+/// Evidence links: allow https anywhere and http strictly for Tailscale hosts
+/// (`*.ts.net` or `100.64.0.0/10`) so video/audio/gallery previews work on iPhone.
 struct DecisionEvidenceLinks: View {
     let evidence: [SupervisorDecisionView.Evidence]
 
     var body: some View {
         ForEach(evidence) { item in
-            if let url = URL(string: item.url), url.scheme == "https" {
+            if let url = URL(string: item.url), TailscaleURLPolicy.isAllowedPreviewURL(url) {
                 Link(destination: url) {
-                    Label(DecisionContract.clean(item.label) ?? "Evidence", systemImage: "arrow.up.right.square")
+                    Label(DecisionContract.clean(item.label) ?? "Evidence", systemImage: icon(for: url))
                         .font(.subheadline)
                 }
             } else {
@@ -780,6 +1153,14 @@ struct DecisionEvidenceLinks: View {
                     .foregroundStyle(Theme.muted)
             }
         }
+    }
+
+    private func icon(for url: URL) -> String {
+        let lower = url.path.lowercased()
+        if lower.hasSuffix(".mp4") || lower.hasSuffix(".mov") || lower.hasSuffix(".webm") { return "play.rectangle" }
+        if lower.hasSuffix(".mp3") || lower.hasSuffix(".wav") || lower.hasSuffix(".m4a") { return "waveform" }
+        if lower.hasSuffix(".png") || lower.hasSuffix(".jpg") || lower.hasSuffix(".jpeg") || lower.hasSuffix(".webp") { return "photo" }
+        return "arrow.up.right.square"
     }
 }
 

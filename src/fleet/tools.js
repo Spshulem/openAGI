@@ -737,7 +737,7 @@ export function registerFleetTools(registry, supervisor, options = {}) {
     } });
   if (typeof supervisor.answerQuestion === "function") registry.register({ name: "fleet_answer_question", source: SOURCE, needsConfirmation: true, supervisorAutoApprove: true,
     description: "Answer one of the supervisor's open questions (id from fleet_status) with one of that question's own options, exactly as listed. Runs on the owner's instruction; from anyone else it waits for the owner's approval. The answer reaches the agent the same way a tap in the Supervisor tab does; on a permission-card question, a button label clicks that button. If the question stays open, the answer did not reach the agent yet; say so.",
-    parameters: { type: "object", properties: { questionId: { type: "string", maxLength: 80 }, answer: { type: "string", maxLength: 200 } }, required: ["questionId", "answer"], additionalProperties: false },
+    parameters: { type: "object", properties: { questionId: { type: "string", maxLength: 80 }, answer: { type: "string", maxLength: 240 } }, required: ["questionId", "answer"], additionalProperties: false },
     prepareApprovalArgs: (args) => fleetAnswerTarget(supervisor, args),
     approvalTtlMs: NO_CLOCK_EXPIRY,
     approvalStillValid: (args, action) => fleetQuestionStillValid(supervisor, args, action),

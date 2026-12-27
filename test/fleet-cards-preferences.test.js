@@ -2066,7 +2066,7 @@ test("rich decision context survives rotation via contextSnapshot, deduplicates 
     };
     const longActionThread = paseoThread(longActionAgent, "srv_bb3", []);
     const truncatedLabel = longActionThread.meta.pendingPermission.actions[0].label;
-    assert.ok(truncatedLabel.length <= 40);
+    assert.equal(truncatedLabel, "Allow this command for the rest of this session");
     let longCaptured = null;
     const longRes = await deliverPaseo({
       config: { paseo: { enabled: true, url: "ws://127.0.0.1:6767/ws" } },

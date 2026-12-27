@@ -1557,6 +1557,13 @@ struct FleetDecisionView: Decodable, Equatable {
     let value: String
     let label: String
     var consequence: String? = nil
+    var after: String? = nil
+    var tradeoff: String? = nil
+    var undo: String? = nil
+    var undoHow: String? = nil
+    var notChecked: String? = nil
+    var recommendedBecause: String? = nil
+    var effects: [String] = []
     var adminBypass: Bool = false
     var recommended: Bool = false
     var requiresInput: Bool? = nil
@@ -1564,13 +1571,20 @@ struct FleetDecisionView: Decodable, Equatable {
     var inputPlaceholder: String? = nil
 
     enum CodingKeys: String, CodingKey {
-      case value, label, consequence, adminBypass, recommended
-      case requiresInput, inputPrompt, inputPlaceholder
+      case value, label, consequence, after, tradeoff, undo, undoHow, notChecked, recommendedBecause, effects
+      case adminBypass, recommended, requiresInput, inputPrompt, inputPlaceholder
     }
     init(
       value: String,
       label: String,
       consequence: String? = nil,
+      after: String? = nil,
+      tradeoff: String? = nil,
+      undo: String? = nil,
+      undoHow: String? = nil,
+      notChecked: String? = nil,
+      recommendedBecause: String? = nil,
+      effects: [String] = [],
       adminBypass: Bool = false,
       recommended: Bool = false,
       requiresInput: Bool? = nil,
@@ -1580,6 +1594,13 @@ struct FleetDecisionView: Decodable, Equatable {
       self.value = value
       self.label = label
       self.consequence = consequence
+      self.after = after
+      self.tradeoff = tradeoff
+      self.undo = undo
+      self.undoHow = undoHow
+      self.notChecked = notChecked
+      self.recommendedBecause = recommendedBecause
+      self.effects = effects
       self.adminBypass = adminBypass
       self.recommended = recommended
       self.requiresInput = requiresInput
@@ -1597,11 +1618,66 @@ struct FleetDecisionView: Decodable, Equatable {
       self.value = v
       self.label = l
       consequence = FleetDecisionView.text(c, .consequence)
+      after = FleetDecisionView.text(c, .after)
+      tradeoff = FleetDecisionView.text(c, .tradeoff)
+      undo = FleetDecisionView.text(c, .undo)
+      undoHow = FleetDecisionView.text(c, .undoHow)
+      notChecked = FleetDecisionView.text(c, .notChecked)
+      recommendedBecause = FleetDecisionView.text(c, .recommendedBecause)
+      effects = FleetDecisionView.strings(c, .effects)
       adminBypass = (try? c.decodeIfPresent(Bool.self, forKey: .adminBypass)) ?? false
       recommended = (try? c.decodeIfPresent(Bool.self, forKey: .recommended)) ?? false
       requiresInput = try? c.decodeIfPresent(Bool.self, forKey: .requiresInput)
       inputPrompt = FleetDecisionView.text(c, .inputPrompt)
       inputPlaceholder = FleetDecisionView.text(c, .inputPlaceholder)
+    }
+  }
+
+  struct Blocker: Decodable, Equatable {
+    var need: String? = nil
+    var usedFor: String? = nil
+    var whyYou: String? = nil
+    var tried: [String] = []
+    var site: String? = nil
+    var account: String? = nil
+    var window: String? = nil
+    var completableFrom: [String] = []
+    var resume: String? = nil
+    var unblocksCount: Int? = nil
+
+    enum CodingKeys: String, CodingKey {
+      case need, usedFor, whyYou, tried, site, account, window, completableFrom, resume, unblocksCount
+    }
+
+    init(
+      need: String? = nil, usedFor: String? = nil, whyYou: String? = nil, tried: [String] = [],
+      site: String? = nil, account: String? = nil, window: String? = nil,
+      completableFrom: [String] = [], resume: String? = nil, unblocksCount: Int? = nil
+    ) {
+      self.need = need
+      self.usedFor = usedFor
+      self.whyYou = whyYou
+      self.tried = tried
+      self.site = site
+      self.account = account
+      self.window = window
+      self.completableFrom = completableFrom
+      self.resume = resume
+      self.unblocksCount = unblocksCount
+    }
+
+    init(from decoder: Decoder) throws {
+      let c = try decoder.container(keyedBy: CodingKeys.self)
+      need = FleetDecisionView.text(c, .need)
+      usedFor = FleetDecisionView.text(c, .usedFor)
+      whyYou = FleetDecisionView.text(c, .whyYou)
+      tried = FleetDecisionView.strings(c, .tried)
+      site = FleetDecisionView.text(c, .site)
+      account = FleetDecisionView.text(c, .account)
+      window = FleetDecisionView.text(c, .window)
+      completableFrom = FleetDecisionView.strings(c, .completableFrom)
+      resume = FleetDecisionView.text(c, .resume)
+      unblocksCount = try? c.decodeIfPresent(Int.self, forKey: .unblocksCount)
     }
   }
 
@@ -1664,9 +1740,9 @@ struct FleetDecisionView: Decodable, Equatable {
       label = FleetDecisionView.text(c, .label) ?? url
     }
 
-    /// Only web links open from a card.
+    /// Allow https anywhere and http strictly for Tailscale hosts (*.ts.net or 100.64.0.0/10).
     var link: URL? {
-      guard let parsed = URL(string: url), let scheme = parsed.scheme?.lowercased(), scheme == "https" || scheme == "http" else {
+      guard let parsed = URL(string: url), TailscaleURLPolicy.isAllowedPreviewURL(parsed) else {
         return nil
       }
       return parsed
@@ -1709,6 +1785,11 @@ struct FleetDecisionView: Decodable, Equatable {
   }
 
   var version: Int = 1
+  var kind: String? = nil
+  var ask: String? = nil
+  var today: String? = nil
+  var heldUp: String? = nil
+  var blocker: Blocker? = nil
   var goal = Goal()
   var status = Status()
   var decision = Decision()
@@ -1717,10 +1798,17 @@ struct FleetDecisionView: Decodable, Equatable {
   var evidence: [Evidence] = []
   var media: [Media] = []
 
-  enum CodingKeys: String, CodingKey { case version, goal, status, decision, recommendation, unknowns, evidence, media }
+  enum CodingKeys: String, CodingKey { case version, kind, ask, today, heldUp, blocker, goal, status, decision, recommendation, unknowns, evidence, media }
 
-  init(goal: Goal = Goal(), status: Status = Status(), decision: Decision = Decision(),
+  init(version: Int = 1, kind: String? = nil, ask: String? = nil, today: String? = nil, heldUp: String? = nil, blocker: Blocker? = nil,
+       goal: Goal = Goal(), status: Status = Status(), decision: Decision = Decision(),
        recommendation: Recommendation = Recommendation(), unknowns: [String] = [], evidence: [Evidence] = [], media: [Media] = []) {
+    self.version = version
+    self.kind = kind
+    self.ask = ask
+    self.today = today
+    self.heldUp = heldUp
+    self.blocker = blocker
     self.goal = goal
     self.status = status
     self.decision = decision
@@ -1734,6 +1822,11 @@ struct FleetDecisionView: Decodable, Equatable {
   init(from decoder: Decoder) throws {
     let c = try decoder.container(keyedBy: CodingKeys.self)
     version = (try? c.decodeIfPresent(Int.self, forKey: .version)) ?? 1
+    kind = FleetDecisionView.text(c, .kind)
+    ask = FleetDecisionView.text(c, .ask)
+    today = FleetDecisionView.text(c, .today)
+    heldUp = FleetDecisionView.text(c, .heldUp)
+    blocker = (try? c.decodeIfPresent(Blocker.self, forKey: .blocker)) ?? nil
     goal = ((try? c.decodeIfPresent(Goal.self, forKey: .goal)) ?? nil) ?? Goal()
     status = ((try? c.decodeIfPresent(Status.self, forKey: .status)) ?? nil) ?? Status()
     decision = ((try? c.decodeIfPresent(Decision.self, forKey: .decision)) ?? nil) ?? Decision()

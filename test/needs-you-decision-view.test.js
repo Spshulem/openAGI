@@ -70,7 +70,7 @@ test("regression: the flag-PR admin-merge card follows the decision contract", (
     activeGoalResolver: () => ({ goal: "Finish the remaining Sales call-type admission work. Route to the existing Sales v1 PR review owner if viable (imported from paseo session 6755d49b)." })
   });
   const view = card.decisionView;
-  assert.equal(view.version, 1);
+  assert.equal(view.version, 2);
 
   // No raw Markdown tables, internal routing or IDs anywhere the owner reads.
   const text = userFacing(card);

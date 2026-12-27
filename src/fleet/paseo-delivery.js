@@ -1722,8 +1722,9 @@ async function deliverPaseoOnce({ config, thread, text, store, actionId, base, f
           const replyLower = cleanReply.toLowerCase();
           const exactAction = actions.find((a) => {
             const full = redactSecrets(String(a?.label ?? "")).trim().toLowerCase();
-            const clamped = clampText(redactSecrets(String(a?.label ?? "")), 40).trim().toLowerCase();
-            return full === replyLower || clamped === replyLower;
+            const wide = clampText(redactSecrets(String(a?.label ?? "")), 180).trim().toLowerCase();
+            const legacy = clampText(redactSecrets(String(a?.label ?? "")), 40).trim().toLowerCase();
+            return full === replyLower || wide === replyLower || legacy === replyLower;
           });
           const isAffirmative = exactAction
             ? exactAction.behavior === "allow"

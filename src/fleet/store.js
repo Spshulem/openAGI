@@ -104,7 +104,7 @@ const DOWNTIME_JOIN_MS = 60 * 1000;
 // costs an agent question under one percent of its day.
 const RUNNING_MARK_GAP_MS = 10 * 60 * 1000;
 const OPTIONS_MAX = 4;
-const OPTION_MAX_CHARS = 40;
+const OPTION_MAX_CHARS = 240;
 const INFRA_BLOCKED_KEPT = 200;
 const FEEDBACK_KEPT = 500;
 const FIXES_KEPT = 100;
@@ -1099,6 +1099,54 @@ function cleanBriefField(raw, max) {
   return `${cut.replace(/[,;:\-–—\s]+$/, "")}…`;
 }
 
+function sanitizeOptionConsequenceEntry(oc) {
+  const undo = ["easy", "hard", "impossible"].includes(String(oc.undo ?? "").toLowerCase())
+    ? String(oc.undo).toLowerCase()
+    : null;
+  const consequence = typeof oc.consequence === "string" && oc.consequence.trim()
+    ? clampText(redactSecrets(oc.consequence), 400)
+    : (typeof oc.after === "string" && oc.after.trim() ? clampText(redactSecrets(oc.after), 400) : null);
+  return {
+    option: clampText(redactSecrets(oc.option), 240),
+    consequence,
+    ...(typeof oc.title === "string" && oc.title.trim() ? { title: clampText(redactSecrets(oc.title), 180) } : {}),
+    ...(typeof oc.after === "string" && oc.after.trim() ? { after: clampText(redactSecrets(oc.after), 320) } : {}),
+    ...(typeof oc.tradeoff === "string" && oc.tradeoff.trim() ? { tradeoff: clampText(redactSecrets(oc.tradeoff), 200) } : {}),
+    ...(undo ? { undo } : {}),
+    ...(typeof oc.undoHow === "string" && oc.undoHow.trim() ? { undoHow: clampText(redactSecrets(oc.undoHow), 140) } : {}),
+    ...(typeof oc.notChecked === "string" && oc.notChecked.trim() ? { notChecked: clampText(redactSecrets(oc.notChecked), 180) } : {})
+  };
+}
+
+function sanitizeReviewBlocker(raw) {
+  if (!isObject(raw)) return null;
+  const need = cleanBriefField(raw.need, 240);
+  const usedFor = cleanBriefField(raw.usedFor, 240);
+  const whyYou = cleanBriefField(raw.whyYou, 260);
+  const tried = Array.isArray(raw.tried)
+    ? raw.tried.map((t) => cleanBriefField(t, 180)).filter(Boolean).slice(0, 5)
+    : [];
+  const site = cleanBriefField(raw.site, 120);
+  const account = cleanBriefField(raw.account, 120);
+  const windowLabel = cleanBriefField(raw.window, 140);
+  const completableFrom = Array.isArray(raw.completableFrom)
+    ? raw.completableFrom.map((v) => String(v ?? "").trim().toLowerCase()).filter((v) => v === "iphone" || v === "mac")
+    : [];
+  const resume = cleanBriefField(raw.resume, 240);
+  if (!need && !whyYou && !tried.length && !resume) return null;
+  return {
+    ...(need ? { need } : {}),
+    ...(usedFor ? { usedFor } : {}),
+    ...(whyYou ? { whyYou } : {}),
+    tried,
+    ...(site ? { site } : {}),
+    ...(account ? { account } : {}),
+    ...(windowLabel ? { window: windowLabel } : {}),
+    ...(completableFrom.length ? { completableFrom: [...new Set(completableFrom)] } : {}),
+    ...(resume ? { resume } : {})
+  };
+}
+
 function normalizeOptions(options, max = OPTIONS_MAX) {
   const out = [];
   for (const option of Array.isArray(options) ? options : []) {
@@ -1305,19 +1353,23 @@ export class FleetStore {
     if (originalMessage) Object.assign(origin, decisionSource({ threadKey, threadKeys, originalMessage }));
     const cleanReviewBrief = isObject(reviewBrief)
       ? {
+          ...(reviewBrief.ask ? { ask: cleanBriefField(reviewBrief.ask, 200) } : {}),
+          ...(reviewBrief.today ? { today: cleanBriefField(reviewBrief.today, 360) } : {}),
+          ...(reviewBrief.heldUp ? { heldUp: cleanBriefField(reviewBrief.heldUp, 120) } : {}),
+          ...(isObject(reviewBrief.blocker) ? { blocker: sanitizeReviewBlocker(reviewBrief.blocker) } : {}),
           context: cleanBriefField(reviewBrief.context, 240),
           whatChanged: cleanBriefField(reviewBrief.whatChanged, 500),
           decision: cleanBriefField(reviewBrief.decision, 260),
           recommendation: cleanBriefField(reviewBrief.recommendation, 420),
           suggestedReplies: Array.isArray(reviewBrief.suggestedReplies)
-            ? reviewBrief.suggestedReplies.map((r) => clampText(redactSecrets(r), 80)).filter(Boolean).slice(0, 4)
+            ? reviewBrief.suggestedReplies.map((r) => clampText(redactSecrets(r), 120)).filter(Boolean).slice(0, 4)
             : [],
           ...(Array.isArray(reviewBrief.optionConsequences) && reviewBrief.optionConsequences.length
             ? {
                 optionConsequences: reviewBrief.optionConsequences
-                  .filter((oc) => isObject(oc) && typeof oc.option === "string" && oc.option.trim() && typeof oc.consequence === "string" && oc.consequence.trim())
+                  .filter((oc) => isObject(oc) && typeof oc.option === "string" && oc.option.trim() && (typeof oc.consequence === "string" && oc.consequence.trim() || typeof oc.after === "string" && oc.after.trim()))
                   .slice(0, 5)
-                  .map((oc) => ({ option: clampText(redactSecrets(oc.option), 80), consequence: clampText(redactSecrets(oc.consequence), 240) }))
+                  .map((oc) => sanitizeOptionConsequenceEntry(oc))
               }
             : {}),
           ...(reviewBrief.deterministic === true ? { deterministic: true } : {})
@@ -1742,6 +1794,10 @@ export class FleetStore {
     const streak = fingerprint && fingerprint === question.reviewFingerprint ? (question.reviewStreak ?? 0) + 1 : 0;
     const nextBrief = (brief && typeof brief === "object") || recommendation || (Array.isArray(suggestedReplies) && suggestedReplies.length)
       ? {
+          ...((brief?.ask || question.reviewBrief?.ask) ? { ask: cleanBriefField(brief?.ask ?? question.reviewBrief?.ask, 200) } : {}),
+          ...((brief?.today || question.reviewBrief?.today) ? { today: cleanBriefField(brief?.today ?? question.reviewBrief?.today, 360) } : {}),
+          ...((brief?.heldUp || question.reviewBrief?.heldUp) ? { heldUp: cleanBriefField(brief?.heldUp ?? question.reviewBrief?.heldUp, 120) } : {}),
+          ...((isObject(brief?.blocker) || isObject(question.reviewBrief?.blocker)) ? { blocker: sanitizeReviewBlocker(isObject(brief?.blocker) ? brief.blocker : question.reviewBrief.blocker) } : {}),
           context: brief?.context ? clampText(redactSecrets(brief.context), 1200) : (question.reviewBrief?.context ?? null),
           whatChanged: brief?.whatChanged ? clampText(redactSecrets(brief.whatChanged), 1600) : (question.reviewBrief?.whatChanged ?? null),
           decision: brief?.decision ? clampText(redactSecrets(brief.decision), 800) : (question.reviewBrief?.decision ?? null),
@@ -1752,9 +1808,9 @@ export class FleetStore {
           ...((Array.isArray(brief?.optionConsequences) && brief.optionConsequences.length)
             ? {
                 optionConsequences: brief.optionConsequences
-                  .filter((oc) => isObject(oc) && typeof oc.option === "string" && oc.option.trim() && typeof oc.consequence === "string" && oc.consequence.trim())
+                  .filter((oc) => isObject(oc) && typeof oc.option === "string" && oc.option.trim() && (typeof oc.consequence === "string" && oc.consequence.trim() || typeof oc.after === "string" && oc.after.trim()))
                   .slice(0, 5)
-                  .map((oc) => ({ option: clampText(redactSecrets(oc.option), 120), consequence: clampText(redactSecrets(oc.consequence), 400) }))
+                  .map((oc) => sanitizeOptionConsequenceEntry(oc))
               }
             : (Array.isArray(question.reviewBrief?.optionConsequences) && question.reviewBrief.optionConsequences.length
                 ? { optionConsequences: question.reviewBrief.optionConsequences }

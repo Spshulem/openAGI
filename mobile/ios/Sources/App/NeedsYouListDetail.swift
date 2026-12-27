@@ -548,16 +548,14 @@ struct NeedsYouDetailView: View {
                             .font(.caption.weight(.semibold))
                             .foregroundStyle(badge.tone.color)
                     }
-                    Text(card.decisionHeadline ?? digest.title)
+                    Text(card.decisionView?.ask ?? card.decisionHeadline ?? digest.title)
                         .font(.title3.weight(.semibold))
                         .foregroundStyle(Theme.ink)
                         .fixedSize(horizontal: false, vertical: true)
                         .accessibilityAddTraits(.isHeader)
-                    if let headline = card.decisionHeadline, headline != digest.title {
-                        Text(digest.title).fixedSize(horizontal: false, vertical: true)
-                    }
                     let meta = [
                         card.needsYouProject == "general" ? nil : "#\(card.needsYouProject)",
+                        card.prRef,
                         card.needsYouMeta()
                     ].compactMap { $0 }.joined(separator: " · ")
                     if !meta.isEmpty {
@@ -677,9 +675,7 @@ struct NeedsYouDetailView: View {
         let choices = DecisionContract.ownsActions(card)
             ? DecisionContract.choices(for: card)
             : DecisionContract.passthrough(actions.decisions, recommendation: decisionView.recommendation)
-        let showsInlineAnswer = choices.isEmpty
-        DecisionContractSections(view: decisionView, choices: choices, suppressNoOptionsHint: showsInlineAnswer)
-        source(card)
+        DecisionContractSections(view: decisionView, choices: choices, suppressNoOptionsHint: choices.isEmpty)
 
         Section {
             if card.usesLiveMerge { LiveMergeControl(card: card, busy: isBusy).id(card.id) }
@@ -718,37 +714,29 @@ struct NeedsYouDetailView: View {
                 DecisionChoiceButton(choice: choice, enabled: !isBusy, fullWidth: true) {
                     handleDecisionTap(card, action: choice.action)
                 }
+                .listRowInsets(EdgeInsets(top: 6, leading: 12, bottom: 6, trailing: 12))
+                .listRowBackground(Color.clear)
                 .listRowSeparator(.hidden)
                 .accessibilityIdentifier("needs-you-action-\(index)")
             }
-            if showsInlineAnswer {
-                HStack(spacing: 8) {
-                    TextField("Type your answer…", text: $inlineAnswerDraft, axis: .vertical)
-                        .lineLimit(1...4)
-                        .textFieldStyle(.roundedBorder)
-                        .accessibilityIdentifier("needs-you-inline-answer-input")
-                    Button("Send") {
-                        let trimmed = inlineAnswerDraft.trimmingCharacters(in: .whitespacesAndNewlines)
-                        guard !trimmed.isEmpty else { return }
-                        inlineAnswerDraft = ""
-                        onAct(card, SupervisorCardAction(op: "reply", label: trimmed, value: trimmed))
-                    }
-                    .buttonStyle(.borderedProminent)
-                    .tint(Theme.live)
-                    .disabled(isBusy || inlineAnswerDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-                    .accessibilityIdentifier("needs-you-inline-answer-send")
+            HStack(spacing: 8) {
+                TextField("Tell the agent what to do instead…", text: $inlineAnswerDraft, axis: .vertical)
+                    .lineLimit(1...4)
+                    .textFieldStyle(.roundedBorder)
+                    .accessibilityIdentifier("needs-you-inline-answer-input")
+                Button("Send") {
+                    let trimmed = inlineAnswerDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+                    guard !trimmed.isEmpty else { return }
+                    inlineAnswerDraft = ""
+                    onAct(card, SupervisorCardAction(op: "reply", label: trimmed, value: trimmed))
                 }
-                .padding(.vertical, 2)
-                .listRowSeparator(.hidden)
-            } else {
-                Button {
-                    pendingAnswerRequest = NeedsYouAnswerComposerRequest(card: card, action: nil)
-                } label: {
-                    Label("Type custom answer…", systemImage: "square.and.pencil")
-                }
-                .disabled(isBusy)
-                .accessibilityIdentifier("needs-you-custom-answer")
+                .buttonStyle(.borderedProminent)
+                .tint(Theme.live)
+                .disabled(isBusy || inlineAnswerDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                .accessibilityIdentifier("needs-you-inline-answer-send")
             }
+            .padding(.vertical, 4)
+            .listRowSeparator(.hidden)
             if let onOpenAgentChat, (card.threadKey ?? card.threadKeys.first) != nil {
                 Button {
                     onOpenAgentChat(card)
@@ -778,18 +766,18 @@ struct NeedsYouDetailView: View {
             }
             moreActions(card, actions)
         } header: {
-            Text(choices.isEmpty ? "Actions" : "Decide")
+            Text(choices.isEmpty ? "Actions" : "Choose")
         } footer: {
             if isBusy {
                 Text("Sending…")
             }
         }
 
-        if !decisionView.evidence.isEmpty {
-            Section("Evidence") {
-                DecisionEvidenceLinks(evidence: decisionView.evidence)
-            }
-        }
+        DecisionBackgroundDisclosure(
+            view: decisionView,
+            originalMessage: card.originalMessage,
+            originalTruncated: card.originalMessageTruncated == true
+        )
     }
 
     /// An ask with several questions: the contract's goal and status, then

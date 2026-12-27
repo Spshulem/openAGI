@@ -72,12 +72,12 @@ struct NeedsYouRow: View {
     Button(action: action) {
       HStack(alignment: .firstTextBaseline, spacing: WorkspaceTheme.Spacing.x2) {
         statusMark
-        VStack(alignment: .leading, spacing: 1) {
+        VStack(alignment: .leading, spacing: 2) {
           Text(title)
-            .font(WorkspaceTheme.Typography.body.weight(isUpdate ? .regular : .medium))
+            .font(WorkspaceTheme.Typography.body.weight(isUpdate ? .regular : .semibold))
             .foregroundStyle(isUpdate ? WorkspaceTheme.muted : WorkspaceTheme.ink)
-            .lineLimit(1)
-            .truncationMode(.tail)
+            .lineLimit(2)
+            .fixedSize(horizontal: false, vertical: true)
             .multilineTextAlignment(.leading)
           if let reason, !reason.isEmpty {
             Text(reason)

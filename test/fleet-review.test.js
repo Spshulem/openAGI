@@ -59,7 +59,7 @@ test("one batched call sees every question and its verdicts come back cleaned", 
   // A keep is always live; the title fits the glasses; one option is not a
   // choice, so the agent's own stay.
   assert.equal(byId.get("fq_b").category, "live");
-  assert.equal(byId.get("fq_b").title.length, 60);
+  assert.equal(byId.get("fq_b").title.length, 90);
   assert.equal(byId.get("fq_b").options, undefined);
   assert.deepEqual(byId.get("fq_c"), { id: "fq_c", decision: "keep", category: "live", reason: "no verdict from the review" });
   assert.equal(byId.has("fq_zzz"), false);
@@ -108,12 +108,12 @@ test("the batch is capped and a model failure or a shapeless answer throws", asy
     questions: many,
     runModel: async ({ prompt }) => { sent = entriesOf(prompt).length; listed = othersOf(prompt); return { reviews: [] }; }
   });
-  assert.equal(sent, 15);
-  assert.equal(verdicts.length, 15);
+  assert.equal(sent, 8);
+  assert.equal(verdicts.length, 8);
   // The tail is listed briefly as duplicate targets, not reviewed.
   assert.equal(listed.length, 40);
   assert.deepEqual(Object.keys(listed[0]), ["id", "kind", "title", "body", "threadKeys", "prRef"]);
-  assert.equal(listed[0].id, "fq_15");
+  assert.equal(listed[0].id, "fq_8");
   assert.deepEqual(await reviewQuestions({ questions: [], runModel: async () => { throw new Error("never called"); } }), []);
   await assert.rejects(reviewQuestions({ questions: [question()], runModel: async () => { throw new Error("timed out"); } }), /timed out/);
   await assert.rejects(reviewQuestions({ questions: [question()], runModel: async () => ({ verdicts: [] }) }), /no verdicts/);
@@ -252,7 +252,7 @@ test("a mass close is capped, a close needs a reason, and transcript text cannot
   // A quarter of 12 is 3: the first three closes stand, the rest wait.
   assert.deepEqual(verdicts.filter((v) => v.decision === "close").map((v) => v.id), ["fq_0", "fq_2", "fq_3"]);
   const deferred = verdicts.filter((v) => v.deferred);
-  assert.equal(deferred.length, 8);
+  assert.equal(deferred.length, 4);
   assert.ok(deferred.every((v) => v.decision === "keep" && v.reason === "status line"));
 });
 
@@ -636,6 +636,25 @@ test("the review's schema and verdict contract include optional executive brief 
             options: { type: "array", items: { type: "string" } },
             duplicateOf: { type: "string" },
             sameDecisionAs: { type: "string" },
+            ask: { type: "string" },
+            today: { type: "string" },
+            heldUp: { type: "string" },
+            blocker: {
+              type: "object",
+              properties: {
+                need: { type: "string" },
+                usedFor: { type: "string" },
+                whyYou: { type: "string" },
+                tried: { type: "array", items: { type: "string" } },
+                site: { type: "string" },
+                account: { type: "string" },
+                window: { type: "string" },
+                completableFrom: { type: "array", items: { type: "string" } },
+                resume: { type: "string" }
+              },
+              required: ["need", "whyYou"],
+              additionalProperties: false
+            },
             briefContext: { type: "string" },
             briefSummary: { type: "string" },
             briefDecision: { type: "string" },
@@ -645,7 +664,13 @@ test("the review's schema and verdict contract include optional executive brief 
                 type: "object",
                 properties: {
                   option: { type: "string" },
-                  consequence: { type: "string" }
+                  consequence: { type: "string" },
+                  title: { type: "string" },
+                  after: { type: "string" },
+                  tradeoff: { type: "string" },
+                  undo: { type: "string", enum: ["easy", "hard", "impossible"] },
+                  undoHow: { type: "string" },
+                  notChecked: { type: "string" }
                 },
                 required: ["option", "consequence"],
                 additionalProperties: false
@@ -699,7 +724,7 @@ test("the review's schema and verdict contract include optional executive brief 
     additionalProperties: false
   });
   const item = REVIEW_SCHEMA_CODEX.properties.reviews.items;
-  assert.deepEqual(item.required, ["id", "decision", "category", "reason", "title", "options", "duplicateOf", "sameDecisionAs", "briefContext", "briefSummary", "briefDecision", "optionConsequences", "recommendation", "suggestedReplies", "items"]);
+  assert.deepEqual(item.required, ["id", "decision", "category", "reason", "title", "options", "duplicateOf", "sameDecisionAs", "ask", "today", "heldUp", "blocker", "briefContext", "briefSummary", "briefDecision", "optionConsequences", "recommendation", "suggestedReplies", "items"]);
   // Verify EVERY nested object in REVIEW_SCHEMA_CODEX satisfies Codex strict mode.
   function assertCodexStrict(node, label = "root") {
     if (!node || typeof node !== "object") return;
@@ -718,8 +743,17 @@ test("the review's schema and verdict contract include optional executive brief 
     type: ["array", "null"],
     items: {
       type: "object",
-      properties: { option: { type: "string" }, consequence: { type: "string" } },
-      required: ["option", "consequence"],
+      properties: {
+        option: { type: "string" },
+        consequence: { type: "string" },
+        title: { type: ["string", "null"] },
+        after: { type: ["string", "null"] },
+        tradeoff: { type: ["string", "null"] },
+        undo: { type: ["string", "null"], enum: ["easy", "hard", "impossible"] },
+        undoHow: { type: ["string", "null"] },
+        notChecked: { type: ["string", "null"] }
+      },
+      required: ["option", "consequence", "title", "after", "tradeoff", "undo", "undoHow", "notChecked"],
       additionalProperties: false
     }
   });
@@ -729,8 +763,8 @@ test("the review's schema and verdict contract include optional executive brief 
   // The same codex answer and Claude answer give the same verdicts.
   const questions = [question({ id: "fq_a" }), question({ id: "fq_b", threadKey: "codex:t2" })];
   const viaCodex = reviewRun({ codexOut: { reviews: [
-    { id: "fq_a", decision: "close", category: "stale", reason: "PR #7 merged", title: null, options: null, duplicateOf: null, sameDecisionAs: null, briefContext: null, briefSummary: null, briefDecision: null, optionConsequences: null, recommendation: null, suggestedReplies: null, items: null },
-    { id: "fq_b", decision: "keep", category: "live", reason: "still blocked", title: null, options: null, duplicateOf: null, sameDecisionAs: null, briefContext: "Auth migration", briefSummary: "Tests pass", briefDecision: "Merge?", optionConsequences: [{ option: "Merge", consequence: "Merges PR #7 to main." }], recommendation: "Safe to merge", suggestedReplies: ["Ship it", "Hold"], items: null }
+    { id: "fq_a", decision: "close", category: "stale", reason: "PR #7 merged", title: null, options: null, duplicateOf: null, sameDecisionAs: null, ask: null, today: null, heldUp: null, blocker: null, briefContext: null, briefSummary: null, briefDecision: null, optionConsequences: null, recommendation: null, suggestedReplies: null, items: null },
+    { id: "fq_b", decision: "keep", category: "live", reason: "still blocked", title: null, options: null, duplicateOf: null, sameDecisionAs: null, ask: null, today: null, heldUp: null, blocker: null, briefContext: "Auth migration", briefSummary: "Tests pass", briefDecision: "Merge?", optionConsequences: [{ option: "Merge", consequence: "Merges PR #7 to main.", title: null, after: null, tradeoff: null, undo: null, undoHow: null, notChecked: null }], recommendation: "Safe to merge", suggestedReplies: ["Ship it", "Hold"], items: null }
   ] } });
   const codexVerdicts = await reviewQuestions({ questions, now: NOW, runModel: createReviewRunner({ config: codexConfig(t), run: viaCodex.run, env: { PATH: "/usr/bin" } }) });
   const claudeVerdicts = await reviewQuestions({ questions, now: NOW, runModel: async () => ({ reviews: [
@@ -739,7 +773,7 @@ test("the review's schema and verdict contract include optional executive brief 
   ] }) });
   assert.deepEqual(codexVerdicts, claudeVerdicts);
   assert.deepEqual(codexVerdicts.find((v) => v.id === "fq_b").brief.optionConsequences, [
-    { option: "Merge", consequence: "Merges PR #7 to main." }
+    { option: "Merge", consequence: "Merges PR #7 to main.", after: "Merges PR #7 to main." }
   ]);
 });
 
