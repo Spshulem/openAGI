@@ -143,7 +143,10 @@ export function sessionOutcome(question, { thread, row, pr, goal, classified, ve
   // Don't emit an owner-blocker card for stale or unverified non-questions with zero actionable ask.
   const agentAtMs = Date.parse(source?.lastAgentAt || question?.updatedAt || question?.createdAt || "");
   const staleNoAsk = Number.isFinite(agentAtMs) && (now - agentAtMs) > 48 * 3600_000;
-  if (owner && !step && !isSignInCodeWaitEarly && !ask && !/\?/.test(text) && !/\b(?:send|approve|authorize|permission|sign[- ]?in|passkey|captcha)\b/i.test(text) && (!verified || staleNoAsk)) {
+  if (owner && !step && !isSignInCodeWaitEarly && !ask && !/\?/.test(text) && staleNoAsk) {
+    return null;
+  }
+  if (owner && !step && !isSignInCodeWaitEarly && !ask && !/\?/.test(text) && !/\b(?:send|approve|authorize|permission|sign[- ]?in|passkey|captcha)\b/i.test(text) && !verified) {
     return null;
   }
   const candidate = question.prRef || pr?.ref;

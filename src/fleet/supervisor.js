@@ -5585,6 +5585,7 @@ Command preview: ${card.command ?? "(not supplied)"}`,
           if (prState === "MERGED" || prState === "CLOSED") return false;
           const srVerdict = String(stallReviews[r.key]?.verdict ?? "").toLowerCase();
           if (srVerdict === "finished" || srVerdict === "replaced") return false;
+          if (r.state === "needs-human") return false;
           if ((r.watchdog.silentMinutes ?? 0) > maxSilentMinutes) return false;
         }
         return true;
@@ -16831,7 +16832,7 @@ Command preview: ${card.command ?? "(not supplied)"}`,
       const display = cleanLabel ?? "Coding host";
       health.offline(`paseo-host:${id}`, {
         label: cleanLabel,
-        detail: `${display}: ${host?.status ? `host status ${host.status}` : "not reachable from this computer"}`,
+        detail: `${display}: ${host?.error && host?.status === "online" ? `read failed (${host.error})` : (host?.status ? `host status ${host.status}` : "not reachable from this computer")}`,
         nextRetryAt: new Date(at + this.scanIntervalMs).toISOString(),
         at
       });

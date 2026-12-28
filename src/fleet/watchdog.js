@@ -315,6 +315,7 @@ export function estimateExpectedCheckIn(thread, { classified = null, pr = null, 
   if (status !== "running" && !hasActiveTask && (reviewVerdict === "finished" || reviewVerdict === "replaced")) return null;
   const prState = String(pr?.state ?? "").toUpperCase();
   if (status !== "running" && !hasActiveTask && (prState === "MERGED" || prState === "CLOSED")) return null;
+  if (status !== "running" && !hasActiveTask && state === "needs-human") return null;
   const explicitMinutes = Number(
     task?.sourceMeta?.checkInMinutes
     ?? task?.sourceMeta?.watchdog?.expectedMinutes
