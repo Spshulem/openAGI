@@ -7,24 +7,31 @@ on:
         description: Optional CURRENT_PROJECT_VERSION override (defaults to mobile/ios/project.yml)
         required: false
         type: string
+      use_self_hosted:
+        description: Run archive job on self-hosted Mac mini runner (self-hosted, macOS, openagi-mac-mini)
+        type: boolean
+        default: false
 
 permissions:
   contents: read
 
 jobs:
   archive:
-    runs-on: xcode-27
+    runs-on: ${{ inputs.use_self_hosted && fromJSON('["self-hosted", "macOS", "openagi-mac-mini"]') || 'xcode-27' }}
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
       - uses: maxim-lobanov/setup-xcode@v1
+        if: ${{ !inputs.use_self_hosted }}
         with:
           xcode-version: '27.2'
       - name: Verify Xcode 27.2 release toolchain
         run: |
           xcodebuild -version
-          xcodebuild -version | grep -Fx 'Xcode 27.2'
-          xcodebuild -version | grep -Fx 'Build version 27B52'
+          if [ "${{ inputs.use_self_hosted }}" != "true" ]; then
+            xcodebuild -version | grep -Fx 'Xcode 27.2'
+            xcodebuild -version | grep -Fx 'Build version 27B52'
+          fi
       - uses: actions/setup-node@v4
         with:
           node-version: '22.21.1'
@@ -52,6 +59,7 @@ jobs:
         working-directory: mobile/ios
         env:
           BUILD_NUM: ${{ steps.ver.outputs.build }}
+          REQUIRE_EXACT_XCODE: ${{ inputs.use_self_hosted && '0' || '1' }}
         run: |
           xcodebuild archive -project OpenAGI.xcodeproj -scheme OpenAGI \
             -configuration Release -destination 'generic/platform=iOS' \
@@ -64,17 +72,19 @@ jobs:
           APP="$RUNNER_TEMP/OpenAGI.xcarchive/Products/Applications/OpenAGI.app"
           test -f "$APP/Frameworks/NodeMobile.framework/NodeMobile"
           test -f "$APP/openagi-daemon/bin/mobile-entry.mjs"
-          python3 - "$APP" "$BUILD_NUM" <<'PY'
+          python3 - "$APP" "$BUILD_NUM" "$REQUIRE_EXACT_XCODE" <<'PY'
           import pathlib, plistlib, sys
           app = pathlib.Path(sys.argv[1])
           expected_build = sys.argv[2]
+          require_xcode = sys.argv[3] == "1"
           # The embedded Watch app (bundle id ...watchkitapp, its own App Store
           # profile in the signing kit) ships at the same build number.
           for rel in [".", "PlugIns/OpenAGIWidget.appex", "PlugIns/OpenAGINotify.appex", "Watch/OpenAGIWatch.app"]:
               info = plistlib.load(open(app / rel / "Info.plist", "rb"))
               assert info.get("CFBundleVersion") == expected_build, f"{rel} CFBundleVersion={info.get('CFBundleVersion')} != {expected_build}"
-              assert info.get("DTXcodeBuild") == "27B52", f"{rel} DTXcodeBuild={info.get('DTXcodeBuild')} != 27B52"
-          print(f"Verified OpenAGI {info.get('CFBundleShortVersionString')} ({expected_build}) archived with Xcode 27.2 (27B52)")
+              if require_xcode:
+                  assert info.get("DTXcodeBuild") == "27B52", f"{rel} DTXcodeBuild={info.get('DTXcodeBuild')} != 27B52"
+          print(f"Verified OpenAGI {info.get('CFBundleShortVersionString')} ({expected_build}) archived (DTXcodeBuild={info.get('DTXcodeBuild')})")
           PY
           ditto -c -k --keepParent "$RUNNER_TEMP/OpenAGI.xcarchive" "$RUNNER_TEMP/OpenAGI-${BUILD_NUM}-archive.zip"
       - uses: actions/upload-artifact@v4

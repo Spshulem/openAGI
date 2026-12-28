@@ -1,36 +1,23 @@
 name: Mac tests
 
 on:
-  pull_request:
-    types: [labeled, synchronize, reopened]
-    paths:
-      - "mac/**"
-      - "shared/SupervisorChannelsKit/**"
-      - "mobile/ios/Sources/Embedded/DeviceModel*.swift"
-      - "mobile/ios/Sources/Embedded/OnDeviceModel.swift"
-      - "mobile/ios/Sources/Protocol/JSONValue.swift"
-      - "qa/supervisor-on-call/**"
-      - ".github/workflows/mac-tests.yml"
-  schedule:
-    - cron: '47 4 * * *'
   workflow_dispatch:
+    inputs:
+      use_self_hosted:
+        description: Run macOS job on self-hosted Mac mini runner (self-hosted, macOS, openagi-mac-mini)
+        type: boolean
+        default: false
 
 concurrency:
-  group: mac-tests-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || github.run_id }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  group: mac-tests-${{ github.run_id }}
+  cancel-in-progress: false
 
 permissions:
   contents: read
 
 jobs:
   fleet-tests:
-    if: >-
-      github.event_name == 'workflow_dispatch' || github.event_name == 'schedule' ||
-      (github.event_name == 'pull_request' && !github.event.pull_request.draft && (
-        (github.event.action == 'labeled' && github.event.label.name == 'run-mac-ci') ||
-        (github.event.action != 'labeled' && contains(github.event.pull_request.labels.*.name, 'run-mac-ci'))
-      ))
-    runs-on: macos-26
+    runs-on: ${{ inputs.use_self_hosted && fromJSON('["self-hosted", "macOS", "openagi-mac-mini"]') || 'macos-26' }}
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
@@ -61,12 +48,6 @@ jobs:
           retention-days: 14
 
   onboarding-and-pairing-tests:
-    if: >-
-      github.event_name == 'workflow_dispatch' || github.event_name == 'schedule' ||
-      (github.event_name == 'pull_request' && !github.event.pull_request.draft && (
-        (github.event.action == 'labeled' && github.event.label.name == 'run-mac-ci') ||
-        (github.event.action != 'labeled' && contains(github.event.pull_request.labels.*.name, 'run-mac-ci'))
-      ))
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:

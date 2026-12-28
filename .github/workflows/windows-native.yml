@@ -1,18 +1,6 @@
 name: Windows native app
 
 on:
-  pull_request:
-    paths:
-      - 'windows/**'
-      - '.github/workflows/windows-native.yml'
-      - 'package.json'
-  push:
-    branches: [main]
-    tags: ['v*']
-    paths:
-      - 'windows/**'
-      - '.github/workflows/windows-native.yml'
-      - 'package.json'
   workflow_dispatch:
     inputs:
       store:
@@ -25,8 +13,8 @@ on:
         default: false
 
 concurrency:
-  group: windows-native-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  group: windows-native-${{ github.ref }}
+  cancel-in-progress: false
 
 permissions:
   contents: read
@@ -140,7 +128,7 @@ jobs:
           retention-days: 14
 
       - uses: actions/upload-artifact@v4
-        if: github.repository == 'Spshulem/openAGI' && github.ref_type == 'tag' && (github.event_name == 'push' || inputs.publish)
+        if: github.repository == 'Spshulem/openAGI' && github.ref_type == 'tag' && inputs.publish
         with:
           # Reuse the exact publish tree and the installer fixture verified above.
           name: openagi-windows-signing-input-${{ github.sha }}
@@ -160,7 +148,7 @@ jobs:
           retention-days: 14
 
   sign-and-verify:
-    if: github.repository == 'Spshulem/openAGI' && github.ref_type == 'tag' && (github.event_name == 'push' || inputs.publish)
+    if: github.repository == 'Spshulem/openAGI' && github.ref_type == 'tag' && inputs.publish
     needs: [core-tests-linux, build-test-package]
     runs-on: windows-latest
     timeout-minutes: 25

@@ -17,13 +17,18 @@ name: Mac — notarized test build or release
 #   See docs/RELEASE.md for how to extract each secret.
 
 on:
-  push:
-    tags:
-      - "v*"
   workflow_dispatch:
     inputs:
       verify_only:
         description: Compile and test the Mac app without signing or packaging
+        type: boolean
+        default: false
+      publish_release:
+        description: Publish DMG, Sparkle appcast, G2, and Windows/Linux runtimes to GitHub Release (dispatch from a vX.Y.Z tag)
+        type: boolean
+        default: false
+      use_self_hosted:
+        description: Run macOS jobs on self-hosted Mac mini runner (self-hosted, macOS, openagi-mac-mini)
         type: boolean
         default: false
 
@@ -34,7 +39,7 @@ jobs:
   native-tests:
     permissions:
       contents: read
-    runs-on: macos-26
+    runs-on: ${{ inputs.use_self_hosted && fromJSON('["self-hosted", "macOS", "openagi-mac-mini"]') || 'macos-26' }}
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
@@ -43,8 +48,10 @@ jobs:
 
   publish-runtime:
     needs: build-and-publish
-    if: github.event_name == 'push' && github.ref_type == 'tag'
+    if: inputs.publish_release && github.ref_type == 'tag'
     uses: ./.github/workflows/runtime-downloads.yml
+    with:
+      publish_release: true
 
   build-g2:
     if: github.event_name != 'pull_request' && !inputs.verify_only
@@ -69,7 +76,7 @@ jobs:
 
   publish-g2:
     needs: [build-g2, build-and-publish]
-    if: github.event_name == 'push' && github.ref_type == 'tag'
+    if: inputs.publish_release && github.ref_type == 'tag'
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
@@ -86,7 +93,7 @@ jobs:
   build-and-publish:
     needs: native-tests
     if: github.event_name != 'pull_request' && !inputs.verify_only
-    runs-on: macos-26   # FoundationModels requires the macOS 26 SDK.
+    runs-on: ${{ inputs.use_self_hosted && fromJSON('["self-hosted", "macOS", "openagi-mac-mini"]') || 'macos-26' }}   # FoundationModels requires the macOS 26 SDK.
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
@@ -124,9 +131,15 @@ jobs:
 
       - name: Resolve build kind and version
         id: ver
+        env:
+          PUBLISH_RELEASE: ${{ inputs.publish_release }}
         run: |
           set -euo pipefail
-          if [[ "${GITHUB_EVENT_NAME}" == "push" && "${GITHUB_REF_TYPE}" == "tag" ]]; then
+          if [[ "${PUBLISH_RELEASE}" == "true" ]]; then
+            if [[ "${GITHUB_REF_TYPE}" != "tag" ]]; then
+              echo "::error::publish_release=true requires dispatching from a vX.Y.Z tag (e.g. gh workflow run release-mac.yml --ref v0.0.199 -f publish_release=true)"
+              exit 1
+            fi
             TAG="${GITHUB_REF_NAME}"
             VERSION="${TAG#v}"
             PUBLISH="true"
