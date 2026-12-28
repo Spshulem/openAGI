@@ -630,8 +630,8 @@ test("offline backfill enforces safety locks, supports --dry-run no-mutation, ba
   });
 
   const stubCriticModel = async ({ criticPayload }) => {
-    const qId = criticPayload.compiledDecision.questionId;
-    if (qId === "fq_e3fe2dd0fa164bdf") {
+    const title = String(criticPayload?.compiledDecision?.title ?? "");
+    if (/Product Theory/i.test(title)) {
       return {
         passed: false,
         scores: { selfContained: 3, prContext: 5, mediaAccessible: 5, optionsClear: 4, noNoise: 5 },
