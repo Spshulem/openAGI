@@ -21,7 +21,7 @@ Use [`scripts/mac-mini-ci.sh`](../../scripts/mac-mini-ci.sh) locally or over SSH
 ./scripts/mac-mini-ci.sh --suite mac
 
 # Run remotely on your Mac mini over SSH
-./scripts/mac-mini-ci.sh --ssh spencer@mac-mini.local --repo ~/Dev/openAGI --ref main --suite all
+./scripts/mac-mini-ci.sh --ssh <user>@<mac-mini> --repo ~/Dev/openAGI --ref main --suite all
 ```
 
 Available suites: `smoke`, `node`, `relay`, `g2`, `kit`, `mac`, `mac-fleet`, `mac-build`, `ios-unit`, `all`.
@@ -42,6 +42,13 @@ account with no personal iCloud/SSH/signing credentials):
 
 Because every workflow on this public repository is `workflow_dispatch`-only,
 untrusted fork PR code never runs on the Mac mini.
+
+### Public-repo security guardrails
+
+- Prefer `./scripts/mac-mini-ci.sh` over SSH for routine CI (zero GitHub Actions usage, no runner daemon, logs stay private).
+- Never dispatch `-f use_self_hosted=true` on unreviewed external PR/fork branches.
+- Never re-enable automatic triggers (`pull_request`, `pull_request_target`, `issue_comment`, `push`, `schedule`, `workflow_run`) on workflows targeting `self-hosted`.
+- Run the runner under a dedicated non-admin macOS account (no personal iCloud, `~/.openagi`, SSH keys, or signing keychain), consider `--ephemeral`, and remember GitHub Actions job logs on a public repo are publicly readable.
 
 ## 3. Manual GitHub Actions dispatches
 
