@@ -3,7 +3,7 @@
 // from the fleet supervisor's state. Existing FleetState fields remain intact
 // so Android, push extensions, and older clients stay 100% compatible.
 
-import { applyOutcome, groupSweepResults, sessionOutcome } from "./session-outcomes.js";
+import { groupSweepResults } from "./session-outcomes.js";
 import { followupChoice, hasFollowupChoice } from "./terminal-prs.js";
 import { clampTailLines, clampText, clampTextLines, parsePaseoThreadKey, parsePrRef, prUrlForRef, redactSecrets } from "./contracts.js";
 import { buildDecisionView, alignActionsWithDecisionView, cleanSuggestedReplies, cleanDecisionProse, isInputSeekingActionLabel, buildInputPromptForAction, buildInputPlaceholderForAction } from "./decision-view.js";
@@ -357,6 +357,12 @@ function firstUsefulSentence(value) {
 
 function ownerActionHeadline(question, { kind = null } = {}) {
   const title = cleanOwnerCopy(question?.title, 160);
+  if (question?.kind === "completed" && !question?.compiledDecision && title) {
+    const strippedCompletedTitle = title.replace(/^finished:\s*|:?\s+finished[.!]?$/gi, "").trim();
+    if (strippedCompletedTitle && !GENERIC_QUESTION_TITLE_RE.test(strippedCompletedTitle)) {
+      return clampText(strippedCompletedTitle, 200);
+    }
+  }
   const body = cleanOwnerCopy(question?.body, 360);
   const activeItem = Array.isArray(question?.meta?.items) && question?.meta?.itemId != null
     ? question.meta.items.find((item) => String(item?.itemId ?? "") === String(question.meta.itemId))
@@ -607,6 +613,11 @@ export function ownerInterruptionTier(question, { priority = null, kind = questi
 export function needsOwnerDecision(question, { kind = question?.kind ?? null } = {}) {
   if (!question || (question.status && question.status !== "open")) return false;
   if (question.suppressed === true || question.needsYou === false || isInternalCheckpoint(question) || isReviewerWork(question) || isDecisionRecap(question.originalMessage ?? question.askContext ?? question.body)) return false;
+  const compiled = question.compiledDecision;
+  if (compiled && typeof compiled === "object") {
+    if (compiled.status === "enriching" || compiled.status === "auto_handled" || compiled.verdict === "duplicate_or_resolved") return false;
+    if ((compiled.status === "ready" || compiled.status === "unreachable") && (compiled.verdict === "needs_owner" || compiled.verdict === "auto_handle")) return true;
+  }
   const verifiedBlocker = questionHasVerifiedOwnerBlocker(question, { kind });
   if (kind === "completed" && !verifiedBlocker) return false;
   if ((question.askType === "fyi" || question.meta?.askType === "fyi") && !verifiedBlocker) return false;
@@ -761,11 +772,14 @@ function classifyCardKind(question, row = null, prRef = null, prMeta = null) {
   if (question.kind === "stuck" && (ciState === "FAILURE" || ciState === "ERROR")) {
     return { kind: "ci_failed", kindLabel: "CI Failed", rank: 1 };
   }
+  if (question.kind === "owner-step") {
+    return { kind: "blocker", kindLabel: "Owner blocker", rank: 0 };
+  }
   if (question.kind === "completed") {
     if (questionHasVerifiedOwnerBlocker(question, { kind: "completed" })) {
       return { kind: "blocker", kindLabel: "Owner blocker", rank: 0 };
     }
-    return { kind: "completed", kindLabel: "Finished", rank: 2 };
+    return { kind: "completed", kindLabel: "Result", rank: 2 };
   }
   if (question.kind === "session-error") {
     return { kind: "blocker", kindLabel: "Session Error", rank: 0 };
@@ -844,7 +858,8 @@ export function isQuestionLiveForDeck(question, row, prefs, { pr = null } = {}) 
       if (prState !== "OPEN" && isExternallyMergedCompleteWithoutDeployAsk(replyText)) return false;
     }
   }
-  if (question.kind === "agent-ask" && !question.mergeAsk && row) {
+  const isEnrichingAskBack = question.compiledDecision?.status === "enriching" && Boolean(question.compiledDecision?.critic?.askBackAt);
+  if (question.kind === "agent-ask" && !question.mergeAsk && row && !isEnrichingAskBack) {
     const askedMs = Date.parse(question.agentAskedAt ?? question.createdAt ?? "");
     const agentMs = Date.parse(row.lastAgentAt ?? "");
     if (row.agentStatus === "running" && Number.isFinite(askedMs) && Number.isFinite(agentMs) && agentMs > askedMs + 2000) {
@@ -932,7 +947,8 @@ function buildActionsForQuestion(question, row, prRef, prMeta = null, { canReply
   const options = Array.isArray(question.options) ? question.options.filter(Boolean) : [];
   const ciState = prMeta?.ciState ?? row?.pr?.ci?.state ?? null;
   const mergeState = prMeta?.mergeState ?? row?.pr?.mergeState ?? null;
-  const appOnlyCard = question.answerIn === "agent app" || (question.kind === "agent-card" && question.answerIn !== "here");
+  const hasCompiledChoices = Boolean(question.compiledDecision && Array.isArray(question.compiledDecision.options) && question.compiledDecision.options.length > 0);
+  const appOnlyCard = !hasCompiledChoices && (question.answerIn === "agent app" || (question.kind === "agent-card" && question.answerIn !== "here"));
 
   if (appOnlyCard) {
     const chatLabel = question.openChat?.app
@@ -947,6 +963,13 @@ function buildActionsForQuestion(question, row, prRef, prMeta = null, { canReply
 
   if (question.kind === "completed") {
     const isPaseo = Boolean(parsePaseoThreadKey(question.threadKey ?? row?.key));
+    if (isPaseo && !prRef) {
+      return {
+        primaryAction: { op: "archive_session", label: "Archive Chat…", value: "archive_session", destructive: true },
+        secondaryAction: { ...DISMISS_ACTION },
+        extraActions: [{ op: "open_chat", label: "View Chat", value: "open thread", destructive: false }]
+      };
+    }
     const extraActions = isPaseo
       ? [{ op: "archive_session", label: "Archive Chat…", value: "archive_session", destructive: true }]
       : [];
@@ -1949,6 +1972,19 @@ export function buildSupervisorCard(
   let row = primaryKey ? rowsByKey.get(primaryKey) ?? null : null;
   const thread = primaryKey ? threadsByKey.get(primaryKey) ?? null : null;
   const origin = decisionSource(question, thread);
+  if (question.kind === "completed" && !question.compiledDecision) {
+    const completedSourceBody = String(thread?.lastAgentFull || thread?.lastAgentText || row?.lastAgentText || question.body || "").trim();
+    const completedVerifiedBlocker = questionHasVerifiedOwnerBlocker({ ...question, askContext: null, card: null, body: completedSourceBody }, { kind: "completed" });
+    const hasPrHint = Boolean(question.prRef || row?.pr?.ref || thread?.prRefs?.[0]);
+    const cleanedReceiptCheck = completedSourceBody
+      .replace(/<oai-mem-citation>[\s\S]*?<\/oai-mem-citation>/gi, "")
+      .replace(/\*\*/g, "")
+      .trim();
+    const emptyCompletedReceipt = /^(?:(?:everything|task|session|work|sweep|turn|all)\s+)?(?:done|finished|complete[d]?|got it|ok|success)(?: successfully| cleanly)?[.!;,\s]*(?:(?:no (?:further )?action|nothing)(?: is)? (?:needed|required|waits on you)[.!\s]*)?$|^everything completed successfully;?\s*no action (?:is )?needed[.!\s]*$/i;
+    if (!completedVerifiedBlocker && (!cleanedReceiptCheck || (emptyCompletedReceipt.test(cleanedReceiptCheck) && !hasPrHint))) {
+      return null;
+    }
+  }
   const snap = question.contextSnapshot && typeof question.contextSnapshot === "object" ? question.contextSnapshot : null;
   // knownSets ({ repos, prRefs }): a deck's sets, already built from these
   // same PRs, rows and threads and more (buildSupervisorDeck), so they are
@@ -2145,9 +2181,11 @@ export function buildSupervisorCard(
       cleanTitle = cleanTitle.trim().replace(/\?$/, ` (${cmdSnippet})?`);
     }
   }
-  const headline = clampText(redactSecrets(cleanTitle), 140);
+  let headline = clampText(redactSecrets(cleanTitle), 140);
 
-  const rawAgentSummary = stripAttachmentMarkdown(origin?.originalMessage || thread?.lastAgentFull || row?.lastAgentText || question.askContext || snap?.agentSummary || "");
+  const rawAgentSummary = stripAttachmentMarkdown(origin?.originalMessage || thread?.lastAgentFull || row?.lastAgentText || question.askContext || snap?.agentSummary || "")
+    .replace(/<oai-mem-citation>[\s\S]*?<\/oai-mem-citation>/gi, "")
+    .trim();
   const agentSummary = clampTailLines(redactSecrets(rawAgentSummary), 1600) || null;
 
   const candidateMessages = Array.isArray(thread?.meta?.conversation) && thread.meta.conversation.length
@@ -2190,11 +2228,17 @@ export function buildSupervisorCard(
   const activeGoal = !conflict && typeof activeGoalResolver === "function"
     ? activeGoalResolver(primaryKey, prRef)
     : null;
-  const isOutcome = ["completed", "owner-step"].includes(question.kind);
-  const outcome = isOutcome ? sessionOutcome(question, { thread, row, pr: livePr ?? rowPr ?? snapPr,
-    goal: activeGoal, now, verified: questionHasVerifiedOwnerBlocker({ ...question, askContext: null, card: null,
-      body: thread?.lastAgentText || row?.lastAgentText || question.body }, { kind: question.kind }) }) : null;
-  if (isOutcome && !outcome) return null;
+  if (kind === "completed" && !question.compiledDecision) {
+    const completedGoalTitle = String(activeGoal?.goal ?? thread?.lastUserText ?? snap?.lastUserText ?? "").replace(/\s+/g, " ").trim();
+    if (
+      completedGoalTitle
+      && completedGoalTitle.length <= 90
+      && !/^(?:you are|own|this is an intentional|continue owning|act as)\b/i.test(completedGoalTitle)
+      && !/\.\s+[A-Z]/.test(completedGoalTitle)
+    ) {
+      headline = clampText(redactSecrets(completedGoalTitle), 140);
+    }
+  }
   let recommendation = buildRecommendation(question, row, prRef, prefs, prMeta, thread);
   const brief = buildDecisionBrief(question, row, { kind, headline, sessionTitle, prMeta, agentSummary, recentMessages, activeGoal, thread });
   let suggestedReplies = buildSuggestedReplies(question, { kind, canReply, recommendation });
@@ -2296,12 +2340,14 @@ export function buildSupervisorCard(
     cardActions: [primaryAction, secondaryAction, ...extraActions].filter(Boolean)
   });
   redactStringsInPlace(decisionView);
-  let aligned = alignActionsWithDecisionView(decisionView, { primaryAction, secondaryAction, extraActions }, {
-    headline,
-    decisionQuestion: decisionView?.decision?.question ?? null,
-    decisionFact: ownerDecision?.decisionFact ?? null,
-    askContext: question?.askContext ?? question?.body ?? null
-  });
+  let aligned = (kind === "completed" && !question.compiledDecision)
+    ? { primaryAction, secondaryAction, extraActions }
+    : alignActionsWithDecisionView(decisionView, { primaryAction, secondaryAction, extraActions }, {
+        headline,
+        decisionQuestion: decisionView?.decision?.question ?? null,
+        decisionFact: ownerDecision?.decisionFact ?? null,
+        askContext: question?.askContext ?? question?.body ?? null
+      });
 
   if (question.kind === "native-command-handoff") {
     aligned = { primaryAction, secondaryAction: null, extraActions: [] };
@@ -2369,7 +2415,8 @@ export function buildSupervisorCard(
     const items = enrichQuestionItemsWithPrContext(rawItems, prCatalog ?? prsByKey, { defaultRepo: fallbackRepo });
     redactStringsInPlace(items);
     questionItems = { items, summary };
-    const isAppOnlyCard = question.answerIn === "agent app" || (question.kind === "agent-card" && question.answerIn !== "here");
+    const hasCompiledChoices = Boolean(question.compiledDecision && Array.isArray(question.compiledDecision.options) && question.compiledDecision.options.length > 0);
+    const isAppOnlyCard = !hasCompiledChoices && (question.answerIn === "agent app" || (question.kind === "agent-card" && question.answerIn !== "here"));
     if (items.length >= 2 && !isAppOnlyCard) {
       const review = { op: "review_items", label: `Review ${summary.open || summary.total} question${(summary.open || summary.total) === 1 ? "" : "s"}`, value: question.id, destructive: false };
       const later = { ...LATER_ACTION };
@@ -2404,9 +2451,11 @@ export function buildSupervisorCard(
       decisionView.unknowns = (decisionView.unknowns ?? []).filter((u) => !/^(?:Decision|Consequences|Recommendation):/.test(u));
     }
   }
-  const rawCardOptions = Array.isArray(question.options)
-    ? question.options.filter((o) => !(questionItems && GROUP_OPTION_RE.test(String(o))))
-    : [];
+  const rawCardOptions = (kind === "completed" && !question.compiledDecision)
+    ? []
+    : (Array.isArray(question.options)
+        ? question.options.filter((o) => !(questionItems && GROUP_OPTION_RE.test(String(o))))
+        : []);
   // Keep card.options aligned with the recommended option first so clients
   // that render raw options never highlight an unrecommended choice as primary.
   const recOptVal = decisionView?.recommendation?.option
@@ -2532,7 +2581,181 @@ export function buildSupervisorCard(
     blockingCount: blockingImpact.blockingCount,
     blockingSummary: blockingImpact.blockingSummary
   };
-  return outcome ? applyOutcome(card, outcome) : card;
+  return projectCompiledDecisionOntoCard(card, question, { primaryKey, fyiSuppressed });
+}
+
+function projectCompiledDecisionOntoCard(card, question, { primaryKey = null, fyiSuppressed = false } = {}) {
+  const rawCd = question?.compiledDecision;
+  if (!rawCd || typeof rawCd !== "object") return card;
+  const cd = structuredClone(rawCd);
+  const needsYou = (cd.status === "ready" || cd.status === "unreachable")
+    && (cd.verdict === "needs_owner" || cd.verdict === "auto_handle")
+    && !fyiSuppressed;
+
+  const rawOpts = Array.isArray(cd.options) ? cd.options : [];
+  const recValue = cd.recommendation?.optionValue ? String(cd.recommendation.optionValue).toLowerCase() : null;
+  const recIdx = rawOpts.findIndex((o) => o?.recommended === true || (recValue && (String(o?.value ?? "").toLowerCase() === recValue || String(o?.label ?? "").toLowerCase() === recValue)));
+  const orderedOpts = recIdx > 0
+    ? [rawOpts[recIdx], ...rawOpts.slice(0, recIdx), ...rawOpts.slice(recIdx + 1)]
+    : rawOpts;
+
+  const mappedActions = orderedOpts
+    .filter((o) => o && (o.label || o.value))
+    .map((o) => {
+      const label = String(o.label || o.value).trim();
+      const value = String(o.value || o.label).trim();
+      return {
+        op: "answer",
+        label,
+        value,
+        destructive: Boolean(o.adminBypass),
+        ...(o.requiresInput ? {
+          requiresInput: true,
+          inputPrompt: o.inputPrompt || buildInputPromptForAction(label, {
+            headline: cd.title,
+            decisionFact: cd.blocker,
+            askContext: cd.situation
+          })
+        } : {})
+      };
+    });
+
+  const primaryAction = mappedActions[0] ?? card.primaryAction;
+  const secondaryAction = mappedActions[1] ?? (mappedActions.length === 1 ? { ...LATER_ACTION } : card.secondaryAction);
+  const extraActions = mappedActions.length > 2
+    ? [...mappedActions.slice(2), { ...LATER_ACTION }]
+    : (mappedActions.length === 2 ? [{ ...LATER_ACTION }] : card.extraActions);
+
+  const compiledMedia = Array.isArray(cd.media) ? cd.media : [];
+  const compiledLinks = Array.isArray(cd.links) ? cd.links : [];
+  const compiledEvidence = [
+    ...compiledLinks.map((l) => ({ label: l.label, url: l.url, kind: l.kind })),
+    ...compiledMedia.map((m) => ({ label: m.label, url: m.previewUrl || m.tailscaleUrl || m.url }))
+  ];
+
+  const projectedDecisionView = {
+    version: 2,
+    kind: card.kind,
+    ask: cd.ask,
+    today: cd.situation,
+    heldUp: cd.blocker ?? null,
+    goal: {
+      title: cd.project,
+      text: cd.goal ?? null,
+      unknown: !cd.goal
+    },
+    blocker: {
+      text: cd.blocker ?? cd.situation,
+      unknown: !cd.blocker
+    },
+    status: {
+      done: cd.situation ? [cd.situation] : [],
+      blocked: cd.blocker ? [cd.blocker] : [],
+      unverified: [],
+      prs: cd.pr ? [{
+        ref: cd.pr.ref,
+        title: cd.pr.title ?? null,
+        facts: [cd.pr.ciState, cd.pr.reviewDecision, cd.pr.userStory].filter(Boolean)
+      }] : [],
+      unknown: false
+    },
+    decision: {
+      question: cd.ask,
+      options: orderedOpts.map((o) => ({
+        id: o.id,
+        value: o.value,
+        label: o.label,
+        summary: o.summary,
+        consequence: o.consequence,
+        after: o.after,
+        tradeoff: o.tradeoffs,
+        tradeoffs: o.tradeoffs,
+        undo: o.undo ?? null,
+        undoHow: o.undoHow ?? null,
+        adminBypass: Boolean(o.adminBypass),
+        recommended: Boolean(o.recommended),
+        recommendedBecause: o.recommendedBecause ?? null,
+        requiresInput: Boolean(o.requiresInput),
+        inputPrompt: o.inputPrompt ?? null,
+        effects: []
+      })),
+      unknown: false
+    },
+    recommendation: {
+      option: cd.recommendation?.optionValue ?? null,
+      label: cd.recommendation?.label ?? null,
+      why: cd.recommendation?.rationale ?? null,
+      reason: cd.recommendation?.rationale ?? null,
+      confidence: cd.recommendation?.confidence ?? "none",
+      unknown: !cd.recommendation?.optionValue
+    },
+    evidence: compiledEvidence,
+    media: compiledMedia.map((m) => ({
+      id: m.id,
+      mediaId: m.mediaId ?? null,
+      kind: m.kind,
+      mediaType: m.mediaType,
+      mimeType: m.mimeType,
+      label: m.label,
+      url: m.url,
+      tailscaleUrl: m.tailscaleUrl ?? null,
+      previewUrl: m.previewUrl ?? null,
+      pairGroupId: m.pairGroupId ?? null
+    }))
+  };
+
+  const headline = cd.title || card.headline;
+  const hasCompiledChoices = mappedActions.length > 0;
+  return {
+    ...card,
+    compiledDecision: cd,
+    needsYou,
+    headline,
+    decisionHeadline: headline,
+    summary: cd.situation || card.summary,
+    decisionFact: cd.blocker ?? card.decisionFact ?? null,
+    recommendation: cd.recommendation?.rationale ?? cd.recommendation?.label ?? card.recommendation ?? null,
+    brief: {
+      ...(card.brief ?? {}),
+      context: cd.project,
+      goal: cd.goal ?? null,
+      currentState: cd.situation,
+      whatChanged: cd.situation,
+      decision: cd.ask,
+      blocked: cd.blocker ?? null,
+      details: cd.pr?.userStory ?? card.brief?.details ?? null,
+      options: orderedOpts,
+      sources: compiledLinks,
+      missing: []
+    },
+    options: hasCompiledChoices ? orderedOpts.map((o) => String(o.label || o.value).trim()).filter(Boolean) : card.options,
+    primaryAction,
+    secondaryAction,
+    extraActions,
+    ...(primaryAction ? { decisionAction: primaryAction } : {}),
+    ...(hasCompiledChoices && question.kind === "agent-card" ? {
+      answerIn: "here",
+      canReply: Boolean(primaryKey) && !((question.threadKeys ?? []).length > 1)
+    } : {}),
+    ...(cd.pr ? {
+      prRef: cd.pr.ref,
+      prUrl: cd.pr.url,
+      ciState: cd.pr.ciState ?? card.ciState,
+      mergeState: cd.pr.mergeStateStatus ?? card.mergeState,
+      prContext: {
+        ...(card.prContext ?? {}),
+        ref: cd.pr.ref,
+        url: cd.pr.url,
+        title: cd.pr.title ?? card.prContext?.title ?? null,
+        bodySummary: cd.pr.userStory ?? card.prContext?.bodySummary ?? null,
+        diffSummary: cd.pr.diffSummary ?? null,
+        ciState: cd.pr.ciState ?? card.prContext?.ciState ?? null
+      }
+    } : {}),
+    ...(cd.project ? { project: cd.project } : {}),
+    ...(cd.subchannel ? { subchannel: cd.subchannel } : {}),
+    decisionView: projectedDecisionView
+  };
 }
 
 export function buildActiveSummary(snapshot, liveCards = []) {

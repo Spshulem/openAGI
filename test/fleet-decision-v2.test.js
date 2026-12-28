@@ -397,3 +397,127 @@ test("generic allow option inherits destructive risk from requested operation", 
   assert.ok(!deny.effects.includes("delete"));
   assert.equal(deny.undo, "easy");
 });
+
+test("buildSupervisorCard projects compiledDecision v3 directly onto card and decisionView without appOnlyCard lockout", () => {
+  const compiled = {
+    version: 3,
+    questionId: "fq_compiled_card",
+    threadKey: "paseo:srv_1.c1",
+    status: "ready",
+    verdict: "needs_owner",
+    compiledAt: "2026-12-28T05:00:00.000Z",
+    sourceHash: "abc123",
+    project: "BuildBetter",
+    subchannel: "threads",
+    title: "Choose paired Threads draft layout",
+    situation: "Paired before/after preview was generated and verified on #13008.",
+    blocker: "Waiting on layout choice.",
+    ask: "Which paired Threads layout should ship?",
+    goal: "Ship Threads draft picker",
+    pr: {
+      ref: "buildbetter-app/buildbetter#13008",
+      repo: "buildbetter-app/buildbetter",
+      number: 13008,
+      url: "https://github.com/buildbetter-app/buildbetter/pull/13008",
+      title: "Threads draft picker",
+      state: "OPEN",
+      isDraft: false,
+      headRef: "feat/threads",
+      baseRef: "main",
+      ciState: "SUCCESS",
+      mergeStateStatus: "CLEAN",
+      reviewDecision: null,
+      unresolvedThreads: 0,
+      userStory: "Adds paired draft preview for Threads.",
+      diffSummary: "3 files changed"
+    },
+    options: [
+      {
+        id: "opt_1",
+        value: "Ship side-by-side layout",
+        label: "Ship side-by-side layout",
+        summary: "Ships paired layout",
+        tradeoffs: "Uses wider horizontal card space",
+        consequence: "Enables side-by-side drafts",
+        after: "Users see paired drafts side by side",
+        undo: "easy",
+        undoHow: "Revert layout flag",
+        adminBypass: false,
+        recommended: true,
+        recommendedBecause: "Verified in preview screenshot",
+        requiresInput: false,
+        inputPrompt: null
+      },
+      {
+        id: "opt_2",
+        value: "Keep stacked layout",
+        label: "Keep stacked layout",
+        summary: "Keeps vertical stack",
+        tradeoffs: "Requires scrolling",
+        consequence: "Leaves current layout intact",
+        after: "Users scroll vertically",
+        undo: "easy",
+        undoHow: null,
+        adminBypass: false,
+        recommended: false,
+        recommendedBecause: null,
+        requiresInput: false,
+        inputPrompt: null
+      }
+    ],
+    recommendation: {
+      optionValue: "Ship side-by-side layout",
+      label: "Ship side-by-side layout",
+      rationale: "Cleaner visual comparison in Threads.",
+      confidence: "high"
+    },
+    media: [
+      {
+        id: "m1",
+        mediaId: "med_1234567890abcdef",
+        kind: "diff",
+        mediaType: "image",
+        mimeType: "image/png",
+        label: "Paired preview",
+        url: "/api/media/med_1234567890abcdef",
+        tailscaleUrl: "http://buildbot3.tailfc2f1c.ts.net:43210/api/media/med_1234567890abcdef",
+        previewUrl: "http://buildbot3.tailfc2f1c.ts.net:43210/api/media/med_1234567890abcdef?mt=999.sig",
+        localPathHash: "deadbeef1234",
+        byteSize: 4096,
+        pairGroupId: null
+      }
+    ],
+    links: [{ label: "PR #13008", url: "https://github.com/buildbetter-app/buildbetter/pull/13008", kind: "pr" }],
+    autoHandle: { eligible: false, action: null, reason: null, crossedRedLine: false, redLineCode: null, executedAt: null, executionDetail: null },
+    critic: { passed: true, passNumber: 1, gradedAt: "2026-12-28T05:00:00.000Z", scores: { selfContained: 5, prContext: 5, mediaAccessible: 5, optionsClear: 5, noNoise: 5 }, failedGates: [], issues: [], selfFetchAttempted: false, askBackAttempted: false, askBackCount: 0, askBackRoute: null, askBackAt: null, askBackQuestion: null, askBackDeadlineAt: null }
+  };
+
+  const card = buildSupervisorCard(
+    {
+      id: "fq_compiled_card",
+      kind: "agent-card",
+      status: "open",
+      answerIn: "agent app",
+      title: "Raw card title",
+      body: "Raw card body",
+      options: ["open thread"],
+      threadKey: "paseo:srv_1.c1",
+      meta: { paseoPermissionId: "perm_not_a_tool_prompt", cardId: "card_13008" },
+      compiledDecision: compiled
+    },
+    { rowsByKey: new Map(), threadsByKey: new Map(), prsByKey: new Map() }
+  );
+
+  assert.equal(card.needsYou, true);
+  assert.equal(card.answerIn, "here");
+  assert.equal(card.canReply, true);
+  assert.equal(card.headline, "Choose paired Threads draft layout");
+  assert.equal(card.primaryAction.op, "answer");
+  assert.equal(card.primaryAction.value, "Ship side-by-side layout");
+  assert.equal(card.secondaryAction.value, "Keep stacked layout");
+  assert.equal(card.decisionView.version, 2);
+  assert.equal(card.decisionView.ask, "Which paired Threads layout should ship?");
+  assert.equal(card.decisionView.media.length, 1);
+  assert.equal(card.decisionView.media[0].previewUrl, "http://buildbot3.tailfc2f1c.ts.net:43210/api/media/med_1234567890abcdef?mt=999.sig");
+  assert.equal(card.compiledDecision.version, 3);
+});

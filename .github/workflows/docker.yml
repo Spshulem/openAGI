@@ -1,9 +1,6 @@
 name: Docker — multi-arch publish
 
 on:
-  push:
-    tags:
-      - "v*"
   workflow_dispatch:
 
 jobs:

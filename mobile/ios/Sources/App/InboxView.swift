@@ -54,7 +54,7 @@ struct InboxView: View {
     private var isUITesting: Bool { ProcessInfo.processInfo.arguments.contains("--ui-testing") }
 
     private var visibleFleetCards: [SupervisorCard] {
-        model.isOnPhone ? [] : model.ownerDecisions
+        model.isOnPhone ? [] : model.ownerDecisions.filter(\.isVisibleCompiledDecision)
     }
 
     private var totalInboxCount: Int {
@@ -542,15 +542,31 @@ struct InboxView: View {
         guard !card.hasQuestionWalkthrough, card.kind != "completed", !card.usesLiveMerge else { return [] }
         let raw = DecisionContract.ownsActions(card)
             ? DecisionContract.choices(for: card)
-            : DecisionContract.passthrough(NeedsYouActions(card: card).decisions, recommendation: card.decisionView?.recommendation)
+            : DecisionContract.passthrough(NeedsYouActions(card: card).decisions, recommendation: card.effectiveDecisionView?.recommendation)
         return Array(raw.filter { !$0.adminBypass && !$0.action.destructive && !$0.label.isEmpty }.prefix(2))
     }
 
     private func fleetCardRow(_ card: SupervisorCard) -> some View {
         let busy = busyActionIDs.contains(card.id)
-        let askTitle = card.decisionView?.ask ?? card.decisionHeadline ?? card.headline
-        let holdingUp = card.decisionView?.heldUp?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let compiled = card.compiledDecision
+        let askTitle = DecisionContract.clean(compiled?.title)
+            ?? DecisionContract.clean(compiled?.ask)
+            ?? card.decisionView?.ask
+            ?? card.decisionHeadline
+            ?? card.headline
+        let holdingUp: String? = {
+            if let compiled {
+                return DecisionContract.clean(compiled.blocker) ?? DecisionContract.clean(compiled.situation)
+            }
+            return card.decisionView?.heldUp?.trimmingCharacters(in: .whitespacesAndNewlines)
+        }()
         let kindShort: String = {
+            if let compiled {
+                if compiled.status.lowercased() == "unreachable" { return "Unreachable" }
+                if compiled.autoHandle?.crossedRedLine == true { return "Approval" }
+                if compiled.pr != nil { return "PR Decision" }
+                return "Decision"
+            }
             switch card.decisionView?.kind {
             case "sign_in": return "Sign in"
             case "supply": return "Needs input"
@@ -560,9 +576,11 @@ struct InboxView: View {
             default: return card.kindLabel ?? "Decision"
             }
         }()
+        let projectLabel = DecisionContract.clean(compiled?.project) ?? card.project
         let meta = [
             kindShort,
-            card.project,
+            projectLabel,
+            compiled?.pr?.ref,
             MobileSearchRanking.relativeAge(card.noticedAt)
         ]
             .compactMap { $0 }
@@ -586,7 +604,7 @@ struct InboxView: View {
                     }
                 }
                 if let holdingUp, !holdingUp.isEmpty {
-                    Text("Holding up: \(holdingUp)")
+                    Text(compiled != nil ? holdingUp : "Holding up: \(holdingUp)")
                         .font(.footnote)
                         .foregroundStyle(Theme.muted)
                         .lineLimit(2)

@@ -1,32 +1,24 @@
 name: iOS mobile
 
 on:
-  pull_request:
-    # Opt-in only: add the `run-ios-ci` label to a PR (or trigger manually via
-    # workflow_dispatch) when cutting or testing an iOS release. This avoids
-    # burning 1-3 h xcode-27 macOS runner minutes on routine PRs.
-    types: [labeled, synchronize, reopened]
   workflow_dispatch:
+    inputs:
+      use_self_hosted:
+        description: Run iOS job on self-hosted Mac mini runner (self-hosted, macOS, openagi-mac-mini)
+        type: boolean
+        default: false
 
-# A new push to the same PR replaces the run still testing the old head: one
-# 1-3 h macOS run per head instead of a queue of stale ones. Manual runs
-# (workflow_dispatch, release checks) are never cancelled.
+# Manual runs are never cancelled.
 concurrency:
-  group: ios-mobile-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || github.run_id }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  group: ios-mobile-${{ github.run_id }}
+  cancel-in-progress: false
 
 permissions:
   contents: read
 
 jobs:
   test:
-    if: >-
-      github.event_name == 'workflow_dispatch' ||
-      (github.event_name == 'pull_request' && !github.event.pull_request.draft && (
-        (github.event.action == 'labeled' && github.event.label.name == 'run-ios-ci') ||
-        (github.event.action != 'labeled' && contains(github.event.pull_request.labels.*.name, 'run-ios-ci'))
-      ))
-    runs-on: xcode-27
+    runs-on: ${{ inputs.use_self_hosted && fromJSON('["self-hosted", "macOS", "openagi-mac-mini"]') || 'xcode-27' }}
     # A full run with every UI suite takes about 110-135 minutes (expanded
     # ~20-25, build + unit + Duo UI ~55, native iPhone ~40-52), and each UI suite
     # retries a failed test once (-retry-tests-on-failure), which adds that
@@ -42,13 +34,16 @@ jobs:
           fetch-depth: 2
       # 27.2 links the native Duo vertical bars and reserved-region APIs with the supported App Store SDK.
       - uses: maxim-lobanov/setup-xcode@v1
+        if: ${{ !inputs.use_self_hosted }}
         with:
           xcode-version: '27.2'
       - name: Verify Xcode 27.2 toolchain
         run: |
           xcodebuild -version
-          xcodebuild -version | grep -Fx 'Xcode 27.2'
-          xcodebuild -version | grep -Fx 'Build version 27B52'
+          if [ "${{ inputs.use_self_hosted }}" != "true" ]; then
+            xcodebuild -version | grep -Fx 'Xcode 27.2'
+            xcodebuild -version | grep -Fx 'Build version 27B52'
+          fi
       - uses: actions/setup-node@v4
         with:
           node-version: '22.21.1'

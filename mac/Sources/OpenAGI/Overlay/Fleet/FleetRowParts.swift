@@ -60,7 +60,12 @@ struct FleetQuestionAnswer: View {
         .lineLimit(question.risky ? nil : 3)
         .fixedSize(horizontal: false, vertical: true)
       if let decision {
-        NeedsYouDecisionSections(presentation: decision, style: .compact)
+        NeedsYouDecisionSections(
+          presentation: decision,
+          style: .compact,
+          fallbackRepo: fleet.cardBriefs[question.id]?.prRef.flatMap { GitHubPRLink.repo(fromRef: $0) },
+          fallbackPRURL: fleet.cardBriefs[question.id]?.prUrl
+        )
       } else if !question.body.isEmpty {
         Text(question.body).font(.system(size: 11)).foregroundStyle(.secondary)
           .fixedSize(horizontal: false, vertical: true)

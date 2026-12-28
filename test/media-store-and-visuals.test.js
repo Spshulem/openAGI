@@ -173,9 +173,11 @@ test("MediaStore.saveFile publishes valid local images and blocks sensitive path
   }
 });
 
-test("mobile-node allowlist permits Hub media GET and brief-schedule GET/PUT/POST only", () => {
+test("mobile-node allowlist permits Hub media GET/HEAD and brief-schedule GET/PUT/POST only", () => {
   assert.equal(isMobileRouteAllowed("GET", "/api/media/med_0123456789abcdef"), true);
+  assert.equal(isMobileRouteAllowed("HEAD", "/api/media/med_0123456789abcdef"), true);
   assert.equal(isMobileRouteAllowed("GET", "/api/media/med_0123456789abcdef0123456789abcdef"), true);
+  assert.equal(isMobileRouteAllowed("HEAD", "/api/media/med_0123456789abcdef0123456789abcdef"), true);
   assert.equal(isMobileRouteAllowed("POST", "/api/media/med_0123456789abcdef"), false);
   assert.equal(isMobileRouteAllowed("DELETE", "/api/media/med_0123456789abcdef"), false);
   assert.equal(isMobileRouteAllowed("GET", "/api/media/not-a-media-id"), false);
@@ -473,8 +475,15 @@ test("findLocalChromiumBinary discovers Playwright Chromium cache (newest revisi
       PLAYWRIGHT_BROWSERS_PATH: dir,
       HOME: path.join(dir, "empty-home")
     });
-    // On machines without /usr/bin/chromium, should return our Playwright cache binary
-    if (!["/usr/bin/chromium", "/usr/bin/chromium-browser", "/usr/bin/google-chrome", "/usr/bin/google-chrome-stable", "/usr/bin/microsoft-edge"].some((p) => fs.existsSync(p))) {
+    // On machines without a system Chrome/Chromium binary, should return our Playwright cache binary
+    const systemCandidates = process.platform === "darwin"
+      ? [
+          "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+          "/Applications/Chromium.app/Contents/MacOS/Chromium",
+          "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge"
+        ]
+      : ["/usr/bin/chromium", "/usr/bin/chromium-browser", "/usr/bin/google-chrome", "/usr/bin/google-chrome-stable", "/usr/bin/microsoft-edge"];
+    if (!systemCandidates.some((p) => fs.existsSync(p))) {
       assert.equal(found, newBin);
     } else {
       assert.ok(typeof found === "string" && found.length > 0);
@@ -490,7 +499,7 @@ test("findLocalChromiumBinary discovers Playwright Chromium cache (newest revisi
         PLAYWRIGHT_BROWSERS_PATH: shellDir,
         HOME: path.join(shellDir, "empty-home")
       });
-      if (!["/usr/bin/chromium", "/usr/bin/chromium-browser", "/usr/bin/google-chrome", "/usr/bin/google-chrome-stable", "/usr/bin/microsoft-edge"].some((p) => fs.existsSync(p))) {
+      if (!systemCandidates.some((p) => fs.existsSync(p))) {
         assert.equal(foundShell, shellBin);
       }
     } finally {

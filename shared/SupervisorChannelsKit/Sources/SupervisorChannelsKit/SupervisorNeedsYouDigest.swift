@@ -15,6 +15,16 @@ public enum SupervisorAttentionCounting {
         needsYou != false
     }
 
+    /// Visibility gate for compiled/projected cards: `"enriching"` and `"auto_handled"`
+    /// cards are never shown or counted in the owner-facing Inbox.
+    public static func isVisibleCompiledCard(status: String?, needsYou: Bool?) -> Bool {
+        if let normalizedStatus = status?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+           normalizedStatus == "enriching" || normalizedStatus == "auto_handled" {
+            return false
+        }
+        return isActionable(needsYou: needsYou)
+    }
+
     /// Actionable decisions plus pending tool approvals: the one number the
     /// sidebar badge, window subtitle, toolbar pill, and Dock badge show.
     public static func needsYouTotal(needsYouFlags: [Bool?], pendingApprovals: Int) -> Int {
@@ -84,7 +94,7 @@ public struct SupervisorNeedsYouDigest: Equatable, Sendable {
         public var title: String {
             switch self {
             case .goal: return "Goal"
-            case .state: return "Where it stands"
+            case .state: return "Situation"
             case .blocker: return "Why it needs you"
             case .decision: return "Decision"
             case .recommendation: return "Recommended"
@@ -167,6 +177,117 @@ public struct SupervisorNeedsYouDigest: Equatable, Sendable {
         let why: [Section] = [.blocker, .decision, .state].compactMap { kind in out.first(where: { $0.kind == kind }) }
         self.reasonCandidates = why.map { Self.oneLine($0.text, limit: Self.reasonLimit) }.filter { !$0.isEmpty }
         self.reason = reasonCandidates.first
+    }
+
+    /// Constructs a digest directly from a compiled decision without generic fallback prose.
+    public init(compiledDecision: CompiledDecision) {
+        let headline = Self.clean(compiledDecision.title)
+            ?? Self.clean(compiledDecision.ask)
+            ?? ""
+
+        let recLabel = Self.clean(compiledDecision.recommendation.label)
+            ?? Self.clean(compiledDecision.recommendation.optionValue)
+        let recRationale = Self.clean(compiledDecision.recommendation.rationale)
+        let recommendationText: String?
+        switch (recLabel, recRationale) {
+        case let (label?, rationale?):
+            if Self.repeats(Self.normalized(label), Self.normalized(rationale)) {
+                recommendationText = rationale
+            } else {
+                recommendationText = "\(label) — \(rationale)"
+            }
+        case let (label?, nil):
+            recommendationText = label
+        case let (nil, rationale?):
+            recommendationText = rationale
+        case (nil, nil):
+            recommendationText = nil
+        }
+
+        var evidenceItems: [String?] = []
+        var seenURLs = Set<String>()
+        if let pr = compiledDecision.pr {
+            var prParts: [String] = []
+            if !pr.ref.isEmpty {
+                let fallbackRepo = pr.repo.isEmpty ? nil : pr.repo
+                let explicitURL = pr.url.isEmpty ? nil : pr.url
+                prParts.append(GitHubPRLink.markdown(
+                    ref: pr.ref,
+                    fallbackRepo: fallbackRepo,
+                    explicitURL: explicitURL,
+                    prefix: ""
+                ))
+            }
+            if let prTitle = Self.clean(pr.title) {
+                prParts.append(prTitle)
+            }
+            if let ci = Self.clean(pr.ciState) {
+                prParts.append("CI: \(ci)")
+            }
+            if let review = Self.clean(pr.reviewDecision) {
+                prParts.append("Review: \(review)")
+            }
+            if let unresolved = pr.unresolvedThreads, unresolved > 0 {
+                prParts.append("\(unresolved) unresolved threads")
+            }
+            if !prParts.isEmpty {
+                evidenceItems.append(prParts.joined(separator: " · "))
+            }
+            if let explicitPRURL = Self.clean(pr.url) {
+                seenURLs.insert(explicitPRURL)
+            }
+            if let userStory = Self.clean(pr.userStory) {
+                evidenceItems.append(userStory)
+            }
+            if let diffSummary = Self.clean(pr.diffSummary) {
+                evidenceItems.append(diffSummary)
+            }
+        }
+
+        for link in compiledDecision.links {
+            guard let cleanURL = Self.clean(link.url),
+                  TailscaleURLPolicy.isAllowedPreviewURLString(cleanURL),
+                  seenURLs.insert(cleanURL).inserted else {
+                continue
+            }
+            let cleanLabel = Self.clean(link.label)
+            if let cleanLabel, cleanLabel != cleanURL {
+                evidenceItems.append("[\(cleanLabel)](\(cleanURL))")
+            } else {
+                evidenceItems.append(cleanURL)
+            }
+        }
+
+        for mediaItem in compiledDecision.media {
+            guard let bestURL = Self.clean(mediaItem.previewUrl)
+                ?? Self.clean(mediaItem.tailscaleUrl)
+                ?? Self.clean(mediaItem.url),
+                seenURLs.insert(bestURL).inserted else {
+                continue
+            }
+            let cleanLabel = Self.clean(mediaItem.label)
+            if let cleanLabel, cleanLabel != bestURL {
+                evidenceItems.append("[\(cleanLabel)](\(bestURL))")
+            } else {
+                evidenceItems.append(bestURL)
+            }
+        }
+
+        self.init(
+            headline: headline,
+            goal: compiledDecision.goal,
+            state: compiledDecision.situation,
+            blocker: compiledDecision.blocker,
+            decision: compiledDecision.ask,
+            recommendation: recommendationText,
+            evidence: evidenceItems
+        )
+    }
+
+    /// Returns a digest only if the compiled decision is visible in the owner-facing Inbox.
+    public static func visibleDigest(for compiledDecision: CompiledDecision) -> SupervisorNeedsYouDigest? {
+        guard compiledDecision.isVisibleInInbox else { return nil }
+        return SupervisorNeedsYouDigest(compiledDecision: compiledDecision)
     }
 
     /// The row's why-line candidates, best first: why it needs you, the

@@ -129,7 +129,8 @@ test("Chief-of-Staff brief prompt and supervisor skills enforce overdue P0/P1 go
 
   const briefing = DEFAULT_SUPERVISOR_SKILLS.find((s) => s.name === "supervisor-briefing");
   const strategic = DEFAULT_SUPERVISOR_SKILLS.find((s) => s.name === "supervisor-strategic-management");
-  assert.match(briefing.instructions, /MANDATORY for UI, website, comparison page, landing page, or ad creative PRs/);
+  assert.match(briefing.instructions, /Unified Brief Contract/);
+  assert.match(briefing.instructions, /MANDATORY for UI, website, comparison page, landing page, video, HTML, or ad creative PRs/);
   assert.match(briefing.instructions, /overduePinnedGoals/);
   assert.match(strategic.instructions, /NEVER treat PR merge as the finish line/);
   assert.match(strategic.instructions, /explicit owner precondition/);

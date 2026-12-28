@@ -1,3 +1,5 @@
+import AVKit
+import SafariServices
 import SupervisorChannelsKit
 import SwiftUI
 
@@ -135,6 +137,27 @@ struct DecisionChoiceButton: View {
                 .foregroundStyle(enabled ? Theme.ink : Theme.muted)
                 .multilineTextAlignment(.leading)
                 .fixedSize(horizontal: false, vertical: true)
+
+            if let summary = choice.summary, !summary.isEmpty,
+               DecisionContract.normalized(summary) != DecisionContract.normalized(choice.label) {
+                Text(summary)
+                    .font(.subheadline)
+                    .foregroundStyle(Theme.ink.opacity(0.88))
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+            if let consequence = choice.consequence, !consequence.isEmpty,
+               DecisionContract.normalized(consequence) != DecisionContract.normalized(choice.after) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Effect")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(Theme.muted)
+                    Text(consequence)
+                        .font(.subheadline)
+                        .foregroundStyle(Theme.ink.opacity(0.92))
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
 
             if let outcome = choice.outcomeText {
                 VStack(alignment: .leading, spacing: 2) {
@@ -303,7 +326,15 @@ struct DecisionContractView: View {
         VStack(alignment: .leading, spacing: isCompact ? 8 : 14) {
             section(.goal) { DecisionGoalBody(view: view, compact: isCompact) }
             if shouldShowStatus {
-                section(.status) { DecisionStatusBody(view: view, compact: isCompact) }
+                VStack(alignment: .leading, spacing: isCompact ? 2 : 4) {
+                    let statusTitle = view.version >= 3 ? "Situation" : DecisionContract.Section.status.title
+                    Text(isCompact ? statusTitle.uppercased() : statusTitle)
+                        .font(isCompact ? .caption.weight(.bold) : .footnote.weight(.semibold))
+                        .foregroundStyle(Theme.muted)
+                        .accessibilityAddTraits(.isHeader)
+                        .accessibilityIdentifier("decision-section-status")
+                    DecisionStatusBody(view: view, compact: isCompact)
+                }
             }
             if !view.media.isEmpty {
                 DecisionMediaGallery(media: view.media, compact: isCompact)
@@ -431,7 +462,7 @@ struct DecisionContractSections: View {
                     .fixedSize(horizontal: false, vertical: true)
                     .textSelection(.enabled)
             } header: {
-                Text("Today")
+                Text(view.version >= 3 ? "Situation" : "Today")
                     .accessibilityAddTraits(.isHeader)
                     .accessibilityIdentifier("decision-section-today")
             }
@@ -465,6 +496,243 @@ struct DecisionContractSections: View {
         Text(section.title)
             .accessibilityAddTraits(.isHeader)
             .accessibilityIdentifier("decision-section-\(section.title.lowercased())")
+    }
+}
+
+/// Full compiled-decision sections (Schema v3): Unreachable banner (when applicable),
+/// Goal, Situation, Blocker, PR User Story & CI/Review badges, Look first (Media & Links),
+/// and Recommendation — with zero fallback boilerplate.
+struct CompiledDecisionSections: View {
+    let compiled: CompiledDecision
+    let view: SupervisorDecisionView
+
+    private var isUnreachable: Bool {
+        compiled.status.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "unreachable"
+    }
+
+    var body: some View {
+        if isUnreachable {
+            Section {
+                VStack(alignment: .leading, spacing: 6) {
+                    Label("Agent didn't respond before the ask-back deadline", systemImage: "exclamationmark.triangle.fill")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(Theme.caution)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Text("Showing the context gathered so far. You can still pick an option or reply directly.")
+                        .font(.footnote)
+                        .foregroundStyle(Theme.muted)
+                        .fixedSize(horizontal: false, vertical: true)
+                    if !compiled.critic.issues.isEmpty {
+                        ForEach(compiled.critic.issues, id: \.self) { issue in
+                            Text("• \(issue)")
+                                .font(.caption)
+                                .foregroundStyle(Theme.muted)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                    }
+                }
+                .padding(.vertical, 2)
+                .accessibilityIdentifier("compiled-decision-unreachable-note")
+            }
+        }
+
+        if let goal = DecisionContract.clean(compiled.goal), !goal.isEmpty {
+            Section {
+                Text(goal)
+                    .font(.subheadline)
+                    .foregroundStyle(Theme.ink)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .textSelection(.enabled)
+            } header: {
+                Text("Goal")
+                    .accessibilityAddTraits(.isHeader)
+                    .accessibilityIdentifier("decision-section-goal")
+            }
+        }
+
+        if let situation = DecisionContract.clean(compiled.situation), !situation.isEmpty {
+            Section {
+                Text(situation)
+                    .font(.subheadline)
+                    .foregroundStyle(Theme.ink.opacity(0.95))
+                    .fixedSize(horizontal: false, vertical: true)
+                    .textSelection(.enabled)
+            } header: {
+                Text("Situation")
+                    .accessibilityAddTraits(.isHeader)
+                    .accessibilityIdentifier("decision-section-situation")
+            }
+        }
+
+        if let blocker = DecisionContract.clean(compiled.blocker), !blocker.isEmpty {
+            Section {
+                Text(blocker)
+                    .font(.subheadline)
+                    .foregroundStyle(Theme.ink)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .textSelection(.enabled)
+            } header: {
+                Text("Why it needs you")
+                    .accessibilityAddTraits(.isHeader)
+                    .accessibilityIdentifier("decision-section-blocker")
+            }
+        }
+
+        if let pr = compiled.pr {
+            Section {
+                CompiledDecisionPRCard(pr: pr)
+            } header: {
+                Text("Pull Request")
+                    .accessibilityAddTraits(.isHeader)
+                    .accessibilityIdentifier("decision-section-pr")
+            }
+        }
+
+        if !view.media.isEmpty || !view.evidence.isEmpty {
+            Section {
+                if !view.media.isEmpty {
+                    DecisionMediaGallery(media: view.media, compact: false)
+                }
+                if !view.evidence.isEmpty {
+                    DecisionEvidenceLinks(evidence: view.evidence)
+                }
+            } header: {
+                Text("Look first")
+                    .accessibilityAddTraits(.isHeader)
+                    .accessibilityIdentifier("decision-section-look-first")
+            }
+        }
+
+        if let recLabel = DecisionContract.clean(compiled.recommendation.label)
+            ?? DecisionContract.clean(compiled.recommendation.optionValue) {
+            Section {
+                VStack(alignment: .leading, spacing: 4) {
+                    HStack(spacing: 6) {
+                        DecisionRecommendedTag()
+                        if !compiled.recommendation.confidence.isEmpty,
+                           compiled.recommendation.confidence.lowercased() != "none" {
+                            Text("· \(compiled.recommendation.confidence.capitalized) confidence")
+                                .font(.caption)
+                                .foregroundStyle(Theme.muted)
+                        }
+                    }
+                    Text(recLabel)
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(Theme.ink)
+                        .fixedSize(horizontal: false, vertical: true)
+                    if let rationale = DecisionContract.clean(compiled.recommendation.rationale), !rationale.isEmpty {
+                        Text(rationale)
+                            .font(.footnote)
+                            .foregroundStyle(Theme.ink.opacity(0.9))
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+                .accessibilityIdentifier("decision-recommendation")
+            } header: {
+                Text("Recommended")
+                    .accessibilityAddTraits(.isHeader)
+                    .accessibilityIdentifier("decision-section-recommendation")
+            }
+        }
+    }
+}
+
+struct CompiledDecisionPRCard: View {
+    let pr: CompiledDecisionPR
+
+    private var ciColor: Color {
+        switch (pr.ciState ?? "").uppercased() {
+        case "SUCCESS": return .green
+        case "FAILURE", "ERROR": return Theme.alert
+        case "PENDING", "EXPECTED": return Theme.caution
+        default: return Theme.muted
+        }
+    }
+
+    private var reviewColor: Color {
+        switch (pr.reviewDecision ?? "").uppercased() {
+        case "APPROVED": return .green
+        case "CHANGES_REQUESTED": return Theme.alert
+        case "REVIEW_REQUIRED": return Theme.caution
+        default: return Theme.muted
+        }
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(alignment: .firstTextBaseline, spacing: 8) {
+                let refLabel = pr.ref.isEmpty ? "#\(pr.number)" : pr.ref
+                if let url = GitHubPRLink.url(fromRef: refLabel, fallbackRepo: pr.repo.isEmpty ? nil : pr.repo, explicitURL: pr.url.isEmpty ? nil : pr.url) {
+                    Link(destination: url) {
+                        Label(refLabel, systemImage: "arrow.triangle.pull")
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(Theme.live)
+                    }
+                } else {
+                    Text(refLabel)
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(Theme.ink)
+                }
+                Spacer(minLength: 4)
+                if pr.isDraft == true {
+                    Text("Draft")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(Theme.muted)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(Theme.surfaceFill, in: Capsule())
+                }
+            }
+
+            if let title = DecisionContract.clean(pr.title), !title.isEmpty {
+                Text(title)
+                    .font(.subheadline.weight(.medium))
+                    .foregroundStyle(Theme.ink)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .textSelection(.enabled)
+            }
+
+            FlowLayout(spacing: 6) {
+                if let ci = DecisionContract.clean(pr.ciState) {
+                    prBadge("CI: \(ci)", color: ciColor)
+                }
+                if let review = DecisionContract.clean(pr.reviewDecision) {
+                    prBadge("Review: \(review.replacingOccurrences(of: "_", with: " ").capitalized)", color: reviewColor)
+                }
+                if let unresolved = pr.unresolvedThreads, unresolved > 0 {
+                    prBadge("\(unresolved) unresolved thread\(unresolved == 1 ? "" : "s")", color: Theme.caution)
+                }
+                if let head = DecisionContract.clean(pr.headRef), let base = DecisionContract.clean(pr.baseRef) {
+                    prBadge("\(head) → \(base)", color: Theme.muted)
+                }
+            }
+
+            if let userStory = DecisionContract.clean(pr.userStory), !userStory.isEmpty {
+                Text(userStory)
+                    .font(.footnote)
+                    .foregroundStyle(Theme.ink.opacity(0.92))
+                    .fixedSize(horizontal: false, vertical: true)
+                    .textSelection(.enabled)
+            }
+
+            if let diffSummary = DecisionContract.clean(pr.diffSummary), !diffSummary.isEmpty {
+                Text(diffSummary)
+                    .font(.caption)
+                    .foregroundStyle(Theme.muted)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("compiled-decision-pr-card")
+    }
+
+    private func prBadge(_ text: String, color: Color) -> some View {
+        Text(text)
+            .font(.caption.weight(.medium))
+            .foregroundStyle(color)
+            .padding(.horizontal, 7)
+            .padding(.vertical, 3)
+            .background(color.opacity(0.12), in: Capsule())
     }
 }
 
@@ -766,14 +1034,16 @@ private struct DecisionRecommendationBody: View {
     }
 }
 
-/// Evidence links: allow https anywhere and http strictly for Tailscale hosts
-/// (`*.ts.net` or `100.64.0.0/10`) so video/audio/gallery previews work on iPhone.
+/// Evidence links: resolves relative `/api/media/...` paths against `hubMediaAuth`
+/// BEFORE validating with `TailscaleURLPolicy.isAllowedPreviewURL`, allowing `https://`
+/// anywhere and `http://` strictly for Tailscale hosts (`*.ts.net` or `100.64.0.0/10`).
 struct DecisionEvidenceLinks: View {
     let evidence: [SupervisorDecisionView.Evidence]
+    @Environment(\.hubMediaAuth) private var hubMediaAuth
 
     var body: some View {
         ForEach(evidence) { item in
-            if let url = URL(string: item.url), TailscaleURLPolicy.isAllowedPreviewURL(url) {
+            if let url = hubMediaAuth.resolveURL(item.url), TailscaleURLPolicy.isAllowedPreviewURL(url) {
                 Link(destination: url) {
                     Label(DecisionContract.clean(item.label) ?? "Evidence", systemImage: icon(for: url))
                         .font(.subheadline)
@@ -788,23 +1058,68 @@ struct DecisionEvidenceLinks: View {
 
     private func icon(for url: URL) -> String {
         let lower = url.path.lowercased()
-        if lower.hasSuffix(".mp4") || lower.hasSuffix(".mov") || lower.hasSuffix(".webm") { return "play.rectangle" }
+        if lower.hasSuffix(".mp4") || lower.hasSuffix(".mov") || lower.hasSuffix(".m4v") || lower.hasSuffix(".webm") { return "play.rectangle" }
         if lower.hasSuffix(".mp3") || lower.hasSuffix(".wav") || lower.hasSuffix(".m4a") { return "waveform" }
+        if lower.hasSuffix(".html") || lower.hasSuffix(".htm") { return "safari" }
         if lower.hasSuffix(".png") || lower.hasSuffix(".jpg") || lower.hasSuffix(".jpeg") || lower.hasSuffix(".webp") { return "photo" }
         return "arrow.up.right.square"
     }
 }
 
-/// Inline Before/After screenshot gallery for Needs You cards.
+/// Inline Before/After screenshot, video, and HTML preview gallery for Needs You cards.
 struct DecisionMediaGallery: View {
     let media: [SupervisorDecisionView.Media]
     var compact: Bool = false
 
     @Environment(\.hubMediaAuth) private var hubMediaAuth
-    @State private var selectedItem: SupervisorDecisionView.Media? = nil
+    @State private var selectedImageItem: SupervisorDecisionView.Media? = nil
+    @State private var selectedVideoItem: SupervisorDecisionView.Media? = nil
+    @State private var selectedHTMLURL: URL? = nil
+
+    struct PlaybackTarget: Equatable {
+        let url: URL
+        let requiresBearerAuth: Bool
+    }
+
+    /// Resolves the best URL for video/HTML playback and lightbox links:
+    /// prefers `previewUrl` (`?mt=<hmac>`) directly without header hacks, then
+    /// falls back to `tailscaleUrl ?? url` resolved through `hubMediaAuth.resolveURL`
+    /// BEFORE `TailscaleURLPolicy.isAllowedPreviewURL`.
+    static func resolvedPlaybackTarget(
+        for item: SupervisorDecisionView.Media,
+        auth: HubMediaAuthContext
+    ) -> PlaybackTarget? {
+        if let preview = item.previewUrl?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !preview.isEmpty,
+           let resolved = auth.resolveURL(preview),
+           TailscaleURLPolicy.isAllowedPreviewURL(resolved) {
+            return PlaybackTarget(url: resolved, requiresBearerAuth: false)
+        }
+        for candidate in [item.tailscaleUrl, item.url] {
+            guard let raw = candidate?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !raw.isEmpty,
+                  let resolved = auth.resolveURL(raw),
+                  TailscaleURLPolicy.isAllowedPreviewURL(resolved) else {
+                continue
+            }
+            let hasScopedToken = URLComponents(url: resolved, resolvingAgainstBaseURL: false)?
+                .queryItems?.contains(where: { $0.name == "mt" && !($0.value ?? "").isEmpty }) == true
+            let needsAuth = !hasScopedToken && auth.shouldAttachAuth(to: resolved)
+            return PlaybackTarget(url: resolved, requiresBearerAuth: needsAuth)
+        }
+        return nil
+    }
+
+    private var imageMedia: [SupervisorDecisionView.Media] {
+        media.filter { $0.resolvedMediaType == "image" }
+    }
+
+    private var richMedia: [SupervisorDecisionView.Media] {
+        media.filter { $0.resolvedMediaType != "image" }
+    }
 
     private var pairedGroups: [(before: SupervisorDecisionView.Media, after: SupervisorDecisionView.Media)] {
-        let grouped = Dictionary(grouping: media.filter { $0.pairGroupId != nil }, by: { $0.pairGroupId! })
+        let grouped = Dictionary(grouping: imageMedia.filter { $0.pairGroupId != nil }, by: { $0.pairGroupId! })
         return grouped.keys.sorted().compactMap { key in
             guard let items = grouped[key],
                   let before = items.first(where: { $0.kind == "before" }),
@@ -813,9 +1128,9 @@ struct DecisionMediaGallery: View {
         }
     }
 
-    private var unpairedItems: [SupervisorDecisionView.Media] {
+    private var unpairedImageItems: [SupervisorDecisionView.Media] {
         let pairedIDs = Set(pairedGroups.flatMap { [$0.before.id, $0.after.id] })
-        return media.filter { !pairedIDs.contains($0.id) }
+        return imageMedia.filter { !pairedIDs.contains($0.id) }
     }
 
     var body: some View {
@@ -835,62 +1150,273 @@ struct DecisionMediaGallery: View {
                         mediaTile(pair.after, height: 140, width: nil)
                     }
                 }
-                if !unpairedItems.isEmpty {
+                if !unpairedImageItems.isEmpty {
                     ScrollView(.horizontal, showsIndicators: false) {
                         HStack(spacing: 8) {
-                            ForEach(unpairedItems) { item in
+                            ForEach(unpairedImageItems) { item in
                                 mediaTile(item, height: 132, width: 180)
                             }
+                        }
+                    }
+                }
+                if !richMedia.isEmpty {
+                    VStack(alignment: .leading, spacing: 8) {
+                        ForEach(richMedia) { item in
+                            richMediaTile(item)
                         }
                     }
                 }
             }
         }
         .accessibilityIdentifier("decision-media-gallery")
-        .sheet(item: $selectedItem) { item in
+        .sheet(item: $selectedImageItem) { item in
             DecisionMediaLightbox(item: item)
                 .environment(\.hubMediaAuth, hubMediaAuth)
+        }
+        .sheet(item: $selectedVideoItem) { item in
+            DecisionVideoPlayerSheet(item: item, target: Self.resolvedPlaybackTarget(for: item, auth: hubMediaAuth))
+                .environment(\.hubMediaAuth, hubMediaAuth)
+        }
+        .sheet(isPresented: Binding(
+            get: { selectedHTMLURL != nil },
+            set: { if !$0 { selectedHTMLURL = nil } }
+        )) {
+            if let htmlURL = selectedHTMLURL {
+                DecisionSafariSheet(url: htmlURL)
+                    .ignoresSafeArea()
+            }
         }
     }
 
     private func badgeTitle(for item: SupervisorDecisionView.Media) -> String {
-        switch item.kind.lowercased() {
-        case "before": return "Before"
-        case "after": return "After"
-        case "diff": return "Diff"
-        default: return DecisionContract.clean(item.label) ?? "Screenshot"
+        switch item.resolvedMediaType {
+        case "video": return "Video"
+        case "html": return "HTML"
+        default:
+            switch item.kind.lowercased() {
+            case "before": return "Before"
+            case "after": return "After"
+            case "diff": return "Diff"
+            default: return DecisionContract.clean(item.label) ?? "Screenshot"
+            }
         }
     }
 
+    @ViewBuilder
     private func mediaTile(_ item: SupervisorDecisionView.Media, height: CGFloat, width: CGFloat?) -> some View {
-        Button {
-            selectedItem = item
-        } label: {
-            ZStack(alignment: .topLeading) {
-                AuthenticatedHubImage(
-                    rawURL: item.url,
-                    contentMode: .fill,
-                    showExternalFallbackLink: false,
-                    placeholderMinHeight: height
-                )
-                .frame(maxWidth: width == nil ? .infinity : width, minHeight: height, maxHeight: height)
-                .clipped()
+        switch item.resolvedMediaType {
+        case "video":
+            compactVideoTile(item, height: height, width: width)
+        case "html":
+            compactHTMLTile(item, height: height, width: width)
+        default:
+            Button {
+                selectedImageItem = item
+            } label: {
+                ZStack(alignment: .topLeading) {
+                    AuthenticatedHubImage(
+                        rawURL: item.preferredRawURL,
+                        contentMode: .fill,
+                        showExternalFallbackLink: false,
+                        placeholderMinHeight: height
+                    )
+                    .frame(maxWidth: width == nil ? .infinity : width, minHeight: height, maxHeight: height)
+                    .clipped()
 
-                Text(badgeTitle(for: item))
-                    .font(.caption2.weight(.semibold))
-                    .foregroundStyle(.white)
-                    .padding(.horizontal, 6)
-                    .padding(.vertical, 2)
-                    .background(item.kind.lowercased() == "after" ? Theme.live : Color.black.opacity(0.7), in: Capsule())
-                    .padding(6)
+                    Text(badgeTitle(for: item))
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(item.kind.lowercased() == "after" ? Theme.live : Color.black.opacity(0.7), in: Capsule())
+                        .padding(6)
+                }
+                .frame(maxWidth: width == nil ? .infinity : width, minHeight: height, maxHeight: height)
+                .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).stroke(Color.primary.opacity(0.12), lineWidth: 1))
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(badgeTitle(for: item))
+        }
+    }
+
+    private func compactVideoTile(_ item: SupervisorDecisionView.Media, height: CGFloat, width: CGFloat?) -> some View {
+        let target = Self.resolvedPlaybackTarget(for: item, auth: hubMediaAuth)
+        return Button {
+            selectedVideoItem = item
+        } label: {
+            ZStack {
+                Theme.surfaceFill
+                VStack(spacing: 4) {
+                    Image(systemName: "play.circle.fill")
+                        .font(.title2)
+                        .foregroundStyle(Theme.live)
+                    Text(DecisionContract.clean(item.label) ?? "Video")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(Theme.ink)
+                        .lineLimit(1)
+                        .padding(.horizontal, 6)
+                }
             }
             .frame(maxWidth: width == nil ? .infinity : width, minHeight: height, maxHeight: height)
             .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
             .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).stroke(Color.primary.opacity(0.12), lineWidth: 1))
         }
         .buttonStyle(.plain)
-        .accessibilityLabel(badgeTitle(for: item))
+        .disabled(target == nil)
+        .accessibilityLabel("Play \(DecisionContract.clean(item.label) ?? "video")")
     }
+
+    private func compactHTMLTile(_ item: SupervisorDecisionView.Media, height: CGFloat, width: CGFloat?) -> some View {
+        let target = Self.resolvedPlaybackTarget(for: item, auth: hubMediaAuth)
+        return Button {
+            if let url = target?.url {
+                selectedHTMLURL = url
+            }
+        } label: {
+            ZStack {
+                Theme.surfaceFill
+                VStack(spacing: 4) {
+                    Image(systemName: "safari.fill")
+                        .font(.title3)
+                        .foregroundStyle(Theme.live)
+                    Text(DecisionContract.clean(item.label) ?? "HTML Preview")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(Theme.ink)
+                        .lineLimit(1)
+                        .padding(.horizontal, 6)
+                }
+            }
+            .frame(maxWidth: width == nil ? .infinity : width, minHeight: height, maxHeight: height)
+            .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).stroke(Color.primary.opacity(0.12), lineWidth: 1))
+        }
+        .buttonStyle(.plain)
+        .disabled(target == nil)
+        .accessibilityLabel("Open \(DecisionContract.clean(item.label) ?? "HTML preview")")
+    }
+
+    @ViewBuilder
+    private func richMediaTile(_ item: SupervisorDecisionView.Media) -> some View {
+        let target = Self.resolvedPlaybackTarget(for: item, auth: hubMediaAuth)
+        let title = DecisionContract.clean(item.label) ?? (item.resolvedMediaType == "video" ? "Video preview" : "HTML preview")
+
+        HStack(spacing: 10) {
+            Button {
+                if item.resolvedMediaType == "video" {
+                    selectedVideoItem = item
+                } else if let url = target?.url {
+                    selectedHTMLURL = url
+                }
+            } label: {
+                HStack(spacing: 10) {
+                    ZStack {
+                        RoundedRectangle(cornerRadius: 8, style: .continuous)
+                            .fill(Theme.live.opacity(0.14))
+                            .frame(width: 44, height: 44)
+                        Image(systemName: item.resolvedMediaType == "video" ? "play.fill" : "safari")
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(Theme.live)
+                    }
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(title)
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(Theme.ink)
+                            .lineLimit(2)
+                        Text(item.resolvedMediaType == "video" ? "Tap to play video" : "Tap to open HTML preview")
+                            .font(.caption)
+                            .foregroundStyle(Theme.muted)
+                    }
+                    Spacer(minLength: 4)
+                }
+                .contentShape(.rect)
+            }
+            .buttonStyle(.plain)
+            .disabled(target == nil)
+
+            if let url = target?.url {
+                let linkTitle = item.resolvedMediaType == "video" ? "Play Video over Tailscale" : "Open Preview over Tailscale"
+                Link(destination: url) {
+                    Label(linkTitle, systemImage: "arrow.up.right.square")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(Theme.live)
+                        .lineLimit(1)
+                }
+                .fixedSize(horizontal: true, vertical: false)
+                .accessibilityLabel(linkTitle)
+            }
+        }
+        .padding(10)
+        .background(Theme.surfaceFill, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .strokeBorder(Theme.edge.opacity(0.6), lineWidth: 1)
+        )
+        .accessibilityIdentifier("decision-media-\(item.resolvedMediaType)-\(item.id)")
+    }
+}
+
+struct DecisionVideoPlayerSheet: View {
+    let item: SupervisorDecisionView.Media
+    let target: DecisionMediaGallery.PlaybackTarget?
+    @Environment(\.dismiss) private var dismiss
+    @Environment(\.hubMediaAuth) private var hubMediaAuth
+    @State private var player: AVPlayer? = nil
+
+    var body: some View {
+        NavigationStack {
+            VStack(spacing: 12) {
+                if let player {
+                    VideoPlayer(player: player)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        .onAppear { player.play() }
+                        .onDisappear { player.pause() }
+                } else {
+                    ContentUnavailableView(
+                        "Video unavailable",
+                        systemImage: "play.slash",
+                        description: Text("This video preview URL could not be verified.")
+                    )
+                }
+            }
+            .background(Color.black)
+            .navigationTitle(DecisionContract.clean(item.label) ?? "Video Preview")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                if let url = target?.url {
+                    ToolbarItem(placement: .topBarLeading) {
+                        Link("Safari", destination: url)
+                    }
+                }
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button("Done") { dismiss() }
+                }
+            }
+            .onAppear {
+                guard player == nil, let target else { return }
+                if target.requiresBearerAuth, let token = hubMediaAuth.bearerToken {
+                    let headers = [
+                        "Authorization": "Bearer \(token)",
+                        "X-OpenAGI-Client": "openagi-ios"
+                    ]
+                    let asset = AVURLAsset(url: target.url, options: ["AVURLAssetHTTPHeaderFieldsKey": headers])
+                    player = AVPlayer(playerItem: AVPlayerItem(asset: asset))
+                } else {
+                    player = AVPlayer(url: target.url)
+                }
+            }
+        }
+    }
+}
+
+struct DecisionSafariSheet: UIViewControllerRepresentable {
+    let url: URL
+
+    func makeUIViewController(context: Context) -> SFSafariViewController {
+        SFSafariViewController(url: url)
+    }
+
+    func updateUIViewController(_ uiViewController: SFSafariViewController, context: Context) {}
 }
 
 private struct DecisionMediaLightbox: View {
@@ -903,7 +1429,7 @@ private struct DecisionMediaLightbox: View {
             ScrollView {
                 VStack(spacing: 12) {
                     AuthenticatedHubImage(
-                        rawURL: item.url,
+                        rawURL: item.preferredRawURL,
                         contentMode: .fit,
                         showExternalFallbackLink: true,
                         placeholderMinHeight: 240
@@ -917,10 +1443,9 @@ private struct DecisionMediaLightbox: View {
             .navigationTitle(item.kind.capitalized)
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
-                if hubMediaAuth.isExternalURL(item.url),
-                   let externalURL = hubMediaAuth.resolveURL(item.url) {
+                if let target = DecisionMediaGallery.resolvedPlaybackTarget(for: item, auth: hubMediaAuth) {
                     ToolbarItem(placement: .topBarLeading) {
-                        Link("Open", destination: externalURL)
+                        Link("Open", destination: target.url)
                     }
                 }
                 ToolbarItem(placement: .topBarTrailing) {

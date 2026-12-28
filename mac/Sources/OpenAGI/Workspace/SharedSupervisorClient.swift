@@ -361,9 +361,12 @@ struct SyncedVisualMedia: Codable, Hashable, Identifiable, Sendable {
   let kind: String?
   let pairGroupId: String?
   let mimeType: String?
+  let mediaType: String?
+  let tailscaleUrl: String?
+  let previewUrl: String?
 
   enum CodingKeys: String, CodingKey {
-    case id, url, label, kind, pairGroupId, mimeType
+    case id, url, label, kind, pairGroupId, mimeType, mediaType, tailscaleUrl, previewUrl
   }
 
   init(
@@ -372,7 +375,10 @@ struct SyncedVisualMedia: Codable, Hashable, Identifiable, Sendable {
     label: String? = nil,
     kind: String? = nil,
     pairGroupId: String? = nil,
-    mimeType: String? = nil
+    mimeType: String? = nil,
+    mediaType: String? = nil,
+    tailscaleUrl: String? = nil,
+    previewUrl: String? = nil
   ) {
     let trimmedURL = url.trimmingCharacters(in: .whitespacesAndNewlines)
     let trimmedID = id.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -382,11 +388,20 @@ struct SyncedVisualMedia: Codable, Hashable, Identifiable, Sendable {
     self.kind = kind
     self.pairGroupId = pairGroupId
     self.mimeType = mimeType
+    self.mediaType = mediaType
+    self.tailscaleUrl = tailscaleUrl
+    self.previewUrl = previewUrl
   }
 
   init(from decoder: Decoder) throws {
     let c = try decoder.container(keyedBy: CodingKeys.self)
-    let rawURL = (try? c.decode(String.self, forKey: .url))?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+    let decodedURL = (try? c.decodeIfPresent(String.self, forKey: .url))?.trimmingCharacters(in: .whitespacesAndNewlines)
+    let decodedPreview = (try? c.decodeIfPresent(String.self, forKey: .previewUrl))?.trimmingCharacters(in: .whitespacesAndNewlines)
+    let decodedTailscale = (try? c.decodeIfPresent(String.self, forKey: .tailscaleUrl))?.trimmingCharacters(in: .whitespacesAndNewlines)
+    let rawURL = (decodedURL?.isEmpty == false ? decodedURL : nil)
+      ?? (decodedPreview?.isEmpty == false ? decodedPreview : nil)
+      ?? (decodedTailscale?.isEmpty == false ? decodedTailscale : nil)
+      ?? ""
     guard !rawURL.isEmpty else {
       throw DecodingError.dataCorruptedError(forKey: .url, in: c, debugDescription: "SyncedVisualMedia missing url")
     }
@@ -397,6 +412,9 @@ struct SyncedVisualMedia: Codable, Hashable, Identifiable, Sendable {
     self.kind = try? c.decodeIfPresent(String.self, forKey: .kind)
     self.pairGroupId = try? c.decodeIfPresent(String.self, forKey: .pairGroupId)
     self.mimeType = try? c.decodeIfPresent(String.self, forKey: .mimeType)
+    self.mediaType = try? c.decodeIfPresent(String.self, forKey: .mediaType)
+    self.tailscaleUrl = (decodedTailscale?.isEmpty == false) ? decodedTailscale : nil
+    self.previewUrl = (decodedPreview?.isEmpty == false) ? decodedPreview : nil
   }
 
   var asInlineVisual: InlineVisualItem {
@@ -406,7 +424,10 @@ struct SyncedVisualMedia: Codable, Hashable, Identifiable, Sendable {
       label: label,
       kind: kind,
       pairGroupId: pairGroupId,
-      mimeType: mimeType
+      mimeType: mimeType,
+      mediaType: mediaType,
+      tailscaleUrl: tailscaleUrl,
+      previewUrl: previewUrl
     )
   }
 }
@@ -2286,6 +2307,24 @@ final class SharedSupervisorClient: ObservableObject {
   @Published private(set) var hubLink: HubLink = .reachable(lastSync: nil)
   private var turnPoll: Task<Void, Never>?
   private var outstandingPoll: Task<Void, Never>?
+  private var sseRefreshTask: Task<Void, Never>?
+
+  static let sseRefreshEventNames: Set<String> = ["brief_updated", "compiled_decision_updated"]
+
+  func handleSSEEvent(_ event: String, data: String = "") {
+    let normalized = event.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard Self.sseRefreshEventNames.contains(normalized) else { return }
+    guard sseRefreshTask == nil else { return }
+    sseRefreshTask = Task { [weak self] in
+      try? await Task.sleep(nanoseconds: 200_000_000)
+      guard let self, !Task.isCancelled else { return }
+      self.sseRefreshTask = nil
+      await self.refreshMessages()
+      if normalized == "brief_updated" {
+        await self.refreshTasks()
+      }
+    }
+  }
   /// The current stream got main's answer (a 2xx event stream): from then
   /// on a lost connection leaves the turn running on main.
   private var streamOpened = false

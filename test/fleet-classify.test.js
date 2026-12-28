@@ -102,7 +102,7 @@ test("prReadiness reports exact blocker strings", () => {
   assert.deepEqual(blockersOf({ mergeState: "DIRTY", mergeable: "CONFLICTING" }), ["merge conflicts"]);
   assert.deepEqual(blockersOf({ codexReview: { reviewedHead: false, sha: "bbbbbbb" } }), ["Codex review not on head"]);
   assert.deepEqual(blockersOf({ codexReview: { reviewedHead: null, sha: null } }), []);
-  assert.deepEqual(blockersOf({ qa: { required: true, freshOnHead: false, sha: "old" } }), ["UI QA missing"]);
+  assert.deepEqual(blockersOf({ qa: { required: true, freshOnHead: false, sha: "old" } }), ["Current head commit has no verified UI QA / visual preview yet"]);
   assert.deepEqual(blockersOf({ qa: { required: true, freshOnHead: true, sha: "aaaa" } }), []);
   assert.deepEqual(blockersOf({ isDraft: true }), ["draft"]);
 });

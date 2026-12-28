@@ -67,7 +67,7 @@ export function mainDataTimeout(method, pathname, timeoutMs = 15_000) {
   if (pathname === "/settings/models/test") return Math.max(timeoutMs, 90_000);
   if (pathname.startsWith("/coding/api/import/") || pathname === "/coding/api/export") return Math.max(timeoutMs, 180_000);
   if (pathname.startsWith("/fleet/api/")) {
-    const delivering = /^\/fleet\/api\/(send|click|route|cards\/[^/]+\/(?:act|admin-merge)|apps\/[^/]+\/[^/]+|questions\/[^/]+(?:\/answer)?|actions\/[^/]+\/send|threads\/[^/]+\/push)$/;
+    const delivering = /^\/fleet\/api\/(send|click|route|cards\/[^/]+\/(?:act|admin-merge)|apps\/[^/]+\/[^/]+|questions\/[^/]+(?:\/answer)?|actions\/[^/]+\/send|threads\/[^/]+\/push|decisions\/backfill|decisions\/[^/]+\/recompile)$/;
     return Math.max(timeoutMs, method === "POST" && delivering.test(pathname) ? 300_000 : 120_000);
   }
   return timeoutMs;
@@ -76,23 +76,31 @@ export function mainDataTimeout(method, pathname, timeoutMs = 15_000) {
 // fleetHost: this computer runs the FleetSupervisor that main reaches over the
 // node control channel (OPENAGI_FLEET_SUPERVISOR=1 without OPENAGI_FLEET_NODE).
 export function routeMainData(req, res, url, { pairing, identity, ownerAuthenticated, ownerBearerAuthenticated = false,
-  localActor = null, allowInsecureRemote = false, timeoutMs = 15_000, fleetHost = false } = {}) {
+  localActor = null, allowInsecureRemote = false, timeoutMs = 15_000, fleetHost = false, localMediaStore = null } = {}) {
   if (!pairing?.remote || !isMainDataRoute(req.method, url.pathname, url.searchParams)) return false;
   // Local browser broker hosted on a fleetHost (e.g. Distiller -> BuildBot3):
   // when main proxies /coding/api/browser/* with this host's own owner bearer
   // token, handle it locally instead of looping back to main or refusing worker-only-node.
   if (fleetHost && ownerBearerAuthenticated && url.pathname.startsWith("/coding/api/browser/")) return false;
+  const isMediaRoute = url.pathname.startsWith("/api/media/");
+  if (isMediaRoute && localMediaStore) {
+    const mediaId = url.pathname.slice("/api/media/".length);
+    if (typeof localMediaStore.getMeta === "function" && localMediaStore.getMeta(mediaId)) {
+      return false;
+    }
+  }
   if (req.headers["x-openagi-main-hop"]) {
     failure(res, 508, "main-routing-loop", "This worker's main connection loops back to another worker.");
     return true;
   }
   const exchange = req.method === "POST" && url.pathname === "/nodes/enroll/exchange";
   const g2Code = req.method === "POST" && url.pathname === G2_CODE_ROUTE;
+  const hasMediaAccessToken = isMediaRoute && (req.method === "GET" || req.method === "HEAD") && url.searchParams.has("mt");
   const incomingToken = req.headers.authorization;
   const incomingID = req.headers["x-openagi-node-id"];
   const forwardIncoming = !ownerBearerAuthenticated && typeof incomingToken === "string" && incomingToken.startsWith("Bearer ") && typeof incomingID === "string";
   const workerOnly = pairing.workerOnly === true;
-  if (workerOnly && !forwardIncoming && !exchange) {
+  if (workerOnly && !forwardIncoming && !exchange && !hasMediaAccessToken) {
     // Paired without owner authority: nothing this computer holds may act
     // as the owner on main, including a not-yet-erased pairing secret.
     // Main reaches this computer's own FleetSupervisor over the control
@@ -111,7 +119,12 @@ export function routeMainData(req, res, url, { pairing, identity, ownerAuthentic
     failure(res, 502, "main-unavailable", "The paired main's address needs attention. Local data has not been substituted.");
     return true;
   }
-  const headers = { "content-type": "application/json", "x-openagi-main-hop": "1" };
+  const headers = { "x-openagi-main-hop": "1" };
+  if (typeof req.headers["content-type"] === "string") {
+    headers["content-type"] = req.headers["content-type"];
+  } else if (req.method !== "GET" && req.method !== "HEAD") {
+    headers["content-type"] = "application/json";
+  }
   if (forwardIncoming) {
     headers.authorization = incomingToken;
     headers["x-openagi-node-id"] = incomingID;
@@ -154,13 +167,13 @@ export function routeMainData(req, res, url, { pairing, identity, ownerAuthentic
     } else if (typeof req.headers["x-openagi-client"] === "string") {
       headers["x-openagi-client"] = req.headers["x-openagi-client"];
     }
-  } else if (!exchange) {
+  } else if (!exchange && !hasMediaAccessToken) {
     failure(res, 401, "unauthorized", "A paired client credential is required.");
     return true;
   }
   const passthroughHeaders = forwardIncoming
-    ? ["accept", "accept-encoding", "if-none-match", "last-event-id", "x-openagi-timezone", "x-openagi-agent-id", "x-openagi-session", "x-openagi-client"]
-    : ["accept", "accept-encoding", "if-none-match", "last-event-id", "x-openagi-timezone"];
+    ? ["accept", "accept-encoding", "if-none-match", "range", "if-range", "last-event-id", "x-openagi-timezone", "x-openagi-agent-id", "x-openagi-session", "x-openagi-client"]
+    : ["accept", "accept-encoding", "if-none-match", "range", "if-range", "last-event-id", "x-openagi-timezone"];
   for (const key of passthroughHeaders) {
     if (typeof req.headers[key] === "string") headers[key] = req.headers[key];
   }
@@ -182,7 +195,7 @@ export function routeMainData(req, res, url, { pairing, identity, ownerAuthentic
       g2CodeNotAuthorized(res, origin);
       return;
     }
-    if (!exchange && [401, 403].includes(response.statusCode)) {
+    if (!exchange && !(hasMediaAccessToken && !forwardIncoming && !ownerAuthenticated) && [401, 403].includes(response.statusCode)) {
       response.resume();
       failure(res, 502, "main-pairing-required", workerOnly
         ? "Main refused this request. This computer is paired worker-only; connect to the main directly."
@@ -197,7 +210,18 @@ export function routeMainData(req, res, url, { pairing, identity, ownerAuthentic
     const responseHeaders = { "x-openagi-data-source": "main" };
     const copyKeys = response.statusCode === 304
       ? ["content-type", "cache-control", "etag", "vary"]
-      : ["content-type", "cache-control", "etag", "vary", "content-encoding", "content-length"];
+      : [
+          "content-type",
+          "content-range",
+          "accept-ranges",
+          "cache-control",
+          "etag",
+          "vary",
+          "content-encoding",
+          "content-length",
+          "content-security-policy",
+          "x-content-type-options"
+        ];
     for (const key of copyKeys) {
       if (response.headers[key]) responseHeaders[key] = response.headers[key];
     }

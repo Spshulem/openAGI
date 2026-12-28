@@ -5,67 +5,81 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 const REPO = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
-const readWorkflow = (name) => fs.readFileSync(path.join(REPO, ".github/workflows", name), "utf8");
+const WORKFLOWS_DIR = path.join(REPO, ".github/workflows");
+const readWorkflow = (name) => fs.readFileSync(path.join(WORKFLOWS_DIR, name), "utf8");
+const listWorkflows = () => fs.readdirSync(WORKFLOWS_DIR).filter((f) => f.endsWith(".yml") || f.endsWith(".yaml")).sort();
 
-test("mobile workflows are opt-in and Android jobs honor their label gate", () => {
-  const ios = readWorkflow("mobile-ios.yml");
-  assert.match(ios, /types:\s*\[labeled,\s*synchronize,\s*reopened\]/, "mobile-ios.yml should only listen for label/sync/reopen events");
-  assert.match(ios, /'run-ios-ci'/, "mobile-ios.yml must gate jobs on the run-ios-ci label");
-  assert.doesNotMatch(ios, /^\s*-\s*["']src\/\*\*["']$/m, "mobile-ios.yml must not auto-trigger on src/**");
-  assert.match(ios, /cancel-in-progress:\s*\$\{\{\s*github\.event_name == 'pull_request'\s*\}\}/, "mobile-ios.yml must cancel superseded PR runs");
+test("every workflow is explicit manual-only (workflow_dispatch) with zero automatic triggers", () => {
+  const files = listWorkflows();
+  assert.ok(files.length >= 16, `expected at least 16 workflows, found ${files.length}`);
 
-  const android = readWorkflow("mobile-android.yml");
-  assert.match(android, /'mobile\/android\/\*\*'/, "mobile-android.yml must scope triggers to mobile/android/**");
-  assert.doesNotMatch(android, /^\s*-\s*["']src\/\*\*["']$/m, "mobile-android.yml must not auto-trigger on src/**");
-  assert.match(android, /run-android-ci/, "Android jobs must require the run-android-ci label on PRs");
-  assert.match(android, /github\.event\.pull_request\.draft/, "Android jobs must stay off draft PRs");
-  assert.match(android, /cancel-in-progress:\s*\$\{\{\s*github\.event_name == 'pull_request'\s*\}\}/, "mobile-android.yml must cancel superseded PR runs");
-});
-
-test("release-mac and docker workflows do not run on PRs or routine pushes to main", () => {
-  const releaseMac = readWorkflow("release-mac.yml");
-  assert.doesNotMatch(releaseMac, /^  pull_request:/m, "release-mac.yml must not duplicate mac-tests.yml on PRs");
-  assert.match(releaseMac, /^  push:\n    tags:\n      - "v\*"/m, "release-mac.yml must still trigger on v* tags");
-
-  const docker = readWorkflow("docker.yml");
-  assert.doesNotMatch(docker, /^\s*branches:\s*\n\s*-\s*main/m, "docker.yml must not build multi-arch images on every main merge");
-  assert.match(docker, /tags:\s*\n\s*-\s*"v\*"/, "docker.yml must still publish on v* tags");
-});
-
-test("heavy workflows stay scoped or opt-in and cancel superseded PR runs", () => {
-  const macTests = readWorkflow("mac-tests.yml");
-  assert.doesNotMatch(macTests, /src\/hosted-interface\.js/, "mac-tests.yml must not spin up macos-26 for backend hosted-interface edits");
-  assert.match(macTests, /"mac\/\*\*"/, "mac-tests.yml must still test mac/** changes");
-  assert.match(macTests, /run-mac-ci/, "mac-tests.yml must require the run-mac-ci label on PRs");
-  assert.match(macTests, /github\.event\.pull_request\.draft/, "mac-tests.yml must stay off draft PRs");
-  assert.match(macTests, /cancel-in-progress:\s*\$\{\{\s*github\.event_name == 'pull_request'\s*\}\}/);
-
-  const runtime = readWorkflow("runtime-downloads.yml");
-  assert.doesNotMatch(runtime, /^\s*-\s*'src\/\*\*'$/m, "runtime-downloads.yml must not package Windows/Linux binaries on every src/** PR");
-  assert.match(runtime, /workflow_call:/, "runtime-downloads.yml must remain callable by release-mac.yml");
-  assert.match(runtime, /run-runtime-ci/, "runtime-downloads.yml must require the run-runtime-ci label on PRs");
-  assert.match(runtime, /github\.event\.pull_request\.draft/, "runtime-downloads.yml must stay off draft PRs");
-  assert.match(runtime, /cancel-in-progress:\s*\$\{\{\s*github\.event_name == 'pull_request'\s*\}\}/);
-
-  const g2 = readWorkflow("g2-experience.yml");
-  assert.match(g2, /if:\s*github\.event_name != 'pull_request'/, "G2's full matrix must stay off routine PRs");
-  assert.match(g2, /schedule:/, "G2's full matrix must have a scheduled path");
-
-  const smoke = readWorkflow("pr-smoke.yml");
-  assert.match(smoke, /name: PR smoke/);
-  assert.match(smoke, /cancel-in-progress:\s*\$\{\{\s*github\.event_name == 'pull_request'\s*\}\}/);
-});
-
-test("every PR-triggered workflow cancels superseded runs on new pushes", () => {
-  const dir = path.join(REPO, ".github/workflows");
-  for (const file of fs.readdirSync(dir).filter((f) => f.endsWith(".yml")).sort()) {
+  for (const file of files) {
     const wf = readWorkflow(file);
-    if (/^  pull_request:/m.test(wf)) {
-      assert.match(
-        wf,
-        /^concurrency:\n  group: .+\n  cancel-in-progress: \$\{\{ github\.event_name == 'pull_request' \}\}/m,
-        `${file} triggers on pull_request and must configure PR cancel-in-progress concurrency`
-      );
-    }
+    assert.match(wf, /^  workflow_dispatch:/m, `${file} must expose workflow_dispatch`);
+    assert.doesNotMatch(wf, /^  pull_request:/m, `${file} must not trigger automatically on pull_request`);
+    assert.doesNotMatch(wf, /^  pull_request_target:/m, `${file} must not trigger automatically on pull_request_target`);
+    assert.doesNotMatch(wf, /^  issue_comment:/m, `${file} must not trigger automatically on issue_comment`);
+    assert.doesNotMatch(wf, /^  push:/m, `${file} must not trigger automatically on push`);
+    assert.doesNotMatch(wf, /^  schedule:/m, `${file} must not trigger automatically on schedule`);
+    assert.doesNotMatch(wf, /^  workflow_run:/m, `${file} must not trigger automatically on workflow_run`);
+  }
+});
+
+test("runtime-downloads.yml remains callable by release-mac.yml and gates publishing on publish_release", () => {
+  const runtime = readWorkflow("runtime-downloads.yml");
+  assert.match(runtime, /^  workflow_call:/m, "runtime-downloads.yml must remain callable by release-mac.yml");
+  assert.match(runtime, /publish_release:/, "runtime-downloads.yml must accept publish_release");
+  assert.match(runtime, /if: inputs\.publish_release && github\.ref_type == 'tag'/);
+});
+
+test("release-mac.yml exposes explicit verify_only, publish_release, and use_self_hosted inputs", () => {
+  const releaseMac = readWorkflow("release-mac.yml");
+  assert.match(releaseMac, /^\s+verify_only:/m);
+  assert.match(releaseMac, /^\s+publish_release:/m);
+  assert.match(releaseMac, /^\s+use_self_hosted:/m);
+  assert.match(releaseMac, /openagi-mac-mini/);
+  assert.match(releaseMac, /with:\n\s+publish_release: true/);
+});
+
+test("all macOS and iOS workflows support opting into the self-hosted Mac mini runner", () => {
+  for (const file of [
+    "mac-tests.yml",
+    "release-mac.yml",
+    "mobile-ios.yml",
+    "ios-store-archive.yml",
+    "ios-store-screenshots.yml"
+  ]) {
+    const wf = readWorkflow(file);
+    assert.match(wf, /^\s+use_self_hosted:/m, `${file} must expose use_self_hosted input`);
+    assert.match(wf, /openagi-mac-mini/, `${file} must target openagi-mac-mini label when use_self_hosted is true`);
+  }
+});
+
+test("windows-native.yml still requires explicit publish input on tag refs", () => {
+  const win = readWorkflow("windows-native.yml");
+  assert.match(win, /github\.ref_type == 'tag' && inputs\.publish/);
+  assert.doesNotMatch(win, /github\.event_name == 'push'/);
+});
+
+test("Mac mini helper scripts exist and are executable", () => {
+  for (const rel of ["scripts/mac-mini-ci.sh", "scripts/setup-mac-mini-runner.sh"]) {
+    const full = path.join(REPO, rel);
+    assert.ok(fs.existsSync(full), `${rel} must exist`);
+    const mode = fs.statSync(full).mode;
+    assert.ok((mode & 0o111) !== 0, `${rel} must be executable`);
+  }
+});
+
+test("Mac mini CI scripts and docs contain no personal identifiers or private/Tailscale IPs", () => {
+  const privateIpRe = /\b(?:192\.168\.\d{1,3}\.\d{1,3}|10\.\d{1,3}\.\d{1,3}\.\d{1,3}|172\.(?:1[6-9]|2\d|3[01])\.\d{1,3}\.\d{1,3}|100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.\d{1,3}\.\d{1,3})\b/;
+  for (const rel of [
+    "scripts/mac-mini-ci.sh",
+    "scripts/setup-mac-mini-runner.sh",
+    "docs/setup/github-actions-cost-control.md"
+  ]) {
+    const content = fs.readFileSync(path.join(REPO, rel), "utf8");
+    assert.doesNotMatch(content, /\bspencer@/i, `${rel} must not contain personal email placeholder`);
+    assert.doesNotMatch(content, /\bshooby\b/i, `${rel} must not contain local username`);
+    assert.doesNotMatch(content, privateIpRe, `${rel} must not contain private or Tailscale IP literals`);
   }
 });

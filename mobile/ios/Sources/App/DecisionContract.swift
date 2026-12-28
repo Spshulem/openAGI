@@ -7,6 +7,7 @@ struct DecisionChoice: Equatable, Identifiable {
     let action: SupervisorCardAction
     let label: String
     let consequence: String?
+    var summary: String? = nil
     var after: String? = nil
     var tradeoff: String? = nil
     var undo: String? = nil
@@ -48,6 +49,165 @@ struct DecisionChoice: Equatable, Identifiable {
         [recommended ? "Recommended" : nil, adminBypass ? DecisionContract.bypassCaption : nil]
             .compactMap { $0 }
             .joined(separator: ", ")
+    }
+}
+
+extension SupervisorDecisionView {
+    /// Projects a canonical `CompiledDecision` (Schema v3) into `SupervisorDecisionView`
+    /// without fallback boilerplate or mid-sentence truncation.
+    init(compiledDecision compiled: CompiledDecision, fallbackKind: String? = nil) {
+        let cleanedAsk = DecisionContract.clean(compiled.ask) ?? DecisionContract.clean(compiled.title)
+        let cleanedSituation = DecisionContract.clean(compiled.situation)
+        let cleanedBlocker = DecisionContract.clean(compiled.blocker)
+        let cleanedGoal = DecisionContract.clean(compiled.goal)
+        let cleanedProject = DecisionContract.clean(compiled.project)
+
+        let goal = Goal(
+            title: cleanedProject,
+            text: cleanedGoal,
+            unknown: cleanedProject == nil && cleanedGoal == nil
+        )
+
+        var prs: [PullRequest] = []
+        if let pr = compiled.pr {
+            var facts: [String] = []
+            if let ci = DecisionContract.clean(pr.ciState) {
+                facts.append("CI: \(ci)")
+            }
+            if let review = DecisionContract.clean(pr.reviewDecision) {
+                facts.append("Review: \(review)")
+            }
+            if let mergeState = DecisionContract.clean(pr.mergeStateStatus) {
+                facts.append("Merge: \(mergeState)")
+            }
+            if let unresolved = pr.unresolvedThreads, unresolved > 0 {
+                facts.append("\(unresolved) unresolved threads")
+            }
+            if let story = DecisionContract.clean(pr.userStory) {
+                facts.append(story)
+            }
+            if let diff = DecisionContract.clean(pr.diffSummary) {
+                facts.append(diff)
+            }
+            prs.append(PullRequest(
+                ref: pr.ref.isEmpty ? "#\(pr.number)" : pr.ref,
+                title: DecisionContract.clean(pr.title),
+                facts: facts
+            ))
+        }
+
+        let isUnreachable = compiled.status.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "unreachable"
+        let status = Status(
+            done: cleanedSituation.map { [$0] } ?? [],
+            blocked: cleanedBlocker.map { [$0] } ?? [],
+            unverified: isUnreachable ? compiled.critic.issues : [],
+            prs: prs,
+            unknown: cleanedSituation == nil && cleanedBlocker == nil && prs.isEmpty
+        )
+
+        let mappedOptions: [Option] = compiled.options.map { opt in
+            Option(
+                value: opt.value,
+                label: opt.label,
+                consequence: DecisionContract.clean(opt.consequence),
+                after: DecisionContract.clean(opt.after),
+                tradeoff: DecisionContract.clean(opt.tradeoffs),
+                undo: opt.undo,
+                undoHow: DecisionContract.clean(opt.undoHow),
+                notChecked: nil,
+                recommendedBecause: DecisionContract.clean(opt.recommendedBecause),
+                effects: opt.adminBypass ? ["admin_bypass"] : [],
+                adminBypass: opt.adminBypass,
+                recommended: opt.recommended,
+                requiresInput: opt.requiresInput,
+                inputPrompt: DecisionContract.clean(opt.inputPrompt),
+                inputPlaceholder: nil
+            )
+        }
+
+        let decision = Decision(
+            question: cleanedAsk,
+            options: mappedOptions,
+            unknown: cleanedAsk == nil && mappedOptions.isEmpty
+        )
+
+        let rec = Recommendation(
+            option: DecisionContract.clean(compiled.recommendation.optionValue),
+            label: DecisionContract.clean(compiled.recommendation.label),
+            why: DecisionContract.clean(compiled.recommendation.rationale),
+            unknown: DecisionContract.clean(compiled.recommendation.optionValue) == nil
+                && DecisionContract.clean(compiled.recommendation.label) == nil
+                && DecisionContract.clean(compiled.recommendation.rationale) == nil
+        )
+
+        var seenEvidenceURLs = Set<String>()
+        var evidenceItems: [Evidence] = []
+        if let pr = compiled.pr, let prURL = DecisionContract.clean(pr.url),
+           seenEvidenceURLs.insert(prURL).inserted {
+            let label = pr.ref.isEmpty ? "PR #\(pr.number)" : pr.ref
+            evidenceItems.append(Evidence(label: label, url: prURL))
+        }
+        for link in compiled.links {
+            guard let url = DecisionContract.clean(link.url),
+                  seenEvidenceURLs.insert(url).inserted else { continue }
+            evidenceItems.append(Evidence(label: DecisionContract.clean(link.label) ?? url, url: url))
+        }
+
+        let mediaItems: [Media] = compiled.media.map { item in
+            Media(
+                id: item.id,
+                kind: item.kind,
+                mediaType: item.mediaType,
+                mimeType: item.mimeType,
+                label: DecisionContract.clean(item.label),
+                url: item.url,
+                tailscaleUrl: item.tailscaleUrl,
+                previewUrl: item.previewUrl,
+                pairGroupId: item.pairGroupId
+            )
+        }
+
+        let blockerModel: Blocker? = cleanedBlocker.map { text in
+            Blocker(
+                need: text,
+                usedFor: nil,
+                whyYou: nil,
+                tried: [],
+                site: nil,
+                account: nil,
+                window: nil,
+                completableFrom: ["iphone", "mac"],
+                resume: nil,
+                unblocksCount: nil
+            )
+        }
+
+        self.init(
+            version: compiled.version,
+            kind: fallbackKind,
+            ask: cleanedAsk,
+            today: cleanedSituation,
+            heldUp: cleanedBlocker,
+            blocker: blockerModel,
+            goal: goal,
+            status: status,
+            decision: decision,
+            recommendation: rec,
+            unknowns: [],
+            evidence: evidenceItems,
+            media: mediaItems
+        )
+    }
+}
+
+extension SupervisorCard {
+    /// Canonical `SupervisorDecisionView` derived strictly from `compiledDecision`
+    /// when present, falling back to legacy `decisionView` only when `compiledDecision == nil`.
+    var effectiveDecisionView: SupervisorDecisionView? {
+        if let compiled = compiledDecision {
+            return SupervisorDecisionView(compiledDecision: compiled, fallbackKind: kind)
+        }
+        return decisionView
     }
 }
 
@@ -106,10 +266,14 @@ enum DecisionContract {
     static let specializedKinds: Set<String> = ["ready", "merge_ready", "pr_ready", "ci_failed", "preference", "suggestion", "completed"]
 
     /// Whether the contract's option buttons replace the card's buttons:
-    /// only for plain answer decisions. Specialized cards (PR ready, CI
-    /// failing, suggestions with "Answer question" / "Review plan",
-    /// completions) keep the hub's executable actions untouched.
+    /// when `compiledDecision` is present with options, it always owns them;
+    /// otherwise only plain answer decisions on legacy `decisionView` do.
     static func ownsActions(_ card: SupervisorCard) -> Bool {
+        if let compiled = card.compiledDecision {
+            if card.hasQuestionWalkthrough { return false }
+            if [card.primaryAction, card.secondaryAction].compactMap({ $0 }).contains(where: { walkthroughOps.contains($0.op.lowercased()) }) { return false }
+            return !compiled.options.isEmpty
+        }
         guard card.decisionView != nil else { return false }
         // Several questions in one ask are answered one by one in the
         // walkthrough (QuestionItemsView), never through option buttons.
@@ -151,11 +315,13 @@ enum DecisionContract {
         return choices.filter(\.recommended) + choices.filter { !$0.recommended }
     }
 
-    /// The decision's options in the order they are offered: the hub's
-    /// recommended option first, every option once. Empty without a
-    /// decisionView, or for a specialized card (the caller keeps its
-    /// previous buttons).
+    /// The decision's options in the order they are offered: strictly projected
+    /// from `compiledDecision` when present, else from legacy `decisionView`.
     static func choices(for card: SupervisorCard) -> [DecisionChoice] {
+        if let compiled = card.compiledDecision {
+            guard ownsActions(card) else { return [] }
+            return compiledChoices(from: compiled, card: card)
+        }
         guard let view = card.decisionView, ownsActions(card) else { return [] }
         let options = view.decision.options
         let recommendedKey = view.recommendation.unknown ? "" : identity(view.recommendation.option ?? view.recommendation.label)
@@ -242,6 +408,70 @@ enum DecisionContract {
         return out.filter(\.recommended) + out.filter { !$0.recommended }
     }
 
+    private static func compiledChoices(from compiled: CompiledDecision, card: SupervisorCard) -> [DecisionChoice] {
+        let hubActions = ([card.primaryAction, card.secondaryAction].compactMap { $0 } + card.extraActions).filter { action in
+            let op = action.op.lowercased()
+            return !action.label.isEmpty && !["defer", "dismiss", "open_chat"].contains(op) && !walkthroughOps.contains(op)
+        }
+        let recKey = identity(compiled.recommendation.optionValue ?? compiled.recommendation.label)
+        var seen = Set<String>()
+        var out: [DecisionChoice] = []
+
+        for opt in compiled.options {
+            let label = cleanLabel(opt.label.isEmpty ? opt.value : opt.label)
+            let rawValue = opt.value.isEmpty ? opt.label : opt.value
+            let key = identity(rawValue.isEmpty ? label : rawValue)
+            guard !key.isEmpty, seen.insert(key).inserted else { continue }
+
+            let matchedAction = hubActions.first { action in
+                let actionKeys = [identity(action.value), identity(action.label)]
+                return actionKeys.contains(key) || actionKeys.contains(identity(opt.label))
+            }
+            let op = matchedAction?.op ?? "answer"
+            let isRecommended = opt.recommended
+                || (matchedAction?.recommended == true)
+                || (!recKey.isEmpty && (recKey == key || recKey == identity(opt.label)))
+            let isBypass = opt.adminBypass || (matchedAction?.adminBypass == true)
+            let reqInput = opt.requiresInput || (matchedAction?.requiresInput == true)
+            let prompt = clean(opt.inputPrompt) ?? clean(matchedAction?.inputPrompt)
+            let placeholder = clean(matchedAction?.inputPlaceholder)
+            let effects: [String] = {
+                if op.lowercased() == "merge_and_deploy" { return ["merge", "deploy"] }
+                if op.lowercased() == "merge" { return ["merge"] }
+                return []
+            }()
+
+            let choice = DecisionChoice(
+                action: SupervisorCardAction(
+                    op: op,
+                    label: label,
+                    value: matchedAction?.value ?? rawValue,
+                    destructive: (matchedAction?.destructive == true) || isBypass,
+                    recommended: isRecommended,
+                    adminBypass: isBypass,
+                    requiresInput: reqInput,
+                    inputPrompt: prompt,
+                    inputPlaceholder: placeholder
+                ),
+                label: label,
+                consequence: clean(opt.consequence),
+                summary: clean(opt.summary),
+                after: clean(opt.after),
+                tradeoff: clean(opt.tradeoffs),
+                undo: opt.undo,
+                undoHow: clean(opt.undoHow),
+                notChecked: nil,
+                recommendedBecause: clean(opt.recommendedBecause) ?? (isRecommended ? clean(compiled.recommendation.rationale) : nil),
+                effects: effects,
+                recommended: isRecommended,
+                adminBypass: isBypass
+            )
+            out.append(choice)
+        }
+        out.removeAll { card.replacesMerge($0.action) }
+        return out.filter(\.recommended) + out.filter { !$0.recommended }
+    }
+
     /// Choices for display inside `DecisionContractView` (Goal / Status /
     /// Decision / Recommendation). Uses `choices(for:)` when the contract owns
     /// the card's buttons, and falls back to the card's own real options on
@@ -251,7 +481,7 @@ enum DecisionContract {
     static func displayChoices(for card: SupervisorCard) -> [DecisionChoice] {
         let owned = choices(for: card)
         if !owned.isEmpty { return owned }
-        guard let view = card.decisionView else { return [] }
+        guard let view = card.effectiveDecisionView else { return [] }
         let ignored: Set<String> = ["dismiss", "later", "open thread", "got it", "view chat"]
         var out: [DecisionChoice] = []
         var seen = Set<String>()
@@ -270,6 +500,13 @@ enum DecisionContract {
                                              inputPlaceholder: option.inputPlaceholder),
                 label: option.label,
                 consequence: clean(option.consequence),
+                after: clean(option.after),
+                tradeoff: clean(option.tradeoff),
+                undo: option.undo,
+                undoHow: clean(option.undoHow),
+                notChecked: clean(option.notChecked),
+                recommendedBecause: clean(option.recommendedBecause),
+                effects: option.effects,
                 recommended: recommended,
                 adminBypass: option.adminBypass
             ))
@@ -301,11 +538,11 @@ enum DecisionContract {
             taken.insert(normalized(action.label))
             taken.insert(normalized(action.value))
         }
-        for option in card.decisionView?.decision.options ?? [] {
+        for option in card.effectiveDecisionView?.decision.options ?? [] {
             taken.insert(normalized(option.label))
             taken.insert(normalized(option.value))
         }
-        let recommendationUnknown = card.decisionView?.recommendation.unknown == true
+        let recommendationUnknown = card.effectiveDecisionView?.recommendation.unknown == true
         var seen = Set<String>()
         return card.suggestedReplies.filter { reply in
             let key = normalized(reply)

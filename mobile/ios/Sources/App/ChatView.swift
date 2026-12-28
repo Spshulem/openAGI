@@ -2025,9 +2025,17 @@ struct MessageBubbleRow: View {
                 }
                 if let mediaItems = message.media, !mediaItems.isEmpty {
                     let inlineURLs = MarkdownParser.extractImageURLs(from: displayText)
-                    let extraVisuals = mediaItems.filter { !inlineURLs.contains($0.normalizedURLKey) }
-                    if !extraVisuals.isEmpty {
-                        InlineVisualGalleryView(items: extraVisuals)
+                    let extraVisuals = mediaItems.filter {
+                        !inlineURLs.contains($0.normalizedURLKey) && !inlineURLs.contains($0.preferredRawURL)
+                    }
+                    let imageVisuals = extraVisuals.filter { $0.resolvedMediaType == "image" }
+                    let richVisuals = extraVisuals.filter { $0.resolvedMediaType != "image" }
+                    if !imageVisuals.isEmpty {
+                        InlineVisualGalleryView(items: imageVisuals)
+                            .padding(.top, 2)
+                    }
+                    if !richVisuals.isEmpty {
+                        DecisionMediaGallery(media: richVisuals.map { $0.asDecisionMedia() }, compact: false)
                             .padding(.top, 2)
                     }
                 }

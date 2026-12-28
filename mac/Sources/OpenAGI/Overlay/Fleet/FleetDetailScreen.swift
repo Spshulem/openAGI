@@ -67,8 +67,15 @@ struct FleetDetailScreen: View {
     ScrollView {
       VStack(alignment: .leading, spacing: 4) {
         if let decision {
-          NeedsYouDecisionSections(presentation: decision, style: .compact)
-          NeedsYouDecisionEvidence(evidence: decision.evidence, compact: true)
+          NeedsYouDecisionSections(
+            presentation: decision,
+            style: .compact,
+            fallbackRepo: fleet.cardBriefs[question.id]?.prRef.flatMap { GitHubPRLink.repo(fromRef: $0) },
+            fallbackPRURL: fleet.cardBriefs[question.id]?.prUrl
+          )
+          if !decision.isCompiled {
+            NeedsYouDecisionEvidence(evidence: decision.evidence, compact: true)
+          }
         } else if !question.body.isEmpty {
           Text(question.body).font(.system(size: 11)).foregroundStyle(.secondary)
             .fixedSize(horizontal: false, vertical: true)
@@ -78,8 +85,8 @@ struct FleetDetailScreen: View {
           NeedsYouQuestionList(question: question, card: itemsCard, style: .compact)
         }
         // The ask's own words: always for a risky ask, else when the chat
-        // below can't show them.
-        if let card = fleet.cardBriefs[question.id], let message = card.originalMessage, !message.isEmpty {
+        // below can't show them (suppressed when CompiledDecision already provides clean context).
+        if decision?.isCompiled != true, let card = fleet.cardBriefs[question.id], let message = card.originalMessage, !message.isEmpty {
           AgentDecisionSource(message, excerpt: card.originalMessageTruncated).id(question.id)
         } else if decision == nil, let context = question.displayAskContext, question.risky || (conversation?.messages.isEmpty ?? true) {
           Text("The agent said:").font(.system(size: 10, weight: .semibold)).foregroundStyle(.secondary)

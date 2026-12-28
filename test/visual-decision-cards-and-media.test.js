@@ -115,8 +115,10 @@ test("fleet_screen decision_cards mode is progressive-core advertised and projec
   assert.equal(inv.ok, true);
   assert.equal(inv.result.mode, "decision_cards");
   assert.equal(inv.result.count, 1);
-  assert.match(inv.result.presentationRule, /2-3 crisp sentences/i);
-  assert.match(inv.result.presentationRule, /350 characters/i);
+  assert.match(inv.result.presentationRule, /Unified Brief Contract/i);
+  assert.match(inv.result.presentationRule, /2-3 line executive pulse/i);
+  assert.match(inv.result.presentationRule, /CompiledDecision/i);
+  assert.doesNotMatch(inv.result.presentationRule, /350 characters/i);
 
   const extracted = extractTurnDecisionCards([{ name: "fleet_screen", result: inv }]);
   assert.equal(extracted.length, 1);

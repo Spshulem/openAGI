@@ -3,7 +3,7 @@ import path from "node:path";
 import { createHash, randomUUID } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
 import { writeJsonAtomic } from "../file-utils.js";
-import { clampText, redactSecrets, shortHash } from "./contracts.js";
+import { clampText, parsePaseoThreadKey, redactSecrets, shortHash } from "./contracts.js";
 import { isGoalCompatibleWithThread } from "./active-work.js";
 import { withPaseo, hostApi, providerLimitNotice } from "./sources/paseo.js";
 import { attachmentManifest, filesFingerprint } from "./handoff-blobs.js";
@@ -12,6 +12,16 @@ import { priorityModelFor, priorityOrder } from "./provider-priority.js";
 import { extractMentionedModelId, isProviderFailoverErrorReason, isRateLimitOrCooldownError } from "./proxy-health.js";
 
 const active = new Set();
+
+function resolvePaseoTarget(thread) {
+  const parsed = parsePaseoThreadKey(thread?.key);
+  const meta = thread?.meta && typeof thread.meta === "object" ? thread.meta : {};
+  return {
+    meta,
+    serverId: meta.serverId ?? parsed?.serverId ?? null,
+    agentId: thread?.id ?? parsed?.agentId ?? null
+  };
+}
 
 function nonEmpty(value) {
   return typeof value === "string" && value.length > 0 ? value : null;
@@ -1349,7 +1359,14 @@ function limitHeld(thread, nowMs = Date.now()) {
   return Number.isFinite(resetMs) && resetMs > nowMs ? new Date(resetMs).toISOString() : null;
 }
 
-function ineligibleAgent(agent, thread, { ownerInitiated = false, silentStuckRecovery = false, errorRecovery = false } = {}) {
+function isToolPermissionPrompt(perm) {
+  if (!perm || typeof perm !== "object") return false;
+  if (perm.kind === "question") return false;
+  if (/^(?:ask_question|AskUserQuestion|request_user_input(?:_async)?)$/i.test(String(perm.name ?? "").trim())) return false;
+  return true;
+}
+
+function ineligibleAgent(agent, thread, { ownerInitiated = false, silentStuckRecovery = false, errorRecovery = false, isAskBack = false } = {}) {
   if (!agent || agent.archivedAt) return "Paseo chat is active, closed, or unavailable";
   if (!ownerInitiated && agent.status === "closed") return "Paseo chat is active, closed, or unavailable";
   // A chat stopped on its own error is not a route that failed: say so,
@@ -1358,7 +1375,13 @@ function ineligibleAgent(agent, thread, { ownerInitiated = false, silentStuckRec
     const kind = thread?.error?.kind;
     return `Paseo chat stopped on ${kind && kind !== "other" ? `a ${kind} error` : "an error"}; only Supervisor error recovery resends`;
   }
-  if (!ownerInitiated && !silentStuckRecovery && !errorRecovery && (agent.status !== "idle" || agent.activeTurn)) return "Paseo chat is active, closed, or unavailable";
+  const pausedForNonPermQuestion = Boolean(
+    isAskBack
+    && agent.requiresAttention === true
+    && ["async_question", "input"].includes(String(agent.attentionReason ?? "").toLowerCase())
+    && !agent.activeTurn
+  );
+  if (!ownerInitiated && !silentStuckRecovery && !errorRecovery && !pausedForNonPermQuestion && (agent.status !== "idle" || agent.activeTurn)) return "Paseo chat is active, closed, or unavailable";
   // Error recovery accepts idle/error sessions, plus verified stuck-running
   // sessions where a transient provider/system error terminated the turn
   // (`!agent.activeTurn` and `thread.error.kind` set by the Paseo source).
@@ -1372,9 +1395,16 @@ function ineligibleAgent(agent, thread, { ownerInitiated = false, silentStuckRec
   }
   if (silentStuckRecovery && !["idle", "running", "initializing"].includes(agent.status)) return "Paseo chat is active, closed, or unavailable";
   if (ownerInitiated && !["idle", "running", "initializing", "error", "closed"].includes(agent.status)) return "Paseo chat is active, closed, or unavailable";
-  if (agent.pendingPermissions?.length) return "Paseo chat requires owner permission";
-  if ((thread.meta.paseoCwd != null && agent.cwd !== thread.meta.paseoCwd) || (thread.meta.workspaceId !== undefined && agent.workspaceId !== thread.meta.workspaceId)) return "Paseo chat changed; scan again before sending";
-  if (!ownerInitiated && agent.updatedAt !== thread.meta.updatedAt) return "Paseo chat changed; scan again before sending";
+  if (isAskBack) {
+    if (agent.pendingPermissions?.some(isToolPermissionPrompt)) {
+      return "HELD_BEHIND_PERMISSION: Paseo chat requires owner permission";
+    }
+  } else if (agent.pendingPermissions?.length) {
+    return "Paseo chat requires owner permission";
+  }
+  const threadMeta = thread?.meta && typeof thread.meta === "object" ? thread.meta : {};
+  if ((threadMeta.paseoCwd != null && agent.cwd !== threadMeta.paseoCwd) || (threadMeta.workspaceId !== undefined && agent.workspaceId !== threadMeta.workspaceId)) return "Paseo chat changed; scan again before sending";
+  if (!ownerInitiated && !isAskBack && agent.updatedAt !== threadMeta.updatedAt) return "Paseo chat changed; scan again before sending";
   return null;
 }
 
@@ -1410,9 +1440,11 @@ export async function checkPaseoReceipt({ config, thread, store, messageHash, me
   const checkConfig = { ...config, paseo: { ...config.paseo, timeoutMs: bounded } };
   active.add(file);
   try {
+    const { serverId, agentId } = resolvePaseoTarget(thread);
+    if (!serverId || !agentId) return { confirmed: false, detail: "missing Paseo server or agent id" };
     return await withPaseo(checkConfig, async (client, signal) => {
-      const api = await hostApi(client, thread.meta.serverId);
-      const ref = api.agents.ref(thread.id);
+      const api = await hostApi(client, serverId);
+      const ref = api.agents.ref(agentId);
       const check = await readPaseoConfirmation(ref, receipt, signal, saveIfCurrent, performance.now() + bounded, { ownerInitiated: true });
       if (check.confirmed || check.systemError) {
         if (!saveIfCurrent({ ...receipt, pending: false, settledLate: true, ...(check.systemError ? { executionError: check.systemError } : {}) })) {
@@ -1510,6 +1542,7 @@ export async function deliverPaseo(args = {}) {
 
 async function deliverPaseoOnce({ config, thread, text, store, actionId, base, factory, ownerChoice = null, expectedPermissionId = null, images = null, recoverDisconnected = true, queue = false, holdOnPermission = false, noPermissionReply = false, supervisorOwnAnswer = false, files = null, blobs = null, receiptHolder = null, fastAck = false } = {}) {
   const blocked = detail => ({ status: "blocked", route: "paseo-send", actionId, detail });
+  const isAskBack = base?.playbook === "compiler-ask-back";
   const ownerInitiated = OWNER_PLAYBOOKS.has(base?.playbook);
   const silentStuckRecovery = !ownerInitiated
     && Boolean(thread?.meta?.silentStuck)
@@ -1553,9 +1586,11 @@ async function deliverPaseoOnce({ config, thread, text, store, actionId, base, f
   // is not charged for it.
   let substitutedStatusCheck = false;
   try {
+    const { meta: threadMeta, serverId, agentId } = resolvePaseoTarget(thread);
+    if (!serverId || !agentId) return blocked("Paseo delivery is missing serverId or agentId for this chat");
     return await withPaseo(config, async (client, signal) => {
-      const api = await hostApi(client, thread.meta.serverId);
-      const ref = api.agents.ref(thread.id);
+      const api = await hostApi(client, serverId);
+      const ref = api.agents.ref(agentId);
       let previous;
       try { previous = JSON.parse(fs.readFileSync(file, "utf8")); }
       catch (e) { if (e.code !== "ENOENT") return blocked("Paseo delivery journal cannot be read"); }
@@ -1654,7 +1689,7 @@ async function deliverPaseoOnce({ config, thread, text, store, actionId, base, f
           if (!ownerInitiated) return blocked("Previous Paseo turn confirmed; reassess the conversation before another send");
         }
       }
-      if (!statusCheckFor && !ownerInitiated && previous?.messageHash === base?.messageHash && (previous?.filesHash ?? null) === filesHash && previous?.activityAt === thread.meta.updatedAt) {
+      if (!statusCheckFor && !ownerInitiated && previous?.messageHash === base?.messageHash && (previous?.filesHash ?? null) === filesHash && previous?.activityAt === threadMeta.updatedAt) {
         return blocked("This nudge was already delivered for this chat revision");
       }
       await ref.refresh();
@@ -1662,14 +1697,16 @@ async function deliverPaseoOnce({ config, thread, text, store, actionId, base, f
       const agent = ref.current();
       const livePerms = Array.isArray(agent?.pendingPermissions) ? agent.pendingPermissions : [];
       const scannedPermId = expectedPermissionId
-        ?? thread?.meta?.pendingPermission?.id
-        ?? thread?.meta?.pendingCard?.requestId
+        ?? threadMeta?.pendingPermission?.id
+        ?? threadMeta?.pendingCard?.requestId
         ?? null;
       if (ownerInitiated && expectedPermissionId && !livePerms.some((p) => p && String(p.id) === String(expectedPermissionId))) {
         return blocked("Paseo permission changed; scan again before sending");
       }
-      if (noPermissionReply && livePerms.length > 0) {
-        return blocked("Paseo chat has a pending permission prompt; a held handoff is never sent into it");
+      if (noPermissionReply && (isAskBack ? livePerms.some(isToolPermissionPrompt) : livePerms.length > 0)) {
+        return blocked(isAskBack
+          ? "HELD_BEHIND_PERMISSION: Paseo chat has a pending permission prompt; ask-back held"
+          : "Paseo chat has a pending permission prompt; a held handoff is never sent into it");
       }
       if (ownerInitiated && agent && !agent.archivedAt && agent.status !== "closed" && livePerms.length > 0) {
         // "tool": hold only behind a tool/permission prompt; a free-text
@@ -1689,7 +1726,7 @@ async function deliverPaseoOnce({ config, thread, text, store, actionId, base, f
             detail: "Paseo session paused at a permission prompt; holding queued message until resolved."
           };
         }
-        if ((thread.meta.paseoCwd != null && agent.cwd !== thread.meta.paseoCwd) || (thread.meta.workspaceId !== undefined && agent.workspaceId !== thread.meta.workspaceId)) {
+        if ((threadMeta.paseoCwd != null && agent.cwd !== threadMeta.paseoCwd) || (threadMeta.workspaceId !== undefined && agent.workspaceId !== threadMeta.workspaceId)) {
           return blocked("Paseo chat changed; scan again before sending");
         }
         if (!scannedPermId) {
@@ -1705,7 +1742,7 @@ async function deliverPaseoOnce({ config, thread, text, store, actionId, base, f
           || /^(?:ask_question|AskUserQuestion|request_user_input(?:_async)?)$/i.test(String(targetPerm.name ?? "").trim());
         if (isQuestionPerm) {
           if (cleanReply.toLowerCase() === "dismiss") {
-            await respondPaseoPermission(api, ref, thread.id, String(targetPerm.id), {
+            await respondPaseoPermission(api, ref, agentId, String(targetPerm.id), {
               behavior: "deny",
               message: "Dismissed by owner"
             }, markPromptDispatched);
@@ -1717,7 +1754,7 @@ async function deliverPaseoOnce({ config, thread, text, store, actionId, base, f
           // the bare choice.
           const parsedAnswers = buildQuestionPermissionAnswers(targetPerm, text, supervisorOwnAnswer ? null : ownerChoice);
           if (parsedAnswers.error) return blocked(parsedAnswers.error);
-          await respondPaseoPermission(api, ref, thread.id, String(targetPerm.id), {
+          await respondPaseoPermission(api, ref, agentId, String(targetPerm.id), {
             behavior: "allow",
             updatedInput: { answers: parsedAnswers.answers }
           }, markPromptDispatched);
@@ -1737,14 +1774,14 @@ async function deliverPaseoOnce({ config, thread, text, store, actionId, base, f
             : /^(?:allow\b|approve\b|approved$|yes$|proceed$|go ahead$|ok$|okay$)/i.test(cleanReply);
           if (isAffirmative) {
             const allowAction = exactAction ?? actions.find((a) => a?.behavior === "allow");
-            await respondPaseoPermission(api, ref, thread.id, String(targetPerm.id), {
+            await respondPaseoPermission(api, ref, agentId, String(targetPerm.id), {
               behavior: "allow",
               ...(allowAction?.id ? { selectedActionId: String(allowAction.id) } : {})
             }, markPromptDispatched);
             return { status: "sent", route: "paseo-send", actionId, detail: "Approved Paseo permission prompt" };
           }
           const denyAction = exactAction ?? actions.find((a) => a?.behavior === "deny");
-          await respondPaseoPermission(api, ref, thread.id, String(targetPerm.id), {
+          await respondPaseoPermission(api, ref, agentId, String(targetPerm.id), {
             behavior: "deny",
             ...(denyAction?.id ? { selectedActionId: String(denyAction.id) } : {}),
             message: cleanReply
@@ -1754,7 +1791,7 @@ async function deliverPaseoOnce({ config, thread, text, store, actionId, base, f
       }
       // A status check goes only to a chat that is plainly idle: not running,
       // not errored, no pending permission, unchanged since the scan.
-      const eligibility = statusCheckFor ? { ownerInitiated: false } : { ownerInitiated, silentStuckRecovery, errorRecovery };
+      const eligibility = statusCheckFor ? { ownerInitiated: false } : { ownerInitiated, silentStuckRecovery, errorRecovery, isAskBack };
       const holdForCheck = reason => blocked(`Previous delivery has no confirmed turn; holding its one status check until the chat is idle (${reason}); no automatic resend`);
       const preflight = ineligibleAgent(agent, thread, eligibility);
       if (preflight) return statusCheckFor ? holdForCheck(preflight) : blocked(preflight);
@@ -1793,7 +1830,7 @@ async function deliverPaseoOnce({ config, thread, text, store, actionId, base, f
       // reach the host intact, nothing is sent.
       const handoffFiles = Array.isArray(files) && !statusCheckFor ? files : [];
       if (handoffFiles.length) {
-        const uploaded = await uploadHandoffFiles({ api, serverId: thread.meta.serverId, files: handoffFiles, blobs });
+        const uploaded = await uploadHandoffFiles({ api, serverId, files: handoffFiles, blobs });
         if (uploaded.error) return blocked(uploaded.error);
         // Uploads take time: the chat may have opened a prompt or started a
         // turn meanwhile. Look again before anything is sent; the uploads
@@ -1868,7 +1905,7 @@ async function deliverPaseoOnce({ config, thread, text, store, actionId, base, f
             baselineEntries: baseline.entries,
             text,
             images: normalizedImages,
-            serverId: thread.meta.serverId
+            serverId
           }).catch(() => null);
           if (recovered) {
             return {
@@ -1942,7 +1979,7 @@ async function deliverPaseoOnce({ config, thread, text, store, actionId, base, f
             baselineEntries: baseline.entries,
             text,
             images: normalizedImages,
-            serverId: thread.meta.serverId
+            serverId
           }).catch(() => null);
           if (recovered) {
             return {

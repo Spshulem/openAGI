@@ -24,6 +24,29 @@ public enum TailscaleURLPolicy {
         return isAllowedPreviewURL(url)
     }
 
+    /// Resolves a relative path (such as `/api/media/med_abc?mt=<exp>.<sig>`) against `baseURL`
+    /// when `raw` has no scheme, and validates the resulting URL with `isAllowedPreviewURL`.
+    /// Full URLs (with a scheme) are validated directly without rewriting their origin, and
+    /// protocol-relative URLs (`//host/...`) are rejected.
+    public static func resolveAndValidatePreviewURL(_ raw: String, relativeTo baseURL: URL?) -> URL? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, !trimmed.hasPrefix("//") else {
+            return nil
+        }
+        guard let parsed = URL(string: trimmed) else {
+            return nil
+        }
+        if parsed.scheme != nil {
+            return isAllowedPreviewURL(parsed) ? parsed : nil
+        }
+        guard let baseURL,
+              let resolved = URL(string: trimmed, relativeTo: baseURL)?.absoluteURL,
+              isAllowedPreviewURL(resolved) else {
+            return nil
+        }
+        return resolved
+    }
+
     public static func isTailscaleHost(_ rawHost: String) -> Bool {
         let host = rawHost.trimmingCharacters(in: .whitespacesAndNewlines)
             .trimmingCharacters(in: CharacterSet(charactersIn: "."))

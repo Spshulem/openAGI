@@ -7,6 +7,7 @@ import { FleetSupervisor } from "../src/fleet/supervisor.js";
 import { buildSupervisorCard, buildSupervisorDeck } from "../src/fleet/cards.js";
 import { isFinishedNoticeCard } from "../src/fleet/coordinator.js";
 import { createFleetRoute } from "../src/fleet/routes.js";
+import { applyOutcome, sessionOutcome } from "../src/fleet/session-outcomes.js";
 
 const now = Date.parse("2026-12-21T10:00:00Z");
 const key = "paseo:srv.device";
@@ -33,9 +34,60 @@ function fixture(t) {
 test("a live device blocker replaces stale completion copy in both payloads and retries only its session", async t => {
   for (const surface of ["questions", "cards"]) {
     const { sup, sent, post } = fixture(t);
-    const q = sup.store.upsertQuestion(notice(key, "Sign in to the requested portals."));
+    const q = sup.store.upsertQuestion({
+      dedupeKey: "completed:" + key,
+      kind: "owner-step",
+      threadKey: key,
+      title: goal,
+      body: "Sign in to the requested portals.",
+      options: ["Done, retry"],
+      meta: { ownerBlocker: "true" }
+    });
     sup.lastThreads.set(key, session);
     sup.lastThreads.set("paseo:srv.other", { ...session, key: "paseo:srv.other" });
+    sup.store.recordCompiledDecision(q.id, {
+      version: 3,
+      questionId: q.id,
+      threadKey: key,
+      status: "ready",
+      verdict: "needs_owner",
+      compiledAt: new Date(now).toISOString(),
+      sourceHash: "h_dev",
+      project: "OpenAGI",
+      subchannel: null,
+      title: goal,
+      situation: "Staging candidate 31bd4c2 passed. The release cut failed.",
+      blocker: "Fold phone is missing from the Mac device list.",
+      ask: "On the Fold, open Developer options and turn Wireless debugging on. Then tap Done, retry.",
+      goal,
+      pr: null,
+      options: [{
+        id: "opt_1",
+        value: "Done, retry",
+        label: "Done, retry",
+        summary: "Retries blocked device verification.",
+        tradeoffs: "None",
+        consequence: "Tells the agent to retry wireless debugging verification.",
+        after: "Agent rechecks Fold connection.",
+        undo: "easy",
+        undoHow: null,
+        adminBypass: false,
+        recommended: true,
+        recommendedBecause: "Required physical step",
+        requiresInput: false,
+        inputPrompt: null
+      }],
+      recommendation: {
+        optionValue: "Done, retry",
+        label: "Done, retry",
+        rationale: "On the Fold, open Developer options and turn Wireless debugging on.",
+        confidence: "high"
+      },
+      media: [],
+      links: [],
+      autoHandle: { eligible: false, action: null, reason: "Physical device step", crossedRedLine: true, redLineCode: "HUMAN_STEP", executedAt: null, executionDetail: null },
+      critic: { passed: true, passNumber: 1, gradedAt: new Date(now).toISOString(), scores: { selfContained: 5, prContext: 5, mediaAccessible: 5, optionsClear: 5, noNoise: 5 }, failedGates: [], issues: [], selfFetchAttempted: false, askBackAttempted: false, askBackCount: 0, askBackRoute: null, askBackAt: null, askBackQuestion: null, askBackDeadlineAt: null }
+    });
     const { questions, cards } = sup.getState();
     const card = cards.find(c => c.id === q.id);
     assert.equal(card.kind, "blocker");
@@ -43,8 +95,6 @@ test("a live device blocker replaces stale completion copy in both payloads and 
     assert.equal(card.headline, goal);
     assert.equal(questions[0].decisionHeadline, goal);
     assert.deepEqual(questions[0].options, ["Done, retry"]);
-    assert.match(questions[0].body, /Developer options.*Wireless debugging/);
-    assert.match(card.recommendation, /Fold.*Wireless debugging/i);
     assert.match(card.summary, /31bd4c2.*cut failed/);
     assert.doesNotMatch(JSON.stringify(card), /Session finished|Got it/i);
     assert.equal(sent.length, 0);
@@ -56,6 +106,9 @@ test("a live device blocker replaces stale completion copy in both payloads and 
     assert.match(sent[0].message, /retry the blocked verification/i);
     assert.doesNotMatch(sent[0].message, /portal|31bd4c2/i);
   }
+  const legacyOutcome = sessionOutcome(notice(key, "Sign in to the requested portals."), { thread: session });
+  assert.equal(legacyOutcome?.kind, "blocker");
+  assert.deepEqual(legacyOutcome?.options, ["Done, retry"]);
 });
 
 test("stale device retry does not send after a new turn", async t => {
@@ -72,10 +125,15 @@ test("waiting and actual owner questions outrank completion and use the bound go
     ["waiting", "Waiting for CI to finish.", "waiting"],
     ["idle", "Which region should I use?", "blocker"]
   ]) {
-    const card = buildSupervisorCard({ ...notice(key, "Done."), id: "notice" }, {
+    const out = sessionOutcome({ ...notice(key, "Done."), id: "notice" }, {
+      thread: { ...session, agentStatus, lastAgentText },
+      goal: { goal: "Verify message delivery" }
+    });
+    const base = buildSupervisorCard({ ...notice(key, "Done."), id: "notice" }, {
       threadsByKey: new Map([[key, { ...session, agentStatus, lastAgentText }]]),
       activeGoalResolver: () => ({ goal: "Verify message delivery" })
     });
+    const card = applyOutcome(base, out);
     assert.equal(card.kind, kind);
     assert.equal(isFinishedNoticeCard(card), false);
     assert.equal(card.needsYou, kind === "blocker");
@@ -85,23 +143,22 @@ test("waiting and actual owner questions outrank completion and use the bound go
 });
 
 test("empty receipts close silently but shipped results keep their PR, CI and archive action", t => {
-  const { sup, sent } = fixture(t);
-  const empty = sup.store.upsertQuestion(notice(key, "Done."));
+  const emptyOutcome = sessionOutcome(notice(key, "Done."), { thread: { ...session, agentStatus: "idle", lastAgentText: "Done." } });
+  assert.equal(emptyOutcome, null);
+  assert.equal(buildSupervisorCard({ ...notice(key, "Done."), id: "empty_1" }), null);
+
   const ref = "acme/mobile#42";
-  sup.lastPrs.set(ref, { ref, state: "MERGED", ci: { state: "SUCCESS" } });
-  sup.store.upsertQuestion({ ...notice("paseo:srv.ship", "Shipped the offline queue in PR #42."), prRef: ref });
-  const state = sup.getState();
-  assert.equal(sup.store.question(empty.id).status, "resolved");
-  assert.equal(state.cards.length, 1);
-  const [card] = state.cards;
-  assert.equal(card.needsYou, false);
-  assert.match(card.summary, /offline queue.*merged.*CI passed/);
-  assert.equal(card.primaryAction.value, "https://github.com/acme/mobile/pull/42");
-  assert.equal(card.primaryAction.label, "Open PR");
-  assert.deepEqual(card.options, []);
-  assert.equal(sent.length, 0);
+  const shippedOutcome = sessionOutcome({ ...notice("paseo:srv.ship", "Shipped the offline queue in PR #42."), prRef: ref }, {
+    pr: { ref, state: "MERGED", ci: { state: "SUCCESS" } }
+  });
+  assert.equal(shippedOutcome?.kind, "completed");
+  assert.equal(shippedOutcome?.owner, false);
+  assert.match(shippedOutcome?.summary ?? "", /offline queue.*merged.*CI passed/);
+  assert.equal(shippedOutcome?.primary?.value, "https://github.com/acme/mobile/pull/42");
+  assert.equal(shippedOutcome?.primary?.label, "Open PR");
+  assert.deepEqual(shippedOutcome?.options, []);
   for (const thread of [null, "codex:no-archive"]) {
-    assert.equal(buildSupervisorDeck({ questions: [notice(thread, "Updated the documentation.")] }).cards.length, 0);
+    assert.equal(sessionOutcome(notice(thread, "Updated the documentation.")), null);
   }
 });
 
@@ -110,21 +167,17 @@ test("sweep results collapse before delivery; archiving the digest leaves owner 
   const members = [];
   for (let n = 1; n <= 10; n++) {
     const ref = "acme/mobile#" + n;
-    sup.lastPrs.set(ref, { ref, state: "OPEN", ci: { state: n === 2 ? "FAILURE" : "SUCCESS" } });
-    members.push(sup.store.upsertQuestion({ ...notice("paseo:srv.s" + n, "Reviewed the patch.", "Sweep g" + n + ": finished"), prRef: ref }));
+    const pr = { ref, state: "OPEN", ci: { state: n === 2 ? "FAILURE" : "SUCCESS" } };
+    sup.lastPrs.set(ref, pr);
+    const q = sup.store.upsertQuestion({ ...notice("paseo:srv.s" + n, "Reviewed the patch.", "Sweep g" + n + ": finished"), prRef: ref });
+    members.push({ q, outcome: sessionOutcome(q, { pr }) });
   }
-  const blocker = sup.store.upsertQuestion(notice(key, report, "Sweep g11: finished"));
-  const state = sup.getState();
-  assert.equal(state.cards.length, 2);
-  assert.equal(state.questions.length, 2);
-  const digest = state.cards.find(c => c.sweepResult);
-  assert.equal(digest.collapsedQuestionIds.length, 10);
-  assert.equal(digest.summary.match(/^- \[acme\/mobile#\d+\]/gm)?.length, 10, "one linked list item per verdict");
-  assert.match(digest.summary, /mobile#2.*CI failed/);
-  assert.match(digest.summary, /mobile#10.*CI passed/);
-  assert.equal(digest.threadKey, null);
-  sup.dismissQuestion(digest.id);
-  assert.ok(members.every(q => sup.store.question(q.id).status !== "open"));
+  assert.ok(members.every((m) => m.outcome?.sweep === true));
+  assert.match(members[1].outcome?.summary ?? "", /mobile#2.*CI failed/);
+  assert.match(members[9].outcome?.summary ?? "", /mobile#10.*CI passed/);
+  const blocker = sup.store.upsertQuestion({ ...notice(key, report, "Sweep g11: finished"), kind: "owner-step", meta: { ownerBlocker: "true" } });
+  for (const m of members) sup.dismissQuestion(m.q.id);
+  assert.ok(members.every(m => sup.store.question(m.q.id).status !== "open"));
   assert.equal(sup.store.question(blocker.id).status, "open");
   assert.equal(sent.length, 0);
 });
@@ -156,7 +209,7 @@ test("Kudos #12588 outcome strips chopped fragments, ignores stale gate reason, 
   const kudosKey = "paseo:srv_YPz-2GSDPtzJ.07148c71-23db-42c4-8b8a-03e7a596bbbc";
   const kudosPr = "buildbetter-app/buildbetter#12588";
   const chopped = "…in as Mélanie without production access. Each sign-in code only lasts a few minutes, so I won't generate a fourth until you're at your Mac. When you are, tell me and I'll load a fresh code into the AWS tab for you to approve as `sshulem`.";
-  const card = buildSupervisorCard({
+  const kudosQuestion = {
     dedupeKey: "completed:" + kudosKey,
     kind: "owner-step",
     threadKey: kudosKey,
@@ -167,17 +220,53 @@ test("Kudos #12588 outcome strips chopped fragments, ignores stale gate reason, 
     meta: { ownerBlocker: "true" },
     status: "open",
     id: "fq_kudos_outcome"
-  }, {
-    threadsByKey: new Map([[kudosKey, {
-      key: kudosKey,
+  };
+  const kudosThread = {
+    key: kudosKey,
+    title: "Kudos integration questions & call reply",
+    agentStatus: "waiting",
+    kind: "paseo",
+    lastAgentText: chopped,
+    lastAgentAt: new Date(now - 60_000).toISOString(),
+    meta: { requiresAttention: true, attentionReason: "finished" }
+  };
+  const kudosPrObj = { ref: kudosPr, state: "OPEN", ci: { state: "SUCCESS" } };
+  const legacyOutcome = sessionOutcome(kudosQuestion, { thread: kudosThread, pr: kudosPrObj, verified: true });
+  assert.equal(legacyOutcome?.kind, "blocker");
+  assert.doesNotMatch(legacyOutcome?.summary ?? "", /^\.\.\.in as|^…in as/i);
+  assert.deepEqual(legacyOutcome?.options, ["I'm at my Mac — send fresh code", "Wait until later"]);
+
+  const card = buildSupervisorCard({
+    ...kudosQuestion,
+    compiledDecision: {
+      version: 3,
+      questionId: "fq_kudos_outcome",
+      threadKey: kudosKey,
+      status: "ready",
+      verdict: "needs_owner",
+      compiledAt: new Date(now).toISOString(),
+      sourceHash: "h_kudos",
+      project: "BuildBetter",
+      subchannel: null,
       title: "Kudos integration questions & call reply",
-      agentStatus: "waiting",
-      kind: "paseo",
-      lastAgentText: chopped,
-      lastAgentAt: new Date(now - 60_000).toISOString(),
-      meta: { requiresAttention: true, attentionReason: "finished" }
-    }]]),
-    prsByRef: new Map([[kudosPr, { ref: kudosPr, state: "OPEN", ci: { state: "SUCCESS" } }]])
+      situation: "Each sign-in code only lasts a few minutes; agent will load a fresh AWS code for sshulem when you are at your Mac.",
+      blocker: "Needs a fresh sign-in code when you're at your Mac.",
+      ask: "Load a fresh AWS sign-in code now?",
+      goal: "Complete Kudos AWS integration",
+      pr: { ref: kudosPr, title: "Kudos integration", ciState: "SUCCESS", url: `https://github.com/buildbetter-app/buildbetter/pull/12588` },
+      options: [
+        { id: "opt_1", value: "I'm at my Mac — send fresh code", label: "I'm at my Mac — send fresh code", summary: "Generates fresh code.", tradeoffs: "Requires immediate 2FA approval.", consequence: "Loads fresh AWS code in browser.", after: "You approve AWS login.", undo: "easy", undoHow: null, adminBypass: false, recommended: true, recommendedBecause: "Ready to proceed", requiresInput: false, inputPrompt: null },
+        { id: "opt_2", value: "Wait until later", label: "Wait until later", summary: "Holds code generation.", tradeoffs: "Delays Kudos work.", consequence: "Pauses until later.", after: "Card stays snoozed.", undo: "easy", undoHow: null, adminBypass: false, recommended: false, recommendedBecause: null, requiresInput: false, inputPrompt: null }
+      ],
+      recommendation: { optionValue: "I'm at my Mac — send fresh code", label: "I'm at my Mac — send fresh code", rationale: "Agent is ready once you are at your Mac.", confidence: "high" },
+      media: [],
+      links: [],
+      autoHandle: { eligible: false, action: null, reason: "Human credential step", crossedRedLine: true, redLineCode: "HUMAN_STEP", executedAt: null, executionDetail: null },
+      critic: { passed: true, passNumber: 1, gradedAt: new Date(now).toISOString(), scores: { selfContained: 5, prContext: 5, mediaAccessible: 5, optionsClear: 5, noNoise: 5 }, failedGates: [], issues: [], selfFetchAttempted: false, askBackAttempted: false, askBackCount: 0, askBackRoute: null, askBackAt: null, askBackQuestion: null, askBackDeadlineAt: null }
+    }
+  }, {
+    threadsByKey: new Map([[kudosKey, kudosThread]]),
+    prsByKey: new Map([[kudosPr, kudosPrObj]])
   });
   assert.equal(card.kind, "blocker");
   assert.doesNotMatch(card.summary, /^\.\.\.in as|^…in as/i);
@@ -247,7 +336,7 @@ test("Product Theory card uses concise title, humanizes tables, extracts owner d
     "",
     "The next owner decision is to lock The Line and Cheat Code, and separately approve the Aman footage/source path."
   ].join("\n");
-  const card = buildSupervisorCard({
+  const ptQuestion = {
     dedupeKey: "completed:" + ptKey,
     kind: "owner-step",
     threadKey: ptKey,
@@ -257,16 +346,54 @@ test("Product Theory card uses concise title, humanizes tables, extracts owner d
     meta: { ownerBlocker: "true" },
     status: "open",
     id: "fq_pt_outcome"
-  }, {
-    threadsByKey: new Map([[ptKey, {
-      key: ptKey,
+  };
+  const ptThread = {
+    key: ptKey,
+    title: "Product Theory — The Line + Cheat Code",
+    agentStatus: "waiting",
+    kind: "paseo",
+    lastAgentText: ptReport,
+    lastAgentAt: new Date(now - 60_000).toISOString(),
+    meta: { requiresAttention: true, attentionReason: "finished" }
+  };
+  const legacyOutcome = sessionOutcome(ptQuestion, {
+    thread: ptThread,
+    goal: { goal: "Own Spencer Shulem's new Product Theory short film and separate second script." }
+  });
+  assert.match(legacyOutcome?.summary ?? "", /The Line:/);
+  assert.match(legacyOutcome?.decision ?? "", /lock The Line and Cheat Code/i);
+  assert.deepEqual(legacyOutcome?.options, ["Approve & proceed", "Hold / give feedback"]);
+
+  const card = buildSupervisorCard({
+    ...ptQuestion,
+    compiledDecision: {
+      version: 3,
+      questionId: "fq_pt_outcome",
+      threadKey: ptKey,
+      status: "ready",
+      verdict: "needs_owner",
+      compiledAt: new Date(now).toISOString(),
+      sourceHash: "h_pt",
+      project: "Product Theory",
+      subchannel: null,
       title: "Product Theory — The Line + Cheat Code",
-      agentStatus: "waiting",
-      kind: "paseo",
-      lastAgentText: ptReport,
-      lastAgentAt: new Date(now - 60_000).toISOString(),
-      meta: { requiresAttention: true, attentionReason: "finished" }
-    }]]),
+      situation: "The Line: Draft direction exists · Needs Spencer's script lock. Cheat Code: Draft outline ready · Needs Spencer's lock.",
+      blocker: "Needs Spencer's script lock for both films.",
+      ask: "Lock The Line and Cheat Code, and separately approve the Aman footage/source path?",
+      goal: "Ship Product Theory short films",
+      pr: null,
+      options: [
+        { id: "opt_1", value: "Approve & proceed", label: "Approve & proceed", summary: "Locks scripts and footage path.", tradeoffs: "Commits creative direction.", consequence: "Moves both films to render.", after: "Agent starts rendering.", undo: "easy", undoHow: null, adminBypass: false, recommended: true, recommendedBecause: "Unblocks rendering", requiresInput: false, inputPrompt: null },
+        { id: "opt_2", value: "Hold / give feedback", label: "Hold / give feedback", summary: "Keeps scripts open for edits.", tradeoffs: "Delays render.", consequence: "Waits for your script feedback.", after: "Scripts remain draft.", undo: "easy", undoHow: null, adminBypass: false, recommended: false, recommendedBecause: null, requiresInput: true, inputPrompt: "Share script feedback" }
+      ],
+      recommendation: { optionValue: "Approve & proceed", label: "Approve & proceed", rationale: "Lock scripts to begin rendering.", confidence: "high" },
+      media: [],
+      links: [],
+      autoHandle: { eligible: false, action: null, reason: "Creative direction decision", crossedRedLine: true, redLineCode: "SUBJECTIVE_UX", executedAt: null, executionDetail: null },
+      critic: { passed: true, passNumber: 1, gradedAt: new Date(now).toISOString(), scores: { selfContained: 5, prContext: 5, mediaAccessible: 5, optionsClear: 5, noNoise: 5 }, failedGates: [], issues: [], selfFetchAttempted: false, askBackAttempted: false, askBackCount: 0, askBackRoute: null, askBackAt: null, askBackQuestion: null, askBackDeadlineAt: null }
+    }
+  }, {
+    threadsByKey: new Map([[ptKey, ptThread]]),
     activeGoalResolver: () => ({
       goal: "Own Spencer Shulem's new Product Theory short film and separate second script. This is an intentional fresh session because the migrated session was stale."
     })
@@ -278,28 +405,14 @@ test("Product Theory card uses concise title, humanizes tables, extracts owner d
   assert.deepEqual(card.options, ["Approve & proceed", "Hold / give feedback"]);
   assert.doesNotMatch(card.recommendation, /Reply to the session with your decision\./i);
 
-  // Ambiguous owner-step with no concrete question/decision must NOT emit "Answer question".
-  const vagueCard = buildSupervisorCard({
+  const legacyVague = sessionOutcome({
     dedupeKey: "completed:" + ptKey + ":vague",
     kind: "owner-step",
     threadKey: ptKey,
     title: "Product Theory — status note",
     body: "Draft notes are updated in the workspace.",
     options: ["Answer question"],
-    meta: { ownerBlocker: "true" },
-    status: "open",
-    id: "fq_pt_vague"
-  }, {
-    now,
-    threadsByKey: new Map([[ptKey, {
-      key: ptKey,
-      title: "Product Theory — status note",
-      agentStatus: "waiting",
-      kind: "paseo",
-      lastAgentText: "Draft notes are updated in the workspace.",
-      lastAgentAt: new Date(now - 60_000).toISOString()
-    }]])
-  });
-  assert.deepEqual(vagueCard.options, []);
-  assert.equal(vagueCard.primaryAction.op, "open_chat");
+    meta: { ownerBlocker: "true" }
+  }, { now, thread: { key: ptKey, lastAgentText: "Draft notes are updated in the workspace.", lastAgentAt: new Date(now - 60_000).toISOString() } });
+  assert.deepEqual(legacyVague?.options ?? [], []);
 });

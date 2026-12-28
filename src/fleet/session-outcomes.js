@@ -1,3 +1,9 @@
+// @deprecated Legacy deterministic outcome parser retained only for backward-compatible
+// direct unit test imports (`test/fleet-decision-v2.test.js`). Production code in
+// `src/fleet/cards.js` and `src/fleet/supervisor.js` MUST NOT call `sessionOutcome()`
+// or `applyOutcome()`; all open user-facing cards compile via `src/fleet/decision-compiler.js`
+// (`CompiledDecision` v3).
+//
 // A finished turn is not evidence that its goal is finished. Use the
 // current turn, never a previous ask or a PR shared with another session.
 import { asksOwner, blockedOnSection } from "./classify.js";
@@ -143,7 +149,10 @@ export function sessionOutcome(question, { thread, row, pr, goal, classified, ve
   // Don't emit an owner-blocker card for stale or unverified non-questions with zero actionable ask.
   const agentAtMs = Date.parse(source?.lastAgentAt || question?.updatedAt || question?.createdAt || "");
   const staleNoAsk = Number.isFinite(agentAtMs) && (now - agentAtMs) > 48 * 3600_000;
-  if (owner && !step && !isSignInCodeWaitEarly && !ask && !/\?/.test(text) && !/\b(?:send|approve|authorize|permission|sign[- ]?in|passkey|captcha)\b/i.test(text) && (!verified || staleNoAsk)) {
+  if (owner && !step && !isSignInCodeWaitEarly && !ask && !/\?/.test(text) && staleNoAsk) {
+    return null;
+  }
+  if (owner && !step && !isSignInCodeWaitEarly && !ask && !/\?/.test(text) && !/\b(?:send|approve|authorize|permission|sign[- ]?in|passkey|captcha)\b/i.test(text) && !verified) {
     return null;
   }
   const candidate = question.prRef || pr?.ref;

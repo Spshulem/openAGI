@@ -612,19 +612,47 @@ textarea.reply{display:block;width:100%;min-height:76px;margin-top:10px;padding:
 
   // ─── needs you ───────────────────────────────────────────────────────────
 
-  function renderNeeds(questions, byKey) {
-    questions = (questions || []).filter(function (q) { return q && q.needsYou !== false; });
+  function safeMediaUrl(u) {
+    var s = String(u || '').trim();
+    if (!s) return null;
+    if (/^\/api\/media\/med_[a-f0-9]{16,32}(?:\?mt=[A-Za-z0-9._-]+)?$/i.test(s)) return s;
+    if (/^https?:\/\/\S+$/i.test(s)) return s;
+    return null;
+  }
+
+  function compiledForQuestion(q, cardsById) {
+    var cardObj = cardsById && q && q.id ? cardsById.get(q.id) : null;
+    if (cardObj && cardObj.compiledDecision && typeof cardObj.compiledDecision === 'object') return cardObj.compiledDecision;
+    if (q && q.compiledDecision && typeof q.compiledDecision === 'object' && (q.compiledDecision.situation || (Array.isArray(q.compiledDecision.options) && q.compiledDecision.options.length))) {
+      return q.compiledDecision;
+    }
+    return null;
+  }
+
+  function renderNeeds(questions, byKey, cardsList) {
+    var cardsById = new Map();
+    (Array.isArray(cardsList) ? cardsList : []).forEach(function (c) {
+      if (c && (c.questionId || c.id)) cardsById.set(c.questionId || c.id, c);
+    });
+    questions = (questions || []).filter(function (q) {
+      if (!q || q.needsYou === false) return false;
+      var cd = compiledForQuestion(q, cardsById) || q.compiledDecision;
+      if (cd && (cd.status === 'enriching' || cd.status === 'auto_handled' || cd.verdict === 'duplicate_or_resolved')) return false;
+      return true;
+    });
     var box = $('needsList');
     box.replaceChildren();
     cards.clear();
     $('needsCount').textContent = questions.length ? String(questions.length) : '';
     if (!questions.length) { el('p', 'clear', 'Nothing needs you.', box); return; }
     questions.forEach(function (q) {
+      var cd = compiledForQuestion(q, cardsById);
+      if (cd) q = Object.assign({}, q, { compiledDecision: cd });
       var card = el('article', 'card', null, box);
       card.dataset.id = q.id;
       cards.set(q.id, card);
-      el('h3', null, q.decisionHeadline || q.title || 'Question', card);
-      if (q.decisionFact) el('p', 'note', q.decisionFact, card);
+      el('h3', null, (cd && cd.title) || q.decisionHeadline || q.title || 'Question', card);
+      if ((cd && cd.blocker) || q.decisionFact) el('p', 'note', (cd && cd.blocker) || q.decisionFact, card);
       var ctx = el('div', 'ctx', null, card);
       var t = q.threadKey ? byKey.get(q.threadKey) : null;
       // In which chat (workspace and app), else the thread's workspace.
@@ -633,21 +661,22 @@ textarea.reply{display:block;width:100%;min-height:76px;margin-top:10px;padding:
       if (q.prRef) link(shortRef(q.prRef), prHref(t && t.pr, q.prRef), ctx);
       var asked = q.askedAt || q.createdAt;
       if (asked) el('span', null, 'asked ' + ago(asked), ctx).title = when(asked);
-      var inApp = q.answerIn ? q.answerIn === 'agent app' : q.kind === 'agent-card';
+      var hasCompiledOptions = Boolean(cd && Array.isArray(cd.options) && cd.options.length > 0);
+      var inApp = !hasCompiledOptions && (q.answerIn ? q.answerIn === 'agent app' : q.kind === 'agent-card');
       if (!inApp) openChatLink(q.openChat, null, ctx);
-      askText(q, card);
+      askText(q, card, cd);
       reviewNote(q, card);
       if (q.openChat && !chatHref(q.openChat) && q.openChat.note) el('p', 'note', q.openChat.note, card);
       chatList(q, card);
       var opts = el('div', 'opts', null, card);
       // Answered only in the agent's app: the way there comes first.
       if (inApp) openChatLink(q.openChat, 'btn primary', opts);
-      answerButtons(q, opts, !inApp);
+      answerButtons(q, opts, !inApp, cd);
       mergeAttemptLine(q, card);
       adminMergeOffer(q, t && t.pr, card);
       if (inApp) {
         el('p', 'note', appNote(q), card);
-      } else if (q.kind === 'agent-ask') {
+      } else if (q.kind === 'agent-ask' || (cd && hasCompiledOptions)) {
         el('p', 'note', 'Your answer goes to the agent.', card);
       }
       cardChat(q, card);
@@ -656,10 +685,56 @@ textarea.reply{display:block;width:100%;min-height:76px;margin-top:10px;padding:
 
   // The question's words. A risky ask (merge, release, deploy, delete) says
   // so and shows all of it, the agent's own message too, before any button.
-  function askText(q, parent) {
+  function askText(q, parent, cd) {
     if (q.risky) el('p', 'risk', 'Risky: read all of it before you answer.', parent);
     // Its earlier reply never reached the agent (or was not confirmed).
     if (q.deliveryNote) el('p', 'warn', q.deliveryNote, parent);
+    if (cd) {
+      if (cd.situation) el('p', null, cd.situation, parent);
+      if (cd.ask) el('p', 'k', cd.ask, parent);
+      if (cd.pr && cd.pr.ref) {
+        var prBox = el('div', 'ctx', null, parent);
+        var prHrefUrl = safeMediaUrl(cd.pr.url);
+        if (prHrefUrl) link(cd.pr.ref + (cd.pr.title ? ' · ' + cd.pr.title : ''), prHrefUrl, prBox);
+        else el('span', null, cd.pr.ref + (cd.pr.title ? ' · ' + cd.pr.title : ''), prBox);
+        if (cd.pr.ciState) el('span', 'chip', 'CI: ' + cd.pr.ciState, prBox);
+        if (cd.pr.userStory) el('p', 'note', cd.pr.userStory, parent);
+      }
+      if (Array.isArray(cd.media) && cd.media.length) {
+        var mediaBox = el('div', 'chats', null, parent);
+        cd.media.forEach(function (m) {
+          var mUrl = safeMediaUrl(m && (m.previewUrl || m.tailscaleUrl || m.url));
+          if (!mUrl) return;
+          var item = el('div', null, null, mediaBox);
+          if (m.mediaType === 'image') {
+            var img = document.createElement('img');
+            img.src = mUrl;
+            img.alt = m.label || 'Preview';
+            img.style.maxWidth = '100%';
+            img.style.borderRadius = '6px';
+            item.appendChild(img);
+          } else if (m.mediaType === 'video') {
+            var vid = document.createElement('video');
+            vid.src = mUrl;
+            vid.controls = true;
+            vid.style.maxWidth = '100%';
+            item.appendChild(vid);
+          }
+          link(m.label || 'Open preview', mUrl, item);
+        });
+      }
+      if (Array.isArray(cd.links) && cd.links.length) {
+        var linksBox = el('div', 'ctx', null, parent);
+        cd.links.forEach(function (l) {
+          var lUrl = safeMediaUrl(l && l.url);
+          if (lUrl) link(l.label || lUrl, lUrl, linksBox);
+        });
+      }
+      if (cd.recommendation && (cd.recommendation.rationale || cd.recommendation.label)) {
+        el('p', 'note', 'Recommended: ' + (cd.recommendation.label ? cd.recommendation.label + ' — ' : '') + (cd.recommendation.rationale || ''), parent);
+      }
+      return;
+    }
     if (q.body) el('p', null, q.body, parent);
     var plan = q.meta && q.meta.plan;
     if (plan) {
@@ -698,8 +773,25 @@ textarea.reply{display:block;width:100%;min-height:76px;margin-top:10px;padding:
 
   // The question's options and Dismiss. On a risky ask no option is the
   // highlighted default.
-  function answerButtons(q, parent, primary) {
+  function answerButtons(q, parent, primary, cd) {
     var buttons = [];
+    if (cd && Array.isArray(cd.options) && cd.options.length) {
+      cd.options.forEach(function (opt, index) {
+        var label = opt.label || opt.value;
+        var val = opt.value || opt.label;
+        if (!label || !val) return;
+        var cls = 'btn' + (primary && (opt.recommended || index === 0) && !q.risky && !opt.adminBypass ? ' primary' : '');
+        var btn = button(label, cls, parent, function () {
+          return decide(q, { answer: val }, buttons);
+        });
+        if (opt.tradeoffs || opt.after) {
+          btn.title = [opt.summary, opt.tradeoffs, opt.after ? 'After: ' + opt.after : ''].filter(Boolean).join(' · ');
+        }
+        buttons.push(btn);
+      });
+      buttons.push(button('Dismiss', 'btn ghost', parent, function () { return decide(q, { dismiss: true }, buttons); }));
+      return buttons;
+    }
     var options = Array.isArray(q.options) ? q.options.filter(function (o) { return o && o !== 'dismiss' && o !== 'open thread'; }) : [];
     options.forEach(function (option, index) {
       buttons.push(button(option, 'btn' + (primary && index === 0 && !q.risky ? ' primary' : ''), parent, function () {
@@ -905,8 +997,12 @@ textarea.reply{display:block;width:100%;min-height:76px;margin-top:10px;padding:
   // A row's question the reply box answers: one that takes a typed reply,
   // else one only the agent's app takes.
   function rowQuestion(key) {
-    var asks = questionsFor(key);
-    var reply = asks.filter(function (q) { return q.canReply === true; })[0];
+    var asks = questionsFor(key).filter(function (q) {
+      if (!q || q.needsYou === false) return false;
+      if (q.compiledDecision && (q.compiledDecision.status === 'enriching' || q.compiledDecision.status === 'auto_handled')) return false;
+      return true;
+    });
+    var reply = asks.filter(function (q) { return q.canReply === true || Boolean(q.compiledDecision); })[0];
     if (reply) return reply;
     return asks.filter(function (q) { return q.kind === 'agent-card' || q.kind === 'prompt'; })[0] || null;
   }
@@ -985,7 +1081,7 @@ textarea.reply{display:block;width:100%;min-height:76px;margin-top:10px;padding:
   // Where the reply box sends: the question's own reply when it takes one,
   // else a message to the thread. null: only the agent's app answers it.
   function replyTarget(q, key) {
-    if (q && q.canReply === true) {
+    if (q && (q.canReply === true || (q.compiledDecision && q.kind !== 'prompt'))) {
       return { id: 'q:' + q.id, label: 'Send reply', hint: 'Reply to the agent', path: '/fleet/api/questions/' + encodeURIComponent(q.id),
         body: function (text) { return { reply: text }; } };
     }
@@ -1376,17 +1472,26 @@ textarea.reply{display:block;width:100%;min-height:76px;margin-top:10px;padding:
   var pushing = new Set();
   function rowActions(t, parent) {
     var group = t.watch ? t.watch.group : '';
-    var asks = group === 'you' ? questionsFor(t.key) : [];
+    var asks = group === 'you' ? questionsFor(t.key).filter(function (q) {
+      return q && q.needsYou !== false && !(q.compiledDecision && (q.compiledDecision.status === 'enriching' || q.compiledDecision.status === 'auto_handled'));
+    }) : [];
+    var cardsById = new Map();
+    (Array.isArray(current && current.cards) ? current.cards : []).forEach(function (c) {
+      if (c && (c.questionId || c.id)) cardsById.set(c.questionId || c.id, c);
+    });
     asks.forEach(function (q) {
+      var cd = compiledForQuestion(q, cardsById);
+      if (cd) q = Object.assign({}, q, { compiledDecision: cd });
       var box = el('div', 'ask', null, parent);
-      el('span', 't', q.title || 'Question', box);
+      el('span', 't', (cd && cd.title) || q.title || 'Question', box);
       var asked = q.askedAt || q.createdAt;
       if (asked) el('div', 'sub', 'asked ' + ago(asked) + (q.chatLabel ? ' in ' + q.chatLabel : ''), box);
-      askText(q, box);
-      var inApp = q.answerIn ? q.answerIn === 'agent app' : q.kind === 'agent-card';
+      askText(q, box, cd);
+      var hasCompiledOptions = Boolean(cd && Array.isArray(cd.options) && cd.options.length > 0);
+      var inApp = !hasCompiledOptions && (q.answerIn ? q.answerIn === 'agent app' : q.kind === 'agent-card');
       var acts = el('div', 'acts', null, box);
       if (inApp) openChatLink(q.openChat, 'btn primary', acts);
-      answerButtons(q, acts, !inApp);
+      answerButtons(q, acts, !inApp, cd);
       if (inApp) el('p', 'note', appNote(q), box);
     });
     if (!t.watch) return;
@@ -1579,7 +1684,7 @@ textarea.reply{display:block;width:100%;min-height:76px;margin-top:10px;padding:
     renderHeader(s);
     painters.clear();
     var questions = Array.isArray(s.questions) ? s.questions : [];
-    renderNeeds(questions, byKey);
+    renderNeeds(questions, byKey, Array.isArray(s.cards) ? s.cards : []);
     renderReviewed(Array.isArray(s.reviewClosed) ? s.reviewClosed : [], questions);
     renderDoing(Array.isArray(s.actions) ? s.actions : [], byKey);
     renderInfra(snap);

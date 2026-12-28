@@ -1,3 +1,5 @@
+import AVFoundation
+import AVKit
 import SupervisorChannelsKit
 import SwiftUI
 
@@ -70,15 +72,42 @@ struct FleetDecisionPresentation: Equatable {
   /// by one in NeedsYouQuestionItemsView. It then has no answer buttons and
   /// no quick replies here: nothing answers the group as a whole.
   var questionItemCount: Int = 0
+  var compiledDecision: CompiledDecision? = nil
+
+  var isCompiled: Bool { compiledDecision != nil }
+  var compiledPR: CompiledDecisionPR? { compiledDecision?.pr }
+  var compiledLinks: [CompiledDecisionLink] { compiledDecision?.links ?? [] }
+  var isUnreachable: Bool {
+    compiledDecision?.status.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "unreachable"
+  }
+
+  var unreachableNote: String? {
+    guard isUnreachable, let compiled = compiledDecision else { return nil }
+    let issues = compiled.critic.issues.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
+    if !issues.isEmpty {
+      return "Agent session could not respond to follow-up; showing best compiled evidence. Unresolved gaps: \(issues.joined(separator: "; "))"
+    }
+    let gates = compiled.critic.failedGates.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
+    if !gates.isEmpty {
+      return "Agent session could not respond to follow-up; unresolved checks: \(gates.joined(separator: ", "))."
+    }
+    return "Agent session could not respond to follow-up; showing compiled context as-is."
+  }
 
   var evidence: [FleetDecisionView.Evidence] { view.evidence.filter { $0.link != nil } }
 
-  /// Nil when the card has no `decisionView` (an older hub): callers keep
-  /// today's rendering. A clarification question keeps its own flow.
-  /// With a question, buttons are limited to the answers it accepts and
-  /// carry its exact option strings.
+  func evidenceLinks(auth: HubMediaAuthContext) -> [FleetDecisionView.Evidence] {
+    view.evidence.filter { $0.link(auth: auth) != nil }
+  }
+
+  /// Builds presentation primarily from `card.compiledDecision`, falling back to
+  /// `card.decisionView` only when `compiledDecision == nil` (older hubs).
   static func make(question: FleetQuestion?, card: FleetCardBrief?) -> FleetDecisionPresentation? {
-    guard let card, let view = card.decisionView else { return nil }
+    guard let card else { return nil }
+    if let compiled = card.compiledDecision {
+      return makeFromCompiled(compiled, question: question, card: card)
+    }
+    guard let view = card.decisionView else { return nil }
     if question?.isClarificationQuestion == true { return nil }
     // Specialized cards keep their own buttons and handlers: a guarded merge,
     // merge & deploy, CI fix or preference is not an "answer", and a
@@ -174,6 +203,164 @@ struct FleetDecisionPresentation: Equatable {
       view: view,
       buttons: buttons,
       quickReplies: quickReplies(card.suggestedReplies, buttons: buttons, options: view.decision.options)
+    )
+  }
+
+  private static func makeFromCompiled(
+    _ compiled: CompiledDecision,
+    question: FleetQuestion?,
+    card: FleetCardBrief
+  ) -> FleetDecisionPresentation? {
+    guard compiled.isVisibleInInbox else { return nil }
+
+    let viewOptions: [FleetDecisionView.Option] = compiled.options.map { opt in
+      FleetDecisionView.Option(
+        value: opt.value,
+        label: opt.label,
+        consequence: opt.consequence.isEmpty ? nil : opt.consequence,
+        after: opt.after.isEmpty ? nil : opt.after,
+        tradeoff: opt.tradeoffs.isEmpty ? nil : opt.tradeoffs,
+        undo: opt.undo,
+        undoHow: opt.undoHow,
+        recommendedBecause: opt.recommendedBecause,
+        adminBypass: opt.adminBypass,
+        recommended: opt.recommended,
+        requiresInput: opt.requiresInput,
+        inputPrompt: opt.inputPrompt
+      )
+    }
+
+    let compiledPRs: [FleetDecisionView.PullRequest] = compiled.pr.map { pr in
+      let ref = pr.ref.isEmpty ? (pr.repo.isEmpty ? "#\(pr.number)" : "\(pr.repo)#\(pr.number)") : pr.ref
+      let facts = [
+        pr.ciState.map { "CI: \($0)" },
+        pr.reviewDecision.map { "Review: \($0)" },
+        pr.userStory,
+        pr.diffSummary
+      ].compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
+      return [FleetDecisionView.PullRequest(ref: ref, title: pr.title, facts: facts)]
+    } ?? []
+
+    let compiledMedia: [FleetDecisionView.Media] = compiled.media.map { item in
+      FleetDecisionView.Media(
+        id: item.id,
+        kind: item.kind,
+        label: item.label.isEmpty ? nil : item.label,
+        url: item.url.isEmpty ? (item.previewUrl ?? item.tailscaleUrl ?? "") : item.url,
+        pairGroupId: item.pairGroupId,
+        mediaType: item.mediaType,
+        mimeType: item.mimeType.isEmpty ? nil : item.mimeType,
+        tailscaleUrl: item.tailscaleUrl,
+        previewUrl: item.previewUrl
+      )
+    }
+
+    var compiledEvidence: [FleetDecisionView.Evidence] = compiled.links.map {
+      FleetDecisionView.Evidence(label: $0.label, url: $0.url)
+    }
+    if let pr = compiled.pr, !pr.url.isEmpty,
+       !compiledEvidence.contains(where: { $0.url == pr.url }) {
+      let prLabel = pr.ref.isEmpty ? (pr.title ?? "Pull Request") : pr.ref
+      compiledEvidence.insert(FleetDecisionView.Evidence(label: prLabel, url: pr.url), at: 0)
+    }
+
+    let blockerText = compiled.blocker?.trimmingCharacters(in: .whitespacesAndNewlines)
+    let blockerModel: FleetDecisionView.Blocker? = (blockerText?.isEmpty == false)
+      ? FleetDecisionView.Blocker(need: blockerText)
+      : nil
+
+    let situationText = compiled.situation.trimmingCharacters(in: .whitespacesAndNewlines)
+    let askText = compiled.ask.trimmingCharacters(in: .whitespacesAndNewlines)
+    let recLabel = compiled.recommendation.label
+    let recOption = compiled.recommendation.optionValue
+    let recWhy = compiled.recommendation.rationale
+    let hasRec = recLabel != nil || recOption != nil || recWhy != nil
+
+    let view = FleetDecisionView(
+      version: compiled.version,
+      kind: card.kind,
+      ask: askText.isEmpty ? nil : askText,
+      today: situationText.isEmpty ? nil : situationText,
+      heldUp: blockerText,
+      blocker: blockerModel,
+      goal: FleetDecisionView.Goal(
+        title: compiled.project.isEmpty ? nil : compiled.project,
+        text: compiled.goal,
+        unknown: compiled.goal == nil
+      ),
+      status: FleetDecisionView.Status(
+        done: situationText.isEmpty ? [] : [situationText],
+        blocked: (blockerText?.isEmpty == false) ? [blockerText!] : [],
+        unverified: compiled.status.lowercased() == "unreachable" ? compiled.critic.issues : [],
+        prs: compiledPRs,
+        unknown: situationText.isEmpty && blockerText == nil && compiledPRs.isEmpty
+      ),
+      decision: FleetDecisionView.Decision(
+        question: askText.isEmpty ? nil : askText,
+        options: viewOptions,
+        unknown: askText.isEmpty && viewOptions.isEmpty
+      ),
+      recommendation: FleetDecisionView.Recommendation(
+        option: recOption,
+        label: recLabel,
+        why: recWhy,
+        unknown: !hasRec
+      ),
+      unknowns: [],
+      evidence: compiledEvidence,
+      media: compiledMedia
+    )
+
+    if card.hasQuestionItems {
+      return FleetDecisionPresentation(
+        view: view,
+        buttons: [],
+        quickReplies: [],
+        questionItemCount: card.questionItems.count,
+        compiledDecision: compiled
+      )
+    }
+
+    let recommendedKey = recOption.map(identity)
+    var candidates: [FleetDecisionButton] = compiled.options.map { opt in
+      let isRec = opt.recommended || (recommendedKey != nil && recommendedKey == identity(opt.value))
+      return FleetDecisionButton(
+        value: opt.value,
+        label: buttonLabel(opt.label.isEmpty ? opt.value : opt.label, adminBypass: opt.adminBypass),
+        recommended: isRec,
+        adminBypass: opt.adminBypass,
+        after: opt.after.isEmpty ? nil : opt.after,
+        consequence: opt.consequence.isEmpty ? nil : opt.consequence,
+        tradeoff: opt.tradeoffs.isEmpty ? nil : opt.tradeoffs,
+        undo: opt.undo,
+        undoHow: opt.undoHow,
+        notChecked: nil,
+        recommendedBecause: opt.recommendedBecause,
+        effects: [],
+        requiresInput: opt.requiresInput,
+        inputPrompt: opt.inputPrompt,
+        inputPlaceholder: nil
+      )
+    }
+
+    if candidates.isEmpty, let question {
+      let accepted = question.tappableOptions.filter { $0 != "Answer question" && $0 != "Review plan" }
+      for option in accepted {
+        candidates.append(FleetDecisionButton(
+          value: option,
+          label: question.label(for: option),
+          recommended: false,
+          adminBypass: false
+        ))
+      }
+    }
+
+    let buttons = orderedUnique(candidates)
+    return FleetDecisionPresentation(
+      view: view,
+      buttons: buttons,
+      quickReplies: quickReplies(card.suggestedReplies, buttons: buttons, options: viewOptions),
+      compiledDecision: compiled
     )
   }
 
@@ -347,6 +534,7 @@ struct NeedsYouDecisionSections: View {
   var fullBody: String? = nil
   var askContext: String? = nil
 
+  @Environment(\.hubMediaAuth) private var hubMediaAuth
   @State private var expandedDecision = false
 
   private var view: FleetDecisionView { presentation.view }
@@ -398,14 +586,208 @@ struct NeedsYouDecisionSections: View {
   }
 
   var body: some View {
+    if let compiled = presentation.compiledDecision {
+      compiledBody(compiled)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .textSelection(.enabled)
+    } else {
+      legacyBody
+    }
+  }
+
+  @ViewBuilder
+  private func compiledBody(_ compiled: CompiledDecision) -> some View {
+    let askText = FleetDecisionPresentation.displayText(compiled.ask).trimmingCharacters(in: .whitespacesAndNewlines)
+    let situationText = FleetDecisionPresentation.displayText(compiled.situation).trimmingCharacters(in: .whitespacesAndNewlines)
+    let blockerText = compiled.blocker.map(FleetDecisionPresentation.displayText)?.trimmingCharacters(in: .whitespacesAndNewlines)
+    let goalText = compiled.goal.map(FleetDecisionPresentation.displayText)?.trimmingCharacters(in: .whitespacesAndNewlines)
+
+    VStack(alignment: .leading, spacing: isCompact ? 6 : WorkspaceTheme.Spacing.x3) {
+      if let unreachableNote = presentation.unreachableNote {
+        HStack(alignment: .top, spacing: 6) {
+          Image(systemName: "exclamationmark.triangle.fill")
+            .font(smallFont)
+            .foregroundStyle(WorkspaceTheme.caution)
+          Text(unreachableNote)
+            .font(smallFont)
+            .foregroundStyle(WorkspaceTheme.caution)
+            .fixedSize(horizontal: false, vertical: true)
+        }
+        .padding(8)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(WorkspaceTheme.caution.opacity(0.10), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+      }
+
+      if !askText.isEmpty && askText != situationText {
+        section("Decision") { line(askText, weight: .semibold) }
+      }
+
+      if !situationText.isEmpty {
+        section("Situation") {
+          Text(situationText)
+            .font(bodyFont)
+            .foregroundStyle(WorkspaceTheme.ink)
+            .lineLimit(isTruncatedMode ? 4 : nil)
+            .fixedSize(horizontal: false, vertical: true)
+        }
+      }
+
+      if let blockerText, !blockerText.isEmpty {
+        section("Why it needs you") {
+          Text(blockerText)
+            .font(bodyFont)
+            .foregroundStyle(WorkspaceTheme.ink)
+            .lineLimit(isTruncatedMode ? 3 : nil)
+            .fixedSize(horizontal: false, vertical: true)
+        }
+      }
+
+      if let pr = compiled.pr {
+        compiledPRSection(pr)
+      }
+
+      if !view.media.isEmpty {
+        section("Visuals & previews") {
+          NeedsYouMediaGallery(media: view.media, compact: isCompact)
+        }
+      }
+
+      if let goalText, !goalText.isEmpty, !isCompact {
+        section("Goal") {
+          Text(goalText)
+            .font(bodyFont)
+            .foregroundStyle(WorkspaceTheme.ink)
+            .fixedSize(horizontal: false, vertical: true)
+        }
+      }
+
+      if shouldShowRecommendation, !isCompact {
+        section("Recommendation") { recommendation }
+      }
+
+      if !compiled.links.isEmpty, !isCompact {
+        let validLinks = compiled.links.compactMap { link -> (label: String, url: URL)? in
+          guard let resolved = TailscaleURLPolicy.resolveAndValidatePreviewURL(link.url, relativeTo: hubMediaAuth.baseURL) else {
+            return nil
+          }
+          return (link.label, resolved)
+        }
+        if !validLinks.isEmpty {
+          section("Links") {
+            VStack(alignment: .leading, spacing: 3) {
+              ForEach(Array(validLinks.enumerated()), id: \.offset) { _, link in
+                Link("\(FleetDecisionPresentation.displayText(link.label)) ↗", destination: link.url)
+                  .font(smallFont)
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+
+  @ViewBuilder
+  private func compiledPRSection(_ pr: CompiledDecisionPR) -> some View {
+    let refText = pr.ref.isEmpty ? (pr.repo.isEmpty ? "PR #\(pr.number)" : "\(pr.repo)#\(pr.number)") : pr.ref
+    let prDisplay = [refText, pr.title].compactMap { $0 }.joined(separator: " · ")
+    let resolvedPRURL = GitHubPRLink.url(
+      fromRef: refText,
+      fallbackRepo: pr.repo.isEmpty ? fallbackRepo : pr.repo,
+      explicitURL: pr.url.isEmpty ? fallbackPRURL : pr.url
+    )
+
+    section("Pull Request") {
+      VStack(alignment: .leading, spacing: 5) {
+        HStack(alignment: .firstTextBaseline, spacing: 6) {
+          Image(systemName: "arrow.triangle.pull")
+            .font(smallFont)
+            .foregroundStyle(WorkspaceTheme.muted)
+            .accessibilityHidden(true)
+          if let prURL = resolvedPRURL {
+            Link(destination: prURL) {
+              HStack(alignment: .firstTextBaseline, spacing: 3) {
+                Text(FleetDecisionPresentation.displayText(prDisplay))
+                  .font(bodyFont.weight(.semibold))
+                  .fixedSize(horizontal: false, vertical: true)
+                Text("↗")
+                  .font(smallFont)
+              }
+            }
+          } else {
+            line(prDisplay, weight: .semibold)
+          }
+        }
+
+        HStack(spacing: 6) {
+          if let ci = pr.ciState, !ci.isEmpty {
+            prChip(label: "CI: \(ci)", color: ciChipColor(ci))
+          }
+          if let review = pr.reviewDecision, !review.isEmpty {
+            prChip(label: "Review: \(review)", color: reviewChipColor(review))
+          }
+          if pr.isDraft == true {
+            prChip(label: "Draft", color: WorkspaceTheme.muted)
+          }
+          if let unresolved = pr.unresolvedThreads, unresolved > 0 {
+            prChip(label: "\(unresolved) unresolved", color: WorkspaceTheme.caution)
+          }
+        }
+
+        if let userStory = pr.userStory, !userStory.isEmpty {
+          Text(FleetDecisionPresentation.displayText(userStory))
+            .font(bodyFont)
+            .foregroundStyle(WorkspaceTheme.ink.opacity(0.92))
+            .lineLimit(isTruncatedMode ? 3 : nil)
+            .fixedSize(horizontal: false, vertical: true)
+        }
+
+        if !isCompact, let diffSummary = pr.diffSummary, !diffSummary.isEmpty {
+          Text(FleetDecisionPresentation.displayText(diffSummary))
+            .font(smallFont)
+            .foregroundStyle(WorkspaceTheme.muted)
+            .fixedSize(horizontal: false, vertical: true)
+        }
+      }
+      .padding(isCompact ? 6 : 8)
+      .frame(maxWidth: .infinity, alignment: .leading)
+      .background(WorkspaceTheme.surfaceFill.opacity(0.55), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+      .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).stroke(WorkspaceTheme.edge.opacity(0.5), lineWidth: 0.75))
+    }
+  }
+
+  private func prChip(label: String, color: Color) -> some View {
+    Text(label)
+      .font(.caption2.weight(.semibold))
+      .foregroundStyle(color)
+      .padding(.horizontal, 6)
+      .padding(.vertical, 2)
+      .background(color.opacity(0.14), in: Capsule())
+  }
+
+  private func ciChipColor(_ ci: String) -> Color {
+    let lower = ci.lowercased()
+    if lower.contains("fail") || lower.contains("err") { return WorkspaceTheme.alert }
+    if lower.contains("pend") || lower.contains("run") { return WorkspaceTheme.caution }
+    if lower.contains("pass") || lower.contains("success") { return WorkspaceTheme.live }
+    return WorkspaceTheme.muted
+  }
+
+  private func reviewChipColor(_ review: String) -> Color {
+    let lower = review.lowercased()
+    if lower.contains("approved") { return WorkspaceTheme.live }
+    if lower.contains("changes") { return WorkspaceTheme.alert }
+    return WorkspaceTheme.caution
+  }
+
+  private var legacyBody: some View {
     let askText = (view.ask ?? view.decision.question).map(FleetDecisionPresentation.displayText).flatMap { $0.isEmpty ? nil : $0 }
     let todayText = (view.today ?? view.goal.text).map(FleetDecisionPresentation.displayText).flatMap { $0.isEmpty ? nil : $0 }
-    VStack(alignment: .leading, spacing: isCompact ? 6 : WorkspaceTheme.Spacing.x3) {
+    return VStack(alignment: .leading, spacing: isCompact ? 6 : WorkspaceTheme.Spacing.x3) {
       if let askText, askText != todayText {
         section("Question") { line(askText, weight: .semibold) }
       }
       if let todayText {
-        section("Today") { line(todayText) }
+        section("Situation") { line(todayText) }
       }
       if !view.media.isEmpty {
         section("Look first") {
@@ -930,19 +1312,22 @@ struct NeedsYouInlineAnswerComposer: View {
 struct NeedsYouDecisionEvidence: View {
   let evidence: [FleetDecisionView.Evidence]
   var compact = false
+  @Environment(\.hubMediaAuth) private var hubMediaAuth
 
   var body: some View {
-    if !evidence.isEmpty {
+    let resolved = evidence.compactMap { item -> (label: String, url: URL)? in
+      guard let url = item.link(auth: hubMediaAuth) else { return nil }
+      return (item.label, url)
+    }
+    if !resolved.isEmpty {
       VStack(alignment: .leading, spacing: 3) {
         Text("Evidence")
           .font(compact ? .system(size: 10, weight: .semibold) : .caption.weight(.semibold))
           .foregroundStyle(WorkspaceTheme.muted)
           .accessibilityAddTraits(.isHeader)
-        ForEach(Array(evidence.enumerated()), id: \.offset) { _, item in
-          if let url = item.link {
-            Link("\(FleetDecisionPresentation.displayText(item.label)) ↗", destination: url)
-              .font(compact ? .system(size: 10) : .caption)
-          }
+        ForEach(Array(resolved.enumerated()), id: \.offset) { _, item in
+          Link("\(FleetDecisionPresentation.displayText(item.label)) ↗", destination: item.url)
+            .font(compact ? .system(size: 10) : .caption)
         }
       }
       .frame(maxWidth: .infinity, alignment: .leading)
@@ -982,16 +1367,28 @@ struct NeedsYouQuickReplies: View {
   }
 }
 
-/// Inline Before/After screenshot gallery for macOS Needs You inspector & cards.
+/// Inline media gallery for macOS Needs You inspector & cards:
+/// - `"image"` -> `AuthenticatedHubImage` inline thumbnail + lightbox
+/// - `"video"` -> clickable video tile + `AVKit` `VideoPlayer` sheet + `"Play Video over Tailscale"` `Link`
+/// - `"html"` -> HTML preview tile + `"Open Preview over Tailscale"` `Link`
 struct NeedsYouMediaGallery: View {
   let media: [FleetDecisionView.Media]
   var compact = false
 
   @Environment(\.hubMediaAuth) private var hubMediaAuth
-  @State private var selectedItem: FleetDecisionView.Media? = nil
+  @State private var selectedImageItem: FleetDecisionView.Media? = nil
+  @State private var selectedVideoItem: FleetDecisionView.Media? = nil
+
+  private var imageMedia: [FleetDecisionView.Media] {
+    media.filter { $0.resolvedMediaType == "image" }
+  }
+
+  private var nonImageMedia: [FleetDecisionView.Media] {
+    media.filter { $0.resolvedMediaType != "image" }
+  }
 
   private var pairedGroups: [(before: FleetDecisionView.Media, after: FleetDecisionView.Media)] {
-    let grouped = Dictionary(grouping: media.filter { $0.pairGroupId != nil }, by: { $0.pairGroupId! })
+    let grouped = Dictionary(grouping: imageMedia.filter { $0.pairGroupId != nil }, by: { $0.pairGroupId! })
     return grouped.keys.sorted().compactMap { key in
       guard let items = grouped[key],
             let before = items.first(where: { $0.kind == "before" }),
@@ -1000,9 +1397,9 @@ struct NeedsYouMediaGallery: View {
     }
   }
 
-  private var unpairedItems: [FleetDecisionView.Media] {
+  private var unpairedImages: [FleetDecisionView.Media] {
     let pairedIDs = Set(pairedGroups.flatMap { [$0.before.id, $0.after.id] })
-    return media.filter { !pairedIDs.contains($0.id) }
+    return imageMedia.filter { !pairedIDs.contains($0.id) }
   }
 
   var body: some View {
@@ -1011,7 +1408,7 @@ struct NeedsYouMediaGallery: View {
         ScrollView(.horizontal, showsIndicators: false) {
           HStack(spacing: 6) {
             ForEach(media) { item in
-              tile(item, height: 56, width: 92)
+              mediaTile(item, height: 56, width: 98)
             }
           }
         }
@@ -1022,33 +1419,39 @@ struct NeedsYouMediaGallery: View {
             after: InlineVisualItem(id: pair.after.id, url: pair.after.url, label: pair.after.label, kind: "after"),
             maxHeight: 190,
             onTapItem: { tapped in
-              selectedItem = tapped.id == pair.before.id ? pair.before : pair.after
+              selectedImageItem = tapped.id == pair.before.id ? pair.before : pair.after
             }
           )
         }
-        if !unpairedItems.isEmpty {
+        if !unpairedImages.isEmpty {
           ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: 8) {
-              ForEach(unpairedItems) { item in
-                tile(item, height: 108, width: 150)
+              ForEach(unpairedImages) { item in
+                mediaTile(item, height: 108, width: 150)
               }
+            }
+          }
+        }
+        if !nonImageMedia.isEmpty {
+          VStack(alignment: .leading, spacing: 6) {
+            ForEach(nonImageMedia) { item in
+              richNonImageRow(item)
             }
           }
         }
       }
     }
-    .sheet(item: $selectedItem) { item in
+    .sheet(item: $selectedImageItem) { item in
       VStack(spacing: 12) {
         HStack {
           Text(item.label ?? item.kind.capitalized)
             .font(.headline)
           Spacer()
-          if hubMediaAuth.isExternalURL(item.url),
-             let externalURL = hubMediaAuth.resolveURL(item.url) {
+          if let externalURL = item.resolvedPreviewURL(auth: hubMediaAuth) {
             Link("Open in Browser", destination: externalURL)
               .font(.caption)
           }
-          Button("Close") { selectedItem = nil }
+          Button("Close") { selectedImageItem = nil }
             .keyboardShortcut(.cancelAction)
         }
         AuthenticatedHubImage(
@@ -1063,19 +1466,40 @@ struct NeedsYouMediaGallery: View {
       .frame(minWidth: 420, minHeight: 300)
       .environment(\.hubMediaAuth, hubMediaAuth)
     }
-  }
-
-  private func badge(_ item: FleetDecisionView.Media) -> String {
-    switch item.kind.lowercased() {
-    case "before": return "Before"
-    case "after": return "After"
-    case "diff": return "Diff"
-    default: return item.label ?? "Screenshot"
+    .sheet(item: $selectedVideoItem) { item in
+      NeedsYouVideoPlayerSheet(item: item)
+        .environment(\.hubMediaAuth, hubMediaAuth)
     }
   }
 
-  private func tile(_ item: FleetDecisionView.Media, height: CGFloat, width: CGFloat?) -> some View {
-    Button { selectedItem = item } label: {
+  private func badge(_ item: FleetDecisionView.Media) -> String {
+    switch item.resolvedMediaType {
+    case "video": return "Video"
+    case "html": return "HTML"
+    default:
+      switch item.kind.lowercased() {
+      case "before": return "Before"
+      case "after": return "After"
+      case "diff": return "Diff"
+      default: return item.label ?? "Screenshot"
+      }
+    }
+  }
+
+  @ViewBuilder
+  private func mediaTile(_ item: FleetDecisionView.Media, height: CGFloat, width: CGFloat?) -> some View {
+    switch item.resolvedMediaType {
+    case "video":
+      videoTile(item, height: height, width: width)
+    case "html":
+      htmlTile(item, height: height, width: width)
+    default:
+      imageTile(item, height: height, width: width)
+    }
+  }
+
+  private func imageTile(_ item: FleetDecisionView.Media, height: CGFloat, width: CGFloat?) -> some View {
+    Button { selectedImageItem = item } label: {
       ZStack(alignment: .topLeading) {
         AuthenticatedHubImage(
           rawURL: item.url,
@@ -1100,5 +1524,181 @@ struct NeedsYouMediaGallery: View {
     }
     .buttonStyle(.plain)
     .help(item.label ?? badge(item))
+  }
+
+  private func videoTile(_ item: FleetDecisionView.Media, height: CGFloat, width: CGFloat?) -> some View {
+    Button { selectedVideoItem = item } label: {
+      ZStack {
+        RoundedRectangle(cornerRadius: 7, style: .continuous)
+          .fill(Color.black.opacity(0.82))
+        VStack(spacing: 4) {
+          Image(systemName: "play.circle.fill")
+            .font(.system(size: compact ? 18 : 24))
+            .foregroundStyle(.white)
+          Text(item.label ?? "Play Video")
+            .font(.system(size: 9.5, weight: .medium))
+            .foregroundStyle(.white.opacity(0.9))
+            .lineLimit(1)
+            .padding(.horizontal, 6)
+        }
+      }
+      .overlay(alignment: .topLeading) {
+        Text("Video")
+          .font(.system(size: 9.5, weight: .semibold))
+          .foregroundStyle(.white)
+          .padding(.horizontal, 6)
+          .padding(.vertical, 2)
+          .background(WorkspaceTheme.live, in: Capsule())
+          .padding(5)
+      }
+      .frame(maxWidth: width == nil ? .infinity : width, minHeight: height, maxHeight: height)
+      .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
+      .overlay(RoundedRectangle(cornerRadius: 7, style: .continuous).stroke(Color.primary.opacity(0.15), lineWidth: 1))
+    }
+    .buttonStyle(.plain)
+    .help(item.label ?? "Play Video")
+  }
+
+  @ViewBuilder
+  private func htmlTile(_ item: FleetDecisionView.Media, height: CGFloat, width: CGFloat?) -> some View {
+    let resolved = item.resolvedPreviewURL(auth: hubMediaAuth)
+    let tileBody = ZStack {
+      RoundedRectangle(cornerRadius: 7, style: .continuous)
+        .fill(WorkspaceTheme.surfaceFill)
+      VStack(spacing: 4) {
+        Image(systemName: "doc.richtext")
+          .font(.system(size: compact ? 16 : 20))
+          .foregroundStyle(WorkspaceTheme.live)
+        Text(item.label ?? "HTML Preview")
+          .font(.system(size: 9.5, weight: .medium))
+          .foregroundStyle(WorkspaceTheme.ink)
+          .lineLimit(1)
+          .padding(.horizontal, 6)
+      }
+    }
+    .overlay(alignment: .topLeading) {
+      Text("HTML")
+        .font(.system(size: 9.5, weight: .semibold))
+        .foregroundStyle(.white)
+        .padding(.horizontal, 6)
+        .padding(.vertical, 2)
+        .background(Color.blue.opacity(0.85), in: Capsule())
+        .padding(5)
+    }
+    .frame(maxWidth: width == nil ? .infinity : width, minHeight: height, maxHeight: height)
+    .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
+    .overlay(RoundedRectangle(cornerRadius: 7, style: .continuous).stroke(Color.primary.opacity(0.12), lineWidth: 1))
+
+    if let resolved {
+      Link(destination: resolved) {
+        tileBody
+      }
+      .help("Open Preview over Tailscale")
+    } else {
+      tileBody
+    }
+  }
+
+  @ViewBuilder
+  private func richNonImageRow(_ item: FleetDecisionView.Media) -> some View {
+    let isVideo = item.resolvedMediaType == "video"
+    let externalURL = item.resolvedPreviewURL(auth: hubMediaAuth)
+    HStack(spacing: 10) {
+      Image(systemName: isVideo ? "play.rectangle.fill" : "globe")
+        .font(.system(size: 16, weight: .semibold))
+        .foregroundStyle(isVideo ? WorkspaceTheme.live : Color.blue)
+        .frame(width: 28, height: 28)
+        .background((isVideo ? WorkspaceTheme.live : Color.blue).opacity(0.12), in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+
+      VStack(alignment: .leading, spacing: 2) {
+        Text(item.label ?? (isVideo ? "Video recording" : "Interactive HTML preview"))
+          .font(WorkspaceTheme.Typography.secondary.weight(.medium))
+          .foregroundStyle(WorkspaceTheme.ink)
+          .lineLimit(2)
+        Text(isVideo ? "Video artifact" : "HTML artifact")
+          .font(.caption2)
+          .foregroundStyle(WorkspaceTheme.muted)
+      }
+
+      Spacer(minLength: 6)
+
+      if isVideo {
+        WorkspaceActionButton(prominent: true, small: true) {
+          selectedVideoItem = item
+        } label: {
+          Label("Play", systemImage: "play.fill")
+        }
+        if let externalURL {
+          Link("Play Video over Tailscale ↗", destination: externalURL)
+            .font(.caption.weight(.medium))
+        }
+      } else if let externalURL {
+        Link("Open Preview over Tailscale ↗", destination: externalURL)
+          .font(.caption.weight(.semibold))
+      }
+    }
+    .padding(8)
+    .frame(maxWidth: .infinity, alignment: .leading)
+    .background(WorkspaceTheme.surfaceFill.opacity(0.55), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+    .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).stroke(WorkspaceTheme.edge.opacity(0.6), lineWidth: 0.75))
+  }
+}
+
+private struct NeedsYouVideoPlayerSheet: View {
+  let item: FleetDecisionView.Media
+  @Environment(\.dismiss) private var dismiss
+  @Environment(\.hubMediaAuth) private var hubMediaAuth
+  @State private var player: AVPlayer? = nil
+
+  var body: some View {
+    let playback = item.resolvedVideoPlayback(auth: hubMediaAuth)
+    VStack(spacing: 12) {
+      HStack {
+        Text(item.label ?? "Video Preview")
+          .font(.headline)
+        Spacer()
+        if let externalURL = playback?.externalPreviewURL {
+          Link("Play Video over Tailscale ↗", destination: externalURL)
+            .font(.caption.weight(.semibold))
+        }
+        Button("Close") { dismiss() }
+          .keyboardShortcut(.cancelAction)
+      }
+
+      if let player {
+        VideoPlayer(player: player)
+          .frame(minWidth: 520, minHeight: 320)
+          .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+      } else {
+        VStack(spacing: 8) {
+          Image(systemName: "video.slash")
+            .font(.title2)
+            .foregroundStyle(WorkspaceTheme.muted)
+          Text("Unable to resolve a playable Tailscale or Hub video URL.")
+            .font(.caption)
+            .foregroundStyle(WorkspaceTheme.muted)
+        }
+        .frame(minWidth: 420, minHeight: 240)
+      }
+    }
+    .padding(16)
+    .frame(minWidth: 560, minHeight: 380)
+    .onAppear {
+      guard let playback else { return }
+      if let token = playback.bearerToken {
+        let asset = AVURLAsset(
+          url: playback.url,
+          options: ["AVURLAssetHTTPHeaderFieldsKey": ["Authorization": "Bearer \(token)"]]
+        )
+        player = AVPlayer(playerItem: AVPlayerItem(asset: asset))
+      } else {
+        player = AVPlayer(url: playback.url)
+      }
+      player?.play()
+    }
+    .onDisappear {
+      player?.pause()
+      player = nil
+    }
   }
 }

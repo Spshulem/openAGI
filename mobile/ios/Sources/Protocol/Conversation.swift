@@ -134,9 +134,12 @@ public struct InlineVisualItem: Identifiable, Hashable, Codable, Sendable {
     public let kind: String
     public let pairGroupId: String?
     public let mimeType: String?
+    public let mediaType: String?
+    public let tailscaleUrl: String?
+    public let previewUrl: String?
 
     private enum CodingKeys: String, CodingKey {
-        case id, url, label, kind, pairGroupId, mimeType
+        case id, url, label, kind, pairGroupId, mimeType, mediaType, tailscaleUrl, previewUrl
     }
 
     public init(
@@ -145,31 +148,46 @@ public struct InlineVisualItem: Identifiable, Hashable, Codable, Sendable {
         label: String? = nil,
         kind: String? = nil,
         pairGroupId: String? = nil,
-        mimeType: String? = nil
+        mimeType: String? = nil,
+        mediaType: String? = nil,
+        tailscaleUrl: String? = nil,
+        previewUrl: String? = nil
     ) {
         let trimmedURL = url.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanedTailscale = tailscaleUrl?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let resolvedTailscale = (cleanedTailscale?.isEmpty == false) ? cleanedTailscale : nil
+        let cleanedPreview = previewUrl?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let resolvedPreview = (cleanedPreview?.isEmpty == false) ? cleanedPreview : nil
+        let effectiveURL = trimmedURL.isEmpty ? (resolvedPreview ?? resolvedTailscale ?? "") : trimmedURL
         let trimmedID = id.trimmingCharacters(in: .whitespacesAndNewlines)
         let cleanedLabel = label?.trimmingCharacters(in: .whitespacesAndNewlines)
         let resolvedLabel = (cleanedLabel?.isEmpty == false) ? cleanedLabel : nil
         let cleanedKind = kind?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         let resolvedKind = (cleanedKind?.isEmpty == false)
             ? cleanedKind!
-            : Self.inferKind(label: resolvedLabel, url: trimmedURL)
+            : Self.inferKind(label: resolvedLabel, url: effectiveURL)
         let cleanedPair = pairGroupId?.trimmingCharacters(in: .whitespacesAndNewlines)
         let cleanedMime = mimeType?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanedMediaType = mediaType?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
 
-        self.id = trimmedID.isEmpty ? trimmedURL : trimmedID
-        self.url = trimmedURL
+        self.id = trimmedID.isEmpty ? effectiveURL : trimmedID
+        self.url = effectiveURL
         self.label = resolvedLabel
         self.kind = resolvedKind
         self.pairGroupId = (cleanedPair?.isEmpty == false) ? cleanedPair : nil
         self.mimeType = (cleanedMime?.isEmpty == false) ? cleanedMime : nil
+        self.mediaType = (cleanedMediaType?.isEmpty == false) ? cleanedMediaType : nil
+        self.tailscaleUrl = resolvedTailscale
+        self.previewUrl = resolvedPreview
     }
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
-        let rawURL = (try? c.decode(String.self, forKey: .url))?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        guard !rawURL.isEmpty else {
+        let rawURL = (try? c.decodeIfPresent(String.self, forKey: .url))?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let rawTailscale = (try? c.decodeIfPresent(String.self, forKey: .tailscaleUrl))?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let rawPreview = (try? c.decodeIfPresent(String.self, forKey: .previewUrl))?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let hasAnyURL = !rawURL.isEmpty || (rawTailscale?.isEmpty == false) || (rawPreview?.isEmpty == false)
+        guard hasAnyURL else {
             throw DecodingError.dataCorruptedError(forKey: .url, in: c, debugDescription: "InlineVisualItem missing url")
         }
         let rawID = (try? c.decodeIfPresent(String.self, forKey: .id)) ?? ""
@@ -177,13 +195,62 @@ public struct InlineVisualItem: Identifiable, Hashable, Codable, Sendable {
         let rawKind = try? c.decodeIfPresent(String.self, forKey: .kind)
         let rawPair = try? c.decodeIfPresent(String.self, forKey: .pairGroupId)
         let rawMime = try? c.decodeIfPresent(String.self, forKey: .mimeType)
+        let rawMediaType = try? c.decodeIfPresent(String.self, forKey: .mediaType)
         self.init(
             id: rawID,
             url: rawURL,
             label: rawLabel,
             kind: rawKind,
             pairGroupId: rawPair,
-            mimeType: rawMime
+            mimeType: rawMime,
+            mediaType: rawMediaType,
+            tailscaleUrl: rawTailscale,
+            previewUrl: rawPreview
+        )
+    }
+
+    public var resolvedMediaType: String {
+        if let mediaType, !mediaType.isEmpty {
+            return mediaType
+        }
+        let lowerMime = mimeType?.lowercased() ?? ""
+        if lowerMime.hasPrefix("video/") { return "video" }
+        if lowerMime.hasPrefix("text/html") { return "html" }
+        let lowerKind = normalizedKind
+        if lowerKind == "video" { return "video" }
+        if lowerKind == "html" { return "html" }
+        let candidatePath = (previewUrl ?? tailscaleUrl ?? url)
+            .split(separator: "?", maxSplits: 1).first.map(String.init)?.lowercased() ?? ""
+        if candidatePath.hasSuffix(".mp4") || candidatePath.hasSuffix(".mov")
+            || candidatePath.hasSuffix(".m4v") || candidatePath.hasSuffix(".webm") {
+            return "video"
+        }
+        if candidatePath.hasSuffix(".html") || candidatePath.hasSuffix(".htm") {
+            return "html"
+        }
+        return "image"
+    }
+
+    public var preferredRawURL: String {
+        for candidate in [previewUrl, tailscaleUrl, url] {
+            if let trimmed = candidate?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty {
+                return trimmed
+            }
+        }
+        return url
+    }
+
+    public func asDecisionMedia() -> SupervisorDecisionView.Media {
+        SupervisorDecisionView.Media(
+            id: id,
+            kind: kind,
+            mediaType: resolvedMediaType,
+            mimeType: mimeType,
+            label: label,
+            url: url,
+            tailscaleUrl: tailscaleUrl,
+            previewUrl: previewUrl,
+            pairGroupId: pairGroupId
         )
     }
 
@@ -251,7 +318,10 @@ public struct InlineVisualItem: Identifiable, Hashable, Codable, Sendable {
                         label: current.label,
                         kind: current.kind,
                         pairGroupId: groupId,
-                        mimeType: current.mimeType
+                        mimeType: current.mimeType,
+                        mediaType: current.mediaType,
+                        tailscaleUrl: current.tailscaleUrl,
+                        previewUrl: current.previewUrl
                     )
                     let second = InlineVisualItem(
                         id: next.id,
@@ -259,7 +329,10 @@ public struct InlineVisualItem: Identifiable, Hashable, Codable, Sendable {
                         label: next.label,
                         kind: next.kind,
                         pairGroupId: groupId,
-                        mimeType: next.mimeType
+                        mimeType: next.mimeType,
+                        mediaType: next.mediaType,
+                        tailscaleUrl: next.tailscaleUrl,
+                        previewUrl: next.previewUrl
                     )
                     if curKind == "before" {
                         out.append(first)

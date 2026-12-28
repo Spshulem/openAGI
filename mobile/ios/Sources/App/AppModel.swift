@@ -1,5 +1,6 @@
 import Foundation
 import Observation
+import SupervisorChannelsKit
 import WidgetKit
 
 // RootTabView's six destinations (mobile/FEATURES.md's Navigation). A plain enum (not the `Tab` views
@@ -265,6 +266,8 @@ final class AppModel {
         var seen = Set<String>()
         return SupervisorFormat.allActionableCards(state).filter {
             !$0.id.isEmpty
+                && SupervisorAttentionCounting.isVisibleCompiledCard(status: $0.compiledDecision?.status, needsYou: $0.needsYou)
+                && ($0.compiledDecision?.isVisibleInInbox ?? true)
                 && seen.insert($0.id).inserted
                 && !Self.isCardTombstoned($0, tombstones: active)
         }
@@ -956,7 +959,7 @@ final class AppModel {
     var streamReconnectCount: Int { eventStream?.reconnectCount ?? 0 }
     var streamLastConnectedAt: Date? { eventStream?.lastConnectedAt }
 
-    private func handle(_ event: DaemonEvent) {
+    func handle(_ event: DaemonEvent) {
         switch event {
         case .taskUpdated, .taskAutoChanged:
             bumpTasksGeneration()
@@ -982,6 +985,19 @@ final class AppModel {
                 Task { await refreshData() }
             }
             Task { await conversations.refreshOpenChats() }
+        case .unknown(let name) where name == "compiled_decision_updated" || name == "compiled-decision-updated":
+            bumpFleetGeneration()
+            bumpInboxGeneration()
+            Task { await refreshFleet(force: true) }
+        case .unknown(let name) where name == "brief_updated" || name == "brief-updated":
+            bumpFleetGeneration()
+            bumpInboxGeneration()
+            Task {
+                async let fleetSync: Void = refreshFleet(force: true)
+                async let portfolioSync: Void = refreshPortfolio(force: true)
+                async let chatSync: Void = conversations.refreshOpenChats()
+                _ = await (fleetSync, portfolioSync, chatSync)
+            }
         case .unknown:
             break
         }
@@ -1050,7 +1066,10 @@ final class AppModel {
         }
         guard let fleet = latestFleetState else { return nil }
         let openCards = ownerDecisions
-        let openQuestions = fleet.questions.filter(\.needsYou)
+        let openQuestions = fleet.questions.filter {
+            SupervisorAttentionCounting.isVisibleCompiledCard(status: $0.compiledDecision?.status, needsYou: $0.needsYou)
+                && ($0.compiledDecision?.isVisibleInInbox ?? true)
+        }
         if let qid, !qid.isEmpty {
             let stillOpenInCards = openCards.contains { c in
                 c.questionId == qid || c.id == qid || c.id == "question:\(qid)"

@@ -1,33 +1,30 @@
 name: Windows and Linux downloads
 
 on:
-  pull_request:
-    types: [labeled, synchronize, reopened]
-    paths:
-      - 'scripts/package-runtime.mjs'
-      - 'scripts/smoke-runtime.mjs'
-      - 'test/runtime-downloads.test.js'
-      - 'test/runtime-smoke.test.js'
-      - '.github/workflows/runtime-downloads.yml'
   workflow_call:
+    inputs:
+      publish_release:
+        description: Attach packaged Windows/Linux runtimes to the GitHub Release (requires a vX.Y.Z tag ref)
+        type: boolean
+        required: false
+        default: false
   workflow_dispatch:
+    inputs:
+      publish_release:
+        description: Attach packaged Windows/Linux runtimes to the GitHub Release (requires a vX.Y.Z tag ref)
+        type: boolean
+        required: false
+        default: false
 
 concurrency:
-  group: runtime-downloads-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || github.run_id }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  group: runtime-downloads-${{ github.run_id }}
+  cancel-in-progress: false
 
 permissions:
   contents: read
 
 jobs:
   package:
-    if: >-
-      github.event_name == 'workflow_dispatch' || github.event_name == 'workflow_call' ||
-      github.event_name == 'push' ||
-      (github.event_name == 'pull_request' && !github.event.pull_request.draft && (
-        (github.event.action == 'labeled' && github.event.label.name == 'run-runtime-ci') ||
-        (github.event.action != 'labeled' && contains(github.event.pull_request.labels.*.name, 'run-runtime-ci'))
-      ))
     strategy:
       fail-fast: false
       matrix:
@@ -49,7 +46,7 @@ jobs:
           ref: ${{ github.ref }}
           fetch-depth: 0
       - name: Require a matching release tag on main
-        if: github.event_name == 'push' && github.ref_type == 'tag'
+        if: inputs.publish_release && github.ref_type == 'tag'
         shell: bash
         env:
           RELEASE_TAG: ${{ github.ref_name }}
@@ -123,7 +120,7 @@ jobs:
           retention-days: 7
 
   publish:
-    if: github.event_name == 'push' && github.ref_type == 'tag'
+    if: inputs.publish_release && github.ref_type == 'tag'
     needs: package
     runs-on: ubuntu-latest
     timeout-minutes: 5

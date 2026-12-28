@@ -243,7 +243,7 @@ for (const composer of COMPOSERS) test(`check-in replay: grouped sub-decisions, 
     assert.match(text, /The video:\n- \*\*Record narrated video\*\*\n- \*\*Use public screenshots\*\*\nApp Home:\n- \*\*Add welcome message\*\*\n- \*\*Leave warning\*\*\n/);
     assert.doesNotMatch(text, /not stated/i);
   }
-  assert.match(text, /Where it stands:\*\* Once I have both answers, I'll update the video field/);
+  assert.match(text, /(?:Situation|Where it stands):\*\* Once I have both answers, I'll update the video field/);
   assert.doesNotMatch(text.replace(/\]\(\/fleet\?q=[^)]+\)/g, "]"), /…eady|Decisions I need from you|needs your call|session hit an error|Got it|waiting on you|\bfq_/);
 });
 

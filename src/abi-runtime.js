@@ -182,8 +182,10 @@ export class AbiRuntime {
     this.computerUseLog = options.computerUseLog ?? new ComputerUseLog({
       dir: options.dataDir ? path.join(options.dataDir, "computer-use") : undefined
     });
+    const resolvedMediaDataDir = options.dataDir ?? resolveDataDir();
     this.mediaStore = options.mediaStore ?? new MediaStore({
-      dataDir: options.dataDir ?? null,
+      dataDir: resolvedMediaDataDir,
+      mediaDir: path.join(resolvedMediaDataDir, "media"),
       ...(options.mediaStoreOptions ?? {})
     });
     this.skills = options.skills ?? null;
@@ -1756,7 +1758,7 @@ export class AbiRuntime {
         // routine can read and run skills; it is not owner authority, so
         // approval-gated tools still queue for the owner.
         ownerSchedule: input.createdBy === "owner",
-        ...(portfolioCadence ? { isolatedContext: true, toolAllowlist: ["fleet_portfolio"] } : {})
+        ...(portfolioCadence ? { isolatedContext: true, toolAllowlist: ["fleet_portfolio"], maxOutputTokens: 16_000 } : {})
       });
     } catch (error) {
       const errMsg = String(error?.message ?? error ?? "unknown error");
@@ -1866,14 +1868,22 @@ export class AbiRuntime {
     ) {
       try {
         const isBrief = isPortfolioBriefJob(job);
-        const maxChars = isBrief ? 16_000 : 4_000;
+        const maxChars = isBrief ? 64_000 : 4_000;
         const heading = input.project
           ? `**Scheduled check — ${input.project} (${job.name ?? "Routine"})**`
           : `**Scheduled check — ${job.name ?? "Routine"}**`;
         const replyMedia = Array.isArray(result?.media) && result.media.length > 0
           ? result.media
           : (Array.isArray(result?.metadata?.media) && result.metadata.media.length > 0 ? result.metadata.media : null);
-        const receipt = await post.call(fleet, `${heading}\n${trimmedReply.slice(0, maxChars)}`, {
+        const bodyText = (() => {
+          if (trimmedReply.length <= maxChars) return trimmedReply;
+          const head = trimmedReply.slice(0, maxChars);
+          const nl = head.lastIndexOf("\n");
+          if (nl > maxChars * 0.7) return `${head.slice(0, nl).trimEnd()}\n\n_(truncated cleanly at ${maxChars.toLocaleString("en-US")} characters)_`;
+          const sp = head.lastIndexOf(" ");
+          return `${(sp > maxChars * 0.7 ? head.slice(0, sp) : head).trimEnd()}…`;
+        })();
+        const receipt = await post.call(fleet, `${heading}\n${bodyText}`, {
           ...(cadence ? { messageId: createId("msg_brief") } : {}),
           alreadyPersistedLocally: alreadyInSupervisorChat,
           dedupeKey: `cron:${job.id}:${Math.floor(Date.now() / 60_000)}`,

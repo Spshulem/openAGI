@@ -1,6 +1,5 @@
 import Foundation
 import SupervisorChannelsKit
-import SupervisorChannelsKit
 
 // Everything the Supervisor screen decides about words and order, kept pure
 // so it can be pinned by tests: health order, thread names, state labels in
@@ -427,15 +426,34 @@ enum SupervisorFormat {
         return minutes <= 0 ? "just now" : RelativeTime.compact(minutes: minutes) + " ago"
     }
 
+    static func isVisibleCard(_ card: SupervisorCard) -> Bool {
+        !card.id.isEmpty && card.isVisibleCompiledDecision
+    }
+
+    static func isVisibleQuestion(_ question: FleetQuestion) -> Bool {
+        !question.id.isEmpty
+            && SupervisorAttentionCounting.isVisibleCompiledCard(status: question.compiledDecision?.status, needsYou: question.needsYou)
+            && (question.compiledDecision?.isVisibleInInbox ?? true)
+    }
+
     // Duet card deck: uses the daemon's enriched `cards` when present, or
     // synthesizes equivalent cards from `questions` + `snapshot.threads` when
     // connected to an older daemon or UI test fixture.
     static func resolvedCards(_ state: FleetState) -> [SupervisorCard] {
-        let cards = state.cards.filter { !$0.id.isEmpty && SupervisorAttentionCounting.isActionable(needsYou: $0.needsYou) }
+        let cards = state.cards.filter(isVisibleCard)
         if !cards.isEmpty { return cards }
+        var hiddenQuestionIDs = Set<String>()
+        for card in state.cards where !isVisibleCard(card) {
+            if let qid = nonBlank(card.questionId) {
+                hiddenQuestionIDs.insert(qid)
+            } else if card.id.hasPrefix("question:") {
+                let stripped = String(card.id.dropFirst("question:".count))
+                if !stripped.isEmpty { hiddenQuestionIDs.insert(stripped) }
+            }
+        }
         let threads = state.snapshot?.threads ?? []
         return state.questions
-            .filter { !$0.id.isEmpty && SupervisorAttentionCounting.isActionable(needsYou: $0.needsYou) }
+            .filter { isVisibleQuestion($0) && !hiddenQuestionIDs.contains($0.id) }
             .map { synthesizeCard(from: $0, threads: threads) }
     }
 
@@ -444,11 +462,18 @@ enum SupervisorFormat {
     // `questionId` / `id`), sorted highest-priority and newest first so Inbox
     // never truncates the full Needs You count.
     static func allActionableCards(_ state: FleetState) -> [SupervisorCard] {
-        let actionableCards = state.cards.filter { !$0.id.isEmpty && SupervisorAttentionCounting.isActionable(needsYou: $0.needsYou) }
+        let actionableCards = state.cards.filter(isVisibleCard)
         var seenCardIDs = Set<String>()
         var seenQuestionIDs = Set<String>()
         var merged: [SupervisorCard] = []
         merged.reserveCapacity(actionableCards.count + state.questions.count)
+
+        for card in state.cards where !isVisibleCard(card) {
+            let syntheticQuestion = card.id.hasPrefix("question:") ? String(card.id.dropFirst("question:".count)) : nil
+            if let qid = nonBlank(card.questionId) ?? nonBlank(syntheticQuestion) {
+                seenQuestionIDs.insert(qid)
+            }
+        }
 
         for card in actionableCards {
             guard seenCardIDs.insert(card.id).inserted else { continue }
@@ -460,8 +485,7 @@ enum SupervisorFormat {
 
         let threads = state.snapshot?.threads ?? []
         for question in state.questions {
-            guard !question.id.isEmpty,
-                  SupervisorAttentionCounting.isActionable(needsYou: question.needsYou) else {
+            guard isVisibleQuestion(question) else {
                 continue
             }
             let syntheticID = "question:\(question.id)"
@@ -508,7 +532,13 @@ enum SupervisorFormat {
         let cardID = "question:\(question.id)"
         let cardKind = isReady ? "merge_ready" : "agent_decision"
         let cardKindLabel = isReady ? "PR ready" : "Needs your decision"
-        let cardHeadline = nonBlank(question.decisionHeadline)
+        let fullCompiled: CompiledDecision? = {
+            guard let compiled = question.compiledDecision else { return nil }
+            let hasContent = !compiled.title.isEmpty || !compiled.ask.isEmpty || !compiled.situation.isEmpty
+            return hasContent ? compiled : nil
+        }()
+        let cardHeadline = nonBlank(fullCompiled?.title)
+            ?? nonBlank(question.decisionHeadline)
             ?? nonBlank(question.title)
             ?? thread.map(name)
             ?? "Needs review"
@@ -532,29 +562,30 @@ enum SupervisorFormat {
             kindLabel: cardKindLabel,
             headline: cardHeadline,
             needsYou: question.needsYou,
-            decisionHeadline: question.decisionHeadline,
-            decisionFact: question.decisionFact,
+            decisionHeadline: fullCompiled?.title ?? question.decisionHeadline,
+            decisionFact: fullCompiled?.blocker ?? question.decisionFact,
             decisionSource: question.decisionSource,
             decisionAction: question.decisionAction,
             remainingItemIds: question.remainingItemIds,
             decisionItems: question.decisionItems,
             sessionTitle: nonBlank(thread?.title),
-            summary: nonBlank(question.body),
+            summary: nonBlank(fullCompiled?.situation) ?? nonBlank(question.body),
             agentSummary: nonBlank(thread?.lastAgentText),
             threadKey: primaryKey,
             threadKeys: keys,
             repo: thread?.repo,
             branch: thread?.branch,
             workspace: cleanWorkspace(thread?.workspace),
-            prRef: question.prRef ?? thread?.pr?.ref,
-            prUrl: thread?.pr?.url,
-            ciState: thread?.pr?.ci?.state,
+            prRef: fullCompiled?.pr?.ref ?? question.prRef ?? thread?.pr?.ref,
+            prUrl: fullCompiled?.pr?.url ?? thread?.pr?.url,
+            ciState: fullCompiled?.pr?.ciState ?? thread?.pr?.ci?.state,
             noticedAt: question.createdAt,
             options: options,
             primaryAction: primary,
             secondaryAction: SupervisorCardAction(op: "defer", label: "Later"),
             prContext: cardPRContext,
-            project: nonBlank(thread?.project)
+            project: nonBlank(fullCompiled?.project) ?? nonBlank(thread?.project),
+            compiledDecision: fullCompiled
         )
     }
 

@@ -528,7 +528,7 @@ export function prReadiness(pr, localGit) {
   // GitHub computes mergeability lazily; unknown is never "ready".
   else if (!pr.mergeable || pr.mergeable === "UNKNOWN" || !pr.mergeState || pr.mergeState === "UNKNOWN") blockers.push("mergeability unknown");
   if (pr.codexReview?.reviewedHead === false) blockers.push("Codex review not on head");
-  if (pr.qa?.required === true && pr.qa?.freshOnHead !== true) blockers.push("UI QA missing");
+  if (pr.qa?.required === true && pr.qa?.freshOnHead !== true) blockers.push("Current head commit has no verified UI QA / visual preview yet");
   if (pr.isDraft) blockers.push("draft");
   if (pr.stackParent) blockers.push(`waiting for parent PR ${pr.stackParent}`);
   else if (pr.defaultBranch && pr.baseRef !== pr.defaultBranch) blockers.push("verify non-default target branch");

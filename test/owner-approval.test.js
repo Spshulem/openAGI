@@ -414,3 +414,89 @@ test("spokenSummary trims trailing colons and 'try again' after a dropped comput
   const blocked = await h.registry.invoke("start_computer_use_session", { goal: "Inspect window" }, unrelatedCtx);
   assert.equal(blocked.result.status, "awaiting_owner_confirmation");
 });
+
+test("single-word 'authorized' direct reply approves non-red-line card actions on model check-ins but still holds red lines", async (t) => {
+  const h = harness(t);
+  let cardActs = 0;
+  let answers = 0;
+  h.registry.register({
+    name: "fleet_act_card",
+    needsConfirmation: true,
+    supervisorAutoApprove: true,
+    summarize: (args) => `${args.actionLabel ?? args.op} on "${args.headline ?? args.cardId}"`,
+    handler: async () => { cardActs += 1; return { ok: true }; }
+  });
+  h.registry.register({
+    name: "fleet_answer_question",
+    needsConfirmation: true,
+    supervisorAutoApprove: true,
+    summarize: (args) => `Answer "${args.title ?? args.questionId}" with: ${args.answer}`,
+    handler: async () => { answers += 1; return { ok: true }; }
+  });
+
+  const makeReplyCtx = (intent) => {
+    const ctx = h.ownerContext("phone", intent);
+    ctx.__turn.untrusted = true;
+    ctx.__turn.repliedToAssistant = true;
+    ctx.__turn.modelCheckinPending = true;
+    ctx.__turn.previousAssistantText = "12. Review tooling\nOptions:\n- Authorize setup (recommended)\nReply: \"Authorize\"";
+    return ctx;
+  };
+
+  // Single-word "authorized" on non-red-line primary / answer succeeds directly
+  const r1 = await h.registry.invoke("fleet_act_card", { cardId: "fq_setup", op: "primary", actionLabel: "Authorize setup now", headline: "Restore review access" }, makeReplyCtx("authorized"));
+  assert.equal(r1.ok, true);
+  assert.equal(r1.result.ok, true);
+  assert.equal(cardActs, 1);
+
+  const r2 = await h.registry.invoke("fleet_answer_question", { questionId: "fq_setup", answer: "Authorize setup now", title: "Restore review access" }, makeReplyCtx("approved"));
+  assert.equal(r2.ok, true);
+  assert.equal(r2.result.ok, true);
+  assert.equal(answers, 1);
+
+  // Hard Red Line card answer (merge / deploy / delete) MUST still demand confirmation
+  const rRed = await h.registry.invoke("fleet_act_card", { cardId: "fq_merge", op: "primary", actionLabel: "Merge PR #123 into main", headline: "Merge PR #123" }, makeReplyCtx("authorized"));
+  assert.equal(rRed.result.status, "awaiting_owner_confirmation");
+  assert.equal(cardActs, 1);
+
+  const rRed2 = await h.registry.invoke("fleet_act_card", { cardId: "fq_del", op: "answer", value: "Delete production bucket", headline: "Cleanup" }, makeReplyCtx("authorized"));
+  assert.equal(rRed2.result.status, "awaiting_owner_confirmation");
+  assert.equal(cardActs, 1);
+});
+
+test("confirmSpoken grants approvedSessionPivot when approved fleet_act_card leaves question open or nonResolving, and agent-host forwards maxOutputTokens", async (t) => {
+  const { AgentHost } = await import("../src/agent-host.js");
+  const { ownerPrincipal } = await import("../src/owner-authority.js");
+  const h = harness(t);
+  h.registry.register({
+    name: "fleet_act_card",
+    needsConfirmation: true,
+    supervisorAutoApprove: true,
+    summarize: (args) => `Authorize setup now on ${args.cardId}`,
+    handler: async () => ({ nonResolving: true, questionStatus: "open" })
+  });
+  const passiveCtx = { ...h.ownerContext("phone", "what is open?"), sessionId: "devices:supervisor:main" };
+  passiveCtx.__turn.untrusted = true;
+  const held = await h.registry.invoke("fleet_act_card", { cardId: "fq_64555192f21642cb", op: "primary" }, passiveCtx);
+  assert.equal(held.result.status, "awaiting_owner_confirmation");
+  const action = h.store.get(held.result.actionId);
+  const host = Object.create(AgentHost.prototype);
+  host.runtime = {
+    pendingActions: h.store,
+    tools: h.registry,
+    executeApprovedAction: async () => ({
+      invokeResult: { ok: true, result: { nonResolving: true, questionStatus: "open" } }
+    })
+  };
+  const receipt = await host.confirmSpoken(
+    { decision: "approve", code: action.confirmCode },
+    { sessionId: "devices:supervisor:main", sinceIso: null, principal: ownerPrincipal("phone", "p1") }
+  );
+  assert.equal(receipt.status, "done");
+  assert.equal(receipt.approvedSessionPivot, true);
+
+  // Confirm agent-host.js forwards maxOutputTokens even when supervisorReview is false
+  const fs = await import("node:fs");
+  const src = fs.readFileSync(new URL("../src/agent-host.js", import.meta.url), "utf8");
+  assert.match(src, /\.\.\.\(Number\(options\.maxOutputTokens\) > 0 \? \{ maxOutputTokens: Number\(options\.maxOutputTokens\) \} : \{\}\)/);
+});

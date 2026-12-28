@@ -5,8 +5,9 @@ import { sanitizeDispatchedAgents } from "./dispatched-agents.js";
 import { MEDIA_ID_RE } from "./media-store.js";
 import { sanitizeStoredReplySpans } from "./reply-spans.js";
 
-const HUB_MEDIA_URL_RE = /^\/api\/media\/(med_[a-f0-9]{16,32})$/;
-const SAFE_MEDIA_MIME_RE = /^image\/(png|jpeg|webp|gif)$/i;
+const HUB_MEDIA_URL_RE = /^\/api\/media\/(med_[a-f0-9]{16,32})(?:\?mt=[A-Za-z0-9._-]+)?$/;
+const SAFE_MEDIA_MIME_RE = /^(?:image\/(png|jpeg|webp|gif)|video\/(mp4|quicktime|webm|x-m4v)|text\/html)$/i;
+const SAFE_MEDIA_TYPES = new Set(["image", "video", "html"]);
 const MAX_VISUAL_MEDIA = 12;
 
 function sanitizeVisualMediaUrl(rawUrl) {
@@ -36,7 +37,9 @@ export function normalizeVisualMedia(raw) {
     const hubMatch = HUB_MEDIA_URL_RE.exec(url);
     const id = typeof item.id === "string" && MEDIA_ID_RE.test(item.id.trim())
       ? item.id.trim()
-      : (hubMatch ? hubMatch[1] : null);
+      : (typeof item.mediaId === "string" && MEDIA_ID_RE.test(item.mediaId.trim())
+          ? item.mediaId.trim()
+          : (hubMatch ? hubMatch[1] : null));
     const label = typeof item.label === "string" && item.label.trim()
       ? item.label.trim().slice(0, 200)
       : null;
@@ -46,11 +49,25 @@ export function normalizeVisualMedia(raw) {
     const pairGroupId = typeof item.pairGroupId === "string" && item.pairGroupId.trim()
       ? item.pairGroupId.trim().slice(0, 80)
       : null;
-    const rawMime = typeof item.mimeType === "string" ? item.mimeType.trim().toLowerCase() : "";
-    const mimeType = SAFE_MEDIA_MIME_RE.test(rawMime) ? rawMime : null;
+    const rawMimeFull = typeof item.mimeType === "string" ? item.mimeType.trim().toLowerCase() : "";
+    const rawMimeBase = rawMimeFull.split(";")[0].trim();
+    const mimeType = SAFE_MEDIA_MIME_RE.test(rawMimeBase)
+      ? (rawMimeBase === "text/html" && rawMimeFull.includes("charset=utf-8") ? "text/html; charset=utf-8" : rawMimeBase)
+      : null;
+    const rawMediaType = typeof item.mediaType === "string" ? item.mediaType.trim().toLowerCase() : "";
+    const mediaType = SAFE_MEDIA_TYPES.has(rawMediaType) ? rawMediaType : null;
+    const tailscaleUrl = sanitizeVisualMediaUrl(item.tailscaleUrl);
+    const previewUrl = sanitizeVisualMediaUrl(item.previewUrl);
+    const byteSize = Number.isSafeInteger(item.byteSize) && item.byteSize >= 0
+      ? item.byteSize
+      : (Number.isSafeInteger(item.bytes) && item.bytes >= 0 ? item.bytes : null);
     out.push({
       ...(id ? { id } : {}),
       url,
+      ...(mediaType ? { mediaType } : {}),
+      ...(tailscaleUrl ? { tailscaleUrl } : {}),
+      ...(previewUrl ? { previewUrl } : {}),
+      ...(byteSize !== null ? { byteSize } : {}),
       ...(label ? { label } : {}),
       ...(kind ? { kind } : {}),
       ...(pairGroupId ? { pairGroupId } : {}),
@@ -408,6 +425,122 @@ export function synthesizeDecisionCardsFromProactiveText(textBody, { messageId =
   }]);
 }
 
+function sanitizeCompiledDecisionOption(o) {
+  if (!o || typeof o !== "object" || Array.isArray(o)) return null;
+  const label = typeof o.label === "string" ? o.label.trim().slice(0, 200) : "";
+  const replyRaw = typeof o.reply === "string" && o.reply.trim()
+    ? o.reply
+    : (typeof o.value === "string" ? o.value : "");
+  const reply = replyRaw.trim().slice(0, 500);
+  if (!label || !reply) return null;
+  const st = String(o.style ?? "").trim().toLowerCase();
+  const out = {
+    label,
+    reply,
+    style: DECISION_OPTION_STYLES.has(st) ? st : "secondary"
+  };
+  if (typeof o.id === "string" && o.id.trim()) out.id = o.id.trim().slice(0, 120);
+  if (typeof o.value === "string" && o.value.trim()) out.value = o.value.trim().slice(0, 500);
+  for (const field of ["summary", "tradeoffs", "consequence", "after", "undoHow", "recommendedBecause", "inputPrompt"]) {
+    if (typeof o[field] === "string" && o[field].trim()) out[field] = o[field].trim().slice(0, 4000);
+  }
+  if (["easy", "hard", "impossible"].includes(o.undo)) out.undo = o.undo;
+  if (typeof o.adminBypass === "boolean") out.adminBypass = o.adminBypass;
+  if (typeof o.recommended === "boolean") out.recommended = o.recommended;
+  if (typeof o.requiresInput === "boolean") out.requiresInput = o.requiresInput;
+  return out;
+}
+
+function sanitizeCompiledDecision(raw) {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const status = ["ready", "enriching", "auto_handled", "unreachable"].includes(raw.status) ? raw.status : null;
+  const verdict = ["needs_owner", "auto_handle", "duplicate_or_resolved"].includes(raw.verdict) ? raw.verdict : null;
+  if (!status && !verdict && typeof raw.title !== "string" && typeof raw.ask !== "string") return null;
+  const copyStr = (v, max = 8000) => (typeof v === "string" && v.trim() ? v.trim().slice(0, max) : null);
+  const out = {
+    ...(Number.isSafeInteger(raw.version) ? { version: raw.version } : {}),
+    ...(copyStr(raw.questionId, 120) ? { questionId: copyStr(raw.questionId, 120) } : {}),
+    ...(copyStr(raw.threadKey, 200) ? { threadKey: copyStr(raw.threadKey, 200) } : {}),
+    ...(status ? { status } : {}),
+    ...(verdict ? { verdict } : {}),
+    ...(copyStr(raw.compiledAt, 64) ? { compiledAt: copyStr(raw.compiledAt, 64) } : {}),
+    ...(copyStr(raw.sourceHash, 128) ? { sourceHash: copyStr(raw.sourceHash, 128) } : {}),
+    ...(copyStr(raw.project, 200) ? { project: copyStr(raw.project, 200) } : {}),
+    ...(copyStr(raw.subchannel, 200) ? { subchannel: copyStr(raw.subchannel, 200) } : {}),
+    ...(copyStr(raw.title, 300) ? { title: copyStr(raw.title, 300) } : {}),
+    ...(copyStr(raw.situation, 16000) ? { situation: copyStr(raw.situation, 16000) } : {}),
+    ...(copyStr(raw.blocker, 8000) ? { blocker: copyStr(raw.blocker, 8000) } : {}),
+    ...(copyStr(raw.ask, 4000) ? { ask: copyStr(raw.ask, 4000) } : {}),
+    ...(copyStr(raw.goal, 4000) ? { goal: copyStr(raw.goal, 4000) } : {})
+  };
+  if (raw.pr && typeof raw.pr === "object" && !Array.isArray(raw.pr)) {
+    const prUrl = sanitizeVisualMediaUrl(raw.pr.url);
+    out.pr = {
+      ...(copyStr(raw.pr.ref, 200) ? { ref: copyStr(raw.pr.ref, 200) } : {}),
+      ...(copyStr(raw.pr.repo, 200) ? { repo: copyStr(raw.pr.repo, 200) } : {}),
+      ...(Number.isSafeInteger(raw.pr.number) ? { number: raw.pr.number } : {}),
+      ...(prUrl ? { url: prUrl } : {}),
+      ...(copyStr(raw.pr.title, 500) ? { title: copyStr(raw.pr.title, 500) } : {}),
+      ...(copyStr(raw.pr.state, 40) ? { state: copyStr(raw.pr.state, 40) } : {}),
+      ...(typeof raw.pr.isDraft === "boolean" ? { isDraft: raw.pr.isDraft } : {}),
+      ...(copyStr(raw.pr.headRef, 200) ? { headRef: copyStr(raw.pr.headRef, 200) } : {}),
+      ...(copyStr(raw.pr.baseRef, 200) ? { baseRef: copyStr(raw.pr.baseRef, 200) } : {}),
+      ...(copyStr(raw.pr.ciState, 60) ? { ciState: copyStr(raw.pr.ciState, 60) } : {}),
+      ...(copyStr(raw.pr.mergeStateStatus, 60) ? { mergeStateStatus: copyStr(raw.pr.mergeStateStatus, 60) } : {}),
+      ...(copyStr(raw.pr.reviewDecision, 60) ? { reviewDecision: copyStr(raw.pr.reviewDecision, 60) } : {}),
+      ...(Number.isSafeInteger(raw.pr.unresolvedThreads) ? { unresolvedThreads: raw.pr.unresolvedThreads } : {}),
+      ...(copyStr(raw.pr.userStory, 8000) ? { userStory: copyStr(raw.pr.userStory, 8000) } : {}),
+      ...(copyStr(raw.pr.diffSummary, 8000) ? { diffSummary: copyStr(raw.pr.diffSummary, 8000) } : {})
+    };
+  }
+  if (Array.isArray(raw.options)) {
+    out.options = raw.options.map(sanitizeCompiledDecisionOption).filter(Boolean).slice(0, 8);
+  }
+  if (raw.recommendation && typeof raw.recommendation === "object" && !Array.isArray(raw.recommendation)) {
+    out.recommendation = {
+      optionValue: copyStr(raw.recommendation.optionValue, 500),
+      label: copyStr(raw.recommendation.label, 200),
+      rationale: copyStr(raw.recommendation.rationale, 4000),
+      confidence: ["high", "medium", "low", "none"].includes(raw.recommendation.confidence)
+        ? raw.recommendation.confidence
+        : "none"
+    };
+  }
+  if (Array.isArray(raw.media)) {
+    out.media = normalizeVisualMedia(raw.media);
+  }
+  if (Array.isArray(raw.links)) {
+    out.links = raw.links
+      .filter((l) => l && typeof l === "object" && typeof l.url === "string")
+      .map((l) => {
+        const cleanUrl = sanitizeVisualMediaUrl(l.url);
+        if (!cleanUrl) return null;
+        return {
+          label: copyStr(l.label, 200) ?? cleanUrl,
+          url: cleanUrl,
+          kind: ["pr", "preview", "tailscale", "repo", "other"].includes(l.kind) ? l.kind : "other"
+        };
+      })
+      .filter(Boolean)
+      .slice(0, 12);
+  }
+  if (raw.autoHandle && typeof raw.autoHandle === "object" && !Array.isArray(raw.autoHandle)) {
+    out.autoHandle = {
+      eligible: raw.autoHandle.eligible === true,
+      action: copyStr(raw.autoHandle.action, 2000),
+      reason: copyStr(raw.autoHandle.reason, 2000),
+      crossedRedLine: raw.autoHandle.crossedRedLine === true,
+      redLineCode: copyStr(raw.autoHandle.redLineCode, 80),
+      executedAt: copyStr(raw.autoHandle.executedAt, 64),
+      executionDetail: copyStr(raw.autoHandle.executionDetail, 2000)
+    };
+  }
+  if (raw.critic && typeof raw.critic === "object" && !Array.isArray(raw.critic)) {
+    out.critic = raw.critic;
+  }
+  return out;
+}
+
 export function normalizeDecisionCards(raw) {
   if (!Array.isArray(raw) || raw.length === 0) return [];
   const out = [];
@@ -415,7 +548,7 @@ export function normalizeDecisionCards(raw) {
   for (let i = 0; i < raw.length && out.length < MAX_DECISION_CARDS; i += 1) {
     const card = raw[i];
     if (!card || typeof card !== "object" || Array.isArray(card)) continue;
-    const title = typeof card.title === "string" ? card.title.trim().slice(0, 120) : "";
+    const title = typeof card.title === "string" ? card.title.trim().slice(0, 240) : "";
     if (!title) continue;
     const rawId = typeof card.id === "string" && /^[\w.:-]{1,80}$/.test(card.id.trim())
       ? card.id.trim()
@@ -425,7 +558,7 @@ export function normalizeDecisionCards(raw) {
     const rawKind = typeof card.kind === "string" ? card.kind.trim().toLowerCase() : "";
     const kind = DECISION_CARD_KINDS.has(rawKind) ? rawKind : "choice";
     const summary = typeof card.summary === "string" && card.summary.trim()
-      ? card.summary.trim().slice(0, 320)
+      ? card.summary.trim().slice(0, 4000)
       : null;
     const before = normalizeComparisonSide(card.before, "Before");
     const after = normalizeComparisonSide(card.after, "After");
@@ -433,15 +566,15 @@ export function normalizeDecisionCards(raw) {
       ? card.badges
           .filter((b) => b && typeof b === "object" && typeof b.label === "string" && b.label.trim())
           .map((b) => ({
-            label: b.label.trim().slice(0, 40),
+            label: b.label.trim().slice(0, 60),
             tone: DECISION_BADGE_TONES.has(String(b.tone ?? "").trim().toLowerCase())
               ? String(b.tone).trim().toLowerCase()
               : "neutral"
           }))
-          .slice(0, 4)
+          .slice(0, 6)
       : [];
     const recommendation = typeof card.recommendation === "string" && card.recommendation.trim()
-      ? card.recommendation.trim().slice(0, 220)
+      ? card.recommendation.trim().slice(0, 4000)
       : null;
     const media = normalizeVisualMedia(card.media);
     const targetThreadKey = typeof card.targetThreadKey === "string" && card.targetThreadKey.trim()
@@ -455,17 +588,11 @@ export function normalizeDecisionCards(raw) {
       : null;
     const options = Array.isArray(card.options)
       ? card.options
-          .filter((o) => o && typeof o === "object" && typeof o.label === "string" && o.label.trim() && typeof o.reply === "string" && o.reply.trim())
-          .map((o) => {
-            const st = String(o.style ?? "").trim().toLowerCase();
-            return {
-              label: o.label.trim().slice(0, 60),
-              reply: o.reply.trim().slice(0, 240),
-              style: DECISION_OPTION_STYLES.has(st) ? st : "secondary"
-            };
-          })
-          .slice(0, 5)
+          .map(sanitizeCompiledDecisionOption)
+          .filter(Boolean)
+          .slice(0, 8)
       : [];
+    const compiledDecision = sanitizeCompiledDecision(card.compiledDecision);
     const rawResolved = typeof card.resolvedStatus === "string" ? card.resolvedStatus.trim().toLowerCase() : "";
     const resolvedStatus = RESOLVED_DECISION_STATUSES.has(rawResolved) ? rawResolved : null;
     out.push({
@@ -482,6 +609,7 @@ export function normalizeDecisionCards(raw) {
       ...(questionId ? { questionId } : {}),
       ...(envName ? { envName } : {}),
       ...(options.length ? { options } : {}),
+      ...(compiledDecision ? { compiledDecision } : {}),
       ...(resolvedStatus ? { resolvedStatus } : {})
     });
   }
@@ -766,7 +894,7 @@ export function appendSharedThreadMessages(
       throw fail("invalid_messages", 400, "Message role must be user or assistant.");
     }
     const rawText = typeof item.text === "string" ? item.text : typeof item.content === "string" ? item.content : "";
-    const text = rawText.trim().slice(0, 16000);
+    const text = rawText.trim().slice(0, 64000);
     if (!text) throw fail("invalid_messages", 400, "Message text is required.");
     let id = null;
     if (item.id !== undefined && item.id !== null) {
@@ -884,7 +1012,7 @@ function projectMessage(m, { pendingActions = null, fleetStore = null, fleetStat
     ? reconcileLiveDecisionCards(rawDecisionCards, m.metadata?.pendingApprovals, pendingActions, fleetStore, fleetState)
     : [];
   return {
-    id: m.id, role: m.role, text: m.content.slice(0, 16000), at: m.createdAt,
+    id: m.id, role: m.role, text: m.content.slice(0, 64000), at: m.createdAt,
     sourceNodeId: user && typeof m.metadata?.sourceNodeId === "string" ? m.metadata.sourceNodeId : null,
     sourceName: user && typeof m.metadata?.sourceName === "string" ? m.metadata.sourceName : null,
     ...(user && m.metadata?.attachments?.length ? { attachments: imageHistoryPreview(m.metadata.attachments) } : {}),

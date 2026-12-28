@@ -1244,7 +1244,7 @@ test("rich decision context survives rotation via contextSnapshot, deduplicates 
         action: "ask-user",
         threadKey: richThread.key,
         playbook: "merge-ready",
-        reason: "not ready: UI QA missing",
+        reason: "not ready: Current head commit has no verified UI QA / visual preview yet",
         question: {
           dedupeKey: "ready:buildbetter-app/buildbetter#9869",
           kind: "ready",
@@ -1269,14 +1269,14 @@ test("rich decision context survives rotation via contextSnapshot, deduplicates 
       threadKey: richThread.key,
       action: "nudge",
       playbook: "merge-ready",
-      reason: "not ready: UI QA missing",
+      reason: "not ready: Current head commit has no verified UI QA / visual preview yet",
       status: "done"
     });
     supervisor.store.recordAction({
       threadKey: richThread.key,
       action: "nudge",
       playbook: "merge-ready",
-      reason: "not ready: UI QA missing",
+      reason: "not ready: Current head commit has no verified UI QA / visual preview yet",
       status: "done"
     });
 
@@ -1295,7 +1295,7 @@ test("rich decision context survives rotation via contextSnapshot, deduplicates 
     const agentRes = cardLive.resources.find((r) => r.kind === "conversation");
     assert.equal(agentRes?.serverId, "srv_4x2crHynU7yi");
     assert.equal(agentRes?.agentId, "2ba43988-ba6b-4f7d-b8df-a8feb2378572");
-    const mergeReadyEntries = cardLive.timeline.filter((t) => t.label.includes("Playbook: merge-ready") && t.detail === "not ready: UI QA missing");
+    const mergeReadyEntries = cardLive.timeline.filter((t) => t.label.includes("Playbook: merge-ready") && t.detail === "not ready: Current head commit has no verified UI QA / visual preview yet");
     assert.equal(mergeReadyEntries.length, 1, "duplicate timeline rows must be collapsed");
 
     // Simulate transient Paseo timeout on next scan: warm rows are carried forward instead of wiping to 0
