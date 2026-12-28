@@ -180,7 +180,8 @@ test("FleetStore.actionsForThread recovers rotated deliveries from actions.jsonl
   assert.match(followSkill.instructions, /Chain-Solving Persistence/);
   const briefSkill = DEFAULT_SUPERVISOR_SKILLS.find((s) => s.name === "supervisor-briefing");
   assert.match(briefSkill.instructions, /Scannable Multi-Project Status Formatting/);
-  assert.match(briefSkill.instructions, /Brevity & Scannability Budget/);
+  assert.match(briefSkill.instructions, /Unified Brief Contract/);
+  assert.match(briefSkill.instructions, /2–3 line executive pulse/);
 });
 
 test("direct owner answer to assistant open question auto-approves routine session sends while blocking refusals, queries, smalltalk, and hard red lines", async (t) => {

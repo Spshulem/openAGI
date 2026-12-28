@@ -2,13 +2,22 @@ import SupervisorChannelsKit
 import SwiftUI
 
 // Needs You on the Mac: compact rows in the list (what needs a decision and
-// one line of why), and one detail surface in the inspector (goal, where it
-// stands, why it needs you, decision, actions, then evidence and the
+// one line of why), and one detail surface in the inspector (goal, situation,
+// why it needs you, decision, actions, then evidence and the
 // conversation). The same SupervisorNeedsYouDigest drives the iPhone screens.
 
 extension FleetQuestion {
-  /// This question as a digest, with the hub card's brief when there is one.
+  /// This question as a digest, with the hub card's compiled decision or brief.
   func needsYouDigest(card: FleetCardBrief?) -> SupervisorNeedsYouDigest {
+    if let compiled = [card?.compiledDecision, compiledDecision]
+      .compactMap({ $0 })
+      .first(where: {
+        !$0.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+          || !$0.ask.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+          || !$0.situation.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+      }) {
+      return SupervisorNeedsYouDigest(compiledDecision: compiled)
+    }
     let body = self.body.trimmingCharacters(in: .whitespacesAndNewlines)
     let nextAction = plan?.nextAction
     let decision = isClarificationQuestion
@@ -20,7 +29,7 @@ extension FleetQuestion {
     }
     return SupervisorNeedsYouDigest(
       headline: decisionHeadline ?? title,
-      // Where it stands: the hub's short current state, else what changed.
+      // Situation: the hub's short current state, else what changed.
       // When both are there, what changed leads the evidence.
       goal: card?.context,
       state: card?.currentState ?? card?.whatChanged,

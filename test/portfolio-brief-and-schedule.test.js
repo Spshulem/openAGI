@@ -62,7 +62,11 @@ test("buildChiefOfStaffBriefPrompt enforces 4 human Chief-of-Staff sections, ban
   assert.match(prompt, /Use only current fleet_portfolio decision records/);
   assert.match(prompt, /preserve the original choices and consequences/);
   assert.match(prompt, /Hard Red Lines/i);
-  assert.match(prompt, /Brevity & Scannability Budget/i);
+  assert.match(prompt, /Unified Brief Contract/i);
+  assert.match(prompt, /2–3 line executive pulse/i);
+  assert.match(prompt, /CompiledDecision/i);
+  assert.doesNotMatch(prompt, /~1,800 chars/i);
+  assert.doesNotMatch(prompt, /at most 3 crisp/i);
   assert.match(prompt, /Skip meta-preamble/i);
   assert.match(prompt, /10 pinned projects/);
   assert.match(prompt, /BuildBetter, OpenAGI, Paid Ads, AI-SEO/);

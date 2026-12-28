@@ -330,4 +330,46 @@ final class FleetDecisionViewTests: XCTestCase {
     XCTAssertFalse(TailscaleURLPolicy.isAllowedPreviewURLString("javascript:alert(1)"))
   }
 
+  func testCompiledDecisionPreferredOverLegacyDecisionViewAndDecodesMediaFields() throws {
+    let json = """
+    {
+      "id": "fq_compiled",
+      "questionId": "fq_compiled",
+      "kind": "agent-card",
+      "needsYou": true,
+      "decisionView": {
+        "version": 2,
+        "ask": "Legacy ask",
+        "decision": {"question": "Legacy ask", "options": [{"value": "legacy", "label": "Legacy option"}], "unknown": false}
+      },
+      "compiledDecision": {
+        "version": 3,
+        "questionId": "fq_compiled",
+        "status": "ready",
+        "verdict": "needs_owner",
+        "project": "buildbetter",
+        "title": "Compiled title",
+        "situation": "Full compiled situation without truncation.",
+        "blocker": "Needs owner decision on copy.",
+        "ask": "Which landing copy should ship?",
+        "goal": "Launch campaign",
+        "options": [
+          {"id": "o1", "value": "variant_a", "label": "Ship Variant A", "summary": "Short", "tradeoffs": "Higher CTR", "consequence": "Publishes A", "after": "Campaign goes live with A", "recommended": true, "adminBypass": false, "requiresInput": false}
+        ],
+        "recommendation": {"optionValue": "variant_a", "label": "Ship Variant A", "rationale": "Stronger headline", "confidence": "high"},
+        "media": [
+          {"id": "m1", "kind": "video", "mediaType": "video", "mimeType": "video/mp4", "label": "Demo clip", "url": "/api/media/med_1234567890abcdef", "tailscaleUrl": "http://100.117.20.46:43210/api/media/med_1234567890abcdef", "previewUrl": "http://100.117.20.46:43210/api/media/med_1234567890abcdef?mt=1900000000.sig"}
+        ]
+      }
+    }
+    """
+    let card = try JSONDecoder().decode(FleetCardBrief.self, from: Data(json.utf8))
+    let presentation = try XCTUnwrap(FleetDecisionPresentation.make(question: nil, card: card))
+    XCTAssertTrue(presentation.isCompiled)
+    XCTAssertEqual(presentation.buttons.map(\.value), ["variant_a"])
+    XCTAssertEqual(presentation.buttons.first?.tradeoff, "Higher CTR")
+    XCTAssertEqual(presentation.view.media.first?.resolvedMediaType, "video")
+    XCTAssertEqual(presentation.view.media.first?.previewUrl, "http://100.117.20.46:43210/api/media/med_1234567890abcdef?mt=1900000000.sig")
+  }
+
 }

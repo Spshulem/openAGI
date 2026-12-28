@@ -1349,7 +1349,14 @@ function limitHeld(thread, nowMs = Date.now()) {
   return Number.isFinite(resetMs) && resetMs > nowMs ? new Date(resetMs).toISOString() : null;
 }
 
-function ineligibleAgent(agent, thread, { ownerInitiated = false, silentStuckRecovery = false, errorRecovery = false } = {}) {
+function isToolPermissionPrompt(perm) {
+  if (!perm || typeof perm !== "object") return false;
+  if (perm.kind === "question") return false;
+  if (/^(?:ask_question|AskUserQuestion|request_user_input(?:_async)?)$/i.test(String(perm.name ?? "").trim())) return false;
+  return true;
+}
+
+function ineligibleAgent(agent, thread, { ownerInitiated = false, silentStuckRecovery = false, errorRecovery = false, isAskBack = false } = {}) {
   if (!agent || agent.archivedAt) return "Paseo chat is active, closed, or unavailable";
   if (!ownerInitiated && agent.status === "closed") return "Paseo chat is active, closed, or unavailable";
   // A chat stopped on its own error is not a route that failed: say so,
@@ -1358,7 +1365,13 @@ function ineligibleAgent(agent, thread, { ownerInitiated = false, silentStuckRec
     const kind = thread?.error?.kind;
     return `Paseo chat stopped on ${kind && kind !== "other" ? `a ${kind} error` : "an error"}; only Supervisor error recovery resends`;
   }
-  if (!ownerInitiated && !silentStuckRecovery && !errorRecovery && (agent.status !== "idle" || agent.activeTurn)) return "Paseo chat is active, closed, or unavailable";
+  const pausedForNonPermQuestion = Boolean(
+    isAskBack
+    && agent.requiresAttention === true
+    && ["async_question", "input"].includes(String(agent.attentionReason ?? "").toLowerCase())
+    && !agent.activeTurn
+  );
+  if (!ownerInitiated && !silentStuckRecovery && !errorRecovery && !pausedForNonPermQuestion && (agent.status !== "idle" || agent.activeTurn)) return "Paseo chat is active, closed, or unavailable";
   // Error recovery accepts idle/error sessions, plus verified stuck-running
   // sessions where a transient provider/system error terminated the turn
   // (`!agent.activeTurn` and `thread.error.kind` set by the Paseo source).
@@ -1372,9 +1385,15 @@ function ineligibleAgent(agent, thread, { ownerInitiated = false, silentStuckRec
   }
   if (silentStuckRecovery && !["idle", "running", "initializing"].includes(agent.status)) return "Paseo chat is active, closed, or unavailable";
   if (ownerInitiated && !["idle", "running", "initializing", "error", "closed"].includes(agent.status)) return "Paseo chat is active, closed, or unavailable";
-  if (agent.pendingPermissions?.length) return "Paseo chat requires owner permission";
+  if (isAskBack) {
+    if (agent.pendingPermissions?.some(isToolPermissionPrompt)) {
+      return "HELD_BEHIND_PERMISSION: Paseo chat requires owner permission";
+    }
+  } else if (agent.pendingPermissions?.length) {
+    return "Paseo chat requires owner permission";
+  }
   if ((thread.meta.paseoCwd != null && agent.cwd !== thread.meta.paseoCwd) || (thread.meta.workspaceId !== undefined && agent.workspaceId !== thread.meta.workspaceId)) return "Paseo chat changed; scan again before sending";
-  if (!ownerInitiated && agent.updatedAt !== thread.meta.updatedAt) return "Paseo chat changed; scan again before sending";
+  if (!ownerInitiated && !isAskBack && agent.updatedAt !== thread.meta.updatedAt) return "Paseo chat changed; scan again before sending";
   return null;
 }
 
@@ -1510,6 +1529,7 @@ export async function deliverPaseo(args = {}) {
 
 async function deliverPaseoOnce({ config, thread, text, store, actionId, base, factory, ownerChoice = null, expectedPermissionId = null, images = null, recoverDisconnected = true, queue = false, holdOnPermission = false, noPermissionReply = false, supervisorOwnAnswer = false, files = null, blobs = null, receiptHolder = null, fastAck = false } = {}) {
   const blocked = detail => ({ status: "blocked", route: "paseo-send", actionId, detail });
+  const isAskBack = base?.playbook === "compiler-ask-back";
   const ownerInitiated = OWNER_PLAYBOOKS.has(base?.playbook);
   const silentStuckRecovery = !ownerInitiated
     && Boolean(thread?.meta?.silentStuck)
@@ -1668,8 +1688,10 @@ async function deliverPaseoOnce({ config, thread, text, store, actionId, base, f
       if (ownerInitiated && expectedPermissionId && !livePerms.some((p) => p && String(p.id) === String(expectedPermissionId))) {
         return blocked("Paseo permission changed; scan again before sending");
       }
-      if (noPermissionReply && livePerms.length > 0) {
-        return blocked("Paseo chat has a pending permission prompt; a held handoff is never sent into it");
+      if (noPermissionReply && (isAskBack ? livePerms.some(isToolPermissionPrompt) : livePerms.length > 0)) {
+        return blocked(isAskBack
+          ? "HELD_BEHIND_PERMISSION: Paseo chat has a pending permission prompt; ask-back held"
+          : "Paseo chat has a pending permission prompt; a held handoff is never sent into it");
       }
       if (ownerInitiated && agent && !agent.archivedAt && agent.status !== "closed" && livePerms.length > 0) {
         // "tool": hold only behind a tool/permission prompt; a free-text
@@ -1754,7 +1776,7 @@ async function deliverPaseoOnce({ config, thread, text, store, actionId, base, f
       }
       // A status check goes only to a chat that is plainly idle: not running,
       // not errored, no pending permission, unchanged since the scan.
-      const eligibility = statusCheckFor ? { ownerInitiated: false } : { ownerInitiated, silentStuckRecovery, errorRecovery };
+      const eligibility = statusCheckFor ? { ownerInitiated: false } : { ownerInitiated, silentStuckRecovery, errorRecovery, isAskBack };
       const holdForCheck = reason => blocked(`Previous delivery has no confirmed turn; holding its one status check until the chat is idle (${reason}); no automatic resend`);
       const preflight = ineligibleAgent(agent, thread, eligibility);
       if (preflight) return statusCheckFor ? holdForCheck(preflight) : blocked(preflight);

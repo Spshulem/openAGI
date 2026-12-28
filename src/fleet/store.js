@@ -1445,6 +1445,16 @@ export class FleetStore {
         && (!Number.isFinite(existingAgentMs) || originAgentMs > existingAgentMs)
         && (askContentChanged || isGoalGateKey);
       let refreshedTurn = false;
+      let compiledInvalidated = false;
+      const existingCompiled = existing.compiledDecision;
+      if (existingCompiled && typeof existingCompiled === "object") {
+        const askBackMs = toMs(existingCompiled.critic?.askBackAt, null);
+        const replyAfterAskBack = Number.isFinite(originAgentMs) && Number.isFinite(askBackMs) && originAgentMs > askBackMs;
+        if (newerAgentTurn || askContentChanged || replyAfterAskBack) {
+          existing.compiledDecision = { ...existingCompiled, sourceHash: "" };
+          compiledInvalidated = true;
+        }
+      }
       if (newerAgentTurn) {
         existing.agentAskedAt = origin.agentAskedAt;
         if (origin.askContext) existing.askContext = origin.askContext;
@@ -1491,7 +1501,7 @@ export class FleetStore {
       const needsBriefFill = Boolean(!refreshedTurn && cleanReviewBrief && (!existing.reviewBrief ||
         (kind === "work-blocker" && JSON.stringify(cleanReviewBrief) !== JSON.stringify(existing.reviewBrief))));
       if (kind === "work-blocker") fields.askContext = origin.askContext;
-      if (changed || needsBriefFill || refreshedTurn) {
+      if (changed || needsBriefFill || refreshedTurn || compiledInvalidated) {
         Object.assign(existing, fields, ...(needsBriefFill ? [{ reviewBrief: cleanReviewBrief }] : []), { updatedAt: iso(now) });
         this._save();
       }
@@ -1987,6 +1997,17 @@ export class FleetStore {
     return { ...question };
   }
 
+  // Persists the full canonical `CompiledDecision` v3 object onto a question
+  // without 120-char meta truncation.
+  recordCompiledDecision(id, compiledDecision) {
+    const question = this._findQuestion(id);
+    if (!question) return null;
+    question.compiledDecision = compiledDecision ? structuredClone(compiledDecision) : null;
+    question.updatedAt = iso(this.now());
+    this._save();
+    return { ...question };
+  }
+
   markQuestionNotified(id, { outreachId, pushedAt, followupRemindedAt } = {}) {
     const question = this._findQuestion(id);
     if (!question) return null;
@@ -2040,6 +2061,14 @@ export class FleetStore {
     this._expireQuestions(this.now());
     const question = this._findQuestion(id);
     return question ? { ...question } : null;
+  }
+
+  getThread(threadKey) {
+    const key = String(threadKey ?? "").trim();
+    if (!key) return null;
+    const threads = this.state?.snapshot?.threads;
+    if (!Array.isArray(threads)) return null;
+    return threads.find((t) => t && t.key === key) ?? null;
   }
 
   // ─── action log ─────────────────────────────────────────────────────────

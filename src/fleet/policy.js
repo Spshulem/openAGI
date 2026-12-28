@@ -114,6 +114,21 @@ export function chooseRoute(thread, mode, delivery = null) {
   return null;
 }
 
+// Native programmatic ask-back route for Stage 3 of the Decision Compiler
+// (`playbook === "compiler-ask-back"`). Bypasses `"computer-use"` /
+// `"computer-use-first"` UI typing blocks because ask-back delivers
+// structured background clarification prompts via native RPC/API/relay across
+// the 5 transports, never UI typing.
+export function chooseAskBackRoute(thread, _delivery = null) {
+  if (!thread || thread.archived || thread.excluded === "paseo-migrated") return null;
+  if (thread.kind === "paseo") return "paseo-send";
+  if (thread.kind === "coding") return "coding-send";
+  if (thread.kind === "workbench") return "workbench-send";
+  if (thread.kind === "antigravity") return "antigravity-send";
+  if (thread.live?.peerName && thread.live?.pid) return "peer-relay";
+  return null;
+}
+
 function deliveryOf(delivery) {
   if (typeof delivery === "string") return { mode: delivery, ready: null, detail: null, apps: null };
   return { mode: delivery?.mode ?? "cli", ready: delivery?.ready ?? null, detail: delivery?.detail ?? null, apps: delivery?.apps ?? null };

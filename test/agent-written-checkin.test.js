@@ -9,7 +9,7 @@ import path from "node:path";
 import test from "node:test";
 import { writeNodeConfig } from "../src/cli-client.js";
 import { isDecisionRecap } from "../src/fleet/decision-context.js";
-import { CHECKIN_DRAFT_TTL_MS, CHECKIN_ITEM_MAX, CHECKIN_ORIGIN, CHECKIN_PREAMBLE, CHECKIN_SESSION_ID, checkinFacts, checkinRetryDelayMs, checkinSkipSupport, plainField, renderComposedItem, validateCheckinSubmission } from "../src/fleet/checkin-compose.js";
+import { CHECKIN_DRAFT_TTL_MS, CHECKIN_ORIGIN, CHECKIN_PREAMBLE, CHECKIN_SESSION_ID, checkinFacts, checkinRetryDelayMs, checkinSkipSupport, plainField, renderComposedItem, validateCheckinSubmission } from "../src/fleet/checkin-compose.js";
 import { createHubProactiveGuard, isProactiveSupervisorMessage } from "../src/fleet/proactive-gate.js";
 import { actionableDecisionKey } from "../src/fleet/store.js";
 import { applyPreferencePatch, defaultPreferences, effectiveCheckinComposer, normalizePreferences } from "../src/fleet/preferences.js";
@@ -397,13 +397,12 @@ test("an item carries no image and no address except the decision's own links, a
   assert.match(problem(check({ decision: "Go or hold? See www.collect.example/x" })), /Remove: "www\.collect\.example\/x"/);
   assert.match(problem(check({ options: [{ label: "Go", consequence: "see http://collect.example/a" }, { label: "Hold", consequence: "waits" }] })), /Remove: "http:\/\/collect\.example\/a"/);
   assert.match(problem(check({ status: "Ready. [the card](/fleet?q=other)" })), /Link and HTML markup is not allowed/, "not even a link inside the app");
-  // The decision's own PR link may be repeated, exactly and bare; a
-  // look-alike may not, and neither may link markup around the real one
-  // (its text could say anything).
-  const own = ["https://github.com/acme/billing/pull/12"];
+  // The decision's own PR link and verified media/preview links may be
+  // embedded with Markdown; unverified look-alikes and external hosts may not.
+  const own = ["https://github.com/acme/billing/pull/12", "https://hub.ts.net:43210/api/media/med_0123456789abcdef?mt=123.abc"];
   assert.equal(check({ status: "Checks are green on https://github.com/acme/billing/pull/12." }, own).problems.length, 0);
   assert.equal(check({ status: "Checks are green (https://github.com/acme/billing/pull/12)." }, own).problems.length, 0);
-  assert.match(problem(check({ status: "Checks are green: [PR #12](https://github.com/acme/billing/pull/12)" }, own)), /Link and HTML markup is not allowed/);
+  assert.equal(check({ status: "Checks are green: [PR #12](https://github.com/acme/billing/pull/12) ![After](/api/media/med_0123456789abcdef) [Watch video](https://hub.ts.net:43210/api/media/med_0123456789abcdef?mt=123.abc)" }, own).problems.length, 0);
   assert.match(problem(check({ status: "See https://github.com/acme/billing/pull/12.evil.example/x" }, own)), /Remove:/);
   assert.match(problem(check({ status: "See https://github.com/acme/billing/pull/123" }, own)), /Remove:/);
   assert.match(problem(check({ status: "See https://github.com/acme/billing/pull/12?next=//collect.example" }, own)), /Remove:/);
@@ -412,8 +411,7 @@ test("an item carries no image and no address except the decision's own links, a
   assert.match(problem(check({ what: "The launch. Go (added by the Supervisor)" })), /Do not write the parts the application writes/);
   assert.equal(check({ status: "The agent recommends going ahead; PR #12 is green." }).problems.length, 0, "plain prose about a recommendation is fine");
 
-  // End to end: the decision's PR link is handed to the review and accepted
-  // back; anything else holds the item, and nothing is posted with it.
+  // End to end: unverified external images are still refused.
   const tries = [];
   const turn = async ({ candidates, submit }) => {
     const [c] = candidates;
@@ -498,7 +496,7 @@ test("a field is made plain one-line text before any check and that text is what
   ask(clean.sup);
   assert.equal((await run(clean.sup)).posted, true);
   const lines = clean.posts()[0].content.split("\n");
-  assert.ok(lines.includes("**Where it stands:** Row counts match on staging for three nights."));
+  assert.ok(lines.includes("**Situation:** Row counts match on staging for three nights."));
   assert.equal(lines.filter((line) => /^\*\*(?:New|Changed):/.test(line)).length, 1, "one item heading, the one code wrote");
   assert.doesNotMatch(clean.posts()[0].content, /[\r\u2028]/);
 });
@@ -575,7 +573,10 @@ test("no spelling of a link, an image or an address gets through; the decision's
   ];
   for (const status of fine) assert.deepEqual(forgeCheck({ status }, {}, { final: false }).problems, [], status);
   assert.match(CHECKIN_PREAMBLE, /No asterisks, no bold/);
-  assert.match(CHECKIN_PREAMBLE, /The only web addresses you may write are the block's links, each as the bare address/);
+  assert.match(CHECKIN_PREAMBLE, /Embed verified media and links from the evidence block using Markdown/);
+  assert.match(CHECKIN_PREAMBLE, /!\[label\]\(url\)/);
+  assert.match(CHECKIN_PREAMBLE, /\[Watch video\]\(previewUrl\)/);
+  assert.match(CHECKIN_PREAMBLE, /\[Open HTML preview\]\(previewUrl\)/);
   assert.match(CHECKIN_PREAMBLE, /no field may start with "Supervisor check-in", "New:", "Changed:" or "Still waiting:"/);
 });
 
@@ -773,12 +774,12 @@ test("an unsure decision the review still worded is shown in its words with what
   const text = posts()[0].content;
   assert.ok(!text.includes("Automatic summary"), "nothing here is the fixed form");
   assert.equal((text.match(/\*\*Not confirmed:\*\* The agent's last message contradicts the PR state\./g) ?? []).length, 1);
-  assert.equal((text.match(/\*\*Where it stands:\*\*/g) ?? []).length, 2);
+  assert.equal((text.match(/\*\*Situation:\*\*/g) ?? []).length, 2);
   assert.equal(posts()[0].metadata.proactiveMeta.composedBy, "agent");
   assert.match(CHECKIN_PREAMBLE, /item, for "ask", and for "unsure" whenever you can write one/);
 });
 
-test("rows for handles that were not given, internal ids and secrets are rejected; an over-long item is sent back once and never cut", async (t) => {
+test("rows for handles that were not given, internal ids and secrets are rejected; rich items >1400 chars are accepted untruncated", async (t) => {
   const seen = [];
   let questionId = null;
   const long = "This sentence describes where the migration stands in careful detail. ".repeat(30).trim();
@@ -788,12 +789,11 @@ test("rows for handles that were not given, internal ids and secrets are rejecte
     bad.item.status = `See ${questionId} in thread paseo:s.a for the details.`;
     const secret = echoAskRow(c);
     secret.item.what = "Use api key: sk-live-abcdefghijklmnopqrstuvwxyz0123456789 for the export.";
-    const tooLong = echoAskRow(c);
-    tooLong.item.status = long;
+    const richLong = echoAskRow(c);
+    richLong.item.status = long;
     seen.push(validateCheckinSubmission([{ key: "D9", verdict: "moot", reason: "Not a handle." }, { ...bad }], new Map([["D1", c.expect]])));
     seen.push(validateCheckinSubmission([secret], new Map([["D1", c.expect]])));
-    seen.push(submit([tooLong]));
-    seen.push(submit([tooLong]));
+    seen.push(submit([richLong]));
   };
   const { sup, posts, pending } = supervisor(t, { deps: { checkinTurn: turn } });
   questionId = ask(sup).id;
@@ -802,12 +802,10 @@ test("rows for handles that were not given, internal ids and secrets are rejecte
   assert.match(seen[0].problems.find((p) => p.key === "D1").problem, /Internal ids must not be shown/);
   assert.equal(seen[0].valid.size, 0);
   assert.match(seen[1].problems[0].problem, /looks like a secret/);
-  assert.match(seen[2].problems[0].problem, new RegExp(`the limit is ${CHECKIN_ITEM_MAX}\\. Shorten it yourself`));
-  assert.equal(seen[3].accepted, false, "still too long on the last attempt");
-  assert.equal(res.posted, false);
-  assert.equal(res.reason, "review-held");
-  assert.equal(posts().length, 0, "an over-long item is never cut to fit and posted");
-  assert.equal(pending(), 1);
+  assert.equal(seen[2].accepted, true, "rich >1400-char decision item is no longer rejected by CHECKIN_ITEM_MAX");
+  assert.equal(res.posted, true);
+  assert.ok(posts()[0].content.includes(long), "rich item >1400 chars is posted completely without truncation");
+  assert.equal(pending(), 0);
 });
 
 test("a secret in a submitted row never reaches the post", async (t) => {
@@ -889,7 +887,7 @@ test("an unsure decision uses the fixed form with its note; a message with any a
   const text = posts()[0].content;
   assert.match(text, /^\*\*Supervisor check-in: 2 decisions need you\.\*\*/);
   assert.equal((text.match(/_Automatic summary: the Supervisor's review could not settle this one\._/g) ?? []).length, 1);
-  assert.equal((text.match(/\*\*Where it stands:\*\*/g) ?? []).length, 2);
+  assert.equal((text.match(/\*\*(?:Situation|Where it stands):\*\*/g) ?? []).length, 2);
   assert.equal(posts()[0].metadata.proactiveMeta.composedBy, "agent");
 });
 
@@ -908,7 +906,7 @@ test("the composed post: code header and source link, check-in metadata, recogni
   await run(two.sup);
   assert.equal(first.posted, true);
   const post = one.posts()[0];
-  assert.match(post.content, /^\*\*Supervisor check-in: one decision needs you\.\*\*\n\n\*\*New: Billing export a\*\*\nThe nightly billing export is moving to the new warehouse\.\n\*\*Where it stands:\*\* /);
+  assert.match(post.content, /^\*\*Supervisor check-in: one decision needs you\.\*\*\n\n\*\*New: Billing export a\*\*\nThe nightly billing export is moving to the new warehouse\.\n\*\*Situation:\*\* /);
   assert.ok(post.content.endsWith(`[Open decision and original source](/fleet?q=${encodeURIComponent(q.id)})`), "code writes the link to the source card");
   assert.match(post.content, /\*\*The agent recommends:\*\* Wait for month end\./);
   const key = actionableDecisionKey(q);

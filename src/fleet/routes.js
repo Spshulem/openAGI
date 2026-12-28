@@ -307,14 +307,43 @@ function stripQuestionContext(question) {
   return rest;
 }
 
+function slimQuestionCompiledDecision(question) {
+  if (!question || typeof question !== "object" || !question.compiledDecision || typeof question.compiledDecision !== "object") {
+    return question;
+  }
+  const cd = question.compiledDecision;
+  return {
+    ...question,
+    compiledDecision: {
+      status: cd.status ?? null,
+      verdict: cd.verdict ?? null,
+      compiledAt: cd.compiledAt ?? null,
+      options: Array.isArray(cd.options)
+        ? cd.options
+            .filter((opt) => opt && typeof opt === "object")
+            .map((opt) => ({
+              ...(opt.id != null ? { id: opt.id } : {}),
+              ...(opt.value != null ? { value: opt.value } : {}),
+              ...(opt.label != null ? { label: opt.label } : {})
+            }))
+        : [],
+      critic: {
+        passed: Boolean(cd.critic?.passed),
+        failedGates: Array.isArray(cd.critic?.failedGates) ? [...cd.critic.failedGates] : [],
+        askBackCount: Number(cd.critic?.askBackCount ?? 0)
+      }
+    }
+  };
+}
+
 function slimQuestionsForHttp(list) {
   if (!Array.isArray(list)) return list;
   const open = [];
   const historical = [];
   for (const q of list) {
     if (!q || typeof q !== "object") continue;
-    if (!q.status || q.status === "open") open.push(q);
-    else historical.push(q);
+    if (!q.status || q.status === "open") open.push(slimQuestionCompiledDecision(q));
+    else historical.push(slimQuestionCompiledDecision(q));
   }
   if (!historical.length) return open;
   const keptHistorical = historical
@@ -364,6 +393,9 @@ export function createFleetRoute({ supervisor, pendingActions, dataDir, actAnswe
   const acts = new ActIdempotency({ dataDir: dataDir ?? supervisor?.dataDir ?? null });
   const catchUpCursor = new CatchUpCursor({ dataDir: dataDir ?? supervisor?.dataDir ?? null });
   const requestsLedger = supervisor?.requestsLedger ?? new RequestsLedgerStore({ dataDir: dataDir ?? supervisor?.dataDir ?? null });
+  let backfillInFlight = null;
+  let backfillCurrentJobId = null;
+  const backfillJobs = new Map();
   // Every card carries its `revision`, so a device can say which decision it
   // showed and the hub can tell at send time whether it is still that one.
   const viewState = () => slimHttpState(withCardRevisions(supervisor.getState()));
@@ -552,8 +584,23 @@ export function createFleetRoute({ supervisor, pendingActions, dataDir, actAnswe
         || answer === "Switch model & retry"
         || (lowerAnswer === "retry" && options.some((o) => String(o).toLowerCase() === "retry"))
       );
+    const storeOpenQ = typeof supervisor?.store?.question === "function" ? supervisor.store.question(id) : null;
+    const cardForQ = !open.compiledDecision?.options?.length ? findCardForQuestion(current, id) : null;
+    const compiledOpts = Array.isArray(open.compiledDecision?.options) && open.compiledDecision.options.length > 0
+      ? open.compiledDecision.options
+      : (Array.isArray(storeOpenQ?.compiledDecision?.options) && storeOpenQ.compiledDecision.options.length > 0
+          ? storeOpenQ.compiledDecision.options
+          : (Array.isArray(cardForQ?.compiledDecision?.options) ? cardForQ.compiledDecision.options : []));
+    const hasCompiledOption = compiledOpts.some((opt) => {
+      if (!opt || typeof opt !== "object") return false;
+      const lbl = String(opt.label ?? "").trim().toLowerCase();
+      const val = String(opt.value ?? "").trim().toLowerCase();
+      const oid = String(opt.id ?? "").trim().toLowerCase();
+      return (lbl && lbl === lowerAnswer) || (val && val === lowerAnswer) || (oid && oid === lowerAnswer);
+    });
     const hasExactOrCaseOption = options.includes(answer)
-      || options.some((o) => String(o ?? "").trim().toLowerCase() === lowerAnswer);
+      || options.some((o) => String(o ?? "").trim().toLowerCase() === lowerAnswer)
+      || hasCompiledOption;
     if (answer !== "dismiss" && !isSessionErrorRetry && !isRecoveryAction && !hasExactOrCaseOption) {
       if (typeof supervisor.answerWithCustomText === "function") {
         const result = await supervisor.answerWithCustomText(id, answer, sendOptions);
@@ -724,6 +771,125 @@ export function createFleetRoute({ supervisor, pendingActions, dataDir, actAnswe
         catch (error) {
           if (error instanceof WalkthroughError) return fail(error.status, error.message);
           throw error;
+        }
+      }
+      if (parts[0] === "decisions") {
+        if (parts.length === 3 && parts[2] === "recompile") {
+          if (method !== "POST") return fail(405, "Use POST.");
+          if (!ID_PATTERN.test(parts[1])) return fail(400, "Bad question id.");
+          if (typeof supervisor.compileDecisionById !== "function") {
+            return fail(503, "Decision compiler is not available.");
+          }
+          const body = (await readObject(readBody)) ?? {};
+          const result = await supervisor.compileDecisionById(parts[1], {
+            force: true,
+            forceGithubRefresh: body.forceGithubRefresh === true,
+            deepWorkspaceMediaScan: body.deepWorkspaceMediaScan === true
+          });
+          if (!result || result.notFound) return fail(404, "Question not found.");
+          return ok({
+            ok: true,
+            questionId: parts[1],
+            compiledDecision: result.compiled ?? null,
+            action: result.action ?? null,
+            state: state()
+          });
+        }
+        if (parts.length === 2 && parts[1] === "backfill") {
+          if (method !== "POST") return fail(405, "Use POST.");
+          if (typeof supervisor.backfillCompiledDecisions !== "function") {
+            return fail(503, "Decision backfill is not available.");
+          }
+          if (backfillInFlight) {
+            return fail(409, "Decision backfill is already running.", {
+              code: "backfill_in_progress",
+              jobId: backfillCurrentJobId
+            });
+          }
+          const body = (await readObject(readBody)) ?? {};
+          const ids = Array.isArray(body.ids)
+            ? body.ids.map((v) => String(v ?? "").trim()).filter(Boolean)
+            : null;
+          const dryRun = body.dryRun === true;
+          const executeAutoHandle = body.executeAutoHandle !== false;
+          const force = body.force === true;
+          const concurrencyRaw = Number(body.concurrency);
+          const concurrency = Number.isFinite(concurrencyRaw) && concurrencyRaw > 0
+            ? Math.min(8, Math.floor(concurrencyRaw))
+            : null;
+          const isAsync = url?.searchParams?.get("async") === "true"
+            || url?.searchParams?.get("async") === "1"
+            || body.async === true;
+          const jobId = `bf_${randomBytes(6).toString("hex")}`;
+          const job = {
+            jobId,
+            status: "running",
+            startedAt: new Date(resolveNow()).toISOString(),
+            completedAt: null,
+            progress: { total: 0, processed: 0 },
+            report: null
+          };
+          backfillJobs.set(jobId, job);
+          while (backfillJobs.size > 20) {
+            const oldestKey = backfillJobs.keys().next().value;
+            if (!oldestKey) break;
+            backfillJobs.delete(oldestKey);
+          }
+          backfillCurrentJobId = jobId;
+          const runBackfill = Promise.resolve()
+            .then(() => supervisor.backfillCompiledDecisions({
+              force,
+              ids,
+              dryRun,
+              executeAutoHandle,
+              concurrency,
+              onProgress: (progress) => {
+                if (progress && typeof progress === "object") job.progress = { ...progress };
+              }
+            }))
+            .then((report) => {
+              if (!dryRun) supervisor.store?.save?.();
+              job.status = "completed";
+              job.completedAt = new Date(resolveNow()).toISOString();
+              job.report = report ?? null;
+              if (report && Number.isFinite(report.totalOpen)) {
+                job.progress = { total: report.totalOpen, processed: report.totalOpen };
+              }
+              return report;
+            })
+            .catch((err) => {
+              job.status = "failed";
+              job.completedAt = new Date(resolveNow()).toISOString();
+              job.error = clampText(redactSecrets(String(err?.message ?? err ?? "Backfill failed")), 240);
+              throw err;
+            })
+            .finally(() => {
+              if (backfillCurrentJobId === jobId) {
+                backfillInFlight = null;
+                backfillCurrentJobId = null;
+              }
+            });
+          backfillInFlight = runBackfill;
+          if (isAsync) {
+            runBackfill.catch(() => {});
+            return {
+              status: 202,
+              body: {
+                jobId,
+                status: "running",
+                startedAt: job.startedAt
+              }
+            };
+          }
+          const report = await runBackfill;
+          return ok({ ok: true, jobId, report, state: state() });
+        }
+        if (parts.length === 3 && parts[1] === "backfill") {
+          if (method !== "GET") return fail(405, "Use GET.");
+          if (!ID_PATTERN.test(parts[2])) return fail(400, "Bad backfill job id.");
+          const job = backfillJobs.get(parts[2]);
+          if (!job) return fail(404, "Backfill job not found.");
+          return ok({ ...job });
         }
       }
       if (parts[0] === "suggestions" && (parts.length === 1 || parts.length === 2)) {

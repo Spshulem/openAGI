@@ -915,12 +915,14 @@ public struct FleetQuestion: Codable, Sendable, Equatable, Identifiable {
     public var decisionAction: SupervisorCardAction?
     public var remainingItemIds: [String]
     public var decisionItems: [FleetDecisionItem]
+    public var compiledDecision: CompiledDecision?
 
     public init(id: String, title: String? = nil, body: String? = nil, options: [String] = [], kind: String? = nil,
                 threadKey: String? = nil, threadKeys: [String]? = nil, prRef: String? = nil, createdAt: Date? = nil,
                 needsYou: Bool = true, decisionHeadline: String? = nil, decisionFact: String? = nil,
                 decisionSource: SupervisorDecisionSource? = nil, decisionAction: SupervisorCardAction? = nil,
-                remainingItemIds: [String] = [], decisionItems: [FleetDecisionItem] = []) {
+                remainingItemIds: [String] = [], decisionItems: [FleetDecisionItem] = [],
+                compiledDecision: CompiledDecision? = nil) {
         self.id = id
         self.title = title
         self.body = body
@@ -932,10 +934,11 @@ public struct FleetQuestion: Codable, Sendable, Equatable, Identifiable {
         self.createdAt = createdAt
         self.needsYou = needsYou; self.decisionHeadline = decisionHeadline; self.decisionFact = decisionFact
         self.decisionSource = decisionSource; self.decisionAction = decisionAction; self.remainingItemIds = remainingItemIds; self.decisionItems = decisionItems
+        self.compiledDecision = compiledDecision
     }
 
     private enum CodingKeys: String, CodingKey {
-        case id, title, body, options, kind, threadKey, threadKeys, prRef, createdAt, needsYou, decisionHeadline, decisionFact, decisionSource, decisionAction, remainingItemIds, decisionItems
+        case id, title, body, options, kind, threadKey, threadKeys, prRef, createdAt, needsYou, decisionHeadline, decisionFact, decisionSource, decisionAction, remainingItemIds, decisionItems, compiledDecision
     }
 
     public init(from decoder: Decoder) throws {
@@ -956,6 +959,7 @@ public struct FleetQuestion: Codable, Sendable, Equatable, Identifiable {
         decisionAction = c.lenient(SupervisorCardAction.self, .decisionAction)
         remainingItemIds = c.lenientList(String.self, .remainingItemIds)
         decisionItems = c.lenientList(FleetDecisionItem.self, .decisionItems)
+        compiledDecision = c.lenient(CompiledDecision.self, .compiledDecision)
     }
 }
 
@@ -1442,28 +1446,81 @@ public struct SupervisorDecisionView: Codable, Sendable, Equatable {
     public struct Media: Codable, Sendable, Equatable, Identifiable {
         public var id: String
         public var kind: String
+        public var mediaType: String?
+        public var mimeType: String?
         public var label: String?
         public var url: String
+        public var tailscaleUrl: String?
+        public var previewUrl: String?
         public var pairGroupId: String?
 
-        public init(id: String = "", kind: String = "screenshot", label: String? = nil, url: String, pairGroupId: String? = nil) {
-            self.id = id.isEmpty ? url : id
+        public init(id: String = "", kind: String = "screenshot",
+                    mediaType: String? = nil, mimeType: String? = nil,
+                    label: String? = nil, url: String,
+                    tailscaleUrl: String? = nil, previewUrl: String? = nil,
+                    pairGroupId: String? = nil) {
+            self.id = id.isEmpty ? (previewUrl ?? tailscaleUrl ?? url) : id
             self.kind = kind
+            self.mediaType = mediaType
+            self.mimeType = mimeType
             self.label = label
             self.url = url
+            self.tailscaleUrl = tailscaleUrl
+            self.previewUrl = previewUrl
             self.pairGroupId = pairGroupId
         }
 
-        private enum CodingKeys: String, CodingKey { case id, kind, label, url, pairGroupId }
+        private enum CodingKeys: String, CodingKey {
+            case id, kind, mediaType, mimeType, label, url, tailscaleUrl, previewUrl, pairGroupId
+        }
 
         public init(from decoder: Decoder) throws {
             let c = try decoder.container(keyedBy: CodingKeys.self)
             let decodedUrl = c.lenient(String.self, .url) ?? ""
+            let decodedTailscale = c.lenient(String.self, .tailscaleUrl)
+            let decodedPreview = c.lenient(String.self, .previewUrl)
             url = decodedUrl
-            id = c.lenient(String.self, .id) ?? decodedUrl
+            tailscaleUrl = decodedTailscale
+            previewUrl = decodedPreview
+            let fallbackId = decodedUrl.isEmpty ? (decodedPreview ?? decodedTailscale ?? "") : decodedUrl
+            id = c.lenient(String.self, .id) ?? fallbackId
             kind = c.lenient(String.self, .kind) ?? "screenshot"
+            mediaType = c.lenient(String.self, .mediaType)
+            mimeType = c.lenient(String.self, .mimeType)
             label = c.lenient(String.self, .label)
             pairGroupId = c.lenient(String.self, .pairGroupId)
+        }
+
+        public var resolvedMediaType: String {
+            if let explicit = mediaType?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+               !explicit.isEmpty {
+                return explicit
+            }
+            let lowerMime = mimeType?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
+            if lowerMime.hasPrefix("video/") { return "video" }
+            if lowerMime.hasPrefix("text/html") { return "html" }
+            let lowerKind = kind.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            if lowerKind == "video" { return "video" }
+            if lowerKind == "html" { return "html" }
+            let candidatePath = (previewUrl ?? tailscaleUrl ?? url)
+                .split(separator: "?", maxSplits: 1).first.map(String.init)?.lowercased() ?? ""
+            if candidatePath.hasSuffix(".mp4") || candidatePath.hasSuffix(".mov")
+                || candidatePath.hasSuffix(".m4v") || candidatePath.hasSuffix(".webm") {
+                return "video"
+            }
+            if candidatePath.hasSuffix(".html") || candidatePath.hasSuffix(".htm") {
+                return "html"
+            }
+            return "image"
+        }
+
+        public var preferredRawURL: String {
+            for candidate in [previewUrl, tailscaleUrl, url] {
+                if let trimmed = candidate?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty {
+                    return trimmed
+                }
+            }
+            return url
         }
     }
 
@@ -1518,7 +1575,7 @@ public struct SupervisorDecisionView: Codable, Sendable, Equatable {
         recommendation = c.lenient(Recommendation.self, .recommendation) ?? Recommendation(unknown: true)
         unknowns = c.lenientList(String.self, .unknowns)
         evidence = c.lenientList(Evidence.self, .evidence).filter { !$0.url.isEmpty }
-        media = c.lenientList(Media.self, .media).filter { !$0.url.isEmpty }
+        media = c.lenientList(Media.self, .media).filter { !$0.preferredRawURL.isEmpty }
     }
 }
 
@@ -2121,6 +2178,8 @@ public struct SupervisorCard: Codable, Sendable, Equatable, Identifiable {
     public var labels: [String]
     /// The four-section decision contract; nil from hubs that predate it.
     public var decisionView: SupervisorDecisionView?
+    /// Canonical 3-phase compiled decision payload (Schema Version 3).
+    public var compiledDecision: CompiledDecision?
     /// "decision" | "fyi" | ...: an FYI is never an owner ask.
     public var askType: String?
     /// Two or more independent questions in this ask; empty otherwise.
@@ -2175,6 +2234,14 @@ public struct SupervisorCard: Codable, Sendable, Equatable, Identifiable {
         return nil
     }
 
+    /// Whether this card is visible in owner-facing Inbox and Briefs.
+    /// Excludes `"enriching"` and `"auto_handled"` compiled cards, non-owner verdicts,
+    /// and cards with `needsYou == false`.
+    public var isVisibleCompiledDecision: Bool {
+        SupervisorAttentionCounting.isVisibleCompiledCard(status: compiledDecision?.status, needsYou: needsYou)
+            && (compiledDecision?.isVisibleInInbox ?? true)
+    }
+
     /// Whether this card is answered question by question. Completions and
     /// FYIs never are, whatever they carry.
     public var hasQuestionWalkthrough: Bool {
@@ -2205,7 +2272,8 @@ public struct SupervisorCard: Codable, Sendable, Equatable, Identifiable {
                 openChat: FleetOpenChat? = nil, project: String? = nil, plan: SupervisorSuggestionPlan? = nil,
                 blockingCount: Int = 0, blockingSummary: String? = nil, actorLabel: String? = nil,
                 subchannel: String? = nil, labels: [String] = [],
-                decisionView: SupervisorDecisionView? = nil, askType: String? = nil,
+                decisionView: SupervisorDecisionView? = nil, compiledDecision: CompiledDecision? = nil,
+                askType: String? = nil,
                 questionItems: [SupervisorQuestionItem] = [],
                 questionItemsSummary: SupervisorQuestionItemsSummary? = nil,
                 groupedQuestionIds: [String] = [],
@@ -2263,6 +2331,7 @@ public struct SupervisorCard: Codable, Sendable, Equatable, Identifiable {
         self.subchannel = subchannel
         self.labels = labels
         self.decisionView = decisionView
+        self.compiledDecision = compiledDecision
         self.askType = askType
         self.questionItems = questionItems
         self.questionItemsSummary = questionItemsSummary
@@ -2277,7 +2346,7 @@ public struct SupervisorCard: Codable, Sendable, Equatable, Identifiable {
         case threadKey, threadKeys, repo, branch, workspace, prRef, prUrl, prNumber, headSha
         case ciState, mergeState, noticedAt, risky, options, primaryAction, secondaryAction, extraActions
         case prContext, recentMessages, timeline, resources, openChat, project, plan
-        case blockingCount, blockingSummary, actorLabel, subchannel, labels, decisionView
+        case blockingCount, blockingSummary, actorLabel, subchannel, labels, decisionView, compiledDecision
         case askType, questionItems, questionItemsSummary
         case groupedQuestionIds, groupedThreadKeys, groupedThreads, groupedCount
         case revision, signIn, browserTakeover
@@ -2340,6 +2409,7 @@ public struct SupervisorCard: Codable, Sendable, Equatable, Identifiable {
         subchannel = c.lenient(String.self, .subchannel)
         labels = c.lenientList(String.self, .labels)
         decisionView = c.lenient(SupervisorDecisionView.self, .decisionView)
+        compiledDecision = c.lenient(CompiledDecision.self, .compiledDecision)
         askType = c.lenient(String.self, .askType)
         questionItems = c.lenientList(SupervisorQuestionItem.self, .questionItems)
             .filter { !$0.itemId.isEmpty && !$0.question.isEmpty }

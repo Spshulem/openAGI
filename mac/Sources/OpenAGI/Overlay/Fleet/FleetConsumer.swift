@@ -1,6 +1,7 @@
 import CryptoKit
 import AppKit
 import Foundation
+import SupervisorChannelsKit
 
 /// The coding-agent supervisor's open questions, from the LOCAL daemon's
 /// /fleet/api/* routes (the same JSON the /fleet page uses).
@@ -186,8 +187,13 @@ final class FleetConsumer: ObservableObject {
   /// One follow-up refresh while a tick runs: a tick that throws never emits
   /// its "fleet" event, and `running` must not stick.
   private var runningRecheck: Task<Void, Never>?
+  private var sseTask: Task<Void, Never>?
+  private var sseRefreshTask: Task<Void, Never>?
+  private var ssePendingPortfolioRefresh = false
+  private var sseSubscribedBaseURL: URL?
+  private var sseSubscribedToken: String?
   private static let stillSendingWait: TimeInterval = 300
-  static let actedTombstoneTTL: TimeInterval = 90
+  nonisolated static let actedTombstoneTTL: TimeInterval = 90
   private static let dismissedStepperDefaultsKey = "openagi.fleet.dismissedStepperKeys"
   private static let maxDismissedStepperKeys = 200
   private var recentlyActedQuestionIds: [String: Date] = [:]
@@ -2201,8 +2207,36 @@ final class FleetConsumer: ObservableObject {
   /// answered one by one. Nil for a single question (the #391 decision
   /// contract), an update, or a completed acknowledgment.
   func questionItemsCard(for question: FleetQuestion) -> FleetCardBrief? {
-    guard question.needsYou, let card = cardBriefs[question.id], card.asksQuestionItems else { return nil }
+    guard question.needsYou,
+          !question.isHiddenCompiledLifecycle,
+          let card = cardBriefs[question.id],
+          !card.isHiddenCompiledLifecycle,
+          card.asksQuestionItems else { return nil }
     return card
+  }
+
+  /// Compiled lifecycle status for `question` from its card brief or question summary.
+  func compiledStatus(for question: FleetQuestion) -> String? {
+    cardBriefs[question.id]?.compiledDecision?.status ?? question.compiledDecision?.status
+  }
+
+  /// True iff `question` is actionable and visible in the owner-facing Inbox
+  /// (`status` is neither `"enriching"` nor `"auto_handled"` and `needsYou != false`).
+  func isActionableInInbox(_ question: FleetQuestion) -> Bool {
+    question.isVisibleInInbox(card: cardBriefs[question.id])
+  }
+
+  /// Filters `questions` to those visible in the Inbox (never `"enriching"` or `"auto_handled"`).
+  static func visibleQuestions(from questions: [FleetQuestion], cards: [String: FleetCardBrief]) -> [FleetQuestion] {
+    questions.filter { q in
+      let card = cards[q.id]
+      if q.isHiddenCompiledLifecycle || card?.isHiddenCompiledLifecycle == true {
+        return false
+      }
+      let status = card?.compiledDecision?.status ?? q.compiledDecision?.status
+      let needsYou = card?.needsYou ?? q.needsYou
+      return SupervisorAttentionCounting.isVisibleCompiledCard(status: status, needsYou: needsYou)
+    }
   }
 
   func itemDraft(_ questionId: String, _ itemId: String) -> FleetQuestionItemDraft? {
@@ -2507,12 +2541,22 @@ final class FleetConsumer: ObservableObject {
     let now = Date()
     pruneExpiredQuestionTombstones(now: now)
     let activeTombstones = activeActedQuestionIDs
-    let filteredQuestions = activeTombstones.isEmpty
+    let rawCardsByQuestion = Dictionary(state.cards.map { ($0.questionKey, $0) }, uniquingKeysWith: { first, _ in first })
+    let hiddenCompiledIDs = Set(
+      state.questions.compactMap { q -> String? in
+        let card = rawCardsByQuestion[q.id]
+        return (q.isHiddenCompiledLifecycle || card?.isHiddenCompiledLifecycle == true) ? q.id : nil
+      } + state.cards.compactMap { card -> String? in
+        card.isHiddenCompiledLifecycle ? card.questionKey : nil
+      }
+    )
+    let excludedIDs = activeTombstones.union(hiddenCompiledIDs)
+    let filteredQuestions = excludedIDs.isEmpty
       ? state.questions
-      : state.questions.filter { !activeTombstones.contains($0.id) }
-    let filteredCards = activeTombstones.isEmpty
+      : state.questions.filter { !excludedIDs.contains($0.id) }
+    let filteredCards = excludedIDs.isEmpty
       ? state.cards
-      : state.cards.filter { !activeTombstones.contains($0.questionKey) && !activeTombstones.contains($0.id) }
+      : state.cards.filter { !excludedIDs.contains($0.questionKey) && !excludedIDs.contains($0.id) && !$0.isHiddenCompiledLifecycle }
     let nextCardBriefs = Dictionary(filteredCards.map { ($0.questionKey, $0) }, uniquingKeysWith: { first, _ in first })
     let open = Set(filteredQuestions.map(\.id))
     let dataChanged = (
@@ -2543,8 +2587,8 @@ final class FleetConsumer: ObservableObject {
     }
     if openQuestionIDs != open { openQuestionIDs = open }
     if cardBriefs != nextCardBriefs { cardBriefs = nextCardBriefs }
-    if let currentPortfolio = portfolio, !activeTombstones.isEmpty {
-      let filteredPortfolio = Self.filterPortfolio(currentPortfolio, tombstones: activeTombstones)
+    if let currentPortfolio = portfolio, !excludedIDs.isEmpty {
+      let filteredPortfolio = Self.filterPortfolio(currentPortfolio, tombstones: excludedIDs)
       if filteredPortfolio != currentPortfolio {
         portfolio = filteredPortfolio
         portfolioRevision &+= 1
@@ -2680,6 +2724,145 @@ final class FleetConsumer: ObservableObject {
       // Only worth a request while someone is looking at the tab.
       guard OverlayState.shared.expanded, OverlayState.shared.tab == .supervisor else { return }
       await self.refresh()
+    }
+  }
+
+  // MARK: - Live SSE Event Subscription (`compiled_decision_updated`, `brief_updated`)
+
+  static let sseRefreshEventNames: Set<String> = [
+    "compiled_decision_updated",
+    "brief_updated",
+    "fleet",
+    "pending-action-resolved"
+  ]
+
+  private struct CompiledDecisionSSEPayload: Decodable {
+    let questionId: String?
+    let compiledDecision: CompiledDecision?
+  }
+
+  /// Starts the hub `/events` SSE subscription for instant live refreshes on
+  /// `compiled_decision_updated` and `brief_updated` (no-op inside XCTest).
+  func startEventStreamIfNeeded() {
+    guard NSClassFromString("XCTestCase") == nil else { return }
+    let base = AppState.shared.baseURL
+    let token = AppState.shared.authToken()
+    if sseTask != nil, sseSubscribedBaseURL == base, sseSubscribedToken == token {
+      return
+    }
+    stopEventStream()
+    sseSubscribedBaseURL = base
+    sseSubscribedToken = token
+    sseTask = Task { [weak self] in
+      while !Task.isCancelled {
+        guard let self else { return }
+        do {
+          var req = URLRequest(url: AppState.buildURL(base: AppState.shared.baseURL, path: "/events"))
+          req.httpMethod = "GET"
+          req.timeoutInterval = 3600
+          req.setValue("text/event-stream", forHTTPHeaderField: "Accept")
+          req.setValue("openagi-mac", forHTTPHeaderField: "X-OpenAGI-Client")
+          if let authToken = AppState.shared.authToken(), !authToken.isEmpty {
+            req.setValue("Bearer \(authToken)", forHTTPHeaderField: "Authorization")
+          }
+          let (bytes, response) = try await URLSession.shared.bytes(for: req)
+          guard (response as? HTTPURLResponse)?.statusCode == 200 else {
+            try? await Task.sleep(nanoseconds: 5_000_000_000)
+            continue
+          }
+          var parser = ServerSentEventParser()
+          for try await line in ServerSentEventParser.lines(of: bytes) {
+            if Task.isCancelled { break }
+            if let event = parser.consume(line: line) {
+              self.handleSSEEvent(event.name, data: event.data)
+            }
+          }
+          if let trailing = parser.finish() {
+            self.handleSSEEvent(trailing.name, data: trailing.data)
+          }
+        } catch is CancellationError {
+          return
+        } catch {
+          // Reconnect after backoff; refresh catches missed events on reconnect.
+        }
+        try? await Task.sleep(nanoseconds: 5_000_000_000)
+        if !Task.isCancelled {
+          await self.refresh(silent: true)
+        }
+      }
+    }
+  }
+
+  func stopEventStream() {
+    sseTask?.cancel()
+    sseTask = nil
+    sseRefreshTask?.cancel()
+    sseRefreshTask = nil
+    ssePendingPortfolioRefresh = false
+    sseSubscribedBaseURL = nil
+    sseSubscribedToken = nil
+  }
+
+  /// Processes a hub SSE frame (`compiled_decision_updated`, `brief_updated`, etc.).
+  /// Updates local compiled decision state immediately when payload carries it,
+  /// hides `enriching`/`auto_handled` cards immediately, and schedules a coalesced
+  /// fleet/portfolio/brief refresh.
+  func handleSSEEvent(_ event: String, data: String = "") {
+    let normalizedEvent = event.trimmingCharacters(in: .whitespacesAndNewlines)
+    if normalizedEvent == "compiled_decision_updated", let rawData = data.data(using: .utf8) {
+      let envelope = try? JSONDecoder().decode(CompiledDecisionSSEPayload.self, from: rawData)
+      let compiled = envelope?.compiledDecision ?? (try? JSONDecoder().decode(CompiledDecision.self, from: rawData))
+      let qid = envelope?.questionId?.trimmingCharacters(in: .whitespacesAndNewlines)
+        ?? compiled?.questionId.trimmingCharacters(in: .whitespacesAndNewlines)
+      if let compiled, let qid, !qid.isEmpty {
+        if !compiled.isVisibleInInbox {
+          questions.removeAll { $0.id == qid }
+          openQuestionIDs.remove(qid)
+          cardBriefs.removeValue(forKey: qid)
+          if currentQuestionIndex >= questions.count {
+            currentQuestionIndex = max(0, questions.count - 1)
+          }
+          if let currentPortfolio = portfolio {
+            let filtered = Self.filterPortfolio(currentPortfolio, tombstones: [qid])
+            if filtered != currentPortfolio {
+              portfolio = filtered
+              portfolioRevision &+= 1
+            }
+          }
+          stateRevision &+= 1
+        } else if var existing = cardBriefs[qid] {
+          existing.compiledDecision = compiled
+          cardBriefs[qid] = existing
+          stateRevision &+= 1
+        }
+      }
+    }
+
+    if normalizedEvent == "brief_updated" || normalizedEvent == "compiled_decision_updated" {
+      if NSClassFromString("XCTestCase") == nil {
+        SharedSupervisorClient.shared.handleSSEEvent(normalizedEvent, data: data)
+      }
+    }
+
+    guard Self.sseRefreshEventNames.contains(normalizedEvent) else { return }
+    scheduleSSERefresh(includePortfolio: normalizedEvent == "compiled_decision_updated" || normalizedEvent == "brief_updated" || normalizedEvent == "fleet")
+  }
+
+  private func scheduleSSERefresh(includePortfolio: Bool) {
+    if includePortfolio {
+      ssePendingPortfolioRefresh = true
+    }
+    guard sseRefreshTask == nil else { return }
+    sseRefreshTask = Task { [weak self] in
+      try? await Task.sleep(nanoseconds: 250_000_000)
+      guard let self, !Task.isCancelled else { return }
+      let refreshPortfolio = self.ssePendingPortfolioRefresh && self.lastPortfolioFetchedAt != nil
+      self.ssePendingPortfolioRefresh = false
+      self.sseRefreshTask = nil
+      await self.refresh(silent: true)
+      if refreshPortfolio {
+        await self.fetchPortfolio()
+      }
     }
   }
 

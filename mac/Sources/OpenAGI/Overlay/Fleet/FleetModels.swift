@@ -325,11 +325,12 @@ struct FleetQuestion: Decodable, Equatable, Identifiable {
   let labels: [String]
   var approvalId: String? = nil
   var approvalRevision: Int? = nil
+  var compiledDecision: CompiledDecision? = nil
 
   enum CodingKeys: String, CodingKey {
     case id, kind, title, body, options, threadKey, threadKeys, prRef, reviewReason, reviewCategory, pinned, createdAt, needsYou, decisionHeadline, decisionFact, decisionSource, decisionAction, remainingItemIds, decisionItems
     case askedAt, chatLabel, answerIn, openChat, chats, risky, askContext, canReply, project, meta
-    case blockingCount, blockingSummary, actorLabel, subchannel, labels
+    case blockingCount, blockingSummary, actorLabel, subchannel, labels, compiledDecision
   }
 
   private enum MetaKeys: String, CodingKey { case plan, clarification, approvalId, revision }
@@ -367,6 +368,33 @@ extension FleetQuestion {
 
   /// "asked 3h ago": the agent's ask time, else the question's own.
   var askedTime: String? { askedAt ?? createdAt }
+
+  /// True when this question belongs to an `enriching` or `auto_handled` compiled
+  /// lifecycle (or non-owner verdict) and must remain hidden from Inbox & Briefs.
+  var isHiddenCompiledLifecycle: Bool {
+    guard let compiled = compiledDecision else { return false }
+    return !compiled.isVisibleInInbox
+  }
+
+  /// Visibility check combining compiled decision status/verdict and `needsYou`.
+  func isVisibleInInbox(card: FleetCardBrief?) -> Bool {
+    if let cardCompiled = card?.compiledDecision {
+      return cardCompiled.isVisibleInInbox && SupervisorAttentionCounting.isVisibleCompiledCard(
+        status: cardCompiled.status,
+        needsYou: needsYou && (card?.needsYou ?? true)
+      )
+    }
+    if let compiled = compiledDecision {
+      return compiled.isVisibleInInbox && SupervisorAttentionCounting.isVisibleCompiledCard(
+        status: compiled.status,
+        needsYou: needsYou && (card?.needsYou ?? true)
+      )
+    }
+    return SupervisorAttentionCounting.isVisibleCompiledCard(
+      status: nil,
+      needsYou: needsYou && (card?.needsYou ?? true)
+    )
+  }
 
   /// Every chat the question is about, the one it names first.
   var allChats: [FleetOpenChat] {
@@ -444,6 +472,7 @@ extension FleetQuestion {
     actorLabel = try? c.decodeIfPresent(String.self, forKey: .actorLabel)
     subchannel = try? c.decodeIfPresent(String.self, forKey: .subchannel)
     labels = ((try? c.decodeIfPresent([Lossy<String>].self, forKey: .labels)) ?? []).compactMap { $0.value }
+    compiledDecision = try? c.decodeIfPresent(CompiledDecision.self, forKey: .compiledDecision)
   }
 }
 
@@ -910,9 +939,28 @@ struct FleetCardBrief: Decodable, Equatable {
   var groupedThreadKeys: [String] = []
   var groupedThreads: [FleetGroupedThread] = []
   var groupedCount: Int = 0
+  var compiledDecision: CompiledDecision? = nil
 
   /// The question this card is about.
   var questionKey: String { questionId ?? id }
+
+  /// True when the card is currently held in `enriching`, completed as `auto_handled`,
+  /// or carries a non-owner verdict (`auto_handle`, `duplicate_or_resolved`).
+  var isHiddenCompiledLifecycle: Bool {
+    guard let compiled = compiledDecision else { return false }
+    return !compiled.isVisibleInInbox
+  }
+
+  /// Visibility gate for owner-facing Inbox and Briefs.
+  var isVisibleInInbox: Bool {
+    if let compiled = compiledDecision {
+      return compiled.isVisibleInInbox && SupervisorAttentionCounting.isVisibleCompiledCard(
+        status: compiled.status,
+        needsYou: needsYou
+      )
+    }
+    return SupervisorAttentionCounting.isVisibleCompiledCard(status: nil, needsYou: needsYou)
+  }
 
   /// primary, secondary, then the extras, in the hub's order.
   var allActions: [FleetCardAction] { [primaryAction, secondaryAction].compactMap { $0 } + extraActions }
@@ -944,6 +992,7 @@ struct FleetCardBrief: Decodable, Equatable {
     case questionItems, questionItemsSummary, mergeAttempt, originalMessage, originalMessageTruncated
     case resources, signIn
     case groupedQuestionIds, groupedThreadKeys, groupedThreads, groupedCount
+    case compiledDecision
   }
   private enum BriefKeys: String, CodingKey { case context, currentState, whatChanged, decision, details, verified, blocked }
 
@@ -959,7 +1008,8 @@ struct FleetCardBrief: Decodable, Equatable {
        mergeAttempt: FleetMergeAttempt? = nil,
        resources: [FleetCardResource] = [], signIn: FleetCardSignIn? = nil,
        groupedQuestionIds: [String] = [], groupedThreadKeys: [String] = [],
-       groupedThreads: [FleetGroupedThread] = [], groupedCount: Int = 0) {
+       groupedThreads: [FleetGroupedThread] = [], groupedCount: Int = 0,
+       compiledDecision: CompiledDecision? = nil) {
     self.id = id
     self.questionId = questionId
     self.needsYou = needsYou
@@ -992,6 +1042,7 @@ struct FleetCardBrief: Decodable, Equatable {
     self.groupedThreadKeys = groupedThreadKeys
     self.groupedThreads = groupedThreads
     self.groupedCount = groupedCount
+    self.compiledDecision = compiledDecision
   }
 
   init(from decoder: Decoder) throws {
@@ -1049,6 +1100,7 @@ struct FleetCardBrief: Decodable, Equatable {
     mergeAttempt = try? c.decodeIfPresent(FleetMergeAttempt.self, forKey: .mergeAttempt)
     resources = ((try? c.decodeIfPresent([Lossy<FleetCardResource>].self, forKey: .resources)) ?? []).compactMap(\.value)
     signIn = try? c.decodeIfPresent(FleetCardSignIn.self, forKey: .signIn)
+    compiledDecision = try? c.decodeIfPresent(CompiledDecision.self, forKey: .compiledDecision)
   }
 }
 
@@ -1747,33 +1799,142 @@ struct FleetDecisionView: Decodable, Equatable {
       }
       return parsed
     }
+
+    /// Resolves relative `/api/media/...` URLs against `auth.baseURL` before enforcing `TailscaleURLPolicy`.
+    func link(auth: HubMediaAuthContext) -> URL? {
+      guard let resolved = auth.resolveURL(url), TailscaleURLPolicy.isAllowedPreviewURL(resolved) else {
+        return nil
+      }
+      return resolved
+    }
   }
 
   struct Media: Decodable, Equatable, Identifiable {
+    struct VideoPlaybackTarget: Equatable {
+      let url: URL
+      let bearerToken: String?
+      let externalPreviewURL: URL?
+    }
+
     let id: String
     let kind: String
     let label: String?
     let url: String
     let pairGroupId: String?
+    let mediaType: String?
+    let mimeType: String?
+    let tailscaleUrl: String?
+    let previewUrl: String?
 
-    enum CodingKeys: String, CodingKey { case id, kind, label, url, pairGroupId }
-    init(id: String = "", kind: String = "screenshot", label: String? = nil, url: String, pairGroupId: String? = nil) {
+    enum CodingKeys: String, CodingKey {
+      case id, kind, label, url, pairGroupId, mediaType, mimeType, tailscaleUrl, previewUrl
+    }
+
+    init(
+      id: String = "",
+      kind: String = "screenshot",
+      label: String? = nil,
+      url: String,
+      pairGroupId: String? = nil,
+      mediaType: String? = nil,
+      mimeType: String? = nil,
+      tailscaleUrl: String? = nil,
+      previewUrl: String? = nil
+    ) {
       self.id = id.isEmpty ? url : id
       self.kind = kind
       self.label = label
       self.url = url
       self.pairGroupId = pairGroupId
+      self.mediaType = mediaType
+      self.mimeType = mimeType
+      self.tailscaleUrl = tailscaleUrl
+      self.previewUrl = previewUrl
     }
+
     init(from decoder: Decoder) throws {
       let c = try decoder.container(keyedBy: CodingKeys.self)
-      guard let url = FleetDecisionView.text(c, .url) else {
+      let decodedURL = FleetDecisionView.text(c, .url)
+      let decodedTailscaleURL = FleetDecisionView.text(c, .tailscaleUrl)
+      let decodedPreviewURL = FleetDecisionView.text(c, .previewUrl)
+      guard let primaryURL = decodedURL ?? decodedPreviewURL ?? decodedTailscaleURL else {
         throw DecodingError.dataCorruptedError(forKey: .url, in: c, debugDescription: "media with no url")
       }
-      self.url = url
-      self.id = FleetDecisionView.text(c, .id) ?? url
+      self.url = primaryURL
+      self.id = FleetDecisionView.text(c, .id) ?? primaryURL
       self.kind = FleetDecisionView.text(c, .kind) ?? "screenshot"
       self.label = FleetDecisionView.text(c, .label)
       self.pairGroupId = FleetDecisionView.text(c, .pairGroupId)
+      self.mediaType = FleetDecisionView.text(c, .mediaType)
+      self.mimeType = FleetDecisionView.text(c, .mimeType)
+      self.tailscaleUrl = decodedTailscaleURL
+      self.previewUrl = decodedPreviewURL
+    }
+
+    var resolvedMediaType: String {
+      if let explicit = mediaType?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+         explicit == "image" || explicit == "video" || explicit == "html" {
+        return explicit
+      }
+      if let mime = mimeType?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+        if mime.hasPrefix("video/") { return "video" }
+        if mime.hasPrefix("text/html") { return "html" }
+        if mime.hasPrefix("image/") { return "image" }
+      }
+      let lowerKind = kind.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+      if lowerKind == "video" { return "video" }
+      if lowerKind == "html" { return "html" }
+
+      for raw in [previewUrl, tailscaleUrl, url].compactMap({ $0 }) {
+        let pathOnly = raw.split(separator: "?", maxSplits: 1).first.map(String.init) ?? raw
+        let ext = URL(fileURLWithPath: pathOnly).pathExtension.lowercased()
+        if ["mp4", "mov", "webm", "m4v"].contains(ext) { return "video" }
+        if ["html", "htm"].contains(ext) { return "html" }
+      }
+      return "image"
+    }
+
+    /// Resolves relative `/api/media/...` paths via `auth.resolveURL(...)` BEFORE checking
+    /// `TailscaleURLPolicy.isAllowedPreviewURL(...)`, preferring `previewUrl` -> `tailscaleUrl` -> `url`.
+    func resolvedPreviewURL(auth: HubMediaAuthContext) -> URL? {
+      for raw in [previewUrl, tailscaleUrl, url].compactMap({ $0?.trimmingCharacters(in: .whitespacesAndNewlines) }) where !raw.isEmpty {
+        if let resolved = auth.resolveURL(raw), TailscaleURLPolicy.isAllowedPreviewURL(resolved) {
+          return resolved
+        }
+      }
+      return nil
+    }
+
+    /// Resolves video playback preferring `previewUrl` (`?mt=<hmac>`) directly without Bearer
+    /// header injection, falling back to `tailscaleUrl ?? url` + Bearer header only when `previewUrl` is nil.
+    func resolvedVideoPlayback(auth: HubMediaAuthContext) -> VideoPlaybackTarget? {
+      let externalURL = resolvedPreviewURL(auth: auth)
+      if let rawPreview = previewUrl?.trimmingCharacters(in: .whitespacesAndNewlines),
+         !rawPreview.isEmpty,
+         let resolved = auth.resolveURL(rawPreview) {
+        if TailscaleURLPolicy.isAllowedPreviewURL(resolved) || auth.shouldAttachAuth(to: resolved) {
+          return VideoPlaybackTarget(
+            url: resolved,
+            bearerToken: nil,
+            externalPreviewURL: externalURL
+          )
+        }
+      }
+      for raw in [tailscaleUrl, url].compactMap({ $0?.trimmingCharacters(in: .whitespacesAndNewlines) }) where !raw.isEmpty {
+        guard let resolved = auth.resolveURL(raw) else { continue }
+        let hasScopedToken = URLComponents(url: resolved, resolvingAgainstBaseURL: false)?
+          .queryItems?
+          .contains(where: { $0.name == "mt" && !($0.value?.isEmpty ?? true) }) ?? false
+        let needsBearer = !hasScopedToken && auth.shouldAttachAuth(to: resolved)
+        if TailscaleURLPolicy.isAllowedPreviewURL(resolved) || needsBearer {
+          return VideoPlaybackTarget(
+            url: resolved,
+            bearerToken: needsBearer ? auth.bearerToken : nil,
+            externalPreviewURL: externalURL
+          )
+        }
+      }
+      return nil
     }
 
     var link: URL? {

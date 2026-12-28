@@ -9,12 +9,14 @@ import SwiftUI
 
 extension SupervisorCard {
     var needsYouDigest: SupervisorNeedsYouDigest {
+        if let compiled = compiledDecision {
+            return SupervisorNeedsYouDigest(compiledDecision: compiled)
+        }
         let pr = prContext?.ref ?? prRef
         let prEvidence = pr.map {
             GitHubPRLink.markdown(ref: $0, fallbackRepo: repo, explicitURL: prContext?.url ?? prUrl)
         }
-        // Where it stands: the hub's short current state, else what changed.
-        // When both are there, what changed leads the evidence.
+        // Current state leads when present; otherwise what changed.
         let current = brief?.currentState
         let changed = brief?.whatChanged ?? summary
         return SupervisorNeedsYouDigest(
@@ -92,7 +94,22 @@ struct NeedsYouActions: Equatable {
         var answersInChat = false
         var reviewsPlan = false
 
-        if isCompletion {
+        if let compiled = card.compiledDecision, !compiled.options.isEmpty, !card.hasQuestionWalkthrough {
+            decisions = compiled.options.map { opt in
+                let label = DecisionContract.cleanLabel(opt.label.isEmpty ? opt.value : opt.label)
+                return SupervisorCardAction(
+                    op: "answer",
+                    label: label,
+                    value: opt.value.isEmpty ? opt.label : opt.value,
+                    destructive: opt.adminBypass,
+                    recommended: opt.recommended,
+                    adminBypass: opt.adminBypass,
+                    requiresInput: opt.requiresInput,
+                    inputPrompt: opt.inputPrompt
+                )
+            }
+            dismiss = isPreference ? CardFollowUp.keep(for: card) : dismissAction
+        } else if isCompletion {
             decisions = []
             let archiveLabel = op == "dismiss" ? card.primaryAction?.label : nil
             dismiss = SupervisorCardAction(op: "dismiss", label: archiveLabel ?? "Dismiss update", value: "dismiss")
@@ -158,7 +175,8 @@ struct NeedsYouRowLabel: View {
         HStack(alignment: .firstTextBaseline, spacing: 10) {
             statusMark
             VStack(alignment: .leading, spacing: 3) {
-                Text(card.headline)
+                let rowTitle = DecisionContract.clean(card.compiledDecision?.title) ?? card.headline
+                Text(rowTitle)
                     .font(.subheadline.weight(isUpdate ? .regular : .semibold))
                     .foregroundStyle(isUpdate ? Theme.muted : Theme.ink)
                     .fixedSize(horizontal: false, vertical: true)
@@ -254,6 +272,13 @@ struct NeedsYouAnswerComposerRequest: Identifiable, Equatable {
     }
 
     var contextSummary: String? {
+        if let compiled = card.compiledDecision {
+            for raw in [compiled.ask, compiled.blocker, compiled.situation] {
+                if let text = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !text.isEmpty {
+                    return text
+                }
+            }
+        }
         let candidates = [
             card.decisionView?.decision.question,
             card.brief?.decision,
@@ -495,7 +520,7 @@ struct NeedsYouDetailView: View {
                             .font(.caption.weight(.semibold))
                             .foregroundStyle(badge.tone.color)
                     }
-                    Text(card.decisionHeadline ?? digest.title)
+                    Text(DecisionContract.clean(card.compiledDecision?.title) ?? card.decisionHeadline ?? digest.title)
                         .font(.title3.weight(.semibold))
                         .foregroundStyle(Theme.ink)
                         .fixedSize(horizontal: false, vertical: true)
@@ -507,12 +532,12 @@ struct NeedsYouDetailView: View {
                             .font(.caption.weight(.semibold))
                             .foregroundStyle(Theme.live)
                     }
-                    if let summary = card.summary ?? card.agentSummary, !summary.isEmpty {
+                    if let summary = DecisionContract.clean(card.compiledDecision?.situation) ?? card.summary ?? card.agentSummary, !summary.isEmpty {
                         MarkdownContent(blocks: MarkdownParser.parse(summary))
                             .font(.subheadline)
                             .textSelection(.enabled)
                     }
-                    if let original = card.originalMessage, !original.isEmpty {
+                    if card.compiledDecision == nil, let original = card.originalMessage, !original.isEmpty {
                         AgentDecisionSource(original, excerpt: card.originalMessageTruncated == true)
                     }
                 }
@@ -526,7 +551,7 @@ struct NeedsYouDetailView: View {
             List {
                 if card.hasQuestionWalkthrough {
                     questionItems(card, actions: actions)
-                } else if let decisionView = card.decisionView {
+                } else if let decisionView = card.effectiveDecisionView {
                     contract(card, decisionView, actions: actions)
                 } else {
                     legacy(card, digest: digest, actions: actions)
@@ -548,14 +573,20 @@ struct NeedsYouDetailView: View {
                             .font(.caption.weight(.semibold))
                             .foregroundStyle(badge.tone.color)
                     }
-                    Text(card.decisionView?.ask ?? card.decisionHeadline ?? digest.title)
+                    Text(DecisionContract.clean(card.compiledDecision?.ask)
+                         ?? DecisionContract.clean(card.compiledDecision?.title)
+                         ?? card.decisionView?.ask
+                         ?? card.decisionHeadline
+                         ?? digest.title)
                         .font(.title3.weight(.semibold))
                         .foregroundStyle(Theme.ink)
                         .fixedSize(horizontal: false, vertical: true)
                         .accessibilityAddTraits(.isHeader)
+                    let projectLabel = DecisionContract.clean(card.compiledDecision?.project) ?? card.needsYouProject
+                    let prLabel = DecisionContract.clean(card.compiledDecision?.pr?.ref) ?? card.prRef
                     let meta = [
-                        card.needsYouProject == "general" ? nil : "#\(card.needsYouProject)",
-                        card.prRef,
+                        projectLabel.lowercased() == "general" ? nil : "#\(projectLabel)",
+                        prLabel,
                         card.needsYouMeta()
                     ].compactMap { $0 }.joined(separator: " · ")
                     if !meta.isEmpty {
@@ -591,7 +622,7 @@ struct NeedsYouDetailView: View {
                 .padding(.vertical, 2)
             }
 
-            if card.kind == "completed" {
+            if card.compiledDecision == nil && card.kind == "completed" {
                 Section("Result") {
                     MarkdownContent(blocks: MarkdownParser.parse(card.summary ?? card.agentSummary ?? digest.title))
                         .textSelection(.enabled)
@@ -606,7 +637,7 @@ struct NeedsYouDetailView: View {
                 }
             } else if card.hasQuestionWalkthrough {
                 questionItems(card, actions: actions)
-            } else if let decisionView = card.decisionView {
+            } else if let decisionView = card.effectiveDecisionView {
                 contract(card, decisionView, actions: actions)
             } else {
                 legacy(card, digest: digest, actions: actions)
@@ -664,9 +695,9 @@ struct NeedsYouDetailView: View {
         }
     }
 
-    /// The decision contract: Goal, Status, Decision and Recommendation,
-    /// then the options (each once, the recommended one filled and tagged),
-    /// Reply and Dismiss, then evidence links on their own.
+    /// The decision contract: when `compiledDecision` is present, renders the full
+    /// `CompiledDecisionSections` (Goal, Situation, Blocker, PR story/CI, Media, Links, Recommendation);
+    /// otherwise falls back to legacy `DecisionContractSections`.
     @ViewBuilder
     private func contract(_ card: SupervisorCard, _ decisionView: SupervisorDecisionView, actions: NeedsYouActions) -> some View {
         // Plain answers use the contract's options; a specialized card (PR
@@ -675,7 +706,11 @@ struct NeedsYouDetailView: View {
         let choices = DecisionContract.ownsActions(card)
             ? DecisionContract.choices(for: card)
             : DecisionContract.passthrough(actions.decisions, recommendation: decisionView.recommendation)
-        DecisionContractSections(view: decisionView, choices: choices, suppressNoOptionsHint: choices.isEmpty)
+        if let compiled = card.compiledDecision {
+            CompiledDecisionSections(compiled: compiled, view: decisionView)
+        } else {
+            DecisionContractSections(view: decisionView, choices: choices, suppressNoOptionsHint: choices.isEmpty)
+        }
 
         Section {
             if card.usesLiveMerge { LiveMergeControl(card: card, busy: isBusy).id(card.id) }
@@ -773,11 +808,18 @@ struct NeedsYouDetailView: View {
             }
         }
 
-        DecisionBackgroundDisclosure(
-            view: decisionView,
-            originalMessage: card.originalMessage,
-            originalTruncated: card.originalMessageTruncated == true
-        )
+        if card.compiledDecision == nil {
+            DecisionBackgroundDisclosure(
+                view: decisionView,
+                originalMessage: card.originalMessage,
+                originalTruncated: card.originalMessageTruncated == true
+            )
+        } else if let original = card.originalMessage, !original.isEmpty {
+            Section {
+                AgentDecisionSource(original, excerpt: card.originalMessageTruncated == true)
+                    .id(card.id)
+            }
+        }
     }
 
     /// An ask with several questions: the contract's goal and status, then
@@ -785,7 +827,7 @@ struct NeedsYouDetailView: View {
     /// Later. There is no group answer button.
     @ViewBuilder
     private func questionItems(_ card: SupervisorCard, actions: NeedsYouActions) -> some View {
-        if let decisionView = card.decisionView {
+        if let decisionView = card.effectiveDecisionView {
             DecisionContractSections(view: decisionView, choices: [])
         }
         source(card)

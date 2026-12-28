@@ -229,17 +229,18 @@ function statusFrom(state, now, { midScan = false, supervisor = null } = {}) {
       })),
     ...(Array.isArray(state.cards) ? {
       cards: state.cards
-        .filter((c) => c?.needsYou !== false)
+        .filter((c) => c?.needsYou !== false && c?.compiledDecision?.status !== "enriching" && c?.compiledDecision?.status !== "auto_handled")
         .map((c) => ({
           id: c.id,
           kind: c.kind,
-          headline: clip(c.headline, 120),
-          recommendation: c.recommendation ? clip(c.recommendation, 200) : null,
+          headline: c.compiledDecision?.title ?? clip(c.headline, 140),
+          recommendation: c.compiledDecision?.recommendation?.rationale ?? (c.recommendation ? clip(c.recommendation, 200) : null),
           brief: c.brief ? {
-            whatChanged: c.brief.whatChanged ? clip(c.brief.whatChanged, 280) : null,
-            decision: c.brief.decision ? clip(c.brief.decision, 500) : null,
-            context: c.brief.context ? clip(c.brief.context, 280) : null
+            whatChanged: c.brief.whatChanged ?? null,
+            decision: c.brief.decision ?? null,
+            context: c.brief.context ?? null
           } : null,
+          ...(c.compiledDecision ? { compiledDecision: c.compiledDecision } : {}),
           primaryAction: c.primaryAction ?? null,
           secondaryAction: c.secondaryAction ?? null,
           threadKey: c.threadKey ?? null,
@@ -521,14 +522,15 @@ export function registerFleetTools(registry, supervisor, options = {}) {
             type: "object",
             properties: {
               id: { type: "string", maxLength: 80 },
-              title: { type: "string", minLength: 1, maxLength: 120 },
-              summary: { type: "string", maxLength: 320 },
+              questionId: { type: "string", maxLength: 120 },
+              title: { type: "string", minLength: 1, maxLength: 240 },
+              summary: { type: "string", maxLength: 4000 },
               kind: { type: "string", enum: ["before_after", "approval", "choice", "visual_compare", "secret_request"] },
               before: {
                 type: "object",
                 properties: {
                   label: { type: "string", maxLength: 60 },
-                  points: { type: "array", items: { type: "string", maxLength: 160 }, maxItems: 5 }
+                  points: { type: "array", items: { type: "string", maxLength: 240 }, maxItems: 5 }
                 },
                 required: ["points"],
                 additionalProperties: false
@@ -537,33 +539,39 @@ export function registerFleetTools(registry, supervisor, options = {}) {
                 type: "object",
                 properties: {
                   label: { type: "string", maxLength: 60 },
-                  points: { type: "array", items: { type: "string", maxLength: 160 }, maxItems: 5 }
+                  points: { type: "array", items: { type: "string", maxLength: 240 }, maxItems: 5 }
                 },
                 required: ["points"],
                 additionalProperties: false
               },
               badges: {
                 type: "array",
-                maxItems: 4,
+                maxItems: 6,
                 items: {
                   type: "object",
                   properties: {
-                    label: { type: "string", minLength: 1, maxLength: 40 },
+                    label: { type: "string", minLength: 1, maxLength: 60 },
                     tone: { type: "string", enum: ["good", "warn", "danger", "neutral"] }
                   },
                   required: ["label"],
                   additionalProperties: false
                 }
               },
-              recommendation: { type: "string", maxLength: 220 },
+              recommendation: { type: "string", maxLength: 4000 },
               media: {
                 type: "array",
-                maxItems: 6,
+                maxItems: 12,
                 items: {
                   type: "object",
                   properties: {
                     id: { type: "string" },
+                    mediaId: { type: "string" },
                     url: { type: "string" },
+                    mediaType: { type: "string", enum: ["image", "video", "html"] },
+                    mimeType: { type: "string", maxLength: 80 },
+                    tailscaleUrl: { type: "string", maxLength: 2048 },
+                    previewUrl: { type: "string", maxLength: 2048 },
+                    byteSize: { type: "integer", minimum: 0 },
                     label: { type: "string", maxLength: 200 },
                     kind: { type: "string", maxLength: 40 },
                     pairGroupId: { type: "string", maxLength: 80 }
@@ -574,14 +582,28 @@ export function registerFleetTools(registry, supervisor, options = {}) {
               },
               targetThreadKey: { type: "string", maxLength: 200 },
               envName: { type: "string", maxLength: 128 },
+              compiledDecision: { type: "object", additionalProperties: true },
               options: {
                 type: "array",
-                maxItems: 5,
+                maxItems: 8,
                 items: {
                   type: "object",
                   properties: {
-                    label: { type: "string", minLength: 1, maxLength: 60 },
-                    reply: { type: "string", minLength: 1, maxLength: 240 },
+                    id: { type: "string", maxLength: 120 },
+                    value: { type: "string", maxLength: 500 },
+                    label: { type: "string", minLength: 1, maxLength: 200 },
+                    reply: { type: "string", minLength: 1, maxLength: 500 },
+                    summary: { type: "string", maxLength: 4000 },
+                    tradeoffs: { type: "string", maxLength: 4000 },
+                    consequence: { type: "string", maxLength: 4000 },
+                    after: { type: "string", maxLength: 4000 },
+                    undo: { type: "string", enum: ["easy", "hard", "impossible"] },
+                    undoHow: { type: "string", maxLength: 1000 },
+                    adminBypass: { type: "boolean" },
+                    recommended: { type: "boolean" },
+                    recommendedBecause: { type: "string", maxLength: 2000 },
+                    requiresInput: { type: "boolean" },
+                    inputPrompt: { type: "string", maxLength: 1000 },
                     style: { type: "string", enum: ["primary", "secondary", "destructive"] }
                   },
                   required: ["label", "reply"],
@@ -600,13 +622,16 @@ export function registerFleetTools(registry, supervisor, options = {}) {
       const explicitMode = typeof args?.mode === "string" ? args.mode.trim().toLowerCase() : "";
       const mode = explicitMode || (Array.isArray(args?.cards) ? "decision_cards" : args?.url ? "website" : args?.filePath ? "publish_image" : "app");
       if (mode === "decision_cards") {
-        const cards = normalizeDecisionCards(args?.cards);
+        const cards = normalizeDecisionCards(args?.cards).filter((c) => {
+          const st = c?.compiledDecision?.status;
+          return st !== "enriching" && st !== "auto_handled";
+        });
         return {
           ok: true,
           mode: "decision_cards",
           count: cards.length,
           cards,
-          presentationRule: "Cards already display every title, summary, before/after point, badge, media preview, and action button. Keep your final reply to 2-3 crisp sentences under 350 characters total — no bullet lists, headings, or restated card details."
+          presentationRule: "Unified Brief Contract: start with a crisp 2-3 line executive pulse, then present full Critic-verified CompiledDecision context (complete situation, PR user story, option tradeoffs and consequences, recommendation rationale, inline media thumbnails, and Tailscale preview links) without mid-sentence truncation or artificial character limits."
         };
       }
       if (mode === "website") {

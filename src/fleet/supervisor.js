@@ -31,7 +31,7 @@ import { createNotifier, isQuietHour, resolveQuietTimeZone } from "./notify.js";
 import { buildContextRequestMessage, classifyAsk, decisionContextFromQuestion, decisionSource, groupItemName, isFailoverHold, renderDecisionContext, shouldHoldForContext, stripInternalIds } from "./decision-context.js";
 import { classifyErrorText } from "./errors.js";
 import { BUNDLED_PLAYBOOKS_DIR, loadOwnerNotes, loadPlaybooks, renderTemplate, userPlaybooksDir } from "./playbooks.js";
-import { agentAskKey, asksToMergePr, chooseRoute, classifyDeliveryFailure, decideInfra, decideThread, dedupeDecisions, deliveryFailureLabel, infraHealth, ownerActiveUntil, ownerDrivenUntil, ownerLabel, repeatsLastSend, sharedBlocker } from "./policy.js";
+import { agentAskKey, asksToMergePr, chooseAskBackRoute, chooseRoute, classifyDeliveryFailure, decideInfra, decideThread, dedupeDecisions, deliveryFailureLabel, infraHealth, ownerActiveUntil, ownerDrivenUntil, ownerLabel, repeatsLastSend, sharedBlocker } from "./policy.js";
 import { REVIEW_MAX_QUESTIONS, createReviewRunner, questionPrRefs, reviewContext, reviewFingerprint, reviewQuestions } from "./review.js";
 import { createRequestTriageRunner, triageOwnerRequest } from "./request-triage.js";
 import { StorageManager } from "./storage.js";
@@ -41,7 +41,8 @@ import { localDay } from "./diagnose.js";
 import { AnalyticsLog, ANALYTICS_RETENTION_MS } from "./analytics-log.js";
 import { TranscriptUsageMeter } from "./transcript-usage.js";
 import { analyticsItems, summarizeAnalytics } from "./analytics.js";
-import { DEVICE_MESSAGE, DEVICE_RETRY, deviceStep, latestTurn, sessionOutcome } from "./session-outcomes.js";
+import { DEVICE_MESSAGE, DEVICE_RETRY, deviceStep, latestTurn } from "./session-outcomes.js";
+import { createDecisionCompiler, isLivePermissionPrompt, validateAutoHandleSafety } from "./decision-compiler.js";
 import { questionHasVerifiedOwnerBlocker, buildCatchUpSummary, summaryCards, buildOwnerDecision, buildSupervisorDeck, computeBlockingImpact, deriveActorLabel, deriveBoardLabels, deriveCardProject, deriveSubchannel, extractExplicitQuestionPrRef, extractExplicitQuestionPrRefs, hasConflictingNamedRepoPr, isReviewerWork, isSameDecisionGroupable, needsOwnerDecision, normalizedOptionSignature, noticeHoldScope, ownerInterruptionTier, prOnlyInRecoveryContext, resolveCanonicalCardProject } from "./cards.js";
 import { ADMIN_MERGE_WAIVER, executeAdminMerge, executeOrdinaryCardMerge, executeSafePrMerge, preflightAdminMerge } from "./intent-resolver.js";
 import { MergeAttempts, mergeAttemptKey } from "./merge-attempts.js";
@@ -176,8 +177,6 @@ const MIN = 60_000;
 // share. No counts, backlog, FYIs or routine recovery: only what needs the
 // owner now.
 const CHECKIN_MAX_DECISIONS = 4;
-const CHECKIN_DIGEST_MAX = 6000;
-const CHECKIN_PER_DECISION = 1400;
 const CHECKIN_WHY = "_Picked because each is new or changed since the last check-in, waits on your call, and its context is verified from the source; everything else is handled by the Supervisor or unchanged._";
 const CHECKIN_UNAVAILABLE_NOTE = "_Automatic summary: the Supervisor's review was unavailable._";
 const CHECKIN_UNSURE_NOTE = "_Automatic summary: the Supervisor's review could not settle this one._";
@@ -385,6 +384,44 @@ export function buildProactiveDecisionCards({ openQ = null, thread = null, label
     if (/delete|destroy|drop|reset/i.test(opt)) return "destructive";
     return idx === 0 ? "primary" : "secondary";
   };
+
+  if (openQ?.compiledDecision && typeof openQ.compiledDecision === "object") {
+    const cd = openQ.compiledDecision;
+    const opts = (Array.isArray(cd.options) ? cd.options : [])
+      .filter((o) => o && (o.label || o.value))
+      .slice(0, 6);
+    if (opts.length > 0) {
+      return normalizeDecisionCards([{
+        id: `q-${shortHash(String(openQ.id || openQ.dedupeKey || cd.title || cleanLabel))}`,
+        ...(openQ.id ? { questionId: String(openQ.id) } : {}),
+        title: redactSecrets(String(cd.title || openQ.title || cleanLabel)),
+        summary: redactSecrets(String(cd.situation || openQ.body || "")),
+        kind: "choice",
+        ...(targetThreadKey ? { targetThreadKey } : {}),
+        compiledDecision: structuredClone(cd),
+        ...(Array.isArray(cd.media) && cd.media.length ? { media: structuredClone(cd.media) } : {}),
+        ...(Array.isArray(cd.links) && cd.links.length ? { links: structuredClone(cd.links) } : {}),
+        ...(cd.pr ? { pr: structuredClone(cd.pr) } : {}),
+        options: opts.map((opt, idx) => {
+          const label = String(opt.label || opt.value).trim();
+          const val = String(opt.value || opt.label).trim();
+          return {
+            label,
+            reply: val,
+            value: val,
+            style: opt.adminBypass ? "destructive" : (opt.recommended || idx === 0 ? "primary" : "secondary"),
+            ...(opt.summary ? { summary: opt.summary } : {}),
+            ...(opt.tradeoffs ? { tradeoffs: opt.tradeoffs } : {}),
+            ...(opt.consequence ? { consequence: opt.consequence } : {}),
+            ...(opt.after ? { after: opt.after } : {}),
+            ...(opt.undo ? { undo: opt.undo } : {}),
+            ...(typeof opt.adminBypass === "boolean" ? { adminBypass: opt.adminBypass } : {}),
+            ...(typeof opt.recommended === "boolean" ? { recommended: opt.recommended } : {})
+          };
+        })
+      }]);
+    }
+  }
 
   if (openQ) {
     const opts = (Array.isArray(openQ.options) ? openQ.options : [])
@@ -788,7 +825,7 @@ const GROUPED_KINDS = Object.freeze({
 });
 // A question card item is the agent's own words, read from the card itself:
 // the review never closes or rewrites one either.
-export const SELF_FINDING_KINDS = new Set(["self-fix", "suggestion", "open", "deliver", "stuck", "paused", "storage", "agent-card", "completed", "session-error"]);
+export const SELF_FINDING_KINDS = new Set(["agent-card", "self-fix", "suggestion", "open", "deliver", "stuck", "paused", "storage", "session-error"]);
 function bypassesBackgroundReview(question) {
   if (SELF_FINDING_KINDS.has(question?.kind) || question?.meta?.hasPlanArtifact === "true") {
     return true;
@@ -798,9 +835,7 @@ function bypassesBackgroundReview(question) {
   if (String(question?.dedupeKey ?? "").startsWith("goal-gate:")) {
     return false;
   }
-  return question?.meta?.wall === "true"
-    || question?.meta?.ownerBlocker === true
-    || question?.meta?.ownerBlocker === "true";
+  return question?.meta?.wall === "true";
 }
 // The owner's Scan now reviews at most this many batches (15 questions each).
 const FORCED_REVIEW_ROUNDS = 4;
@@ -1075,15 +1110,19 @@ function askSettlement(question, { thread = null, pr = null, prMissing = false, 
   const itemAnswers = question.meta?.itemAnswers;
   if (itemAnswers && typeof itemAnswers === "object" && Object.keys(itemAnswers).length > 0) return null;
   if (threadGone) return settled(`thread ${thread?.excluded ?? "left the scan"}`);
+  const askBackDeadlineMs = Date.parse(question.compiledDecision?.critic?.askBackDeadlineAt ?? "");
+  const isEnrichingBeforeDeadline = question.compiledDecision?.status === "enriching"
+    && Number.isFinite(askBackDeadlineMs)
+    && (now ?? Date.now()) < askBackDeadlineMs;
   const QUESTIONS_UNCHANGED_RE = /\b(?:(?:open|other|pending|same|original)\s+(?:\w+\s+){0,2}questions?|pending\s+(?:decisions?|approvals?))\s+(?:are|remain)\s+(?:still\s+)?(?:unchanged|open|waiting|unanswered)\b|\bnothing\s+new\s+to\s+decide\b/i;
   const spokeAt = Date.parse(agentReply(thread).at ?? "");
-  if (!question.mergeAsk && thread && Number.isFinite(spokeAt) && Number.isFinite(askedAt) && spokeAt > askedAt) {
+  if (!isEnrichingBeforeDeadline && !question.mergeAsk && thread && Number.isFinite(spokeAt) && Number.isFinite(askedAt) && spokeAt > askedAt) {
     const replyText = String(agentReply(thread).text ?? "");
     if (!QUESTIONS_UNCHANGED_RE.test(replyText)) return settled("agent moved on: no longer asks");
   }
   const ownerAt = Date.parse(thread?.lastUserAt ?? "");
   const ownerDirect = Boolean(thread && !String(thread.lastUserText ?? "").startsWith(SUPERVISOR_PREFIX));
-  if (!question.mergeAsk && ownerDirect && Number.isFinite(ownerAt) && Number.isFinite(askedAt) && ownerAt > askedAt && thread.agentStatus === "running") {
+  if (!isEnrichingBeforeDeadline && !question.mergeAsk && ownerDirect && Number.isFinite(ownerAt) && Number.isFinite(askedAt) && ownerAt > askedAt && thread.agentStatus === "running") {
     return settled("owner followed up: agent is working");
   }
   return null;
@@ -2225,6 +2264,356 @@ export class FleetSupervisor {
     // snapshot and its freshness are useful while the follow-through pass is
     // still catching up.
     this._activeWorkScanPromise = null;
+    this._decisionCompiler = null;
+    this._decisionCompileInFlight = null;
+  }
+
+  setRuntime(runtime) {
+    this.runtime = runtime ?? null;
+    this._decisionCompiler = null;
+  }
+
+  _buildCompilerDeps({ storeOverride = null, emitEventOverride = null, executeAutoHandleOverride = null, deliverAskBackOverride = null, concurrencyOverride = null } = {}) {
+    const mediaPublisher = {
+      publishLocalFile: (filePath, opts = {}) => {
+        const mp = this.deps.mediaPublisher ?? this.runtime?.mediaPublisher;
+        if (typeof mp?.publishLocalFile !== "function") {
+          throw new Error("MediaPublisher is not configured");
+        }
+        return mp.publishLocalFile(filePath, opts);
+      },
+      buildUrls: (mediaId) => {
+        const mp = this.deps.mediaPublisher ?? this.runtime?.mediaPublisher;
+        return typeof mp?.buildUrls === "function" ? mp.buildUrls(mediaId) : null;
+      }
+    };
+    const loadThreadMessages = this.deps.loadThreadMessages ?? (async (thread, opts = {}) => {
+      if (!thread) return [];
+      const hasInline = Array.isArray(thread.meta?.conversation) && thread.meta.conversation.length > 0;
+      if (hasInline) return thread.meta.conversation;
+      try {
+        const res = await readThreadConversation(thread, this.config, {
+          limit: opts.limit ?? 15,
+          codingStore: this.runtime?.codingStore ?? this.runtime?.getCodingStore?.() ?? null,
+          workbenchClient: this.runtime?.workbench ?? null
+        });
+        return Array.isArray(res?.messages) ? res.messages : [];
+      } catch {
+        return [];
+      }
+    });
+    const readPr = this.deps.readPr ?? (async (ref, opts = {}) => {
+      if (!ref) return null;
+      const cached = this.lastPrs.get(ref) ?? this.lastPrReads.get(ref) ?? this._prReadCache?.get?.(ref) ?? null;
+      if (cached && !opts.forceGithubRefresh) return cached;
+      const fetchFn = this.deps.fetchPrStates ?? ((!this.skip?.github && this.config?.bins?.gh && typeof github.fetchPrStates === "function") ? github.fetchPrStates : null);
+      if (typeof fetchFn === "function") {
+        try {
+          const readMap = await fetchFn([ref], this.config, {
+            run: this.deps.run ?? runCommand,
+            throttle: this.githubThrottle
+          });
+          const fresh = readMap?.get?.(ref) ?? null;
+          if (fresh) {
+            this.lastPrs.set(ref, fresh);
+            return fresh;
+          }
+        } catch { /* fall back to cached */ }
+      }
+      return cached;
+    });
+    const findPrForBranch = async (repo, branch) => {
+      const findFn = this.deps.findPrForBranch ?? ((!this.skip?.github && this.config?.bins?.gh && typeof github.findPrForBranch === "function") ? github.findPrForBranch : null);
+      if (typeof findFn !== "function") return null;
+      try {
+        return await findFn(repo, branch, this.config, {
+          run: this.deps.run ?? runCommand,
+          throttle: this.githubThrottle
+        });
+      } catch {
+        return null;
+      }
+    };
+    const baseStore = storeOverride ?? this.store;
+    const compilerStore = Object.assign(Object.create(baseStore), {
+      getThread: (key) => {
+        const k = String(key ?? "").trim();
+        if (!k) return null;
+        return this.lastThreads.get(k) ?? this.knownThreads.get(k) ?? baseStore.getThread?.(k) ?? null;
+      }
+    });
+    return {
+      store: compilerStore,
+      config: this.config,
+      env: this.deps.env ?? process.env,
+      now: () => this.now(),
+      ...(Number.isFinite(concurrencyOverride) && concurrencyOverride > 0 ? { concurrency: concurrencyOverride } : {}),
+      mediaPublisher,
+      loadThreadMessages,
+      prsByKey: this.lastPrs,
+      githubReader: {
+        getPr: (ref, opts = {}) => readPr(ref, { forceGithubRefresh: Boolean(opts?.forceRefresh) }),
+        findPrForBranch
+      },
+      getGoalContract: (thread, question) => {
+        try { return this.activeWork?.findActiveGoalForThread?.(thread?.key ?? question?.threadKey ?? null, question?.prRef ?? null) ?? null; } catch { return null; }
+      },
+      getCharter: (_projectHint, thread, question) => {
+        try { return this.ownerDecisionProject?.(question, thread, this.store.organization())?.charter ?? null; } catch { return null; }
+      },
+      getPrecedents: () => {
+        try { return this.precedentMemory?.list?.({ limit: 50 }) ?? []; } catch { return []; }
+      },
+      compileModel: this.deps.compileModel,
+      criticModel: this.deps.criticModel,
+      modelRunner: this.deps.modelRunner,
+      emitEvent: emitEventOverride ?? ((eventName, payload) => {
+        try { this.runtime?.events?.emit?.(eventName, payload); } catch { /* best-effort */ }
+        try { this.emitFleet(eventName); } catch { /* best-effort */ }
+      }),
+      deliverAskBack: deliverAskBackOverride ?? (async ({ thread, route, message, playbook }) => {
+        if (!thread) return { ok: false, status: "error", detail: "Missing thread for ask-back" };
+        const askRoute = route ?? chooseAskBackRoute(thread, this.lastDelivery);
+        if (!askRoute) return { ok: false, status: "error", detail: "No ask-back transport for thread" };
+        const res = await this.executor.deliver({
+          thread,
+          route: askRoute,
+          message,
+          playbook: playbook || "compiler-ask-back"
+        });
+        const ok = res?.status === "sent" || res?.status === "queued";
+        return { ok, status: res?.status ?? "error", route: res?.route ?? askRoute, detail: res?.detail ?? null };
+      }),
+      executeAutoHandle: executeAutoHandleOverride ?? (async ({ question, compiled, thread }) => {
+        const safety = validateAutoHandleSafety(compiled, question, compiled.pr);
+        if (!safety.safe) {
+          return { executed: false, detail: `Blocked by Hard Red Line (${safety.redLineCode})` };
+        }
+        if (this.mode !== "auto") {
+          this.store.recordAction({
+            kind: "auto-handle",
+            playbook: "decision-compiler:auto_handle",
+            threadKey: thread?.key ?? question?.threadKey ?? null,
+            questionId: question?.id ?? null,
+            status: this.mode === "propose" ? "proposed" : "planned",
+            reason: compiled.autoHandle?.reason || "Safe auto-handle candidate",
+            detail: compiled.autoHandle?.action || compiled.recommendation?.optionValue || null
+          });
+          return { executed: false, detail: `Deferred in ${this.mode} mode` };
+        }
+        const actionText = compiled.autoHandle?.action || compiled.recommendation?.optionValue || "Proceed with safe action.";
+        const route = (thread ? chooseRoute(thread, "auto", this.lastDelivery) : null)
+          ?? (thread ? chooseAskBackRoute(thread, this.lastDelivery) : null);
+        if (!thread || !route) {
+          return { executed: false, detail: "No route available to execute auto-handle action." };
+        }
+        const delivery = await this.executor.deliver({
+          thread,
+          route,
+          message: actionText,
+          playbook: "auto-handle"
+        });
+        this.store.recordAction({
+          kind: "auto-handle",
+          playbook: "decision-compiler:auto_handle",
+          threadKey: thread.key,
+          questionId: question?.id ?? null,
+          route: delivery?.route ?? route,
+          status: delivery?.status ?? "failed",
+          reason: compiled.autoHandle?.reason || "Safe auto-handle executed",
+          detail: delivery?.detail ?? null
+        });
+        if (delivery?.status === "sent" || delivery?.status === "queued") {
+          this.store.answerQuestion(question.id, actionText, { by: "supervisor-rule", via: "decision-compiler:auto_handle" });
+          this.resolveOutreach(question, actionText, "acted");
+          return { executed: true, detail: delivery?.detail ?? `Executed via ${delivery?.route ?? route}` };
+        }
+        return { executed: false, detail: delivery?.detail ?? "Delivery failed" };
+      })
+    };
+  }
+
+  get decisionCompiler() {
+    if (this.deps.decisionCompiler) return this.deps.decisionCompiler;
+    if (!this._decisionCompiler) {
+      this._decisionCompiler = createDecisionCompiler(this._buildCompilerDeps());
+    }
+    return this._decisionCompiler;
+  }
+
+  _decisionCompilerEnabled() {
+    return Boolean(
+      this.deps.decisionCompiler
+      || this.deps.compileModel
+      || this.deps.modelRunner
+      || (this.config?.enabled !== false && this.config?.review?.enabled !== false)
+    );
+  }
+
+  async compileDecisionById(questionId, { force = true, forceGithubRefresh = false, deepWorkspaceMediaScan = false, dryRun = false, executeAutoHandle = true } = {}) {
+    const question = this.store.question(questionId);
+    if (!question) return { notFound: true };
+    if (dryRun) {
+      const cloned = structuredClone(question);
+      const dryStore = Object.assign(Object.create(this.store), {
+        recordCompiledDecision: (_id, cd) => { cloned.compiledDecision = cd; },
+        answerQuestion: () => null,
+        recordAction: () => null,
+        save: () => {},
+        _save: () => {}
+      });
+      const dryCompiler = this.deps.decisionCompiler ?? createDecisionCompiler(this._buildCompilerDeps({
+        storeOverride: dryStore,
+        emitEventOverride: () => {},
+        deliverAskBackOverride: async ({ route }) => ({
+          ok: false,
+          status: "dry-run",
+          route: route ?? null,
+          detail: "dryRun ask-back suppressed"
+        }),
+        executeAutoHandleOverride: async () => ({ executed: false, detail: "Dry-run mode" })
+      }));
+      const result = await dryCompiler.compileQuestion(cloned, {
+        force,
+        forceGithubRefresh,
+        deepWorkspaceMediaScan
+      });
+      if ((this.mode !== "auto" || executeAutoHandle === false) && result?.compiled?.status === "auto_handled" && !result.compiled.autoHandle?.executedAt) {
+        result.compiled.status = "ready";
+      }
+      return result;
+    }
+    const compiler = (executeAutoHandle === false && !this.deps.decisionCompiler)
+      ? createDecisionCompiler(this._buildCompilerDeps({
+          executeAutoHandleOverride: async () => ({ executed: false, detail: "executeAutoHandle disabled" })
+        }))
+      : this.decisionCompiler;
+    const result = await compiler.compileQuestion(question, {
+      force,
+      forceGithubRefresh,
+      deepWorkspaceMediaScan
+    });
+    if ((this.mode !== "auto" || executeAutoHandle === false) && result?.compiled?.status === "auto_handled" && !result.compiled.autoHandle?.executedAt) {
+      result.compiled.status = "ready";
+      this.store.recordCompiledDecision(question.id, result.compiled);
+    }
+    return result;
+  }
+
+  async backfillCompiledDecisions({ force = false, ids = null, dryRun = false, executeAutoHandle = true, concurrency = null, onProgress = null } = {}) {
+    let open = this.store.openQuestions().filter((q) => q && q.status === "open" && !isLivePermissionPrompt(q) && q.kind !== "preference");
+    if (Array.isArray(ids) && ids.length > 0) {
+      const idSet = new Set(ids.map((id) => String(id ?? "").trim()).filter(Boolean));
+      open = open.filter((q) => idSet.has(q.id));
+    }
+    const countByStatus = (list) => {
+      const counts = { totalOpen: list.length, compiledCount: 0, readyCount: 0, enrichingCount: 0, autoHandledCount: 0, unreachableCount: 0, mediaPublishedCount: 0 };
+      for (const q of list) {
+        const cd = q?.compiledDecision;
+        if (!cd || typeof cd !== "object") continue;
+        counts.compiledCount += 1;
+        if (cd.status === "ready") counts.readyCount += 1;
+        else if (cd.status === "enriching") counts.enrichingCount += 1;
+        else if (cd.status === "auto_handled") counts.autoHandledCount += 1;
+        else if (cd.status === "unreachable") counts.unreachableCount += 1;
+        counts.mediaPublishedCount += Array.isArray(cd.media) ? cd.media.length : 0;
+      }
+      return counts;
+    };
+    const before = countByStatus(open);
+    const items = new Array(open.length);
+    const compiledQuestions = new Array(open.length);
+    let processed = 0;
+    if (typeof onProgress === "function") onProgress({ total: open.length, processed: 0 });
+    const workerCount = Math.max(1, Math.min(8, Number.isFinite(Number(concurrency)) && Number(concurrency) > 0 ? Math.floor(Number(concurrency)) : 1, open.length || 1));
+    let cursor = 0;
+    const runWorker = async () => {
+      while (cursor < open.length) {
+        const idx = cursor;
+        cursor += 1;
+        const q = open[idx];
+        const res = await this.compileDecisionById(q.id, { force, dryRun, executeAutoHandle });
+        processed += 1;
+        if (typeof onProgress === "function") onProgress({ total: open.length, processed });
+        compiledQuestions[idx] = res?.compiled ? { ...q, compiledDecision: res.compiled } : q;
+        items[idx] = {
+          questionId: q.id,
+          kind: q.kind ?? null,
+          status: res?.compiled?.status ?? null,
+          verdict: res?.compiled?.verdict ?? null,
+          criticPassed: res?.compiled?.critic?.passed ?? null,
+          failedGates: res?.compiled?.critic?.failedGates ?? [],
+          scores: res?.compiled?.critic?.scores ?? null
+        };
+      }
+    };
+    await Promise.all(Array.from({ length: workerCount }, () => runWorker()));
+    if (!dryRun) {
+      this.store.save?.();
+    }
+    const afterItems = dryRun
+      ? compiledQuestions
+      : open.map((orig) => this.store.question(orig.id) ?? orig);
+    const after = countByStatus(afterItems);
+    if (!dryRun) {
+      try { this.runtime?.events?.emit?.("brief_updated", { at: new Date(this.now()).toISOString(), ...after }); } catch { /* best-effort */ }
+    }
+    return { before, after, totalOpen: open.length, dryRun: Boolean(dryRun), items };
+  }
+
+  scheduleDecisionCompilation({ byKey = null, limit = 8 } = {}) {
+    if (!this._decisionCompilerEnabled()) return null;
+    if (this.modelBudgetPause()) return null;
+    const now = this.now();
+    const open = this.store.openQuestions();
+    const candidates = [];
+    for (const q of open) {
+      if (!q || q.status !== "open") continue;
+      if (isLivePermissionPrompt(q)) continue;
+      if (["preference", "self-fix", "work-blocker"].includes(String(q.kind ?? ""))) continue;
+      if (q.needsYou === false && q.compiledDecision?.status !== "enriching" && q.kind === "completed") continue;
+      const cd = q.compiledDecision ?? null;
+      if (!cd) {
+        candidates.push({ q, force: false });
+        continue;
+      }
+      if (!cd.sourceHash) {
+        candidates.push({ q, force: true });
+        continue;
+      }
+      if (cd.status === "enriching") {
+        const thread = q.threadKey ? (byKey?.get?.(q.threadKey) ?? this.lastThreads.get(q.threadKey) ?? this.knownThreads.get(q.threadKey) ?? null) : null;
+        const lastAgentMs = Date.parse(thread?.lastAgentAt ?? "");
+        const askBackMs = Date.parse(cd.critic?.askBackAt ?? "");
+        const deadlineMs = Date.parse(cd.critic?.askBackDeadlineAt ?? "");
+        const replied = Number.isFinite(lastAgentMs) && Number.isFinite(askBackMs) && lastAgentMs > askBackMs;
+        const expired = Number.isFinite(deadlineMs) && now >= deadlineMs;
+        if (replied || expired) {
+          candidates.push({ q, force: replied });
+        }
+      }
+    }
+    if (!candidates.length) return null;
+    const batch = candidates.slice(0, Math.max(1, limit));
+    const runBatch = async () => {
+      for (const { q, force } of batch) {
+        try {
+          await this.compileDecisionById(q.id, { force });
+        } catch { /* compiler errors never crash tick background compilation */ }
+      }
+    };
+    const prev = this._decisionCompileInFlight ?? Promise.resolve();
+    const next = prev.then(runBatch, runBatch).finally(() => {
+      if (this._decisionCompileInFlight === next) this._decisionCompileInFlight = null;
+    });
+    this._decisionCompileInFlight = next;
+    return next;
+  }
+
+  async whenDecisionCompilerIdle() {
+    while (this._decisionCompileInFlight) {
+      await this._decisionCompileInFlight.catch(() => {});
+    }
   }
 
   now() {
@@ -3093,11 +3482,20 @@ export class FleetSupervisor {
   // into an app UI), and only in auto mode. Returns whether to hold it.
   async gateDecisionContext(question, { byKey, budgetLeft = 0, started = this.now() } = {}) {
     const ctx = this.decisionContextFor(question);
-    const isLiveInteractiveCard = question?.kind === "agent-card"
-      || question?.kind === "prompt"
-      || Boolean(question?.meta?.paseoPermissionId);
-    if (isLiveInteractiveCard) {
+    // Only genuine tool permission prompts bypass compilation/enriching hold;
+    // `agent-card` (even with `meta.paseoPermissionId` as its card requestId)
+    // and `owner-step` must go through the Decision Compiler + Critic loop.
+    if (isLivePermissionPrompt(question)) {
       return { hold: false, sent: false, ctx };
+    }
+    if (question?.compiledDecision && typeof question.compiledDecision === "object") {
+      const cdStatus = question.compiledDecision.status;
+      if (cdStatus === "enriching" || cdStatus === "auto_handled" || question.compiledDecision.verdict === "duplicate_or_resolved") {
+        return { hold: true, sent: false, ctx };
+      }
+      if (cdStatus === "ready" || cdStatus === "unreachable") {
+        return { hold: false, sent: false, ctx };
+      }
     }
     if (!ctx || ctx.askType !== "decision" || ctx.complete) return { hold: false, sent: false, ctx };
     // Confirmed operator/access/blocker walls should not be hidden from the
@@ -5294,16 +5692,7 @@ Command preview: ${card.command ?? "(not supplied)"}`,
         return { ...question, inApp: false, risky: riskyQuestion(question), canReply: canReplyTo(question) };
       }
     };
-    const questions = open.filter(q => {
-      if (q.kind !== "completed" || q.pinned || this.answering.has(q.id)) return true;
-      const thread = this.lastThreads.get(q.threadKey) ?? this.knownThreads.get(q.threadKey);
-      const row = rows.get(q.threadKey);
-      const pr = this.lastPrs.get(q.prRef) ?? (row?.pr?.ref === q.prRef ? row.pr : q.contextSnapshot?.pr);
-      if (sessionOutcome(q, { thread, row, pr, verified: questionHasVerifiedOwnerBlocker(q, { kind: q.kind }) })) return true;
-      store.resolveQuestion(q.id, "No current session result or owner action");
-      this.resolveOutreach(q, "resolved", "dismissed");
-      return false;
-    }).map(viewOf);
+    const questions = open.map(viewOf);
     const actions = store.actions(50);
     let activityEvents = [];
     try { activityEvents = this.buildActivityEvents({ open, actions, rows, fixes: store.fixes() }); }
@@ -5404,18 +5793,20 @@ Command preview: ${card.command ?? "(not supplied)"}`,
       const projectByQuestion = new Map((deck?.cards ?? []).filter((card) => card?.questionId && card?.project).map((card) => [card.questionId, card.project]));
       // Mac renders question options, other clients render card actions.
       const visibleCards = new Map(deck.cards.map(c => [c.questionId, c]));
-      baseState.questions = baseState.questions.filter(q => !deckBuilt || !["completed", "owner-step"].includes(q.kind)
-        || visibleCards.has(q.id)).map((question) => {
+      baseState.questions = baseState.questions.map((question) => {
         const projected = visibleCards.get(question.id);
-        if (projected && ["completed", "owner-step"].includes(question.kind)) {
-          // Question-only clients need the instruction as well as the status.
-          const step = projected.kind === "blocker" && projected.brief?.decision;
-          const body = step && !projected.summary.includes(step) ? projected.summary + "\n" + step : projected.summary;
-          question = { ...question, title: projected.headline, body, kind: projected.kind,
-            decisionHeadline: projected.decisionHeadline, decisionFact: projected.decisionFact,
-            decisionAction: projected.primaryAction, options: projected.options, canReply: projected.canReply,
-            prRef: projected.prRef, prUrl: projected.prUrl,
-            ...(projected.collapsedQuestionIds ? { threadKey: null, threadKeys: [], openChat: null, chats: [], askContext: null, decisionSource: null } : {}) };
+        if (projected?.compiledDecision) {
+          question = {
+            ...question,
+            compiledDecision: projected.compiledDecision,
+            title: projected.headline || question.title,
+            options: Array.isArray(projected.options) && projected.options.length ? projected.options : question.options,
+            answerIn: projected.answerIn ?? question.answerIn,
+            canReply: typeof projected.canReply === "boolean" ? projected.canReply : question.canReply,
+            decisionHeadline: projected.decisionHeadline ?? question.decisionHeadline,
+            decisionFact: projected.decisionFact ?? question.decisionFact,
+            ...(projected.primaryAction ? { decisionAction: projected.primaryAction } : {})
+          };
         }
         const cardProject = projectByQuestion.get(question.id);
         const nextProject = cardProject && cardProject !== question.project ? cardProject : question.project;
@@ -5915,8 +6306,9 @@ Command preview: ${card.command ?? "(not supplied)"}`,
         || openChat?.app === "workbench" || question.meta?.app === "workbench" || String(question.threadKey ?? "").startsWith("workbench:")
         || openChat?.app === "coding" || question.meta?.app === "coding" || isCodingThread
       );
-    const inApp = question.kind === "native-command-handoff" || (question.kind === "agent-card" && !isInlineAppCard)
-      || (!isPaseoThread && !isCodingThread && !options.some((option) => !APP_ONLY_OPTIONS.has(option)));
+    const hasCompiledOptions = Boolean(question.compiledDecision && Array.isArray(question.compiledDecision.options) && question.compiledDecision.options.length > 0);
+    const inApp = !hasCompiledOptions && (question.kind === "native-command-handoff" || (question.kind === "agent-card" && !isInlineAppCard)
+      || (!isPaseoThread && !isCodingThread && !options.some((option) => !APP_ONLY_OPTIONS.has(option))));
     const prRef = question.prRef ?? null;
     const prUrl = question.prUrl
       ?? (prRef ? this.lastPrs.get(prRef)?.url : null)
@@ -5934,7 +6326,7 @@ Command preview: ${card.command ?? "(not supplied)"}`,
       risky: riskyQuestion(question),
       ...buildOwnerDecision(question, { kind: question.kind }),
       // Takes the owner's own words (POST questions/:id { reply }).
-      canReply: canReplyTo(question) || (isPaseoThread && ["agent-card", "prompt"].includes(question.kind))
+      canReply: canReplyTo(question) || hasCompiledOptions || (isPaseoThread && ["agent-card", "prompt"].includes(question.kind))
     };
   }
 
@@ -7270,8 +7662,8 @@ Command preview: ${card.command ?? "(not supplied)"}`,
     // Revalidate before sending through the normal single-session reply path.
     if (answer === DEVICE_RETRY && ["completed", "owner-step"].includes(question.kind)) {
       const thread = this.lastThreads.get(question.threadKey) ?? this.knownThreads.get(question.threadKey);
-      const step = sessionOutcome(question, { thread, row: this.knownRows.get(question.threadKey) });
-      if (!step?.device || !question.threadKey || question.threadKeys?.length > 1) {
+      const hasDeviceStep = question.kind === "owner-step" || Boolean(deviceStep(latestTurn(thread) || question.body || ""));
+      if (!hasDeviceStep || !question.threadKey || question.threadKeys?.length > 1) {
         return { question, delivery: { status: "blocked", detail: "This device step changed. Refresh the session." } };
       }
       return this.replyQuestion(id, DEVICE_MESSAGE, { deadlineAt, actor });
@@ -7298,11 +7690,23 @@ Command preview: ${card.command ?? "(not supplied)"}`,
       && (lowerAnswer === "retry" || answer === "Retry session" || answer === SESSION_ERROR_RETRY_PROMPT);
     const isModelRecoveryAction = ["limit", "session-error", "infra", "stuck", "deliver"].includes(question.kind)
       && (answer === "Switch model" || answer === "Try another provider" || answer === "Switch model & retry");
+    const compiledOptions = Array.isArray(question.compiledDecision?.options) ? question.compiledDecision.options : [];
+    const matchedCompiledOption = compiledOptions.find((opt) => {
+      if (!opt || typeof opt !== "object") return false;
+      const optVal = String(opt.value ?? "").trim().toLowerCase();
+      const optLabel = String(opt.label ?? "").trim().toLowerCase();
+      const optId = String(opt.id ?? "").trim().toLowerCase();
+      return (optVal && optVal === lowerAnswer) || (optLabel && optLabel === lowerAnswer) || (optId && optId === lowerAnswer);
+    }) ?? null;
+    const hasCompiledOption = Boolean(matchedCompiledOption);
     const hasCaseInsensitiveOption = (question.options ?? []).some((opt) => String(opt ?? "").trim().toLowerCase() === lowerAnswer);
     const isLegacyDeliverAnswer = question.kind === "deliver" && (lowerAnswer === "skip" || lowerAnswer === "done");
     // Every surface (page, outreach, future callers) gets the same check:
     // only the fixed options policy offered (or supported recovery actions) can reach an agent.
-    if (!isSessionErrorRetry && !isModelRecoveryAction && !hasCaseInsensitiveOption && !isLegacyDeliverAnswer && !(question.options ?? []).includes(answer)) return null;
+    if (!isSessionErrorRetry && !isModelRecoveryAction && !hasCaseInsensitiveOption && !hasCompiledOption && !isLegacyDeliverAnswer && !(question.options ?? []).includes(answer)) return null;
+    if (matchedCompiledOption && String(matchedCompiledOption.id ?? "").trim().toLowerCase() === lowerAnswer) {
+      answer = String(matchedCompiledOption.value || matchedCompiledOption.label || answer).trim();
+    }
     // Reject stale goal-gate questions whose bound goal has been replaced BEFORE
     // dispatching or queuing any answer to the agent or mutating authorizations.
     if (this.isStaleGoalGateQuestion(question)) {
@@ -7346,7 +7750,8 @@ Command preview: ${card.command ?? "(not supplied)"}`,
     const codingCardAnswer = question.kind === "agent-card"
       && (question.meta?.app === "coding" || String(question.threadKey ?? "").startsWith("coding:"))
       && answer !== "open thread";
-    const inlineCardAnswer = paseoCardAnswer || workbenchCardAnswer || codingCardAnswer;
+    const compiledCardAnswer = Boolean(hasCompiledOption && answer !== "open thread");
+    const inlineCardAnswer = paseoCardAnswer || workbenchCardAnswer || codingCardAnswer || compiledCardAnswer;
     if (question.kind === "agent-card" && answer !== "open thread" && !inlineCardAnswer) return null;
     this.answering.add(id);
     if (question.threadKey) this.ownerAnsweredAt.set(question.threadKey, this.now());
@@ -7366,8 +7771,8 @@ Command preview: ${card.command ?? "(not supplied)"}`,
             question.contextSnapshot?.lastAgentAt ?? question.lastAskedAt ?? question.createdAt ?? this.now()
           );
         }
-        if (isSessionErrorRetry || isModelRecoveryAction) {
-          // Handled by the retry / model-recovery delivery path below so the session actually resumes.
+        if (isSessionErrorRetry || isModelRecoveryAction || compiledCardAnswer) {
+          // Handled by the retry / model-recovery / compiled-option delivery path below so the session actually receives it.
         } else if (confirmed === true && String(answer).toLowerCase() === "archive" && String(question.threadKey ?? "").startsWith("paseo:")) {
           const parsed = parsePaseoThreadKey(question.threadKey);
           if (parsed) {
@@ -7602,7 +8007,9 @@ Command preview: ${card.command ?? "(not supplied)"}`,
         };
       }
       if ((question.kind === "agent-ask" || inlineCardAnswer || retry) && question.threadKey && answer !== "open thread") {
-        let deliveredChoice = answer;
+        let deliveredChoice = matchedCompiledOption
+          ? String(matchedCompiledOption.value || matchedCompiledOption.label || answer).trim()
+          : answer;
         if (inlineCardAnswer && Array.isArray(question.meta?.labels) && question.meta.labels.length > 0) {
           if (question.meta.labels.includes(answer)) {
             deliveredChoice = answer;
@@ -11106,12 +11513,32 @@ Command preview: ${card.command ?? "(not supplied)"}`,
   // an item. `note` says why the owner is reading the form.
   renderTemplateItem({ question: q, change, ctx }, { note = null } = {}) {
     const badge = change === "updated" ? "Changed" : "New";
+    const cd = q.compiledDecision && typeof q.compiledDecision === "object" ? q.compiledDecision : null;
+    if (cd) {
+      const name = cd.title || stripInternalIds(q.title) || "Untitled decision";
+      const parts = [
+        `**${badge}: ${name}**`,
+        ...(note ? [note] : []),
+        cd.situation ? cd.situation : null,
+        cd.blocker ? `Blocker: ${cd.blocker}` : null,
+        cd.pr ? `PR: [${cd.pr.ref}${cd.pr.title ? ` — ${cd.pr.title}` : ""}](${cd.pr.url})${cd.pr.ciState ? ` (CI: ${cd.pr.ciState})` : ""}` : null,
+        cd.ask ? `Decision: ${cd.ask}` : null,
+        ...(Array.isArray(cd.options) && cd.options.length
+          ? ["Options:", ...cd.options.map((o) => `- **${o.label}**: ${o.summary}${o.tradeoffs ? ` (${o.tradeoffs})` : ""}`)]
+          : []),
+        cd.recommendation?.rationale ? `Recommendation: ${cd.recommendation.label ? `${cd.recommendation.label} — ` : ""}${cd.recommendation.rationale}` : null,
+        ...(Array.isArray(cd.media) ? cd.media.map((m) => (m.mediaType === "image"
+          ? `![${m.label}](${m.previewUrl || m.tailscaleUrl || m.url})`
+          : `[${m.label}](${m.previewUrl || m.tailscaleUrl || m.url})`)) : []),
+        ...(Array.isArray(cd.links) ? cd.links.map((l) => `[${l.label}](${l.url})`) : []),
+        `[Open decision and original source](/fleet?q=${encodeURIComponent(q.id)})`
+      ].filter(Boolean);
+      return parts;
+    }
     const name = ctx?.itemName || stripInternalIds(q.title) || "Untitled decision";
-    // Context may be shortened to the per-decision share; the decision and
-    // every option never are (shown whole, or deferred by the size check).
-    const body = renderDecisionContext(ctx, { markdown: true, compact: true, maxChars: CHECKIN_PER_DECISION, preserveDecision: true })
-      ?? renderDecisionContext(ctx, { markdown: true, compact: true });
-    return [`**${badge}: ${clampText(name, 140)}**`, ...(note ? [note] : []), body,
+    const body = renderDecisionContext(ctx, { markdown: true, compact: true })
+      ?? renderDecisionContext(ctx, { markdown: true });
+    return [`**${badge}: ${name}**`, ...(note ? [note] : []), body,
       `[Open decision and original source](/fleet?q=${encodeURIComponent(q.id)})`];
   }
 
@@ -11388,16 +11815,8 @@ Command preview: ${card.command ?? "(not supplied)"}`,
     const header = (n) => (n === 1
       ? "**Supervisor check-in: one decision needs you.**"
       : `**Supervisor check-in: ${n} decisions need you.**`);
-    let shown = items.slice(0, CHECKIN_MAX_DECISIONS);
-    let lines;
-    for (;;) {
-      lines = [header(shown.length), ...(why ? [CHECKIN_WHY] : []), ...shown.flatMap((item) => ["", ...item.lines])];
-      if (lines.join("\n").length <= CHECKIN_DIGEST_MAX) break;
-      // A single decision too long to send whole is deferred, never cut and
-      // marked delivered.
-      if (shown.length <= 1) return { posted: false, reason: "decision-too-long" };
-      shown = shown.slice(0, -1);
-    }
+    const shown = items.slice(0, CHECKIN_MAX_DECISIONS);
+    const lines = [header(shown.length), ...(why ? [CHECKIN_WHY] : []), ...shown.flatMap((item) => ["", ...item.lines])];
     const shownDeltas = shown.map((item) => item.delta);
     const shownKeys = shownDeltas.map((d) => d.decisionKey);
 
@@ -11423,10 +11842,11 @@ Command preview: ${card.command ?? "(not supplied)"}`,
         targetThreadKey: item?.delta?.threadKey ?? null
       });
     }).slice(0, 6);
-    const res = await this.postSupervisorChatUpdate(lines.join("\n"), {
+    const digestText = lines.join("\n");
+    const res = await this.postSupervisorChatUpdate(digestText, {
       dedupeKey,
       messageId,
-      maxChars: CHECKIN_DIGEST_MAX,
+      maxChars: Math.max(20_000, digestText.length + 500),
       // The same gap as the re-judge window, so a decision that comes up
       // again after its window is really put to the gate again and not
       // dropped here as a repeat.
@@ -15063,6 +15483,19 @@ Command preview: ${card.command ?? "(not supplied)"}`,
         continue;
       }
 
+      const isEnrichingBeforeDeadline = q.compiledDecision?.status === "enriching" && (() => {
+        const dl = Date.parse(q.compiledDecision?.critic?.askBackDeadlineAt ?? "");
+        return Number.isFinite(dl) && now < dl;
+      })();
+      if (isEnrichingBeforeDeadline) {
+        const askBackMs = Date.parse(q.compiledDecision?.critic?.askBackAt ?? "");
+        const freshAgentMs = Date.parse(liveEntry?.thread?.lastAgentAt ?? thread.lastAgentAt ?? "");
+        if (Number.isFinite(freshAgentMs) && Number.isFinite(askBackMs) && freshAgentMs > askBackMs && this._decisionCompilerEnabled()) {
+          try { await this.compileDecisionById(q.id, { force: true }); } catch { /* best-effort */ }
+        }
+        continue;
+      }
+
       // 2. Permission / agent-card cleared in Paseo: close immediately.
       if (liveEntry?.agent && (q.kind === "prompt" || q.kind === "agent-card")) {
         const perms = Array.isArray(liveEntry.agent.pendingPermissions) ? liveEntry.agent.pendingPermissions : [];
@@ -15731,7 +16164,13 @@ Command preview: ${card.command ?? "(not supplied)"}`,
       if (answeredItems.length === 1 && skippedIds.length === 0) {
         const singleAnswer = answeredItems[0].answer;
         const lowerSingle = singleAnswer.toLowerCase();
-        const matchesOption = (question.options ?? []).some((opt) => String(opt ?? "").trim().toLowerCase() === lowerSingle);
+        const matchesOption = (question.options ?? []).some((opt) => String(opt ?? "").trim().toLowerCase() === lowerSingle)
+          || (question.compiledDecision?.options ?? []).some((opt) => {
+            const lbl = String(opt?.label ?? "").trim().toLowerCase();
+            const val = String(opt?.value ?? "").trim().toLowerCase();
+            const oid = String(opt?.id ?? "").trim().toLowerCase();
+            return (lbl && lbl === lowerSingle) || (val && val === lowerSingle) || (oid && oid === lowerSingle);
+          });
         effectiveOp = (matchesOption || lowerSingle === "dismiss") ? "answer" : "reply";
         effectiveValue = singleAnswer;
       } else if (answeredItems.length === 0 && skippedIds.length > 0) {
@@ -17311,6 +17750,7 @@ Command preview: ${card.command ?? "(not supplied)"}`,
     this.store.batch(() => {
       store.recordSnapshot(snapshot);
     });
+    this.scheduleDecisionCompilation({ byKey });
     // Also remember previous hierarchy entries briefly (stale-while-revalidate)
     // instead of wiping the cache synchronously on every 30s tick.
     const nextSnapshotAt = snapshot?.at ?? null;
@@ -19506,17 +19946,24 @@ Command preview: ${card.command ?? "(not supplied)"}`,
           || store.openQuestions().some((q) => q.threadKey === thread.key && !["completed", "owner-step"].includes(q.kind));
         if (hasActiveDecision) continue;
         const fields = { kind: "completed", threadKey: thread.key, prRef: threadPrRef, body: bodySource, title: thread.title };
-        const result = sessionOutcome(fields, { thread, classified, pr: threadPr,
-          goal: this.decisionGoal(thread.key, threadPrRef), verified: questionHasVerifiedOwnerBlocker(fields, { kind: "completed" }) });
-        if (!result || result.kind === "waiting") continue;
-        const isCompletedInfoOnly = !result.owner && (!Array.isArray(result.options) || result.options.length === 0);
+        const verifiedBlocker = questionHasVerifiedOwnerBlocker(fields, { kind: "completed" });
+        const bodyPlain = String(bodySource ?? "").replace(/\*\*/g, "").trim();
+        const emptyReceipt = !bodyPlain
+          || bodyPlain.length < 4
+          || /^(?:(?:everything|task|session|work|sweep|turn|all)\s+)?(?:done|finished|complete[d]?|got it|ok|okay|success)(?: successfully| cleanly)?[.!;,\s]*(?:(?:no (?:further )?action|nothing)(?: is)? (?:needed|required|waits on you)[.!\s]*)?$|^everything completed successfully;?\s*no action (?:is )?needed[.!\s]*$/i.test(bodyPlain);
+        const hasAsk = verifiedBlocker || /\?/.test(bodySource);
+        if (!verifiedBlocker && !hasAsk && emptyReceipt) continue;
+        if (!isConfiguredCompletion && !isPaseoAttention && !hasAsk) continue;
+        const isCompletedInfoOnly = !verifiedBlocker && !/\?/.test(bodySource);
         asks.push({ threadKey: thread.key, action: "ask-user", playbook: null, question: {
-          ...fields, kind: result.owner ? "owner-step" : "completed",
+          ...fields,
+          kind: verifiedBlocker ? "owner-step" : "completed",
           dedupeKey: "completed:" + thread.key + ":" + (stampIso || "latest"),
-          title: result.headline, body: normalizeAskBody(bodySource, thread.lastAgentFull || thread.lastAgentText || "", 900),
-          options: result.options,
+          title: clampText(redactSecrets(thread.title || thread.workspace || "Session update"), 140),
+          body: normalizeAskBody(bodySource, thread.lastAgentFull || thread.lastAgentText || "", 900),
+          options: isCompletedInfoOnly ? ["Got it"] : [],
           ...(isCompletedInfoOnly ? { needsYou: false } : {}),
-          ...(result.owner ? { meta: { ownerBlocker: "true" } } : {})
+          ...(verifiedBlocker ? { meta: { ownerBlocker: "true" } } : {})
         } });
         askedThreadKeys.add(thread.key);
         continue;
@@ -20825,6 +21272,7 @@ Command preview: ${card.command ?? "(not supplied)"}`,
     for (const { id, reopened } of toNotify) {
       const question = store.question(id);
       if (question?.status !== "open" || this.awaitingReview.has(id)) continue;
+      if (question.compiledDecision?.status === "enriching" || question.compiledDecision?.status === "auto_handled" || question.compiledDecision?.verdict === "duplicate_or_resolved") continue;
       // Asked again while the owner's Later holds: nothing is announced, and
       // its outreach copy stays down (it comes back when the snooze ends).
       if (isQuestionSnoozed(question, this.now())) continue;
@@ -21335,6 +21783,10 @@ Command preview: ${card.command ?? "(not supplied)"}`,
     for (const question of store.openQuestions()) {
       if (question.kind === "work-blocker") continue; // Lifetime follows the tracked goal (syncWorkBlockers).
       if (asked.has(question.dedupeKey)) continue;
+      if (question.compiledDecision?.status === "enriching") {
+        const dl = Date.parse(question.compiledDecision?.critic?.askBackDeadlineAt ?? "");
+        if (Number.isFinite(dl) && this.now() < dl) continue;
+      }
       if (
         String(question.dedupeKey ?? "").startsWith("nudge-cap:")
         && question.threadKey

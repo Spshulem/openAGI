@@ -696,7 +696,7 @@ struct SupervisorWorkspaceView: View {
 
   private func computeOpenQuestionThreadKeys() -> Set<String> {
     var keys = Set<String>()
-    for q in fleet.questions where SupervisorAttentionCounting.isActionable(needsYou: q.needsYou)
+    for q in fleet.questions where fleet.isActionableInInbox(q)
       && (q.kind ?? "").lowercased() != "open" {
       if let k = q.threadKey, !k.isEmpty { keys.insert(k) }
       for k in q.threadKeys where !k.isEmpty { keys.insert(k) }
@@ -802,11 +802,21 @@ struct SupervisorWorkspaceView: View {
     )
   }
 
-  /// What Needs You shows: actionable decisions plus tool approvals. FYIs
-  /// and completions (needsYou false) are listed apart and never counted.
+  /// What Needs You shows: actionable decisions plus tool approvals. FYIs,
+  /// completions (needsYou false), and hidden compiled lifecycles (`enriching`,
+  /// `auto_handled`) are excluded from the count.
   private var waitingTotal: Int {
-    SupervisorAttentionCounting.needsYouTotal(
-      needsYouFlags: fleet.questions.map(\.needsYou),
+    let visibleFlags = fleet.questions.map { q -> Bool? in
+      let card = fleet.cardBriefs[q.id]
+      if q.isHiddenCompiledLifecycle || card?.isHiddenCompiledLifecycle == true {
+        return false
+      }
+      let status = card?.compiledDecision?.status ?? q.compiledDecision?.status
+      let needsYou = card?.needsYou ?? q.needsYou
+      return SupervisorAttentionCounting.isVisibleCompiledCard(status: status, needsYou: needsYou)
+    }
+    return SupervisorAttentionCounting.needsYouTotal(
+      needsYouFlags: visibleFlags,
       pendingApprovals: approvals.items.count
     )
   }
@@ -827,20 +837,23 @@ struct SupervisorWorkspaceView: View {
 
   private func computeDecisionItems() -> [SupervisorDecisionItem] {
     let byKey = Dictionary(fleet.threads.map { ($0.key, $0) }, uniquingKeysWith: { a, _ in a })
-    return fleet.questions.filter { SupervisorAttentionCounting.isActionable(needsYou: $0.needsYou) }.map { q in
+    return fleet.questions.filter { fleet.isActionableInInbox($0) }.map { q in
+      let card = fleet.cardBriefs[q.id]
+      let compiled = card?.compiledDecision ?? q.compiledDecision
       let linked = q.threadKey.flatMap { byKey[$0] }
       let proj = SupervisorChannelGrouping.normalizeProject(
-        explicit: q.project,
+        explicit: compiled?.project.isEmpty == false ? compiled?.project : q.project,
         repo: linked?.repo,
         workspace: linked?.workspace,
         cwd: linked?.cwd
       )
+      let headline = compiled?.title.trimmingCharacters(in: .whitespacesAndNewlines)
       return SupervisorDecisionItem(
         id: q.id,
         project: proj,
-        subchannel: q.subchannel ?? linked?.subchannel,
-        headline: q.decisionHeadline ?? q.title,
-        fact: q.decisionFact,
+        subchannel: compiled?.subchannel ?? q.subchannel ?? linked?.subchannel,
+        headline: (headline?.isEmpty == false ? headline : nil) ?? q.decisionHeadline ?? q.title,
+        fact: compiled?.blocker ?? q.decisionFact,
         kindLabel: q.kind ?? "Needs you",
         risky: q.risky,
         noticedAtISO: q.askedTime
@@ -1247,7 +1260,11 @@ struct SupervisorWorkspaceView: View {
       NeedsYouLayout.ProjectGroup(project: group.project, questions: group.items.compactMap { byID[$0.id] })
     }
     layout.updates = fleet.questions.filter { q in
-      !SupervisorAttentionCounting.isActionable(needsYou: q.needsYou)
+      let card = fleet.cardBriefs[q.id]
+      if q.isHiddenCompiledLifecycle || card?.isHiddenCompiledLifecycle == true {
+        return false
+      }
+      return !fleet.isActionableInInbox(q)
         && matchesQuery([q.title, q.decisionHeadline, q.body, q.project])
         && SupervisorBoardLabel.matches(tags: q.labels, activeFilters: activeLabelFilters)
     }
@@ -1424,6 +1441,7 @@ struct SupervisorWorkspaceView: View {
     .task {
       fleet.restoreRecentDetails(SidebarRecentSessionsHelper.parseKeys(recentSessionKeysRaw))
       syncPinnedDetailKeys()
+      fleet.startEventStreamIfNeeded()
       await withTaskGroup(of: Void.self) { group in
         group.addTask { await supervisor.refreshAll() }
         group.addTask { await fleet.refresh() }
@@ -5823,7 +5841,7 @@ struct SupervisorWorkspaceView: View {
     let busy = fleet.threadInFlight.contains(threadKey)
     let actor = thread?.actorLabel ?? hierarchyActorLabel(for: threadKey)
     let openQuestion = fleet.questions.first(where: {
-      SupervisorAttentionCounting.isActionable(needsYou: $0.needsYou)
+      fleet.isActionableInInbox($0)
         && ($0.threadKey == threadKey || $0.threadKeys.contains(threadKey))
     })
     let slotKey = "agent:\(threadKey)"
@@ -7935,7 +7953,7 @@ struct SupervisorWorkspaceView: View {
         let inlineURLs = WorkspaceMarkdownParser.extractImageURLs(from: msg.text)
         let extraVisuals = mediaItems
           .map(\.asInlineVisual)
-          .filter { !inlineURLs.contains($0.normalizedURLKey) }
+          .filter { $0.deduplicationURLKeys.isDisjoint(with: inlineURLs) }
         if !extraVisuals.isEmpty {
           InlineVisualGalleryView(items: extraVisuals)
             .padding(.top, 2)
@@ -8322,7 +8340,9 @@ struct SupervisorWorkspaceView: View {
                           WorkspaceMarkdownContent(blocks: WorkspaceMarkdownParser.parse(msg.text)).equatable()
                           if let mediaItems = msg.media, !mediaItems.isEmpty {
                             let inlineURLs = WorkspaceMarkdownParser.extractImageURLs(from: msg.text)
-                            let extraVisuals = mediaItems.map(\.asInlineVisual).filter { !inlineURLs.contains($0.normalizedURLKey) }
+                            let extraVisuals = mediaItems
+                              .map(\.asInlineVisual)
+                              .filter { $0.deduplicationURLKeys.isDisjoint(with: inlineURLs) }
                             if !extraVisuals.isEmpty {
                               InlineVisualGalleryView(items: extraVisuals)
                             }
@@ -8725,10 +8745,12 @@ struct SupervisorWorkspaceView: View {
     }
 
     // 3. All actionable Needs You items waiting on your call (no arbitrary prefix cap distorting counts).
-    for q in fleet.questions where SupervisorAttentionCounting.isActionable(needsYou: q.needsYou) {
+    for q in fleet.questions where fleet.isActionableInInbox(q) {
+      let compiled = fleet.cardBriefs[q.id]?.compiledDecision ?? q.compiledDecision
+      let compiledTitle = compiled?.title.trimmingCharacters(in: .whitespacesAndNewlines)
       out.append(SupervisorBackgroundWatch(
         id: "q:\(q.id)",
-        title: q.decisionHeadline ?? q.title,
+        title: (compiledTitle?.isEmpty == false ? compiledTitle : nil) ?? q.decisionHeadline ?? q.title,
         subtitle: "Waiting on your decision",
         project: q.project,
         kind: .needsDecision,
@@ -9349,7 +9371,8 @@ struct SupervisorWorkspaceView: View {
             Text(waitingTotal == 1 ? "1 needs you" : "\(waitingTotal) need you")
               .font(.system(size: 12.5, weight: .semibold))
               .foregroundStyle(appearance.ink)
-            if let firstTitle = fleet.questions.first(where: { SupervisorAttentionCounting.isActionable(needsYou: $0.needsYou) })?.title {
+            if let firstQ = fleet.questions.first(where: { fleet.isActionableInInbox($0) }) {
+              let firstTitle = (fleet.cardBriefs[firstQ.id]?.compiledDecision?.title.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap { $0.isEmpty ? nil : $0 } ?? firstQ.title
               Text(firstTitle)
                 .font(.system(size: 11.5))
                 .foregroundStyle(appearance.muted)

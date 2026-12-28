@@ -215,6 +215,12 @@ function isQuestionAllMuted(q, muted, now) {
 }
 
 function isThreadSettledOrHeld(thread, { allQuestions = [], dismissedAgentTurns, consideredAsks, now = Date.now(), followupReminderHours = null } = {}) {
+  const coversThread = (q) => q && (q.threadKey === thread.key || (Array.isArray(q.threadKeys) && q.threadKeys.includes(thread.key)));
+  // Threads with an open question in `enriching` (waiting on compiler ask-back)
+  // must NEVER be treated as settled while the ask-back is active.
+  if (allQuestions.some((q) => coversThread(q) && q.status === "open" && q.compiledDecision?.status === "enriching")) {
+    return false;
+  }
   if (thread.state === "needs-human" && !thread.pr?.ref && !thread.prRefs?.length
     && thread.lastAgentAt && dismissedAgentTurns?.[thread.key]?.at === toMs(thread.lastAgentAt)) return true;
   const agentMs = toMs(thread.lastAgentAt) ?? toMs(thread.lastActivityAt);
@@ -225,8 +231,6 @@ function isThreadSettledOrHeld(thread, { allQuestions = [], dismissedAgentTurns,
   // agent has not spoken since the message it covered and its PR has no new
   // commit (the rule the scan's own ask is held by too).
   if (consideredStands(consideredAsks?.[thread.key], { agentMs, pr: thread.pr })) return true;
-
-  const coversThread = (q) => q && (q.threadKey === thread.key || (Array.isArray(q.threadKeys) && q.threadKeys.includes(thread.key)));
 
   // Respect explicit owner answer, dismissal, or non-review supervisor resolution
   // (e.g. a merged PR that settled the ask) recorded at/after the latest agent ask.
@@ -1319,9 +1323,11 @@ export function buildCanonicalPortfolio({
   for (const q of questions) {
     if (!q || q.status !== "open" || isQuestionAllMuted(q, muted, now)) continue;
     const keys = [q.threadKey, ...(Array.isArray(q.threadKeys) ? q.threadKeys : [])].filter(Boolean);
-    const ownerDecision = needsOwnerDecision(q);
-    if (heldIds.has(q.id) || !ownerDecision) {
-      for (const k of keys) if (ownerDecision || isInternalAskForTurn(q, threadByKey.get(k))) heldThreadKeys.add(k);
+    const isEnriching = q.compiledDecision?.status === "enriching";
+    const isAutoHandledOrResolved = q.compiledDecision?.status === "auto_handled" || q.compiledDecision?.verdict === "duplicate_or_resolved";
+    const ownerDecision = !isEnriching && !isAutoHandledOrResolved && needsOwnerDecision(q);
+    if (heldIds.has(q.id) || !ownerDecision || isEnriching) {
+      for (const k of keys) if (ownerDecision || isEnriching || isInternalAskForTurn(q, threadByKey.get(k))) heldThreadKeys.add(k);
       continue;
     }
     for (const k of keys) {
@@ -1486,6 +1492,87 @@ export function buildCanonicalPortfolio({
     return raw ? clampText(redactSecrets(raw), 180) : null;
   };
   const formatPortfolioQuestion = (q, { bucket, thread = null, prRef = null } = {}) => {
+    const compiled = q?.compiledDecision && typeof q.compiledDecision === "object" ? q.compiledDecision : null;
+    if (compiled) {
+      const compiledOptions = Array.isArray(compiled.options)
+        ? compiled.options.map((o) => String(o?.label || o?.value || "").trim()).filter(Boolean)
+        : [];
+      const compiledMedia = Array.isArray(compiled.media) ? structuredClone(compiled.media) : [];
+      const compiledLinks = Array.isArray(compiled.links) ? structuredClone(compiled.links) : [];
+      const compiledEvidence = [
+        ...compiledLinks.map((l) => ({ label: l.label, url: l.url, kind: l.kind })),
+        ...compiledMedia.map((m) => ({ label: m.label, url: m.previewUrl || m.tailscaleUrl || m.url }))
+      ];
+      const compiledDecisionView = {
+        version: 2,
+        kind: q.kind ?? "choose",
+        ask: compiled.ask,
+        today: compiled.situation,
+        heldUp: compiled.blocker ?? null,
+        goal: { title: compiled.project, text: compiled.goal ?? null, unknown: !compiled.goal },
+        blocker: { text: compiled.blocker ?? compiled.situation, unknown: !compiled.blocker },
+        status: {
+          done: compiled.situation ? [compiled.situation] : [],
+          blocked: compiled.blocker ? [compiled.blocker] : [],
+          unverified: [],
+          prs: compiled.pr ? [{
+            ref: compiled.pr.ref,
+            title: compiled.pr.title ?? null,
+            facts: [compiled.pr.ciState, compiled.pr.reviewDecision, compiled.pr.userStory].filter(Boolean)
+          }] : [],
+          unknown: false
+        },
+        decision: {
+          question: compiled.ask,
+          options: (compiled.options ?? []).map((o) => ({
+            id: o.id,
+            value: o.value,
+            label: o.label,
+            summary: o.summary,
+            consequence: o.consequence,
+            after: o.after,
+            tradeoff: o.tradeoffs,
+            tradeoffs: o.tradeoffs,
+            undo: o.undo ?? null,
+            undoHow: o.undoHow ?? null,
+            adminBypass: Boolean(o.adminBypass),
+            recommended: Boolean(o.recommended),
+            recommendedBecause: o.recommendedBecause ?? null,
+            requiresInput: Boolean(o.requiresInput),
+            inputPrompt: o.inputPrompt ?? null
+          })),
+          unknown: false
+        },
+        recommendation: {
+          option: compiled.recommendation?.optionValue ?? null,
+          label: compiled.recommendation?.label ?? null,
+          why: compiled.recommendation?.rationale ?? null,
+          confidence: compiled.recommendation?.confidence ?? "none",
+          unknown: !compiled.recommendation?.optionValue
+        },
+        evidence: compiledEvidence,
+        media: compiledMedia
+      };
+      return {
+        id: q.id,
+        kind: q.kind ?? null,
+        title: compiled.title || redactSecrets(String(q.title ?? "")),
+        body: compiled.situation || compiled.ask || null,
+        goal: compiled.goal ?? resolveGoalContext(bucket, { thread, prRef: compiled.pr?.ref ?? q.prRef ?? prRef ?? null, threadKey: q.threadKey ?? thread?.key ?? null }),
+        recommendation: compiled.recommendation?.rationale ?? compiled.recommendation?.label ?? null,
+        recommendationSource: "decision-compiler",
+        options: compiledOptions,
+        threadKey: q.threadKey ?? thread?.key ?? null,
+        prRef: compiled.pr?.ref ?? q.prRef ?? prRef ?? null,
+        createdAt: q.createdAt ?? null,
+        agentAskedAt: q.agentAskedAt ?? null,
+        compiledDecision: structuredClone(compiled),
+        decisionView: compiledDecisionView,
+        evidence: compiledEvidence,
+        media: compiledMedia,
+        links: compiledLinks
+      };
+    }
     const fromCard = Object.hasOwn(q, "boundPrRef");
     const rawBody = fromCard ? q.decisionView?.decision?.question
       : q.body || q.askContext || q.reviewBrief?.whatChanged || q.reviewBrief?.decision || null;
@@ -1671,7 +1758,7 @@ export function buildCanonicalPortfolio({
       bucket.latestActivityAt = actAt;
     }
 
-    const qList = openQuestionByThread.get(t.key) ?? [];
+    const qList = (openQuestionByThread.get(t.key) ?? []).filter((q) => q?.compiledDecision?.status !== "enriching" && q?.compiledDecision?.status !== "auto_handled");
     for (const q of qList) {
       attachedOpenQIds.add(q.id);
       if (bucketSeenQ.has(q.id)) continue;
@@ -1820,7 +1907,7 @@ export function buildCanonicalPortfolio({
 
   // Attach any open questions not linked to an in-scope thread
   for (const q of questions) {
-    if (!q || q.status !== "open" || !needsOwnerDecision(q) || heldIds.has(q.id) || isQuestionAllMuted(q, muted, now) || attachedOpenQIds.has(q.id)) continue;
+    if (!q || q.status !== "open" || q.compiledDecision?.status === "enriching" || q.compiledDecision?.status === "auto_handled" || q.compiledDecision?.verdict === "duplicate_or_resolved" || !needsOwnerDecision(q) || heldIds.has(q.id) || isQuestionAllMuted(q, muted, now) || attachedOpenQIds.has(q.id)) continue;
     attachedOpenQIds.add(q.id);
     const prRepo = typeof q.prRef === "string" && q.prRef.includes("/") ? q.prRef.split("#")[0].split("/").pop() : null;
     const rawQProj = (q.kind === "work-blocker" && q.meta?.project) || prRepo || "General";
@@ -2198,9 +2285,10 @@ export function reconcileOrphanedDecisions(supervisor, { now = Date.now() } = {}
   const threadByKey = new Map(threads.filter(t => t?.key).map(t => [t.key, t]));
   for (const q of openQuestions) {
     const ownerDecision = needsOwnerDecision(q);
+    const isEnriching = q?.compiledDecision?.status === "enriching";
     const keys = [q?.threadKey, ...(q?.threadKeys ?? [])].filter(Boolean);
     for (const key of keys) {
-      if (ownerDecision || isInternalAskForTurn(q, threadByKey.get(key))) openThreadKeys.add(key);
+      if (ownerDecision || isEnriching || isInternalAskForTurn(q, threadByKey.get(key))) openThreadKeys.add(key);
     }
   }
 

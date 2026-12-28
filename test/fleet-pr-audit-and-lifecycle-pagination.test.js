@@ -779,7 +779,7 @@ test("PR #461 Round 4 regressions: SKIPPED/NEUTRAL required checks block ready_t
   // Explicit missing UI QA -> needs_agent_fix; verified freshOnHead UI QA -> ready_to_merge!
   const clsMissingQa = classifyOpenPr({ ...prUiUnverified, qa: { required: true, freshOnHead: false } }, { associatedSessions: [{ key: "paseo:srv_bb3.s1" }] });
   assert.equal(clsMissingQa.status, "needs_agent_fix");
-  assert.match(clsMissingQa.reason, /UI QA missing/i);
+  assert.match(clsMissingQa.reason, /Current head commit has no verified UI QA \/ visual preview yet/i);
 
   const clsFreshQa = classifyOpenPr({ ...prUiUnverified, qa: { required: true, freshOnHead: true } }, { associatedSessions: [{ key: "paseo:srv_bb3.s1" }] });
   assert.equal(clsFreshQa.status, "ready_to_merge");

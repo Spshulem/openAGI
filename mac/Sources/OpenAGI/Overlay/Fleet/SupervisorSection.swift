@@ -1,3 +1,4 @@
+import SupervisorChannelsKit
 import SwiftUI
 
 /// Compact Supervisor surface for the 320pt Quick Ask floater:
@@ -59,6 +60,9 @@ struct SupervisorSection: View {
       } else {
         deckAndSessions
       }
+    }
+    .onAppear {
+      fleet.startEventStreamIfNeeded()
     }
   }
 
@@ -208,7 +212,8 @@ struct SupervisorSection: View {
   }
 
   @ViewBuilder private var deckAndSessions: some View {
-    if fleet.questions.isEmpty {
+    let visibleQuestions = FleetConsumer.visibleQuestions(from: fleet.questions, cards: fleet.cardBriefs)
+    if visibleQuestions.isEmpty {
       HStack(spacing: 6) {
         Image(systemName: "checkmark.circle")
           .font(.system(size: 11))
@@ -219,8 +224,8 @@ struct SupervisorSection: View {
       }
       .padding(.vertical, 4)
     } else {
-      let index = min(max(0, fleet.currentQuestionIndex), fleet.questions.count - 1)
-      focusedCard(fleet.questions[index], index: index, total: fleet.questions.count)
+      let index = min(max(0, fleet.currentQuestionIndex), visibleQuestions.count - 1)
+      focusedCard(visibleQuestions[index], index: index, total: visibleQuestions.count)
     }
 
     if fleet.watchingExpanded {
@@ -333,9 +338,16 @@ struct SupervisorSection: View {
             .buttonStyle(.plain)
             .help("Open context and reply")
 
-            if let decision = question.decisionPresentation(card: fleet.cardBriefs[question.id]) {
-              // Goal, Status, Decision, Recommendation before any button.
-              NeedsYouDecisionSections(presentation: decision, style: .compact)
+            let card = fleet.cardBriefs[question.id]
+            let fallbackRepo = card?.prRef.flatMap { GitHubPRLink.repo(fromRef: $0) }
+            if let decision = question.decisionPresentation(card: card) {
+              // Goal, Situation, Decision, Recommendation before any button.
+              NeedsYouDecisionSections(
+                presentation: decision,
+                style: .compact,
+                fallbackRepo: fallbackRepo,
+                fallbackPRURL: card?.prUrl
+              )
             } else if !question.body.isEmpty {
               Button {
                 fleet.openQuestion(question)

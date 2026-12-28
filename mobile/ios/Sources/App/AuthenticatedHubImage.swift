@@ -266,8 +266,16 @@ struct InlineVisualGalleryView: View {
         }
     }
 
+    private var imageItems: [InlineVisualItem] {
+        items.filter { $0.resolvedMediaType == "image" }
+    }
+
+    private var richMediaItems: [SupervisorDecisionView.Media] {
+        items.filter { $0.resolvedMediaType != "image" }.map { $0.asDecisionMedia() }
+    }
+
     private var displayChunks: [DisplayChunk] {
-        let normalized = InlineVisualItem.pairConsecutive(items)
+        let normalized = InlineVisualItem.pairConsecutive(imageItems)
         var consumedIDs: Set<String> = []
         var chunks: [DisplayChunk] = []
         var pendingUnpaired: [InlineVisualItem] = []
@@ -305,37 +313,42 @@ struct InlineVisualGalleryView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: compact ? 6 : 10) {
-            if compact {
-                ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 8) {
-                        ForEach(InlineVisualItem.pairConsecutive(items)) { item in
-                            compactTile(item)
+            if !imageItems.isEmpty {
+                if compact {
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 8) {
+                            ForEach(InlineVisualItem.pairConsecutive(imageItems)) { item in
+                                compactTile(item)
+                            }
                         }
                     }
-                }
-            } else {
-                ForEach(displayChunks) { chunk in
-                    switch chunk {
-                    case let .pair(_, before, after):
-                        BeforeAfterComparisonView(
-                            before: before,
-                            after: after,
-                            maxHeight: 220,
-                            onTapItem: { lightboxItem = $0 }
-                        )
-                    case let .single(item):
-                        visualCard(item, maxImageHeight: 280, showKindBadge: item.normalizedKind != "screenshot")
-                    case let .strip(_, stripItems):
-                        ScrollView(.horizontal, showsIndicators: false) {
-                            HStack(spacing: 10) {
-                                ForEach(stripItems) { item in
-                                    visualCard(item, maxImageHeight: 180, showKindBadge: item.normalizedKind != "screenshot")
-                                        .frame(width: 230)
+                } else {
+                    ForEach(displayChunks) { chunk in
+                        switch chunk {
+                        case let .pair(_, before, after):
+                            BeforeAfterComparisonView(
+                                before: before,
+                                after: after,
+                                maxHeight: 220,
+                                onTapItem: { lightboxItem = $0 }
+                            )
+                        case let .single(item):
+                            visualCard(item, maxImageHeight: 280, showKindBadge: item.normalizedKind != "screenshot")
+                        case let .strip(_, stripItems):
+                            ScrollView(.horizontal, showsIndicators: false) {
+                                HStack(spacing: 10) {
+                                    ForEach(stripItems) { item in
+                                        visualCard(item, maxImageHeight: 180, showKindBadge: item.normalizedKind != "screenshot")
+                                            .frame(width: 230)
+                                    }
                                 }
                             }
                         }
                     }
                 }
+            }
+            if !richMediaItems.isEmpty {
+                DecisionMediaGallery(media: richMediaItems, compact: compact)
             }
         }
         .accessibilityIdentifier("inline-visual-gallery")

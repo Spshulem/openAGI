@@ -733,8 +733,23 @@ struct ProjectStatusBoardSnapshot: Equatable, Sendable {
         let liveActionableCards: [SupervisorCard] = {
             guard let fleetState else { return [] }
             return SupervisorFormat.allActionableCards(fleetState).filter { card in
-                !AppModel.isCardTombstoned(card, tombstones: actedCardIDs)
+                card.isVisibleCompiledDecision && !AppModel.isCardTombstoned(card, tombstones: actedCardIDs)
             }
+        }()
+        let hiddenCompiledQuestionIDs: Set<String> = {
+            guard let fleetState else { return [] }
+            var ids = Set<String>()
+            for card in fleetState.cards where !card.isVisibleCompiledDecision {
+                if let qid = nonEmpty(card.questionId) { ids.insert(qid) }
+                if card.id.hasPrefix("question:") {
+                    let stripped = String(card.id.dropFirst("question:".count))
+                    if !stripped.isEmpty { ids.insert(stripped) }
+                }
+            }
+            for q in fleetState.questions where !SupervisorFormat.isVisibleQuestion(q) {
+                ids.insert(q.id)
+            }
+            return ids
         }()
         let hasAuthoritativeLiveDecisions = fleetState != nil && (liveStateAuthoritative || !liveActionableCards.isEmpty)
         var portfolioQuestionMetaByID: [String: FleetPortfolioQuestion] = [:]
@@ -779,7 +794,9 @@ struct ProjectStatusBoardSnapshot: Equatable, Sendable {
                 draft.waitingCiCount = max(draft.waitingCiCount, proj.counts.waitingCi)
                 draft.agentWorkCount = max(draft.agentWorkCount, max(proj.counts.agentWork ?? 0, proj.counts.prNotReady ?? 0))
                 let unactedPortfolioQuestions = proj.openQuestions.filter { q in
-                    !actedCardIDs.contains(q.id) && !actedCardIDs.contains("question:\(q.id)")
+                    !hiddenCompiledQuestionIDs.contains(q.id)
+                        && !actedCardIDs.contains(q.id)
+                        && !actedCardIDs.contains("question:\(q.id)")
                 }
                 let removedPortfolioQuestions = proj.openQuestions.count - unactedPortfolioQuestions.count
                 if !hasAuthoritativeLiveDecisions {
@@ -1019,15 +1036,16 @@ struct ProjectStatusBoardSnapshot: Equatable, Sendable {
                 if draft.repo == nil, let r = nonEmpty(card.repo) { draft.repo = r }
                 let decisionID = card.questionId ?? card.id
                 let meta = portfolioQuestionMetaByID[decisionID] ?? portfolioQuestionMetaByID[card.id]
+                let compiled = card.compiledDecision
                 draft.addDecision(
                     id: decisionID,
-                    title: card.decisionHeadline ?? card.headline,
+                    title: compiled.flatMap { nonEmpty($0.title) } ?? card.decisionHeadline ?? card.headline,
                     threadKey: card.threadKey ?? card.threadKeys.first,
                     kind: card.kindLabel ?? meta?.kind,
-                    body: meta?.body,
-                    goal: meta?.goal,
-                    recommendation: meta?.recommendation,
-                    options: meta?.options ?? (card.options.isEmpty ? nil : card.options)
+                    body: compiled.flatMap { nonEmpty($0.situation) } ?? meta?.body,
+                    goal: compiled.flatMap { nonEmpty($0.goal) } ?? meta?.goal,
+                    recommendation: compiled.flatMap { nonEmpty($0.recommendation.label) ?? nonEmpty($0.recommendation.rationale) } ?? meta?.recommendation,
+                    options: (compiled?.options.isEmpty == false) ? compiled?.options.map(\.label) : (meta?.options ?? (card.options.isEmpty ? nil : card.options))
                 )
                 draft.needsYouCount = hasAuthoritativeLiveDecisions
                     ? draft.decisions.count
@@ -3492,6 +3510,7 @@ private struct ProjectInlineDecisionCardView: View {
 
     private var titleText: String {
         let candidates = [
+            card.compiledDecision?.title,
             card.decisionHeadline,
             portfolioDecision?.title,
             card.headline
@@ -3506,6 +3525,8 @@ private struct ProjectInlineDecisionCardView: View {
 
     private var detailText: String? {
         let candidates = [
+            card.compiledDecision?.blocker,
+            card.compiledDecision?.situation,
             card.summary,
             card.brief?.currentState,
             card.decisionFact,

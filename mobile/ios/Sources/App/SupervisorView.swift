@@ -335,11 +335,15 @@ struct SupervisorView: View {
     }
 
     /// FYIs and completions (needsYou false): listed apart in Needs You,
-    /// never counted in it.
+    /// never counted in it. Enriching and auto-handled compiled cards are
+    /// always hidden from the owner.
     private var updateCards: [SupervisorCard] {
         var seen = Set<String>()
         return (model.latestFleetState?.cards ?? []).filter {
-            !$0.id.isEmpty
+            let status = $0.compiledDecision?.status.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            let isHiddenCompiled = status == "enriching" || status == "auto_handled"
+            return !$0.id.isEmpty
+                && !isHiddenCompiled
                 && seen.insert($0.id).inserted
                 && !SupervisorAttentionCounting.isActionable(needsYou: $0.needsYou)
                 && !model.isCardTombstoned($0)
@@ -2799,7 +2803,7 @@ struct SupervisorView: View {
                             .font(.subheadline.weight(.semibold))
                             .foregroundStyle(Theme.ink)
                             .fixedSize()
-                        if let headline = (firstCard?.decisionHeadline ?? firstCard?.headline)?.trimmingCharacters(in: .whitespacesAndNewlines),
+                        if let headline = (DecisionContract.clean(firstCard?.compiledDecision?.title) ?? firstCard?.decisionHeadline ?? firstCard?.headline)?.trimmingCharacters(in: .whitespacesAndNewlines),
                            !headline.isEmpty {
                             Text(headline)
                                 .font(.caption)
@@ -3751,7 +3755,7 @@ private struct BoardNeedsYouStage: View {
             guard !isUpdate, !card.hasQuestionWalkthrough, card.kind != "completed", !card.usesLiveMerge else { return [] }
             let raw = DecisionContract.ownsActions(card)
                 ? DecisionContract.choices(for: card)
-                : DecisionContract.passthrough(NeedsYouActions(card: card).decisions, recommendation: card.decisionView?.recommendation)
+                : DecisionContract.passthrough(NeedsYouActions(card: card).decisions, recommendation: card.effectiveDecisionView?.recommendation)
             return Array(raw.filter { !$0.adminBypass && !$0.action.destructive && !$0.action.needsCustomInput && !$0.label.isEmpty }.prefix(2))
         }()
         VStack(alignment: .leading, spacing: 6) {
@@ -5707,20 +5711,19 @@ private struct ThreadDetailSheet: View {
 
                 if question != nil || card != nil {
                     Section("Needs your decision") {
-                        let decisionTitle = trimmedNonEmpty(card?.headline) ?? trimmedNonEmpty(question?.title) ?? "Decision"
+                        let decisionTitle = trimmedNonEmpty(card?.compiledDecision?.title) ?? trimmedNonEmpty(card?.headline) ?? trimmedNonEmpty(question?.title) ?? "Decision"
                         Text(decisionTitle).font(.headline)
                         if let card, card.hasQuestionWalkthrough {
                             // Several questions: the contract's goal and
                             // status, then every question in full.
-                            if let decisionView = card.decisionView {
+                            if let decisionView = card.effectiveDecisionView {
                                 DecisionContractView(view: decisionView, choices: [], style: .full, suppressNoOptionsHint: true)
                             }
                             if questionIsOpen {
                                 QuestionItemsSection(card: card, idPrefix: "thread")
                             }
-                        } else if let card, let decisionView = card.decisionView {
-                            // The decision contract replaces the free-form
-                            // brief: Goal, Status, Decision, Recommendation.
+                        } else if let card, let decisionView = card.effectiveDecisionView {
+                            // Compiled decision (or legacy contract) replaces free-form brief.
                             DecisionContractView(view: decisionView, choices: DecisionContract.displayChoices(for: card), style: .full)
                         } else {
                             if let ctx = trimmedNonEmpty(card?.brief?.context) {
@@ -5762,7 +5765,7 @@ private struct ThreadDetailSheet: View {
                         // and the composer opens empty. Elsewhere, copies of
                         // an option and bypass text are dropped.
                         let quickReplies = card.map { DecisionContract.quickReplies(for: $0) } ?? []
-                        if let card, card.decisionView == nil, card.canReply, !quickReplies.isEmpty, questionIsOpen {
+                        if let card, card.effectiveDecisionView == nil, card.canReply, !quickReplies.isEmpty, questionIsOpen {
                             ScrollView(.horizontal, showsIndicators: false) {
                                 HStack(spacing: 6) {
                                     ForEach(Array(quickReplies.prefix(4).enumerated()), id: \.offset) { _, quick in
@@ -5856,7 +5859,7 @@ private struct ThreadDetailSheet: View {
                     }
                 }
 
-                if let evidence = card?.decisionView?.evidence, !evidence.isEmpty {
+                if let evidence = card?.effectiveDecisionView?.evidence, !evidence.isEmpty {
                     Section("Evidence") {
                         DecisionEvidenceLinks(evidence: evidence)
                     }
@@ -6309,7 +6312,7 @@ private struct ThreadDetailSheet: View {
                     }
                 }
             }
-            if options.isEmpty && !isMergeOrCiCard && !isCompletionOrError {
+            if options.isEmpty && !isMergeOrCiCard && !isCompletionOrError && card?.compiledDecision == nil {
                 Label("Respond in the original app on your Mac. Reading this thread does not send an answer.", systemImage: "macbook")
                     .font(.footnote).foregroundStyle(.secondary)
             }

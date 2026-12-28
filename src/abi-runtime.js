@@ -182,8 +182,10 @@ export class AbiRuntime {
     this.computerUseLog = options.computerUseLog ?? new ComputerUseLog({
       dir: options.dataDir ? path.join(options.dataDir, "computer-use") : undefined
     });
+    const resolvedMediaDataDir = options.dataDir ?? resolveDataDir();
     this.mediaStore = options.mediaStore ?? new MediaStore({
-      dataDir: options.dataDir ?? null,
+      dataDir: resolvedMediaDataDir,
+      mediaDir: path.join(resolvedMediaDataDir, "media"),
       ...(options.mediaStoreOptions ?? {})
     });
     this.skills = options.skills ?? null;

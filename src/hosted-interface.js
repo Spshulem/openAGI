@@ -13,6 +13,7 @@ import { dashboardPluginStyles, dashboardPluginUi } from "./plugins/ui.js";
 import { isSavedMemory, isProtectedMemory } from "./memory-system.js";
 import { getStartedStatus } from "./get-started-status.js";
 import http from "node:http";
+import { execFileSync } from "node:child_process";
 import { normalizeMessageImages, MAX_MESSAGE_IMAGES, MAX_IMAGE_MESSAGE_BODY } from "./message-attachments.js";
 import fsSync from "node:fs";
 import path from "node:path";
@@ -269,6 +270,134 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
   const workbenchClient = options.workbenchClient ?? runtime.workbench ?? new WorkbenchClient({ dataDir });
   const workbenchRoute = createWorkbenchRoute({ runtime, client: workbenchClient });
   const mediaStore = options.mediaStore ?? runtime?.mediaStore ?? null;
+  let mediaServerRef = null;
+  let mediaListeningPort = null;
+  const tailscaleCache = { checkedAt: 0, port: null, baseUrl: null };
+  const runTailscaleJson = (args) => {
+    if (typeof options.tailscaleStatus === "function") {
+      return options.tailscaleStatus(args);
+    }
+    if (args[0] === "serve" && options.tailscaleServeJson !== undefined) {
+      return options.tailscaleServeJson;
+    }
+    if (args[0] === "status" && options.tailscaleSelfJson !== undefined) {
+      return options.tailscaleSelfJson;
+    }
+    if (process.env.NODE_TEST_CONTEXT && options.allowLiveTailscale !== true) {
+      return null;
+    }
+    try {
+      const stdout = execFileSync("tailscale", args, {
+        encoding: "utf8",
+        timeout: 1500,
+        stdio: ["ignore", "pipe", "ignore"]
+      });
+      return stdout ? JSON.parse(stdout) : null;
+    } catch {
+      return null;
+    }
+  };
+  const resolveTailscaleMediaBaseUrl = ({ now = Date.now(), forceRefresh = false } = {}) => {
+    const envOverride = (options.tailscaleUrl ?? process.env.OPENAGI_TAILSCALE_URL ?? "").trim();
+    if (envOverride) {
+      try {
+        const parsed = new URL(envOverride);
+        if (parsed.protocol === "http:" || parsed.protocol === "https:") {
+          return parsed.origin;
+        }
+      } catch { /* ignore invalid override */ }
+    }
+    const activePort = Number(mediaListeningPort ?? mediaServerRef?.address?.()?.port ?? port);
+    if (!forceRefresh && tailscaleCache.port === activePort && now - tailscaleCache.checkedAt < 60_000) {
+      return tailscaleCache.baseUrl;
+    }
+    let resolved = null;
+    // 1. Check `tailscale serve status --json` for HTTPS mapping targeting this hub's listening port.
+    const serveJson = runTailscaleJson(["serve", "status", "--json"]);
+    if (serveJson && typeof serveJson === "object" && serveJson.Web && typeof serveJson.Web === "object") {
+      for (const [hostPort, entry] of Object.entries(serveJson.Web)) {
+        const handlers = entry?.Handlers;
+        if (!handlers || typeof handlers !== "object") continue;
+        const matched = Object.entries(handlers).some(([routePath, cfg]) => {
+          if (!["/", "/api/media", "/api/media/"].includes(routePath)) return false;
+          const proxy = typeof cfg?.Proxy === "string" ? cfg.Proxy.trim() : "";
+          const m = /^https?:\/\/(?:127\.0\.0\.1|localhost|\[::1\]|0\.0\.0\.0):(\d+)(?:\/|$)/i.exec(proxy);
+          return Boolean(m && Number(m[1]) === activePort);
+        });
+        if (!matched) continue;
+        const lastColon = hostPort.lastIndexOf(":");
+        const rawHost = (lastColon > 0 ? hostPort.slice(0, lastColon) : hostPort).replace(/\.$/, "").trim();
+        const servePort = lastColon > 0 ? Number(hostPort.slice(lastColon + 1)) : 443;
+        if (rawHost) {
+          resolved = !Number.isFinite(servePort) || servePort === 443
+            ? `https://${rawHost}`
+            : `https://${rawHost}:${servePort}`;
+          break;
+        }
+      }
+    }
+    // 2. Fallback to `tailscale status --self --json` Self.DNSName + actual HTTP(S) scheme + active listening port.
+    if (!resolved) {
+      const selfJson = runTailscaleJson(["status", "--self", "--json"]);
+      const dnsName = String(selfJson?.Self?.DNSName ?? "").trim().replace(/\.$/, "");
+      if (dnsName) {
+        const protocol = options.tls ? "https" : "http";
+        const isDefaultPort = (protocol === "http" && activePort === 80) || (protocol === "https" && activePort === 443);
+        resolved = isDefaultPort ? `${protocol}://${dnsName}` : `${protocol}://${dnsName}:${activePort}`;
+      }
+    }
+    tailscaleCache.checkedAt = now;
+    tailscaleCache.port = activePort;
+    tailscaleCache.baseUrl = resolved;
+    return resolved;
+  };
+  const activeMediaStoreForPublisher = () => mediaStore ?? runtime?.mediaStore ?? null;
+  const buildPublishedMediaUrls = (mediaId) => {
+    const store = activeMediaStoreForPublisher();
+    const meta = store?.getMeta?.(mediaId) ?? null;
+    const url = `/api/media/${mediaId}`;
+    const tsBase = resolveTailscaleMediaBaseUrl();
+    const tailscaleUrl = tsBase ? `${tsBase}${url}` : null;
+    let previewUrl = null;
+    if (store && typeof store.signMediaAccessToken === "function") {
+      const mt = store.signMediaAccessToken(mediaId);
+      const baseOrigin = tsBase ?? (getPublicUrl() ? new URL(getPublicUrl()).origin : null);
+      previewUrl = `${baseOrigin ? `${baseOrigin}${url}` : url}?mt=${encodeURIComponent(mt)}`;
+    }
+    return {
+      mediaId,
+      ...(meta ? { mediaType: meta.mediaType, mimeType: meta.mimeType, byteSize: meta.bytes } : {}),
+      url,
+      tailscaleUrl,
+      previewUrl
+    };
+  };
+  const mediaPublisher = {
+    publishLocalFile(filePath, opts = {}) {
+      const store = activeMediaStoreForPublisher();
+      if (!store || typeof store.saveFile !== "function") {
+        throw new Error("MediaStore is not configured.");
+      }
+      const saved = store.saveFile(filePath, opts);
+      return {
+        ...buildPublishedMediaUrls(saved.id),
+        mediaType: saved.mediaType,
+        mimeType: saved.mimeType,
+        byteSize: saved.bytes,
+        sha256: saved.sha256 ?? null,
+        label: saved.label ?? null,
+        kind: saved.kind ?? null,
+        pairGroupId: saved.pairGroupId ?? null
+      };
+    },
+    buildUrls: buildPublishedMediaUrls
+  };
+  Object.defineProperty(runtime, "mediaPublisher", {
+    value: mediaPublisher,
+    enumerable: false,
+    configurable: true,
+    writable: true
+  });
   const getSupervisorChatMessages = () => (runtime.agentHost?.store ?? channels?.agentHost?.store)?.getSession?.("devices:supervisor:main")?.messages ?? [];
   const fleetRoute = createFleetRoute({
     supervisor: runtime.fleetSupervisor,
@@ -990,6 +1119,8 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
   events.on("outreach-updated", (data) => broadcast("outreach-updated", data));
   events.on("coding-agents", (data) => broadcast("coding-agents", data));
   events.on("fleet", (data) => broadcast("fleet", data));
+  events.on("compiled_decision_updated", (data) => broadcast("compiled_decision_updated", data));
+  events.on("brief_updated", (data) => broadcast("brief_updated", data));
   events.on("conversation.updated", (data) => broadcast("conversation.updated", data));
   // Every stored message in a shared device thread, whichever transport wrote
   // it, tells the other devices to reload that thread's history.
@@ -1908,7 +2039,8 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
         ownerBearerAuthenticated: gatewayOwnerBearerAuthenticated,
         localActor: gatewayLocalActor,
         allowInsecureRemote: allowInsecureNodeRelay,
-        fleetHost: hostsFleetSupervisor()
+        fleetHost: hostsFleetSupervisor(),
+        localMediaStore: mediaStore ?? runtime?.mediaStore ?? null
       })) return;
 
       // Auth gate. Webhooks self-validate, /health stays open, setup routes
@@ -1916,7 +2048,7 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
       const extraCookies = [];
       const setupBypass = setupActive && setupRoutes;
       if (!isPublicRoute(pathname) && !setupBypass) {
-        const auth = nodeScopedRoute
+        let auth = nodeScopedRoute
           ? { ok: Boolean(requestNodeId && nodeScopedAuth), reason: nodeCredentialRefusal }
           : g2CodeRequest && requestNodeId
             ? { ok: g2CodeIssuer, reason: "this computer is not authorized by the main owner to request glasses codes" }
@@ -1925,6 +2057,14 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
           : (nodeClientRoute || mobileNodeRoute || ownerProxyRoute) && requestNodeId
             ? { ok: nodeScopedAuth, reason: nodeCredentialRefusal }
             : checkAuth(req, url, getAuthToken());
+        if (!auth.ok && (method === "GET" || method === "HEAD") && pathname.startsWith("/api/media/")) {
+          const mediaId = pathname.slice("/api/media/".length);
+          const mediaToken = url.searchParams.get("mt");
+          const activeMediaStore = mediaStore ?? runtime?.mediaStore ?? null;
+          if (MEDIA_ID_RE.test(mediaId) && mediaToken && activeMediaStore?.verifyMediaAccessToken?.(mediaId, mediaToken)) {
+            auth = { ok: true };
+          }
+        }
         if (!auth.ok) {
           // Browsers (Accept: text/html) get the login form on ANY failed GET,
           // not just GET /. After sign-in, redirect back to the original path.
@@ -5161,24 +5301,101 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
           authEnabled: Boolean(authToken)
         });
       };
-      if (method === "GET" && pathname.startsWith("/api/media/")) {
+      if ((method === "GET" || method === "HEAD") && pathname.startsWith("/api/media/")) {
         const mediaId = pathname.slice("/api/media/".length);
         if (!MEDIA_ID_RE.test(mediaId)) {
+          if (method === "HEAD") {
+            res.writeHead(404, { "content-length": "0" });
+            res.end();
+            return;
+          }
           return sendJson(res, 404, { error: "media_not_found" });
         }
         const activeMediaStore = mediaStore ?? runtime?.mediaStore ?? null;
-        const item = activeMediaStore?.get?.(mediaId) ?? null;
-        if (!item?.buffer || !item?.meta) {
+        let streamInfo = activeMediaStore?.getStreamMeta?.(mediaId) ?? null;
+        if (!streamInfo && typeof activeMediaStore?.getStreamMeta !== "function") {
+          const legacyItem = activeMediaStore?.get?.(mediaId) ?? null;
+          if (legacyItem?.buffer && legacyItem?.meta) {
+            streamInfo = { filePath: null, buffer: legacyItem.buffer, meta: legacyItem.meta };
+          }
+        }
+        if (!streamInfo?.meta || (!streamInfo.filePath && !streamInfo.buffer)) {
+          if (method === "HEAD") {
+            res.writeHead(404, { "content-length": "0" });
+            res.end();
+            return;
+          }
           return sendJson(res, 404, { error: "media_not_found" });
         }
-        res.writeHead(200, {
-          "content-type": item.meta.mimeType,
+        const { meta } = streamInfo;
+        const total = Number.isSafeInteger(meta.bytes) ? meta.bytes : (streamInfo.buffer?.length ?? 0);
+        const isHtml = String(meta.mimeType ?? "").toLowerCase().startsWith("text/html");
+        const baseHeaders = {
+          "content-type": meta.mimeType,
+          "accept-ranges": "bytes",
           "cache-control": "private, max-age=86400",
           "x-content-type-options": "nosniff",
           etag: `"${mediaId}"`,
-          "content-length": String(item.buffer.length)
-        });
-        res.end(item.buffer);
+          ...(isHtml ? { "content-security-policy": "sandbox allow-scripts allow-same-origin" } : {})
+        };
+        const rawRange = typeof req.headers.range === "string" ? req.headers.range.trim() : "";
+        let start = 0;
+        let end = total > 0 ? total - 1 : 0;
+        let statusCode = 200;
+        if (rawRange) {
+          const m = /^bytes=(\d*)-(\d*)$/i.exec(rawRange);
+          let rangeValid = Boolean(m && total > 0 && !(m[1] === "" && m[2] === ""));
+          if (rangeValid && m[1] === "") {
+            const suffixLen = Number(m[2]);
+            if (!Number.isSafeInteger(suffixLen) || suffixLen <= 0) {
+              rangeValid = false;
+            } else {
+              start = Math.max(0, total - suffixLen);
+              end = total - 1;
+            }
+          } else if (rangeValid) {
+            start = Number(m[1]);
+            end = m[2] === "" ? total - 1 : Number(m[2]);
+            if (!Number.isSafeInteger(start) || !Number.isSafeInteger(end) || start < 0 || start >= total || end < start) {
+              rangeValid = false;
+            } else if (end >= total) {
+              end = total - 1;
+            }
+          }
+          if (!rangeValid) {
+            res.writeHead(416, {
+              ...baseHeaders,
+              "content-range": `bytes */${total}`,
+              "content-length": "0"
+            });
+            res.end();
+            return;
+          }
+          statusCode = 206;
+        }
+        const contentLength = total === 0 ? 0 : (end - start + 1);
+        const responseHeaders = statusCode === 206
+          ? { ...baseHeaders, "content-range": `bytes ${start}-${end}/${total}`, "content-length": String(contentLength) }
+          : { ...baseHeaders, "content-length": String(total) };
+        res.writeHead(statusCode, responseHeaders);
+        if (method === "HEAD" || total === 0) {
+          res.end();
+          return;
+        }
+        if (streamInfo.filePath) {
+          const stream = fsSync.createReadStream(streamInfo.filePath, { start, end });
+          res.on("close", () => stream.destroy());
+          stream.on("error", () => {
+            if (!res.headersSent) {
+              sendJson(res, 500, { error: "media_read_failed" });
+            } else {
+              res.destroy();
+            }
+          });
+          stream.pipe(res);
+          return;
+        }
+        res.end(statusCode === 206 ? streamInfo.buffer.subarray(start, end + 1) : streamInfo.buffer);
         return;
       }
       if (pathname.startsWith("/coding/api/")) {
@@ -6851,6 +7068,7 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
     }
   });
 
+  mediaServerRef = server;
   // WSS /nodes/voice (off unless OPENAGI_VOICE=1): owner, phone and G2 voice
   // into one Realtime session per device; the OpenAI key stays here.
   // Paired workers transparently proxy /nodes/voice to main so one hub toggle
@@ -6881,6 +7099,7 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
     channels,
     events,
     server,
+    resolveTailscaleMediaBaseUrl,
     // Test seam: inject a fake agent host so /outreach/:id/reply and the
     // /channels/* routes can be exercised without a real model. The route
     // handlers close over the `channels` variable, so reassigning it here
@@ -7060,6 +7279,7 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
           } catch { /* ignore */ }
           const address = server.address();
           const actualPort = typeof address === "object" && address ? address.port : port;
+          mediaListeningPort = actualPort;
           resolve({ host, port: actualPort, url: `http://${host}:${actualPort}` });
         });
       });

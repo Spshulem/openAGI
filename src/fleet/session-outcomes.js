@@ -1,3 +1,9 @@
+// @deprecated Legacy deterministic outcome parser retained only for backward-compatible
+// direct unit test imports (`test/fleet-decision-v2.test.js`). Production code in
+// `src/fleet/cards.js` and `src/fleet/supervisor.js` MUST NOT call `sessionOutcome()`
+// or `applyOutcome()`; all open user-facing cards compile via `src/fleet/decision-compiler.js`
+// (`CompiledDecision` v3).
+//
 // A finished turn is not evidence that its goal is finished. Use the
 // current turn, never a previous ask or a PR shared with another session.
 import { asksOwner, blockedOnSection } from "./classify.js";

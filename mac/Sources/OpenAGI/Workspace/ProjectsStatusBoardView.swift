@@ -774,9 +774,11 @@ enum ProjectsBoardBuilder {
       threadDisplayNameByKey[canonicalKey] = preferredDisplayName(threadDisplayNameByKey[canonicalKey] ?? "", projName)
     }
 
-    // 3. Index actionable live questions by canonical project key.
+    // 3. Index actionable live questions by canonical project key (excluding `enriching` / `auto_handled`).
     let actionableQuestions = questions.filter {
-      SupervisorAttentionCounting.isActionable(needsYou: $0.needsYou) && !actedQuestionIDs.contains($0.id)
+      !$0.isHiddenCompiledLifecycle
+        && SupervisorAttentionCounting.isVisibleCompiledCard(status: $0.compiledDecision?.status, needsYou: $0.needsYou)
+        && !actedQuestionIDs.contains($0.id)
     }
     let hasAuthoritativeLiveQuestions = liveQuestionsAuthoritative || !actionableQuestions.isEmpty
     var questionsByProjectKey: [String: [FleetQuestion]] = [:]
@@ -2330,7 +2332,7 @@ struct ProjectDetailInspectorView: View {
     let threadsByKey = Dictionary(fleet.threads.map { ($0.key, $0) }, uniquingKeysWith: { a, _ in a })
 
     return fleet.questions.filter { q in
-      guard SupervisorAttentionCounting.isActionable(needsYou: q.needsYou) else { return false }
+      guard fleet.isActionableInInbox(q) else { return false }
       if knownQuestionIds.contains(q.id) { return true }
       if let tk = q.threadKey, knownThreadKeys.contains(tk) { return true }
       if q.threadKeys.contains(where: { knownThreadKeys.contains($0) }) { return true }
@@ -3343,6 +3345,10 @@ private struct ProjectInlineDecisionCard: View {
   }
 
   private func resolvedHeadline(card: FleetCardBrief?) -> String {
+    if let compiledTitle = card?.compiledDecision?.title.trimmingCharacters(in: .whitespacesAndNewlines),
+       !compiledTitle.isEmpty {
+      return FleetDecisionPresentation.displayText(compiledTitle)
+    }
     let candidates: [String?] = [
       card?.headline,
       question.title,
@@ -3357,6 +3363,13 @@ private struct ProjectInlineDecisionCard: View {
   }
 
   private func resolvedPRInfo(card: FleetCardBrief?, thread: FleetThread?) -> (ref: String, url: URL)? {
+    if let pr = card?.compiledDecision?.pr {
+      let ref = pr.ref.isEmpty ? (pr.repo.isEmpty ? "#\(pr.number)" : "\(pr.repo)#\(pr.number)") : pr.ref
+      if let url = GitHubPRLink.url(fromRef: ref, fallbackRepo: pr.repo.isEmpty ? nil : pr.repo, explicitURL: pr.url.isEmpty ? nil : pr.url) {
+        let label = ref.lastIndex(of: "#").map { "PR \(ref[$0...])" } ?? ref
+        return (label, url)
+      }
+    }
     let rawRef = card?.prRef ?? question.prRef ?? thread?.prRef ?? thread?.pr?.ref
     let rawUrl = card?.prUrl ?? thread?.prURL ?? thread?.pr?.url
     if let urlStr = rawUrl?.trimmingCharacters(in: .whitespacesAndNewlines), !urlStr.isEmpty, let url = URL(string: urlStr) {
@@ -3379,15 +3392,19 @@ private struct ProjectInlineDecisionCard: View {
 
   var body: some View {
     let card = fleet.cardBriefs[question.id]
+    let compiled = card?.compiledDecision
     let thread = question.threadKey.flatMap { tk in fleet.threads.first(where: { $0.key == tk }) }
     let presentation = question.decisionPresentation(card: card)
     let headline = resolvedHeadline(card: card)
     let prInfo = resolvedPRInfo(card: card, thread: thread)
-    let ciState = card?.ciState ?? thread?.pr?.ci?.state
+    let ciState = compiled?.pr?.ciState ?? card?.ciState ?? thread?.pr?.ci?.state
 
     // Assemble structured, non-redundant decision context so the owner can actually decide.
     var seenTexts: [String] = [headline]
     let goalText: String? = {
+      if let compiled {
+        return Self.cleanProse(compiled.goal)
+      }
       for raw in [card?.context, card?.decisionView?.goal.text] {
         if let clean = Self.cleanProse(raw), !Self.isBoilerplate(clean), !Self.isDuplicate(clean, of: seenTexts) {
           seenTexts.append(clean)
@@ -3398,6 +3415,9 @@ private struct ProjectInlineDecisionCard: View {
     }()
 
     let decisionText: String? = {
+      if let compiled {
+        return Self.cleanProse(compiled.ask)
+      }
       for raw in [card?.decision, card?.decisionView?.decision.question] {
         if let clean = Self.cleanProse(raw), !Self.isBoilerplate(clean) {
           return clean
@@ -3407,6 +3427,10 @@ private struct ProjectInlineDecisionCard: View {
     }()
 
     let whyText: String? = {
+      if let compiled {
+        let parts = [Self.cleanProse(compiled.situation), Self.cleanProse(compiled.blocker)].compactMap { $0 }
+        return parts.isEmpty ? nil : parts.joined(separator: "\n\n")
+      }
       let ordered: [String?] = [
         card?.summary,
         card?.currentState,
@@ -3426,6 +3450,9 @@ private struct ProjectInlineDecisionCard: View {
     }()
 
     let resolvedDecisionText: String? = {
+      if compiled != nil {
+        return decisionText
+      }
       if let clean = decisionText, !Self.isDuplicate(clean, of: seenTexts) {
         seenTexts.append(clean)
         return clean
@@ -3434,6 +3461,16 @@ private struct ProjectInlineDecisionCard: View {
     }()
 
     let recommendationText: String? = {
+      if let compiled {
+        let recLabel = Self.cleanProse(compiled.recommendation.label)
+        let recWhy = Self.cleanProse(compiled.recommendation.rationale)
+        switch (recLabel, recWhy) {
+        case let (l?, w?): return "\(l) — \(w)"
+        case let (l?, nil): return l
+        case let (nil, w?): return w
+        case (nil, nil): return nil
+        }
+      }
       if let clean = Self.cleanProse(card?.recommendation), !Self.isBoilerplate(clean), !Self.isDuplicate(clean, of: seenTexts) {
         seenTexts.append(clean)
         return clean
@@ -3447,6 +3484,7 @@ private struct ProjectInlineDecisionCard: View {
     }()
 
     let extraDetailsText: String? = {
+      if compiled != nil { return nil }
       var parts: [String] = []
       if let details = Self.cleanProse(card?.details), !Self.isDuplicate(details, of: seenTexts) {
         parts.append(details)
@@ -3529,14 +3567,26 @@ private struct ProjectInlineDecisionCard: View {
 
       // Structured Decision Brief (never silently truncated to 3 lines)
       VStack(alignment: .leading, spacing: 5) {
+        if let unreachableNote = presentation?.unreachableNote {
+          Text(unreachableNote)
+            .font(.system(size: 11, weight: .medium))
+            .foregroundStyle(appearance.caution)
+            .fixedSize(horizontal: false, vertical: true)
+        }
         if let goalText {
           decisionField(label: "Goal", text: goalText, tone: appearance.inkSecondary)
         }
         if let whyText {
-          decisionField(label: "Why it needs you", text: whyText, tone: appearance.ink)
+          decisionField(label: compiled != nil ? "Situation" : "Why it needs you", text: whyText, tone: appearance.ink)
+        }
+        if let prStory = compiled?.pr?.userStory, !prStory.isEmpty {
+          decisionField(label: "PR Story", text: prStory, tone: appearance.inkSecondary)
         }
         if let resolvedDecisionText {
           decisionField(label: "Decision", text: resolvedDecisionText, tone: appearance.inkSecondary)
+        }
+        if let media = presentation?.view.media, !media.isEmpty {
+          NeedsYouMediaGallery(media: media, compact: true)
         }
         if !additionalOpenQuestions.isEmpty {
           VStack(alignment: .leading, spacing: 3) {

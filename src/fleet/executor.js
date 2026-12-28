@@ -299,10 +299,15 @@ function checkPreconditions(thread, route, message, config, fallback = false, pl
   const self = selfBlock(thread, config, playbook);
   if (self) return self;
   if (thread.archived) return "archived";
+  const isAskBack = playbook === "compiler-ask-back";
+  const hasPendingPermission = Boolean(thread.meta?.pendingPermission?.id);
+  if (isAskBack && thread.meta?.blockedOnOwner === true && hasPendingPermission) {
+    return "HELD_BEHIND_PERMISSION: waiting on a permission prompt; answer it first";
+  }
   // On a computer-use-only Mac no send ever runs a CLI, whatever an older
   // proposal or caller asked for.
   // agentapi is the Antigravity app's own API: it neither forks nor types.
-  if (config?.delivery === "computer-use" && route !== "computer-use" && route !== "antigravity-send" && route !== "paseo-send" && route !== "workbench-send" && route !== "coding-send" && !(fallback && config.backgroundRoutes?.includes(route))) return "computer-use delivery only: CLI routes are off";
+  if (config?.delivery === "computer-use" && route !== "computer-use" && route !== "antigravity-send" && route !== "paseo-send" && route !== "workbench-send" && route !== "coding-send" && !(isAskBack && route === "peer-relay") && !(fallback && config.backgroundRoutes?.includes(route))) return "computer-use delivery only: CLI routes are off";
   if (route === "computer-use") {
     // A Codex writer lock held by the desktop app is expected here; a running
     // turn is not. The UI re-checks for a Stop button before typing.
@@ -321,10 +326,13 @@ function checkPreconditions(thread, route, message, config, fallback = false, pl
   if (route === "peer-relay" && !thread.live?.peerName) return "no live peer";
   if (route === "antigravity-send") {
     if (thread.kind !== "antigravity") return "antigravity-send needs an Antigravity conversation";
-    if (["computer-use", "computer-use-first"].includes(config?.delivery) && !config.backgroundRoutes?.includes(route)) return "Antigravity background delivery is not allowed: enable antigravity-send in backgroundRoutes";
+    if (["computer-use", "computer-use-first"].includes(config?.delivery) && !config.backgroundRoutes?.includes(route) && !isAskBack) return "Antigravity background delivery is not allowed: enable antigravity-send in backgroundRoutes";
     // A message to a busy conversation queues unseen behind its current work.
     if (antigravityBusy(thread)) return "turn running or background work active";
-    if (thread.meta?.blockedOnOwner === true) return "waiting on an approval in Antigravity: answer it in the app";
+    if (thread.meta?.blockedOnOwner === true) {
+      if (hasPendingPermission) return "HELD_BEHIND_PERMISSION: waiting on an approval in Antigravity: answer it in the app";
+      if (!isAskBack) return "waiting on an approval in Antigravity: answer it in the app";
+    }
   }
   if (route === "claude-resume") {
     // Resuming bypasses Conductor's UI and DB, and a live session would fork.
@@ -517,7 +525,10 @@ export function createExecutor({ config, run, paseoDelivery = deliverPaseo, work
       }
       if (!fresh) return blocked("could not read the conversation again: scan again");
       if (antigravityBusy(fresh)) return blocked("turn running or background work active");
-      if (fresh.meta?.blockedOnOwner === true) return blocked("waiting on an approval in Antigravity: answer it in the app");
+      if (fresh.meta?.blockedOnOwner === true) {
+        if (fresh.meta?.pendingPermission?.id) return blocked("HELD_BEHIND_PERMISSION: waiting on an approval in Antigravity: answer it in the app");
+        if (base.playbook !== "compiler-ask-back") return blocked("waiting on an approval in Antigravity: answer it in the app");
+      }
       if ((Date.parse(fresh.lastUserAt ?? "") || 0) > (Date.parse(thread.lastUserAt ?? "") || 0)) return blocked("the owner wrote in the conversation since the scan");
     }
     const uncertain = apiUnconfirmed.get(thread.key);
@@ -800,7 +811,8 @@ export function createExecutor({ config, run, paseoDelivery = deliverPaseo, work
       if (Number.isFinite(deadlineAt) && deadlineAt - Date.now() < 25000) return blocked("Not enough time to confirm Paseo delivery");
       active.add(thread.key);
       try {
-        const result = await paseoDelivery({ config, thread, text, store, actionId, base, ownerChoice, expectedPermissionId, images, recoverDisconnected, queue, holdOnPermission, ...(noPermissionReply ? { noPermissionReply: true } : {}), ...(isSupervisorOwnAnswer(actor) ? { supervisorOwnAnswer: true } : {}), ...(fastAck === true ? { fastAck: true } : {}), ...(handoffFiles ? { files: handoffFiles, blobs: handoffBlobs } : {}) });
+        const effectiveNoPermissionReply = Boolean(noPermissionReply || playbook === "compiler-ask-back");
+        const result = await paseoDelivery({ config, thread, text, store, actionId, base, ownerChoice, expectedPermissionId, images, recoverDisconnected, queue, holdOnPermission, ...(effectiveNoPermissionReply ? { noPermissionReply: true } : {}), ...(isSupervisorOwnAnswer(actor) ? { supervisorOwnAnswer: true } : {}), ...(fastAck === true ? { fastAck: true } : {}), ...(handoffFiles ? { files: handoffFiles, blobs: handoffBlobs } : {}) });
         const id = journal(actionId, { ...base, status: result.status, detail: result.detail, finishedAt: new Date().toISOString() });
         return { ...result, actionId: id };
       }
@@ -809,7 +821,8 @@ export function createExecutor({ config, run, paseoDelivery = deliverPaseo, work
     if (step.workbench) {
       active.add(thread.key);
       try {
-        const result = await workbenchDelivery({ config, thread, text, ownerChoice });
+        const effectiveOwnerChoice = playbook === "compiler-ask-back" ? null : ownerChoice;
+        const result = await workbenchDelivery({ config, thread, text, ownerChoice: effectiveOwnerChoice });
         const id = journal(actionId, { ...base, status: result.status, detail: result.detail, finishedAt: new Date().toISOString() });
         return { ...result, actionId: id };
       }
@@ -819,7 +832,15 @@ export function createExecutor({ config, run, paseoDelivery = deliverPaseo, work
       if (typeof codingDelivery !== "function") return blocked("OpenAGI native coding runner is unavailable for this chat.");
       active.add(thread.key);
       try {
-        const result = await codingDelivery({ config, thread, text, queue, ownerChoice, expectedPermissionId });
+        const isAskBackPlaybook = playbook === "compiler-ask-back";
+        const result = await codingDelivery({
+          config,
+          thread,
+          text,
+          queue,
+          ownerChoice: isAskBackPlaybook ? null : ownerChoice,
+          expectedPermissionId: isAskBackPlaybook ? null : expectedPermissionId
+        });
         const status = ["sent", "failed", "blocked", "queued"].includes(result?.status) ? result.status : "failed";
         const detail = detailText(result?.detail || status);
         const id = journal(actionId, { ...base, status, detail, finishedAt: new Date().toISOString() });

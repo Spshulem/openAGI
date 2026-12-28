@@ -443,7 +443,7 @@ const BLOCKER_SENTENCE_RE = /\b(?:blocked|cannot|can't|can not|unable to|lacks\s
 // Card state lines that only restate "waiting for you" carry no reason.
 const GENERIC_STATE_RE = /^(?:Paused at a decision checkpoint|Blocked at an external\/environment gate)/i;
 
-// ---- "Where it stands": one plain status sentence (two at most) ----------
+// ---- "Situation" / current state context ---------------------------------
 
 const STATUS_NOISE_RE = /^(?:-{2,}|\*{2,}|!\[|\[image\]|supervisor review:|not recoverable|agent's latest update:)/i;
 const LAST_KNOWN_MS = 24 * 60 * 60 * 1000;
@@ -1545,10 +1545,74 @@ function shortenParts(parts, budget) {
   return out;
 }
 
+function isCompiledDecisionPayload(value) {
+  return Boolean(
+    value
+    && typeof value === "object"
+    && (value.version === 3 || typeof value.situation === "string")
+    && typeof value.ask === "string"
+  );
+}
+
+function renderCompiledProse(cd, { markdown = false } = {}) {
+  if (!cd || typeof cd !== "object") return "";
+  if (cd.status === "enriching" || cd.status === "auto_handled") return "";
+  const b = (s) => (markdown ? `**${s}**` : s);
+  const lines = [];
+  if (cd.goal) lines.push(`1. ${b("Goal:")} ${cd.goal}`);
+  if (cd.situation) lines.push(`2. ${b("Situation:")} ${cd.situation}`);
+  if (cd.blocker) lines.push(`3. ${b("Blocker:")} ${cd.blocker}`);
+  if (cd.pr) {
+    const prHead = [
+      cd.pr.title ? `${cd.pr.ref}: ${cd.pr.title}` : cd.pr.ref,
+      cd.pr.state,
+      cd.pr.ciState ? `CI ${cd.pr.ciState}` : null
+    ].filter(Boolean).join(" · ");
+    const prLink = cd.pr.url ? (markdown ? `[${prHead}](${cd.pr.url})` : `${prHead} (${cd.pr.url})`) : prHead;
+    lines.push(`${b("PR:")} ${prLink}${cd.pr.userStory ? ` — ${cd.pr.userStory}` : ""}`);
+  }
+  const opts = (Array.isArray(cd.options) ? cd.options : [])
+    .map((o) => {
+      const detail = [o.summary, o.tradeoffs ? `Tradeoffs: ${o.tradeoffs}` : null, o.consequence && o.consequence !== o.summary ? `Effect: ${o.consequence}` : null, o.after && o.after !== o.consequence ? `After: ${o.after}` : null, o.undo ? `Undo: ${o.undo}` : null].filter(Boolean).join("; ");
+      return `${o.label}${detail ? ` (${detail})` : ""}`;
+    })
+    .join("; ");
+  const rec = cd.recommendation?.label
+    ? `Recommendation: ${cd.recommendation.label}${cd.recommendation.rationale ? ` — ${cd.recommendation.rationale}` : ""}`
+    : (cd.recommendation?.rationale ? `Recommendation: ${cd.recommendation.rationale}` : null);
+  const askParts = [cd.ask, opts ? `Options: ${opts}.` : null, rec].filter(Boolean).join(" ");
+  if (askParts) lines.push(`4. ${b("Decision now:")} ${askParts}`);
+  for (const m of Array.isArray(cd.media) ? cd.media : []) {
+    if (!m?.url) continue;
+    const label = m.label || "Attachment";
+    const target = m.previewUrl || m.tailscaleUrl || m.url;
+    if (m.mediaType === "video") {
+      lines.push(markdown ? `[Watch video](${target}) (${label})` : `Watch video (${label}): ${target}`);
+    } else if (m.mediaType === "html") {
+      lines.push(markdown ? `[Open HTML preview](${target}) (${label})` : `Open HTML preview (${label}): ${target}`);
+    } else {
+      lines.push(markdown ? `![${label}](${m.url})` : `${label}: ${target}`);
+    }
+  }
+  if (Array.isArray(cd.links) && cd.links.length > 0) {
+    lines.push(markdown
+      ? `Sources: ${cd.links.map((s) => `[${s.label}](${s.url})`).join(" · ")}`
+      : `Sources: ${cd.links.map((s) => `${s.label} ${s.url}`).join(" · ")}`);
+  }
+  return lines.join("\n");
+}
+
 // Plain-English rendering. `markdown` adds bold labels and links; the plain
 // form is for outreach summaries and phone pushes.
-export function renderDecisionContext(ctx, { markdown = false, compact = false, maxChars = null, preserveDecision = false } = {}) {
+export function renderDecisionContext(ctx, { markdown = false, compact = false, maxChars = null, preserveDecision = false, compiled = false, unified = false, checkin = false } = {}) {
   if (!ctx) return "";
+  const compiledDecision = isCompiledDecisionPayload(ctx)
+    ? ctx
+    : (isCompiledDecisionPayload(ctx.compiledDecision) ? ctx.compiledDecision : null);
+  if (compiledDecision) {
+    return renderCompiledProse(compiledDecision, { markdown });
+  }
+  const useCleanSituation = compiled === true || unified === true || checkin === true;
   const b = (s) => (markdown ? `**${s}**` : s);
   const name = ctx.itemName ?? "";
   // A title that already ends its sentence ("…re…") takes no second mark.
@@ -1556,7 +1620,7 @@ export function renderDecisionContext(ctx, { markdown = false, compact = false, 
   const labels = {
     goal: `1. ${b("Goal:")} ${nameLead}`,
     assignment: `2. ${b("You asked the agent to:")} `,
-    status: `3. ${b("Where it stands:")} `
+    status: `3. ${b(useCleanSituation ? "Situation:" : "Where it stands:")} `
   };
   // Only what is known is shown: an empty part is left out rather than
   // filled with "not recoverable" boilerplate (ctx.missing still records it).
@@ -1587,6 +1651,9 @@ export function renderDecisionContext(ctx, { markdown = false, compact = false, 
     tailLines.push(markdown
       ? `Sources: ${ctx.sources.map((s) => `[${s.label}](${s.url})`).join(" · ")}`
       : `Sources: ${ctx.sources.map((s) => `${s.label} ${s.url}`).join(" · ")}`);
+  }
+  if (useCleanSituation) {
+    return [...headLines({ goal, assignment, status }), ...tailLines].join("\n");
   }
   // A long "Where it stands" keeps its leading whole sentences: one cut in
   // the middle reads as a broken message.

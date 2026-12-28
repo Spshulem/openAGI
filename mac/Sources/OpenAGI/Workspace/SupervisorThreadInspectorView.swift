@@ -285,7 +285,8 @@ struct SupervisorThreadInspectorView: View {
   private var inspectorKindBadge: String {
     switch selection {
     case .question:
-      if let q = resolvedQuestion, !SupervisorAttentionCounting.isActionable(needsYou: q.needsYou) {
+      if let q = resolvedQuestion,
+         !SupervisorAttentionCounting.isVisibleCompiledCard(status: fleet.compiledStatus(for: q), needsYou: q.needsYou) {
         return "Update · no decision needed"
       }
       return "Needs your decision"
@@ -447,7 +448,7 @@ struct SupervisorThreadInspectorView: View {
 
   // MARK: - Needs You decision
 
-  /// One decision, top to bottom: what it is, the goal, where it stands, why
+  /// One decision, top to bottom: what it is, the goal, situation, why
   /// it needs you, the decision and the recommendation, the actions, then
   /// evidence and (on request) the plan and the conversation.
   private func questionDetail(_ q: FleetQuestion) -> some View {
@@ -502,7 +503,7 @@ struct SupervisorThreadInspectorView: View {
         let fallbackPRURL = resolvedFallbackPRURL(card: card)
         let sanitizedBody = Self.sanitizeTranscriptText(q.body)
         let sanitizedContext = q.displayAskContext.map(Self.sanitizeTranscriptText)
-        if card?.kind == "completed" {
+        if card?.compiledDecision == nil && card?.kind == "completed" {
           WorkspaceMarkdownContent(
             blocks: WorkspaceMarkdownParser.parse(card?.summary ?? sanitizedBody),
             bodyFont: WorkspaceTheme.Typography.secondary, textColor: WorkspaceTheme.ink
@@ -570,7 +571,7 @@ struct SupervisorThreadInspectorView: View {
           }
         }
 
-        AgentDecisionSource(card?.originalMessage, excerpt: card?.originalMessageTruncated == true)
+        AgentDecisionSource(decision?.isCompiled == true ? nil : card?.originalMessage, excerpt: card?.originalMessageTruncated == true)
           .id(q.id)
         if let itemsCard = fleet.questionItemsCard(for: q) {
           // Several separate questions: each one inline, or one at a time.
@@ -628,19 +629,21 @@ struct SupervisorThreadInspectorView: View {
         }
 
         if let decision {
-          // The decision's own links. The agent's raw message stays in the
-          // conversation below, not here.
-          NeedsYouDecisionEvidence(evidence: decision.evidence)
+          if !decision.isCompiled {
+            // The decision's own links. The agent's raw message stays in the
+            // conversation below, not here.
+            NeedsYouDecisionEvidence(evidence: decision.evidence)
+          }
           if let note = q.reviewNote {
             Text(note)
               .font(.caption)
               .foregroundStyle(WorkspaceTheme.muted)
               .fixedSize(horizontal: false, vertical: true)
           }
-        } else if card?.kind != "completed" {
+        } else if card?.compiledDecision != nil || card?.kind != "completed" {
           NeedsYouSections(digest: digest, kinds: [.evidence])
         }
-        if card?.kind != "completed", let url = GitHubPRLink.url(
+        if decision?.isCompiled != true, (card?.compiledDecision != nil || card?.kind != "completed"), let url = GitHubPRLink.url(
           fromRef: card?.prRef ?? q.prRef ?? resolvedThread?.prRef ?? resolvedDetail?.pr?.ref,
           fallbackRepo: fallbackRepo,
           explicitURL: fallbackPRURL
@@ -996,7 +999,7 @@ struct SupervisorThreadInspectorView: View {
 
   @ViewBuilder
   private var actionStrip: some View {
-    if let q = resolvedQuestion, let card = fleet.cardBriefs[q.id], card.kind == "completed" {
+    if let q = resolvedQuestion, let card = fleet.cardBriefs[q.id], card.compiledDecision == nil, card.kind == "completed" {
       HStack {
         if let url = GitHubPRLink.url(fromRef: card.prRef ?? q.prRef, explicitURL: card.prUrl) {
           Link("Open PR ↗", destination: url)

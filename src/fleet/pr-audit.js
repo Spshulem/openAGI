@@ -603,7 +603,7 @@ export function classifyOpenPr(
   }
   for (const g of missingGates) actionableBlockers.push(`required check missing: ${g.label || g.name}`);
   if (codexReviewActionableStale) actionableBlockers.push("Codex review not on head");
-  if (uiQaMissing) actionableBlockers.push("UI QA missing (screenshots on current head)");
+  if (uiQaMissing) actionableBlockers.push("Current head commit has no verified UI QA / visual preview yet");
   if (pr.mergeState === "UNSTABLE" && !ciFail) actionableBlockers.push("unstable checks");
   if (hasConflict) actionableBlockers.push("merge conflicts");
   if (pr.mergeState === "BEHIND") actionableBlockers.push("behind base branch");
