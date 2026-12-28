@@ -404,22 +404,34 @@ function resolveHubAuthToken({ token = null, tokenEnv = null, env = process.env 
 }
 
 async function fetchJsonSafe(fetchImpl, url, options, explicitSecrets) {
-  const res = await fetchImpl(url, options);
-  const rawText = await res.text();
-  let json = null;
-  if (rawText) {
+  let lastErr = null;
+  for (let attempt = 0; attempt < 3; attempt += 1) {
     try {
-      json = JSON.parse(rawText);
-    } catch {
-      json = null;
+      const res = await fetchImpl(url, options);
+      const rawText = await res.text();
+      let json = null;
+      if (rawText) {
+        try {
+          json = JSON.parse(rawText);
+        } catch {
+          json = null;
+        }
+      }
+      return {
+        ok: res.ok,
+        status: res.status,
+        json,
+        text: scrubSecrets(rawText, explicitSecrets)
+      };
+    } catch (err) {
+      lastErr = err;
+      const code = String(err?.cause?.code ?? err?.code ?? "");
+      const retryable = attempt < 2 && ["ECONNRESET", "ETIMEDOUT", "UND_ERR_SOCKET", "EPIPE"].includes(code);
+      if (!retryable) throw err;
+      await sleep(500 * (attempt + 1));
     }
   }
-  return {
-    ok: res.ok,
-    status: res.status,
-    json,
-    text: scrubSecrets(rawText, explicitSecrets)
-  };
+  throw lastErr;
 }
 
 function sleep(ms) {
