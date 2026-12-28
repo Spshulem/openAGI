@@ -2,6 +2,11 @@ name: iOS App Store screenshots
 
 on:
   workflow_dispatch:
+    inputs:
+      use_self_hosted:
+        description: Run screenshot jobs on self-hosted Mac mini runner (self-hosted, macOS, openagi-mac-mini)
+        type: boolean
+        default: false
 
 concurrency:
   group: ios-store-screenshots-${{ github.ref }}
@@ -10,7 +15,7 @@ concurrency:
 jobs:
   ios-screenshots:
     name: App Store 1.2 screenshots (${{ matrix.label }})
-    runs-on: xcode-27
+    runs-on: ${{ inputs.use_self_hosted && fromJSON('["self-hosted", "macOS", "openagi-mac-mini"]') || 'xcode-27' }}
     timeout-minutes: 25
     strategy:
       fail-fast: false
@@ -31,6 +36,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: maxim-lobanov/setup-xcode@v1
+        if: ${{ !inputs.use_self_hosted }}
         with:
           xcode-version: '27.2'
       - name: Verify Xcode 27.2 toolchain
@@ -131,11 +137,12 @@ jobs:
 
   watch-screenshots:
     name: App Store 1.2 screenshots (Apple Watch Series 10)
-    runs-on: xcode-27
+    runs-on: ${{ inputs.use_self_hosted && fromJSON('["self-hosted", "macOS", "openagi-mac-mini"]') || 'xcode-27' }}
     timeout-minutes: 25
     steps:
       - uses: actions/checkout@v4
       - uses: maxim-lobanov/setup-xcode@v1
+        if: ${{ !inputs.use_self_hosted }}
         with:
           xcode-version: '27.2'
       - name: Verify Xcode 27.2 toolchain

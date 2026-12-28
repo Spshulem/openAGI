@@ -1,24 +1,11 @@
 name: Push relay
 
 on:
-  pull_request:
-    paths:
-      - "relay/**"
-      - "mobile/**"
-      - "src/mobile-push*.js"
-      - "src/mobile-node.js"
-      - "src/hosted-interface.js"
-      - ".github/workflows/push-relay.yml"
-  push:
-    branches: [main]
-    paths:
-      - "relay/**"
-      - ".github/workflows/push-relay.yml"
   workflow_dispatch:
 
 concurrency:
-  group: push-relay-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || github.run_id }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  group: push-relay-${{ github.run_id }}
+  cancel-in-progress: false
 
 permissions:
   contents: read

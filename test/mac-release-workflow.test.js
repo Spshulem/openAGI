@@ -10,12 +10,18 @@ const workflow = fs.readFileSync(
   "utf8"
 );
 
-test("manual Mac workflow produces a notarized artifact without publishing a release", () => {
+test("manual Mac workflow produces a notarized artifact without publishing a release unless publish_release is set on a tag", () => {
   assert.match(workflow, /workflow_dispatch:/);
+  assert.match(workflow, /publish_release:/);
   assert.match(
     workflow,
-    /GITHUB_EVENT_NAME.*push.*GITHUB_REF_TYPE.*tag/,
-    "manual dispatches must remain non-publishing even when a tag ref is selected"
+    /PUBLISH_RELEASE.*==.*"true"/,
+    "manual dispatches must remain non-publishing unless publish_release=true"
+  );
+  assert.match(
+    workflow,
+    /GITHUB_REF_TYPE.*!=.*"tag"/,
+    "publish_release=true must reject non-tag refs"
   );
   assert.match(workflow, /PUBLISH="false"/);
   assert.match(workflow, /DMG="0"/);
@@ -27,7 +33,7 @@ test("manual Mac workflow produces a notarized artifact without publishing a rel
   assert.equal(
     publishGuards.length,
     2,
-    "both appcast generation and GitHub Release upload must remain tag-only"
+    "both appcast generation and GitHub Release upload must remain publish-gated"
   );
 });
 

@@ -1,87 +1,88 @@
-# GitHub Actions cost control
+# GitHub Actions cost control & Mac mini CI
 
-This repository is public. The workflow policy keeps one small PR smoke check on
-every pull request and moves expensive test matrices behind explicit labels,
-`main`/nightly runs, releases, or manual dispatch. Every gated workflow has a
-pass-through job so a skipped heavy job reports a successful workflow result
-instead of leaving a required check pending.
+All 16 workflows in `.github/workflows/` are **manual-only (`workflow_dispatch`)**.
+Zero GitHub Actions runs start automatically on pull requests, pushes, nightly
+schedules, or release tags. (`runtime-downloads.yml` keeps `workflow_call:` so
+`release-mac.yml` can package Windows/Linux runtimes when explicitly dispatched
+with `publish_release=true` on a `vX.Y.Z` tag.)
 
-## What the last 30 days showed
+This policy is enforced by `test/ci-cost-gating.test.js`.
 
-The measurement window was 2026-11-27 through 2026-12-27. GitHub reported 6,266
-OpenAGI workflow runs:
+## 1. Run CI on your Mac mini (zero GitHub Actions usage)
 
-| Workflow | Runs | Main trigger | Change in this PR |
-| --- | ---: | --- | --- |
-| G2 experience | 1,138 | pull request | Four-shard Node matrix is off PRs; it runs on `main`, nightly, or manual dispatch |
-| iOS mobile | 1,054 | pull request | Existing `run-ios-ci` opt-in remains; an explicit pass-through check was added |
-| Android mobile | 998 | pull request | Fixed the Android job condition so it actually honors `run-android-ci` |
-| Push relay | 701 | pull request | Remains a small path-scoped PR check |
-| Windows and Linux downloads | 682 | pull request | PR packaging now requires `run-runtime-ci` |
-| Mac tests | 572 | pull request | Mac and onboarding jobs now require `run-mac-ci`; nightly and manual runs remain |
-| Open Computer Use compatibility | 326 | pull request | PR job now requires `run-ocu-ci` |
+Use [`scripts/mac-mini-ci.sh`](../../scripts/mac-mini-ci.sh) locally or over SSH:
 
-Across all workflows, 5,707 runs were pull-request events, 429 were pushes, and
-130 were manual dispatches. The workflow-run API does not expose billable
-minutes for this account with the current token: the timing endpoint returns
-zero billable milliseconds, so the counts above are the reproducible baseline;
-they are not presented as invoice minutes. The representative job sample found
-the iOS job averaging about 59 minutes, Android about 11 minutes, and the Mac
-fleet job about 3.6 minutes per completed sample, which is why those jobs are
-the first candidates for gating.
+```bash
+# Quick policy + syntax smoke check locally
+./scripts/mac-mini-ci.sh --suite smoke
 
-## Billing interpretation
+# Run Mac Fleet tests or full Mac suite locally
+./scripts/mac-mini-ci.sh --suite mac-fleet
+./scripts/mac-mini-ci.sh --suite mac
 
-The owner-provided December 1–31 screenshot shows $1,876.62 gross usage and an
-account-wide included-usage/credits modal with $1,921.35 total credits:
-$1,909.22 is “Free usage, 100% off” and $12.00 is included compute, fully used.
-Those figures reconcile to $1,921.22, a $0.13 display-rounding or other-credit
-difference. Free usage is therefore about 99.37% of the displayed credits and
-the included compute is about 0.62%; the gross line should not be read as a
-$1,876.62 cash charge without the final invoice. GitHub’s billing endpoint was
-not readable with the current token because it requires the `user` scope, so the
-screenshot is the available billing evidence and an owner billing export is
-needed for final invoice attribution.
+# Run remotely on your Mac mini over SSH
+./scripts/mac-mini-ci.sh --ssh spencer@mac-mini.local --repo ~/Dev/openAGI --ref main --suite all
+```
 
-The private repositories with Actions runs in the same 30-day window were:
+Available suites: `smoke`, `node`, `relay`, `g2`, `kit`, `mac`, `mac-fleet`, `mac-build`, `ios-unit`, `all`.
 
-| Repository | Workflow runs |
-| --- | ---: |
-| `Spshulem/AI-SEO` | 69 |
-| `Spshulem/strictly` | 54 |
-| `Spshulem/TitansRTS` | 15 |
-| `Spshulem/sales-agent` | 9 |
-| `Spshulem/titan-defense` | 8 |
-| `Spshulem/strictly-regent` | 3 |
-| `Spshulem/openagi-model` | 2 |
+## 2. Optional: register your Mac mini as a self-hosted GitHub Actions runner
 
-These 160 runs identify the repositories that can consume included private
-repository allowance. The available API token cannot expose their billable
-minute breakdown, so the exact share of the $12 cannot be assigned from this
-checkout alone.
+All 5 macOS/iOS workflows (`mac-tests.yml`, `release-mac.yml`, `mobile-ios.yml`,
+`ios-store-archive.yml`, `ios-store-screenshots.yml`) expose an opt-in
+`use_self_hosted` boolean input targeting labels `["self-hosted", "macOS", "openagi-mac-mini"]`.
 
-## Mac mini recommendation
+Run [`scripts/setup-mac-mini-runner.sh`](../../scripts/setup-mac-mini-runner.sh)
+**directly on your Mac mini** (recommended under a dedicated non-admin macOS
+account with no personal iCloud/SSH/signing credentials):
 
-The repository is public and GitHub currently reports zero registered
-self-hosted runners for it. Paseo reports one online host named `macbook`, but
-that is a Paseo host registration, not a GitHub Actions runner, and no Mac mini
-capacity or runner service is discoverable from the connected control plane.
-No runner was registered or granted access.
+```bash
+./scripts/setup-mac-mini-runner.sh --repo Spshulem/openAGI --name openagi-mac-mini
+```
 
-If Spencer approves using minis, register a dedicated runner group after
-confirming the machines and capacity. Use ephemeral runners or a clean VM/clone
-per job, a dedicated non-admin macOS account, no personal iCloud/Apple signing
-credentials, and a repository-scoped registration token with the minimum
-Actions permissions. Keep the label private, for example
-`openagi-macos-ci`, and change only trusted triggers (`main`, nightly, release,
-and manually dispatched runs) to `runs-on: [self-hosted, macos, openagi-macos-ci]`.
-Do not run fork pull-request code on a mini: public-repository fork code is
-untrusted and could read the runner filesystem or network. PRs should remain on
-hosted runners or use the small smoke check until an isolated, ephemeral mini
-pool is approved.
+Because every workflow on this public repository is `workflow_dispatch`-only,
+untrusted fork PR code never runs on the Mac mini.
 
-Branch protection is currently absent (`main` is not protected). After this PR,
-the owner should require `PR smoke` and the relevant pass-through workflow
-checks if branch protection is enabled. Do not require the opt-in heavy job
-names, because skipped jobs are intentional until a label or trusted trigger
-requests them.
+## 3. Manual GitHub Actions dispatches
+
+Only dispatch GitHub workflows when you explicitly want hosted (or self-hosted
+Mac mini) runs:
+
+```bash
+# Lightweight smoke check on GitHub
+gh workflow run pr-smoke.yml -R Spshulem/openAGI --ref main
+
+# Mac tests (hosted macos-26 vs Mac mini)
+gh workflow run mac-tests.yml -R Spshulem/openAGI --ref main
+gh workflow run mac-tests.yml -R Spshulem/openAGI --ref main -f use_self_hosted=true
+
+# Release Mac + G2 + Windows/Linux runtimes for a tag (replace vX.Y.Z)
+gh workflow run release-mac.yml -R Spshulem/openAGI --ref vX.Y.Z -f publish_release=true
+gh workflow run release-mac.yml -R Spshulem/openAGI --ref vX.Y.Z -f publish_release=true -f use_self_hosted=true
+
+# Multi-arch Docker release image for a tag
+gh workflow run docker.yml -R Spshulem/openAGI --ref vX.Y.Z
+
+# iOS App Store / TestFlight unsigned archive (+ Android release artifacts)
+gh workflow run ios-store-archive.yml -R Spshulem/openAGI --ref main
+gh workflow run ios-store-archive.yml -R Spshulem/openAGI --ref main -f use_self_hosted=true
+
+# Windows native build / signing
+gh workflow run windows-native.yml -R Spshulem/openAGI --ref vX.Y.Z -f publish=true
+```
+
+## Historical baseline (2026-11-27 to 2026-12-27)
+
+Before switching to manual-only workflows, OpenAGI generated 6,266 workflow runs
+in 30 days (5,707 PR events, 429 pushes, 130 manual dispatches), including:
+
+- `G2 experience`: 1,138 runs
+- `iOS mobile`: 1,054 runs (~59 min avg when active)
+- `Android mobile`: 998 runs (~11 min avg)
+- `Push relay`: 701 runs
+- `Windows and Linux downloads`: 682 runs
+- `Mac tests`: 572 runs (~3.6 min avg)
+- `Open Computer Use compatibility`: 326 runs
+
+With all 16 workflows set to `workflow_dispatch`, routine PRs, pushes, nightly
+crons, and tags consume **0** GitHub Actions minutes until explicitly invoked.

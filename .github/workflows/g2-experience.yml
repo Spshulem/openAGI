@@ -1,21 +1,11 @@
 name: G2 experience
 
 on:
-  pull_request:
-    types: [opened, synchronize, reopened, ready_for_review]
-    paths:
-      - 'integration-clients/even-g2-overlay/**'
-      - 'src/integrations/g2-*'
-      - '.github/workflows/g2-experience.yml'
-  push:
-    branches: [main]
-  schedule:
-    - cron: '17 4 * * *'
   workflow_dispatch:
 
 concurrency:
-  group: g2-experience-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || github.run_id }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  group: g2-experience-${{ github.run_id }}
+  cancel-in-progress: false
 
 permissions:
   contents: read
@@ -50,7 +40,6 @@ jobs:
           fi
 
   node-tests:
-    if: github.event_name != 'pull_request'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     strategy:
@@ -68,7 +57,7 @@ jobs:
 
   g2-overlay:
     needs: changes
-    if: github.event_name != 'pull_request' && needs.changes.outputs.g2 == 'true'
+    if: needs.changes.outputs.g2 == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:

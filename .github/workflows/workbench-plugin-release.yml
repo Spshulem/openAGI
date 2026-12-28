@@ -1,20 +1,11 @@
 name: Workbench Plugin Release
 
 on:
-  push:
-    branches: [main]
-    paths:
-      - "workbench-plugin/**"
-      - ".github/workflows/workbench-plugin-release.yml"
-  pull_request:
-    paths:
-      - "workbench-plugin/**"
-      - ".github/workflows/workbench-plugin-release.yml"
   workflow_dispatch:
 
 concurrency:
-  group: workbench-plugin-release-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || github.run_id }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  group: workbench-plugin-release-${{ github.run_id }}
+  cancel-in-progress: false
 
 permissions:
   contents: write
@@ -66,7 +57,7 @@ jobs:
           npm run check
 
       - name: Extract release notes
-        if: github.event_name != 'pull_request' && steps.plan.outputs.exists == 'false'
+        if: steps.plan.outputs.exists == 'false'
         env:
           NOTES: ${{ steps.plan.outputs.notes }}
           VERSION: ${{ steps.plan.outputs.version }}
@@ -88,7 +79,7 @@ jobs:
           cat "$out"
 
       - name: Publish GitHub release for Workbench
-        if: github.event_name != 'pull_request' && steps.plan.outputs.exists == 'false'
+        if: steps.plan.outputs.exists == 'false'
         env:
           ID: ${{ steps.plan.outputs.id }}
           VERSION: ${{ steps.plan.outputs.version }}
