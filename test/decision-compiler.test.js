@@ -1263,3 +1263,117 @@ test("validateAutoHandleSafety inspects question.originalMessage and compiled.bl
   assert.equal(resBlocker.safe, false);
   assert.equal(resBlocker.redLineCode, "ADMIN_MERGE");
 });
+
+test("Calibration regression (fq_e3fe2dd0fa164bdf): non-PR card with published Tailscale media, 1 stale unpublished path, and >5 standingRules passes Critic", async () => {
+  const compiledAds = {
+    version: 3,
+    questionId: "fq_e3fe2dd0fa164bdf",
+    status: "ready",
+    verdict: "needs_owner",
+    project: "Paid Ads",
+    subchannel: null,
+    title: "Approve Product Theory creative variants for launch",
+    situation: "Produced 3 images, 3 videos, and 1 interactive HTML preview for the Product Theory campaign.",
+    blocker: "Waiting for owner creative pick before launching ad campaign.",
+    ask: "Which Product Theory creative direction should we advance?",
+    goal: "Launch high-CTR Product Theory ad variants.",
+    pr: null,
+    options: [
+      {
+        id: "opt_1",
+        value: "Launch Variant A",
+        label: "Launch Variant A",
+        summary: "Advances Variant A video and HTML landing preview.",
+        tradeoffs: "Focuses initial spend on Variant A hook.",
+        consequence: "Prepares Variant A for launch approval.",
+        after: "Variant A is queued as primary creative.",
+        adminBypass: false,
+        recommended: true,
+        requiresInput: false
+      },
+      {
+        id: "opt_2",
+        value: "Iterate hooks",
+        label: "Iterate opening hooks",
+        summary: "Regenerates 3-second opening cuts.",
+        tradeoffs: "Delays launch by one creative cycle.",
+        consequence: "Agent generates revised videos.",
+        after: "New previews posted for review.",
+        adminBypass: false,
+        recommended: false,
+        requiresInput: false
+      }
+    ],
+    recommendation: { optionValue: "Launch Variant A", label: "Launch Variant A", rationale: "Strongest hook clarity.", confidence: "high" },
+    media: [
+      {
+        id: "med_1111222233334444",
+        mediaId: "med_1111222233334444",
+        kind: "html",
+        mediaType: "html",
+        mimeType: "text/html; charset=utf-8",
+        label: "Product Theory Landing Preview",
+        url: "/api/media/med_1111222233334444",
+        tailscaleUrl: "http://buildbot3.tailfc2f1c.ts.net:43210/api/media/med_1111222233334444",
+        previewUrl: "http://buildbot3.tailfc2f1c.ts.net:43210/api/media/med_1111222233334444?mt=9999999999999.sig1"
+      }
+    ],
+    links: []
+  };
+
+  const manyStandingRules = [
+    { project: "OtherRepo", ownerRule: "Unrelated rule 1" },
+    { project: "OtherRepo", ownerRule: "Unrelated rule 2" },
+    { project: "Paid Ads", ownerRule: "Always attach Tailscale visual previews for creative approvals." },
+    { project: "Paid Ads", ownerRule: "Keep budget flat until owner signs off." },
+    { project: "*", ownerRule: "Never publish externally without explicit approval." },
+    { project: "*", ownerRule: "Prefer concise plain-English comparisons." },
+    { project: "*", ownerRule: "Flag irreversible actions clearly." },
+    { project: "*", ownerRule: "Extra rule 6 that should be capped." },
+    { project: "*", ownerRule: "Extra rule 7 that should be capped." }
+  ];
+
+  let seenSystem = "";
+  let seenCriticPayload = null;
+  const criticRes = await critiqueCompiledDecision(compiledAds, {
+    ownerGoal: compiledAds.goal,
+    projectCharter: null,
+    standingRules: manyStandingRules,
+    brokenLinksFoundInStage1: [],
+    unresolvedLocalPathsCount: 1,
+    unpublishedLocalMedia: ["/home/dev/tmp/stale-unused-draft.png"]
+  }, {
+    criticModel: async ({ system, criticPayload }) => {
+      seenSystem = system;
+      seenCriticPayload = criticPayload;
+      // Simulate an LLM Critic that mistakenly gave prContext: 2 due to pr === null
+      return {
+        passed: false,
+        scores: { selfContained: 5, prContext: 2, mediaAccessible: 5, optionsClear: 5, noNoise: 5 },
+        failedGates: ["prContext"],
+        issues: ["PR is null and projectCharter is null."]
+      };
+    }
+  });
+
+  assert.match(seenSystem, /prContext.*MUST score `prContext: 5`/i);
+  assert.match(seenSystem, /\/api\/media\/med_\*.*Tailscale/i);
+  assert.match(seenSystem, /NEVER penalize `standingRules` or `projectCharter`/i);
+  assert.ok(seenCriticPayload.standingRules.length <= 5, "standingRules capped to <= 5");
+  assert.ok(!seenCriticPayload.standingRules.some((r) => r.includes("Unrelated rule")), "filters to project/global rules");
+  assert.equal(criticRes.passed, true, "non-PR card with published Tailscale media & 1 stale unpublished path must pass");
+  assert.equal(criticRes.scores.prContext, 5);
+  assert.equal(criticRes.scores.mediaAccessible, 5);
+  assert.deepEqual(criticRes.failedGates, []);
+
+  // Must STILL fail mediaAccessible if compiled.media is empty and unpublishedLocalMedia > 0
+  const noMediaRes = await critiqueCompiledDecision({ ...compiledAds, media: [] }, {
+    ownerGoal: compiledAds.goal,
+    brokenLinksFoundInStage1: [],
+    unpublishedLocalMedia: ["/home/dev/tmp/missing.png"]
+  }, {
+    criticModel: async () => makePassingCriticResponse()
+  });
+  assert.equal(noMediaRes.passed, false);
+  assert.ok(noMediaRes.failedGates.includes("mediaAccessible"));
+});

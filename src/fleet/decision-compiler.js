@@ -1566,8 +1566,15 @@ const CRITIC_SYSTEM_PROMPT = [
   "You are an independent Zero-Context Critic grading a compiled owner decision card.",
   "You have NEVER seen the agent's transcript. Grade strictly from the supplied `compiledDecision` JSON + `{ ownerGoal, projectCharter, standingRules, brokenLinksFoundInStage1 }`.",
   "Score each of the 5 gates from 1 (broken) to 5 (exec-ready): `selfContained`, `prContext`, `mediaAccessible`, `optionsClear`, `noNoise`.",
-  "A gate FAILS if its score is < 4. Return `passed: true` ONLY if all 5 gates score >= 4."
+  "A gate FAILS if its score is < 4. Return `passed: true` ONLY if all 5 gates score >= 4.",
+  "",
+  "Calibration rules:",
+  "- `prContext`: Whenever `compiledDecision.pr` is `null` (and no `#12345` PR ref or GitHub PR URL is mentioned in prose), this is a non-PR creative/ops task and you MUST score `prContext: 5`. Never penalize a non-PR task for `pr === null` or `projectCharter === null`.",
+  "- `mediaAccessible`: OpenAGI `/api/media/med_*` and Tailscale `http(s)://*.ts.net.../api/media/med_*?mt=...` URLs in `compiledDecision.media[]` (`url`, `tailscaleUrl`, `previewUrl`) ARE OpenAGI's authenticated, owner-accessible preview links across Mac, iOS, and Web. NEVER penalize them as internal or inaccessible.",
+  "- `noNoise`: Grade ONLY whether `compiledDecision` itself requires an owner decision and is free of internal IDs (`fq_*`, `srv_*`), raw markdown pipes, or contradictory fields (vs already resolved/duplicate/`auto_handle`). NEVER penalize `standingRules` or `projectCharter` metadata fields as noise."
 ].join("\n");
+
+const MAX_CRITIC_STANDING_RULES = 5;
 
 function getCriticRunner(deps, timeoutMs) {
   if (typeof deps.criticModel === "function") return deps.criticModel;
@@ -1580,6 +1587,38 @@ function getCriticRunner(deps, timeoutMs) {
     codexTimeoutMs: timeoutMs,
     codexSchema: COMPILED_DECISION_CRITIC_STRICT_SCHEMA
   });
+}
+
+function formatCriticStandingRules(rawRules, project, prRepo) {
+  if (!Array.isArray(rawRules) || rawRules.length === 0) return [];
+  const projLower = String(project ?? "").trim().toLowerCase();
+  const repoLower = String(prRepo ?? "").trim().toLowerCase();
+
+  const matchesScope = (r) => {
+    if (!r || typeof r !== "object") return true;
+    const rProj = String(r.project ?? "*").trim().toLowerCase();
+    const rRepo = String(r.repo ?? "*").trim().toLowerCase();
+    if (rProj === "*" && rRepo === "*") return true;
+    if (projLower && rProj === projLower) return true;
+    if (repoLower && rRepo === repoLower) return true;
+    return false;
+  };
+
+  const scoped = rawRules.filter(matchesScope);
+  const pool = scoped.length > 0 ? scoped : rawRules;
+  const out = [];
+  const seen = new Set();
+  for (const r of pool) {
+    const rawText = typeof r === "string" ? r : (r?.ownerRule ?? r?.patternSummary ?? "");
+    const text = String(rawText ?? "").replace(/\s+/g, " ").trim().slice(0, 180);
+    if (!text) continue;
+    const key = text.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(text);
+    if (out.length >= MAX_CRITIC_STANDING_RULES) break;
+  }
+  return out;
 }
 
 function buildStrictZeroContextCriticPayload(compiled, criticInput = {}) {
@@ -1596,9 +1635,7 @@ function buildStrictZeroContextCriticPayload(compiled, criticInput = {}) {
     : (typeof criticInput.projectCharter === "string" ? criticInput.projectCharter : null);
 
   const rawRules = criticInput.standingRules ?? criticInput.precedents ?? [];
-  const standingRules = Array.isArray(rawRules)
-    ? rawRules.map((r) => (typeof r === "string" ? r : (r?.ownerRule ?? r?.patternSummary ?? ""))).filter(Boolean)
-    : [];
+  const standingRules = formatCriticStandingRules(rawRules, compiled?.project, compiled?.pr?.repo);
 
   const brokenLinksFoundInStage1 = Array.isArray(criticInput.brokenLinksFoundInStage1)
     ? criticInput.brokenLinksFoundInStage1.map((b) => ({ label: b.label ?? "", raw: b.raw ?? "" }))
@@ -1638,6 +1675,8 @@ function buildStrictZeroContextCriticPayload(compiled, criticInput = {}) {
   };
 }
 
+const PR_MENTION_IN_PROSE_RE = /(?:#\d{3,6}\b|github\.com\/[^/]+\/[^/]+\/pull\/\d+)/;
+
 function runDeterministicCriticChecks(compiled, payload, criticInput = {}) {
   const forcedFailures = new Map();
   const addFailure = (gate, issue) => {
@@ -1669,7 +1708,7 @@ function runDeterministicCriticChecks(compiled, payload, criticInput = {}) {
   }
 
   // 2. prContext checks
-  const mentionsPrInText = /(?:#\d{3,6}|github\.com\/[^/]+\/[^/]+\/pull\/\d+)/.test(`${compiled.title ?? ""} ${compiled.situation ?? ""} ${compiled.ask ?? ""}`);
+  const mentionsPrInText = PR_MENTION_IN_PROSE_RE.test(`${compiled.title ?? ""} ${compiled.situation ?? ""} ${compiled.ask ?? ""}`);
   if (compiled.pr?.ref) {
     if (!compiled.pr.title) addFailure("prContext", `PR ${compiled.pr.ref} is missing its title.`);
     if (!compiled.pr.ciState) addFailure("prContext", `PR ${compiled.pr.ref} is missing CI status.`);
@@ -1685,10 +1724,15 @@ function runDeterministicCriticChecks(compiled, payload, criticInput = {}) {
   if (extractBrokenMarkdownLinks(allNarrative).length > 0) {
     addFailure("mediaAccessible", "Compiled narrative contains a broken markdown link with an empty URL.");
   }
-  if (RAW_LOCAL_PATH_RE.test(allNarrative)) {
+  const hasRawLocalPathInProse = RAW_LOCAL_PATH_RE.test(allNarrative);
+  if (hasRawLocalPathInProse) {
     addFailure("mediaAccessible", "Unlinked raw local filesystem path (/home/... or file://...) found in narrative text.");
   }
-  if (Number(criticInput.unresolvedLocalPathsCount ?? 0) > 0) {
+  const unpublishedCount = Number(
+    criticInput.unresolvedLocalPathsCount
+    ?? (Array.isArray(criticInput.unpublishedLocalMedia) ? criticInput.unpublishedLocalMedia.length : 0)
+  );
+  if (unpublishedCount > 0 && ((compiled.media?.length ?? 0) === 0 || hasRawLocalPathInProse)) {
     addFailure("mediaAccessible", "Referenced local media file(s) could not be published over Hub/Tailscale media.");
   }
   for (const m of compiled.media ?? []) {
@@ -1734,6 +1778,8 @@ function runDeterministicCriticChecks(compiled, payload, criticInput = {}) {
   return forcedFailures;
 }
 
+const FALSE_PR_NULL_ISSUE_RE = /\b(?:pr\s+(?:is\s+null|missing|not\s+provided|unavailable)|no\s+pr\b|lacks?\s+(?:a\s+)?pr|charter\s+(?:is\s+null|missing)|no\s+project\s*charter)\b/i;
+
 export async function critiqueCompiledDecision(compiled, criticInput = {}, deps = {}) {
   if (!compiled || typeof compiled !== "object") {
     throw new TypeError("critiqueCompiledDecision requires compiled decision object");
@@ -1771,9 +1817,12 @@ export async function critiqueCompiledDecision(compiled, criticInput = {}, deps 
     return Math.max(1, Math.min(5, Math.round(n)));
   };
 
+  const nonPrTask = !compiled.pr?.ref
+    && !PR_MENTION_IN_PROSE_RE.test(`${compiled.title ?? ""} ${compiled.situation ?? ""} ${compiled.ask ?? ""}`);
+
   const scores = {};
   const failedGates = [];
-  const issues = Array.isArray(llmResult?.issues) ? [...llmResult.issues.map(String).filter(Boolean)] : [];
+  let issues = Array.isArray(llmResult?.issues) ? [...llmResult.issues.map(String).filter(Boolean)] : [];
 
   for (const gate of CRITIC_GATES) {
     let score = clampScore(rawScores[gate], 5);
@@ -1783,8 +1832,11 @@ export async function critiqueCompiledDecision(compiled, criticInput = {}, deps 
       for (const iss of detIssues) {
         if (!issues.includes(iss)) issues.push(iss);
       }
-    }
-    if (Array.isArray(llmResult?.failedGates) && llmResult.failedGates.includes(gate) && score >= 4) {
+    } else if (gate === "prContext" && nonPrTask && score < 4) {
+      // Non-PR creative/ops cards without any PR reference in prose must not fail prContext for pr === null
+      score = 5;
+      issues = issues.filter((iss) => !FALSE_PR_NULL_ISSUE_RE.test(iss));
+    } else if (Array.isArray(llmResult?.failedGates) && llmResult.failedGates.includes(gate) && score >= 4) {
       score = 3;
     }
     scores[gate] = score;
