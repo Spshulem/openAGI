@@ -424,8 +424,7 @@ async function fetchJsonSafe(fetchImpl, url, options, explicitSecrets) {
 
 function sleep(ms) {
   return new Promise((resolve) => {
-    const timer = setTimeout(resolve, ms);
-    timer.unref?.();
+    setTimeout(resolve, ms);
   });
 }
 
