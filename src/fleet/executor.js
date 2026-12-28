@@ -8,6 +8,7 @@ import { deliverPaseo, paseoImagesHash } from "./paseo-delivery.js";
 import { deliverWorkbench } from "./sources/workbench.js";
 import { spawn } from "node:child_process";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { ensureDir } from "../file-utils.js";
 import { isSelfThread, isWatchOnlyThread, CONDUCTOR_CODEX_ORIGINATOR, DEFAULTS, DEFAULT_RELAY_MODEL, ROUTES, SUPERVISOR_PREFIX, clampText, codexAppOwned, codexExecBarred, isPidAlive, parseEnvText, redactSecrets, runCommand, shortHash, uiTargetFor } from "./contracts.js";
@@ -65,7 +66,7 @@ const DETAIL_MAX = 200;
 const CHILD_ENV_KEYS = ["HOME", "USER", "LOGNAME", "PATH", "SHELL", "LANG", "TMPDIR", "TERM", "CODEX_HOME", "CCODEX_HOME", "CLAUDE_CONFIG_DIR"];
 const SECRET_ENV_NAME = /^(?:ANTHROPIC|OPENAI|OPENAGI|TELEGRAM|TWILIO|BUILDBETTER)_|_(?:TOKEN|SECRET|KEY)$/i;
 // A launchd daemon's PATH can be bare; the ccodex shim and hooks need node.
-const BASE_PATH_DIRS = ["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin", "/usr/sbin", "/sbin"];
+const BASE_PATH_DIRS = [path.join(os.homedir(), ".local", "bin"), "/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin", "/usr/sbin", "/sbin"];
 
 function childPath(envPath, bins) {
   const binDirs = Object.values(bins ?? {})
@@ -153,9 +154,9 @@ function isDirectory(dir) {
   }
 }
 
-function withPrefix(message) {
+export function withPrefix(message) {
   const text = String(message ?? "").trim();
-  return text.startsWith(MESSAGE_PREFIX.trim()) ? text : `${MESSAGE_PREFIX}${text}`;
+  return /^\[OpenAGI\s+supervisor\]/i.test(text) ? text : `${MESSAGE_PREFIX}${text}`;
 }
 
 // Spawns a long-running child without holding its whole output. Never throws.
@@ -759,7 +760,7 @@ export function createExecutor({ config, run, paseoDelivery = deliverPaseo, work
 
   // typedOnly: a risky ask's owner answer, which only ever goes typed into
   // the app; a block there returns as is, never by a background route.
-  async function deliver({ thread, message, route, dryRun = false, actionId = null, playbook = null, spentMs = 0, deadlineAt = null, fallbackFrom = null, queue = false, typedOnly = false, ownerChoice = null, expectedPermissionId = null, images = null, recoverDisconnected = true, holdOnPermission = false, noPermissionReply = false, files = null, originThreadKey = null, prRef = null, actor = null } = {}) {
+  async function deliver({ thread, message, route, dryRun = false, actionId = null, playbook = null, spentMs = 0, deadlineAt = null, fallbackFrom = null, queue = false, typedOnly = false, ownerChoice = null, expectedPermissionId = null, images = null, recoverDisconnected = true, holdOnPermission = false, noPermissionReply = false, files = null, originThreadKey = null, prRef = null, actor = null, fastAck = false } = {}) {
     const blocked = (detail) => {
       if (actionId) journal(actionId, { status: "blocked", detail });
       return { status: "blocked", route: ROUTES.includes(route) ? route : null, detail, actionId };
@@ -799,7 +800,7 @@ export function createExecutor({ config, run, paseoDelivery = deliverPaseo, work
       if (Number.isFinite(deadlineAt) && deadlineAt - Date.now() < 25000) return blocked("Not enough time to confirm Paseo delivery");
       active.add(thread.key);
       try {
-        const result = await paseoDelivery({ config, thread, text, store, actionId, base, ownerChoice, expectedPermissionId, images, recoverDisconnected, queue, holdOnPermission, ...(noPermissionReply ? { noPermissionReply: true } : {}), ...(isSupervisorOwnAnswer(actor) ? { supervisorOwnAnswer: true } : {}), ...(handoffFiles ? { files: handoffFiles, blobs: handoffBlobs } : {}) });
+        const result = await paseoDelivery({ config, thread, text, store, actionId, base, ownerChoice, expectedPermissionId, images, recoverDisconnected, queue, holdOnPermission, ...(noPermissionReply ? { noPermissionReply: true } : {}), ...(isSupervisorOwnAnswer(actor) ? { supervisorOwnAnswer: true } : {}), ...(fastAck === true ? { fastAck: true } : {}), ...(handoffFiles ? { files: handoffFiles, blobs: handoffBlobs } : {}) });
         const id = journal(actionId, { ...base, status: result.status, detail: result.detail, finishedAt: new Date().toISOString() });
         return { ...result, actionId: id };
       }

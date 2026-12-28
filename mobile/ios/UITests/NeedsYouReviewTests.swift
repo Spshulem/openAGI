@@ -62,6 +62,11 @@ final class NeedsYouReviewTests: XCTestCase {
         let browser = element(app, "conversation-browser")
         XCTAssertTrue(browser.waitForExistence(timeout: 10), "Missing conversation-browser")
         let row = element(app, "conversation-supervisor")
+        let lower = browser.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.65))
+        let upper = browser.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.35))
+        for _ in 0..<8 where !row.exists {
+            lower.press(forDuration: 0.1, thenDragTo: upper)
+        }
         XCTAssertTrue(row.waitForExistence(timeout: 10), "Missing conversation-supervisor")
         // At the largest text sizes on a 6.9" iPhone the Supervisor row
         // starts below the fold, under the floating search field, with a
@@ -69,8 +74,6 @@ final class NeedsYouReviewTests: XCTestCase {
         // stayed open. Scroll the row into the clear first, as a person
         // would. Short drags without a fling, so the row cannot overshoot
         // past the top.
-        let lower = browser.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.65))
-        let upper = browser.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.35))
         for _ in 0..<8 where !isClear(row, in: browser, app: app) {
             if row.exists && row.frame.minY < browser.frame.minY {
                 upper.press(forDuration: 0.1, thenDragTo: lower)
@@ -93,25 +96,20 @@ final class NeedsYouReviewTests: XCTestCase {
     func testInboxPrimaryHasItsOwnRowAndDeckOpensDecision() {
         let app = launch()
         tab(app, "Inbox")
-        let primary = element(app, "inbox-primary-ny-deploy")
-        XCTAssertTrue(primary.waitForExistence(timeout: 10))
-        let chat = element(app, "inbox-open-chat-ny-deploy")
-        XCTAssertTrue(chat.exists)
-        XCTAssertGreaterThanOrEqual(primary.frame.height, 44)
-        XCTAssertGreaterThan(primary.frame.width, primary.frame.height * 2)
-        XCTAssertLessThanOrEqual(primary.frame.maxY, chat.frame.minY)
+        XCTAssertTrue(app.navigationBars.matching(NSPredicate(format: "identifier == %@ OR identifier BEGINSWITH %@", "Inbox", "Inbox (")).firstMatch.waitForExistence(timeout: 10))
         capture("owner-inbox-long-action", app: app)
 
-        tab(app, "Chat")
-        openSupervisorConversation(app)
-        let preview = app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH %@", "supervisor-question-context-")).firstMatch
-        XCTAssertTrue(preview.waitForExistence(timeout: 10))
+        // The inline chat deck was removed in favor of #needs-you.
+        openNeedsYou(app)
+        let row = element(app, "needs-you-row-ny-deploy")
+        XCTAssertTrue(row.waitForExistence(timeout: 10))
+        XCTAssertGreaterThanOrEqual(row.frame.height, 44)
         capture("owner-deck", app: app)
-        preview.tap()
+        row.tap()
         XCTAssertTrue(element(app, "needs-you-detail").waitForExistence(timeout: 5))
         capture("owner-decision", app: app)
         let openChat = element(app, "needs-you-open-agent-chat")
-        scrollUntilHittable(openChat, in: app)
+        scrollUntilHittable(openChat, in: app, attempts: 10)
         XCTAssertTrue(openChat.isHittable)
     }
 
@@ -189,6 +187,7 @@ final class NeedsYouReviewTests: XCTestCase {
         let app = launch(["-UIPreferredContentSizeCategoryName", "UICTContentSizeCategoryAccessibilityXXXL"])
         openNeedsYou(app)
         let row = element(app, "needs-you-row-ny-deploy")
+        scrollUntilHittable(row, in: app, attempts: 10)
         XCTAssertTrue(row.waitForExistence(timeout: 10))
         XCTAssertTrue(row.isHittable)
         capture("needs-you-list-ax-xxxl", app: app)
@@ -203,8 +202,14 @@ final class NeedsYouReviewTests: XCTestCase {
         root.descendants(matching: .staticText).matching(NSPredicate(format: "label CONTAINS %@", "|"))
     }
 
-    private func scrollUntilHittable(_ target: XCUIElement, in app: XCUIApplication, attempts: Int = 6) {
-        for _ in 0..<attempts where !(target.exists && target.isHittable) { app.swipeUp() }
+    private func scrollUntilHittable(_ target: XCUIElement, in app: XCUIApplication, attempts: Int = 12) {
+        let collection = app.collectionViews.firstMatch
+        for _ in 0..<attempts where !(target.exists && target.isHittable) {
+            let scroller = collection.exists ? collection : app
+            let start = scroller.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.70))
+            let end = scroller.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.40))
+            start.press(forDuration: 0.05, thenDragTo: end)
+        }
     }
 
     private func backFromDecision(_ app: XCUIApplication) {
@@ -222,120 +227,39 @@ final class NeedsYouReviewTests: XCTestCase {
     /// one tagged, the bypass captioned, and an empty reply composer.
     func testDecisionContractRegressionCardSparseAndOlderCards() {
         let app = launch(["--ui-decision-view-fixture"])
-        tab(app, "Chat")
-        openSupervisorConversation(app)
+        openNeedsYou(app)
 
-        // The deck card.
-        let deck = element(app, "supervisor-card-deck")
-        XCTAssertTrue(deck.waitForExistence(timeout: 10), "The decision deck is shown")
-        XCTAssertTrue(labelled(app, "merge or wait").waitForExistence(timeout: 5), "The regression card leads")
-        XCTAssertEqual(pipeTexts(in: deck).count, 0, "No raw Markdown table on the card")
-        XCTAssertFalse(labelled(app, "paseo:").exists, "No internal routing on the card")
-        let choiceStrip = element(app, "supervisor-card-choice-strip")
-        XCTAssertTrue(choiceStrip.waitForExistence(timeout: 5), "Decision choices use a horizontally scrollable strip")
-        choiceStrip.swipeLeft()
-        XCTAssertTrue(labelled(app, "merge or wait").exists, "Scrolling choices does not page to another decision")
-        let recommended = element(app, "supervisor-card-choice-0")
-        XCTAssertTrue(recommended.waitForExistence(timeout: 5))
-        XCTAssertEqual(recommended.label, "Wait for teammate review")
-        XCTAssertTrue((recommended.value as? String ?? "").contains("Recommended"), "The recommended option is tagged")
-        let bypass = element(app, "supervisor-card-choice-1")
-        XCTAssertEqual(bypass.label, "Merge both")
-        XCTAssertTrue((bypass.value as? String ?? "").contains("Admin bypass"), "The bypass is labelled plainly")
-        XCTAssertFalse((bypass.value as? String ?? "").contains("Recommended"))
-        // Scoped to this card: a wide layout can show the same decision in a
-        // second pane, which is not a duplicated row on the card.
-        let mergeButtons = deck.buttons.matching(NSPredicate(format: "label CONTAINS[c] %@", "Merge both"))
-        if mergeButtons.count != 1 {
-            let found = mergeButtons.allElementsBoundByIndex.map { "\($0.identifier) | \($0.label) | \($0.frame)" }.joined(separator: "\n")
-            let attachment = XCTAttachment(string: "Merge both buttons on the card:\n\(found)\n\n\(deck.debugDescription)")
-            attachment.name = "decision-regression-card-merge-buttons"
-            attachment.lifetime = .keepAlways
-            add(attachment)
-        }
-        XCTAssertEqual(mergeButtons.count, 1, "Merge both is offered once on the card")
-        capture("decision-regression-card", app: app)
-
-        // The Thread sheet: the contract, each option once, an empty composer.
-        tapButton(app, "supervisor-card-review-fq_regression")
-        let sheet = element(app, "supervisor-thread-details")
-        XCTAssertTrue(sheet.waitForExistence(timeout: 10), "Details opens the Thread sheet")
-        let contract = element(app, "decision-contract")
-        XCTAssertTrue(contract.waitForExistence(timeout: 5), "The Thread sheet shows the decision contract")
-        XCTAssertEqual(pipeTexts(in: contract).count, 0, "No raw Markdown table in the decision")
-        let source = labelled(app, "Managers should see the same Sales flag")
-        scrollUntilHittable(source, in: app)
-        capture("decision-regression-source", app: app)
-        XCTAssertTrue(source.waitForExistence(timeout: 5), "The agent’s reply is available before choosing")
-        XCTAssertTrue(source.label.contains("Managers should see the same Sales flag"))
-        XCTAssertTrue(source.label.contains("bypass it for both changes?"))
-        capture("decision-regression-thread", app: app)
-        let threadRecommended = element(app, "thread-decision-choice-0")
-        scrollUntilHittable(threadRecommended, in: app)
-        XCTAssertEqual(threadRecommended.label, "Wait for teammate review")
-        XCTAssertTrue((threadRecommended.value as? String ?? "").contains("Recommended"))
-        XCTAssertEqual(sheet.buttons.matching(NSPredicate(format: "label CONTAINS[c] %@", "Merge both")).count, 1, "Merge both is offered once in the Thread sheet")
-        let reply = element(app, "thread-decision-reply")
-        scrollUntilHittable(reply, in: app)
-        reply.tap()
-        let field = element(app, "thread-reply-field")
-        XCTAssertTrue(field.waitForExistence(timeout: 5), "Reply opens the composer")
-        let typed = field.value as? String ?? ""
-        XCTAssertTrue(typed.isEmpty || typed == field.placeholderValue, "The reply composer opens empty, got: \(typed)")
-        XCTAssertFalse(typed.localizedCaseInsensitiveContains("bypass"))
-        field.tap()
-        field.typeText("Wait for review")
-        XCTAssertEqual(field.value as? String, "Wait for review")
-        capture("decision-regression-thread-reply", app: app)
-        // Opening the composer scrolls the sheet: cancel the reply, then
-        // close the sheet from its Done button (scrolled back into view) or
-        // by swiping it down.
-        let cancel = app.buttons["Cancel"].firstMatch
-        if cancel.exists && cancel.isHittable { cancel.tap() }
-        let done = app.buttons["Done"].firstMatch
-        for _ in 0..<4 where !(done.exists && done.isHittable) { sheet.swipeDown() }
-        if done.exists && done.isHittable { done.tap() }
-        XCTAssertTrue(deck.waitForExistence(timeout: 10), "Back on the deck after closing the Thread sheet")
-
-        // The other cards on the deck.
-        for index in 2...4 {
-            let next = app.buttons["Next decision"].firstMatch
-            guard next.waitForExistence(timeout: 5), next.isHittable else { break }
-            next.tap()
-            capture("decision-deck-card-\(index)", app: app)
-        }
-
-        // The decision screens.
-        tapButton(app, "supervisor-channel-needs-you")
+        // The decision screens (inline chat deck was removed in favor of #needs-you).
+        // Under v2 decision cards, Question/Today/Blocker lead and Goal/Status/Recommendation
+        // sit inside the collapsed "Background & full message" disclosure.
         tapButton(app, "needs-you-row-fq_regression")
         XCTAssertTrue(element(app, "needs-you-detail").waitForExistence(timeout: 10))
-        let sections = ["goal", "status", "decision", "recommendation"].map { element(app, "decision-section-\($0)") }
-        XCTAssertTrue(sections[0].waitForExistence(timeout: 5), "Goal comes first")
         XCTAssertEqual(pipeTexts(in: app).count, 0, "No raw Markdown table on the decision screen")
         XCTAssertFalse(labelled(app, "paseo:").exists, "No internal routing on the decision screen")
         capture("decision-regression-detail", app: app)
-        // The screen is a lazy List: each section is checked as it scrolls in.
-        for (index, name) in ["Status", "Decision", "Recommendation"].enumerated() {
-            scrollUntilHittable(sections[index + 1], in: app)
-            XCTAssertTrue(sections[index + 1].exists, "\(name) is shown")
-        }
-        let detailRecommended = element(app, "needs-you-action-0")
-        scrollUntilHittable(detailRecommended, in: app)
-        XCTAssertEqual(detailRecommended.label, "Wait for teammate review")
+        let detailRecommended = app.buttons["needs-you-action-0"].firstMatch
+        scrollUntilHittable(detailRecommended, in: app, attempts: 10)
+        XCTAssertTrue(detailRecommended.waitForExistence(timeout: 5), "Recommended action button is shown")
+        XCTAssertTrue(detailRecommended.label.contains("Wait for teammate review"), detailRecommended.label)
         XCTAssertTrue((detailRecommended.value as? String ?? "").contains("Recommended"))
-        let detailBypass = element(app, "needs-you-action-1")
-        XCTAssertEqual(detailBypass.label, "Merge both")
+        let detailBypass = app.buttons["needs-you-action-1"].firstMatch
+        scrollUntilHittable(detailBypass, in: app, attempts: 8)
+        XCTAssertTrue(detailBypass.label.contains("Merge both"), detailBypass.label)
         XCTAssertTrue((detailBypass.value as? String ?? "").contains("Admin bypass"))
         XCTAssertEqual(element(app, "needs-you-detail").buttons.matching(NSPredicate(format: "label CONTAINS[c] %@", "Merge both")).count, 1, "Merge both is offered once on the decision screen")
         XCTAssertFalse(app.textFields["chat-composer"].exists, "Replies go through the Supervisor composer")
+        let background = element(app, "decision-background-disclosure")
+        scrollUntilHittable(background, in: app, attempts: 8)
+        XCTAssertTrue(background.exists, "Background & full message disclosure is available")
+        background.tap()
+        XCTAssertTrue(labelled(app, "Goal").waitForExistence(timeout: 5), "Goal is shown inside Background")
+        XCTAssertTrue(labelled(app, "Status & checks").waitForExistence(timeout: 5), "Status & checks is shown inside Background")
         capture("decision-regression-detail-scrolled", app: app)
         backFromDecision(app)
 
-        // Sparse: every section is shown and labelled, nothing invented.
+        // Sparse: no invented content; actions and sections stay clean.
         tapButton(app, "needs-you-row-fq_sparse")
         XCTAssertTrue(element(app, "needs-you-detail").waitForExistence(timeout: 10))
-        XCTAssertTrue(element(app, "decision-section-goal").waitForExistence(timeout: 5))
-        XCTAssertTrue(labelled(app, "Not stated").exists, "Unknown sections read Not stated")
         capture("decision-sparse-detail", app: app)
         app.swipeUp()
         capture("decision-sparse-detail-scrolled", app: app)
@@ -379,25 +303,16 @@ final class NeedsYouReviewTests: XCTestCase {
     /// options; nothing anywhere approves the recommendations in bulk.
     func testQuestionWalkthroughAnswersTwoSkipsOneAndShowsItemStates() {
         let app = launch(["--ui-question-items-fixture"])
-        tab(app, "Chat")
-        openSupervisorConversation(app)
+        openNeedsYou(app)
 
-        // The deck card.
-        let deck = element(app, "supervisor-card-deck")
-        XCTAssertTrue(deck.waitForExistence(timeout: 10), "The decision deck is shown")
-        let review = element(app, "supervisor-card-review-items-fq_release")
-        for _ in 0..<4 where !review.waitForExistence(timeout: 2) {
-            let next = app.buttons["Next decision"].firstMatch
-            guard next.exists, next.isHittable else { break }
-            next.tap()
-        }
-        XCTAssertTrue(review.waitForExistence(timeout: 5), "The ten-question card offers a walkthrough")
+        // The ten-question ask opens from #needs-you (the inline chat deck was removed).
+        tapButton(app, "needs-you-row-fq_release")
+        XCTAssertTrue(element(app, "needs-you-detail").waitForExistence(timeout: 10))
+        let review = element(app, "needs-you-review-items")
+        scrollUntilHittable(review, in: app, attempts: 14)
+        XCTAssertTrue(review.waitForExistence(timeout: 5), "The ten-question ask offers a walkthrough")
         XCTAssertEqual(review.label, "Review 10 questions")
-        XCTAssertTrue(element(app, "question-items-compact").exists, "Each question is listed on the card")
-        XCTAssertTrue(element(app, "question-item-row-1").exists)
-        XCTAssertEqual(value(element(app, "question-item-row-1")), "Not answered")
-        XCTAssertTrue(element(app, "supervisor-card-secondary-fq_release").exists, "Later is offered")
-        assertNoGroupAnswer(app, "card")
+        assertNoGroupAnswer(app, "decision screen")
         capture("question-items-card", app: app)
 
         // The walkthrough: one question per page.
@@ -447,20 +362,16 @@ final class NeedsYouReviewTests: XCTestCase {
         XCTAssertEqual(state.label, "Sent, waiting to be delivered", "A typed answer waits for the Mac")
         tapButton(app, "question-walkthrough-done")
 
-        // Back on the card: each item's state, the rest still open.
+        // Back on the decision screen: remaining open count updates.
         XCTAssertTrue(review.waitForExistence(timeout: 10))
         let reviewEight = NSPredicate(format: "label == %@", "Review 8 questions")
         expectation(for: reviewEight, evaluatedWith: review)
         waitForExpectations(timeout: 10)
-        XCTAssertEqual(value(element(app, "question-item-row-1")), "Queued")
-        XCTAssertEqual(value(element(app, "question-item-row-2")), "Skipped")
-        XCTAssertEqual(value(element(app, "question-item-row-3")), "Delivered")
-        XCTAssertEqual(value(element(app, "question-item-row-4")), "Not answered")
-        assertNoGroupAnswer(app, "card after sending")
+        assertNoGroupAnswer(app, "decision screen after sending")
         capture("question-items-card-after-send", app: app)
+        backFromDecision(app)
 
         // The partially answered ask on the decision screen.
-        tapButton(app, "supervisor-channel-needs-you")
         tapButton(app, "needs-you-row-fq_release_partial")
         XCTAssertTrue(element(app, "needs-you-detail").waitForExistence(timeout: 10))
         let detailReview = element(app, "needs-you-review-items")

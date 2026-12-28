@@ -3755,12 +3755,14 @@ private struct BoardNeedsYouStage: View {
             return Array(raw.filter { !$0.adminBypass && !$0.action.destructive && !$0.action.needsCustomInput && !$0.label.isEmpty }.prefix(2))
         }()
         VStack(alignment: .leading, spacing: 6) {
-            Group {
-                if isWide {
-                    label.tag(card.id)
-                } else {
-                    NavigationLink(value: NeedsYouRoute(cardID: card.id)) { label }
-                }
+            if isWide {
+                label.tag(card.id)
+                    .accessibilityIdentifier("needs-you-row-\(card.id)")
+                    .accessibilityHint("Opens the decision")
+            } else {
+                NavigationLink(value: NeedsYouRoute(cardID: card.id)) { label }
+                    .accessibilityIdentifier("needs-you-row-\(card.id)")
+                    .accessibilityHint("Opens the decision")
             }
             if !quickChoices.isEmpty {
                 ScrollView(.horizontal, showsIndicators: false) {
@@ -3798,8 +3800,6 @@ private struct BoardNeedsYouStage: View {
                 .tint(.orange)
             }
         }
-        .accessibilityIdentifier("needs-you-row-\(card.id)")
-        .accessibilityHint("Opens the decision")
     }
 
     private func detail(for cardID: String?, showsTitle: Bool) -> some View {

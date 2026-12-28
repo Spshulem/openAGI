@@ -313,6 +313,9 @@ public enum MarkdownParser {
         var headingIndex = 0
         var quoteIndex = 0
         var codeIndex = 0
+        var tableIndex = 0
+        var imageIndex = 0
+        var breakIndex = 0
         for block in parse(text) {
             switch block {
             case let .paragraph(body):
@@ -377,8 +380,21 @@ public enum MarkdownParser {
                     out.append(MarkdownReplyBlock(blockPath: "code:\(codeIndex)", text: clean, block: block))
                     codeIndex += 1
                 }
-            case .thematicBreak, .table, .image, .mediaGallery:
-                break
+            case let .table(headers, rows):
+                let summary = ([headers] + rows).map { $0.joined(separator: " | ") }.joined(separator: "\n")
+                out.append(MarkdownReplyBlock(blockPath: "table:\(tableIndex)", text: summary, block: block))
+                tableIndex += 1
+            case let .image(item):
+                let label = item.label ?? item.url
+                out.append(MarkdownReplyBlock(blockPath: "image:\(imageIndex)", text: label, block: block))
+                imageIndex += 1
+            case let .mediaGallery(items):
+                let label = items.compactMap(\.label).joined(separator: ", ")
+                out.append(MarkdownReplyBlock(blockPath: "gallery:\(imageIndex)", text: label.isEmpty ? "Images" : label, block: block))
+                imageIndex += 1
+            case .thematicBreak:
+                out.append(MarkdownReplyBlock(blockPath: "break:\(breakIndex)", text: "---", block: block))
+                breakIndex += 1
             }
         }
         return out

@@ -58,10 +58,35 @@ enum FleetConversationMerge {
         return (merged, addedCount)
     }
 
+    private static func normalizeUserCompare(_ text: String) -> String {
+        FleetConversationView.cleanText(text)
+            .replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    static func upsertToolStep(
+        _ steps: [FleetThreadToolStep],
+        incoming: FleetThreadToolStep,
+        limit: Int = 8
+    ) -> [FleetThreadToolStep] {
+        var next = steps
+        if let callId = incoming.callId, !callId.isEmpty,
+           let idx = next.firstIndex(where: { $0.callId == callId }) {
+            next[idx] = incoming
+            return next
+        }
+        next.append(incoming)
+        if next.count > limit {
+            next.removeFirst(next.count - limit)
+        }
+        return next
+    }
+
     /// Merges a refreshed latest page into an existing transcript without EVER
     /// dropping earlier loaded history — even when `latest` does not overlap
     /// `existing`. Orders messages with explicit `seq` in ascending `seq` order
-    /// and deduplicates by `id` (or `seq:<n>`).
+    /// and deduplicates by `id` (or `seq:<n>`), and reconciles optimistic user
+    /// echoes once the matching real user message arrives.
     static func mergeRefresh(
         existing: FleetConversation,
         latest: FleetConversation
@@ -71,6 +96,13 @@ enum FleetConversationMerge {
         guard !existingNonReceipt.isEmpty else { return latest }
         guard !latestNonReceipt.isEmpty else { return existing }
 
+        let latestUserNorms = Set(
+            latestNonReceipt
+                .filter { $0.role.lowercased() == "user" && !$0.id.hasPrefix("optimistic:") }
+                .map { normalizeUserCompare($0.text) }
+                .filter { !$0.isEmpty }
+        )
+
         var byKey: [String: FleetConversationMessage] = [:]
         var orderedKeys: [String] = []
         func keyFor(_ msg: FleetConversationMessage) -> String {
@@ -78,6 +110,11 @@ enum FleetConversationMerge {
             return msg.id.isEmpty ? "\(msg.role):\(msg.text)" : msg.id
         }
         for msg in existingNonReceipt {
+            if msg.id.hasPrefix("optimistic:"),
+               msg.role.lowercased() == "user",
+               latestUserNorms.contains(normalizeUserCompare(msg.text)) {
+                continue
+            }
             let k = keyFor(msg)
             if byKey[k] == nil { orderedKeys.append(k) }
             byKey[k] = msg
@@ -147,6 +184,8 @@ struct FleetConversationView: View {
     @State private var polling = false
     @State private var streamingTailText = ""
     @State private var liveToolStep: FleetThreadToolStep?
+    @State private var liveToolSteps: [FleetThreadToolStep] = []
+    @State private var liveThinkingText = ""
     @State private var liveStatusOverride: String?
     @State private var liveTurnStartedAt: Date?
     @State private var liveStreamConnected = false
@@ -203,7 +242,7 @@ struct FleetConversationView: View {
         _activeThread = State(initialValue: thread)
     }
 
-    private static func cleanText(_ raw: String) -> String {
+    static func cleanText(_ raw: String) -> String {
         let stripped = raw
             .replacingOccurrences(
                 of: #"<oai-mem-citation\b[\s\S]*?(?:</oai-mem-citation>|$)"#,
@@ -212,6 +251,11 @@ struct FleetConversationView: View {
             )
             .replacingOccurrences(
                 of: #"<(?:system_instruction|system-reminder|EXTREMELY_IMPORTANT|TASK_INSTRUCTION)\b[\s\S]*?(?:</(?:system_instruction|system-reminder|EXTREMELY_IMPORTANT|TASK_INSTRUCTION)>|$)"#,
+                with: "",
+                options: [.regularExpression, .caseInsensitive]
+            )
+            .replacingOccurrences(
+                of: #"^\s*\[Project Charter:[^\]]*\](?:\r?\n(?:Goal|Mode|Scope|Priority|Notes):[^\n]*)*\r?\n+"#,
                 with: "",
                 options: [.regularExpression, .caseInsensitive]
             )
@@ -496,6 +540,8 @@ struct FleetConversationView: View {
             polling = false
             streamingTailText = ""
             liveToolStep = nil
+            liveToolSteps = []
+            liveThinkingText = ""
             liveStatusOverride = nil
             liveTurnStartedAt = nil
             liveStreamConnected = false
@@ -807,30 +853,9 @@ struct FleetConversationView: View {
                 )
                 .padding(.top, Theme.Spacing.x3)
             }
-            if !streamingTailText.isEmpty {
-                VStack(alignment: .leading, spacing: 6) {
-                    HStack(spacing: 6) {
-                        Circle()
-                            .fill(Theme.live)
-                            .frame(width: 6, height: 6)
-                        Text("Writing…")
-                            .font(.caption2.weight(.semibold))
-                            .foregroundStyle(Theme.muted)
-                    }
-                    Text(streamingTailText)
-                        .font(Theme.Typography.body)
-                        .foregroundStyle(Theme.ink)
-                        .fixedSize(horizontal: false, vertical: true)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                }
-                .padding(12)
-                .background(Theme.surface, in: RoundedRectangle(cornerRadius: Theme.cardRadius, style: .continuous))
-                .overlay(
-                    RoundedRectangle(cornerRadius: Theme.cardRadius, style: .continuous)
-                        .strokeBorder(Theme.edge, lineWidth: Theme.hairlineWidth)
-                )
-                .padding(.top, Theme.Spacing.x2)
-                .accessibilityIdentifier("conversation-streaming-tail")
+            if isInlineTurnActive {
+                inlineLiveTurnCard
+                    .padding(.top, Theme.Spacing.x3)
             }
             Color.clear.frame(height: 1).id("conversation-bottom")
         }
@@ -1430,6 +1455,89 @@ struct FleetConversationView: View {
 
     // MARK: - Actions & Networking
 
+    private var isInlineTurnActive: Bool {
+        let status = (liveStatusOverride ?? "").lowercased()
+        return status == "running" || status == "initializing"
+            || !liveToolSteps.isEmpty
+            || !liveThinkingText.isEmpty
+            || !streamingTailText.isEmpty
+    }
+
+    private var inlineLiveTurnCard: some View {
+        let headline: String = !streamingTailText.isEmpty
+            ? "Writing…"
+            : (!liveToolSteps.isEmpty ? "Working…" : "Thinking…")
+        return VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 8) {
+                ProgressView()
+                    .controlSize(.mini)
+                Text(headline)
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(Theme.ink)
+                if let since = liveTurnStartedAt ?? activeThread.runningSince {
+                    Text(since, style: .timer)
+                        .font(.caption2.monospacedDigit())
+                        .foregroundStyle(Theme.muted)
+                }
+                Spacer(minLength: 0)
+            }
+            if !liveToolSteps.isEmpty {
+                VStack(alignment: .leading, spacing: 4) {
+                    ForEach(Array(liveToolSteps.enumerated()), id: \.offset) { _, step in
+                        HStack(spacing: 6) {
+                            if step.status == "completed" {
+                                Image(systemName: "checkmark.circle.fill")
+                                    .font(.caption2)
+                                    .foregroundStyle(Theme.live)
+                            } else if step.status == "failed" {
+                                Image(systemName: "xmark.circle.fill")
+                                    .font(.caption2)
+                                    .foregroundStyle(Theme.alert)
+                            } else {
+                                ProgressView()
+                                    .controlSize(.mini)
+                            }
+                            Text(step.toolName)
+                                .font(.caption2.weight(.semibold))
+                                .foregroundStyle(Theme.ink)
+                            if !step.target.isEmpty {
+                                Text(step.target)
+                                    .font(.caption2.monospaced())
+                                    .foregroundStyle(Theme.muted)
+                                    .lineLimit(1)
+                                    .truncationMode(.middle)
+                            }
+                            Spacer(minLength: 0)
+                        }
+                    }
+                }
+            }
+            if !liveThinkingText.isEmpty && streamingTailText.isEmpty {
+                Text(liveThinkingText)
+                    .font(.caption)
+                    .foregroundStyle(Theme.muted)
+                    .lineLimit(2)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            if !streamingTailText.isEmpty {
+                Text(streamingTailText)
+                    .font(Theme.Typography.body)
+                    .foregroundStyle(Theme.ink)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .accessibilityIdentifier("conversation-streaming-tail")
+            }
+        }
+        .padding(12)
+        .background(Theme.surface, in: RoundedRectangle(cornerRadius: Theme.cardRadius, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: Theme.cardRadius, style: .continuous)
+                .strokeBorder(Theme.live.opacity(0.28), lineWidth: 1)
+        )
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("conversation-live-turn-card")
+    }
+
     private func sendReply(_ trimmed: String, proxy: ScrollViewProxy) async {
         guard (!trimmed.isEmpty || !draftAttachments.isEmpty), !sendingReply else { return }
         dictation.stop()
@@ -1438,7 +1546,43 @@ struct FleetConversationView: View {
         let attachments = draftAttachments
         let target = activeThread.key
         let originalDraft = replyText
+        let optimisticID = "optimistic:\(UUID().uuidString)"
+        let optimisticMessage = FleetConversationMessage(
+            id: optimisticID,
+            role: "user",
+            text: trimmed.isEmpty ? "Sent \(attachments.count) attachment(s)" : trimmed,
+            at: Date(),
+            actor: "You"
+        )
+        // Optimistic echo: clear draft immediately and render the live turn block.
+        if replyText == originalDraft { replyText = "" }
+        if draftAttachments == attachments { draftAttachments = [] }
+        var optimisticDetail = detail ?? FleetThreadDetail(
+            key: target,
+            conversation: FleetConversation(messages: [], truncated: false),
+            scannedAt: Date()
+        )
+        var currentMessages = optimisticDetail.conversation?.messages ?? []
+        currentMessages.append(optimisticMessage)
+        optimisticDetail.conversation = FleetConversation(
+            messages: currentMessages,
+            truncated: optimisticDetail.conversation?.truncated ?? false,
+            unavailableReason: nil,
+            hasOlder: optimisticDetail.conversation?.hasOlder,
+            oldestMessageId: optimisticDetail.conversation?.oldestMessageId,
+            totalCount: optimisticDetail.conversation?.totalCount.map { $0 + 1 }
+        )
+        detail = optimisticDetail
+        model.cachedThreadDetails[target] = optimisticDetail
+        liveStatusOverride = "running"
+        liveTurnStartedAt = Date()
+        liveToolStep = nil
+        liveToolSteps = []
+        liveThinkingText = ""
+        followingTail = true
+        proxy.scrollTo("conversation-bottom", anchor: .bottom)
         defer { sendingReply = false }
+
         do {
             let res = try await model.client.fleetSendMessage(
                 threadKey: target,
@@ -1446,23 +1590,72 @@ struct FleetConversationView: View {
                 images: attachments
             )
             guard target == activeThread.key else { return }
-            let note = SupervisorFormat.deliveryNote(res.delivery, fallback: "Sent to coding session.")
-            sendNote = note
-            if !note.isAlert {
-                if replyText == originalDraft { replyText = "" }
-                if draftAttachments == attachments { draftAttachments = [] }
-                followingTail = true
-                proxy.scrollTo("conversation-bottom", anchor: .bottom)
+            let note = SupervisorFormat.deliveryNote(res.delivery, fallback: "Sent to agent.")
+            if note.isAlert || res.delivery?.status == "queued" {
+                sendNote = note
+            }
+            if note.isAlert {
+                // Remove optimistic echo and restore draft if user hasn't typed a new one.
+                if var d = detail, let conv = d.conversation {
+                    d.conversation = FleetConversation(
+                        messages: conv.messages.filter { $0.id != optimisticID },
+                        truncated: conv.truncated,
+                        unavailableReason: conv.unavailableReason,
+                        hasOlder: conv.hasOlder,
+                        oldestMessageId: conv.oldestMessageId,
+                        totalCount: conv.totalCount
+                    )
+                    detail = d
+                    model.cachedThreadDetails[target] = d
+                }
+                if replyText.isEmpty { replyText = originalDraft }
+                if draftAttachments.isEmpty { draftAttachments = attachments }
+                liveStatusOverride = nil
+                liveTurnStartedAt = nil
+            } else if !liveStreamConnected {
                 Task {
-                    guard activeThread.key == target else { return }
+                    try? await Task.sleep(for: .seconds(2))
+                    guard !Task.isCancelled, activeThread.key == target else { return }
                     await load(silent: true)
                 }
             }
         } catch let err as DaemonError {
             guard target == activeThread.key else { return }
+            if var d = detail, let conv = d.conversation {
+                d.conversation = FleetConversation(
+                    messages: conv.messages.filter { $0.id != optimisticID },
+                    truncated: conv.truncated,
+                    unavailableReason: conv.unavailableReason,
+                    hasOlder: conv.hasOlder,
+                    oldestMessageId: conv.oldestMessageId,
+                    totalCount: conv.totalCount
+                )
+                detail = d
+                model.cachedThreadDetails[target] = d
+            }
+            if replyText.isEmpty { replyText = originalDraft }
+            if draftAttachments.isEmpty { draftAttachments = attachments }
+            liveStatusOverride = nil
+            liveTurnStartedAt = nil
             sendNote = SupervisorFormat.failureNote(err)
         } catch {
             guard target == activeThread.key else { return }
+            if var d = detail, let conv = d.conversation {
+                d.conversation = FleetConversation(
+                    messages: conv.messages.filter { $0.id != optimisticID },
+                    truncated: conv.truncated,
+                    unavailableReason: conv.unavailableReason,
+                    hasOlder: conv.hasOlder,
+                    oldestMessageId: conv.oldestMessageId,
+                    totalCount: conv.totalCount
+                )
+                detail = d
+                model.cachedThreadDetails[target] = d
+            }
+            if replyText.isEmpty { replyText = originalDraft }
+            if draftAttachments.isEmpty { draftAttachments = attachments }
+            liveStatusOverride = nil
+            liveTurnStartedAt = nil
             sendNote = .init(text: "Couldn't reach OpenAGI.", isAlert: true)
         }
     }
@@ -1541,26 +1734,32 @@ struct FleetConversationView: View {
     }
 
     private func runLiveThreadStream(key: String) async {
-        var tailBuffer = ""
-        var lastFlush = Date.distantPast
         guard await model.client.supportsThreadLiveStream() else {
             liveStreamConnected = false
             return
         }
-        guard !Task.isCancelled, activeThread.key == key else { return }
-        let afterSeq = detail?.conversation?.messages.compactMap(\.seq).max()
-        do {
-            let stream = await model.client.fleetThreadLiveStream(key: key, afterSeq: afterSeq, limit: 40)
-            liveStreamConnected = true
-            for try await event in stream {
-                guard !Task.isCancelled, activeThread.key == key else { break }
-                handleLiveEvent(event, key: key, tailBuffer: &tailBuffer, lastFlush: &lastFlush)
+        var backoffSeconds: Double = 1.0
+        while !Task.isCancelled, activeThread.key == key, scenePhase == .active {
+            var tailBuffer = ""
+            var lastFlush = Date.distantPast
+            let afterSeq = detail?.conversation?.messages.compactMap(\.seq).max()
+            do {
+                let stream = await model.client.fleetThreadLiveStream(key: key, afterSeq: afterSeq, limit: 40)
+                liveStreamConnected = true
+                for try await event in stream {
+                    guard !Task.isCancelled, activeThread.key == key else { break }
+                    backoffSeconds = 1.0
+                    handleLiveEvent(event, key: key, tailBuffer: &tailBuffer, lastFlush: &lastFlush)
+                }
+            } catch {
+                // Retry with bounded backoff while active; polling loop covers gaps.
             }
-        } catch {
-            // Fall back silently to polling loop.
-        }
-        if activeThread.key == key {
-            liveStreamConnected = false
+            if activeThread.key == key {
+                liveStreamConnected = false
+            }
+            guard !Task.isCancelled, activeThread.key == key, scenePhase == .active else { break }
+            try? await Task.sleep(for: .seconds(backoffSeconds))
+            backoffSeconds = min(5.0, backoffSeconds * 2.0)
         }
     }
 
@@ -1578,6 +1777,8 @@ struct FleetConversationView: View {
                     if liveTurnStartedAt == nil { liveTurnStartedAt = activeThread.runningSince ?? Date() }
                 } else if status == "idle" || status == "done" {
                     liveToolStep = nil
+                    liveToolSteps = []
+                    liveThinkingText = ""
                     liveTurnStartedAt = nil
                 }
             }
@@ -1606,8 +1807,15 @@ struct FleetConversationView: View {
                 streamingTailText = tailBuffer
                 lastFlush = now
             }
+        case let .thinking(text, _):
+            liveThinkingText = text
+            if liveTurnStartedAt == nil { liveTurnStartedAt = Date() }
+            if liveStatusOverride == nil || liveStatusOverride == "idle" {
+                liveStatusOverride = "running"
+            }
         case let .toolStep(step):
             liveToolStep = step
+            liveToolSteps = FleetConversationMerge.upsertToolStep(liveToolSteps, incoming: step)
             if liveTurnStartedAt == nil { liveTurnStartedAt = step.ts ?? Date() }
             if liveStatusOverride == nil || liveStatusOverride == "idle" {
                 liveStatusOverride = "running"
@@ -1616,6 +1824,8 @@ struct FleetConversationView: View {
             if msg.role == "assistant" {
                 tailBuffer = ""
                 streamingTailText = ""
+                liveThinkingText = ""
+                liveToolSteps = []
                 lastFlush = Date.distantPast
             }
             var next = detail ?? FleetThreadDetail(
@@ -1640,6 +1850,8 @@ struct FleetConversationView: View {
                 if status == "idle" || status == "done" {
                     streamingTailText = ""
                     liveToolStep = nil
+                    liveToolSteps = []
+                    liveThinkingText = ""
                     liveTurnStartedAt = nil
                 }
             }

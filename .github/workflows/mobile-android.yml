@@ -25,7 +25,10 @@ jobs:
     if: >-
       github.event_name == 'workflow_dispatch' ||
       github.event_name == 'push' ||
-      github.event_name == 'pull_request'
+      (github.event_name == 'pull_request' && !github.event.pull_request.draft && (
+        (github.event.action == 'labeled' && github.event.label.name == 'run-android-ci') ||
+        (github.event.action != 'labeled' && contains(github.event.pull_request.labels.*.name, 'run-android-ci'))
+      ))
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
@@ -72,7 +75,7 @@ jobs:
   foldable-layout:
     if: >-
       github.event_name == 'workflow_dispatch' ||
-      (github.event_name == 'pull_request' && (
+      (github.event_name == 'pull_request' && !github.event.pull_request.draft && (
         (github.event.action == 'labeled' && github.event.label.name == 'run-android-ci') ||
         (github.event.action != 'labeled' && contains(github.event.pull_request.labels.*.name, 'run-android-ci'))
       ))
@@ -117,3 +120,19 @@ jobs:
             mobile/android/app/build/outputs/androidTest-results/
             ${{ runner.temp }}/foldable-screenshots/
           retention-days: 7
+
+  verify:
+    name: Android workflow
+    needs: [android, foldable-layout]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - run: |
+          for result in "${{ needs.android.result }}" "${{ needs.foldable-layout.result }}"; do
+            if [ "$result" = failure ] || [ "$result" = cancelled ]; then
+              echo "Android workflow job failed: $result"
+              exit 1
+            fi
+          done
+          echo "Android jobs passed or were intentionally skipped."

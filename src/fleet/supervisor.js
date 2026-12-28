@@ -23,7 +23,7 @@ import { appendSharedThreadMessages, formatProactiveStructure, normalizeDecision
 export { formatProactiveStructure, synthesizeDecisionCardsFromProactiveText };
 import { isSelfThread, isSupervisorOwnPrompt, isWatchOnlyThread, CARD_EXCLUSIONS, DEFAULTS, MODES, SUPERVISOR_PREFIX, THREAD_KINDS, UI_APPS, clampTail, deliveryOutcome, withDeliveryOutcome, clampTailLines, clampText, clampTextLines, linkUiHosts, openChatFor, parsePaseoThreadKey, parseWorkbenchThreadKey, parsePrRef, prUrlForRef, redactSecrets, requiresRecordingProof, resolveFleetConfig, runCommand, shortHash, uiTargetFor, prRefKey, UNCERTAIN_DELIVERY_RE, SETTLED_PR_ASK_MAX_AGE_MS, STALE_AGENT_ASK_MAX_AGE_MS, stripCharterHeader } from "./contracts.js";
 import { WATCH_GROUPS, classifyThread, deliberateStop, liveWatch, mergeThreads, prReadiness, threadHealth, watchOf } from "./classify.js";
-import { dependencyResolvedByLine, diagnoseAgentBlocker, estimateExpectedCheckIn, replyClearedDependencyWithoutRelapse } from "./watchdog.js";
+import { DEFAULT_WATCHDOG_MAX_AGE_MS, dependencyResolvedByLine, diagnoseAgentBlocker, estimateExpectedCheckIn, replyClearedDependencyWithoutRelapse } from "./watchdog.js";
 import { extractBlockerSignals, findUnblockingSiblings, planBlockerUnblock } from "./blocker-unblock.js";
 import { createExecutor, isPresenceBlock } from "./executor.js";
 import { JUDGED_PLAYBOOKS, agentReply, createNudgeJudge } from "./judge.js";
@@ -101,11 +101,34 @@ import { cleanTranscriptMessageText, getTransferredPaseoRefs, isPaseoThreadTrans
 import { syncChatFromLocalTranscript } from "../coding/importers/index.js";
 import { buildRedactedHandoffBrief } from "../coding/failover.js";
 import { verifyCodexCliStatus } from "../cli-subscription-providers.js";
-import { extractMentionedModelId, getModelDegradationPenalty, inferProviderFamilyFromModel, isModelUnavailableError, isProviderFailoverErrorReason, isRateLimitOrCooldownError, latestProxyModelsByProvider, pickHealthyProviderAndModel, probeProxyAvailableProviders, recordModelTransientFailure } from "./proxy-health.js";
+import { POOL_COOLDOWN_ERROR_RE, extractMentionedModelId, getModelDegradationPenalty, inferProviderFamilyFromModel, isModelUnavailableError, isProviderFailoverErrorReason, isRateLimitOrCooldownError, latestProxyModelsByProvider, parseRetryAfterMs, pickHealthyProviderAndModel, probeProxyAvailableProviders, recordModelTransientFailure, recordProviderCooldown } from "./proxy-health.js";
 import { readExhaustedLoadBalancerProviders } from "./lb-status.js";
 import { autoResumeOwnsPaseoFailover, priorityModelFor } from "./provider-priority.js";
 import { WORD_OF_MODEL_CACHE_TTL_MS, refreshWordOfModelCache } from "./word-of-model.js";
-import { checkPaseoReceipt, failoverPaseoSessionProvider, paseoAgentState, paseoImagesHash, readPaseoAgent, titlesMatchForFailover } from "./paseo-delivery.js";
+import { checkPaseoAutoResumeActive, checkPaseoReceipt, failoverPaseoSessionProvider, paseoAgentState, paseoImagesHash, readPaseoAgent, titlesMatchForFailover } from "./paseo-delivery.js";
+
+async function shouldYieldPaseoFailoverToAutoResume(sup, serverId) {
+  if (!autoResumeOwnsPaseoFailover(sup.store?.preferences?.())) {
+    return { skip: false, reason: null };
+  }
+  const checkFn = sup.deps?.checkPaseoAutoResumeActive ?? checkPaseoAutoResumeActive;
+  if (!sup.deps?.checkPaseoAutoResumeActive && !sup.config?.paseo?.enabled) {
+    return { skip: true, reason: null };
+  }
+  try {
+    const res = await checkFn({
+      config: sup.config,
+      serverId: serverId || "local",
+      factory: sup.deps?.paseoFactory
+    });
+    if (res?.active === false) {
+      return { skip: false, reason: res.detail ?? "auto-resume plugin inactive on host" };
+    }
+    return { skip: true, reason: res?.detail ?? null };
+  } catch {
+    return { skip: true, reason: null };
+  }
+}
 // How long an unconfirmed handoff is still checked for a late-starting turn.
 import { localModels } from "../supervisor-catalog.js";
 import { cliModelCatalog } from "../cli-model-catalog.js";
@@ -881,6 +904,26 @@ const SESSION_ERROR_RETRY_PROMPT = "Retry the previous step and continue toward 
 function notReadyBlocker(pr) {
   if (pr?.state !== "OPEN") return null;
   return prReadiness(pr, null).blockers.find((blocker) => NOT_READY.test(blocker)) ?? null;
+}
+
+const EXTERNAL_BILLING_OR_QUOTA_CI_RE = /\b(?:billing\s*(?:&|and)\s*plans|actions\s+billing|failed\s+payment|spending\s+limit|spending[- ]limit\s+gate|billing\s+block|payment\s+method|account\s+(?:is\s+)?locked|ran\s+zero\s+steps\b[^.\n]{0,80}\b(?:billing|payment|spending\s+limit)|stopped\s+the\s+(?:[a-z]+\s+)?check\s+before\s+(?:assigning|any\s+tests\s+ran)|not\s+started\s+due\s+to\s+(?:a\s+)?(?:recent\s+)?account\s+payments?|payments?\s+have\s+failed)\b/i;
+
+export function isExternalBillingOrQuotaCiBlock(text, pr = null) {
+  const parts = [String(text ?? "")];
+  const checks = [
+    ...(Array.isArray(pr?.ci?.checks) ? pr.ci.checks : []),
+    ...(Array.isArray(pr?.checks) ? pr.checks : [])
+  ];
+  for (const ch of checks) {
+    if (!ch || typeof ch !== "object") continue;
+    parts.push(
+      String(ch.name ?? ""),
+      String(ch.description ?? ""),
+      String(ch.summary ?? ""),
+      String(ch.output?.summary ?? "")
+    );
+  }
+  return EXTERNAL_BILLING_OR_QUOTA_CI_RE.test(parts.filter(Boolean).join("\n"));
 }
 
 function agentFixablePrBlockers(pr) {
@@ -3069,6 +3112,14 @@ export class FleetSupervisor {
       && (ctx.missing.includes("plain_context") || ctx.missing.includes("goal"))
     );
     if (isDirectWall && String(question?.body ?? "").trim() && !wallNeedsPlainContext) {
+      return { hold: false, sent: false, ctx };
+    }
+    const threadForGate = question.threadKey ? (byKey?.get(question.threadKey) ?? this.knownThreads.get(question.threadKey) ?? null) : null;
+    const gatePr = question.prRef ? (this.lastPrs?.get?.(question.prRef) ?? this.store?.state?.lastPrReads?.[question.prRef] ?? null) : null;
+    const gateText = [question.title, question.body, question.askContext, threadForGate?.lastAgentText].filter(Boolean).join("\n");
+    const isClearBillingOrAuthBlocker = isExternalBillingOrQuotaCiBlock(gateText, gatePr)
+      || /\b(?:2fa|two[- ]factor|passkey|captcha|recaptcha|touch\s*id|sign[- ]?in\s+code|aws\s+sso\s+login)\b/i.test(gateText);
+    if (isClearBillingOrAuthBlocker && !ctx.missing.includes("decision") && !ctx.missing.includes("plain_context")) {
       return { hold: false, sent: false, ctx };
     }
     const missingKey = ctx.missing.join(",");
@@ -5522,7 +5573,22 @@ Command preview: ${card.command ?? "(not supplied)"}`,
 
     buildWatchdogSummary(snapshot) {
       const rows = Array.isArray(snapshot?.threads) ? snapshot.threads : [];
-      const tracked = rows.filter((r) => r?.watchdog);
+      const stallReviews = this.store?.stallReviews?.() ?? {};
+      const maxSilentMinutes = (Number(this.config?.limits?.watchdogMaxAgeMs) > 0 ? Number(this.config.limits.watchdogMaxAgeMs) : DEFAULT_WATCHDOG_MAX_AGE_MS) / MIN;
+      const tracked = rows.filter((r) => {
+        if (!r?.watchdog || r.archived || r.excluded) return false;
+        if (this.store?.providerFailoverFor?.(r.key)) return false;
+        const isRunning = r.agentStatus === "running";
+        const hasActiveTask = Boolean(this.linkedTaskForThread?.(r.key)?.status === "in_progress");
+        if (!isRunning && !hasActiveTask) {
+          const prState = String(r.pr?.state ?? "").toUpperCase();
+          if (prState === "MERGED" || prState === "CLOSED") return false;
+          const srVerdict = String(stallReviews[r.key]?.verdict ?? "").toLowerCase();
+          if (srVerdict === "finished" || srVerdict === "replaced") return false;
+          if ((r.watchdog.silentMinutes ?? 0) > maxSilentMinutes) return false;
+        }
+        return true;
+      });
       const overdueItems = tracked
         .filter((r) => r.watchdog.overdue)
         .sort((a, b) => (b.watchdog.silentMinutes ?? 0) - (a.watchdog.silentMinutes ?? 0))
@@ -5786,6 +5852,8 @@ Command preview: ${card.command ?? "(not supplied)"}`,
             classified: this.lastItems.get(row.key)?.classified ?? { state: row.state },
             pr: this.lastItems.get(row.key)?.pr ?? row.pr ?? null,
             task: linkedTask,
+            stallReview: this.store?.stallReviews?.()?.[row.key] ?? null,
+            superseded: Boolean(this.store?.providerFailoverFor?.(row.key)),
             now: this.now(),
             limits: this.config.limits
           })
@@ -8960,7 +9028,7 @@ Command preview: ${card.command ?? "(not supplied)"}`,
     return resolved;
   }
 
-  async _deliverOwnerMessage(threadKey, text, { deadlineAt = null, queue = null, images = null, files = null, recoverDisconnected = false, goalId = null, ownerChoice = null, key = null, resume = false, questionId = null, questionAnswer = null, questionItemIds = null, exactThread = false, noDurableHold = false, sensitive = false, originMessageId = null, replyToMessageId = null, threadRootId = null, originTextSnippet = null, actor = null } = {}) {
+  async _deliverOwnerMessage(threadKey, text, { deadlineAt = null, queue = null, images = null, files = null, recoverDisconnected = false, goalId = null, ownerChoice = null, key = null, resume = false, questionId = null, questionAnswer = null, questionItemIds = null, exactThread = false, noDurableHold = false, sensitive = false, originMessageId = null, replyToMessageId = null, threadRootId = null, originTextSnippet = null, actor = null, fastAck = false } = {}) {
     const held = (questionId ? this.questionDirective(this.store.question(questionId), "act") : null) ?? this.ownerDirective({ threadKey }, "act");
     if (held) return { delivery: { status: "blocked", route: null, detail: directiveReason(held.kind) } };
     const blockDurableText = noDurableHold === true || sensitive === true;
@@ -9329,7 +9397,8 @@ Command preview: ${card.command ?? "(not supplied)"}`,
       // A prompt that opened after the last scan: the live check holds the
       // words (status busy, permissionRequired) instead of refusing them.
       ...(isPaseoSend && !resume && ownerChoice == null ? { holdOnPermission: blockDurableText ? true : "tool" } : {}),
-      ...(resume || blockDurableText ? { noPermissionReply: true } : {})
+      ...(resume || blockDurableText ? { noPermissionReply: true } : {}),
+      ...(fastAck === true ? { fastAck: true } : {})
     }).catch((error) => ({ status: "blocked", unconfirmed: true, route,
       detail: `the send stopped before it was confirmed (${clampText(redactSecrets(String(error?.message ?? error ?? "unknown error")), 120)}); it may have reached the agent. Not sent again so it cannot arrive twice` }));
     if (isPaseoSend && !resume && ownerChoice == null && delivery?.status === "busy" && delivery?.permissionRequired === true) {
@@ -14469,9 +14538,13 @@ Command preview: ${card.command ?? "(not supplied)"}`,
       return { ok: false, status: "unsupported", detail: "Only Paseo coding sessions (`paseo:<serverId>.<agentId>`) support automatic provider failover." };
     }
     // The Paseo auto-resume plugin switches providers inside the same chat; two
-    // systems must never switch one chat. Owner-initiated switches still run.
-    if (manual !== true && respawnSleeping !== true && autoResumeOwnsPaseoFailover(this.store.preferences())) {
-      return { ok: false, status: "skipped", skippedByOwner: true, detail: "Paseo auto-resume owns provider failover for Paseo sessions (paseoFailoverOwner=auto-resume)." };
+    // systems must never switch one chat. Only skip when the host confirms
+    // auto-resume is running (or cannot be verified). Owner-initiated switches still run.
+    if (manual !== true && respawnSleeping !== true) {
+      const autoResumeYield = await shouldYieldPaseoFailoverToAutoResume(this, parsed.serverId);
+      if (autoResumeYield.skip) {
+        return { ok: false, status: "skipped", skippedByOwner: true, detail: "Paseo auto-resume owns provider failover for Paseo sessions (paseoFailoverOwner=auto-resume)." };
+      }
     }
     const matchingOpen = this.store.openQuestions().find((q) => q.threadKey === cleanKey || (q.threadKeys ?? []).includes(cleanKey)) ?? null;
     const thread = this.lastThreads.get(cleanKey)
@@ -14530,7 +14603,10 @@ Command preview: ${card.command ?? "(not supplied)"}`,
         detail: `Reused existing continuation ${owned.newKey} (${owned.state})${adopted.queued ? "; handoff note queued" : ""}.`
       };
     }
-    const goalContext = this.activeWork.findActiveGoalForThread(cleanKey, thread.prRefs?.[0] ?? null);
+    const goalContext = this.activeWork.findActiveGoalForThread(cleanKey, thread.prRefs?.[0] ?? null, {
+      repo: thread.repo ?? null,
+      title: thread.title ?? null
+    });
     const srcRouteRaw = String(thread.meta?.provider ?? "").trim().toLowerCase();
     const srcProvider = srcRouteRaw.split("/")[0] || null;
     const srcModel = String(thread.meta?.model ?? "").trim().toLowerCase()
@@ -17863,7 +17939,8 @@ Command preview: ${card.command ?? "(not supplied)"}`,
       const maxAttempts = limits.maxNudgesWithoutProgress ?? DEFAULTS.maxNudgesWithoutProgress;
       const attempts = Number(item.ledger?.attemptsWithoutProgress ?? 0);
       const route = decision.route ?? chooseRoute(thread, "auto", this.lastDelivery);
-      if (fixable.length > 0 && attempts < maxAttempts && DIRECT_CODING_ROUTES.has(route)) {
+      if (fixable.length > 0 && attempts < maxAttempts && DIRECT_CODING_ROUTES.has(route)
+        && !isExternalBillingOrQuotaCiBlock(reply.text, item.pr)) {
         const recoveryMsg = `${SUPERVISOR_PREFIX} ${item.pr.ref || label} is not ready to merge yet (${fixable.join("; ")}). Fix the failing checks, rebase or resolve conflicts, push your commits, and verify CI is green before asking to merge.`;
         const messageHash = shortHash(recoveryMsg);
         const repeat = repeatsLastSend(thread, item.ledger, messageHash);
@@ -18617,6 +18694,22 @@ Command preview: ${card.command ?? "(not supplied)"}`,
             recordModelTransientFailure(curProv, curMod, failKind, errorAtMs > 0 ? errorAtMs : started);
           }
         }
+        const isPoolCooldownErr = isRateLimitOrCooldownError(errTextForOverload)
+          && POOL_COOLDOWN_ERROR_RE.test(errTextForOverload);
+        if (isPoolCooldownErr && curProv && thread.meta?.isLocalHost !== false) {
+          const cdAt = errorAtMs > 0 ? errorAtMs : started;
+          const retryAfterMs = parseRetryAfterMs(errTextForOverload);
+          if (cdAt + retryAfterMs > started) {
+            const cdSig = `cd|${thread.key}|${sig}`;
+            if (!this._recordedFailureSigs.has(cdSig)) {
+              this._recordedFailureSigs.add(cdSig);
+              if (this._recordedFailureSigs.size > 500) {
+                this._recordedFailureSigs.delete(this._recordedFailureSigs.values().next().value);
+              }
+              recordProviderCooldown(curProv, { retryAfterMs, reason: "rate_limit", now: cdAt });
+            }
+          }
+        }
 
         const ledgerForFailover = store.ledgerFor(thread.key);
         const overloadedAttempts = Number(ledgerForFailover?.attemptsWithoutProgress ?? 0);
@@ -18675,8 +18768,11 @@ Command preview: ${card.command ?? "(not supplied)"}`,
           && !canAutoFailoverProviderAuth
         ) continue;
         // Paseo auto-resume owns provider switching for Paseo chats (same chat,
-        // no continuation); only the in-place Ultrafast tier downgrade stays here.
-        if (thread.kind === "paseo" && !isCodexUltrafastAuth && autoResumeOwnsPaseoFailover(store.preferences())) continue;
+        // no continuation) when running on that host; only the in-place Ultrafast tier downgrade stays here.
+        if (thread.kind === "paseo" && !isCodexUltrafastAuth) {
+          const autoResumeYield = await shouldYieldPaseoFailoverToAutoResume(this, thread.meta?.serverId ?? parsePaseoThreadKey(thread.key)?.serverId);
+          if (autoResumeYield.skip) continue;
+        }
 
         const resetAtMs = Date.parse(thread.error?.resetAt ?? "");
         if (Number.isFinite(resetAtMs) && resetAtMs > started && resetAtMs - started <= 20 * MIN) continue;
@@ -20966,7 +21062,11 @@ Command preview: ${card.command ?? "(not supplied)"}`,
         const respawnChain = store.failoverChainInfo?.(target.key) ?? { recentHops: 0 };
         this._paseoClosedRespawnCooldown ??= new Map();
         const respawnCooldownClear = (this._paseoClosedRespawnCooldown.get(target.key) ?? 0) <= started;
+        const ciRecoveryText = [target.lastAgentText, decision.reason, decision.message].filter(Boolean).join("\n");
+        const isCiRecoveryRespawn = /\b(?:ci\/rebase|merge-ready|failing checks|content-review)\b/i.test(`${playbookStr} ${decision.reason ?? ""} ${decision.message ?? ""}`);
+        const blockedByBillingCi = isCiRecoveryRespawn && isExternalBillingOrQuotaCiBlock(ciRecoveryText, item?.pr ?? null);
         const canRespawnPaseoClosed = this.mode === "auto"
+          && !blockedByBillingCi
           && String(target.key ?? "").startsWith("paseo:")
           && isActionableRespawnPlaybook
           && (hasUnsettledPr || hasActiveGoal || hasRecentSessionErrorCard)
@@ -21107,6 +21207,8 @@ Command preview: ${card.command ?? "(not supplied)"}`,
         const openPr = prs.get(openPrRef) ?? null;
         const fixable = agentFixablePrBlockers(openPr);
         if (!fixable.length) continue;
+        const openPrBlockerText = [targetThread.lastAgentText, openQ.body, openQ.askContext, openQ.originalMessage].filter(Boolean).join("\n");
+        if (isExternalBillingOrQuotaCiBlock(openPrBlockerText, openPr)) continue;
         if (targetThread.meta?.paseoClosed) {
           const respawnChain = store.failoverChainInfo?.(targetThread.key) ?? { recentHops: 0 };
           this._paseoClosedRespawnCooldown ??= new Map();
@@ -21691,7 +21793,15 @@ Command preview: ${card.command ?? "(not supplied)"}`,
     for (const { thread, classified, pr } of items) {
       const task = this.linkedTaskForThread(thread.key);
       if (!task) continue;
-      const checkIn = estimateExpectedCheckIn(thread, { classified, pr, task, now, limits: this.config.limits });
+      const checkIn = estimateExpectedCheckIn(thread, {
+        classified,
+        pr,
+        task,
+        stallReview: this.store?.stallReviews?.()?.[thread.key] ?? null,
+        superseded: Boolean(this.store?.providerFailoverFor?.(thread.key)),
+        now,
+        limits: this.config.limits
+      });
       if (!checkIn) continue;
       const diag = classified.snag ?? diagnoseAgentBlocker(thread, { pr, now, limits: this.config.limits });
       const prevWatchdog = task.sourceMeta?.watchdog ?? null;
@@ -21747,7 +21857,15 @@ Command preview: ${card.command ?? "(not supplied)"}`,
       const watch = this.trackWatch(thread.key, watchOf(thread, classified, { now: started, askedAt: askedAt.get(thread.key) ?? null }), finished);
       if (watch) { byWatch[watch.group] = (byWatch[watch.group] ?? 0) + 1; seen.add(thread.key); }
       const linkedTask = this.linkedTaskForThread(thread.key);
-      const checkIn = estimateExpectedCheckIn(thread, { classified, pr, task: linkedTask, now: finished, limits: this.config.limits });
+      const checkIn = estimateExpectedCheckIn(thread, {
+        classified,
+        pr,
+        task: linkedTask,
+        stallReview: this.store?.stallReviews?.()?.[thread.key] ?? null,
+        superseded: Boolean(this.store?.providerFailoverFor?.(thread.key)),
+        now: finished,
+        limits: this.config.limits
+      });
       const diag = classified.snag ?? diagnoseAgentBlocker(thread, { pr, now: finished, limits: this.config.limits });
       const watchdog = checkIn
         ? { ...checkIn, ...(diag ? { diagnosis: { kind: diag.kind, label: diag.snagLabel, resolution: diag.resolution } } : {}) }

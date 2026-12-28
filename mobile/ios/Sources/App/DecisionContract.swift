@@ -2,15 +2,46 @@ import Foundation
 import SupervisorChannelsKit
 
 /// One option the owner can pick, merged from the card's actions (what is
-/// sent) and the contract's options (label, consequence, flags).
+/// sent) and the contract's options (label, after/consequence, tradeoff, undo, flags).
 struct DecisionChoice: Equatable, Identifiable {
     let action: SupervisorCardAction
     let label: String
     let consequence: String?
+    var after: String? = nil
+    var tradeoff: String? = nil
+    var undo: String? = nil
+    var undoHow: String? = nil
+    var notChecked: String? = nil
+    var recommendedBecause: String? = nil
+    var effects: [String] = []
     let recommended: Bool
     let adminBypass: Bool
 
     var id: String { "\(action.op):\(DecisionContract.identity(action.value ?? label))" }
+
+    var needsConfirm: Bool {
+        adminBypass || !effects.isEmpty || undo == "hard" || undo == "impossible"
+    }
+
+    var outcomeText: String? {
+        let a = after?.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let a, !a.isEmpty { return a }
+        let c = consequence?.trimmingCharacters(in: .whitespacesAndNewlines)
+        return (c?.isEmpty == false) ? c : nil
+    }
+
+    var undoCaption: String? {
+        switch undo {
+        case "easy":
+            return undoHow.map { "Easy to undo · \($0)" } ?? "Easy to undo"
+        case "hard":
+            return undoHow.map { "Hard to undo · \($0)" } ?? "Hard to undo"
+        case "impossible":
+            return undoHow.map { "Permanent · \($0)" } ?? "Permanent — cannot be undone"
+        default:
+            return nil
+        }
+    }
 
     /// What VoiceOver reads after the label, and what UI tests assert on.
     var accessibilityValue: String {
@@ -26,20 +57,41 @@ enum DecisionContract {
 
     /// Lowercased, trimmed, without the hub's "(admin bypass)" suffix: how
     /// two spellings of one option are recognised as the same option.
+    /// Keeps leading numbering so legacy numbered options stay distinct.
     static func normalized(_ text: String?) -> String {
-        cleanLabel(text ?? "").lowercased()
+        stripBypassSuffix(text ?? "").lowercased()
     }
 
     /// Exact identity of an answer: trimmed, without the "(admin bypass)"
-    /// suffix, case kept ("delete Feature" and "delete feature" differ).
+    /// suffix, case and leading numbering kept ("1. X…" and "2. X…" differ).
     static func identity(_ text: String?) -> String {
-        cleanLabel(text ?? "").replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression)
+        stripBypassSuffix(text ?? "").replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression)
     }
 
-    static func cleanLabel(_ label: String) -> String {
+    static func stripBypassSuffix(_ label: String) -> String {
         label
             .replacingOccurrences(of: #"\s*\(admin bypass\)\s*$"#, with: "", options: [.regularExpression, .caseInsensitive])
             .trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    /// Display-only label cleaner: removes "(admin bypass)" and leading "1. " numbering.
+    static func cleanLabel(_ label: String) -> String {
+        stripBypassSuffix(label)
+            .replacingOccurrences(of: #"^\s*\d{1,2}[.)]\s+"#, with: "", options: .regularExpression)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    /// Never let a truncated legacy `…` option overwrite a full action label.
+    fileprivate static func preferredLabel(optionLabel: String?, actionLabel: String?) -> String {
+        let opt = cleanLabel(optionLabel ?? "")
+        let act = cleanLabel(actionLabel ?? "")
+        if opt.isEmpty { return act }
+        if act.isEmpty { return opt }
+        let optTrunc = opt.hasSuffix("…") || opt.hasSuffix("...")
+        let actTrunc = act.hasSuffix("…") || act.hasSuffix("...")
+        if optTrunc && !actTrunc { return act }
+        if actTrunc && !optTrunc { return opt }
+        return act.count > opt.count ? act : opt
     }
 
     /// Operations that do more than record an answer (guarded merges, CI
@@ -127,7 +179,7 @@ enum DecisionContract {
         }
         for action in actions {
             let option = options.first { matches($0, action) }
-            let label = option?.label ?? cleanLabel(action.label)
+            let label = preferredLabel(optionLabel: option?.label, actionLabel: action.label)
             // An operation other than a plain answer is its own choice even
             // when it shares a target (Merge PR / Merge & Deploy on one PR).
             let op = action.op.lowercased()
@@ -142,12 +194,20 @@ enum DecisionContract {
             let reqInput = action.requiresInput ?? option?.requiresInput
             let prompt = action.inputPrompt ?? option?.inputPrompt
             let placeholder = action.inputPlaceholder ?? option?.inputPlaceholder
+            let effects = option?.effects ?? (op == "merge_and_deploy" ? ["merge", "deploy"] : (op == "merge" ? ["merge"] : []))
             out.append(DecisionChoice(
                 action: SupervisorCardAction(op: action.op, label: label, value: action.value ?? option?.value,
                                              destructive: action.destructive, recommended: recommended, adminBypass: bypass,
                                              requiresInput: reqInput, inputPrompt: prompt, inputPlaceholder: placeholder),
                 label: label,
                 consequence: clean(option?.consequence),
+                after: clean(option?.after),
+                tradeoff: clean(option?.tradeoff),
+                undo: option?.undo,
+                undoHow: clean(option?.undoHow),
+                notChecked: clean(option?.notChecked),
+                recommendedBecause: clean(option?.recommendedBecause),
+                effects: effects,
                 recommended: recommended,
                 adminBypass: bypass
             ))
@@ -159,12 +219,19 @@ enum DecisionContract {
             seen.formUnion(keys)
             let recommended = option.recommended || isRecommendedKey(keys)
             out.append(DecisionChoice(
-                action: SupervisorCardAction(op: "answer", label: option.label, value: option.value,
+                action: SupervisorCardAction(op: "answer", label: cleanLabel(option.label), value: option.value,
                                              recommended: recommended, adminBypass: option.adminBypass,
                                              requiresInput: option.requiresInput, inputPrompt: option.inputPrompt,
                                              inputPlaceholder: option.inputPlaceholder),
-                label: option.label,
+                label: cleanLabel(option.label),
                 consequence: clean(option.consequence),
+                after: clean(option.after),
+                tradeoff: clean(option.tradeoff),
+                undo: option.undo,
+                undoHow: clean(option.undoHow),
+                notChecked: clean(option.notChecked),
+                recommendedBecause: clean(option.recommendedBecause),
+                effects: option.effects,
                 recommended: recommended,
                 adminBypass: option.adminBypass
             ))
@@ -302,3 +369,4 @@ enum DecisionContract {
         }
     }
 }
+

@@ -4,7 +4,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
-import { EvenAIAgent, G2LiveCues } from "../src/integrations/g2-agent.js";
+import { EvenAIAgent, G2LiveCues, capForGlasses } from "../src/integrations/g2-agent.js";
 import { G2Channel } from "../src/integrations/g2-channel.js";
 import { NodeRegistry } from "../src/node-registry.js";
 import { InMemoryAgentStore } from "../src/agent-store.js";
@@ -76,4 +76,14 @@ test("live cues enforce the hourly budget and reject malformed model output", as
   now += 3600_000;
   cues.channel.agentHost.modelProvider.generate = async () => ({ text: "private provider failure" });
   await assert.rejects(() => cues.suggest(body, "node"), { code: "invalid_cue_result" });
+});
+
+test("capForGlasses keeps native replies concise and preserves approval gates", () => {
+  const short = "Two meetings tomorrow.";
+  assert.equal(capForGlasses(short, 460), short);
+  const long = "Here is a detailed summary of your workspace status. ".repeat(14) + "Need your approval before I deploy to prod.";
+  const capped = capForGlasses(long, 460);
+  assert.ok(capped.length <= 460, `Expected <= 460 chars, got ${capped.length}`);
+  assert.match(capped, /Say "more" for details\.$/);
+  assert.match(capped, /approval before I deploy to prod/);
 });

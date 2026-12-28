@@ -14,8 +14,10 @@ const PROXY_RETRY_DELAY_MS = 150;
 const MODEL_FAILURE_WINDOW_MS = 10 * 60_000;
 const MODEL_FAILURE_MAX_EVENTS = 50;
 const MODEL_FAILURE_MAX_KEYS = 200;
+const DEFAULT_PROVIDER_COOLDOWN_MS = 10 * 60_000;
+const MAX_PROVIDER_COOLDOWN_MS = 6 * 60 * 60_000;
 
-export const MODEL_UNAVAILABLE_ERROR_RE = /\bunknown provider for model\b|\bmodel_not_found\b|\bauth_not_found\b|\bauth_unavailable\b|\bno auth available\b|\bno available accounts\b|\ball accounts (?:are )?(?:disabled|exhausted|unavailable)\b|\ball\s+credentials\s+for\s+model\b[^.\n]{0,80}\bcooling\s+down|\brate_limit_error\b|\brequest\s+rejected\s*\(429\)|\bexceed\s+your\s+account['’]?s?\s+rate\s+limit|\bprovider (?:is )?(?:disabled|unavailable)\b|\bunsupported model\b|\binvalid model\b|\bdoes not have access to model\b|\bselected model is at capacity\b|\bmodel is (?:currently )?at capacity\b|\bmodel_capacity_exhausted\b|\bprefill_queue_overloaded\b|\bserver_overloaded\b|\bserver_is_overloaded\b|\bservice_unavailable_error\b|503\s+Service\s+Unavailable|Our servers are currently overloaded|\bmodel\s+[`"']?[A-Za-z0-9._:/-]{2,64}[`"']?\s+(?:is\s+)?(?:not\s+(?:found|available|supported)|does not exist|unavailable)/i;
+export const MODEL_UNAVAILABLE_ERROR_RE = /\bunknown provider for model\b|\bmodel_not_found\b|\bauth_not_found\b|\bauth_unavailable\b|\bno auth available\b|\bno available accounts\b|\ball accounts (?:are )?(?:disabled|exhausted|unavailable)\b|\ball\s+credentials\s+for\s+model\b(?:[^.\n]|\.(?=\d)){0,80}\bcooling\s+down|\brate_limit_error\b|\brequest\s+rejected\s*\(429\)|\bexceed\s+your\s+account['’]?s?\s+rate\s+limit|\bprovider (?:is )?(?:disabled|unavailable)\b|\bunsupported model\b|\binvalid model\b|\bdoes not have access to model\b|\bselected model is at capacity\b|\bmodel is (?:currently )?at capacity\b|\bmodel_capacity_exhausted\b|\bprefill_queue_overloaded\b|\bserver_overloaded\b|\bserver_is_overloaded\b|\bservice_unavailable_error\b|503\s+Service\s+Unavailable|Our servers are currently overloaded|\bmodel\s+[`"']?[A-Za-z0-9._:/-]{2,64}[`"']?\s+(?:is\s+)?(?:not\s+(?:found|available|supported)|does not exist|unavailable)/i;
 
 export const PROVIDER_ENV_CONFIG_ERROR_RE = /\bmissing environment variable:\s*[`"']?[A-Z][A-Z0-9_]*[`"']?/i;
 
@@ -23,7 +25,8 @@ export function isProviderEnvOrConfigError(text) {
   return PROVIDER_ENV_CONFIG_ERROR_RE.test(String(text ?? ""));
 }
 
-const RATE_LIMIT_OR_COOLDOWN_RE = /\ball\s+credentials\s+for\s+model\b[^.\n]{0,80}\bcooling\s+down|\brate[_ -]?limit(?:_error)?\b|\brequest\s+rejected\s*\(429\)|\b(?:http|status(?:\s+code)?)\s*429\b|\bexceed\s+your\s+account['’]?s?\s+rate\s+limit/i;
+export const POOL_COOLDOWN_ERROR_RE = /\ball\s+credentials\b(?:[^.\n]|\.(?=\d)){0,80}\bcooling\s+down|\bcredential_quota\b|\bmodel_cooldown\b/i;
+const RATE_LIMIT_OR_COOLDOWN_RE = /\ball\s+credentials\s+for\s+model\b(?:[^.\n]|\.(?=\d)){0,80}\bcooling\s+down|\brate[_ -]?limit(?:_error)?\b|\brequest\s+rejected\s*\(429\)|\b(?:http|status(?:\s+code)?)\s*429\b|\bexceed\s+your\s+account['’]?s?\s+rate\s+limit/i;
 const PROVIDER_FAILOVER_REASON_RE = /\[system\s+error\]|\b(?:api\s+error|request\s+rejected\s*\((?:429|50[234])\)|cooling\s+down|overloaded|service_unavailable|auth_unavailable|usage\s+limit|out\s+of\s+credits|unblock-session-error|session\s+hit\s+an\s+error|quota\s+(?:exceeded|limit))\b/i;
 const MENTIONED_MODEL_ID_RE = /\bmodel\s+[`"']?([a-z0-9][a-z0-9._:/-]*[-./:0-9][a-z0-9._:/-]*)[`"']?/i;
 
@@ -56,21 +59,92 @@ const UNCHECKED_FALLBACK_CANDIDATES = Object.freeze({
 
 const cacheByProxy = new Map();
 const modelFailureEvents = new Map();
+const providerCooldowns = new Map();
+
+function normalizeProviderId(provider, model = null) {
+  const raw = String(provider ?? "").trim().toLowerCase().split("/")[0];
+  if (raw) return raw;
+  return model ? inferProviderFamilyFromModel(model) : null;
+}
+
+export function parseRetryAfterMs(text, defaultMs = DEFAULT_PROVIDER_COOLDOWN_MS) {
+  const s = String(text ?? "");
+  const durMatch = /(?:retry\s+(?:after|in)|try\s+again\s+in|cooldown(?:\s+(?:for|of))?|wait(?:ing)?(?:\s+for)?)\s+(?:about\s+)?(?=\d+\s*[hms])(?:(\d+)\s*h(?:ours?)?\s*)?(?:(\d+)\s*m(?:in(?:ute)?s?)?\s*)?(?:(\d+)\s*s(?:ec(?:ond)?s?)?)?/i.exec(s);
+  if (durMatch && (durMatch[1] || durMatch[2] || durMatch[3])) {
+    const totalMs = (Number(durMatch[1] || 0) * 3600 + Number(durMatch[2] || 0) * 60 + Number(durMatch[3] || 0)) * 1000;
+    if (totalMs > 0) return Math.min(MAX_PROVIDER_COOLDOWN_MS, totalMs);
+  }
+  const headerMatch = /\bretry-after\s*[:=]\s*(\d+)\b/i.exec(s);
+  if (headerMatch) {
+    const secs = Number(headerMatch[1]);
+    if (secs > 0) return Math.min(MAX_PROVIDER_COOLDOWN_MS, secs * 1000);
+  }
+  return defaultMs;
+}
+
+export function recordProviderCooldown(provider, { retryAfterMs = DEFAULT_PROVIDER_COOLDOWN_MS, reason = "rate_limit", now = Date.now() } = {}) {
+  const norm = normalizeProviderId(provider);
+  if (!norm) return null;
+  const ts = Number.isFinite(Number(now)) ? Number(now) : Date.now();
+  const rawMs = Number(retryAfterMs);
+  const ms = Math.max(1_000, Math.min(MAX_PROVIDER_COOLDOWN_MS, Number.isFinite(rawMs) && rawMs > 0 ? rawMs : DEFAULT_PROVIDER_COOLDOWN_MS));
+  const existing = providerCooldowns.get(norm);
+  const until = Math.max(existing && existing.until > ts ? existing.until : 0, ts + ms);
+  const entry = { until, reason: String(reason ?? "rate_limit").trim().toLowerCase() || "rate_limit", recordedAt: ts };
+  providerCooldowns.set(norm, entry);
+  return { provider: norm, ...entry };
+}
+
+export function clearProviderCooldown(provider = null) {
+  if (!provider) {
+    providerCooldowns.clear();
+    return;
+  }
+  const norm = normalizeProviderId(provider);
+  if (norm) providerCooldowns.delete(norm);
+}
+
+export function getProviderCooldown(provider, now = Date.now()) {
+  const norm = normalizeProviderId(provider);
+  if (!norm) return null;
+  const entry = providerCooldowns.get(norm);
+  if (!entry) return null;
+  const ts = Number.isFinite(Number(now)) ? Number(now) : Date.now();
+  if (entry.until <= ts) {
+    providerCooldowns.delete(norm);
+    return null;
+  }
+  return { provider: norm, ...entry };
+}
+
+export function getCoolingProviders(now = Date.now()) {
+  const ts = Number.isFinite(Number(now)) ? Number(now) : Date.now();
+  const out = [];
+  for (const [prov, entry] of providerCooldowns.entries()) {
+    if (!entry || entry.until <= ts) {
+      providerCooldowns.delete(prov);
+    } else {
+      out.push(prov);
+    }
+  }
+  return out.sort();
+}
 
 function telemetryKey(provider, model) {
   const normModel = String(model ?? "").trim().toLowerCase();
   if (!normModel) return null;
-  const rawProv = String(provider ?? "").trim().toLowerCase().split("/")[0] || inferProviderFamilyFromModel(normModel) || "unknown";
+  const rawProv = normalizeProviderId(provider, normModel) || "unknown";
   return `${rawProv}:${normModel}`;
 }
 
-export function recordModelTransientFailure(provider, model, kind = "overloaded", now = Date.now()) {
+export function recordModelTransientFailure(provider, model, kind = "overloaded", now = Date.now(), opts = null) {
   const key = telemetryKey(provider, model);
   if (!key) return 0;
   const ts = Number.isFinite(Number(now)) ? Number(now) : Date.now();
+  const normKind = String(kind ?? "overloaded").trim().toLowerCase() || "overloaded";
   const cutoff = ts - MODEL_FAILURE_WINDOW_MS;
   const existing = (modelFailureEvents.get(key) ?? []).filter((e) => e.at >= cutoff);
-  existing.push({ at: ts, kind: String(kind ?? "overloaded").trim().toLowerCase() || "overloaded" });
+  existing.push({ at: ts, kind: normKind });
   if (existing.length > MODEL_FAILURE_MAX_EVENTS) {
     existing.splice(0, existing.length - MODEL_FAILURE_MAX_EVENTS);
   }
@@ -78,6 +152,10 @@ export function recordModelTransientFailure(provider, model, kind = "overloaded"
   if (modelFailureEvents.size > MODEL_FAILURE_MAX_KEYS) {
     const oldestKey = modelFailureEvents.keys().next().value;
     if (oldestKey !== undefined) modelFailureEvents.delete(oldestKey);
+  }
+  if (opts?.poolExhausted === true || normKind === "rate_limit" || normKind === "cooldown" || normKind === "pool_exhausted") {
+    const retryAfterMs = opts?.retryAfterMs ?? parseRetryAfterMs(opts?.message, DEFAULT_PROVIDER_COOLDOWN_MS);
+    recordProviderCooldown(normalizeProviderId(provider, model), { retryAfterMs, reason: normKind, now: ts });
   }
   return existing.length;
 }
@@ -110,6 +188,7 @@ export function getModelDegradationPenalty(provider, model, now = Date.now()) {
 
 export function clearModelFailureTelemetry() {
   modelFailureEvents.clear();
+  providerCooldowns.clear();
 }
 
 export function isModelUnavailableError(text) {
@@ -177,6 +256,7 @@ export function proxyCacheKey(env) {
 export function clearProxyHealthCache() {
   cacheByProxy.clear();
   modelFailureEvents.clear();
+  providerCooldowns.clear();
 }
 
 export async function probeProxyAvailableProviders({
@@ -300,42 +380,47 @@ export async function probeProxyAvailableProviders({
 function baseRankModelForProvider(provider, modelId) {
   const m = String(modelId ?? "").toLowerCase();
   if (/image|auto-review|embedding|moderation|realtime|audio|transcrib|tts/.test(m)) return -100;
+  // Strip 8-digit YYYYMMDD snapshot date suffixes (e.g. claude-3-7-sonnet-20250219,
+  // claude-opus-4-20250514) before parsing semantic versions so snapshots can never
+  // outscore current flagship releases.
+  const clean = m.replace(/-\d{8}(?=$|[^0-9])/g, "");
   // The unversioned Opus 5 alias is retired. It can still appear in an older
   // CLIProxyAPI catalog, but must never be selected when 5.6 or 5.5 is absent
   // from the current preference list. The caller may still choose a different
   // provider rather than silently downgrading to this alias.
-  if (provider === "claude" && /^claude[-/]?opus[- ]?5$/.test(m)) return -100;
+  if (provider === "claude" && /^claude[-/]?opus[- ]?5$/.test(clean)) return -100;
   if (provider === "codex") {
-    const gv = /gpt-(\d+)(?:[.-](\d+))?/.exec(m);
+    const gv = /gpt-(\d{1,2})(?:[.-](\d{1,2}))?(?!\d)/.exec(clean);
     if (gv) {
       const major = Number(gv[1]) || 0;
       const minor = Number(gv[2]) || 0;
-      const tier = m.includes("astra") ? 95 : m.includes("sol") ? 90 : m.includes("terra") ? 70 : (m.includes("luna") || m.includes("mini") || m.includes("nano")) ? 25 : 60;
+      const tier = clean.includes("astra") ? 95 : clean.includes("sol") ? 90 : clean.includes("terra") ? 70 : (clean.includes("luna") || clean.includes("mini") || clean.includes("nano")) ? 25 : 60;
       return major * 100_000 + minor * 1_000 + tier * 10;
     }
-    if (/codex/.test(m)) return 350;
+    if (/codex/.test(clean)) return 350;
     return 200;
   }
   if (provider === "claude") {
-    const cv = /(?:opus|sonnet|haiku|fable)-(\d+)(?:[.-](\d+))?/.exec(m);
+    const cv = /(?:opus|sonnet|haiku|fable)-(\d{1,2})(?:[.-](\d{1,2}))?(?!\d)/.exec(clean)
+      ?? /claude-(\d{1,2})(?:[.-](\d{1,2}))?-(?:opus|sonnet|haiku)/.exec(clean);
     if (cv) {
       const major = Number(cv[1]) || 0;
       const minor = Number(cv[2]) || 0;
-      const tier = m.includes("opus") ? 95 : m.includes("fable") ? 80 : m.includes("sonnet") ? 70 : m.includes("haiku") ? 30 : 50;
-      const stalePenalty = (major < 5 || (major === 5 && minor < 5)) ? -200_000 : 0;
-      return major * 100_000 + minor * 1_000 + tier * 10 + stalePenalty;
+      if (major < 5 || (major === 5 && minor < 5)) return -100;
+      const tier = clean.includes("opus") ? 95 : clean.includes("fable") ? 80 : clean.includes("sonnet") ? 70 : clean.includes("haiku") ? 30 : 50;
+      return major * 100_000 + minor * 1_000 + tier * 10;
     }
-    if (/opus/.test(m)) return 420;
-    if (/sonnet/.test(m)) return 380;
-    if (/haiku/.test(m)) return 240;
+    if (/opus/.test(clean)) return 420;
+    if (/sonnet/.test(clean)) return 380;
+    if (/haiku/.test(clean)) return 240;
     return 200;
   }
   if (provider === "antigravity") {
-    const av = /gemini-(\d+)(?:[.-](\d+))?/.exec(m);
+    const av = /gemini-(\d{1,2})(?:[.-](\d{1,2}))?(?!\d)/.exec(clean);
     if (av) {
       const major = Number(av[1]) || 0;
       const minor = Number(av[2]) || 0;
-      const tier = m.includes("neon") ? 95 : (m.includes("carbon-high") || m.includes("pro")) ? 90 : m.includes("argon-high") ? 80 : m.includes("carbon") ? 75 : 60;
+      const tier = clean.includes("neon") ? 95 : (clean.includes("carbon-high") || clean.includes("pro")) ? 90 : clean.includes("argon-high") ? 80 : clean.includes("carbon") ? 75 : 60;
       return major * 100_000 + minor * 1_000 + tier * 10;
     }
     return 200;
@@ -384,6 +469,7 @@ export function pickHealthyProviderAndModel({
 } = {}) {
   const exhausted = new Set((exhaustedProviders instanceof Set ? [...exhaustedProviders] : (Array.isArray(exhaustedProviders) ? exhaustedProviders : []))
     .map((p) => String(p ?? "").trim().toLowerCase()).filter(Boolean));
+  for (const cooling of getCoolingProviders(now)) exhausted.add(cooling);
   const normFailedProv = String(failedProvider ?? inferProviderFamilyFromModel(failedModel) ?? "").trim().toLowerCase() || null;
   const normFailedModel = String(failedModel ?? "").trim().toLowerCase() || null;
   const allowed = new Set((allowedProviders ?? []).map((p) => String(p).trim().toLowerCase()).filter(Boolean));
@@ -408,7 +494,7 @@ export function pickHealthyProviderAndModel({
 
   // 1. Try another healthy model on the SAME provider first (only if proxy confirms
   //    at least one different model on that provider is live, and cross-provider was not forced).
-  if (!forceCrossProvider && normFailedProv && allowed.has(normFailedProv) && checked) {
+  if (!forceCrossProvider && normFailedProv && allowed.has(normFailedProv) && !exhausted.has(normFailedProv) && checked) {
     const sameProvModel = pickBestModel(normFailedProv, true);
     if (sameProvModel) {
       return { provider: normFailedProv, model: sameProvModel, sameProvider: true };

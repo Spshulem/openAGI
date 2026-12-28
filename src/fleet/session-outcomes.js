@@ -2,6 +2,7 @@
 // current turn, never a previous ask or a PR shared with another session.
 import { asksOwner, blockedOnSection } from "./classify.js";
 import { clampText, parsePaseoThreadKey, parsePrRef, prUrlForRef, redactSecrets } from "./contracts.js";
+import { classifyOptionEffects, computeOptionUndo } from "./decision-view.js";
 
 export const DEVICE_RETRY = "Done, retry";
 export const DEVICE_MESSAGE = "I completed the device step. Check the device connection again and retry the blocked verification. Report the result. This is not approval to merge, deploy or release.";
@@ -112,7 +113,7 @@ function prVerdict(pr) {
   return [state, ci].filter(Boolean).join(" · ");
 }
 
-export function sessionOutcome(question, { thread, row, pr, goal, classified, verified = false } = {}) {
+export function sessionOutcome(question, { thread, row, pr, goal, classified, verified = false, now = Date.now() } = {}) {
   const source = thread ?? row;
   const title = String(source?.title || question.contextSnapshot?.threadTitle || question.title || "")
     .replace(/^finished:\s*|:?\s+finished[.!]?$/gi, "").trim();
@@ -129,8 +130,22 @@ export function sessionOutcome(question, { thread, row, pr, goal, classified, ve
   const explicitDecisionLine = lines.findLast(line => OWNER_DECISION_LINE_RE.test(line));
   const ask = classified?.ask?.text || section?.owner?.at(-1)?.text || lines.findLast(line => asksOwner(line)) || explicitDecisionLine;
   const owner = Boolean(step || ask || verified || source?.meta?.blockedOnOwner || states.includes("needs-human") || states.includes("blocked_on_owner"));
-  const blocked = owner || states.some(state => waiting.test(state)) || section?.items?.length
-    || /\b(?:still blocked|blocked (?:on|by)|blocked:|waiting (?:on|for))\s/i.test(text);
+  const prClosedOrMerged = ["MERGED", "CLOSED"].includes(pr?.state);
+  const prRefNum = pr?.ref ? /#(\d+)$/.exec(String(pr.ref))?.[1] : null;
+  const askPrNums = ask ? [...String(ask).matchAll(/(?:\bPR\s*|#)(\d{1,7})\b/gi)].map((m) => m[1]) : [];
+  const askTargetsOtherPr = Boolean(prRefNum && askPrNums.length > 0 && !askPrNums.includes(prRefNum));
+  const mergeAskOnClosedPr = prClosedOrMerged && !askTargetsOtherPr && ask
+    && /^\s*(?:ready\s+to\s+merge\b[^?]*\??$|merge\s+(?:this|it|now|pr\s*#?\d+)?\s*\?$|should\s+(?:i|we)\s+merge\b)/i.test(String(ask))
+    && !/\b(?:deploy|release|prod(?:uction)?|publish|after\s+merge)\b/i.test(String(ask));
+  const blocked = !mergeAskOnClosedPr && (owner || states.some(state => waiting.test(state)) || section?.items?.length
+    || /\b(?:still blocked|blocked (?:on|by)|blocked:|waiting (?:on|for))\s/i.test(text));
+  const isSignInCodeWaitEarly = SIGN_IN_CODE_WAIT_RE.test(text);
+  // Don't emit an owner-blocker card for stale or unverified non-questions with zero actionable ask.
+  const agentAtMs = Date.parse(source?.lastAgentAt || question?.updatedAt || question?.createdAt || "");
+  const staleNoAsk = Number.isFinite(agentAtMs) && (now - agentAtMs) > 48 * 3600_000;
+  if (owner && !step && !isSignInCodeWaitEarly && !ask && !/\?/.test(text) && !/\b(?:send|approve|authorize|permission|sign[- ]?in|passkey|captcha)\b/i.test(text) && (!verified || staleNoAsk)) {
+    return null;
+  }
   const candidate = question.prRef || pr?.ref;
   const ref = parsePrRef(candidate) ? candidate : null;
   const verdict = prVerdict(pr);
@@ -177,6 +192,18 @@ export function sessionOutcome(question, { thread, row, pr, goal, classified, ve
   // verdict is useful even when the final agent message is just "Done".
   if ((!result || receipt.test(text)) && !(ref && verdict)) return null;
   if (!ref && (!parsePaseoThreadKey(question.threadKey) || source?.archived)) return null;
+  // Never bury a fresh affirmative merge-ready report for a DIFFERENT open PR inside an older merged PR's completed card.
+  const otherOpenPrMatch = /\b#(\d{3,7})\b([^.!?\n]{0,80})\bready\s+for\s+(?:your\s+)?merge\b([^.!?\n]{0,50})/i.exec(text);
+  const otherPrAffirmative = Boolean(otherOpenPrMatch
+    && !/\b(?:not|isn'?t|aren'?t|was|were|no\s+longer|never|already|merged|closed|blocked|until|before|if|whether)\b/i.test(otherOpenPrMatch[2])
+    && !/\b(?:but\s+is\s+now\s+closed|now\s+closed|already\s+merged|merged|not\s+yet)\b/i.test(otherOpenPrMatch[3]));
+  const refNum = ref ? /#(\d+)$/.exec(ref)?.[1] : null;
+  if (prClosedOrMerged && otherPrAffirmative && otherOpenPrMatch[1] !== refNum) {
+    return { kind: "blocker", owner: true, headline: `PR #${otherOpenPrMatch[1]} is ready for your merge`, device: false,
+      summary: clampSentences(result || text, 360), fact: `PR #${otherOpenPrMatch[1]} is open and ready for your merge decision.`,
+      decision: `Review and merge PR #${otherOpenPrMatch[1]}?`, recommendation: `Open PR #${otherOpenPrMatch[1]} to review and approve the merge.`,
+      options: ["Answer question"], primary: { op: "open_chat", label: "Reply in chat", value: "open thread" } };
+  }
   const summary = [result, ref, verdict].filter(Boolean).join(" · ");
   return { kind: "completed", owner: false, headline, summary, fact: summary,
     sweep: sweep.test(title) || sweep.test(question.title ?? ""),
@@ -189,13 +216,73 @@ export function sessionOutcome(question, { thread, row, pr, goal, classified, ve
 // not let the generic option aligner turn a historic "Got it" into a button.
 export function applyOutcome(card, outcome) {
   const { kind, owner, headline, summary, fact, decision, recommendation, primary, options } = outcome;
+  const cleanOptions = Array.isArray(options)
+    ? options.filter((o) => typeof o === "string" && o.trim() && !/^(?:got it|answer question|open thread|dismiss|later)$/i.test(o.trim()))
+    : [];
+  // Build a fresh v2 decisionView from the verified outcome (never carrying over stale "Got it" completion text).
+  const nextDecisionView = owner
+    ? {
+        version: 2,
+        kind: outcome.device ? "hands_on" : (cleanOptions.length ? "choose" : "approve"),
+        ask: decision || headline,
+        today: summary || fact || null,
+        heldUp: headline || null,
+        goal: { title: headline || null, text: summary || null, unknown: !summary },
+        status: {
+          done: [],
+          blocked: fact ? [fact] : [],
+          unverified: [],
+          prs: card?.prRef ? [{ ref: card.prRef, title: null, facts: [] }] : [],
+          unknown: !fact && !card?.prRef
+        },
+        decision: {
+          question: decision || headline,
+          options: cleanOptions.map((label) => {
+            const isHold = /^(?:hold|wait|later)\b/i.test(label);
+            const effects = (outcome.device || isHold)
+              ? []
+              : classifyOptionEffects(`${label} ${decision || ""}`, "answer", false);
+            const undo = outcome.device || isHold
+              ? "easy"
+              : (effects.length ? computeOptionUndo(effects) : null);
+            const undoHow = undo === "easy"
+              ? "Reply to redirect the agent"
+              : (undo === "hard" && effects.includes("merge") ? "Revert the merge commit" : null);
+            return {
+              value: label,
+              label,
+              consequence: outcome.device ? "Tells the agent the device is ready so it retries verification." : null,
+              after: outcome.device ? "The agent checks the device connection again and retries the blocked step." : null,
+              tradeoff: null,
+              undo,
+              undoHow,
+              notChecked: null,
+              recommendedBecause: null,
+              effects,
+              adminBypass: false,
+              recommended: false
+            };
+          }),
+          unknown: !decision
+        },
+        recommendation: {
+          option: null,
+          label: null,
+          why: recommendation || null,
+          unknown: !recommendation
+        },
+        unknowns: [],
+        evidence: Array.isArray(card?.decisionView?.evidence) ? card.decisionView.evidence : []
+      }
+    : null;
   return {
     ...card, kind, kindLabel: owner ? "Needs you" : kind === "waiting" ? "Waiting" : "Result",
     headline, decisionHeadline: headline, decisionFact: fact, summary, recommendation,
     needsYou: owner, ownerBlocker: owner, askType: owner ? "decision" : "fyi",
     brief: { context: headline, currentState: summary, decision },
-    decisionView: null, decisionAction: primary, primaryAction: primary,
-    decisionContext: null, questionItems: undefined, questionItemsSummary: undefined,
+    decisionView: nextDecisionView, decisionAction: primary, primaryAction: primary,
+    decisionContext: null,
+    questionItems: undefined, questionItemsSummary: undefined,
     extraActions: kind === "completed" && primary.op !== "archive_session" ? card.extraActions : [],
     secondaryAction: { op: "dismiss", label: "Dismiss", value: "dismiss", destructive: false },
     options, suggestedReplies: [], canReply: Boolean(card.threadKey),

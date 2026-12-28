@@ -290,6 +290,7 @@ test("Product Theory card uses concise title, humanizes tables, extracts owner d
     status: "open",
     id: "fq_pt_vague"
   }, {
+    now,
     threadsByKey: new Map([[ptKey, {
       key: ptKey,
       title: "Product Theory — status note",

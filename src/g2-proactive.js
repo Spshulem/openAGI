@@ -4,7 +4,7 @@ import { resolveDataDir } from "./data-dir.js";
 import { readJsonFile, writeJsonAtomic } from "./file-utils.js";
 import { lifelogState, lifelogDispatch, pruneLifelog, moments, reviewLifelog } from "./conversation-lifelog.js";
 import { isSuppressedByQuietCadence } from "./fleet/preferences.js";
-import { SupervisorWalkthrough, WalkthroughError } from "./fleet/walkthrough.js";
+import { SupervisorWalkthrough, WalkthroughError, classifyG2ActionSafety, extractPrStories, buildSameDecisionGroup } from "./fleet/walkthrough.js";
 import { deliveryOutcome } from "./fleet/contracts.js";
 
 const DAY = 86400_000;
@@ -317,25 +317,68 @@ export class G2Proactive {
     if (source && source.sourceRef?.kind !== "fleet") reject("Supervisor question not available", 404);
     const supervisor = this.runtime?.fleetSupervisor;
     if ((!source && !walkthroughItem) || (source && source.sourceRef?.kind !== "fleet") || !supervisor?.answerQuestion) reject("Supervisor unavailable", 503);
+    const safety = classifyG2ActionSafety(item ?? walkthroughItem, body.answer);
+    const groupIds = safety === "safe"
+      ? (item?.sameDecisionGroup?.questionIds ?? walkthroughItem?.sameDecisionGroup?.questionIds ?? [])
+      : [];
+    const isGrouped = groupIds.length > 1;
+    // Hard Red Line items NEVER fan out across targets.
+    if (safety === "hard_red_line" && body.confirmed === false) {
+      return { ok: false, outcome: "refused", retry: false, detail: "Confirmation required for this high-impact action.", autoAdvance: false };
+    }
     const result = await supervisor.answerQuestion(questionId, body.answer);
-    if (!result) return { ok: false, outcome: "closed", retry: false, detail: "This question was already answered or closed." };
+    if (!result) return { ok: false, outcome: "closed", retry: false, detail: "This question was already answered or closed.", autoAdvance: false };
     const outcome = deliveryOutcome(result.delivery) ?? (result.question?.status === "open" ? "refused" : "delivered");
     const detail = clean(result.delivery?.detail ?? "", 200);
     if (outcome === "queued") {
       // Accepted: it sends when the agent's thread is free. Not a failure,
       // and answering again would queue a duplicate.
       n.marks[body.id] = { ...(n.marks[body.id] ?? {}), seen: true };
+      let fannedOutCount = 1;
+      if (isGrouped) {
+        const extraIds = groupIds.filter(qid => qid !== questionId);
+        const fleetQs = new Map((supervisor.getState?.()?.questions ?? []).map(q => [q.id, q]));
+        for (const extraId of extraIds) {
+          if (classifyG2ActionSafety(fleetQs.get(extraId), body.answer) !== "safe") continue;
+          try {
+            const extraRes = await supervisor.answerQuestion(extraId, body.answer);
+            if (extraRes && (deliveryOutcome(extraRes.delivery) ?? (extraRes.question?.status === "open" ? "refused" : "delivered")) !== "refused") fannedOutCount++;
+          } catch { /* primary already accepted; extra stays open if failed */ }
+        }
+      }
       this.save();
-      return { ok: true, outcome, retry: false, detail: detail || "Queued; it sends when the agent's thread is free." };
+      const next = this.nextDeckPreview(n, body.id);
+      return { ok: true, outcome, retry: false, fannedOutCount, autoAdvance: safety === "safe", nextItem: next, detail: detail || (fannedOutCount > 1 ? `Queued for ${fannedOutCount} threads.` : "Queued; it sends when the agent's thread is free.") };
     }
-    if (outcome === "ambiguous") return { ok: false, outcome, retry: false, detail: detail || "It may have reached the agent, but delivery was not confirmed." };
-    if (outcome === "refused" || result.question?.status === "open") return { ok: false, outcome: "refused", retry: true, detail: detail || "Not sent; the question stays open." };
+    if (outcome === "ambiguous") return { ok: false, outcome, retry: false, detail: detail || "It may have reached the agent, but delivery was not confirmed.", autoAdvance: false };
+    if (outcome === "refused" || result.question?.status === "open") return { ok: false, outcome: "refused", retry: true, detail: detail || "Not sent; the question stays open.", autoAdvance: false };
     if (source) {
       try { this.runtime?.outreach?.resolve?.(source.id, { action: body.answer, by: "g2" }, { status: "acted" }); } catch { /* the mirror resolves it on the next refresh */ }
     }
     n.marks[body.id] = { ...(n.marks[body.id] ?? {}), dismissed: true };
+    let fannedOutCount = 1;
+    if (isGrouped) {
+      const extraIds = groupIds.filter(qid => qid !== questionId);
+      const fleetQs = new Map((supervisor.getState?.()?.questions ?? []).map(q => [q.id, q]));
+      for (const extraId of extraIds) {
+        if (classifyG2ActionSafety(fleetQs.get(extraId), body.answer) !== "safe") continue;
+        try {
+          const extraRes = await supervisor.answerQuestion(extraId, body.answer);
+          const extraOutcome = extraRes ? (deliveryOutcome(extraRes.delivery) ?? (extraRes.question?.status === "open" ? "refused" : "delivered")) : null;
+          if (extraOutcome === "delivered" || extraOutcome === "queued") {
+            fannedOutCount++;
+            const extraSource = mirrored.find(i => i.sourceRef?.kind === "fleet" && i.sourceRef.id === extraId);
+            if (extraSource && extraOutcome === "delivered") {
+              try { this.runtime?.outreach?.resolve?.(extraSource.id, { action: body.answer, by: "g2" }, { status: "acted" }); } catch { /* mirror resolves on refresh */ }
+              n.marks[extraSource.id] = { ...(n.marks[extraSource.id] ?? {}), dismissed: true };
+            }
+          }
+        } catch { /* primary succeeded; keep failed extras open */ }
+      }
+    }
     this.save();
-    return { ok: true, outcome: "delivered", retry: false, detail: detail || "Delivered to the agent." };
+    const next = this.nextDeckPreview(n, body.id);
+    return { ok: true, outcome: "delivered", retry: false, fannedOutCount, autoAdvance: safety === "safe", nextItem: next, detail: detail || (fannedOutCount > 1 ? `Delivered to ${fannedOutCount} threads.` : "Delivered to the agent.") };
   }
   // Acts on an enriched Supervisor card from the glasses (for example safe
   // preflight PR merge, Have agent fix CI, defer, or progressive preference).
@@ -352,17 +395,26 @@ export class G2Proactive {
     if (!cardId) reject("Supervisor card not available", 404);
     const supervisor = this.runtime?.fleetSupervisor;
     if (!supervisor?.actCard) reject("Supervisor unavailable", 503);
+    const safety = classifyG2ActionSafety(item ?? walkthroughItem, cardOp);
+    if (safety === "hard_red_line" && body.confirmed === false) {
+      return { ok: false, status: "confirmation_required", detail: "Confirmation required for this high-impact action.", autoAdvance: false };
+    }
     const result = await supervisor.actCard(cardId, { op: cardOp, ...(typeof body.value === "string" && body.value.trim() ? { value: clean(body.value, 120) } : {}) });
     if (!result) reject("Supervisor card already closed", 409);
     if (result.ok === false) {
-      return { ok: false, status: clean(result.status ?? "blocked", 40), detail: clean(result.detail ?? "Action halted; check PR or session state", 220) };
+      return { ok: false, status: clean(result.status ?? "blocked", 40), detail: clean(result.detail ?? "Action halted; check PR or session state", 220), autoAdvance: false };
     }
     if (!body.id.startsWith("card:")) {
       try { this.runtime?.outreach?.resolve?.(body.id, { action: cardOp, by: "g2" }, { status: "acted" }); } catch { /* resolved on next refresh */ }
     }
     n.marks[body.id] = { ...(n.marks[body.id] ?? {}), dismissed: true };
     this.save();
-    return { ok: true, status: clean(result.status ?? "done", 40), detail: clean(result.detail ?? result.summary ?? "Done", 220) };
+    return { ok: true, status: clean(result.status ?? "done", 40), detail: clean(result.detail ?? result.summary ?? "Done", 220), autoAdvance: safety === "safe", nextItem: this.nextDeckPreview(n, body.id) };
+  }
+  nextDeckPreview(n, completedId) {
+    const next = this.feed(n).find(i => i.id !== completedId && i.supervisor);
+    if (!next) return null;
+    return { id: next.id, title: next.title, ...(next.prRef ? { prRef: next.prRef } : {}), safety: next.safety ?? "hard_red_line" };
   }
   walkthroughTarget(id) {
     if (typeof id !== "string" || !id) return null;
@@ -454,14 +506,39 @@ export class G2Proactive {
         // paths; glasses only support fixed choices that complete an answer.
         const options = fleet ? (Array.isArray(i.actions) ? i.actions : []).filter(a => typeof a === "string" && a
           && !["dismiss", "answer question", "review plan"].includes(a.toLowerCase())).map(a => clean(a, 40)).slice(0, 4) : [];
-        const cardFields = card ? {
-          cardId: clean(card.id, 120),
-          ...(card.kind ? { cardKind: clean(card.kind, 40) } : {}),
-          ...(formatPmBrief(card) ? { pmBrief: formatPmBrief(card) } : {}),
-          ...(card.primaryAction?.label ? { primaryLabel: clean(card.primaryAction.label, 40) } : {}),
-          ...(card.prRef ? { prRef: clean(card.prRef, 80) } : {}),
-          ...(card.ciState ? { ciState: clean(card.ciState, 24) } : {})
-        } : {};
+        const cardFields = card ? (() => {
+          const safety = classifyG2ActionSafety(card);
+          const prStories = extractPrStories(card);
+          const sameDecisionGroup = buildSameDecisionGroup(card, safety);
+          const reviewedAt = clean(card.reviewedAt ?? card.updatedAt ?? card.createdAt ?? "", 64) || null;
+          const goal = clean(card.brief?.context ?? "", 300) || null;
+          const evidence = [clean(card.brief?.currentState ?? "", 220), clean(card.brief?.whatChanged ?? "", 360)].filter(Boolean).join(" ") || null;
+          const decision = clean(card.brief?.decision ?? "", 300) || null;
+          const recommendation = clean(card.recommendation ?? "", 240) || null;
+          const choices = Array.isArray(card.choices) ? card.choices.slice(0, 5).map(c => clean(c, 60)).filter(Boolean) : undefined;
+          return {
+            cardId: clean(card.id, 120),
+            ...(card.kind ? { cardKind: clean(card.kind, 40) } : {}),
+            ...(formatPmBrief(card) ? { pmBrief: formatPmBrief(card) } : {}),
+            ...(card.primaryAction?.label ? { primaryLabel: clean(card.primaryAction.label, 40) } : {}),
+            ...(card.prRef ? { prRef: clean(card.prRef, 80) } : {}),
+            ...(card.ciState ? { ciState: clean(card.ciState, 24) } : {}),
+            ...(goal ? { goal } : {}),
+            ...(evidence ? { evidence } : {}),
+            ...(decision ? { decision } : {}),
+            ...(recommendation ? { recommendation } : {}),
+            ...(choices?.length ? { choices } : {}),
+            ...(prStories.length ? { prStories } : {}),
+            ...(sameDecisionGroup ? { sameDecisionGroup } : {}),
+            ...(reviewedAt ? { reviewedAt } : {}),
+            ...(card.freshness ? { freshness: clean(card.freshness, 40) } : {}),
+            safety,
+            autoAdvance: safety === "safe"
+          };
+        })() : (() => {
+          const safety = classifyG2ActionSafety({ title: i.title, summary: i.summary, options });
+          return { safety, autoAdvance: safety === "safe" };
+        })();
         if (selected.has(category) || (fleet && n.settings.supervisorOnly)) items.push({ id: i.id, title: clean(i.title, 160), summary: clean(i.summary, coding ? 1000 : 400), category,
           important: i.needsDecision === true || coding, at: Date.parse(i.createdAt) || this.now(),
           action: fleet && options.length ? "answer-fleet" : (card?.primaryAction ? "act-fleet-card" : "review-on-main"),
@@ -473,6 +550,14 @@ export class G2Proactive {
           if (!card?.id || seenCardIds.has(card.id)) continue;
           seenCardIds.add(card.id);
           const brief = formatPmBrief(card);
+          const safety = classifyG2ActionSafety(card);
+          const prStories = extractPrStories(card);
+          const sameDecisionGroup = buildSameDecisionGroup(card, safety);
+          const reviewedAt = clean(card.reviewedAt ?? card.updatedAt ?? card.createdAt ?? "", 64) || null;
+          const goal = clean(card.brief?.context ?? "", 300) || null;
+          const evidence = [clean(card.brief?.currentState ?? "", 220), clean(card.brief?.whatChanged ?? "", 360)].filter(Boolean).join(" ") || null;
+          const decision = clean(card.brief?.decision ?? "", 300) || null;
+          const recommendation = clean(card.recommendation ?? "", 240) || null;
           items.push({
             id: `card:${clean(card.id, 120)}`,
             title: clean(card.headline || card.title || "Supervisor update", 160),
@@ -490,7 +575,17 @@ export class G2Proactive {
             ...(card.questionId ? { questionId: clean(card.questionId, 80) } : {}),
             ...(card.threadKey ? { threadKey: clean(card.threadKey, 120) } : {}),
             ...(card.prRef ? { prRef: clean(card.prRef, 80) } : {}),
-            ...(card.ciState ? { ciState: clean(card.ciState, 24) } : {})
+            ...(card.ciState ? { ciState: clean(card.ciState, 24) } : {}),
+            ...(goal ? { goal } : {}),
+            ...(evidence ? { evidence } : {}),
+            ...(decision ? { decision } : {}),
+            ...(recommendation ? { recommendation } : {}),
+            ...(prStories.length ? { prStories } : {}),
+            ...(sameDecisionGroup ? { sameDecisionGroup } : {}),
+            ...(reviewedAt ? { reviewedAt } : {}),
+            ...(card.freshness ? { freshness: clean(card.freshness, 40) } : {}),
+            safety,
+            autoAdvance: safety === "safe"
           });
         }
       }

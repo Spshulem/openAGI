@@ -421,7 +421,11 @@ struct FleetSearchPaletteHost: View {
               FleetSearchResultRow(result: result, selected: model.selectedID == result.id)
                 .id(result.id)
                 .contentShape(Rectangle())
-                .onHover { inside in if inside { model.hover(result.id) } }
+                .onHover { inside in
+                  if inside, !WorkspaceScrollActivity.isLiveScrolling {
+                    model.hover(result.id)
+                  }
+                }
                 .onTapGesture { activate(result.id) }
             }
           }

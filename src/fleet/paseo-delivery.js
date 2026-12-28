@@ -4,6 +4,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
 import { writeJsonAtomic } from "../file-utils.js";
 import { clampText, redactSecrets, shortHash } from "./contracts.js";
+import { isGoalCompatibleWithThread } from "./active-work.js";
 import { withPaseo, hostApi, providerLimitNotice } from "./sources/paseo.js";
 import { attachmentManifest, filesFingerprint } from "./handoff-blobs.js";
 import { enforceCreatedPaseoSessionSettings } from "./paseo-settings.js";
@@ -142,13 +143,14 @@ const hostUsageCache = new WeakMap();
 const HOST_USAGE_TTL_MS = 5 * 60_000;
 
 export function parseModelVersionScore(modelId, provider = "") {
-  const raw = String(modelId ?? "").toLowerCase();
+  const raw = String(modelId ?? "").toLowerCase().replace(/-\d{8}(?=$|[^0-9])/g, "");
   const prov = String(provider ?? "").toLowerCase();
   let major = 0;
   let minor = 0;
-  const claudeVer = /(?:opus|sonnet|haiku|fable)-(\d+)(?:[.-](\d+))?/.exec(raw);
-  const gptVer = /gpt-(\d+)(?:[.-](\d+))?/.exec(raw);
-  const geminiVer = /gemini-(\d+)(?:[.-](\d+))?/.exec(raw);
+  const claudeVer = /(?:opus|sonnet|haiku|fable)-(\d{1,2})(?:[.-](\d{1,2}))?(?!\d)/.exec(raw)
+    ?? /claude-(\d{1,2})(?:[.-](\d{1,2}))?-(?:opus|sonnet|haiku)/.exec(raw);
+  const gptVer = /gpt-(\d{1,2})(?:[.-](\d{1,2}))?(?!\d)/.exec(raw);
+  const geminiVer = /gemini-(\d{1,2})(?:[.-](\d{1,2}))?(?!\d)/.exec(raw);
   const match = claudeVer || gptVer || geminiVer;
   if (match) {
     major = Number(match[1]) || 0;
@@ -219,12 +221,12 @@ export function selectBestPaseoModel(providerEntry, { usageCounts = null, prefer
     const id = String(m.id).toLowerCase();
     if (/^claude[-/]?opus[- ]?5$/.test(id)) return false;
     if (hasGen55PlusClaude) {
-      if (/(?:opus|sonnet|haiku)-4\b/.test(id)) return false;
+      if (/^claude-3(?:[.-]|$)|(?:opus|sonnet|haiku)-[34]\b/.test(id)) return false;
       const m5 = /(?:opus|sonnet|haiku)-5(?:[-.](\d+))?(?:\[|$|-)/.exec(id);
       if (m5 && (m5[1] === undefined || Number(m5[1]) < 5)) return false;
       return true;
     }
-    return !hasGen5PlusClaude || !/(?:opus|sonnet|haiku)-4\b/.test(id);
+    return !hasGen5PlusClaude || !/^claude-3(?:[.-]|$)|(?:opus|sonnet|haiku)-[34]\b/.test(id);
   });
   const excluded = new Set((Array.isArray(excludeModelIds) ? excludeModelIds : [excludeModelIds])
     .map((id) => String(id ?? "").trim().toLowerCase()).filter(Boolean));
@@ -399,6 +401,81 @@ export function titlesMatchForFailover(sourceTitle, candidateTitle) {
     return overlap >= Math.ceil(Math.min(srcTokens.length, candTokens.size) * 0.75);
   }
   return false;
+}
+
+const paseoAutoResumeCache = new Map();
+const PASEO_AUTO_RESUME_ERROR_CACHE_MS = 15_000;
+
+export function clearPaseoAutoResumeCache() {
+  paseoAutoResumeCache.clear();
+}
+
+// Checks whether the Paseo `auto-resume` plugin is enabled and running on the
+// target host. Returns { active: true } when confirmed running, { active: false }
+// when plugin listing succeeded for that host and `auto-resume` is missing,
+// disabled, or failed, and { active: null } when plugin state cannot be verified
+// (so callers safely fail closed and avoid double-switching).
+export async function checkPaseoAutoResumeActive({
+  config,
+  serverId = "local",
+  factory,
+  now = Date.now(),
+  cacheMs = 60_000,
+  forceRefresh = false
+} = {}) {
+  if (!config?.paseo?.enabled) {
+    return { active: null, detail: "Paseo is not enabled." };
+  }
+  const targetServerId = String(serverId ?? "").trim() || "local";
+  const cacheKey = `${config.paseo.url ?? "ws://127.0.0.1:6767/ws"}|${targetServerId}`;
+  const useCache = !factory && cacheMs > 0;
+  if (useCache && !forceRefresh) {
+    const cached = paseoAutoResumeCache.get(cacheKey);
+    if (cached && now >= cached.at && (now - cached.at) < cached.ttlMs) {
+      return cached.result;
+    }
+  }
+  let result;
+  try {
+    result = await withPaseo(config, async (client, signal) => {
+      const selfServerId = client?.getLastServerInfoMessage?.()?.serverId ?? null;
+      let api = null;
+      if (typeof client?.hosts?.list === "function") {
+        api = await hostApi(client, targetServerId);
+      } else if (targetServerId === "local" || (selfServerId && selfServerId === targetServerId)) {
+        api = client;
+      } else {
+        return { active: null, detail: "plugin list unavailable for remote host" };
+      }
+      if (api === client && targetServerId !== "local" && selfServerId && selfServerId !== targetServerId) {
+        return { active: null, detail: "plugin list unavailable for remote host" };
+      }
+      if (typeof api?.listPlugins !== "function") {
+        return { active: null, detail: targetServerId === "local" ? "plugin list unavailable" : "plugin list unavailable for remote host" };
+      }
+      const plugins = await api.listPlugins();
+      signal?.throwIfAborted?.();
+      if (!Array.isArray(plugins)) {
+        return { active: null, detail: "unexpected plugin list response" };
+      }
+      const plugin = plugins.find((p) => p?.id === "auto-resume");
+      if (!plugin) {
+        return { active: false, detail: "auto-resume plugin not installed on host" };
+      }
+      if (plugin.enabled !== false && plugin.status === "running") {
+        return { active: true, detail: "auto-resume plugin running on host" };
+      }
+      const state = plugin.enabled === false ? "disabled" : (plugin.status || "inactive");
+      return { active: false, detail: `auto-resume plugin is ${state} on host` };
+    }, factory);
+  } catch (err) {
+    result = { active: null, detail: clampText(redactSecrets(String(err?.message ?? "plugin check failed")), 160) };
+  }
+  if (useCache) {
+    const ttlMs = result.active === null ? Math.min(cacheMs, PASEO_AUTO_RESUME_ERROR_CACHE_MS) : cacheMs;
+    paseoAutoResumeCache.set(cacheKey, { at: now, ttlMs, result });
+  }
+  return result;
 }
 
 // Reads one Paseo session by id, whatever its age or place in a list.
@@ -767,8 +844,13 @@ export async function failoverPaseoSessionProvider({
     }
 
     const prLine = thread?.prRefs?.length ? `Linked PR(s): ${thread.prRefs.slice(0, 3).join(", ")}\n` : "";
-    const goalLine = goalContext?.goal
-      ? `Tracked Goal: ${formatFailoverExcerpt(goalContext.goal, 1500)}\nDefinition of Done: ${formatFailoverExcerpt(goalContext.doneCriteria || "Verify all in-scope work is complete.", 2000)}\n`
+    const compatibleGoal = goalContext?.goal && isGoalCompatibleWithThread(goalContext, {
+      repo: thread?.repo ?? null,
+      prRef: thread?.prRefs?.[0] ?? null,
+      title: thread?.title ?? null
+    }) ? goalContext : null;
+    const goalLine = compatibleGoal
+      ? `Tracked Goal: ${formatFailoverExcerpt(compatibleGoal.goal, 1500)}\nDefinition of Done: ${formatFailoverExcerpt(compatibleGoal.doneCriteria || "Verify all in-scope work is complete.", 2000)}\n`
       : "";
     const prompt = [
       healthySleepingRespawn
@@ -1426,7 +1508,7 @@ export async function deliverPaseo(args = {}) {
   return receipt.files && result?.status === "sent" ? { ...result, uploadedFiles: receipt.files } : result;
 }
 
-async function deliverPaseoOnce({ config, thread, text, store, actionId, base, factory, ownerChoice = null, expectedPermissionId = null, images = null, recoverDisconnected = true, queue = false, holdOnPermission = false, noPermissionReply = false, supervisorOwnAnswer = false, files = null, blobs = null, receiptHolder = null } = {}) {
+async function deliverPaseoOnce({ config, thread, text, store, actionId, base, factory, ownerChoice = null, expectedPermissionId = null, images = null, recoverDisconnected = true, queue = false, holdOnPermission = false, noPermissionReply = false, supervisorOwnAnswer = false, files = null, blobs = null, receiptHolder = null, fastAck = false } = {}) {
   const blocked = detail => ({ status: "blocked", route: "paseo-send", actionId, detail });
   const ownerInitiated = OWNER_PLAYBOOKS.has(base?.playbook);
   const silentStuckRecovery = !ownerInitiated
@@ -1646,8 +1728,9 @@ async function deliverPaseoOnce({ config, thread, text, store, actionId, base, f
           const replyLower = cleanReply.toLowerCase();
           const exactAction = actions.find((a) => {
             const full = redactSecrets(String(a?.label ?? "")).trim().toLowerCase();
-            const clamped = clampText(redactSecrets(String(a?.label ?? "")), 40).trim().toLowerCase();
-            return full === replyLower || clamped === replyLower;
+            const wide = clampText(redactSecrets(String(a?.label ?? "")), 180).trim().toLowerCase();
+            const legacy = clampText(redactSecrets(String(a?.label ?? "")), 40).trim().toLowerCase();
+            return full === replyLower || wide === replyLower || legacy === replyLower;
           });
           const isAffirmative = exactAction
             ? exactAction.behavior === "allow"
@@ -1817,6 +1900,32 @@ async function deliverPaseoOnce({ config, thread, text, store, actionId, base, f
         ...(nonEmpty(response?.turnId) ? { turnId: response.turnId } : {}),
       };
       writeJsonAtomic(file, correlated);
+      if (ownerInitiated && fastAck === true && !statusCheckFor) {
+        const ackMessageId = correlated.clientMessageId ?? messageId;
+        const bgTimer = setTimeout(() => {
+          checkPaseoReceipt({
+            config,
+            thread,
+            store,
+            messageHash: correlated.messageHash,
+            messageId: ackMessageId,
+            factory,
+            timeoutMs: 20_000
+          }).catch(() => {});
+        }, 1_500);
+        bgTimer.unref?.();
+        return {
+          status: "sent",
+          route: "paseo-send",
+          actionId,
+          messageId: ackMessageId,
+          fastAck: true,
+          ...(correlated.providerMessageId ? { providerMessageId: correlated.providerMessageId } : {}),
+          ...(correlated.turnId ? { turnId: correlated.turnId } : {}),
+          ...(normalizedImages.length ? { attachedImages: normalizedImages.length } : {}),
+          detail: normalizedImages.length ? `Sent ${normalizedImages.length} image(s) to agent.` : "Sent to agent."
+        };
+      }
       const turnOutcome = await waitForPaseoTurn(ref, correlated, signal, save, {
         ownerInitiated: ownerInitiated || silentStuckRecovery,
         onSawOwn: () => { sawOwnBeforeAbort = true; }

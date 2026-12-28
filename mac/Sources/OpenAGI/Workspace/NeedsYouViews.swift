@@ -56,7 +56,7 @@ extension SupervisorNeedsYouBadge.Tone {
 
 /// One Needs You item in a list: a title and one line of why. The whole row
 /// is the click target; it selects the item and opens it in the inspector.
-struct NeedsYouRow: View {
+struct NeedsYouRow: View, Equatable {
   let title: String
   let reason: String?
   let badge: SupervisorNeedsYouBadge?
@@ -68,16 +68,25 @@ struct NeedsYouRow: View {
 
   @State private var isHovering = false
 
+  static func == (lhs: NeedsYouRow, rhs: NeedsYouRow) -> Bool {
+    lhs.title == rhs.title
+      && lhs.reason == rhs.reason
+      && lhs.badge == rhs.badge
+      && lhs.meta == rhs.meta
+      && lhs.isSelected == rhs.isSelected
+      && lhs.isUpdate == rhs.isUpdate
+  }
+
   var body: some View {
     Button(action: action) {
       HStack(alignment: .firstTextBaseline, spacing: WorkspaceTheme.Spacing.x2) {
         statusMark
-        VStack(alignment: .leading, spacing: 1) {
+        VStack(alignment: .leading, spacing: 2) {
           Text(title)
-            .font(WorkspaceTheme.Typography.body.weight(isUpdate ? .regular : .medium))
+            .font(WorkspaceTheme.Typography.body.weight(isUpdate ? .regular : .semibold))
             .foregroundStyle(isUpdate ? WorkspaceTheme.muted : WorkspaceTheme.ink)
-            .lineLimit(1)
-            .truncationMode(.tail)
+            .lineLimit(2)
+            .fixedSize(horizontal: false, vertical: true)
             .multilineTextAlignment(.leading)
           if let reason, !reason.isEmpty {
             Text(reason)
@@ -112,7 +121,14 @@ struct NeedsYouRow: View {
       .contentShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
     }
     .buttonStyle(.plain)
-    .onHover { isHovering = $0 }
+    .onHover { hovering in
+      if hovering {
+        guard !WorkspaceScrollActivity.isLiveScrolling else { return }
+        isHovering = true
+      } else {
+        isHovering = false
+      }
+    }
     .accessibilityElement(children: .combine)
     .accessibilityAddTraits(isSelected ? [.isSelected] : [])
     .accessibilityHint("Opens it in the inspector")

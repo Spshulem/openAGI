@@ -177,6 +177,9 @@ final class AppModel {
 
     private(set) var pendingActionsCount = 0
     private(set) var clarificationsCount = 0
+    /// Keeps an approval visible in the detail pane after a failed/terminal
+    /// decision removes it from the server's pending list.
+    var retainedApproval: PendingAction? = nil
 
     /// Shared 90s TTL tombstones so acted Needs You cards and approvals vanish
     /// instantaneously across Inbox, Supervisor, Projects, and badges without
@@ -322,6 +325,20 @@ final class AppModel {
         if let previous = rollback.previousFleetState {
             latestFleetState = Self.filterFleetState(previous, tombstones: activeActedCardIDs)
         }
+    }
+
+    @discardableResult
+    func acceptPendingActions(_ actions: [PendingAction], now: Date = Date()) -> [PendingAction] {
+        pruneExpiredTombstones(now: now)
+        let filtered = Self.filterPendingActions(actions, tombstones: activeActedApprovalIDs)
+        workspace.pendingActions = filtered
+        pendingActionsCount = filtered.count
+        return filtered
+    }
+
+    func retainConsumedApproval(_ action: PendingAction, now: Date = Date()) {
+        retainedApproval = action
+        _ = markApprovalActedOptimistically(id: action.id, now: now)
     }
 
     @discardableResult
@@ -856,10 +873,7 @@ final class AppModel {
         do {
             let actions = try await client.pendingActions(status: "pending")
             guard isActive, !Task.isCancelled else { return }
-            pruneExpiredTombstones()
-            let filtered = Self.filterPendingActions(actions, tombstones: activeActedApprovalIDs)
-            workspace.pendingActions = filtered
-            pendingActionsCount = filtered.count
+            _ = acceptPendingActions(actions)
             pendingActionsError = nil
         } catch {
             guard isActive, !Task.isCancelled else { return }
@@ -1017,6 +1031,48 @@ final class AppModel {
         } else {
             try? queue.move(to: parkedQueue)
         }
+    }
+
+    /// Live-reconciles a Supervisor chat decision pointer card against Inbox
+    /// tombstones and the latest fleet snapshot so handled/dismissed cards stop
+    /// showing an active "Review in Inbox" CTA immediately.
+    func liveResolvedStatus(for card: DecisionCardItem) -> String? {
+        if let existing = card.resolvedStatus?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !existing.isEmpty {
+            return existing
+        }
+        let tombstones = activeActedCardIDs
+        if tombstones.contains(card.id) { return "answered" }
+        let qid = card.questionId?.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let qid, !qid.isEmpty,
+           tombstones.contains(qid) || tombstones.contains("question:\(qid)") {
+            return "answered"
+        }
+        guard let fleet = latestFleetState else { return nil }
+        let openCards = ownerDecisions
+        let openQuestions = fleet.questions.filter(\.needsYou)
+        if let qid, !qid.isEmpty {
+            let stillOpenInCards = openCards.contains { c in
+                c.questionId == qid || c.id == qid || c.id == "question:\(qid)"
+            }
+            let stillOpenInQuestions = openQuestions.contains { $0.id == qid }
+            if !stillOpenInCards && !stillOpenInQuestions {
+                return "closed"
+            }
+            return nil
+        }
+        if card.id.hasPrefix("syn-") || card.id.hasPrefix("ac-") || card.id.hasPrefix("q-") {
+            let matchesID = openCards.contains { $0.id == card.id }
+            let tk = card.targetThreadKey?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let matchesThread: Bool = {
+                guard let tk, !tk.isEmpty else { return false }
+                return openCards.contains { $0.threadKey == tk || $0.threadKeys.contains(tk) }
+            }()
+            if !matchesID && !matchesThread {
+                return "closed"
+            }
+        }
+        return nil
     }
 
     private func invalidateRefresh() {

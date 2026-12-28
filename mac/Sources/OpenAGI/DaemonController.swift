@@ -127,6 +127,14 @@ final class DaemonController {
     env["HOST"] = "127.0.0.1"
     env["PORT"] = "43210"
     env["OPENAGI_COMPUTER_HELPER"] = bundleResources.appendingPathComponent("OpenAGIComputerHelper").path
+    let remoteHub = UserDefaults.standard.string(forKey: "outreachRemoteURL") ?? ""
+    if Self.shouldDisableLocalFleetSupervisor(
+      outreachRemoteURL: remoteHub,
+      allowLocalOverride: env["OPENAGI_ALLOW_LOCAL_FLEET_WITH_REMOTE_HUB"] == "1"
+    ) {
+      env["OPENAGI_FLEET_SUPERVISOR"] = "0"
+      env["OPENAGI_FLEET_MODE"] = "observe"
+    }
     proc.environment = env
 
     // Inherit the log file directly. A parent app crash must not leave the
@@ -433,6 +441,24 @@ final class DaemonController {
   /// zero-API-key CLIs (`claude`, `codex`, `bun`, `npm`, NVM/Volta/fnm/Homebrew)
   /// and `#!/usr/bin/env node` shims always resolve when OpenAGI.app is launched
   /// from Finder or Dock (where launchd provides only `/usr/bin:/bin:/usr/sbin:/sbin`).
+  /// When this Mac client points at a remote OpenAGI hub, never silently run a
+  /// duplicate local Fleet Supervisor against the same coding sessions.
+  nonisolated static func shouldDisableLocalFleetSupervisor(
+    outreachRemoteURL: String,
+    allowLocalOverride: Bool = false
+  ) -> Bool {
+    guard !allowLocalOverride else { return false }
+    let trimmed = outreachRemoteURL.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !trimmed.isEmpty,
+          let url = URL(string: trimmed),
+          let rawHost = url.host?.trimmingCharacters(in: CharacterSet(charactersIn: "[]")).lowercased(),
+          !rawHost.isEmpty else {
+      return false
+    }
+    let loopbackHosts: Set<String> = ["localhost", "127.0.0.1", "::1", "0.0.0.0"]
+    return !loopbackHosts.contains(rawHost)
+  }
+
   nonisolated static func enrichedDaemonPATH(
     basePATH: String?,
     homeDir: String,

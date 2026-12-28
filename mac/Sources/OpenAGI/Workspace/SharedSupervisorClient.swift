@@ -1007,8 +1007,8 @@ struct SyncedSupervisorMessage: Identifiable, Decodable, Equatable, Sendable {
     if let code = errorCode?.trimmingCharacters(in: .whitespacesAndNewlines), !code.isEmpty {
       return true
     }
-    let normalized = text
-      .trimmingCharacters(in: .whitespacesAndNewlines)
+    let trimmedStart = text.drop(while: \.isWhitespace)
+    let normalized = String(trimmedStart.prefix(64))
       .replacingOccurrences(of: "\u{2019}", with: "'")
       .lowercased()
     return normalized.hasPrefix("i couldn't complete that request")
@@ -2133,12 +2133,21 @@ final class SharedSupervisorClient: ObservableObject {
 
   @Published private(set) var messages: [SyncedSupervisorMessage] = [] {
     didSet {
+      messagesRevision &+= 1
       cachedThreadIndex = SupervisorThreadIndex(messages: messages)
+      cachedFeedMessages = messages.filter { $0.inThreadOnly != true && $0.threadDetail != true }
+      cachedMessageIndexById = Dictionary(
+        messages.enumerated().map { ($0.element.id, $0.offset) },
+        uniquingKeysWith: { first, _ in first }
+      )
     }
   }
   @Published private(set) var remoteThreadMessagesByRoot: [String: [SyncedSupervisorMessage]] = [:]
   @Published private(set) var loadingThreadRoots: Set<String> = []
+  private(set) var messagesRevision: UInt64 = 0
   private(set) var cachedThreadIndex: SupervisorThreadIndex = SupervisorThreadIndex(messages: [])
+  private(set) var cachedFeedMessages: [SyncedSupervisorMessage] = []
+  private(set) var cachedMessageIndexById: [String: Int] = [:]
   var threadIndex: SupervisorThreadIndex { cachedThreadIndex }
   private var streamPendingText: String? = nil
   private var streamFlushTask: Task<Void, Never>? = nil

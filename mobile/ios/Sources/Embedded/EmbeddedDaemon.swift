@@ -68,7 +68,35 @@ final class EmbeddedDaemon {
         if case .failed(let message) = state { throw EmbeddedDaemonError.failed(message) }
         if let startTask { return try await startTask.value }
         state = .starting
-        let task = Task.detached(priority: .userInitiated) { try await Self.launch() }
+        let task: Task<Int, Error>
+        do {
+            guard Self.isBundled else {
+                throw EmbeddedDaemonError.failed("This build doesn't include the on-phone runtime.")
+            }
+            let secrets = try EmbeddedSecrets.loadOrCreate()
+            let dataDir = Self.dataDirectory
+            try FileManager.default.createDirectory(at: dataDir, withIntermediateDirectories: true)
+            let port = isPortFree(Self.defaultPort) ? Self.defaultPort : freePort()
+            let daemonRoot = Self.daemonRoot
+            let entryPath = Self.entryPath
+            // Node reads its environment once, at start. Mutate process env on
+            // MainActor before spawning detached work to avoid POSIX setenv()
+            // racing with background Foundation/CFNetwork getenv() calls. Never
+            // mutate global HOME: OPENAGI_DATA_DIR already directs storage.
+            setenv("OPENAGI_DATA_DIR", dataDir.path, 1)
+            setenv("OPENAGI_AUTH_TOKEN", secrets.ownerToken, 1)
+            setenv("PORT", String(port), 1)
+            setenv("OPENAGI_TIME_ZONE", TimeZone.current.identifier, 1)
+            setenv("TZ", TimeZone.current.identifier, 1)
+            FileManager.default.changeCurrentDirectoryPath(daemonRoot)
+            task = Task.detached(priority: .userInitiated) {
+                try await Self.launch(port: port, entryPath: entryPath)
+            }
+        } catch {
+            let message = (error as? EmbeddedDaemonError)?.message ?? error.localizedDescription
+            state = .failed(message)
+            throw EmbeddedDaemonError.failed(message)
+        }
         startTask = task
         do {
             let port = try await task.value
@@ -104,28 +132,12 @@ final class EmbeddedDaemon {
         return nil
     }
 
-    nonisolated private static func launch() async throws -> Int {
-        guard isBundled else { throw EmbeddedDaemonError.failed("This build doesn't include the on-phone runtime.") }
+    nonisolated private static func launch(port: Int, entryPath: String) async throws -> Int {
         guard let handle = dlopen(frameworkPath, RTLD_NOW), let symbol = dlsym(handle, "node_start") else {
             throw EmbeddedDaemonError.failed("Couldn't load the on-phone runtime: \(String(cString: dlerror()))")
         }
         typealias NodeStart = @convention(c) (Int32, UnsafeMutablePointer<UnsafeMutablePointer<CChar>?>?) -> Int32
         let nodeStart = unsafeBitCast(symbol, to: NodeStart.self)
-
-        let secrets = try EmbeddedSecrets.loadOrCreate()
-        let dataDir = dataDirectory
-        try FileManager.default.createDirectory(at: dataDir, withIntermediateDirectories: true)
-        let port = isPortFree(defaultPort) ? defaultPort : freePort()
-
-        // Node reads its environment once, at start. Never mutate global HOME:
-        // OPENAGI_DATA_DIR already directs storage, and changing HOME races
-        // with Foundation/CFNetwork and corrupts NSHomeDirectory().
-        setenv("OPENAGI_DATA_DIR", dataDir.path, 1)
-        setenv("OPENAGI_AUTH_TOKEN", secrets.ownerToken, 1)
-        setenv("PORT", String(port), 1)
-        setenv("OPENAGI_TIME_ZONE", TimeZone.current.identifier, 1)
-        setenv("TZ", TimeZone.current.identifier, 1)
-        FileManager.default.changeCurrentDirectoryPath(daemonRoot)
 
         let argv = NodeArguments(["node", "--jitless", entryPath])
         let thread = Thread {
@@ -143,7 +155,7 @@ final class EmbeddedDaemon {
 
     nonisolated private static func waitForHealth(port: Int) async throws {
         let url = URL(string: "http://127.0.0.1:\(port)/health")!
-        let deadline = Date().addingTimeInterval(30)
+        let deadline = Date().addingTimeInterval(45)
         while Date() < deadline {
             if case .failed(let message) = await EmbeddedDaemon.shared.state { throw EmbeddedDaemonError.failed(message) }
             var request = URLRequest(url: url)

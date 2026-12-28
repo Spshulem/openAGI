@@ -127,6 +127,8 @@ final class SupervisorGlanceBuilderTests: XCTestCase {
         let count = 10
         let allSaved = expectation(description: "all queued glance publications finish")
         allSaved.expectedFulfillmentCount = count
+        let allReloaded = expectation(description: "all queued glance reloads finish")
+        allReloaded.expectedFulfillmentCount = count
         let seenSequences = OSAllocatedUnfairLock(initialState: [UInt64]())
         let reloadCount = OSAllocatedUnfairLock(initialState: 0)
 
@@ -150,11 +152,12 @@ final class SupervisorGlanceBuilderTests: XCTestCase {
                 },
                 onReload: {
                     reloadCount.withLock { $0 += 1 }
+                    allReloaded.fulfill()
                 }
             )
         }
 
-        let waiter = await XCTWaiter.fulfillment(of: [allSaved], timeout: 5)
+        let waiter = await XCTWaiter.fulfillment(of: [allSaved, allReloaded], timeout: 5)
         XCTAssertEqual(waiter, .completed)
         let seqs = seenSequences.withLock { $0 }
         XCTAssertEqual(seqs, seqs.sorted(), "publications must commit in strict monotonic order")

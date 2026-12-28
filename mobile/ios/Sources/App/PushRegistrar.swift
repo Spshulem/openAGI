@@ -613,6 +613,37 @@ extension SupervisorActivityPlaintext {
                 questionByThread[tk] = q
             }
         }
+        var cardByThread: [String: SupervisorCard] = [:]
+        for card in state.cards where card.needsYou {
+            let keys = card.threadKeys.isEmpty ? (card.threadKey.map { [$0] } ?? []) : card.threadKeys
+            for tk in keys where cardByThread[tk] == nil {
+                cardByThread[tk] = card
+            }
+        }
+        let unsafeQuickOpPattern = #"(?:merge|deploy|delete|remove|push|send_email|email|payment|charge|billing|transfer|submit|publish|prod)"#
+        func safeQuickAction(for card: SupervisorCard?) -> (label: String, op: String, value: String)? {
+            guard let card, !card.usesLiveMerge, !card.hasQuestionWalkthrough else { return nil }
+            let rawActions = DecisionContract.ownsActions(card)
+                ? DecisionContract.choices(for: card).filter { !$0.adminBypass }.map(\.action)
+                : NeedsYouActions(card: card).decisions
+            for action in rawActions {
+                if action.destructive || action.needsCustomInput { continue }
+                let op = action.op.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                let label = action.label.trimmingCharacters(in: .whitespacesAndNewlines)
+                let val = (action.value ?? action.label).trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !op.isEmpty, !label.isEmpty, label.count <= 20 else { continue }
+                if op == "merge" || op == "admin_merge" || op == "answer_items" || op == "open_chat" { continue }
+                let combined = "\(op) \(label) \(val)"
+                if combined.range(of: unsafeQuickOpPattern, options: [.regularExpression, .caseInsensitive]) != nil {
+                    continue
+                }
+                if ["dismiss", "defer", "later", "nudge", "retry", "fix_ci", "primary", "answer"].contains(op) {
+                    return (label, op, val)
+                }
+            }
+            return nil
+        }
+
         var counts = Counts()
         var rows: [Row] = []
         var seen = Set<String>()
@@ -649,14 +680,21 @@ extension SupervisorActivityPlaintext {
             let rawProject = (thread.project ?? thread.repo ?? thread.workspace ?? "").trimmingCharacters(in: CharacterSet(charactersIn: "# "))
             let project = rawProject.isEmpty ? nil : String((rawProject.split(separator: "/").last.map(String.init) ?? rawProject).prefix(32))
             let q = questionByThread[thread.key]
+            let card = cardByThread[thread.key]
             let step: String?
             if group == "you" {
-                step = (q?.decisionHeadline ?? q?.title ?? thread.watch?.waitingOn).map { String($0.prefix(70)) }
+                let candidate = SupervisorActivityPlaintext.Row.meaningfulDetail(card?.decisionHeadline)
+                    ?? SupervisorActivityPlaintext.Row.meaningfulDetail(q?.decisionHeadline)
+                    ?? SupervisorActivityPlaintext.Row.meaningfulDetail(card?.summary)
+                    ?? SupervisorActivityPlaintext.Row.meaningfulDetail(q?.title)
+                    ?? SupervisorActivityPlaintext.Row.meaningfulDetail(thread.watch?.waitingOn)
+                    ?? thread.pr?.ref
+                step = candidate.map { String($0.prefix(90)) }
             } else if group == "working" {
                 let candidate = thread.lastTool.map { "Tool: \($0)" } ?? thread.pr?.title ?? thread.branch ?? thread.reason
-                step = candidate.map { String($0.prefix(70)) } ?? "Working"
+                step = candidate.map { String($0.prefix(90)) } ?? "Working"
             } else if group == "blocked" {
-                step = (thread.reason ?? thread.blockers.first ?? thread.watch?.waitingOn).map { String($0.prefix(70)) }
+                step = (thread.reason ?? thread.blockers.first ?? SupervisorActivityPlaintext.Row.meaningfulDetail(thread.watch?.waitingOn)).map { String($0.prefix(90)) }
             } else if let prRef = thread.pr?.ref, !prRef.isEmpty {
                 let failing = thread.pr?.ci?.failing.count ?? 0
                 let pending = thread.pr?.ci?.pending.count ?? 0
@@ -670,21 +708,27 @@ extension SupervisorActivityPlaintext {
                     step = "Waiting on \(prRef)"
                 }
             } else {
-                step = (thread.watch?.waitingOn ?? thread.reason).map { String($0.prefix(70)) }
+                step = (SupervisorActivityPlaintext.Row.meaningfulDetail(thread.watch?.waitingOn) ?? thread.reason).map { String($0.prefix(90)) }
             }
+            let quick = group == "you" ? safeQuickAction(for: card) : nil
             let sinceDate = thread.watch?.since ?? thread.runningSince ?? thread.lastActivityAt
             rows.append(Row(
                 key: thread.key,
-                title: String(title.prefix(60)),
+                title: String(title.prefix(80)),
                 group: group,
                 waitingOn: step,
                 since: sinceDate.map { CachedISO8601Parser.format($0) },
                 project: project,
                 step: step,
                 harness: thread.kind,
-                questionId: group == "you" ? q?.id : nil,
+                questionId: group == "you" ? (q?.id ?? card?.questionId) : nil,
                 progressDone: nil,
-                progressTotal: nil
+                progressTotal: nil,
+                cardId: group == "you" ? card?.id : nil,
+                primaryLabel: quick?.label,
+                primaryOp: quick?.op,
+                primaryValue: quick?.value,
+                canQuickAct: quick != nil ? true : nil
             ))
         }
         let order: [String: Int] = ["you": 0, "blocked": 1, "working": 2, "waiting": 3]
@@ -696,16 +740,15 @@ extension SupervisorActivityPlaintext {
         }
         let topRows = Array(rows.prefix(3))
         let lead = topRows.first
-        let leadProject = lead?.project.map { " · \($0)" } ?? ""
         let headline: String
         if counts.you > 0 {
-            headline = "\(counts.you) need\(counts.you == 1 ? "s" : "") you\(leadProject)"
+            headline = "Needs you"
         } else if counts.blocked > 0 {
-            headline = "\(counts.blocked) blocked\(leadProject)"
+            headline = "Blocked"
         } else if counts.working > 0 {
-            headline = "\(counts.working) working\(leadProject)"
+            headline = "Working"
         } else if counts.waiting > 0 {
-            headline = "\(counts.waiting) waiting\(leadProject)"
+            headline = "Waiting"
         } else {
             headline = "Agent sessions"
         }
