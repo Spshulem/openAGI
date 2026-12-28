@@ -76,3 +76,34 @@ test("pair-phone authenticates with the owner token saved by setup", async t => 
   assert.ok(output.includes("123456"));
   assert.equal(output.includes(token), false, "the owner credential is never printed");
 });
+
+test("pair-phone prints clear remediation on 401 and 409 worker refusals", async t => {
+  for (const [status, platform, expected] of [
+    [401, "ios", /saved local owner credential was rejected/i],
+    [409, "android", /This machine is a worker\. Run openagi pair-phone --platform android on your main OpenAGI server/i]
+  ]) {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), `openagi-pair-${status}-`));
+    t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+    const server = http.createServer((_req, res) => {
+      res.writeHead(status, { "content-type": "application/json" });
+      res.end(JSON.stringify({ error: "refused" }));
+    });
+    await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
+    t.after(() => server.close());
+    const env = { ...process.env, OPENAGI_DATA_DIR: dir, OPENAGI_URL: `http://127.0.0.1:${server.address().port}` };
+    delete env.OPENAGI_AUTH_TOKEN;
+    delete env.OPENAGI_REMOTE;
+    const child = spawn(
+      process.execPath,
+      ["bin/openagi.js", "pair-phone", "--platform", platform],
+      { env, cwd: new URL("..", import.meta.url), stdio: ["ignore", "pipe", "pipe"] }
+    );
+    let output = "";
+    child.stdout.on("data", data => { output += data; });
+    child.stderr.on("data", data => { output += data; });
+    const code = await new Promise((resolve, reject) => { child.once("error", reject); child.once("exit", resolve); });
+    assert.equal(code, 1, output);
+    assert.match(output, new RegExp(`refused to issue a code \\(${status}\\)`));
+    assert.match(output, expected);
+  }
+});

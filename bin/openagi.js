@@ -457,7 +457,8 @@ async function cmdPairPhone(flags) {
     });
     if (!res.ok) {
       console.error(c(RED, `x the daemon refused to issue a code (${res.status})`));
-      if (res.status === 401) console.error(c(DIM, "  set OPENAGI_AUTH_TOKEN in this shell and try again."));
+      if (res.status === 401) console.error(c(DIM, "  The saved local owner credential was rejected. Open this daemon's setup page to check its authentication."));
+      if (res.status === 409) console.error(c(DIM, "  This machine is a worker. Run openagi pair-phone --platform " + platform + " on your main OpenAGI server, or use its phone-pairing page. A worker pairing does not authorize issuing new phone codes."));
       return 1;
     }
     issued = await res.json();
