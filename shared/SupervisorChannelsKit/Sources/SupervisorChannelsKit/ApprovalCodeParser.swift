@@ -30,12 +30,25 @@ public enum ApprovalCodeParser {
         #"(?i)\.\s+Say\s+['"\u2018\u2019\u201C\u201D`]*no\b.*$"#
     ].compactMap { try? NSRegularExpression(pattern: $0) }
     private static let leadingSendToRegex: NSRegularExpression? = try? NSRegularExpression(pattern: #"(?i)^send\s+to\s+"#)
+    private final class ItemsBox: NSObject {
+        let items: [ApprovalCodePromptItem]
+        init(_ items: [ApprovalCodePromptItem]) { self.items = items }
+    }
+    private static let extractCache: NSCache<NSString, ItemsBox> = {
+        let cache = NSCache<NSString, ItemsBox>()
+        cache.countLimit = 512
+        return cache
+    }()
 
     /// Extracts every distinct confirmation code in appearance order along with
     /// a clean, compact action summary for each item.
     public static func extractAll(from text: String) -> [ApprovalCodePromptItem] {
         guard text.range(of: "yes", options: .caseInsensitive) != nil,
               let regex = codeRegex else { return [] }
+        let cacheKey = text as NSString
+        if let cached = extractCache.object(forKey: cacheKey) {
+            return cached.items
+        }
         let fullRange = NSRange(text.startIndex..<text.endIndex, in: text)
         let matches = regex.matches(in: text, range: fullRange)
         var seen = Set<String>()
@@ -68,6 +81,7 @@ public enum ApprovalCodeParser {
             seen.insert(code)
             items.append(ApprovalCodePromptItem(code: code, label: label))
         }
+        extractCache.setObject(ItemsBox(items), forKey: cacheKey)
         return items
     }
 
