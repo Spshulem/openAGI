@@ -1643,11 +1643,9 @@ function buildStrictZeroContextCriticPayload(compiled, criticInput = {}) {
       ? criticInput.brokenLinks.map((b) => ({ label: b.label ?? "", raw: b.raw ?? "" }))
       : []);
 
-  // Clone compiledDecision without any hidden raw evidence properties
+  // Clone owner-visible fields only (strip internal schema metadata keys:
+  // version, questionId, threadKey, sourceHash, compiledAt, critic)
   const compiledDecision = structuredClone({
-    version: compiled.version,
-    questionId: compiled.questionId,
-    status: compiled.status,
     verdict: compiled.verdict,
     project: compiled.project,
     subchannel: compiled.subchannel,
@@ -1866,13 +1864,14 @@ export async function critiqueCompiledDecision(compiled, criticInput = {}, deps 
 // ---------------------------------------------------------------------------
 // Stage 3 Recovery Ladder (`isLivePermissionPrompt`, `chooseAskBackRoute`, `runAskBackLoop`)
 
-// CRITICAL: Live `agent-card` questions often carry `meta.paseoPermissionId` as
-// their card `requestId`, so DO NOT treat `Boolean(meta.paseoPermissionId)` alone
-// as a tool permission prompt when `kind === "agent-card"`!
+// CRITICAL: Live Paseo `agent-card` questions often carry `meta.paseoPermissionId`
+// AND `meta.cardId: "permission-call_..."` for their interactive card request,
+// so an `agent-card` is NEVER treated as a live tool permission prompt!
 export function isLivePermissionPrompt(question) {
   if (!question || typeof question !== "object") return false;
   if (question.kind === "prompt") return true;
-  if (String(question.meta?.cardId ?? "").startsWith("permission-")) return true;
+  if (question.meta?.pendingPermission) return true;
+  if (question.kind !== "agent-card" && String(question.meta?.cardId ?? "").startsWith("permission-")) return true;
   return false;
 }
 

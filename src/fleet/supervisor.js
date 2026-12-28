@@ -2287,20 +2287,52 @@ export class FleetSupervisor {
         return typeof mp?.buildUrls === "function" ? mp.buildUrls(mediaId) : null;
       }
     };
+    const enrichThread = (raw, key) => {
+      const k = String(raw?.key ?? key ?? "").trim();
+      const parsed = parsePaseoThreadKey(k);
+      if (!raw) {
+        const fromStore = baseStore.getThread?.(k) ?? null;
+        if (fromStore) return fromStore;
+        if (!parsed) return null;
+        return {
+          key: k,
+          kind: "paseo",
+          id: parsed.agentId,
+          meta: { serverId: parsed.serverId }
+        };
+      }
+      const meta = raw.meta && typeof raw.meta === "object" ? raw.meta : {};
+      if (!parsed) {
+        return raw.meta === meta ? raw : { ...raw, meta };
+      }
+      return {
+        ...raw,
+        kind: raw.kind || "paseo",
+        id: raw.id || parsed.agentId,
+        meta: {
+          ...meta,
+          ...(meta.serverId ? {} : { serverId: parsed.serverId })
+        }
+      };
+    };
     const loadThreadMessages = this.deps.loadThreadMessages ?? (async (thread, opts = {}) => {
-      if (!thread) return [];
-      const hasInline = Array.isArray(thread.meta?.conversation) && thread.meta.conversation.length > 0;
-      if (hasInline) return thread.meta.conversation;
+      const snapshotMessages = Array.isArray(opts?.question?.contextSnapshot?.recentMessages)
+        ? opts.question.contextSnapshot.recentMessages
+        : [];
+      if (!thread) return snapshotMessages;
+      const enriched = enrichThread(thread, thread.key);
+      const hasInline = Array.isArray(enriched?.meta?.conversation) && enriched.meta.conversation.length > 0;
+      if (hasInline) return enriched.meta.conversation;
       try {
-        const res = await readThreadConversation(thread, this.config, {
+        const res = await readThreadConversation(enriched, this.config, {
           limit: opts.limit ?? 15,
           codingStore: this.runtime?.codingStore ?? this.runtime?.getCodingStore?.() ?? null,
           workbenchClient: this.runtime?.workbench ?? null
         });
-        return Array.isArray(res?.messages) ? res.messages : [];
-      } catch {
-        return [];
-      }
+        const msgs = Array.isArray(res?.messages) ? res.messages : [];
+        if (msgs.length > 0) return msgs;
+      } catch { /* fall back to contextSnapshot.recentMessages */ }
+      return snapshotMessages;
     });
     const readPr = this.deps.readPr ?? (async (ref, opts = {}) => {
       if (!ref) return null;
@@ -2339,7 +2371,8 @@ export class FleetSupervisor {
       getThread: (key) => {
         const k = String(key ?? "").trim();
         if (!k) return null;
-        return this.lastThreads.get(k) ?? this.knownThreads.get(k) ?? baseStore.getThread?.(k) ?? null;
+        const raw = this.lastThreads.get(k) ?? this.knownThreads.get(k) ?? baseStore.getThread?.(k) ?? null;
+        return enrichThread(raw, k);
       }
     });
     return {

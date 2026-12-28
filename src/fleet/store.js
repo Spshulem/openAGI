@@ -12,7 +12,7 @@ import path from "node:path";
 import { appendJsonLine, ensureDir, readJsonFile, writeJsonAtomic, writeTextAtomic } from "../file-utils.js";
 import { trackHeldWrites, untrackHeldWrites } from "../held-writes.js";
 import { REMEDIES, suggestionPlan } from "./remedies.js";
-import { DEFAULTS, DELIVERED_NOTHING_RE, MODES, UNCERTAIN_DELIVERY_RE, UNDELIVERED_RETRY_MS, clampTail, clampText, clampTextLines, redactSecrets, shortHash } from "./contracts.js";
+import { DEFAULTS, DELIVERED_NOTHING_RE, MODES, UNCERTAIN_DELIVERY_RE, UNDELIVERED_RETRY_MS, clampTail, clampText, clampTextLines, parsePaseoThreadKey, redactSecrets, shortHash } from "./contracts.js";
 import { feedbackPatch, fixRevision, normalizeFeedback, normalizeFixRequest } from "./feedback.js";
 import { ACTION_LOG_MAX, DAY_MS, foldActions } from "./diagnose.js";
 import { CLOSEOUT_COMBINED_MAX_ITEMS, defaultPreferences, normalizePreferences } from "./preferences.js";
@@ -2067,8 +2067,32 @@ export class FleetStore {
     const key = String(threadKey ?? "").trim();
     if (!key) return null;
     const threads = this.state?.snapshot?.threads;
-    if (!Array.isArray(threads)) return null;
-    return threads.find((t) => t && t.key === key) ?? null;
+    const found = Array.isArray(threads) ? (threads.find((t) => t && t.key === key) ?? null) : null;
+    const parsedPaseo = parsePaseoThreadKey(key);
+    if (!found) {
+      if (!parsedPaseo) return null;
+      return {
+        key,
+        kind: "paseo",
+        id: parsedPaseo.agentId,
+        meta: {
+          serverId: parsedPaseo.serverId
+        }
+      };
+    }
+    const existingMeta = found.meta && typeof found.meta === "object" ? found.meta : {};
+    if (!parsedPaseo) {
+      return found.meta === existingMeta ? found : { ...found, meta: existingMeta };
+    }
+    return {
+      ...found,
+      kind: found.kind || "paseo",
+      id: found.id || parsedPaseo.agentId,
+      meta: {
+        ...existingMeta,
+        ...(existingMeta.serverId ? {} : { serverId: parsedPaseo.serverId })
+      }
+    };
   }
 
   // ─── action log ─────────────────────────────────────────────────────────

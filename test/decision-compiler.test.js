@@ -1361,6 +1361,12 @@ test("Calibration regression (fq_e3fe2dd0fa164bdf): non-PR card with published T
   assert.match(seenSystem, /NEVER penalize `standingRules` or `projectCharter`/i);
   assert.ok(seenCriticPayload.standingRules.length <= 5, "standingRules capped to <= 5");
   assert.ok(!seenCriticPayload.standingRules.some((r) => r.includes("Unrelated rule")), "filters to project/global rules");
+  assert.equal("questionId" in seenCriticPayload.compiledDecision, false, "Critic payload must exclude questionId metadata key");
+  assert.equal("threadKey" in seenCriticPayload.compiledDecision, false, "Critic payload must exclude threadKey metadata key");
+  assert.equal("sourceHash" in seenCriticPayload.compiledDecision, false, "Critic payload must exclude sourceHash metadata key");
+  assert.equal("compiledAt" in seenCriticPayload.compiledDecision, false, "Critic payload must exclude compiledAt metadata key");
+  assert.equal("version" in seenCriticPayload.compiledDecision, false, "Critic payload must exclude version metadata key");
+  assert.equal("critic" in seenCriticPayload.compiledDecision, false, "Critic payload must exclude critic metadata key");
   assert.equal(criticRes.passed, true, "non-PR card with published Tailscale media & 1 stale unpublished path must pass");
   assert.equal(criticRes.scores.prContext, 5);
   assert.equal(criticRes.scores.mediaAccessible, 5);
@@ -1376,4 +1382,22 @@ test("Calibration regression (fq_e3fe2dd0fa164bdf): non-PR card with published T
   });
   assert.equal(noMediaRes.passed, false);
   assert.ok(noMediaRes.failedGates.includes("mediaAccessible"));
+});
+
+test("isLivePermissionPrompt returns false for Paseo agent-card even with cardId='permission-call_...' and paseoPermissionId", () => {
+  const paseoAgentCard = {
+    id: "fq_aa23ebe4a04a46e5",
+    kind: "agent-card",
+    meta: {
+      app: "paseo",
+      cardId: "permission-call_9f8a7b6c",
+      paseoPermissionId: "call_9f8a7b6c",
+      items: [{ itemId: "i1", question: "Pick layout", options: ["Grouped", "Flat"] }]
+    }
+  };
+  assert.equal(isLivePermissionPrompt(paseoAgentCard), false);
+
+  assert.equal(isLivePermissionPrompt({ kind: "prompt", meta: { cardId: "c1" } }), true);
+  assert.equal(isLivePermissionPrompt({ kind: "agent-ask", meta: { pendingPermission: { id: "p1" } } }), true);
+  assert.equal(isLivePermissionPrompt({ kind: "agent-ask", meta: { cardId: "permission-call_123" } }), true);
 });

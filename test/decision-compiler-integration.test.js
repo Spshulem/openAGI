@@ -945,3 +945,168 @@ test("Compiled option clicking & delivery via /cards/:id/act and /questions/:id,
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("Restart recovery: store.getThread synthesizes/enriches Paseo serverId+id, deliverPaseo guards missing thread.meta, and compiler falls back to contextSnapshot.recentMessages", async () => {
+  const dir = makeTempDir();
+  try {
+    const store = new FleetStore({ dir: path.join(dir, "fleet") });
+
+    // 1. store.getThread synthesizes Paseo thread even when snapshot.threads has no entry
+    const synthesized = store.getThread("paseo:srv_abc.agent-1");
+    assert.equal(synthesized.key, "paseo:srv_abc.agent-1");
+    assert.equal(synthesized.kind, "paseo");
+    assert.equal(synthesized.id, "agent-1");
+    assert.equal(synthesized.meta.serverId, "srv_abc");
+
+    // 2. store.getThread enriches existing snapshot.threads entry that lacks meta/id/kind
+    store.recordSnapshot({
+      reason: "test",
+      started: 1000,
+      finished: 1010,
+      mode: "auto",
+      threads: [{ key: "paseo:srv_abc.agent-2", agentStatus: "idle" }],
+      inScope: [],
+      items: [],
+      decisions: [],
+      infra: {},
+      sourceErrors: {},
+      manager: null
+    });
+    const enriched = store.getThread("paseo:srv_abc.agent-2");
+    assert.equal(enriched.kind, "paseo");
+    assert.equal(enriched.id, "agent-2");
+    assert.equal(enriched.meta.serverId, "srv_abc");
+
+    // 3. deliverPaseo with missing thread.meta and missing thread.id never throws and uses parsed serverId/agentId
+    const usedHosts = [];
+    const usedAgents = [];
+    const factory = () => ({
+      async connect() {},
+      async close() {},
+      hosts: {
+        async list() {
+          return { self: { serverId: "srv_abc" }, hosts: [] };
+        }
+      },
+      agents: {
+        ref(agentId) {
+          usedAgents.push(agentId);
+          const state = {
+            id: agentId,
+            status: "idle",
+            cwd: dir,
+            updatedAt: "t1",
+            requiresAttention: true,
+            attentionReason: "async_question",
+            pendingPermissions: []
+          };
+          const entries = [];
+          return {
+            current: () => state,
+            async refresh() { return state; },
+            timeline: {
+              async refetch() { return { agent: state, entries, epoch: "1", endCursor: { seq: entries.length + 1 } }; }
+            },
+            async send(sentText, opts) {
+              usedHosts.push("srv_abc");
+              const messageId = opts?.messageId ?? "m1";
+              entries.push(
+                { seq: 2, turnId: "turn_2", item: { type: "user_message", text: sentText, clientMessageId: messageId } },
+                { seq: 3, turnId: "turn_2", item: { type: "assistant_message", text: "Received." } }
+              );
+              return { clientMessageId: messageId, turnId: "turn_2" };
+            }
+          };
+        }
+      }
+    });
+
+    const deliveryRes = await deliverPaseo({
+      config: { paseo: { enabled: true, timeoutMs: 2000 }, limits: {} },
+      thread: { key: "paseo:srv_abc.agent-1", kind: "paseo", agentStatus: "idle" },
+      text: "[OpenAGI supervisor] Clarify decision",
+      store,
+      base: { playbook: "compiler-ask-back", messageHash: "h_nometa" },
+      factory
+    });
+    assert.equal(deliveryRes.status, "sent");
+    assert.deepEqual(usedAgents, ["agent-1"]);
+    assert.equal(usedHosts.length, 1);
+
+    // 4. Supervisor backfill before lastThreads is populated compiles using store.getThread + contextSnapshot.recentMessages
+    const snapPng = path.join(dir, "restart-snap.png");
+    fs.writeFileSync(snapPng, Buffer.from([0x89, 0x50, 0x4e, 0x47]));
+    const published = [];
+    let observedTurns = [];
+    const sup = new FleetSupervisor({
+      dataDir: dir,
+      runtime: {
+        mediaPublisher: {
+          publishLocalFile(filePath) {
+            published.push(filePath);
+            return {
+              mediaId: "med_abcdef1234567890",
+              url: "/api/media/med_abcdef1234567890",
+              tailscaleUrl: "http://buildbot3.tailfc2f1c.ts.net:43210/api/media/med_abcdef1234567890",
+              previewUrl: "http://buildbot3.tailfc2f1c.ts.net:43210/api/media/med_abcdef1234567890?mt=999.sig",
+              mediaType: "image",
+              mimeType: "image/png",
+              byteSize: 64
+            };
+          },
+          buildUrls(id) { return { mediaId: id, url: `/api/media/${id}`, tailscaleUrl: null, previewUrl: null }; }
+        }
+      },
+      config: { enabled: true, mode: "observe", review: { enabled: true }, paseo: { enabled: false } },
+      deps: {
+        compileModel: async ({ evidence }) => {
+          observedTurns = evidence?.turns ?? [];
+          return {
+            verdict: "needs_owner",
+            project: "OpenAGI",
+            title: "Review restart screenshot",
+            situation: "Restart snapshot loaded from contextSnapshot.",
+            blocker: "Needs visual approval.",
+            ask: "Approve screenshot?",
+            goal: "Verify UI",
+            options: [{
+              value: "Approve",
+              label: "Approve",
+              summary: "Approves.",
+              tradeoffs: "None.",
+              consequence: "Continues.",
+              after: "Done.",
+              undo: "easy",
+              adminBypass: false,
+              recommended: true,
+              requiresInput: false
+            }],
+            recommendation: { optionValue: "Approve", label: "Approve", rationale: "Clean.", confidence: "high" },
+            autoHandle: { eligible: false, crossedRedLine: false }
+          };
+        },
+        criticModel: async () => ({ passed: true, scores: { selfContained: 5, prContext: 5, mediaAccessible: 5, optionsClear: 5, noNoise: 5 }, failedGates: [], issues: [] })
+      }
+    });
+    const qRestart = sup.store.upsertQuestion({
+      dedupeKey: "card:paseo:srv_abc.agent-9:1",
+      kind: "owner-step",
+      threadKey: "paseo:srv_abc.agent-9",
+      title: "Review restart screenshot",
+      body: "Waiting for approval.",
+      options: ["Answer question"],
+      contextSnapshot: {
+        recentMessages: [
+          { role: "assistant", text: `Preview captured at ${snapPng}`, at: "2026-12-28T08:00:00.000Z" }
+        ]
+      }
+    });
+    assert.equal(sup.lastThreads.size, 0);
+    const report = await sup.backfillCompiledDecisions({ ids: [qRestart.id], force: true });
+    assert.equal(report.after.readyCount, 1);
+    assert.equal(published.length, 1);
+    assert.ok(observedTurns.some((t) => t.text.includes("Preview captured at")));
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
