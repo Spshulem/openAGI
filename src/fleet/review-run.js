@@ -131,6 +131,7 @@ export function logLostRows(event, run, handles, turnError) {
       event,
       attempts: run.attempts ?? 0,
       error: turnError,
+      ...((run.attempts ?? 0) === 0 && !turnError ? { detail: "model-replied-without-submit-tool" } : {}),
       refused: lost.map((handle) => ({ handle, problems: refusedProblems(run, handle).slice(0, 3) })),
       ...(otherProblems.length ? { otherProblems } : {})
     }));

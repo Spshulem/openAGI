@@ -625,7 +625,9 @@ export function renderStallTurnText({ job = null, now = Date.now(), timeZone = n
       // A block cannot close itself early from inside a quoted message.
       JSON.stringify(block, null, 1).replace(/<\/evidence/gi, "<\\/evidence"),
       "</evidence>"
-    ])
+    ]),
+    "",
+    `You MUST finish by calling the ${STALL_SUBMIT_TOOL} tool once with one row per handle (${blocks.map((block) => block.handle).join(", ")}). Plain-text replies without a ${STALL_SUBMIT_TOOL} tool call are discarded.`
   ].join("\n");
 }
 
@@ -680,6 +682,17 @@ export function stallSubmitTool(submit) {
     },
     handler: (args, context = {}) => submit(args?.rows, context)
   };
+}
+
+export async function runStallTurnWithSubmitRetry({ runTurn, getAttempts, handles = [], signal = null }) {
+  await runTurn({ isRetry: false, promptSuffix: "" });
+  if ((getAttempts() ?? 0) === 0 && !signal?.aborted) {
+    const handleList = handles.length ? handles.join(", ") : "each handle given above";
+    await runTurn({
+      isRetry: true,
+      promptSuffix: `\n\n[Submit reminder] Your previous reply did not call ${STALL_SUBMIT_TOOL}. Call ${STALL_SUBMIT_TOOL} immediately with one validated row for each handle (${handleList}). Do not answer in plain text.`
+    });
+  }
 }
 
 // The review turn itself, run as the check-in's is. No principal and no
@@ -1260,13 +1273,24 @@ export class StallReviewer {
           job, now: started, timeZone: this.supervisor.proactiveTimeZone ?? resolveQuietTimeZone(this.supervisor.runtime, this.supervisor.config),
           instruction, guidanceText, blocks: candidates.map((candidate) => candidate.block)
         });
-        return injected
-          ? injected({
-              text: turnText, instruction, signal,
-              candidates: candidates.map(({ handle, block, expect }) => ({ handle, bundle: block, expect })),
-              submit: (submitted) => this.submit(submitted, { origin: STALL_REVIEW_ORIGIN, sessionId: STALL_REVIEW_SESSION_ID, signal })
-            })
-          : runStallReviewTurn({ agentHost: this.supervisor.runtime?.agentHost, text: turnText, job, signal });
+        if (injected) {
+          return injected({
+            text: turnText, instruction, signal,
+            candidates: candidates.map(({ handle, block, expect }) => ({ handle, bundle: block, expect })),
+            submit: (submitted) => this.submit(submitted, { origin: STALL_REVIEW_ORIGIN, sessionId: STALL_REVIEW_SESSION_ID, signal })
+          });
+        }
+        return runStallTurnWithSubmitRetry({
+          runTurn: ({ promptSuffix }) => runStallReviewTurn({
+            agentHost: this.supervisor.runtime?.agentHost,
+            text: `${turnText}${promptSuffix}`,
+            job,
+            signal
+          }),
+          getAttempts: () => this.openRun?.attempts ?? 0,
+          handles: candidates.map((candidate) => candidate.handle),
+          signal
+        });
       }
     });
     // Switched off while the turn was out: whatever it handed in is

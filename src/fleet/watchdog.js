@@ -9,6 +9,7 @@ const HOUR = 60 * MIN;
 
 export const DEFAULT_LIVE_STALL_MS = 2 * HOUR;
 export const DEFAULT_SNAG_MAX_AGE_MS = 7 * 24 * HOUR;
+export const DEFAULT_WATCHDOG_MAX_AGE_MS = 3 * 24 * HOUR;
 
 const LONG_HORIZON_WORK_RE = /\b(?:train(?:ing)?|fine[- ]?tun\w*|benchmark\w*|eval(?:uation)?|overnight|soak|full[- ]?suite|notari[sz]\w*|archive)\b/i;
 
@@ -304,10 +305,16 @@ function activityAt(thread) {
  * Estimates how long Supervisor should wait before checking in on an active
  * coding session or linked task, and whether that check-in window has elapsed.
  */
-export function estimateExpectedCheckIn(thread, { classified = null, pr = null, task = null, now = Date.now(), limits = DEFAULTS } = {}) {
+export function estimateExpectedCheckIn(thread, { classified = null, pr = null, task = null, stallReview = null, superseded = false, now = Date.now(), limits = DEFAULTS } = {}) {
   if (!thread || thread.archived || thread.excluded) return null;
+  if (superseded === true) return null;
   const state = classified?.state ?? null;
   const status = thread.agentStatus ?? "idle";
+  const hasActiveTask = Boolean(task && task.status === "in_progress");
+  const reviewVerdict = String(stallReview?.verdict ?? "").toLowerCase();
+  if (status !== "running" && !hasActiveTask && (reviewVerdict === "finished" || reviewVerdict === "replaced")) return null;
+  const prState = String(pr?.state ?? "").toUpperCase();
+  if (status !== "running" && !hasActiveTask && (prState === "MERGED" || prState === "CLOSED")) return null;
   const explicitMinutes = Number(
     task?.sourceMeta?.checkInMinutes
     ?? task?.sourceMeta?.watchdog?.expectedMinutes
@@ -334,7 +341,7 @@ export function estimateExpectedCheckIn(thread, { classified = null, pr = null, 
   } else if (state === "pr-not-ready" && pr?.state === "OPEN") {
     expectedMinutes = 20;
     phase = "pr-fixup";
-  } else if (task && task.status === "in_progress") {
+  } else if (hasActiveTask) {
     expectedMinutes = 45;
     phase = "active-task";
   } else if (classified?.snag) {
@@ -350,6 +357,8 @@ export function estimateExpectedCheckIn(thread, { classified = null, pr = null, 
     .at(-1) ?? null;
   const anchorMs = anchorIso ? Date.parse(anchorIso) : now;
   const elapsedMs = Math.max(0, now - anchorMs);
+  const maxAgeMs = Number(limits.watchdogMaxAgeMs) > 0 ? Number(limits.watchdogMaxAgeMs) : DEFAULT_WATCHDOG_MAX_AGE_MS;
+  if (status !== "running" && !hasActiveTask && elapsedMs > maxAgeMs) return null;
   const dueMs = anchorMs + expectedMinutes * MIN;
   const overdue = now >= dueMs;
   const silentMinutes = Math.round(elapsedMs / MIN);
