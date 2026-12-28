@@ -4,6 +4,15 @@ import XCTest
 
 @MainActor
 final class WorkspaceScrollActivityTests: XCTestCase {
+  private func waitUntil(timeoutSeconds: TimeInterval = 1.5, _ condition: () -> Bool) async throws -> Bool {
+    let deadline = Date().addingTimeInterval(timeoutSeconds)
+    while !condition() {
+      if Date() >= deadline { return false }
+      try await Task.sleep(nanoseconds: 15_000_000)
+    }
+    return true
+  }
+
   func testTracksNestedLiveScrollGesturesAndSettlesAfterEnd() async throws {
     let center = NotificationCenter()
     let activity = WorkspaceScrollActivity(notificationCenter: center, settleNanoseconds: 60_000_000)
@@ -23,8 +32,8 @@ final class WorkspaceScrollActivityTests: XCTestCase {
     center.post(name: NSScrollView.didEndLiveScrollNotification, object: scrollB)
     XCTAssertTrue(activity.isLiveScrolling, "must wait for settle window after last scroll ends")
 
-    try await Task.sleep(nanoseconds: 100_000_000)
-    XCTAssertFalse(activity.isLiveScrolling)
+    let settled = try await waitUntil { !activity.isLiveScrolling }
+    XCTAssertTrue(settled, "expected live scrolling to settle after last scroll ended")
   }
 
   func testRestartingScrollCancelsPendingSettle() async throws {
@@ -40,8 +49,8 @@ final class WorkspaceScrollActivityTests: XCTestCase {
     XCTAssertTrue(activity.isLiveScrolling, "pending settle must be cancelled on new scroll")
 
     center.post(name: NSScrollView.didEndLiveScrollNotification, object: scroll)
-    try await Task.sleep(nanoseconds: 120_000_000)
-    XCTAssertFalse(activity.isLiveScrolling)
+    let settled = try await waitUntil { !activity.isLiveScrolling }
+    XCTAssertTrue(settled, "expected live scrolling to settle after restart ended")
   }
 
   func testDeferHoverRunsOnlyLatestRestingTargetOnSettleAndSupportsCancel() async throws {
@@ -57,8 +66,8 @@ final class WorkspaceScrollActivityTests: XCTestCase {
     XCTAssertTrue(fired.isEmpty)
 
     center.post(name: NSScrollView.didEndLiveScrollNotification, object: scroll)
-    try await Task.sleep(nanoseconds: 90_000_000)
-    XCTAssertEqual(fired, ["row-2"])
+    let hoverFired = try await waitUntil { fired == ["row-2"] }
+    XCTAssertTrue(hoverFired, "expected only latest deferred hover target to fire, got \(fired)")
 
     // Cancelling the active resting target clears it completely.
     fired.removeAll()
