@@ -542,13 +542,13 @@ function schedulePaseoIdleClose(poolKey, entry) {
   entry.idleTimer.unref?.();
 }
 
-export async function withPaseo(config, operation, factory) {
+export async function withPaseo(config, operation, factory, { pool = !factory } = {}) {
   const settings = config.paseo ?? {};
   const url = new URL(settings.url ?? "ws://127.0.0.1:6767/ws");
   if (!["ws:", "wss:"].includes(url.protocol) || url.username || url.password) throw new Error("Invalid Paseo endpoint");
   if (url.protocol === "ws:" && !isLocalPaseoHost(url.hostname)) throw new Error("Remote Paseo endpoints require wss");
-  // When a caller passes a custom test/mock factory, keep isolated per-call semantics.
-  const canPool = !factory;
+  // When a caller passes a custom test/mock factory, keep isolated per-call semantics unless opted in.
+  const canPool = Boolean(pool);
   // The embedded mobile daemon omits desktop integrations. Load the SDK only
   // when Paseo is actually used, so disabled integrations cannot break boot.
   factory ??= await loadDefaultPaseoClientFactory();
@@ -581,7 +581,7 @@ export async function withPaseo(config, operation, factory) {
       return entry.client;
     }
     if (!entry) {
-      entry = { client: null, connecting: null, active: 0, idleTimer: null, hostsCache: null, hostsCacheAt: 0 };
+      entry = { client: null, connecting: null, active: 0, idleTimer: null, hostsCache: null, hostsCacheAt: 0, stale: false };
       PASEO_POOL.set(poolKey, entry);
     }
     if (!entry.connecting) {
@@ -634,7 +634,11 @@ export async function withPaseo(config, operation, factory) {
         }
         abort.signal.throwIfAborted();
         try {
-          return await operation(connected, abort.signal, { startedAt: scanStartedAt, timeoutMs: totalTimeoutMs });
+          return await operation(connected, abort.signal, {
+            startedAt: scanStartedAt,
+            timeoutMs: totalTimeoutMs,
+            markPoolStale: () => { if (canPool && pooledEntry) pooledEntry.stale = true; }
+          });
         } catch (err) {
           if (canPool && pooledEntry && /closed|socket|not connected|disconnect|broken pipe|ECONNRESET|timed out/i.test(String(err?.message ?? err))) {
             invalidatePooled(pooledEntry);
@@ -649,7 +653,11 @@ export async function withPaseo(config, operation, factory) {
     abort.abort();
     if (pooledEntry) {
       pooledEntry.active = Math.max(0, pooledEntry.active - 1);
-      if (pooledEntry.client) schedulePaseoIdleClose(poolKey, pooledEntry);
+      if (pooledEntry.active === 0 && pooledEntry.stale) {
+        invalidatePooled(pooledEntry);
+      } else if (pooledEntry.client) {
+        schedulePaseoIdleClose(poolKey, pooledEntry);
+      }
       pooledEntry = null;
     }
     if (unpooledClient) {
@@ -998,6 +1006,7 @@ export function createPaseoSource({ factory, now: clock = null } = {}) {
       );
       const ids = [...new Set([directory.self.serverId, ...explicitIds, ...autoIds])];
       const inventory = [];
+      const hostErrors = new Map();
       for (const id of ids) {
         signal.throwIfAborted();
         // Only the local Paseo daemon (`directory.self.serverId`) is mandatory for
@@ -1021,6 +1030,10 @@ export function createPaseoSource({ factory, now: clock = null } = {}) {
         } catch (err) {
           if (isRequiredHost || signal.aborted) throw err;
           unknownHostIds.add(id);
+          hostErrors.set(id, clampText(redactSecrets(String(err?.message ?? err ?? "read failed")), 120));
+          if ((directory.hosts ?? []).some((h) => h?.serverId === id && h.status === "online")) {
+            meta.markPoolStale?.();
+          }
         }
       }
       const live = new Set(inventory.map(r => r.key));
@@ -1272,7 +1285,7 @@ export function createPaseoSource({ factory, now: clock = null } = {}) {
           value: [...unknownHostIds].map((hid) => {
             const host = (directory.hosts ?? []).find((h) => h?.serverId === hid) ?? null;
             const label = host?.label ?? host?.name ?? host?.displayName ?? null;
-            return { serverId: hid, label: typeof label === "string" && label.trim() ? label.trim().slice(0, 60) : null, status: typeof host?.status === "string" ? host.status : null };
+            return { serverId: hid, label: typeof label === "string" && label.trim() ? label.trim().slice(0, 60) : null, status: typeof host?.status === "string" ? host.status : null, error: hostErrors.get(hid) ?? null };
           }),
           enumerable: false
         });
