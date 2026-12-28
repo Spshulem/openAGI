@@ -17,8 +17,11 @@ test("every workflow is explicit manual-only (workflow_dispatch) with zero autom
     const wf = readWorkflow(file);
     assert.match(wf, /^  workflow_dispatch:/m, `${file} must expose workflow_dispatch`);
     assert.doesNotMatch(wf, /^  pull_request:/m, `${file} must not trigger automatically on pull_request`);
+    assert.doesNotMatch(wf, /^  pull_request_target:/m, `${file} must not trigger automatically on pull_request_target`);
+    assert.doesNotMatch(wf, /^  issue_comment:/m, `${file} must not trigger automatically on issue_comment`);
     assert.doesNotMatch(wf, /^  push:/m, `${file} must not trigger automatically on push`);
     assert.doesNotMatch(wf, /^  schedule:/m, `${file} must not trigger automatically on schedule`);
+    assert.doesNotMatch(wf, /^  workflow_run:/m, `${file} must not trigger automatically on workflow_run`);
   }
 });
 
@@ -64,5 +67,19 @@ test("Mac mini helper scripts exist and are executable", () => {
     assert.ok(fs.existsSync(full), `${rel} must exist`);
     const mode = fs.statSync(full).mode;
     assert.ok((mode & 0o111) !== 0, `${rel} must be executable`);
+  }
+});
+
+test("Mac mini CI scripts and docs contain no personal identifiers or private/Tailscale IPs", () => {
+  const privateIpRe = /\b(?:192\.168\.\d{1,3}\.\d{1,3}|10\.\d{1,3}\.\d{1,3}\.\d{1,3}|172\.(?:1[6-9]|2\d|3[01])\.\d{1,3}\.\d{1,3}|100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.\d{1,3}\.\d{1,3})\b/;
+  for (const rel of [
+    "scripts/mac-mini-ci.sh",
+    "scripts/setup-mac-mini-runner.sh",
+    "docs/setup/github-actions-cost-control.md"
+  ]) {
+    const content = fs.readFileSync(path.join(REPO, rel), "utf8");
+    assert.doesNotMatch(content, /\bspencer@/i, `${rel} must not contain personal email placeholder`);
+    assert.doesNotMatch(content, /\bshooby\b/i, `${rel} must not contain local username`);
+    assert.doesNotMatch(content, privateIpRe, `${rel} must not contain private or Tailscale IP literals`);
   }
 });

@@ -6,8 +6,8 @@ set -euo pipefail
 # Examples:
 #   ./scripts/mac-mini-ci.sh --suite smoke
 #   ./scripts/mac-mini-ci.sh --suite mac-fleet
-#   ./scripts/mac-mini-ci.sh --ssh spencer@mac-mini.local --repo ~/Dev/openAGI --ref main --suite all
-#   MAC_MINI_SSH=spencer@mac-mini.local ./scripts/mac-mini-ci.sh --suite mac
+#   ./scripts/mac-mini-ci.sh --ssh <user>@<mac-mini> --repo ~/Dev/openAGI --ref main --suite all
+#   MAC_MINI_SSH=<user>@<mac-mini> ./scripts/mac-mini-ci.sh --suite mac
 
 SSH_TARGET="${MAC_MINI_SSH:-}"
 REPO_DIR="${MAC_MINI_REPO:-}"
