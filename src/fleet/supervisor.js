@@ -23,7 +23,7 @@ import { appendSharedThreadMessages, formatProactiveStructure, normalizeDecision
 export { formatProactiveStructure, synthesizeDecisionCardsFromProactiveText };
 import { isSelfThread, isSupervisorOwnPrompt, isWatchOnlyThread, CARD_EXCLUSIONS, DEFAULTS, MODES, SUPERVISOR_PREFIX, THREAD_KINDS, UI_APPS, clampTail, deliveryOutcome, withDeliveryOutcome, clampTailLines, clampText, clampTextLines, linkUiHosts, openChatFor, parsePaseoThreadKey, parseWorkbenchThreadKey, parsePrRef, prUrlForRef, redactSecrets, requiresRecordingProof, resolveFleetConfig, runCommand, shortHash, uiTargetFor, prRefKey, UNCERTAIN_DELIVERY_RE, SETTLED_PR_ASK_MAX_AGE_MS, STALE_AGENT_ASK_MAX_AGE_MS, stripCharterHeader } from "./contracts.js";
 import { WATCH_GROUPS, classifyThread, deliberateStop, liveWatch, mergeThreads, prReadiness, threadHealth, watchOf } from "./classify.js";
-import { dependencyResolvedByLine, diagnoseAgentBlocker, estimateExpectedCheckIn, replyClearedDependencyWithoutRelapse } from "./watchdog.js";
+import { DEFAULT_WATCHDOG_MAX_AGE_MS, dependencyResolvedByLine, diagnoseAgentBlocker, estimateExpectedCheckIn, replyClearedDependencyWithoutRelapse } from "./watchdog.js";
 import { extractBlockerSignals, findUnblockingSiblings, planBlockerUnblock } from "./blocker-unblock.js";
 import { createExecutor, isPresenceBlock } from "./executor.js";
 import { JUDGED_PLAYBOOKS, agentReply, createNudgeJudge } from "./judge.js";
@@ -5573,7 +5573,22 @@ Command preview: ${card.command ?? "(not supplied)"}`,
 
     buildWatchdogSummary(snapshot) {
       const rows = Array.isArray(snapshot?.threads) ? snapshot.threads : [];
-      const tracked = rows.filter((r) => r?.watchdog);
+      const stallReviews = this.store?.stallReviews?.() ?? {};
+      const maxSilentMinutes = (Number(this.config?.limits?.watchdogMaxAgeMs) > 0 ? Number(this.config.limits.watchdogMaxAgeMs) : DEFAULT_WATCHDOG_MAX_AGE_MS) / MIN;
+      const tracked = rows.filter((r) => {
+        if (!r?.watchdog || r.archived || r.excluded) return false;
+        if (this.store?.providerFailoverFor?.(r.key)) return false;
+        const isRunning = r.agentStatus === "running";
+        const hasActiveTask = Boolean(this.linkedTaskForThread?.(r.key)?.status === "in_progress");
+        if (!isRunning && !hasActiveTask) {
+          const prState = String(r.pr?.state ?? "").toUpperCase();
+          if (prState === "MERGED" || prState === "CLOSED") return false;
+          const srVerdict = String(stallReviews[r.key]?.verdict ?? "").toLowerCase();
+          if (srVerdict === "finished" || srVerdict === "replaced") return false;
+          if ((r.watchdog.silentMinutes ?? 0) > maxSilentMinutes) return false;
+        }
+        return true;
+      });
       const overdueItems = tracked
         .filter((r) => r.watchdog.overdue)
         .sort((a, b) => (b.watchdog.silentMinutes ?? 0) - (a.watchdog.silentMinutes ?? 0))
@@ -5837,6 +5852,8 @@ Command preview: ${card.command ?? "(not supplied)"}`,
             classified: this.lastItems.get(row.key)?.classified ?? { state: row.state },
             pr: this.lastItems.get(row.key)?.pr ?? row.pr ?? null,
             task: linkedTask,
+            stallReview: this.store?.stallReviews?.()?.[row.key] ?? null,
+            superseded: Boolean(this.store?.providerFailoverFor?.(row.key)),
             now: this.now(),
             limits: this.config.limits
           })
@@ -21776,7 +21793,15 @@ Command preview: ${card.command ?? "(not supplied)"}`,
     for (const { thread, classified, pr } of items) {
       const task = this.linkedTaskForThread(thread.key);
       if (!task) continue;
-      const checkIn = estimateExpectedCheckIn(thread, { classified, pr, task, now, limits: this.config.limits });
+      const checkIn = estimateExpectedCheckIn(thread, {
+        classified,
+        pr,
+        task,
+        stallReview: this.store?.stallReviews?.()?.[thread.key] ?? null,
+        superseded: Boolean(this.store?.providerFailoverFor?.(thread.key)),
+        now,
+        limits: this.config.limits
+      });
       if (!checkIn) continue;
       const diag = classified.snag ?? diagnoseAgentBlocker(thread, { pr, now, limits: this.config.limits });
       const prevWatchdog = task.sourceMeta?.watchdog ?? null;
@@ -21832,7 +21857,15 @@ Command preview: ${card.command ?? "(not supplied)"}`,
       const watch = this.trackWatch(thread.key, watchOf(thread, classified, { now: started, askedAt: askedAt.get(thread.key) ?? null }), finished);
       if (watch) { byWatch[watch.group] = (byWatch[watch.group] ?? 0) + 1; seen.add(thread.key); }
       const linkedTask = this.linkedTaskForThread(thread.key);
-      const checkIn = estimateExpectedCheckIn(thread, { classified, pr, task: linkedTask, now: finished, limits: this.config.limits });
+      const checkIn = estimateExpectedCheckIn(thread, {
+        classified,
+        pr,
+        task: linkedTask,
+        stallReview: this.store?.stallReviews?.()?.[thread.key] ?? null,
+        superseded: Boolean(this.store?.providerFailoverFor?.(thread.key)),
+        now: finished,
+        limits: this.config.limits
+      });
       const diag = classified.snag ?? diagnoseAgentBlocker(thread, { pr, now: finished, limits: this.config.limits });
       const watchdog = checkIn
         ? { ...checkIn, ...(diag ? { diagnosis: { kind: diag.kind, label: diag.snagLabel, resolution: diag.resolution } } : {}) }
