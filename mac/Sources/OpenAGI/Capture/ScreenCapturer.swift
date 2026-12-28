@@ -1,7 +1,9 @@
 import AppKit
 import CoreVideo
 import Foundation
+import ImageIO
 import ScreenCaptureKit
+import UniformTypeIdentifiers
 import Vision
 
 // Periodic screen captures via ScreenCaptureKit + on-device OCR via Vision.
@@ -34,6 +36,7 @@ final class ScreenCapturer {
 
   private var timer: Timer?
   private var capturing = false
+  private var ocrInFlight = false
   /// Consecutive SCK failures while the preflight still claims we're granted.
   /// Bounds the damage if TCC state and the capture daemon ever disagree —
   /// we shut the timer down instead of retrying (and possibly re-prompting)
@@ -43,7 +46,11 @@ final class ScreenCapturer {
   /// Last fail-closed skip reason, so the log records a change of state rather
   /// than the same line every 5 seconds.
   private var lastSkipReason: String?
-  private let ocrQueue = DispatchQueue(label: "openagi.capture.ocr", qos: .background)
+  private let ocrQueue = DispatchQueue(
+    label: "openagi.capture.ocr",
+    qos: .background,
+    autoreleaseFrequency: .workItem
+  )
   private var thumbnailsDir: URL {
     let dir = CaptureSettings.captureDir.appendingPathComponent("thumbnails", isDirectory: true)
     try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
@@ -104,14 +111,17 @@ final class ScreenCapturer {
       NSLog("OpenAGI capture: Screen Recording revoked — capture timer stopped")
       return
     }
-    if capturing { return }
+    if capturing || ocrInFlight { return }
     capturing = true
     defer { capturing = false }
 
     let app = NSWorkspace.shared.frontmostApplication
     let bundleId = app?.bundleIdentifier
     let appName = app?.localizedName ?? bundleId ?? "(unknown)"
-    let windowTitle = Self.frontmostWindowTitle()
+    let frontPid = app?.processIdentifier ?? 0
+    let windowTitle = await Task.detached(priority: .utility) {
+      Self.frontmostWindowTitle(for: frontPid)
+    }.value
 
     if CaptureSettings.shared.isExcluded(bundleId: bundleId, windowTitle: windowTitle) {
       return
@@ -156,15 +166,23 @@ final class ScreenCapturer {
       // Compress thumbnail and copy OCR pixels off the main thread so capture
       // ticks never stall SwiftUI scrolling or input handling.
       let thumbPath = thumbnailsDir.appendingPathComponent("\(uid).jpg").path
-      ocrQueue.async {
-        let nsImage = NSImage(cgImage: cgImage, size: .zero)
-        let savedThumbnailPath = Self.saveThumbnail(
-          image: nsImage,
-          to: thumbPath,
-          maxWidth: 640,
-          quality: 0.5) ? thumbPath : nil
-        let ocrImage = Self.ownedCopyForOCR(cgImage)
-        Self.runOcr(image: ocrImage) { text, confidence in
+      ocrInFlight = true
+      ocrQueue.async { [weak self] in
+        defer {
+          Task { @MainActor [weak self] in
+            self?.ocrInFlight = false
+          }
+        }
+        let prepared: (thumbnailPath: String?, ocrImage: CGImage) = autoreleasepool {
+          let savedPath = Self.saveThumbnail(
+            cgImage: cgImage,
+            to: thumbPath,
+            maxWidth: 640,
+            quality: 0.5
+          ) ? thumbPath : nil
+          return (savedPath, Self.ownedCopyForOCR(cgImage))
+        }
+        Self.runOcr(image: prepared.ocrImage) { text, confidence in
           CaptureStorage.shared.recordFrame(
             uid: uid,
             capturedAt: Date(),
@@ -173,7 +191,7 @@ final class ScreenCapturer {
             // Never persist a path to an image that was not actually written.
             // Capture health and history use this field as evidence that a
             // recoverable screenshot exists, not merely that OCR ran.
-            thumbnailPath: savedThumbnailPath,
+            thumbnailPath: prepared.thumbnailPath,
             ocrText: text,
             confidence: confidence
           )
@@ -216,7 +234,10 @@ final class ScreenCapturer {
     let app = NSWorkspace.shared.frontmostApplication
     let bundleId = app?.bundleIdentifier
     let appName = app?.localizedName ?? bundleId ?? "(unknown)"
-    let windowTitle = Self.frontmostWindowTitle()
+    let frontPid = app?.processIdentifier ?? 0
+    let windowTitle = await Task.detached(priority: .utility) {
+      Self.frontmostWindowTitle(for: frontPid)
+    }.value
 
     if CaptureSettings.shared.isExcluded(bundleId: bundleId, windowTitle: windowTitle) {
       return nil
@@ -385,31 +406,40 @@ final class ScreenCapturer {
     return ctx.makeImage() ?? image
   }
 
-  nonisolated private static func saveThumbnail(image: NSImage, to path: String, maxWidth: CGFloat, quality: Double) -> Bool {
+  nonisolated static func saveThumbnail(cgImage: CGImage, to path: String, maxWidth: CGFloat, quality: Double) -> Bool {
     autoreleasepool {
-      guard let tiff = image.tiffRepresentation,
-            let rep = NSBitmapImageRep(data: tiff) else { return false }
-      let size = rep.size
-      let scale = min(1, maxWidth / size.width)
-      let newSize = NSSize(width: size.width * scale, height: size.height * scale)
-
-      let resized = NSImage(size: newSize)
-      resized.lockFocus()
-      image.draw(in: NSRect(origin: .zero, size: newSize), from: .zero, operation: .copy, fraction: 1.0)
-      resized.unlockFocus()
-
-      guard let resizedTiff = resized.tiffRepresentation,
-            let resizedRep = NSBitmapImageRep(data: resizedTiff) else { return false }
-      guard let data = resizedRep.representation(using: .jpeg, properties: [.compressionFactor: quality]) else { return false }
-      return (try? data.write(to: URL(fileURLWithPath: path))) != nil
+      let srcWidth = cgImage.width
+      let srcHeight = cgImage.height
+      guard srcWidth > 0, srcHeight > 0 else { return false }
+      let scale = min(1.0, maxWidth / CGFloat(srcWidth))
+      let dstWidth = max(1, Int((CGFloat(srcWidth) * scale).rounded()))
+      let dstHeight = max(1, Int((CGFloat(srcHeight) * scale).rounded()))
+      guard let space = CGColorSpace(name: CGColorSpace.sRGB),
+            let ctx = CGContext(
+              data: nil,
+              width: dstWidth,
+              height: dstHeight,
+              bitsPerComponent: 8,
+              bytesPerRow: 0,
+              space: space,
+              bitmapInfo: CGImageAlphaInfo.noneSkipFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue
+            ) else { return false }
+      ctx.interpolationQuality = .medium
+      ctx.draw(cgImage, in: CGRect(x: 0, y: 0, width: dstWidth, height: dstHeight))
+      guard let resized = ctx.makeImage() else { return false }
+      let url = URL(fileURLWithPath: path) as CFURL
+      guard let dest = CGImageDestinationCreateWithURL(url, UTType.jpeg.identifier as CFString, 1, nil) else {
+        return false
+      }
+      let props: [CFString: Any] = [kCGImageDestinationLossyCompressionQuality: quality]
+      CGImageDestinationAddImage(dest, resized, props as CFDictionary)
+      return CGImageDestinationFinalize(dest)
     }
   }
 
-  static func frontmostWindowTitle() -> String? {
-    guard AXIsProcessTrusted() else { return nil }
-    let frontPid = NSWorkspace.shared.frontmostApplication?.processIdentifier ?? 0
-    if frontPid == 0 { return nil }
-    let appElement = AXUIElementCreateApplication(frontPid)
+  nonisolated static func frontmostWindowTitle(for pid: pid_t) -> String? {
+    guard pid != 0, AXIsProcessTrusted() else { return nil }
+    let appElement = AXUIElementCreateApplication(pid)
     var window: AnyObject?
     if AXUIElementCopyAttributeValue(appElement, kAXFocusedWindowAttribute as CFString, &window) == .success,
        let win = window {
@@ -419,6 +449,10 @@ final class ScreenCapturer {
       }
     }
     return nil
+  }
+
+  static func frontmostWindowTitle() -> String? {
+    frontmostWindowTitle(for: NSWorkspace.shared.frontmostApplication?.processIdentifier ?? 0)
   }
 }
 
