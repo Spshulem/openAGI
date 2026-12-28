@@ -85,7 +85,7 @@ GIT_REF="$2"
 SUITE="$3"
 
 case "$REPO_DIR" in
-  "~/"*) REPO_DIR="$HOME/${REPO_DIR#~/}" ;;
+  "~/"*) REPO_DIR="$HOME/${REPO_DIR#\~/}" ;;
   "~")   REPO_DIR="$HOME" ;;
 esac
 
