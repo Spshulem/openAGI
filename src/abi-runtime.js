@@ -1758,7 +1758,7 @@ export class AbiRuntime {
         // routine can read and run skills; it is not owner authority, so
         // approval-gated tools still queue for the owner.
         ownerSchedule: input.createdBy === "owner",
-        ...(portfolioCadence ? { isolatedContext: true, toolAllowlist: ["fleet_portfolio"] } : {})
+        ...(portfolioCadence ? { isolatedContext: true, toolAllowlist: ["fleet_portfolio"], maxOutputTokens: 16_000 } : {})
       });
     } catch (error) {
       const errMsg = String(error?.message ?? error ?? "unknown error");

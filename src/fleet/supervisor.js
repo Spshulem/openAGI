@@ -16149,15 +16149,21 @@ Command preview: ${card.command ?? "(not supplied)"}`,
     if (hold && !["dismiss", "defer", "open", "open_thread", "open_chat"].includes(normalizedOp)) {
       return { ok: false, status: "blocked", detail: directiveReason(hold.kind) };
     }
+    const compiledOpts = Array.isArray(question.compiledDecision?.options) ? question.compiledDecision.options : [];
+    const compiledSuggestionOpt = (question.kind === "suggestion" && compiledOpts.length > 0 && (normalizedOp === "primary" || normalizedOp === "secondary"))
+      ? (normalizedOp === "primary"
+          ? (compiledOpts.find((o) => o?.recommended) ?? compiledOpts[0])
+          : (compiledOpts.find((o) => o !== (compiledOpts.find((x) => x?.recommended) ?? compiledOpts[0])) ?? null))
+      : null;
     const resolvedAction = normalizedOp === "secondary"
       ? card?.secondaryAction
       : normalizedOp === "primary"
         ? card?.primaryAction
         : (card?.extraActions ?? []).find((a) => a.op === normalizedOp && (value == null || a.value === value)) ?? null;
     let effectiveOp = normalizedOp === "primary" || normalizedOp === "secondary"
-      ? (resolvedAction?.op ?? "answer")
+      ? (compiledSuggestionOpt ? "answer" : (resolvedAction?.op ?? "answer"))
       : normalizedOp;
-    let effectiveValue = value ?? resolvedAction?.value ?? null;
+    let effectiveValue = value ?? (compiledSuggestionOpt ? (compiledSuggestionOpt.value ?? compiledSuggestionOpt.label) : resolvedAction?.value) ?? null;
 
     // Admin Merge is never a card action: no agent tool, batch, or relayed
     // answer reaches it. Only the owner's own admin-merge route does.

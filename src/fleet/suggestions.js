@@ -214,8 +214,17 @@ export class SuggestionManager {
   async respond(id, choice, { auto = false, fixId = null, clarification = null, actor = null } = {}) {
     const suggestion = this.store.suggestions().find((s) => s.id === id);
     if (!suggestion) return null;
-    const picked = String(choice ?? "").toLowerCase();
-    if (!["fix it", "answer question", "review plan", "not now", "never"].includes(picked)) throw new Error("Pick Fix it, Answer question, Review plan, Not now or Never.");
+    const rawPicked = String(choice ?? "").trim().toLowerCase();
+    const isDeferAlias = /^(?:defer|snooze|later|hold|not\s+now|postpone)\b/.test(rawPicked);
+    const isStopAlias = /^(?:stop|never|dismiss|drop|cancel|close)\b/.test(rawPicked);
+    const isAuthorizeAlias = /^(?:fix\s+it|setup_now|authorize\b|approve\b|proceed\b|run\b|enable\b|start\b)/.test(rawPicked);
+    let picked = rawPicked;
+    if (!["fix it", "answer question", "review plan", "not now", "never"].includes(picked)) {
+      if (isDeferAlias) picked = "not now";
+      else if (isStopAlias) picked = "never";
+      else if (isAuthorizeAlias) picked = remedyOf(suggestion) === "code" ? "fix it" : "authorize";
+      else throw new Error("Pick Fix it, Answer question, Review plan, Not now or Never.");
+    }
     if (picked === "review plan") return { suggestion, fix: null, plan: suggestionPlan(suggestion), nonResolving: true };
     if (suggestion.status !== "open") return { suggestion, fix: null };
     if (picked === "answer question") {
@@ -228,15 +237,27 @@ export class SuggestionManager {
       return { suggestion: saved, fix: null, plan: suggestionPlan(saved), nonResolving: true };
     }
     let fix = null;
+    let authorized = false;
     if (picked === "fix it") {
       if (this.mode === "off") throw new Error("Self-fix is off.");
       fix = await this.startFix(suggestion, { auto, fixId });
+    } else if (picked === "authorize") {
+      const at = new Date(this.now()).toISOString();
+      this.store.saveSuggestion({
+        ...suggestion,
+        status: "authorized",
+        authorizedAt: at,
+        authorizedBy: auto ? { by: "system", via: "suggestion-auto-fix" } : actor,
+        authorizedChoice: String(choice ?? "").trim() || "authorize",
+        updatedAt: at
+      });
+      authorized = true;
     } else {
       this.store.saveSuggestion({ ...suggestion, status: picked === "never" ? "never" : "snoozed",
         snoozedUntil: picked === "not now" ? new Date(this.now() + 7 * DAY_MS).toISOString() : null, updatedAt: new Date(this.now()).toISOString() });
     }
     for (const q of this.store.openQuestions().filter((q) => q.kind === "suggestion" && q.meta?.suggestionId === id)) this.store.answerQuestion(q.id, choice, auto ? { by: "system", via: "suggestion-auto-fix" } : actor);
-    return { suggestion: this.store.suggestions().find((s) => s.id === id), fix };
+    return { suggestion: this.store.suggestions().find((s) => s.id === id), fix, ...(authorized ? { authorized: true, nonResolving: false } : {}) };
   }
 
   async refresh() {

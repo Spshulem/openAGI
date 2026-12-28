@@ -319,3 +319,60 @@ test("explicit self-fix overrides win over environment modes", async (t) => {
   assert.equal((await f.manager.propose(report)).length, 1);
   assert.equal(resolveFleetConfig({ OPENAGI_FLEET_SELF_FIX: "off" }).selfFix.mode, "off");
 });
+
+test("SuggestionManager.respond handles compiled suggestion options and resolves open questions", async (t) => {
+  const f = fixture(t);
+  const setupBase = {
+    remedy: "setup",
+    metric: "review-timeouts",
+    area: "review",
+    eventsPerDay: 3,
+    rootCause: "Codex times out and Claude fallback needs sign-in.",
+    proposedFix: "Restore review access and verify five attempts.",
+    nextAction: "Authenticate Claude fallback and verify 5 clean reviews.",
+    acceptance: "5/5 reviews pass.",
+    minutesSavedPerDay: 10,
+    confidence: 0.9,
+    evidence: { actionIds: [], feedbackIds: [] },
+    score: 27
+  };
+
+  const nowIso = new Date().toISOString();
+  // 1. "setup_now" authorizes non-code setup remedy and closes the question
+  const s1 = f.store.saveSuggestion({ ...setupBase, id: "sg_compiled_1", fingerprint: "fp1", status: "open", createdAt: nowIso, updatedAt: nowIso });
+  const q1 = f.store.upsertQuestion({ dedupeKey: `suggestion:${s1.id}`, kind: "suggestion", title: "Restore review access", options: ["Review plan", "Not now", "Never"], meta: { suggestionId: s1.id } });
+  const r1 = await f.manager.respond(s1.id, "setup_now", { actor: { by: "owner", via: "chat" } });
+  assert.equal(r1.authorized, true);
+  assert.equal(r1.nonResolving, false);
+  assert.equal(r1.suggestion.status, "authorized");
+  assert.equal(f.store.question(q1.id).status, "answered");
+
+  // 2. "Authorize setup now" phrase also authorizes and resolves
+  const s2 = f.store.saveSuggestion({ ...setupBase, id: "sg_compiled_2", fingerprint: "fp2", status: "open", createdAt: nowIso, updatedAt: nowIso });
+  const q2 = f.store.upsertQuestion({ dedupeKey: `suggestion:${s2.id}`, kind: "suggestion", title: "Restore review access", options: ["Review plan", "Not now", "Never"], meta: { suggestionId: s2.id } });
+  const r2 = await f.manager.respond(s2.id, "Authorize setup now", { actor: { by: "owner", via: "chat" } });
+  assert.equal(r2.authorized, true);
+  assert.equal(r2.nonResolving, false);
+  assert.equal(r2.suggestion.status, "authorized");
+  assert.equal(f.store.question(q2.id).status, "answered");
+
+  // 3. "defer" snoozes and closes the open question
+  const s3 = f.store.saveSuggestion({ ...setupBase, id: "sg_compiled_3", fingerprint: "fp3", status: "open", createdAt: nowIso, updatedAt: nowIso });
+  const q3 = f.store.upsertQuestion({ dedupeKey: `suggestion:${s3.id}`, kind: "suggestion", title: "Restore review access", options: ["Review plan", "Not now", "Never"], meta: { suggestionId: s3.id } });
+  const r3 = await f.manager.respond(s3.id, "defer", { actor: { by: "owner", via: "chat" } });
+  assert.equal(r3.suggestion.status, "snoozed");
+  assert.equal(f.store.question(q3.id).status, "answered");
+
+  // 4. "stop" closes permanently
+  const s4 = f.store.saveSuggestion({ ...setupBase, id: "sg_compiled_4", fingerprint: "fp4", status: "open", createdAt: nowIso, updatedAt: nowIso });
+  const q4 = f.store.upsertQuestion({ dedupeKey: `suggestion:${s4.id}`, kind: "suggestion", title: "Restore review access", options: ["Review plan", "Not now", "Never"], meta: { suggestionId: s4.id } });
+  const r4 = await f.manager.respond(s4.id, "stop", { actor: { by: "owner", via: "chat" } });
+  assert.equal(r4.suggestion.status, "never");
+  assert.equal(f.store.question(q4.id).status, "answered");
+
+  // 5. Explicit "Review plan" stays nonResolving
+  const s5 = f.store.saveSuggestion({ ...setupBase, id: "sg_compiled_5", fingerprint: "fp5", status: "open", createdAt: nowIso, updatedAt: nowIso });
+  const r5 = await f.manager.respond(s5.id, "Review plan");
+  assert.equal(r5.nonResolving, true);
+  assert.equal(r5.suggestion.status, "open");
+});

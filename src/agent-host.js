@@ -30,7 +30,7 @@ const MARKDOWN_IMAGE_RE = /!\[([^\]]*)\]\(([^\s)]+)\)/g;
 const HUB_MEDIA_PATH_RE = /^\/api\/media\/med_[a-f0-9]{16,32}(?:\?mt=[A-Za-z0-9._-]+)?$/;
 const TAILSCALE_MEDIA_URL_RE = /^https?:\/\/[^/\s]+\/api\/media\/med_[a-f0-9]{16,32}(?:\?mt=[A-Za-z0-9._-]+)?$/i;
 const REMOTE_IMAGE_URL_RE = /^https?:\/\/[^\s)]+\.(?:png|jpe?g|webp|gif)(?:[?#][^\s)]*)?$/i;
-const SESSION_PIVOT_TOOLS = new Set(["fleet_send_message", "fleet_start_session", "fleet_dispatch_goal", "reply_to_coding_agent"]);
+const SESSION_PIVOT_TOOLS = new Set(["fleet_send_message", "fleet_start_session", "fleet_dispatch_goal", "reply_to_coding_agent", "fleet_act_card", "fleet_answer_question"]);
 
 export function resolveRepliedAssistantMessage(priorHistory, validatedReplyToMessageId, parentMsg = null) {
   if (!validatedReplyToMessageId) return null;
@@ -1251,7 +1251,7 @@ export class AgentHost {
       // Room to answer, for a turn that writes its answer as one long tool
       // call (the Supervisor's review turns). Providers without a limit of
       // their own ignore it.
-      ...(supervisorReview && Number(options.maxOutputTokens) > 0 ? { maxOutputTokens: Number(options.maxOutputTokens) } : {}),
+      ...(Number(options.maxOutputTokens) > 0 ? { maxOutputTokens: Number(options.maxOutputTokens) } : {}),
       scrutiny: output.scrutiny,
       memoryHits: modelMemoryHits,
       messages: modelMessages,
@@ -1711,11 +1711,13 @@ export class AgentHost {
     if (sameChat && executed?.invokeResult?.ok) store.continuationNotNeeded?.(action.id);
     const invoked = executed?.invokeResult;
     const rawRes = invoked?.ok ? invoked.result : null;
+    const cardNeedsSessionPivot = ["fleet_act_card", "fleet_answer_question"].includes(action.toolName)
+      && (!rawRes?.delivery || rawRes?.delivered === false || rawRes?.nonResolving === true || rawRes?.questionStatus === "open");
     const approvedSessionPivot = Boolean(
       spoken.decision === "approve"
       && sameChat
       && SESSION_PIVOT_TOOLS.has(action.toolName)
-      && (!invoked || !invoked.ok || rawRes?.delivered === false || (rawRes?.status === "queued" && Boolean(rawRes?.handoffKey)))
+      && (!invoked || !invoked.ok || rawRes?.delivered === false || (rawRes?.status === "queued" && Boolean(rawRes?.handoffKey)) || cardNeedsSessionPivot)
     );
     if (!invoked) {
       const reraised = executed?.body?.reraised ?? null;
