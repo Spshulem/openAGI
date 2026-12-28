@@ -118,6 +118,19 @@ test("a local main confirms the automatic occurrence in the persisted scheduler"
   assert.equal(messages()[0].metadata.kind, "portfolio_brief");
 });
 
+test("portfolio brief over 16k chars is delivered whole (up to 64k) without mid-word chopping", async t => {
+  const { dir, runtime, messages } = fixture(t);
+  const sup = runtime.fleetSupervisor = new FleetSupervisor({ runtime, dataDir: dir, enableWatcher: false });
+  t.after(() => sup.stop());
+  const longBrief = Array.from({ length: 240 }, (_, i) => `**${i + 1}. Decision item ${i + 1}**\n- Situation: Complete explanation sentence for item ${i + 1} with enough detail to exceed sixteen thousand characters.`).join("\n\n");
+  assert.ok(longBrief.length > 25_000 && longBrief.length < 64_000);
+  const result = { reply: longBrief };
+  await runtime.deliverScheduledResult(job("morning"), result);
+  assert.equal(messages().length, 1);
+  assert.ok(messages()[0].content.includes("240. Decision item 240"), "must not chop brief at 16,000 chars");
+  assert.ok(messages()[0].content.length > 25_000);
+});
+
 test("an owner-proxy append requires the matching hub message id, not just HTTP 200", async t => {
   for (const match of [false, true]) {
     const { runtime, dir } = fixture(t);

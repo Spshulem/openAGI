@@ -10542,7 +10542,7 @@ Command preview: ${card.command ?? "(not supplied)"}`,
   }
 
   async postSupervisorChatUpdate(content, { alreadyPersistedLocally = false, dedupeKey = null, messageId = null, minGapMs = 30 * MIN, metadata = {}, media = null, maxChars = 1600, proactive = true, replyToMessageId = null, threadRootId = null, replyToText = null, inThreadOnly = false, threadDetail = null } = {}) {
-    const clampedMaxChars = Math.max(200, Math.min(24000, Number(maxChars) || 1600));
+    const clampedMaxChars = Math.max(200, Math.min(64_000, Number(maxChars) || 1600));
     const rawClamped = clampTailLines(redactSecrets(String(content ?? "").trim()), clampedMaxChars);
     if (!rawClamped) return { posted: false, reason: "empty" };
     const explicitDetail = typeof threadDetail === "string" && threadDetail.trim()

@@ -489,7 +489,7 @@ test("AbiRuntime wires MediaStore, delivers non-truncated scheduled briefs (16k)
   );
 
   assert.equal(posted.length, 1);
-  assert.equal(posted[0].opts.maxChars, 16_000);
+  assert.equal(posted[0].opts.maxChars, 64_000);
   assert.ok(posted[0].content.length > 6000, "Portfolio brief must not be truncated at 1400 chars");
   assert.deepEqual(posted[0].opts.metadata.media, sampleMedia);
   assert.deepEqual(posted[0].opts.media, sampleMedia);

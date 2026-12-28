@@ -894,7 +894,7 @@ export function appendSharedThreadMessages(
       throw fail("invalid_messages", 400, "Message role must be user or assistant.");
     }
     const rawText = typeof item.text === "string" ? item.text : typeof item.content === "string" ? item.content : "";
-    const text = rawText.trim().slice(0, 16000);
+    const text = rawText.trim().slice(0, 64000);
     if (!text) throw fail("invalid_messages", 400, "Message text is required.");
     let id = null;
     if (item.id !== undefined && item.id !== null) {
@@ -1012,7 +1012,7 @@ function projectMessage(m, { pendingActions = null, fleetStore = null, fleetStat
     ? reconcileLiveDecisionCards(rawDecisionCards, m.metadata?.pendingApprovals, pendingActions, fleetStore, fleetState)
     : [];
   return {
-    id: m.id, role: m.role, text: m.content.slice(0, 16000), at: m.createdAt,
+    id: m.id, role: m.role, text: m.content.slice(0, 64000), at: m.createdAt,
     sourceNodeId: user && typeof m.metadata?.sourceNodeId === "string" ? m.metadata.sourceNodeId : null,
     sourceName: user && typeof m.metadata?.sourceName === "string" ? m.metadata.sourceName : null,
     ...(user && m.metadata?.attachments?.length ? { attachments: imageHistoryPreview(m.metadata.attachments) } : {}),

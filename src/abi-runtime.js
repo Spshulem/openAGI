@@ -1868,14 +1868,22 @@ export class AbiRuntime {
     ) {
       try {
         const isBrief = isPortfolioBriefJob(job);
-        const maxChars = isBrief ? 16_000 : 4_000;
+        const maxChars = isBrief ? 64_000 : 4_000;
         const heading = input.project
           ? `**Scheduled check — ${input.project} (${job.name ?? "Routine"})**`
           : `**Scheduled check — ${job.name ?? "Routine"}**`;
         const replyMedia = Array.isArray(result?.media) && result.media.length > 0
           ? result.media
           : (Array.isArray(result?.metadata?.media) && result.metadata.media.length > 0 ? result.metadata.media : null);
-        const receipt = await post.call(fleet, `${heading}\n${trimmedReply.slice(0, maxChars)}`, {
+        const bodyText = (() => {
+          if (trimmedReply.length <= maxChars) return trimmedReply;
+          const head = trimmedReply.slice(0, maxChars);
+          const nl = head.lastIndexOf("\n");
+          if (nl > maxChars * 0.7) return `${head.slice(0, nl).trimEnd()}\n\n_(truncated cleanly at ${maxChars.toLocaleString("en-US")} characters)_`;
+          const sp = head.lastIndexOf(" ");
+          return `${(sp > maxChars * 0.7 ? head.slice(0, sp) : head).trimEnd()}…`;
+        })();
+        const receipt = await post.call(fleet, `${heading}\n${bodyText}`, {
           ...(cadence ? { messageId: createId("msg_brief") } : {}),
           alreadyPersistedLocally: alreadyInSupervisorChat,
           dedupeKey: `cron:${job.id}:${Math.floor(Date.now() / 60_000)}`,
