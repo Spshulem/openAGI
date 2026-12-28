@@ -109,6 +109,54 @@ final class OptimisticNeedsYouAndCustomAnswerTests: XCTestCase {
         XCTAssertEqual(AppModel.filterPendingActions(actions, tombstones: expired).map(\.id), ["pa_1", "pa_2"])
     }
 
+    @MainActor
+    func testRetainedConsumedApprovalIsTombstonedOutOfPendingList() throws {
+        let credentials = Credentials(
+            server: URL(string: "https://daemon.example.com")!,
+            nodeID: "mobile:approval-consumed-test",
+            token: "synthetic-test-token"
+        )
+        let model = AppModel(
+            credentials: credentials,
+            store: SnapshotStore(directory: directory),
+            queue: OutboundQueue(directory: directory),
+            chatDirectory: directory
+        )
+        let json = Data(#"""
+        [
+          {
+            "id": "pa_failed",
+            "toolName": "start_computer_use_session",
+            "summary": "Control Mac",
+            "status": "pending",
+            "createdAt": "2026-12-11T01:00:00Z"
+          },
+          {
+            "id": "pa_live",
+            "toolName": "fleet_send_message",
+            "summary": "Send follow-up",
+            "status": "pending",
+            "createdAt": "2026-12-11T01:01:00Z"
+          }
+        ]
+        """#.utf8)
+        let actions = try ProtocolDecoder.json.decode([PendingAction].self, from: json)
+        let t0 = Date()
+        _ = model.acceptPendingActions(actions, now: t0)
+        XCTAssertEqual(model.pendingActionsCount, 2)
+
+        model.retainConsumedApproval(actions[0], now: t0)
+
+        XCTAssertEqual(model.retainedApproval?.id, "pa_failed")
+        XCTAssertEqual(model.workspace.pendingActions?.map(\.id), ["pa_live"])
+        XCTAssertEqual(model.pendingActionsCount, 1)
+
+        // A stale poll within the 90s TTL must keep the consumed approval hidden.
+        let filtered = model.acceptPendingActions(actions, now: t0.addingTimeInterval(30))
+        XCTAssertEqual(filtered.map(\.id), ["pa_live"])
+        XCTAssertEqual(model.pendingActionsCount, 1)
+    }
+
     // MARK: - Custom Answer Routing via `op: "reply"`
 
     func testCustomAnswerActionUsesReplyOp() {

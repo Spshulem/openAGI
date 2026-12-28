@@ -177,6 +177,9 @@ final class AppModel {
 
     private(set) var pendingActionsCount = 0
     private(set) var clarificationsCount = 0
+    /// Keeps an approval visible in the detail pane after a failed/terminal
+    /// decision removes it from the server's pending list.
+    var retainedApproval: PendingAction? = nil
 
     /// Shared 90s TTL tombstones so acted Needs You cards and approvals vanish
     /// instantaneously across Inbox, Supervisor, Projects, and badges without
@@ -322,6 +325,20 @@ final class AppModel {
         if let previous = rollback.previousFleetState {
             latestFleetState = Self.filterFleetState(previous, tombstones: activeActedCardIDs)
         }
+    }
+
+    @discardableResult
+    func acceptPendingActions(_ actions: [PendingAction], now: Date = Date()) -> [PendingAction] {
+        pruneExpiredTombstones(now: now)
+        let filtered = Self.filterPendingActions(actions, tombstones: activeActedApprovalIDs)
+        workspace.pendingActions = filtered
+        pendingActionsCount = filtered.count
+        return filtered
+    }
+
+    func retainConsumedApproval(_ action: PendingAction, now: Date = Date()) {
+        retainedApproval = action
+        _ = markApprovalActedOptimistically(id: action.id, now: now)
     }
 
     @discardableResult
@@ -856,10 +873,7 @@ final class AppModel {
         do {
             let actions = try await client.pendingActions(status: "pending")
             guard isActive, !Task.isCancelled else { return }
-            pruneExpiredTombstones()
-            let filtered = Self.filterPendingActions(actions, tombstones: activeActedApprovalIDs)
-            workspace.pendingActions = filtered
-            pendingActionsCount = filtered.count
+            _ = acceptPendingActions(actions)
             pendingActionsError = nil
         } catch {
             guard isActive, !Task.isCancelled else { return }

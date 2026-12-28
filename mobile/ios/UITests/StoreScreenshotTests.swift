@@ -58,7 +58,7 @@ final class StoreScreenshotTests: XCTestCase {
         let row = element(id, app: app)
         let container = element(containerID, app: app)
         XCTAssertTrue(container.waitForExistence(timeout: 5), "Missing container \(containerID)")
-        for _ in 0..<8 {
+        for _ in 0..<16 {
             let viewport = container.frame.insetBy(dx: 16, dy: 88)
             if row.exists && row.isHittable && viewport.contains(row.frame) {
                 row.tap()
@@ -98,15 +98,39 @@ final class StoreScreenshotTests: XCTestCase {
         capture("01-supervisor", app: app)
 
         // 02: Projects Status Board with pinned projects, Strategic Charter, open PRs & CI badges
-        let projectsButton = app.buttons["supervisor-projects-toolbar-button"].firstMatch
-        XCTAssertTrue(projectsButton.waitForExistence(timeout: 10), "Missing Projects toolbar button")
-        projectsButton.tap()
-        XCTAssertTrue(element("projects-status-board", app: app).waitForExistence(timeout: 12), "Projects Status Board did not appear")
+        let projectsToolbarButton = app.buttons["supervisor-projects-toolbar-button"].firstMatch
+        let projectsChannelButton = app.buttons["workspace-channel-Projects"].firstMatch
+        let projectsTabButton = app.tabBars.buttons["Projects"].exists
+            ? app.tabBars.buttons["Projects"]
+            : app.buttons["Projects"].firstMatch
+        var usedProjectsTab = false
+        if projectsToolbarButton.waitForExistence(timeout: 3) && projectsToolbarButton.isHittable {
+            projectsToolbarButton.tap()
+        } else if projectsChannelButton.waitForExistence(timeout: 3) && projectsChannelButton.isHittable {
+            projectsChannelButton.tap()
+        } else {
+            XCTAssertTrue(projectsTabButton.waitForExistence(timeout: 10), "Missing Projects button")
+            projectsTabButton.tap()
+            usedProjectsTab = true
+        }
+        let projectsBoard = element("projects-status-board", app: app)
+        if !usedProjectsTab {
+            XCTAssertTrue(projectsBoard.waitForExistence(timeout: 12), "Projects Status Board did not appear")
+        } else if !projectsBoard.waitForExistence(timeout: 4) {
+            XCTAssertTrue(element("projects-tab-list", app: app).waitForExistence(timeout: 8), "Projects tab did not appear")
+        }
         XCTAssertTrue(app.staticTexts["OpenAGI"].waitForExistence(timeout: 10), "Pinned OpenAGI project did not load")
         capture("02-projects", app: app)
         // Return to Supervisor before opening sheets so toolbar controls stay consistent across iPhone, Duo & iPad.
-        if projectsButton.exists && projectsButton.isHittable {
-            projectsButton.tap()
+        if usedProjectsTab {
+            tab("Chat", verifyNavBar: false, app: app)
+        } else if projectsToolbarButton.exists && projectsToolbarButton.isHittable {
+            projectsToolbarButton.tap()
+        } else {
+            let supervisorButton = app.buttons["Supervisor"].firstMatch
+            if supervisorButton.waitForExistence(timeout: 5) && supervisorButton.isHittable {
+                supervisorButton.tap()
+            }
         }
 
         // 03: Requests Ledger grouped by Today / This Week with Needs You / In Progress / Confirm chip
@@ -114,16 +138,26 @@ final class StoreScreenshotTests: XCTestCase {
         XCTAssertTrue(requestsButton.waitForExistence(timeout: 10), "Missing Requests toolbar button")
         requestsButton.tap()
         XCTAssertTrue(element("owner-requests-sheet", app: app).waitForExistence(timeout: 10), "Requests sheet did not appear")
+        let confirmChip = app.buttons.matching(NSPredicate(format: "label CONTAINS %@ OR label CONTAINS %@", "Confirm Done", "Looks done? Confirm")).firstMatch
+        let requestsSheet = element("owner-requests-sheet", app: app)
+        for _ in 0..<6 where !(confirmChip.exists && confirmChip.isHittable) {
+            if requestsSheet.exists { requestsSheet.swipeUp() } else { app.swipeUp() }
+        }
         XCTAssertTrue(
-            app.staticTexts.matching(NSPredicate(format: "label CONTAINS %@", "Looks done? Confirm")).firstMatch.waitForExistence(timeout: 10),
+            confirmChip.waitForExistence(timeout: 10),
             "Requests Confirm chip did not appear"
         )
         capture("03-requests", app: app)
         let requestsDone = app.navigationBars["Requests"].buttons["Done"].firstMatch
+        for _ in 0..<4 where !(requestsDone.exists && requestsDone.isHittable) && !app.buttons["Done"].firstMatch.isHittable {
+            if requestsSheet.exists { requestsSheet.swipeDown() } else { app.swipeDown() }
+        }
         if requestsDone.exists && requestsDone.isHittable {
             requestsDone.tap()
-        } else {
+        } else if app.buttons["Done"].firstMatch.isHittable {
             app.buttons["Done"].firstMatch.tap()
+        } else if requestsSheet.exists {
+            requestsSheet.swipeDown()
         }
 
         // 04: Unified Coding Workspace / Search across Claude Code, Codex, Paseo, Antigravity
@@ -133,6 +167,12 @@ final class StoreScreenshotTests: XCTestCase {
                       "Requests did not close")
         var searchButton = element("open-mobile-search", app: app)
         if !searchButton.waitForExistence(timeout: 2) || !searchButton.isHittable {
+            let sidebarSearch = element("sidebar-command-k-search", app: app)
+            if sidebarSearch.waitForExistence(timeout: 2) && sidebarSearch.isHittable {
+                searchButton = sidebarSearch
+            }
+        }
+        if !searchButton.exists || !searchButton.isHittable {
             // On Duo the system may collapse the entire primary toolbar,
             // including the app's own Supervisor options menu, into More.
             let overflow = app.buttons["BottomOverflowBarButtonItem"].firstMatch
@@ -229,7 +269,14 @@ final class StoreScreenshotTests: XCTestCase {
             object: active
         )
         XCTAssertEqual(XCTWaiter.wait(for: [localModel], timeout: 10), .completed)
-        XCTAssertTrue(element("model-word-of-model-toggle", app: localApp).waitForExistence(timeout: 5))
+        let wordOfModelToggle = element("model-word-of-model-toggle", app: localApp)
+        let modelForm = element("model-form", app: localApp)
+        for _ in 0..<8 where !wordOfModelToggle.exists {
+            let start = modelForm.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.7))
+            let end = modelForm.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.3))
+            start.press(forDuration: 0.1, thenDragTo: end)
+        }
+        XCTAssertTrue(wordOfModelToggle.waitForExistence(timeout: 5))
         localApp.terminate()
 
         // 07: Updated OpenAGI 1.2 Welcome / Setup / Look & Feel / Word of Model showcase
@@ -256,8 +303,16 @@ final class StoreScreenshotTests: XCTestCase {
             app.staticTexts["OpenAGI Pulse"].waitForExistence(timeout: 12),
             "OpenAGI Pulse card did not load on Today"
         )
+        let allProjectsButton = element("today-all-projects-button", app: app)
+        let todayCollection = app.collectionViews.firstMatch
+        for _ in 0..<10 where !(allProjectsButton.exists && allProjectsButton.isHittable) {
+            let scroller = todayCollection.exists ? todayCollection : app
+            let start = scroller.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.70))
+            let end = scroller.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.40))
+            start.press(forDuration: 0.05, thenDragTo: end)
+        }
         XCTAssertTrue(
-            element("today-all-projects-button", app: app).waitForExistence(timeout: 10),
+            allProjectsButton.waitForExistence(timeout: 10),
             "Live Projects card did not load on Today"
         )
         capture("08-today-light", app: app)

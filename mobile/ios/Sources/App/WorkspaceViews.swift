@@ -383,13 +383,9 @@ struct ModelSettingsView: View {
         status = nil
         defer { isLoading = false }
         do {
-            async let freshSettings = try? model.client.modelSettings(catalog: true)
             async let freshLoadBalancer = try? model.client.fetchLoadBalancerStatus(forceRefresh: true)
-            settings = await freshSettings
+            settings = try await model.client.modelSettings(catalog: true)
             loadBalancerStatus = await freshLoadBalancer
-            if settings == nil {
-                throw DaemonError.malformedResponse
-            }
         } catch is CancellationError {
             return
         } catch {

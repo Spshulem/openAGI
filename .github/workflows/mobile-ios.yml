@@ -297,7 +297,10 @@ jobs:
         if: always()
         with:
           name: OpenAGI-test-results-${{ github.event.pull_request.head.sha || github.sha }}
-          path: ${{ runner.temp }}/OpenAGI-tests.xcresult
+          path: |
+            ${{ runner.temp }}/OpenAGI-tests.xcresult
+            ${{ runner.temp }}/OpenAGI-unit-tests.xcresult
+          if-no-files-found: ignore
           retention-days: 7
       - name: Export synthetic UI screenshots
         if: always()

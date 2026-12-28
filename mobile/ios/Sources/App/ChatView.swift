@@ -329,7 +329,7 @@ struct ChatConversationView: View {
         }
         .sheet(item: $reviewingApproval) { action in
             NavigationStack {
-                ApprovalDetailView(action: action) {
+                ApprovalDetailView(action: action) { _ in
                     model.bumpInboxGeneration()
                     await model.refreshInbox(force: true)
                 }

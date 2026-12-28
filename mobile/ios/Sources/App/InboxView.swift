@@ -139,8 +139,11 @@ struct InboxView: View {
             }
             .onChange(of: orderedSelections, initial: true) { _, newOrder in
                 if isSplitWide {
-                    if let current = selection, newOrder.contains(current) {
-                        return
+                    if let current = selection {
+                        if newOrder.contains(current) { return }
+                        if case let .approval(id) = current, model.retainedApproval?.id == id {
+                            return
+                        }
                     }
                     selection = newOrder.first
                 }
@@ -300,6 +303,7 @@ struct InboxView: View {
                     if let clarificationsError { errorRow(clarificationsError) }
                     ForEach(clarifications) { clarification in
                         Button {
+                            model.retainedApproval = nil
                             selection = .question(clarification.id)
                         } label: {
                             inboxRow(title: clarification.question, secondary: "About one of your tasks")
@@ -330,6 +334,7 @@ struct InboxView: View {
 
     @ViewBuilder
     private var detailPane: some View {
+        let retainedApproval = model.retainedApproval
         switch selection {
         case let .decision(cardID):
             let card = visibleFleetCards.first(where: { $0.id == cardID || $0.questionId == cardID })
@@ -369,11 +374,17 @@ struct InboxView: View {
             )
             .id(cardID)
         case let .approval(actionID):
-            if let action = pendingActions.first(where: { $0.id == actionID }) {
+            if let action = pendingActions.first(where: { $0.id == actionID })
+                ?? (retainedApproval?.id == actionID ? retainedApproval : nil) {
                 ApprovalDetailView(
                     action: action,
-                    onDecided: {
-                        advanceSelection(past: .approval(actionID))
+                    onDecided: { shouldAdvance in
+                        if shouldAdvance {
+                            model.retainedApproval = nil
+                            advanceSelection(past: .approval(actionID))
+                        } else {
+                            model.retainedApproval = action
+                        }
                         model.bumpInboxGeneration()
                         await load(force: true)
                     }
@@ -474,6 +485,9 @@ struct InboxView: View {
 
         return VStack(alignment: .leading, spacing: 8) {
             Button {
+                if model.retainedApproval?.id != action.id {
+                    model.retainedApproval = nil
+                }
                 selection = .approval(action.id)
             } label: {
                 inboxRow(
@@ -556,6 +570,7 @@ struct InboxView: View {
             .joined(separator: " · ")
 
         return Button {
+            model.retainedApproval = nil
             selection = .decision(card.id)
         } label: {
             VStack(alignment: .leading, spacing: 4) {
