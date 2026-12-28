@@ -13,6 +13,8 @@ final class ActivityTracker {
   private var pollTimer: Timer?
   private var lastApp: String?
   private var lastWindow: String?
+  private var focusGeneration: UInt64 = 0
+  private var pollInFlight = false
 
   func start() {
     if observer != nil { return }
@@ -20,7 +22,12 @@ final class ActivityTracker {
     observer = center.addObserver(forName: NSWorkspace.didActivateApplicationNotification, object: nil, queue: .main) { [weak self] note in
       guard let self else { return }
       let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication
-      Task { @MainActor in self.handleAppFocus(bundleId: app?.bundleIdentifier, name: app?.localizedName) }
+      let pid = app?.processIdentifier ?? 0
+      let bundleId = app?.bundleIdentifier
+      let name = app?.localizedName
+      Task { @MainActor in
+        self.handleAppFocus(pid: pid, bundleId: bundleId, name: name, fromPoll: false)
+      }
     }
     pollTimer = Timer.scheduledTimer(withTimeInterval: 5.0, repeats: true) { [weak self] _ in
       guard let self else { return }
@@ -30,39 +37,59 @@ final class ActivityTracker {
   }
 
   func stop() {
+    focusGeneration &+= 1
     if let observer { NSWorkspace.shared.notificationCenter.removeObserver(observer) }
     observer = nil
     pollTimer?.invalidate()
     pollTimer = nil
+    pollInFlight = false
   }
 
-  private func handleAppFocus(bundleId: String?, name: String?) {
+  private func handleAppFocus(pid: pid_t, bundleId: String?, name: String?, fromPoll: Bool) {
     guard CaptureSettings.shared.isActiveNow() else { return }
-    let app = bundleId ?? name ?? "(unknown)"
-    let title = frontmostWindowTitle()
-    if CaptureSettings.shared.isExcluded(bundleId: bundleId, windowTitle: title) {
-      lastApp = app
-      lastWindow = nil
-      return
+    if fromPoll {
+      guard !pollInFlight else { return }
+      pollInFlight = true
     }
-    if app == lastApp && title == lastWindow { return }
-    lastApp = app
-    lastWindow = title
-    CaptureStorage.shared.recordActivity(at: Date(), app: app, window: title, event: "focus")
+    focusGeneration &+= 1
+    let gen = focusGeneration
+    let appLabel = bundleId ?? name ?? "(unknown)"
+    Task { @MainActor [weak self] in
+      let title = await Task.detached(priority: .utility) {
+        Self.readWindowTitle(for: pid)
+      }.value
+      guard let self else { return }
+      if fromPoll {
+        self.pollInFlight = false
+      }
+      guard self.focusGeneration == gen, CaptureSettings.shared.isActiveNow() else { return }
+      if CaptureSettings.shared.isExcluded(bundleId: bundleId, windowTitle: title) {
+        self.lastApp = appLabel
+        self.lastWindow = nil
+        return
+      }
+      if appLabel == self.lastApp && title == self.lastWindow { return }
+      self.lastApp = appLabel
+      self.lastWindow = title
+      CaptureStorage.shared.recordActivity(at: Date(), app: appLabel, window: title, event: "focus")
+    }
   }
 
   private func pollFrontmostWindow() {
     guard CaptureSettings.shared.isActiveNow() else { return }
     let app = NSWorkspace.shared.frontmostApplication
-    handleAppFocus(bundleId: app?.bundleIdentifier, name: app?.localizedName)
+    handleAppFocus(
+      pid: app?.processIdentifier ?? 0,
+      bundleId: app?.bundleIdentifier,
+      name: app?.localizedName,
+      fromPoll: true
+    )
   }
 
-  // Read the active window's title via Accessibility. Returns nil when
-  // permission isn't granted (graceful degradation — we just record app focus).
-  private func frontmostWindowTitle() -> String? {
-    guard AXIsProcessTrusted() else { return nil }
-    let frontPid = NSWorkspace.shared.frontmostApplication?.processIdentifier ?? 0
-    if frontPid == 0 { return nil }
+  // Read the active window's title via Accessibility off the main thread.
+  // Returns nil when permission isn't granted (graceful degradation).
+  nonisolated private static func readWindowTitle(for frontPid: pid_t) -> String? {
+    guard frontPid != 0, AXIsProcessTrusted() else { return nil }
     let appElement = AXUIElementCreateApplication(frontPid)
     var window: AnyObject?
     if AXUIElementCopyAttributeValue(appElement, kAXFocusedWindowAttribute as CFString, &window) == .success,

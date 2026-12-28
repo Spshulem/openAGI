@@ -13,6 +13,10 @@ private final class TabSwitchHistoryProtocol: URLProtocol {
     lock.withLock { fleetData = stateData }
   }
 
+  static func setRawHistory(_ payload: Data) {
+    lock.withLock { data = payload }
+  }
+
   static func setPage(count: Int = 60) throws {
     var messages: [[String: Any]] = []
     for i in 0..<count {
@@ -195,6 +199,54 @@ final class MacTabSwitchPerformanceTests: XCTestCase {
     let second = ApprovalCodeParser.extractAll(from: sample)
     XCTAssertEqual(first, second)
     XCTAssertEqual(first.map(\.code), ["42", "99"])
+  }
+
+  func testIsFailedTurnFastPathMatchesLongAndShortMessages() throws {
+    func decodeMessage(id: String, role: String = "assistant", text: String, status: String? = nil, errorCode: String? = nil) throws -> SyncedSupervisorMessage {
+      var obj: [String: Any] = ["id": id, "role": role, "text": text]
+      if let status { obj["status"] = status }
+      if let errorCode { obj["errorCode"] = errorCode }
+      return try JSONDecoder().decode(SyncedSupervisorMessage.self, from: JSONSerialization.data(withJSONObject: obj))
+    }
+
+    XCTAssertTrue(try decodeMessage(id: "f1", text: "   I couldn\u{2019}t complete that request due to timeout.").isFailedTurn)
+    XCTAssertTrue(try decodeMessage(id: "f2", text: "\nOpenAGI couldn't complete that request.").isFailedTurn)
+    XCTAssertTrue(try decodeMessage(id: "f3", text: "Supervisor could not complete that request right now.").isFailedTurn)
+    XCTAssertTrue(try decodeMessage(id: "f4", text: "Ok", status: "failed").isFailedTurn)
+    XCTAssertTrue(try decodeMessage(id: "f5", text: "Ok", errorCode: "timeout").isFailedTurn)
+    XCTAssertFalse(try decodeMessage(id: "u1", role: "user", text: "I couldn't complete that request", status: "failed").isFailedTurn)
+
+    let longOk = String(repeating: "All checks passed cleanly and staging is green. ", count: 250)
+    XCTAssertGreaterThan(longOk.count, 10_000)
+    XCTAssertFalse(try decodeMessage(id: "ok1", text: longOk).isFailedTurn)
+  }
+
+  func testSupervisorMessagesRevisionIncrementsAndCachesFeed() async throws {
+    URLProtocol.registerClass(TabSwitchHistoryProtocol.self)
+    defer { URLProtocol.unregisterClass(TabSwitchHistoryProtocol.self) }
+
+    let payload = try JSONSerialization.data(withJSONObject: [
+      "messages": [
+        ["id": "m1", "role": "user", "text": "Hello"],
+        ["id": "m2", "role": "assistant", "text": "Hi there"],
+        ["id": "m3", "role": "assistant", "text": "Thread detail", "threadDetail": true],
+        ["id": "m4", "role": "assistant", "text": "Thread only", "inThreadOnly": true]
+      ]
+    ])
+    let config = URLSessionConfiguration.ephemeral
+    config.protocolClasses = [TabSwitchHistoryProtocol.self]
+    let client = SharedSupervisorClient(
+      testSession: URLSession(configuration: config),
+      baseURL: URL(string: "https://tabswitch.test")!,
+      token: "test"
+    )
+    let beforeRev = client.messagesRevision
+    TabSwitchHistoryProtocol.setRawHistory(payload)
+    await client.refreshMessages()
+    XCTAssertGreaterThan(client.messagesRevision, beforeRev)
+    XCTAssertEqual(client.messages.count, 4)
+    XCTAssertEqual(client.cachedFeedMessages.map(\.id), ["m1", "m2"])
+    XCTAssertEqual(client.cachedMessageIndexById["m4"], 3)
   }
 
   private func makeSyntheticFleetState(questionCount: Int, threadCount: Int) throws -> (FleetState, Data) {
