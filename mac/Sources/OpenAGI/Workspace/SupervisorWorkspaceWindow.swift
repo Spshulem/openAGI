@@ -571,8 +571,16 @@ struct SupervisorWorkspaceView: View {
   @State private var requestedScrollMessageID: String? = nil
   @State private var highlightedMessageID: String? = nil
   @State private var cachedChatPulse: SupervisorChatPulseSnapshot = .init(pendingApprovals: [], workingAgents: [])
+  @State private var cachedPendingApprovalCodes: Set<String> = []
   @State private var cachedBackgroundWatches: [SupervisorBackgroundWatch] = []
   @State private var cachedSessionBriefs: [SupervisorSessionBrief] = []
+  @State private var cachedDecisionItems: [SupervisorDecisionItem] = []
+  @State private var cachedOpenQuestionThreadKeys: Set<String> = []
+  @State private var cachedProjectDisplayNameMap: [String: String] = [:]
+  @State private var cachedProjectChannels: [SupervisorChannelSummary] = []
+  @State private var cachedPinnedSidebarProjects: [SupervisorChannelSummary] = []
+  @State private var cachedPinnedSessions: [SupervisorSessionBrief] = []
+  @State private var cachedRecentSessions: [SupervisorSessionBrief] = []
   @State private var cachedStatusBuckets: [SupervisorStatusBucketGroup] = []
   @State private var cachedThreadsByKey: [String: FleetThread] = [:]
   @State private var cachedProjectsSummary: ProjectsBoardSummary = .empty
@@ -581,6 +589,28 @@ struct SupervisorWorkspaceView: View {
   @State private var cachedNeedsYouLayout = NeedsYouLayout()
   @State private var cachedAvailableBoardLabels: [SupervisorBoardLabel] = []
   @State private var cachedWaitingProjectsWithoutQuestions: [ProjectBoardItem] = []
+
+  private struct SidebarDerivedCacheKey: Equatable {
+    let stateRevision: UInt64
+    let hierarchyRevision: UInt64
+    let detailsCount: Int
+    let migratedRecents: [String]
+    let pinnedAgentKeysRaw: String
+    let recentSessionKeysRaw: String
+    let showEmptyProjects: Bool
+  }
+
+  private var sidebarDerivedCacheKey: SidebarDerivedCacheKey {
+    SidebarDerivedCacheKey(
+      stateRevision: fleet.stateRevision,
+      hierarchyRevision: fleet.hierarchyRevision,
+      detailsCount: fleet.details.count,
+      migratedRecents: fleet.migratedRecents,
+      pinnedAgentKeysRaw: pinnedAgentKeysRaw,
+      recentSessionKeysRaw: recentSessionKeysRaw,
+      showEmptyProjects: showEmptyProjects
+    )
+  }
 
   private struct NeedsYouCacheKey: Equatable {
     let stateRevision: UInt64
@@ -661,6 +691,10 @@ struct SupervisorWorkspaceView: View {
   }
 
   private var openQuestionThreadKeys: Set<String> {
+    cachedOpenQuestionThreadKeys
+  }
+
+  private func computeOpenQuestionThreadKeys() -> Set<String> {
     var keys = Set<String>()
     for q in fleet.questions where SupervisorAttentionCounting.isActionable(needsYou: q.needsYou)
       && (q.kind ?? "").lowercased() != "open" {
@@ -788,6 +822,10 @@ struct SupervisorWorkspaceView: View {
   }
 
   private var decisionItems: [SupervisorDecisionItem] {
+    cachedDecisionItems
+  }
+
+  private func computeDecisionItems() -> [SupervisorDecisionItem] {
     let byKey = Dictionary(fleet.threads.map { ($0.key, $0) }, uniquingKeysWith: { a, _ in a })
     return fleet.questions.filter { SupervisorAttentionCounting.isActionable(needsYou: $0.needsYou) }.map { q in
       let linked = q.threadKey.flatMap { byKey[$0] }
@@ -888,23 +926,35 @@ struct SupervisorWorkspaceView: View {
   }
 
   private var projectDisplayNameMap: [String: String] {
-    SupervisorChannelGrouping.canonicalProjectDisplayNames(
-      preferred: preferredProjectDisplayNames,
-      items: decisionItems,
-      sessions: sessionBriefs
-    )
+    cachedProjectDisplayNameMap
   }
 
   private var projectChannels: [SupervisorChannelSummary] {
+    cachedProjectChannels
+  }
+
+  private var pinnedSidebarProjects: [SupervisorChannelSummary] {
+    cachedPinnedSidebarProjects
+  }
+
+  private func recomputeSessionAndSidebarCaches() {
+    let briefs = computeSessionBriefs()
+    let decisions = computeDecisionItems()
+    let openKeys = computeOpenQuestionThreadKeys()
     let pinnedKeys = pinnedProjectKeys
-    let displayMap = projectDisplayNameMap
-    var base = SupervisorChannelGrouping.projectChannels(
-      from: decisionItems,
-      sessions: sessionBriefs,
-      pinnedProjects: pinnedKeys,
-      preferredDisplayNames: preferredProjectDisplayNames
+    let preferredNames = preferredProjectDisplayNames
+    let displayMap = SupervisorChannelGrouping.canonicalProjectDisplayNames(
+      preferred: preferredNames,
+      items: decisions,
+      sessions: briefs
     )
-    var seen = Set(base.map { projectName(for: $0).lowercased() })
+    var base = SupervisorChannelGrouping.projectChannels(
+      from: decisions,
+      sessions: briefs,
+      pinnedProjects: pinnedKeys,
+      preferredDisplayNames: preferredNames
+    )
+    var seen = Set(base.map { (displayMap[$0.id.replacingOccurrences(of: "project:", with: "")] ?? $0.displayName.replacingOccurrences(of: "# ", with: "")).lowercased() })
     for proj in fleet.hierarchyProjects {
       let norm = SupervisorChannelGrouping.normalizeProject(explicit: proj.name, repo: proj.repo)
       let key = norm.lowercased()
@@ -918,9 +968,6 @@ struct SupervisorWorkspaceView: View {
         id: "project:\(key)",
         kind: .project(canonical),
         displayName: "# \(canonical)",
-        // Decisions are counted from the open questions above, the same
-        // ones Needs You lists; a project known only from the hierarchy has
-        // none of them (its own needsYouCount can include FYIs).
         waitingCount: 0,
         runningCount: running,
         totalCount: total,
@@ -930,16 +977,48 @@ struct SupervisorWorkspaceView: View {
     let filtered = showEmptyProjects
       ? base
       : base.filter { $0.isPinned || $0.waitingCount > 0 || $0.runningCount > 0 || $0.totalCount > 0 }
-    return filtered.sorted { lhs, rhs in
+    let sortedProjects = filtered.sorted { lhs, rhs in
       if lhs.isPinned != rhs.isPinned { return lhs.isPinned }
       if lhs.waitingCount != rhs.waitingCount { return lhs.waitingCount > rhs.waitingCount }
       if lhs.runningCount != rhs.runningCount { return lhs.runningCount > rhs.runningCount }
-      return projectName(for: lhs).localizedCaseInsensitiveCompare(projectName(for: rhs)) == .orderedAscending
+      let lName = displayMap[lhs.id.replacingOccurrences(of: "project:", with: "")] ?? lhs.displayName
+      let rName = displayMap[rhs.id.replacingOccurrences(of: "project:", with: "")] ?? rhs.displayName
+      return lName.localizedCaseInsensitiveCompare(rName) == .orderedAscending
     }
-  }
-
-  private var pinnedSidebarProjects: [SupervisorChannelSummary] {
-    projectChannels.filter(\.isPinned)
+    let pinnedSessions = SupervisorChannelGrouping.pinnedAndActiveSessions(
+      from: briefs,
+      pinnedKeys: pinnedAgentKeys,
+      openQuestionThreadKeys: openKeys,
+      limit: 8
+    )
+    let recentKeys = SidebarRecentSessionsHelper.parseKeys(recentSessionKeysRaw) + fleet.migratedRecents
+    let offlineBriefs = recentKeys.compactMap { key -> SupervisorSessionBrief? in
+      guard let detail = fleet.details[key] else { return nil }
+      return SupervisorSessionBrief(id: key, project: detail.workspace ?? "General", title: detail.title ?? key)
+    }
+    let recentSessions = SidebarRecentSessionsHelper.resolveRecents(
+      mruKeys: recentKeys,
+      briefs: briefs + offlineBriefs
+    )
+    let statusBuckets = SupervisorChannelGrouping.statusBucketGroups(
+      from: briefs,
+      openQuestionThreadKeys: openKeys,
+      readyReviewThreadKeys: readyReviewThreadKeys,
+      failedThreadKeys: failedThreadKeys,
+      displayMap: displayMap,
+      pinnedProjects: pinnedKeys,
+      authoritativeNeedsYou: true,
+      now: Date()
+    )
+    cachedSessionBriefs = briefs
+    cachedDecisionItems = decisions
+    cachedOpenQuestionThreadKeys = openKeys
+    cachedProjectDisplayNameMap = displayMap
+    cachedProjectChannels = sortedProjects
+    cachedPinnedSidebarProjects = sortedProjects.filter(\.isPinned)
+    cachedPinnedSessions = pinnedSessions
+    cachedRecentSessions = recentSessions
+    cachedStatusBuckets = statusBuckets
   }
 
   private static func canonicalSubchannelKey(_ raw: String) -> String {
@@ -1158,7 +1237,7 @@ struct SupervisorWorkspaceView: View {
   private func recomputeNeedsYouCaches() {
     let now = Date()
     let byID = Dictionary(fleet.questions.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
-    let visible = decisionItems.filter { item in
+    let visible = computeDecisionItems().filter { item in
       let q = byID[item.id]
       guard matchesQuery([item.project, item.headline, q?.body]) else { return false }
       return SupervisorBoardLabel.matches(tags: q?.labels ?? [], activeFilters: activeLabelFilters)
@@ -1382,29 +1461,19 @@ struct SupervisorWorkspaceView: View {
       win?.appearance = appearance.nsAppearance
     }
     .onChange(of: pulseCacheKey, initial: true) { _, _ in
-      cachedChatPulse = SupervisorChatPulseCalculator.compute(
+      let pulse = SupervisorChatPulseCalculator.compute(
         messages: supervisor.messages,
         threads: fleet.threads
       )
+      cachedChatPulse = pulse
+      cachedPendingApprovalCodes = Set(pulse.pendingApprovals.map(\.code))
     }
     .onChange(of: fleetWatchesCacheKey, initial: true) { _, _ in
       cachedThreadsByKey = SupervisorDispatchedAgentResolver.indexThreads(fleet.threads)
       cachedBackgroundWatches = computeBackgroundWatches()
     }
-    .onChange(of: sessionBriefsCacheKey, initial: true) { _, _ in
-      cachedSessionBriefs = computeSessionBriefs()
-    }
-    .onChange(of: statusBucketsCacheKey, initial: true) { _, _ in
-      cachedStatusBuckets = SupervisorChannelGrouping.statusBucketGroups(
-        from: cachedSessionBriefs,
-        openQuestionThreadKeys: openQuestionThreadKeys,
-        readyReviewThreadKeys: readyReviewThreadKeys,
-        failedThreadKeys: failedThreadKeys,
-        displayMap: projectDisplayNameMap,
-        pinnedProjects: pinnedProjectKeys,
-        authoritativeNeedsYou: true,
-        now: Date()
-      )
+    .onChange(of: sidebarDerivedCacheKey, initial: true) { _, _ in
+      recomputeSessionAndSidebarCaches()
     }
     .onChange(of: projectsSummaryCacheKey, initial: true) { _, _ in
       cachedProjectsSummary = ProjectsBoardBuilder.build(
@@ -1685,25 +1754,10 @@ struct SupervisorWorkspaceView: View {
       .frame(height: 40)
       .background(WorkspaceWindowDragArea())
 
-      let cachedBriefs = sessionBriefs
-      let cachedOpenKeys = openQuestionThreadKeys
-      let cachedProjects = projectChannels
-      let cachedPinnedProjects = cachedProjects.filter(\.isPinned)
-      let cachedPinnedSessions = SupervisorChannelGrouping.pinnedAndActiveSessions(
-        from: cachedBriefs,
-        pinnedKeys: pinnedAgentKeys,
-        openQuestionThreadKeys: cachedOpenKeys,
-        limit: 8
-      )
-      let recentKeys = SidebarRecentSessionsHelper.parseKeys(recentSessionKeysRaw) + fleet.migratedRecents
-      let offlineBriefs = recentKeys.compactMap { key -> SupervisorSessionBrief? in
-        guard let detail = fleet.details[key] else { return nil }
-        return SupervisorSessionBrief(id: key, project: detail.workspace ?? "General", title: detail.title ?? key)
-      }
-      let cachedRecentSessions = SidebarRecentSessionsHelper.resolveRecents(
-        mruKeys: recentKeys,
-        briefs: cachedBriefs + offlineBriefs
-      )
+      let cachedProjects = cachedProjectChannels
+      let cachedPinnedProjects = cachedPinnedSidebarProjects
+      let cachedPinnedSessions = self.cachedPinnedSessions
+      let cachedRecentSessions = self.cachedRecentSessions
 
       ScrollView(.vertical, showsIndicators: false) {
         LazyVStack(alignment: .leading, spacing: 0) {
@@ -1993,7 +2047,7 @@ struct SupervisorWorkspaceView: View {
             }
           } else {
             ForEach(cachedProjects) { summary in
-              projectSidebarRows(summary, briefs: cachedBriefs, openKeys: cachedOpenKeys)
+              projectSidebarRows(summary, briefs: cachedSessionBriefs, openKeys: cachedOpenQuestionThreadKeys)
                 .padding(.bottom, 3)
             }
             if cachedProjects.isEmpty {
@@ -7478,35 +7532,69 @@ struct SupervisorWorkspaceView: View {
     let threadIndex = supervisor.threadIndex
     let allMessages = supervisor.messages
     let messageIndexById = supervisor.cachedMessageIndexById
-    let pendingApprovalCodes = Set(cachedChatPulse.pendingApprovals.map(\.code))
+    let pendingApprovalCodes = cachedPendingApprovalCodes
+    let hasDraftSpans = !supervisor.draftReplySpans.isEmpty
+    let isSending = supervisor.isSending
+    let isUpdatingBudget = supervisor.isUpdatingBudget
+    let usesCodexPlan = supervisor.usesCodexPlan
+    let budgetExceeded = supervisor.budgetStatus?.isExceeded == true
+    let budgetSpentUsd = supervisor.budgetStatus?.spentUsd
+    let budgetEffectiveLimit = supervisor.budgetStatus?.effectiveLimit
+    let surfaceScheme = appearance.surfaceScheme
+    let accentTheme = appearance.accentTheme
+    let messagesRevision = supervisor.messagesRevision
+    let fleetStateRevision = fleet.stateRevision
     ForEach(feedMessages) { msg in
       let isHighlighted = highlightedMessageID == msg.id
-      let retryPrompt = (msg.isFailedTurn || msg.isBudgetError)
-        ? SyncedSupervisorMessage.triggeringPrompt(for: msg, in: allMessages)
-        : nil
-      Group {
-        if msg.role == "user" {
-          userBubbleRow(msg, threadIndex: threadIndex)
-        } else {
-          assistantDocumentRow(
-            msg,
-            showsActions: msg.id == lastAssistantId && !supervisor.isSending,
-            retryPrompt: retryPrompt,
-            threadIndex: threadIndex,
-            messageIndex: messageIndexById[msg.id] ?? allMessages.count,
-            pendingApprovalCodes: pendingApprovalCodes
-          )
+      let showsActions = msg.id == lastAssistantId && !isSending
+      let fingerprint = SupervisorFeedRowFingerprint(
+        message: msg,
+        isHighlighted: isHighlighted,
+        showsActions: showsActions,
+        hasDraftSpans: hasDraftSpans,
+        isSending: isSending,
+        isUpdatingBudget: isUpdatingBudget,
+        isExpandedUser: expandedUserMessageIDs.contains(msg.id),
+        isExpandedTrace: expandedMessageTraces.contains(msg.id),
+        surfaceScheme: surfaceScheme,
+        accentTheme: accentTheme,
+        messagesRevision: messagesRevision,
+        pendingApprovalCodes: pendingApprovalCodes,
+        fleetStateRevision: fleetStateRevision,
+        usesCodexPlan: usesCodexPlan,
+        budgetExceeded: budgetExceeded,
+        budgetSpentUsd: budgetSpentUsd,
+        budgetEffectiveLimit: budgetEffectiveLimit
+      )
+      SupervisorEquatableFeedRow(fingerprint: fingerprint) {
+        let retryPrompt = (msg.isFailedTurn || msg.isBudgetError)
+          ? SyncedSupervisorMessage.triggeringPrompt(for: msg, in: allMessages)
+          : nil
+        Group {
+          if msg.role == "user" {
+            userBubbleRow(msg, threadIndex: threadIndex)
+          } else {
+            assistantDocumentRow(
+              msg,
+              showsActions: showsActions,
+              retryPrompt: retryPrompt,
+              threadIndex: threadIndex,
+              messageIndex: messageIndexById[msg.id] ?? allMessages.count,
+              pendingApprovalCodes: pendingApprovalCodes
+            )
+          }
         }
+        .padding(isHighlighted ? 6 : 0)
+        .background(
+          isHighlighted ? appearance.accentSoft : Color.clear,
+          in: RoundedRectangle(cornerRadius: 10, style: .continuous)
+        )
+        .overlay(
+          RoundedRectangle(cornerRadius: 10, style: .continuous)
+            .strokeBorder(isHighlighted ? appearance.accent.opacity(0.55) : Color.clear, lineWidth: 1)
+        )
       }
-      .padding(isHighlighted ? 6 : 0)
-      .background(
-        isHighlighted ? appearance.accentSoft : Color.clear,
-        in: RoundedRectangle(cornerRadius: 10, style: .continuous)
-      )
-      .overlay(
-        RoundedRectangle(cornerRadius: 10, style: .continuous)
-          .strokeBorder(isHighlighted ? appearance.accent.opacity(0.55) : Color.clear, lineWidth: 1)
-      )
+      .equatable()
       .id(SupervisorChatPulseCalculator.messageScrollAnchorID(for: msg.id))
     }
 
@@ -9249,8 +9337,8 @@ struct SupervisorWorkspaceView: View {
 
       if waitingTotal > 0 && activeChannel != .needsYou {
         Button {
-          if let first = orderedInspectorSelections.first {
-            inspectorSelection = first
+          if let firstQ = cachedNeedsYouLayout.groups.first?.questions.first ?? cachedNeedsYouLayout.updates.first {
+            inboxSelection = .question(firstQ.id)
           }
           nav.selectedChannel = .needsYou
         } label: {
@@ -10282,6 +10370,39 @@ private struct WorkspaceAgentTabButton: View {
       }
     }
     .help(help)
+  }
+}
+
+private struct SupervisorFeedRowFingerprint: Equatable {
+  let message: SyncedSupervisorMessage
+  let isHighlighted: Bool
+  let showsActions: Bool
+  let hasDraftSpans: Bool
+  let isSending: Bool
+  let isUpdatingBudget: Bool
+  let isExpandedUser: Bool
+  let isExpandedTrace: Bool
+  let surfaceScheme: WorkspaceSurfaceScheme
+  let accentTheme: WorkspaceAccentTheme
+  let messagesRevision: UInt64
+  let pendingApprovalCodes: Set<String>
+  let fleetStateRevision: UInt64
+  let usesCodexPlan: Bool
+  let budgetExceeded: Bool
+  let budgetSpentUsd: Double?
+  let budgetEffectiveLimit: Double?
+}
+
+private struct SupervisorEquatableFeedRow<Content: View>: View, Equatable {
+  let fingerprint: SupervisorFeedRowFingerprint
+  @ViewBuilder let build: () -> Content
+
+  static func == (lhs: Self, rhs: Self) -> Bool {
+    lhs.fingerprint == rhs.fingerprint
+  }
+
+  var body: some View {
+    build()
   }
 }
 
