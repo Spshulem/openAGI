@@ -56,7 +56,7 @@ extension SupervisorNeedsYouBadge.Tone {
 
 /// One Needs You item in a list: a title and one line of why. The whole row
 /// is the click target; it selects the item and opens it in the inspector.
-struct NeedsYouRow: View {
+struct NeedsYouRow: View, Equatable {
   let title: String
   let reason: String?
   let badge: SupervisorNeedsYouBadge?
@@ -67,6 +67,15 @@ struct NeedsYouRow: View {
   let action: () -> Void
 
   @State private var isHovering = false
+
+  static func == (lhs: NeedsYouRow, rhs: NeedsYouRow) -> Bool {
+    lhs.title == rhs.title
+      && lhs.reason == rhs.reason
+      && lhs.badge == rhs.badge
+      && lhs.meta == rhs.meta
+      && lhs.isSelected == rhs.isSelected
+      && lhs.isUpdate == rhs.isUpdate
+  }
 
   var body: some View {
     Button(action: action) {

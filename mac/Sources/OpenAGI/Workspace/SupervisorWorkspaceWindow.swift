@@ -528,6 +528,7 @@ struct SupervisorWorkspaceView: View {
   }
 
   @State private var inspectorSelection: WorkspaceInspectorSelection? = nil
+  @State private var inboxSelection: WorkspaceInspectorSelection? = nil
   @State private var highlightedInboxOptionIndex: Int? = nil
   @State private var isInspectorOpen: Bool = true
   @State private var rightRailTab: SupervisorRightRailTab = .requests
@@ -575,6 +576,46 @@ struct SupervisorWorkspaceView: View {
   @State private var cachedStatusBuckets: [SupervisorStatusBucketGroup] = []
   @State private var cachedThreadsByKey: [String: FleetThread] = [:]
   @State private var cachedProjectsSummary: ProjectsBoardSummary = .empty
+  @State private var hasVisitedGeneral = false
+  @State private var hasVisitedNeedsYou = false
+  @State private var cachedNeedsYouLayout = NeedsYouLayout()
+  @State private var cachedAvailableBoardLabels: [SupervisorBoardLabel] = []
+  @State private var cachedWaitingProjectsWithoutQuestions: [ProjectBoardItem] = []
+
+  private struct NeedsYouCacheKey: Equatable {
+    let stateRevision: UInt64
+    let hierarchyRevision: UInt64
+    let portfolioRevision: UInt64
+    let liveAuthoritative: Bool
+    let actedIDs: Set<String>
+    let cardBriefCount: Int
+    let taskCount: Int
+    let taskTagsHash: Int
+    let query: String
+    let labelFilters: Set<String>
+  }
+
+  private var needsYouCacheKey: NeedsYouCacheKey {
+    var hasher = Hasher()
+    for task in supervisor.allTasks {
+      hasher.combine(task.id)
+      if let tags = task.tags {
+        for tag in tags { hasher.combine(tag) }
+      }
+    }
+    return NeedsYouCacheKey(
+      stateRevision: fleet.stateRevision,
+      hierarchyRevision: fleet.hierarchyRevision,
+      portfolioRevision: fleet.portfolioRevision,
+      liveAuthoritative: fleet.lastFetchedAt != nil,
+      actedIDs: fleet.activeActedQuestionIDs,
+      cardBriefCount: fleet.cardBriefs.count,
+      taskCount: supervisor.allTasks.count,
+      taskTagsHash: hasher.finalize(),
+      query: trimmedQuery,
+      labelFilters: activeLabelFilters
+    )
+  }
 
   private var pulseCacheKey: String {
     SupervisorChatPulseCalculator.cacheKey(
@@ -1076,7 +1117,7 @@ struct SupervisorWorkspaceView: View {
   private var orderedInspectorSelections: [WorkspaceInspectorSelection] {
     switch activeChannel {
     case .needsYou:
-      let layout = needsYouLayout
+      let layout = cachedNeedsYouLayout
       let updates = showNeedsYouUpdates ? layout.updates : []
       return (layout.groups.flatMap(\.questions) + updates).map { .question($0.id) }
     case .tasks:
@@ -1110,9 +1151,12 @@ struct SupervisorWorkspaceView: View {
     var groups: [ProjectGroup] = []
     var updates: [FleetQuestion] = []
     var reasons: [String: String] = [:]
+    var metaByID: [String: String] = [:]
+    var groupedPillByID: [String: String] = [:]
   }
 
-  private var needsYouLayout: NeedsYouLayout {
+  private func recomputeNeedsYouCaches() {
+    let now = Date()
     let byID = Dictionary(fleet.questions.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
     let visible = decisionItems.filter { item in
       let q = byID[item.id]
@@ -1133,7 +1177,30 @@ struct SupervisorWorkspaceView: View {
     for (q, reason) in zip(rows, reasons) {
       if let reason { layout.reasons[q.id] = reason }
     }
-    return layout
+    for q in rows + layout.updates {
+      if let meta = q.needsYouMeta(now: now) {
+        layout.metaByID[q.id] = meta
+      }
+      if let card = fleet.cardBriefs[q.id],
+         let pill = InboxGroupedThreadsLabel.format(
+           count: card.groupedCount,
+           titles: card.groupedThreads.compactMap(\.title)
+         ) {
+        layout.groupedPillByID[q.id] = pill
+      }
+    }
+    cachedNeedsYouLayout = layout
+    cachedAvailableBoardLabels = availableBoardLabels
+    let projectsWithOpenQuestionCards = Set(layout.groups.map { $0.project.lowercased() })
+    cachedWaitingProjectsWithoutQuestions = fleet.cachedProjectsBoard().items.filter { proj in
+      guard proj.stage == .waitingOnYou,
+            proj.openQuestions.isEmpty,
+            !projectsWithOpenQuestionCards.contains(proj.name.lowercased()),
+            !projectsWithOpenQuestionCards.contains(proj.id.lowercased()) else {
+        return false
+      }
+      return matchesQuery([proj.name, proj.stageReason, proj.headline])
+    }
   }
 
   /// Actionable questions in one project (and theme), as the project
@@ -1152,7 +1219,7 @@ struct SupervisorWorkspaceView: View {
   }
 
   private func isSelectedQuestion(_ id: String) -> Bool {
-    inspectorSelection == .question(id)
+    activeChannel == .needsYou ? (inboxSelection == .question(id)) : (inspectorSelection == .question(id))
   }
 
   /// Arrow keys move the selection through the list; the inspector, when
@@ -1160,6 +1227,15 @@ struct SupervisorWorkspaceView: View {
   private func moveSelection(_ delta: Int) {
     let list = orderedInspectorSelections
     guard !list.isEmpty else { return }
+    if activeChannel == .needsYou {
+      guard let current = inboxSelection, let idx = list.firstIndex(of: current) else {
+        inboxSelection = delta < 0 ? list.last : list.first
+        return
+      }
+      let next = min(max(0, idx + delta), list.count - 1)
+      inboxSelection = list[next]
+      return
+    }
     guard let current = inspectorSelection, let idx = list.firstIndex(of: current) else {
       inspectorSelection = delta < 0 ? list.last : list.first
       return
@@ -1169,13 +1245,27 @@ struct SupervisorWorkspaceView: View {
   }
 
   private func openInspector(_ selection: WorkspaceInspectorSelection) {
-    inspectorSelection = selection
-    isInspectorOpen = true
+    if activeChannel == .needsYou {
+      inboxSelection = selection
+    } else {
+      inspectorSelection = selection
+      isInspectorOpen = true
+    }
   }
 
   private func stepInspector(_ delta: Int) {
     let list = orderedInspectorSelections
     guard !list.isEmpty else { return }
+    if activeChannel == .needsYou {
+      guard let current = inboxSelection, let idx = list.firstIndex(of: current) else {
+        inboxSelection = list.first
+        return
+      }
+      let nextIdx = idx + delta
+      guard list.indices.contains(nextIdx) else { return }
+      inboxSelection = list[nextIdx]
+      return
+    }
     guard let current = inspectorSelection, let idx = list.firstIndex(of: current) else {
       inspectorSelection = list.first
       return
@@ -1211,18 +1301,43 @@ struct SupervisorWorkspaceView: View {
           .frame(width: 0.5)
       }
 
-      detailStage
-        .frame(minWidth: 0, maxWidth: .infinity, maxHeight: .infinity)
-        .clipped()
+      ZStack {
+        if hasVisitedGeneral || activeChannel == .general {
+          generalWorkspaceLayer
+            .opacity(activeChannel == .general ? 1 : 0)
+            .allowsHitTesting(activeChannel == .general)
+            .accessibilityHidden(activeChannel != .general)
+            .zIndex(activeChannel == .general ? 1 : 0)
+        }
 
-      if showsRightPanel {
-        Rectangle()
-          .fill(appearance.edge)
-          .frame(width: 0.5)
-        inspectorPane
-          .frame(width: 372)
-          .clipped()
+        if hasVisitedNeedsYou || activeChannel == .needsYou {
+          needsYouWorkspaceLayer
+            .opacity(activeChannel == .needsYou ? 1 : 0)
+            .allowsHitTesting(activeChannel == .needsYou)
+            .accessibilityHidden(activeChannel != .needsYou)
+            .zIndex(activeChannel == .needsYou ? 1 : 0)
+        }
+
+        if activeChannel != .general && activeChannel != .needsYou {
+          HStack(spacing: 0) {
+            otherChannelDetailStage
+              .frame(minWidth: 0, maxWidth: .infinity, maxHeight: .infinity)
+              .clipped()
+
+            if showsRightPanel {
+              Rectangle()
+                .fill(appearance.edge)
+                .frame(width: 0.5)
+              inspectorPane
+                .frame(width: 372)
+                .clipped()
+            }
+          }
+          .background(appearance.canvas)
+          .zIndex(2)
+        }
       }
+      .frame(minWidth: 0, maxWidth: .infinity, maxHeight: .infinity)
     }
     .background(appearance.canvas)
     .environment(\.hubMediaAuth, supervisor.mediaAuthContext)
@@ -1301,6 +1416,9 @@ struct SupervisorWorkspaceView: View {
         actedQuestionIDs: fleet.activeActedQuestionIDs
       ).summary
     }
+    .onChange(of: needsYouCacheKey, initial: true) { _, _ in
+      recomputeNeedsYouCaches()
+    }
     .onChange(of: waitingTotal) { _, count in
       AppDelegate.updateDockBadge(count: count)
     }
@@ -1310,6 +1428,21 @@ struct SupervisorWorkspaceView: View {
     .onChange(of: activeChannel) { oldChannel, nextChannel in
       dictation.stop()
       syncPinnedDetailKeys()
+      if oldChannel == .general && nextChannel != .general {
+        composerFocused = false
+      }
+      if oldChannel == .needsYou && nextChannel != .needsYou {
+        needsYouListFocused = false
+        highlightedInboxOptionIndex = nil
+      }
+      if nextChannel == .general {
+        hasVisitedGeneral = true
+      } else if nextChannel == .needsYou {
+        hasVisitedNeedsYou = true
+        if inboxSelection == nil, let first = orderedInspectorSelections.first {
+          inboxSelection = first
+        }
+      }
       if isNavigatingBack {
         isNavigatingBack = false
       } else if oldChannel != nextChannel {
@@ -1347,7 +1480,11 @@ struct SupervisorWorkspaceView: View {
     }
     .onChange(of: nav.requestedQuestionID, initial: true) { _, id in
       guard let id else { return }
-      openInspector(.question(id))
+      if activeChannel == .needsYou {
+        inboxSelection = .question(id)
+      } else {
+        openInspector(.question(id))
+      }
       nav.requestedQuestionID = nil
     }
     // A Command-K thread: the same inspector the Sessions rows open.
@@ -1424,6 +1561,11 @@ struct SupervisorWorkspaceView: View {
     }
     .background(WorkspaceWindowAccessor(window: $hostWindow))
     .onAppear {
+      if activeChannel == .general {
+        hasVisitedGeneral = true
+      } else if activeChannel == .needsYou {
+        hasVisitedNeedsYou = true
+      }
       installPasteMonitor()
     }
     .onDisappear {
@@ -2877,9 +3019,46 @@ struct SupervisorWorkspaceView: View {
 
   // MARK: - Detail Stage + Single Unified 40pt Header
 
-  private var detailStage: some View {
+  private var generalWorkspaceLayer: some View {
+    HStack(spacing: 0) {
+      VStack(spacing: 0) {
+        unifiedTopHeader(channel: .general, isActive: activeChannel == .general)
+        Rectangle()
+          .fill(appearance.edge)
+          .frame(height: 0.5)
+        supervisorTranscript
+        floatingBottomDock
+      }
+      .frame(minWidth: 0, maxWidth: .infinity, maxHeight: .infinity)
+      .clipped()
+
+      if isInspectorOpen {
+        Rectangle()
+          .fill(appearance.edge)
+          .frame(width: 0.5)
+        generalInspectorPane
+          .frame(width: 372)
+          .clipped()
+      }
+    }
+    .background(appearance.canvas)
+  }
+
+  private var needsYouWorkspaceLayer: some View {
     VStack(spacing: 0) {
-      unifiedTopHeader
+      unifiedTopHeader(channel: .needsYou, isActive: activeChannel == .needsYou)
+      Rectangle()
+        .fill(appearance.edge)
+        .frame(height: 0.5)
+      needsYouMasterDetailStage
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+    .background(appearance.canvas)
+  }
+
+  private var otherChannelDetailStage: some View {
+    VStack(spacing: 0) {
+      unifiedTopHeader(channel: activeChannel, isActive: true)
       Rectangle()
         .fill(appearance.edge)
         .frame(height: 0.5)
@@ -2890,9 +3069,6 @@ struct SupervisorWorkspaceView: View {
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         } else if case let .agentChat(threadKey) = activeChannel {
           agentChatStage(threadKey)
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-        } else if activeChannel == .needsYou {
-          needsYouMasterDetailStage
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         } else if activeChannel == .projects {
           ProjectsStatusBoardView(
@@ -2909,8 +3085,8 @@ struct SupervisorWorkspaceView: View {
             },
             onOpenNeedsYou: { questionId in
               nav.selectedChannel = .needsYou
-              if let questionId {
-                openInspector(.question(questionId))
+              if let questionId, !questionId.isEmpty {
+                inboxSelection = .question(questionId)
               }
             },
             onOpenThread: { threadKey in
@@ -2930,26 +3106,17 @@ struct SupervisorWorkspaceView: View {
             }
           )
           .frame(maxWidth: .infinity, maxHeight: .infinity)
-        } else if activeChannel == .general {
-          VStack(spacing: 0) {
-            supervisorTranscript
-            floatingBottomDock
-          }
         } else {
           ScrollViewReader { proxy in
             ScrollView {
               LazyVStack(alignment: .leading, spacing: WorkspaceTheme.Spacing.x4) {
                 switch activeChannel {
-                case .needsYou:
-                  needsYouStage
-                case .projects:
+                case .needsYou, .projects, .general, .codingWorkspace, .agentChat:
                   EmptyView()
                 case .tasks:
                   tasksStage
                 case .sessions:
                   sessionsStage
-                case .general, .codingWorkspace, .agentChat:
-                  EmptyView()
                 case .activity:
                   activityStage
                 case .hosts:
@@ -2965,7 +3132,7 @@ struct SupervisorWorkspaceView: View {
               .padding(.horizontal, WorkspaceTheme.Spacing.x6)
               .padding(.top, WorkspaceTheme.Spacing.x4)
               .padding(.bottom, WorkspaceTheme.Spacing.x5)
-              .frame(maxWidth: activeChannel == .projects ? 1040 : 880, alignment: .leading)
+              .frame(maxWidth: 880, alignment: .leading)
               .frame(maxWidth: .infinity)
             }
             .onChange(of: inspectorSelection) { _, selection in
@@ -2980,7 +3147,7 @@ struct SupervisorWorkspaceView: View {
       }
       .frame(maxWidth: .infinity, maxHeight: .infinity)
       .safeAreaInset(edge: .bottom, spacing: 0) {
-        if activeChannel != .general && activeChannel.showsSupervisorBottomDock {
+        if activeChannel.showsSupervisorBottomDock {
           floatingBottomDock
         }
       }
@@ -2990,11 +3157,12 @@ struct SupervisorWorkspaceView: View {
 
   private var supervisorTranscript: some View {
     SupervisorTranscriptScrollView(
+      isActive: activeChannel == .general,
       presentation: nav.supervisorPresentation,
       messageIDs: supervisor.messages.map(\.id),
       requestedScrollMessageID: $requestedScrollMessageID,
       highlightedMessageID: $highlightedMessageID,
-      focusedThreadRootID: focusedThreadRootID,
+      focusedThreadRootID: activeChannel == .general ? focusedThreadRootID : nil,
       appearance: appearance,
       content: { generalStage },
       threadOverlay: { rootId in focusedThreadOverlay(rootId: rootId) }
@@ -3003,7 +3171,7 @@ struct SupervisorWorkspaceView: View {
 
   /// Single unified `40pt` top header across the right canvas (replaces macOS
   /// toolbar + titlebar + redundant agent header stack).
-  private var unifiedTopHeader: some View {
+  private func unifiedTopHeader(channel: WorkspaceChannel, isActive: Bool) -> some View {
     HStack(spacing: 10) {
       WorkspaceHeaderIconButton(
         systemImage: "sidebar.left",
@@ -3015,7 +3183,7 @@ struct SupervisorWorkspaceView: View {
         }
       }
 
-      headerBreadcrumb
+      headerBreadcrumb(for: channel)
 
       Spacer(minLength: 8)
 
@@ -3056,7 +3224,7 @@ struct SupervisorWorkspaceView: View {
       }
       .buttonStyle(.plain)
       .help("\(liveCounts.running) running · \(liveCounts.waitingCI) waiting CI · \(waitingTotal) waiting · \(sessionBriefs.count) total tracked sessions")
-      .popover(isPresented: $showBackgroundWatchesPopover, arrowEdge: .bottom) {
+      .popover(isPresented: isActive ? $showBackgroundWatchesPopover : .constant(false), arrowEdge: .bottom) {
         backgroundWatchesPopoverView
       }
 
@@ -3146,8 +3314,8 @@ struct SupervisorWorkspaceView: View {
   }
 
   @ViewBuilder
-  private var headerBreadcrumb: some View {
-    switch activeChannel {
+  private func headerBreadcrumb(for channel: WorkspaceChannel) -> some View {
+    switch channel {
     case let .agentChat(threadKey):
       let brief = sessionBrief(for: threadKey)
       let thread = fleet.thread(threadKey)
@@ -3245,14 +3413,20 @@ struct SupervisorWorkspaceView: View {
       }
     default:
       HStack(spacing: 7) {
-        Text(navigationTitleText)
+        Text(channel == .general ? "Chat" : (channel == .needsYou ? "Inbox" : navigationTitleText))
           .font(.system(size: 13, weight: .medium))
           .foregroundStyle(appearance.ink)
           .lineLimit(1)
         Text("·")
           .font(.system(size: 12))
           .foregroundStyle(appearance.dim)
-        Text(navigationSubtitleText)
+        Text(
+          channel == .general
+            ? "Synced across Mac, Paseo, iPhone, and Even G2 · \(runningCount) running · \(waitingTotal) waiting"
+            : (channel == .needsYou
+              ? (waitingTotal == 0 ? "Queue clear" : "\(waitingTotal) awaiting decision or approval")
+              : navigationSubtitleText)
+        )
           .font(.system(size: 12))
           .foregroundStyle(appearance.muted)
           .lineLimit(1)
@@ -3331,6 +3505,140 @@ struct SupervisorWorkspaceView: View {
   private var selectedBoardProjectItem: ProjectBoardItem? {
     guard let projId = selectedBoardProjectId else { return nil }
     return fleet.cachedProjectsBoard().items.first { $0.id == projId }
+  }
+
+  private var generalInspectorPane: some View {
+    Group {
+      if let selection = inspectorSelection {
+        let list = orderedInspectorSelections
+        let idx = list.firstIndex(of: selection)
+        VStack(spacing: 0) {
+          HStack(spacing: 6) {
+            Button {
+              inspectorSelection = nil
+            } label: {
+              HStack(spacing: 4) {
+                Image(systemName: "chevron.left")
+                  .font(.system(size: 10, weight: .semibold))
+                Text("Back to \(rightRailTab.title)")
+                  .font(.system(size: 11.5, weight: .medium))
+              }
+              .foregroundStyle(appearance.inkSecondary)
+            }
+            .buttonStyle(.plain)
+            Spacer()
+          }
+          .padding(.horizontal, 12)
+          .padding(.vertical, 8)
+          Rectangle().fill(appearance.edge).frame(height: 0.5)
+          SupervisorThreadInspectorView(
+            selection: selection,
+            fleet: fleet,
+            supervisor: supervisor,
+            activeLabelFilters: $activeLabelFilters,
+            canStepBackward: (idx ?? 0) > 0,
+            canStepForward: idx.map { $0 + 1 < list.count } ?? (!list.isEmpty),
+            onStep: { delta in stepInspector(delta) },
+            onClose: { inspectorSelection = nil },
+            onOpenQuestionInChat: { q in
+              SupervisorOnCall.shared.selectTarget(q)
+              composerMode = .chat
+              composerText = "About \"\(q.title)\": "
+              composerFocused = true
+            },
+            onClaimTask: { task in
+              Task {
+                claimingTaskIDs.insert(task.id)
+                defer { claimingTaskIDs.remove(task.id) }
+                if let tk = await supervisor.claimTaskInPaseo(task) {
+                  openInspector(.session(tk))
+                }
+              }
+            },
+            onPromoteSessionToTask: { thread in
+              let proj = SupervisorChannelGrouping.normalizeProject(repo: thread.repo, workspace: thread.workspace, cwd: thread.cwd)
+              Task {
+                await supervisor.createBoardTask(
+                  title: "Follow up: \(thread.name)",
+                  description: thread.lastAgentText ?? "",
+                  project: proj,
+                  subchannel: thread.subchannel,
+                  labels: thread.labels,
+                  startSession: false
+                )
+              }
+            },
+            onOpenFullChat: { key in
+              nav.selectedChannel = .agentChat(key)
+              isInspectorOpen = false
+            }
+          )
+        }
+      } else {
+        SupervisorRightRailView(
+          fleet: fleet,
+          selectedTab: $rightRailTab,
+          inspectedProjectId: $rightRailInspectedProjectId,
+          onClose: { isInspectorOpen = false },
+          onJumpToMessage: { msgId in
+            jumpToSupervisorMessage(msgId)
+          },
+          onOpenThread: { tk in
+            nav.selectedChannel = .agentChat(tk)
+          },
+          onOpenRequestThread: { req in
+            if let rootId = req.effectiveThreadRootId {
+              openFocusedThread(rootId: rootId)
+            } else if let msgId = req.messageId, !msgId.isEmpty {
+              jumpToSupervisorMessage(msgId)
+            }
+          },
+          onReplyToRequest: { req, text in
+            let rootId = req.effectiveThreadRootId
+            Task {
+              let ok = await supervisor.sendMessage(
+                text,
+                replyToMessageId: req.messageId ?? rootId,
+                threadRootId: rootId,
+                inThreadOnly: false
+              )
+              if ok {
+                await fleet.fetchOwnerRequests()
+              }
+            }
+          },
+          onOpenProjectChannel: { name in
+            nav.selectedChannel = .project(name)
+          },
+          onOpenProjectsBoard: { projId in
+            selectedBoardProjectId = projId
+            nav.selectedChannel = .projects
+          },
+          onMessageSupervisorAboutProject: { projName, text in
+            sendSupervisorMessageAboutProject(projectName: projName, text: text)
+          },
+          onSendToSupervisor: { text in
+            sendDirectMessageToSupervisor(text)
+          },
+          onOpenQuestion: { questionId in
+            nav.selectedChannel = .needsYou
+            if !questionId.isEmpty {
+              inboxSelection = .question(questionId)
+            }
+          },
+          chatDecisionCards: activeChatDecisionCards,
+          onSendChatReply: { reply in
+            Task { _ = await supervisor.sendMessage(reply) }
+          },
+          onSendSecret: { tk, env in
+            secretHandoffTargetKey = tk
+            secretHandoffEnvName = env
+            showSecretHandoffSheet = true
+          }
+        )
+      }
+    }
+    .background(appearance.sidebarBg)
   }
 
   private var inspectorPane: some View {
@@ -3482,7 +3790,7 @@ struct SupervisorWorkspaceView: View {
           onOpenQuestion: { questionId in
             nav.selectedChannel = .needsYou
             if !questionId.isEmpty {
-              openInspector(.question(questionId))
+              inboxSelection = .question(questionId)
             }
           },
           chatDecisionCards: activeChatDecisionCards,
@@ -3988,9 +4296,9 @@ struct SupervisorWorkspaceView: View {
       .workspaceCardSurface(cornerRadius: WorkspaceTheme.cardRadius)
     }
 
-    let visibleMessages = supervisor.messages.filter {
-      matchesQuery([$0.text, $0.sourceName])
-    }
+    let visibleMessages = trimmedQuery.isEmpty
+      ? supervisor.cachedFeedMessages
+      : supervisor.messages.filter { matchesQuery([$0.text, $0.sourceName]) }
 
     if supervisor.messages.isEmpty {
       generalEmptyHero
@@ -4147,7 +4455,7 @@ struct SupervisorWorkspaceView: View {
     let health = MacQuietHealthEvaluator.presentation(status: fleet.status)
     let list = orderedInspectorSelections
     let activeQuestionSelection: WorkspaceInspectorSelection? = {
-      if case .question = inspectorSelection { return inspectorSelection }
+      if case .question = inboxSelection { return inboxSelection }
       return list.first
     }()
     return HStack(spacing: 0) {
@@ -4172,7 +4480,7 @@ struct SupervisorWorkspaceView: View {
           }
           .padding(WorkspaceTheme.Spacing.x4)
         }
-        .onChange(of: inspectorSelection) { _, selection in
+        .onChange(of: inboxSelection) { _, selection in
           if case let .question(id)? = selection {
             withAnimation(.easeOut(duration: 0.15)) {
               proxy.scrollTo("needs-you-\(id)")
@@ -4198,7 +4506,7 @@ struct SupervisorWorkspaceView: View {
             canStepBackward: (idx ?? 0) > 0,
             canStepForward: idx.map { $0 + 1 < list.count } ?? (!list.isEmpty),
             onStep: { delta in stepInspector(delta) },
-            onClose: { inspectorSelection = nil },
+            onClose: { inboxSelection = nil },
             onOpenQuestionInChat: { q in
               SupervisorOnCall.shared.selectTarget(q)
               composerMode = .chat
@@ -4259,24 +4567,26 @@ struct SupervisorWorkspaceView: View {
       .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
     .onAppear {
-      if inspectorSelection == nil, let first = list.first {
-        inspectorSelection = first
+      if inboxSelection == nil, let first = list.first {
+        inboxSelection = first
       }
     }
-    .onChange(of: inspectorSelection) { _, _ in
+    .onChange(of: inboxSelection) { _, _ in
       highlightedInboxOptionIndex = nil
     }
     .onChange(of: list) { _, updated in
-      if let sel = inspectorSelection {
+      guard activeChannel == .needsYou else { return }
+      if let sel = inboxSelection {
         if !updated.contains(sel) {
-          inspectorSelection = updated.first
+          inboxSelection = updated.first
         }
       } else if let first = updated.first {
-        inspectorSelection = first
+        inboxSelection = first
       }
     }
     .onKeyPress(characters: CharacterSet(charactersIn: "123456789"), phases: .down) { press in
-      guard needsYouListFocused,
+      guard activeChannel == .needsYou,
+            needsYouListFocused,
             press.modifiers.isEmpty,
             case let .question(qid)? = activeQuestionSelection,
             let q = fleet.question(qid),
@@ -4289,11 +4599,13 @@ struct SupervisorWorkspaceView: View {
       return .handled
     }
     .onExitCommand {
+      guard activeChannel == .needsYou else { return }
       if highlightedInboxOptionIndex != nil {
         highlightedInboxOptionIndex = nil
       }
     }
     .onKeyPress(.return, phases: .down) { press in
+      guard activeChannel == .needsYou else { return .ignored }
       if press.modifiers.contains(.command),
          let optIdx = highlightedInboxOptionIndex,
          case let .question(qid)? = activeQuestionSelection,
@@ -4369,20 +4681,11 @@ struct SupervisorWorkspaceView: View {
       }
     }
 
-    let layout = needsYouLayout
-    let projectsWithOpenQuestionCards = Set(layout.groups.map { $0.project.lowercased() })
-    let waitingProjectsWithoutQuestions: [ProjectBoardItem] = fleet.cachedProjectsBoard().items.filter { proj in
-      guard proj.stage == .waitingOnYou,
-            proj.openQuestions.isEmpty,
-            !projectsWithOpenQuestionCards.contains(proj.name.lowercased()),
-            !projectsWithOpenQuestionCards.contains(proj.id.lowercased()) else {
-        return false
-      }
-      return matchesQuery([proj.name, proj.stageReason, proj.headline])
-    }
+    let layout = cachedNeedsYouLayout
+    let waitingProjectsWithoutQuestions = cachedWaitingProjectsWithoutQuestions
 
-    if !availableBoardLabels.isEmpty {
-      WorkspaceLabelChipsRow(labels: availableBoardLabels, activeFilters: $activeLabelFilters)
+    if !cachedAvailableBoardLabels.isEmpty {
+      WorkspaceLabelChipsRow(labels: cachedAvailableBoardLabels, activeFilters: $activeLabelFilters)
     }
 
     if !waitingProjectsWithoutQuestions.isEmpty {
@@ -4481,7 +4784,12 @@ struct SupervisorWorkspaceView: View {
               onOpen: group.project.lowercased() == "general" ? nil : { nav.selectedChannel = .project(group.project) }
             )
             ForEach(group.questions) { q in
-              needsYouRow(q, reason: layout.reasons[q.id])
+              needsYouRow(
+                q,
+                reason: layout.reasons[q.id],
+                meta: layout.metaByID[q.id],
+                groupedPill: layout.groupedPillByID[q.id]
+              )
             }
           }
         }
@@ -4490,7 +4798,13 @@ struct SupervisorWorkspaceView: View {
           DisclosureGroup(isExpanded: $showNeedsYouUpdates) {
             LazyVStack(alignment: .leading, spacing: 2) {
               ForEach(layout.updates) { q in
-                needsYouRow(q, reason: nil, isUpdate: true)
+                needsYouRow(
+                  q,
+                  reason: nil,
+                  meta: layout.metaByID[q.id],
+                  groupedPill: layout.groupedPillByID[q.id],
+                  isUpdate: true
+                )
               }
             }
             .padding(.top, 2)
@@ -4512,6 +4826,7 @@ struct SupervisorWorkspaceView: View {
       .focused($needsYouListFocused)
       .focusEffectDisabled()
       .onMoveCommand { direction in
+        guard activeChannel == .needsYou else { return }
         switch direction {
         case .up: moveSelection(-1)
         case .down: moveSelection(1)
@@ -4519,12 +4834,14 @@ struct SupervisorWorkspaceView: View {
         }
       }
       .onKeyPress(.return) {
-        if inspectorSelection == nil { moveSelection(1) }
-        guard inspectorSelection != nil else { return .ignored }
+        guard activeChannel == .needsYou else { return .ignored }
+        if inboxSelection == nil { moveSelection(1) }
+        guard inboxSelection != nil else { return .ignored }
         isInspectorOpen = true
         return .handled
       }
       .onExitCommand {
+        guard activeChannel == .needsYou else { return }
         isInspectorOpen = false
       }
       .accessibilityElement(children: .contain)
@@ -4533,9 +4850,15 @@ struct SupervisorWorkspaceView: View {
   }
 
   /// One compact Needs You row; clicking selects it and opens the inspector.
-  private func needsYouRow(_ q: FleetQuestion, reason: String?, isUpdate: Bool = false) -> some View {
-    let card = fleet.cardBriefs[q.id]
-    let groupedPill = card.flatMap { c in
+  private func needsYouRow(
+    _ q: FleetQuestion,
+    reason: String?,
+    meta: String? = nil,
+    groupedPill: String? = nil,
+    isUpdate: Bool = false
+  ) -> some View {
+    let resolvedMeta = meta ?? q.needsYouMeta()
+    let resolvedGroupedPill = groupedPill ?? fleet.cardBriefs[q.id].flatMap { c in
       InboxGroupedThreadsLabel.format(
         count: c.groupedCount,
         titles: c.groupedThreads.compactMap(\.title)
@@ -4545,16 +4868,17 @@ struct SupervisorWorkspaceView: View {
       NeedsYouRow(
         title: (q.decisionHeadline ?? q.title).trimmingCharacters(in: .whitespacesAndNewlines),
         reason: reason,
-        badge: isUpdate ? nil : q.needsYouBadge(card: card),
-        meta: q.needsYouMeta(),
+        badge: isUpdate ? nil : q.needsYouBadge(card: fleet.cardBriefs[q.id]),
+        meta: resolvedMeta,
         isSelected: isSelectedQuestion(q.id),
         isUpdate: isUpdate
       ) {
         needsYouListFocused = true
         openInspector(.question(q.id))
       }
-      if let groupedPill {
-        Label(groupedPill, systemImage: "arrow.triangle.branch")
+      .equatable()
+      if let resolvedGroupedPill {
+        Label(resolvedGroupedPill, systemImage: "arrow.triangle.branch")
           .font(.system(size: 10, weight: .semibold))
           .foregroundStyle(WorkspaceTheme.live)
           .padding(.horizontal, 10)
@@ -4908,7 +5232,7 @@ struct SupervisorWorkspaceView: View {
         Spacer()
       }
     }
-    WorkspaceLabelChipsRow(labels: availableBoardLabels, activeFilters: $activeLabelFilters)
+    WorkspaceLabelChipsRow(labels: cachedAvailableBoardLabels, activeFilters: $activeLabelFilters)
 
     let threadByKey = Dictionary(fleet.threads.map { ($0.key, $0) }, uniquingKeysWith: { a, _ in a })
     let filtered = sessionBriefs.filter { s in
@@ -4941,7 +5265,7 @@ struct SupervisorWorkspaceView: View {
 
   @ViewBuilder
   private var activityStage: some View {
-    WorkspaceLabelChipsRow(labels: availableBoardLabels, activeFilters: $activeLabelFilters)
+    WorkspaceLabelChipsRow(labels: cachedAvailableBoardLabels, activeFilters: $activeLabelFilters)
     let events = filteredActivityEvents
     if events.isEmpty {
       VStack(spacing: WorkspaceTheme.Spacing.x2) {
@@ -5234,7 +5558,7 @@ struct SupervisorWorkspaceView: View {
       )
     }
 
-    WorkspaceLabelChipsRow(labels: availableBoardLabels, activeFilters: $activeLabelFilters)
+    WorkspaceLabelChipsRow(labels: cachedAvailableBoardLabels, activeFilters: $activeLabelFilters)
 
     let waiting = projectDecisionQuestions(projName, subchannel: subchannel)
     if !waiting.isEmpty {
@@ -7147,18 +7471,18 @@ struct SupervisorWorkspaceView: View {
 
   @ViewBuilder
   private func supervisorMessagesView(_ messages: [SyncedSupervisorMessage]) -> some View {
-    let feedMessages = messages.filter { $0.inThreadOnly != true && $0.threadDetail != true }
+    let feedMessages = trimmedQuery.isEmpty
+      ? messages
+      : messages.filter { $0.inThreadOnly != true && $0.threadDetail != true }
     let lastAssistantId = feedMessages.last(where: { $0.role != "user" })?.id
     let threadIndex = supervisor.threadIndex
-    let messageIndexById: [String: Int] = Dictionary(
-      messages.enumerated().map { ($0.element.id, $0.offset) },
-      uniquingKeysWith: { first, _ in first }
-    )
+    let allMessages = supervisor.messages
+    let messageIndexById = supervisor.cachedMessageIndexById
     let pendingApprovalCodes = Set(cachedChatPulse.pendingApprovals.map(\.code))
     ForEach(feedMessages) { msg in
       let isHighlighted = highlightedMessageID == msg.id
       let retryPrompt = (msg.isFailedTurn || msg.isBudgetError)
-        ? SyncedSupervisorMessage.triggeringPrompt(for: msg, in: messages)
+        ? SyncedSupervisorMessage.triggeringPrompt(for: msg, in: allMessages)
         : nil
       Group {
         if msg.role == "user" {
@@ -7169,7 +7493,7 @@ struct SupervisorWorkspaceView: View {
             showsActions: msg.id == lastAssistantId && !supervisor.isSending,
             retryPrompt: retryPrompt,
             threadIndex: threadIndex,
-            messageIndex: messageIndexById[msg.id] ?? messages.count,
+            messageIndex: messageIndexById[msg.id] ?? allMessages.count,
             pendingApprovalCodes: pendingApprovalCodes
           )
         }
@@ -7559,7 +7883,7 @@ struct SupervisorWorkspaceView: View {
               onOpenInInbox: { qid in
                 nav.selectedChannel = .needsYou
                 if let qid, !qid.isEmpty {
-                  openInspector(.question(qid))
+                  inboxSelection = .question(qid)
                 }
               }
             )
@@ -7943,7 +8267,7 @@ struct SupervisorWorkspaceView: View {
                                   closeFocusedThread()
                                   nav.selectedChannel = .needsYou
                                   if let qid, !qid.isEmpty {
-                                    openInspector(.question(qid))
+                                    inboxSelection = .question(qid)
                                   }
                                 }
                               )
@@ -9969,10 +10293,13 @@ private struct TranscriptLayout: Equatable {
 
 /// Owns all pixel/scroll-bottom state locally so scrolling never invalidates
 /// the root `SupervisorWorkspaceView` (Sidebar, Top Header, or Right Rail).
-/// Uses a `VStack` with the bottom anchor on the padded container so scrollTo(.bottom)
-/// lands at exact gap == 0 across reflows/resizes without `LazyVStack` height oscillation;
-/// heavy row cost is eliminated by `MacQuotableMessageBlocksView` + `Equatable` Markdown + `NSCache`.
+/// Kept warm across `.general` ↔ `.needsYou` switches via `isActive` so
+/// returning to Chat skips rebuilding and skips redundant `scrollTo` passes.
+/// Uses `VStack` with the bottom anchor on the padded container so
+/// `scrollTo(.bottom)` lands at exact `gap == 0` across reflows and resizes
+/// without `LazyVStack` estimated-row anchor reversion on macOS 26.
 private struct SupervisorTranscriptScrollView<Content: View, ThreadOverlay: View>: View {
+  let isActive: Bool
   let presentation: Int
   let messageIDs: [String]
   @Binding var requestedScrollMessageID: String?
@@ -10007,8 +10334,10 @@ private struct SupervisorTranscriptScrollView<Content: View, ThreadOverlay: View
             )
           } action: { layout in
             guard let layout else { return }
-            let resized = layout.content != transcriptLayout?.content || layout.viewport != transcriptLayout?.viewport
+            let prev = transcriptLayout
+            let resized = layout.content != prev?.content || layout.viewport != prev?.viewport
             transcriptLayout = layout
+            guard isActive else { return }
             if resized && isAtBottom && !layout.atBottom {
               proxy.scrollTo("workspace-bottom-anchor", anchor: .bottom)
             } else {
@@ -10040,6 +10369,15 @@ private struct SupervisorTranscriptScrollView<Content: View, ThreadOverlay: View
           .padding(.trailing, 18)
           .padding(.bottom, 12)
           .help("Jump to latest messages")
+        }
+      }
+      .onChange(of: isActive) { wasActive, nowActive in
+        guard !wasActive && nowActive else { return }
+        if let pending = requestedScrollMessageID {
+          performJump(pending, proxy: proxy)
+        } else if !(isAtBottom && transcriptLayout?.atBottom == true) {
+          isAtBottom = true
+          proxy.scrollTo("workspace-bottom-anchor", anchor: .bottom)
         }
       }
       .onChange(of: presentation, initial: true) { _, _ in

@@ -2134,11 +2134,18 @@ final class SharedSupervisorClient: ObservableObject {
   @Published private(set) var messages: [SyncedSupervisorMessage] = [] {
     didSet {
       cachedThreadIndex = SupervisorThreadIndex(messages: messages)
+      cachedFeedMessages = messages.filter { $0.inThreadOnly != true && $0.threadDetail != true }
+      cachedMessageIndexById = Dictionary(
+        messages.enumerated().map { ($0.element.id, $0.offset) },
+        uniquingKeysWith: { first, _ in first }
+      )
     }
   }
   @Published private(set) var remoteThreadMessagesByRoot: [String: [SyncedSupervisorMessage]] = [:]
   @Published private(set) var loadingThreadRoots: Set<String> = []
   private(set) var cachedThreadIndex: SupervisorThreadIndex = SupervisorThreadIndex(messages: [])
+  private(set) var cachedFeedMessages: [SyncedSupervisorMessage] = []
+  private(set) var cachedMessageIndexById: [String: Int] = [:]
   var threadIndex: SupervisorThreadIndex { cachedThreadIndex }
   private var streamPendingText: String? = nil
   private var streamFlushTask: Task<Void, Never>? = nil

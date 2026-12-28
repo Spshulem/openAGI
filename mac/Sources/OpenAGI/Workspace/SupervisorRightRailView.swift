@@ -396,6 +396,10 @@ struct SupervisorRightRailView: View {
       }
       .background(appearance.sidebarBg)
       .task {
+        let isFresh = fleet.ownerRequests != nil
+          && fleet.portfolio != nil
+          && (fleet.lastFetchedAt.map { Date().timeIntervalSince($0) < 15 } ?? false)
+        guard !isFresh else { return }
         async let r: Void = fleet.fetchOwnerRequests(windowDays: selectedWindow.rawValue)
         async let p: Void = fleet.fetchPortfolio()
         _ = await (r, p)
