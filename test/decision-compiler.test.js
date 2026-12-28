@@ -21,6 +21,7 @@ import {
   extractLocalMediaRefs,
   harvestDecisionEvidence,
   isLivePermissionPrompt,
+  runAskBackLoop,
   selectAskBackRoute,
   validateAutoHandleSafety
 } from "../src/fleet/decision-compiler.js";
@@ -1400,4 +1401,231 @@ test("isLivePermissionPrompt returns false for Paseo agent-card even with cardId
   assert.equal(isLivePermissionPrompt({ kind: "prompt", meta: { cardId: "c1" } }), true);
   assert.equal(isLivePermissionPrompt({ kind: "agent-ask", meta: { pendingPermission: { id: "p1" } } }), true);
   assert.equal(isLivePermissionPrompt({ kind: "agent-ask", meta: { cardId: "permission-call_123" } }), true);
+});
+
+test("Step A passes criticFeedback into the second compileDecisionCard call and promotes to ready once fixed", async () => {
+  const question = {
+    id: "fq_step_a_feedback",
+    kind: "work-blocker",
+    threadKey: "paseo:srv_1.thread_feedback",
+    title: "Verify production ChatGPT sign-in",
+    body: "Need to verify ChatGPT sign-in in production.",
+    options: ["Investigate", "Defer"]
+  };
+  const thread = {
+    key: question.threadKey,
+    kind: "paseo",
+    agentStatus: "idle",
+    lastAgentAt: "2026-12-28T01:00:00.000Z",
+    lastAgentText: "Blocked on production sign-in."
+  };
+  const evidence = await harvestDecisionEvidence(question, { thread, loadThreadMessages: async () => [] });
+
+  const compilePrompts = [];
+  const compileFeedbacks = [];
+  let compileCall = 0;
+  let criticCall = 0;
+
+  const compileModel = async ({ prompt, criticFeedback }) => {
+    compileCall += 1;
+    compilePrompts.push(prompt);
+    compileFeedbacks.push(criticFeedback ?? null);
+    if (compileCall === 1) {
+      return {
+        verdict: "needs_owner",
+        project: "BuildBetter",
+        title: "Verify production ChatGPT sign-in",
+        situation: "Cites PR #11996 while metadata says PR #11685.",
+        blocker: "Contradictory PR reference.",
+        ask: "Choose how to proceed.",
+        goal: "Verify production ChatGPT sign-in works.",
+        options: [
+          { value: "investigate", label: "Investigate", summary: "Investigate", tradeoffs: "Takes time", consequence: "Supervisor checks prod", after: "Prod checked", undo: "easy", adminBypass: false, recommended: true, requiresInput: false }
+        ],
+        recommendation: { optionValue: "investigate", label: "Investigate", rationale: "Resolves uncertainty.", confidence: "high" },
+        autoHandle: { eligible: false, crossedRedLine: false }
+      };
+    }
+    return {
+      verdict: "needs_owner",
+      project: "BuildBetter",
+      title: "Verify production ChatGPT sign-in",
+      situation: "Production sign-in needs verification before enabling ChatGPT-funded QA.",
+      blocker: "Production sign-in has not been verified yet.",
+      ask: "Should Supervisor investigate production sign-in or defer?",
+      goal: "Confirm production ChatGPT sign-in and QA billing work as expected.",
+      options: [
+        { value: "investigate", label: "Ask Supervisor to investigate", summary: "Check prod sign-in", tradeoffs: "Uses a short check", consequence: "Supervisor inspects production sign-in state.", after: "Sign-in status confirmed.", undo: "easy", adminBypass: false, recommended: true, requiresInput: false },
+        { value: "defer", label: "Defer verification", summary: "Pause for now", tradeoffs: "QA stays unverified", consequence: "Leaves production sign-in unchecked.", after: "Task stays paused.", undo: "easy", adminBypass: false, recommended: false, requiresInput: false }
+      ],
+      recommendation: { optionValue: "investigate", label: "Ask Supervisor to investigate", rationale: "Clears the blocker without changing production.", confidence: "high" },
+      autoHandle: { eligible: false, crossedRedLine: false }
+    };
+  };
+
+  const criticModel = async () => {
+    criticCall += 1;
+    if (criticCall === 1) {
+      return {
+        passed: false,
+        scores: { selfContained: 4, prContext: 2, mediaAccessible: 5, optionsClear: 4, noNoise: 2 },
+        failedGates: ["prContext", "noNoise"],
+        issues: ["PR #11996 contradicts PR #11685."]
+      };
+    }
+    return makePassingCriticResponse();
+  };
+
+  const compiled = await compileDecisionCard(evidence, { compileModel });
+  const res = await runAskBackLoop({
+    question,
+    evidence,
+    compiled,
+    deps: { thread, compileModel, criticModel, loadThreadMessages: async () => [] }
+  });
+
+  assert.equal(compileCall, 2);
+  assert.equal(compileFeedbacks[0], null);
+  assert.deepEqual(compileFeedbacks[1].failedGates, ["prContext", "noNoise"]);
+  assert.ok(compileFeedbacks[1].issues.includes("PR #11996 contradicts PR #11685."));
+  assert.match(compilePrompts[1], /Critic Revision Feedback \(MUST FIX ALL ISSUES\)/);
+  assert.match(compilePrompts[1], /PR #11996 contradicts PR #11685\./);
+  assert.equal(res.compiled.status, "ready");
+  assert.equal(res.compiled.critic.passed, true);
+  assert.equal(res.action, "self_fetch_passed");
+});
+
+test("auto_handle with eligible=true clears contradictory options; vetoed auto_handle flips verdict to needs_owner", async () => {
+  const safeQuestion = {
+    id: "fq_auto_clean",
+    kind: "agent-ask",
+    threadKey: "paseo:srv_1.auto_clean",
+    title: "Push verified main merge to draft feature branch",
+    body: "CI is green after merging main into feature/demo.",
+    options: ["Push branch", "Wait"]
+  };
+  const safeEvidence = await harvestDecisionEvidence(safeQuestion, { loadThreadMessages: async () => [] });
+  const autoCompiled = await compileDecisionCard(safeEvidence, {
+    compileModel: async () => ({
+      verdict: "auto_handle",
+      project: "BuildBetter",
+      title: "Push verified main merge to draft feature branch",
+      situation: "The local merge of main into the draft feature branch passed all checks.",
+      blocker: null,
+      ask: "No owner action required.",
+      goal: "Keep draft feature branch up to date with main.",
+      options: [
+        { value: "push", label: "Push branch", summary: "Push", tradeoffs: "None", consequence: "Pushes branch", after: "Branch updated", undo: "easy", adminBypass: false, recommended: true, requiresInput: false }
+      ],
+      recommendation: { optionValue: "push", label: "Push branch", rationale: "Routine safe sync.", confidence: "high" },
+      autoHandle: { eligible: true, action: "push_verified_main_sync", reason: "Verified merge of main into draft branch.", crossedRedLine: false }
+    })
+  });
+  assert.equal(autoCompiled.verdict, "auto_handle");
+  assert.equal(autoCompiled.autoHandle.eligible, true);
+  assert.deepEqual(autoCompiled.options, []);
+
+  // Vetoed auto_handle (e.g. prod deploy red line) must flip to needs_owner
+  const vetoQuestion = {
+    id: "fq_auto_veto",
+    kind: "agent-ask",
+    threadKey: "paseo:srv_1.auto_veto",
+    title: "Deploy release to production",
+    body: "Ready to deploy v2.0 to production.",
+    options: ["Deploy", "Hold"]
+  };
+  const vetoEvidence = await harvestDecisionEvidence(vetoQuestion, { loadThreadMessages: async () => [] });
+  const vetoCompiled = await compileDecisionCard(vetoEvidence, {
+    compileModel: async () => ({
+      verdict: "auto_handle",
+      project: "BuildBetter",
+      title: "Deploy release to production",
+      situation: "Release is ready for production deploy.",
+      blocker: "Production deploy requires approval.",
+      ask: "Approve production deploy?",
+      goal: "Ship v2.0 to production.",
+      options: [
+        { value: "deploy", label: "Deploy", summary: "Deploy", tradeoffs: "Prod change", consequence: "Deploys v2.0", after: "v2.0 live", undo: "hard", adminBypass: false, recommended: false, requiresInput: false }
+      ],
+      recommendation: { optionValue: "deploy", label: "Deploy", rationale: "Ready.", confidence: "medium" },
+      autoHandle: { eligible: true, action: "deploy_prod", reason: "Auto deploy", crossedRedLine: false }
+    })
+  });
+  assert.equal(vetoCompiled.verdict, "needs_owner");
+  assert.equal(vetoCompiled.autoHandle.eligible, false);
+  assert.equal(vetoCompiled.autoHandle.crossedRedLine, true);
+});
+
+test("Empty markdown links and **bold** media labels are cleaned during harvest and compilation", async () => {
+  const question = {
+    id: "fq_clean_labels",
+    kind: "owner-step",
+    threadKey: "paseo:srv_1.clean_labels",
+    title: "Review teardown and drafts",
+    body: "Check [**Open the competitive teardown**](/api/media/med_0123456789abcdef0123) and [All 35 drafts]( ).",
+    options: ["Approve", "Revise"],
+    meta: {
+      media: [
+        {
+          id: "med_0123456789abcdef0123",
+          kind: "html",
+          mediaType: "html",
+          mimeType: "text/html",
+          label: "**Open the competitive teardown**",
+          url: "/api/media/med_0123456789abcdef0123"
+        }
+      ]
+    }
+  };
+  const evidence = await harvestDecisionEvidence(question, { loadThreadMessages: async () => [] });
+  assert.equal(evidence.media[0].label, "Open the competitive teardown");
+
+  const compiled = await compileDecisionCard(evidence, {
+    compileModel: async () => ({
+      verdict: "needs_owner",
+      project: "Paid Ads",
+      title: "Review teardown and drafts",
+      situation: "Review [All 35 drafts]( ) and [Verification tracker]() before locking concepts.",
+      blocker: "Waiting on creative selection.",
+      ask: "Which concepts should lock?",
+      goal: "Lock winning concepts from the teardown.",
+      options: [
+        { value: "approve", label: "**Approve both**", summary: "See [All 35 drafts]( )", tradeoffs: "Locks scope", consequence: "Moves forward with [Verification tracker]()", after: "Both locked", undo: "easy", adminBypass: false, recommended: true, requiresInput: false }
+      ],
+      recommendation: { optionValue: "approve", label: "Approve both", rationale: "Strongest from [All 35 drafts]( ).", confidence: "high" },
+      autoHandle: { eligible: false, crossedRedLine: false }
+    })
+  });
+  assert.equal(compiled.situation, "Review All 35 drafts and Verification tracker before locking concepts.");
+  assert.equal(compiled.options[0].label, "Approve both");
+  assert.equal(compiled.options[0].summary, "See All 35 drafts");
+  assert.equal(compiled.options[0].consequence, "Moves forward with Verification tracker");
+  assert.equal(compiled.recommendation.rationale, "Strongest from All 35 drafts.");
+  assert.equal(extractBrokenMarkdownLinks(compiled.situation).length, 0);
+});
+
+test("scheduleDecisionCompilation includes work-blocker and suggestion open questions", async () => {
+  const { FleetSupervisor } = await import("../src/fleet/supervisor.js");
+  const scheduledIds = [];
+  const fakeSupervisor = Object.create(FleetSupervisor.prototype);
+  fakeSupervisor._decisionCompilerEnabled = () => true;
+  fakeSupervisor.modelBudgetPause = () => false;
+  fakeSupervisor.now = () => Date.parse("2026-12-28T15:00:00.000Z");
+  fakeSupervisor.lastThreads = new Map();
+  fakeSupervisor.knownThreads = new Map();
+  Object.defineProperty(fakeSupervisor, "store", {
+    value: {
+      openQuestions: () => [
+        { id: "fq_wb_1", kind: "work-blocker", status: "open", title: "Blocked work" },
+        { id: "fq_sug_1", kind: "suggestion", status: "open", title: "Suggestion item" },
+        { id: "fq_pref_1", kind: "preference", status: "open", title: "Preference item" },
+        { id: "fq_sf_1", kind: "self-fix", status: "open", title: "Self fix item" }
+      ]
+    }
+  });
+  fakeSupervisor.compileDecisionById = async (id) => { scheduledIds.push(id); };
+  fakeSupervisor._decisionCompileInFlight = null;
+
+  await fakeSupervisor.scheduleDecisionCompilation({ limit: 8 });
+  assert.deepEqual(scheduledIds, ["fq_wb_1", "fq_sug_1"]);
 });

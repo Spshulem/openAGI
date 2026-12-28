@@ -391,6 +391,25 @@ function scrubInternalNoiseIds(value) {
     .trim();
 }
 
+function cleanDisplayLabel(value) {
+  const str = cleanNarrativeText(value);
+  if (!str) return "";
+  return str
+    .replace(/\*\*(?=\S)([^*\n]*?\S)\*\*(?!\*)/g, "$1")
+    .replace(/(^|[\s(])__(?=[^\s_])([^_\n]*?[^\s_])__(?=$|[\s.,;:!?)])/gm, "$1$2")
+    .replace(/^\*+|\*+$/g, "")
+    .replace(/\s{2,}/g, " ")
+    .trim();
+}
+
+function stripEmptyMarkdownLinks(value) {
+  const str = String(value ?? "");
+  if (!str) return "";
+  return str
+    .replace(/!?\[([^\]\n]{1,200})\]\(\s*\)/g, (_match, inner) => String(inner ?? "").trim())
+    .replace(/(^|[\s(>:"'])([A-Za-z0-9][^[\]\n]{0,120})\]\(\s*\)/g, (_match, lead, label) => `${lead}${String(label ?? "").trim()}`);
+}
+
 function classifyMediaByExt(target) {
   const clean = String(target ?? "").split("?")[0].split("#")[0].trim();
   const ext = path.posix.extname(clean).toLowerCase();
@@ -993,7 +1012,7 @@ export async function harvestDecisionEvidence(question, deps = {}, options = {})
             kind,
             mediaType: pub.mediaType ?? cand.mediaType,
             mimeType: pub.mimeType ?? cand.mimeType,
-            label: pub.label ?? cand.label,
+            label: cleanDisplayLabel(pub.label ?? cand.label) || cand.label,
             url,
             tailscaleUrl: pub.tailscaleUrl ?? null,
             previewUrl: pub.previewUrl ?? pub.tailscaleUrl ?? url,
@@ -1029,7 +1048,7 @@ export async function harvestDecisionEvidence(question, deps = {}, options = {})
         kind: inferMediaKind(hm.label, hm.url, hm.mediaType),
         mediaType: hm.mediaType,
         mimeType: hm.mimeType,
-        label: hm.label,
+        label: cleanDisplayLabel(hm.label) || hm.label,
         url: built?.url ?? hm.url,
         tailscaleUrl: built?.tailscaleUrl ?? (/\.ts\.net\b|100\./i.test(hm.url) ? hm.url : null),
         previewUrl: built?.previewUrl ?? built?.tailscaleUrl ?? hm.url,
@@ -1053,7 +1072,7 @@ export async function harvestDecisionEvidence(question, deps = {}, options = {})
       kind: existingMedia.kind ?? inferMediaKind(existingMedia.label, existingMedia.url, existingMedia.mediaType ?? info?.mediaType ?? "image"),
       mediaType: existingMedia.mediaType ?? info?.mediaType ?? "image",
       mimeType: existingMedia.mimeType ?? info?.mimeType ?? "image/png",
-      label: existingMedia.label ?? "Attachment",
+      label: cleanDisplayLabel(existingMedia.label ?? "Attachment") || "Attachment",
       url: existingMedia.url,
       tailscaleUrl: existingMedia.tailscaleUrl ?? null,
       previewUrl: existingMedia.previewUrl ?? existingMedia.tailscaleUrl ?? existingMedia.url,
@@ -1068,19 +1087,19 @@ export async function harvestDecisionEvidence(question, deps = {}, options = {})
   const linkSeen = new Set();
   if (primaryPr?.url) {
     linkSeen.add(primaryPr.url);
-    links.push({ label: `${primaryPr.ref}${primaryPr.title ? `: ${primaryPr.title}` : ""}`, url: primaryPr.url, kind: "pr" });
+    links.push({ label: cleanDisplayLabel(`${primaryPr.ref}${primaryPr.title ? `: ${primaryPr.title}` : ""}`), url: primaryPr.url, kind: "pr" });
   }
   for (const p of prs) {
     if (p.url && !linkSeen.has(p.url)) {
       linkSeen.add(p.url);
-      links.push({ label: p.ref, url: p.url, kind: "pr" });
+      links.push({ label: cleanDisplayLabel(p.ref), url: p.url, kind: "pr" });
     }
   }
   for (const txt of allTexts) {
     for (const lnk of extractExternalLinks(txt)) {
       if (linkSeen.has(lnk.url)) continue;
       linkSeen.add(lnk.url);
-      links.push(lnk);
+      links.push({ ...lnk, label: cleanDisplayLabel(lnk.label) || lnk.label });
     }
   }
 
@@ -1313,9 +1332,11 @@ export function validateAutoHandleSafety(compiled, question = null, pr = null) {
       compiled.verdict = "needs_owner";
       return { safe: false, verdict: "needs_owner", crossedRedLine: false, redLineCode: null, reason: compiled.autoHandle.reason ?? "Not eligible for auto-handle." };
     }
+    const chosenAction = compiled.autoHandle?.action ?? compiled.recommendation?.optionValue ?? compiled.options?.[0]?.value ?? null;
+    compiled.options = [];
     compiled.autoHandle = {
       eligible: true,
-      action: compiled.autoHandle?.action ?? compiled.recommendation?.optionValue ?? compiled.options?.[0]?.value ?? null,
+      action: chosenAction,
       reason: compiled.autoHandle?.reason ?? "Safe routine action within guardrails.",
       crossedRedLine: false,
       redLineCode: null,
@@ -1337,15 +1358,16 @@ const COMPILE_SYSTEM_PROMPT = [
   "Rules:",
   "1. Rely ONLY on the supplied evidence (15 turns, goal, charter, precedents, resolved PR metadata, published media). Never invent facts or PR checks.",
   "2. Write COMPLETE sentences with zero mid-sentence truncation (`...`).",
-  "3. NEVER include internal IDs (`fq_*`, `srv_*`, `wks_*`, `paseo:...`, `workbench:...`) or unlinked raw `/home/...` or `/Users/...` filesystem paths in user-facing text. Refer to published media by its label or published URL.",
-  "4. For `options`, produce concrete, mutually distinct, self-contained choices (never just 'Answer question' or 'Open thread' when real choices exist). Include `summary`, `tradeoffs`, `consequence`, `after`, `undo` ('easy'|'hard'|'impossible'), `adminBypass` (true for --admin merges).",
-  "5. Set `verdict: 'auto_handle'` ONLY for clearly safe routine work (e.g. pushing a verified merge of `main` into a feature/draft PR branch when CI checks pass) that crosses ZERO Hard Red Lines:",
+  "3. NEVER include internal IDs (`fq_*`, `srv_*`, `wks_*`, `paseo:...`, `workbench:...`), empty markdown links (`[text]( )`), or unlinked raw `/home/...` or `/Users/...` filesystem paths in user-facing text. Refer to published media by its clean label or published URL.",
+  "4. Always provide a concise, non-empty plain-English `goal` sentence (even for `work-blocker` or `suggestion` cards). Never mix in an unrelated PR reference or a cross-project goal that does not match this thread's actual task.",
+  "5. For `options`, produce concrete, mutually distinct, self-contained choices (never just 'Answer question' or 'Open thread' when real choices exist). Include `summary`, `tradeoffs`, `consequence`, `after`, `undo` ('easy'|'hard'|'impossible'), `adminBypass` (true for --admin merges). Ensure `recommendation` never contradicts `blocker` or option cautions.",
+  "6. Set `verdict: 'auto_handle'` ONLY for clearly safe routine work (e.g. pushing a verified merge of `main` into a feature/draft PR branch when CI checks pass) that crosses ZERO Hard Red Lines. When `verdict` is `'auto_handle'` and `eligible` is true, return an empty `options: []` array (never ask the owner to choose among options for an automatic action).",
   `   Hard Red Lines: ${HARD_RED_LINES.join(", ")}.`,
   "   Merging INTO main, --admin merges, prod deploys, spend, deletes, DB mutations, external publish, secrets/auth, and subjective UX/creative choices MUST have `verdict: 'needs_owner'`."
 ].join("\n");
 
-function buildCompilePrompt(evidence) {
-  return JSON.stringify({
+function buildCompilePrompt(evidence, { criticFeedback = null } = {}) {
+  const payload = {
     question: {
       id: evidence.questionId,
       kind: evidence.kind,
@@ -1368,7 +1390,28 @@ function buildCompilePrompt(evidence) {
     links: evidence.links,
     brokenLinks: evidence.brokenLinks,
     turns: evidence.turns
-  });
+  };
+  if (criticFeedback && (criticFeedback.failedGates?.length || criticFeedback.issues?.length)) {
+    const sections = [
+      "## Critic Revision Feedback (MUST FIX ALL ISSUES)",
+      `Failed gates: ${(criticFeedback.failedGates ?? []).join(", ") || "none"}`,
+      "Issues to resolve:",
+      ...(criticFeedback.issues ?? []).map((iss) => `- ${iss}`),
+      "",
+      "Required fixes before returning your revised CompiledDecision:",
+      "- Resolve contradictory PR references: attach/mention ONLY PRs actually relevant to this thread's task; omit unrelated PRs and links.",
+      "- Drop cross-project goal pollution when the inherited goal clearly belongs to a different project/task than the thread's actual ask.",
+      "- Ensure `recommendation` never contradicts `blocker` or option cautions.",
+      "- Ensure `goal` is always a concise, non-empty plain-English sentence (even for `work-blocker` or `suggestion` cards).",
+      "- If `verdict` is `auto_handle` with `eligible: true`, omit owner-choice `options` (`[]`); if owner choice is needed, set `verdict: \"needs_owner\"` and `autoHandle.eligible: false`.",
+      "- Convert any broken/empty markdown links like `[label]( )` into plain text `label`."
+    ];
+    if (criticFeedback.previousDraft) {
+      sections.push("", "Previous draft summary:", JSON.stringify(criticFeedback.previousDraft));
+    }
+    return `${sections.join("\n")}\n\n## Evidence\n${JSON.stringify(payload)}`;
+  }
+  return JSON.stringify(payload);
 }
 
 function replacePublishedLocalPaths(text, localMediaMap = []) {
@@ -1402,12 +1445,13 @@ function normalizeCompiledOptions(rawOptions, fallbackOptions = []) {
   return list
     .filter((o) => o && (typeof o.label === "string" || typeof o.value === "string"))
     .map((o, idx) => {
-      const label = scrubInternalNoiseIds(o.label ?? o.value);
+      const cleanOpt = (v) => scrubInternalNoiseIds(stripEmptyMarkdownLinks(v));
+      const label = cleanDisplayLabel(cleanOpt(o.label ?? o.value));
       const value = String(o.value ?? o.label ?? label).trim();
-      const summary = scrubInternalNoiseIds(o.summary ?? label);
-      const consequence = scrubInternalNoiseIds(o.consequence ?? o.after ?? summary);
-      const after = scrubInternalNoiseIds(o.after ?? consequence ?? summary);
-      const tradeoffs = scrubInternalNoiseIds(o.tradeoffs ?? "No additional tradeoffs noted.");
+      const summary = cleanOpt(o.summary ?? label);
+      const consequence = cleanOpt(o.consequence ?? o.after ?? summary);
+      const after = cleanOpt(o.after ?? consequence ?? summary);
+      const tradeoffs = cleanOpt(o.tradeoffs ?? "No additional tradeoffs noted.");
       const adminBypass = Boolean(o.adminBypass) || /--admin|admin[- ]?merge/i.test(`${label} ${value}`);
       const undo = ["easy", "hard", "impossible"].includes(String(o.undo ?? "").toLowerCase())
         ? String(o.undo).toLowerCase()
@@ -1421,12 +1465,12 @@ function normalizeCompiledOptions(rawOptions, fallbackOptions = []) {
         consequence: consequence || summary || label,
         after: after || consequence || summary || label,
         undo,
-        undoHow: o.undoHow ? scrubInternalNoiseIds(o.undoHow) : null,
+        undoHow: o.undoHow ? cleanOpt(o.undoHow) : null,
         adminBypass,
         recommended: Boolean(o.recommended),
-        recommendedBecause: o.recommendedBecause ? scrubInternalNoiseIds(o.recommendedBecause) : null,
+        recommendedBecause: o.recommendedBecause ? cleanOpt(o.recommendedBecause) : null,
         requiresInput: Boolean(o.requiresInput),
-        inputPrompt: o.inputPrompt ? scrubInternalNoiseIds(o.inputPrompt) : null
+        inputPrompt: o.inputPrompt ? cleanOpt(o.inputPrompt) : null
       };
     });
 }
@@ -1444,7 +1488,7 @@ function getCompilerRunner(deps, timeoutMs) {
   });
 }
 
-export async function compileDecisionCard(evidence, deps = {}) {
+export async function compileDecisionCard(evidence, deps = {}, { criticFeedback = null } = {}) {
   if (!evidence || typeof evidence !== "object") {
     throw new TypeError("compileDecisionCard requires harvested evidence");
   }
@@ -1455,12 +1499,13 @@ export async function compileDecisionCard(evidence, deps = {}) {
   const rawOutput = await runner({
     stage: "compile",
     system: COMPILE_SYSTEM_PROMPT,
-    prompt: buildCompilePrompt(evidence),
+    prompt: buildCompilePrompt(evidence, { criticFeedback }),
     schema: COMPILED_DECISION_LLM_SCHEMA,
     strictSchema: COMPILED_DECISION_LLM_STRICT_SCHEMA,
     timeoutMs,
     evidence,
-    question: evidence.question
+    question: evidence.question,
+    criticFeedback
   });
 
   if (!isObject(rawOutput)) {
@@ -1468,7 +1513,7 @@ export async function compileDecisionCard(evidence, deps = {}) {
   }
   const parsed = stripNulls(rawOutput);
 
-  const cleanField = (val) => scrubInternalNoiseIds(replacePublishedLocalPaths(val, evidence.localMediaMap));
+  const cleanField = (val) => scrubInternalNoiseIds(stripEmptyMarkdownLinks(replacePublishedLocalPaths(val, evidence.localMediaMap)));
 
   const pr = evidence.pr
     ? {
@@ -2064,7 +2109,24 @@ export async function runAskBackLoop({ question, evidence, compiled, priorCompil
       forceGithubRefresh: true,
       deepWorkspaceMediaScan: true
     });
-    const recompiled = await compileDecisionCard(refreshedEvidence, deps);
+    const criticFeedback = {
+      failedGates: [...(critic.failedGates ?? [])],
+      issues: [...(critic.issues ?? [])],
+      previousDraft: {
+        verdict: currentCompiled.verdict,
+        title: currentCompiled.title,
+        goal: currentCompiled.goal,
+        situation: currentCompiled.situation,
+        blocker: currentCompiled.blocker,
+        ask: currentCompiled.ask,
+        prRef: currentCompiled.pr?.ref ?? null,
+        recommendation: currentCompiled.recommendation?.label ?? null,
+        recommendationRationale: currentCompiled.recommendation?.rationale ?? null,
+        autoHandleEligible: Boolean(currentCompiled.autoHandle?.eligible),
+        optionLabels: (currentCompiled.options ?? []).map((o) => o.label)
+      }
+    };
+    const recompiled = await compileDecisionCard(refreshedEvidence, deps, { criticFeedback });
     recompiled.critic = {
       ...currentCompiled.critic,
       selfFetchAttempted: true,

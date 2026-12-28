@@ -2603,7 +2603,7 @@ export class FleetSupervisor {
     for (const q of open) {
       if (!q || q.status !== "open") continue;
       if (isLivePermissionPrompt(q)) continue;
-      if (["preference", "self-fix", "work-blocker"].includes(String(q.kind ?? ""))) continue;
+      if (["preference", "self-fix"].includes(String(q.kind ?? ""))) continue;
       if (q.needsYou === false && q.compiledDecision?.status !== "enriching" && q.kind === "completed") continue;
       const cd = q.compiledDecision ?? null;
       if (!cd) {
