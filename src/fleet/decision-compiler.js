@@ -986,16 +986,47 @@ export async function harvestDecisionEvidence(question, deps = {}, options = {})
     }
   }
 
+  let latestAssistantIdx = -1;
+  for (let i = turns.length - 1; i >= 0; i -= 1) {
+    if (String(turns[i]?.role ?? "").toLowerCase() === "assistant" && turns[i]?.text) {
+      latestAssistantIdx = i;
+      break;
+    }
+  }
+  const askTextsForMedia = [
+    question?.title,
+    question?.body,
+    question?.askContext,
+    question?.originalMessage,
+    ...itemTexts,
+    ...(latestAssistantIdx >= 0 ? [turns[latestAssistantIdx].text] : [])
+  ].filter((v) => typeof v === "string" && v.trim());
+  const olderTurnTextsForMedia = turns
+    .filter((_, idx) => idx !== latestAssistantIdx)
+    .map((t) => t.text)
+    .filter((v) => typeof v === "string" && v.trim());
+
   const localMediaCandidates = [];
-  const localSeen = new Set();
-  const addLocalCandidate = (cand) => {
-    if (!cand?.localPath || localSeen.has(cand.localPath)) return;
-    localSeen.add(cand.localPath);
-    localMediaCandidates.push(cand);
+  const localByPath = new Map();
+  const addLocalCandidate = (cand, fromAskOrLatestTurn = false) => {
+    if (!cand?.localPath) return;
+    const existing = localByPath.get(cand.localPath);
+    if (existing) {
+      if (fromAskOrLatestTurn) existing.fromAskOrLatestTurn = true;
+      return;
+    }
+    const entry = { ...cand, fromAskOrLatestTurn: Boolean(fromAskOrLatestTurn) };
+    localByPath.set(cand.localPath, entry);
+    localMediaCandidates.push(entry);
   };
-  for (const txt of allTexts) {
+  for (const txt of askTextsForMedia) {
     for (const ref of extractLocalMediaRefs(txt)) {
-      addLocalCandidate(ref);
+      addLocalCandidate(ref, true);
+    }
+  }
+  for (const txt of olderTurnTextsForMedia) {
+    for (const ref of extractLocalMediaRefs(txt)) {
+      addLocalCandidate(ref, false);
     }
   }
   if (deepWorkspaceMediaScan && thread?.cwd) {
@@ -1008,7 +1039,7 @@ export async function harvestDecisionEvidence(question, deps = {}, options = {})
           label: path.basename(filePath),
           mediaType: info.mediaType,
           mimeType: info.mimeType
-        });
+        }, false);
       }
     }
   }
@@ -1024,6 +1055,7 @@ export async function harvestDecisionEvidence(question, deps = {}, options = {})
   const media = [];
   const mediaSeen = new Set();
   const unresolvedLocalPaths = [];
+  const unresolvedAskLocalPaths = [];
 
   for (let i = 0; i < localMediaCandidates.length; i += 1) {
     const cand = localMediaCandidates[i];
@@ -1068,6 +1100,7 @@ export async function harvestDecisionEvidence(question, deps = {}, options = {})
       } catch { /* recorded as unresolved below */ }
     }
     unresolvedLocalPaths.push(cand.localPath);
+    if (cand.fromAskOrLatestTurn) unresolvedAskLocalPaths.push(cand.localPath);
   }
 
   // Existing /api/media/med_* & remote visual URLs
@@ -1203,6 +1236,7 @@ export async function harvestDecisionEvidence(question, deps = {}, options = {})
     links,
     brokenLinks,
     unresolvedLocalPaths,
+    unresolvedAskLocalPaths,
     localMediaMap: localMediaCandidates.map((c, idx) => ({
       localPath: c.localPath,
       published: media.find((m) => m.localPathHash === sha256Hex(c.localPath).slice(0, 12)) ?? null,
@@ -1810,11 +1844,18 @@ function runDeterministicCriticChecks(compiled, payload, criticInput = {}) {
   if (hasRawLocalPathInProse) {
     addFailure("mediaAccessible", "Unlinked raw local filesystem path (/home/... or file://...) found in narrative text.");
   }
+  const hasAccessiblePreviewLink = (compiled.links ?? []).some((l) =>
+    l?.kind === "tailscale"
+    || /\.(?:ts\.net|vercel\.app)\b|loom\.com|github\.com\/[^/]+\/[^/]+\/(?:pull|blob)\//i.test(String(l?.url ?? ""))
+  );
   const unpublishedCount = Number(
     criticInput.unresolvedLocalPathsCount
     ?? (Array.isArray(criticInput.unpublishedLocalMedia) ? criticInput.unpublishedLocalMedia.length : 0)
   );
-  if (unpublishedCount > 0 && ((compiled.media?.length ?? 0) === 0 || hasRawLocalPathInProse)) {
+  const askUnpublishedCount = criticInput.unresolvedAskLocalPathsCount !== undefined
+    ? Number(criticInput.unresolvedAskLocalPathsCount)
+    : unpublishedCount;
+  if (askUnpublishedCount > 0 && (compiled.media?.length ?? 0) === 0 && !hasAccessiblePreviewLink) {
     addFailure("mediaAccessible", "Referenced local media file(s) could not be published over Hub/Tailscale media.");
   }
   for (const m of compiled.media ?? []) {
@@ -2087,7 +2128,8 @@ export async function runAskBackLoop({ question, evidence, compiled, priorCompil
     projectCharter: ev.charter,
     standingRules: ev.precedents,
     brokenLinksFoundInStage1: ev.brokenLinks,
-    unresolvedLocalPathsCount: ev.unresolvedLocalPaths?.length ?? 0
+    unresolvedLocalPathsCount: ev.unresolvedLocalPaths?.length ?? 0,
+    unresolvedAskLocalPathsCount: ev.unresolvedAskLocalPaths?.length ?? 0
   });
 
   // Carry over prior ask-back metadata for same sourceHash (or reset on agent reply)

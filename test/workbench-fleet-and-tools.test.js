@@ -492,3 +492,57 @@ test("server transport iterates active workspaces, forwards x-workbench-workspac
   assert.equal(answered.status, "sent");
   assert.ok(seenHeaders.some((h) => h.path === "/inbox/inb-cl-1/resolve" && h.method === "POST" && h.ws === "contextlimit"));
 });
+
+test("listWorkbenchThreads exposes native session ids and mergeThreads deduplicates matching Paseo/legacy threads while keeping live asks", async (t) => {
+  const { mergeThreads } = await import("../src/fleet/classify.js");
+  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "wb-dedup-"));
+  t.after(() => fs.rmSync(dataDir, { recursive: true, force: true }));
+  const wbClient = new WorkbenchClient({
+    dataDir,
+    fetchImpl: async (url) => {
+      const u = new URL(url);
+      if (u.pathname === "/auth/me") return jsonResponse({ id: "usr-local", email: "owner@example.com" });
+      if (u.pathname === "/workspaces") return jsonResponse([{ slug: "default", name: "Default", archived_at: null }]);
+      if (u.pathname === "/benches") return jsonResponse([{ id: "b-1", slug: "build", key: "BLD", name: "Build" }]);
+      if (u.pathname === "/sessions/query") {
+        return jsonResponse([{
+          id: "wb-sess-1",
+          item_id: "it-1",
+          owner_id: "usr-local",
+          title: "Migrated session",
+          status: "idle",
+          agent_role: "builder",
+          harness_session_id: "native-111",
+          sdk_session_id: "sdk-222",
+          updated_at: "2026-12-29T12:00:00Z"
+        }]);
+      }
+      if (u.pathname === "/items") return jsonResponse([{ id: "it-1", bench_id: "b-1", number: 1, title: "Item 1" }]);
+      return jsonResponse([]);
+    }
+  });
+  wbClient.saveLiveAuth({ transport: "server", url: "http://127.0.0.1:8787", accessToken: "tok", userId: "usr-local" });
+  const wbThreads = await listWorkbenchThreads({}, { client: wbClient });
+  assert.equal(wbThreads[0].meta.workbenchHarnessSessionId, "native-111");
+  assert.equal(wbThreads[0].meta.workbenchSdkSessionId, "sdk-222");
+
+  const merged = mergeThreads({
+    workbench: [wbThreads[0], { ...wbThreads[0] }],
+    paseo: [
+      { key: "paseo:s1.a", kind: "paseo", meta: { nativeSessionId: "native-111" } },
+      { key: "paseo:s1.b", kind: "paseo", meta: { persistence: { sessionId: "sdk-222" }, pendingCard: { items: [{ question: "Need ok?" }] } } },
+      { key: "paseo:s1.c", kind: "paseo", meta: { nativeSessionId: "other-999" } }
+    ],
+    codex: [{ key: "codex:native-111", kind: "codex", id: "native-111", meta: {} }],
+    claude: [{ key: "claude:sdk-222", kind: "claude", id: "sdk-222", claudeSessionId: "sdk-222", meta: {} }],
+    antigravity: [{ key: "antigravity:native-111", kind: "antigravity", id: "native-111", meta: {} }]
+  });
+
+  assert.equal(merged.filter((t) => t.kind === "workbench").length, 1);
+  assert.equal(merged.find((t) => t.key === "paseo:s1.a").excluded, "workbench-migrated");
+  assert.equal(merged.find((t) => t.key === "paseo:s1.b").excluded, undefined, "live Paseo ask must stay visible");
+  assert.equal(merged.find((t) => t.key === "paseo:s1.c").excluded, undefined);
+  assert.equal(merged.find((t) => t.key === "codex:native-111").excluded, "workbench-migrated");
+  assert.equal(merged.find((t) => t.key === "claude:sdk-222").excluded, "workbench-migrated");
+  assert.equal(merged.find((t) => t.key === "antigravity:native-111").excluded, "workbench-migrated");
+});

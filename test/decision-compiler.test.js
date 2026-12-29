@@ -1785,3 +1785,63 @@ test("extractPrRefsFromEvidence and harvestDecisionEvidence prefer PR ref in ask
   );
   assert.equal(ev.pr?.ref, "buildbetter-app/buildbetter#11685");
 });
+
+test("mediaAccessible does not falsely fail for historical-turn local paths or when an accessible Tailscale preview link is present", async () => {
+  const ev = await harvestDecisionEvidence(
+    {
+      id: "fq_hist_media",
+      title: "Confirm investor revenue estimate",
+      body: "Please confirm Zywave overage policy using the preview link.",
+      threadKey: "t:hist"
+    },
+    {
+      thread: { key: "t:hist", repo: "buildbetter-app/buildbetter" },
+      loadThreadMessages: async () => [
+        { role: "assistant", text: "Old screenshot saved at /Users/mac/scratch/old-shot.png" },
+        { role: "assistant", text: "Current preview is live at https://macbook.tailfc2f1c.ts.net:10444/investors/raise-plan" }
+      ]
+    }
+  );
+  assert.deepEqual(ev.unresolvedLocalPaths, ["/Users/mac/scratch/old-shot.png"]);
+  assert.deepEqual(ev.unresolvedAskLocalPaths, []);
+
+  const compiledBase = {
+    version: COMPILED_DECISION_VERSION,
+    questionId: "fq_hist_media",
+    status: "ready",
+    verdict: "needs_owner",
+    compiledAt: "2026-12-29T12:00:00.000Z",
+    sourceHash: "h-media",
+    project: "BuildBetter",
+    title: "Confirm investor revenue estimate",
+    situation: "The raise plan preview is ready and billing records do not settle Zywave overages.",
+    ask: "Which Zywave overage policy should the raise plan use?",
+    pr: null,
+    options: [
+      { id: "opt_a", value: "keep", label: "Keep estimate", summary: "Retains current overage assumption.", consequence: "No update needed.", tradeoffs: "Conservative.", after: "Model stays as shown." },
+      { id: "opt_b", value: "revise", label: "Revise estimate", summary: "Adjusts January overage rate.", consequence: "Updates raise plan.", tradeoffs: "Extra check.", after: "Agent regenerates preview." }
+    ],
+    recommendation: { optionValue: "keep", label: "Keep estimate", rationale: "Matches existing preview.", confidence: "medium" },
+    media: [],
+    links: [{ label: "Raise plan preview", url: "https://macbook.tailfc2f1c.ts.net:10444/investors/raise-plan", kind: "tailscale" }],
+    autoHandle: { eligible: false, crossedRedLine: false }
+  };
+
+  const cHist = await critiqueCompiledDecision(compiledBase, {
+    unresolvedLocalPathsCount: 1,
+    unresolvedAskLocalPathsCount: 0
+  }, { useModelCritic: false });
+  assert.equal(cHist.failedGates.includes("mediaAccessible"), false);
+
+  const cPreview = await critiqueCompiledDecision(compiledBase, {
+    unresolvedLocalPathsCount: 1,
+    unresolvedAskLocalPathsCount: 1
+  }, { useModelCritic: false });
+  assert.equal(cPreview.failedGates.includes("mediaAccessible"), false);
+
+  const cNoPreview = await critiqueCompiledDecision({ ...compiledBase, links: [] }, {
+    unresolvedLocalPathsCount: 1,
+    unresolvedAskLocalPathsCount: 1
+  }, { useModelCritic: false });
+  assert.equal(cNoPreview.failedGates.includes("mediaAccessible"), true);
+});

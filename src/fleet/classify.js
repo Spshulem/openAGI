@@ -450,7 +450,68 @@ export function mergeThreads({ codex = [], claude = [], conductor = [], antigrav
       t.excluded = "paseo-migrated";
     }
   }
-  return [...legacy, ...paseo, ...workbench.filter(Boolean), ...codingThreads];
+
+  // Deduplicate Workbench threads by key and collect their underlying native session IDs
+  // so matching Paseo/legacy threads are marked `workbench-migrated` instead of duplicating.
+  const dedupedWorkbench = [];
+  const wbKeysSeen = new Set();
+  const wbNativeIds = new Set();
+  const addWbId = (raw) => {
+    const id = String(raw ?? "").trim();
+    if (!id) return;
+    wbNativeIds.add(id);
+    wbNativeIds.add(`codex:${id}`);
+    wbNativeIds.add(`claude:${id}`);
+    wbNativeIds.add(`antigravity:${id}`);
+  };
+  for (const wt of workbench.filter(Boolean)) {
+    if (wt.key && wbKeysSeen.has(wt.key)) continue;
+    if (wt.key) wbKeysSeen.add(wt.key);
+    dedupedWorkbench.push(wt);
+    addWbId(wt.meta?.workbenchHarnessSessionId);
+    addWbId(wt.meta?.workbenchSdkSessionId);
+    addWbId(wt.meta?.harnessSessionId);
+    addWbId(wt.meta?.sdkSessionId);
+  }
+
+  if (wbNativeIds.size > 0) {
+    for (const t of legacy) {
+      if (t.excluded) continue;
+      if (
+        wbNativeIds.has(t.key)
+        || (t.id && wbNativeIds.has(String(t.id)))
+        || (t.claudeSessionId && wbNativeIds.has(String(t.claudeSessionId)))
+        || (t.meta?.sessionId && wbNativeIds.has(String(t.meta.sessionId)))
+        || (t.meta?.nativeSessionId && wbNativeIds.has(String(t.meta.nativeSessionId)))
+      ) {
+        t.excluded = "workbench-migrated";
+      }
+    }
+  }
+
+  const paseoMerged = paseo.filter(Boolean).map((t) => {
+    if (wbNativeIds.size === 0 || t.excluded) return t;
+    const hasLiveAsk = Boolean(
+      t.meta?.pendingCard?.items?.length
+      || t.meta?.pendingPermission
+      || t.meta?.blockedOnOwner
+    );
+    if (hasLiveAsk) return t;
+    const candidateIds = [
+      t.meta?.nativeSessionId,
+      t.meta?.sessionId,
+      t.meta?.persistence?.sessionId,
+      ...(Array.isArray(t.meta?.aliases)
+        ? t.meta.aliases.map((a) => String(a ?? "").replace(/^(?:codex|claude|antigravity):/i, ""))
+        : [])
+    ].filter(Boolean).map((v) => String(v).trim());
+    if (candidateIds.some((cid) => wbNativeIds.has(cid))) {
+      return { ...t, excluded: "workbench-migrated" };
+    }
+    return t;
+  });
+
+  return [...legacy, ...paseoMerged, ...dedupedWorkbench, ...codingThreads];
 }
 
 function foldClaudeInto(target, claude) {

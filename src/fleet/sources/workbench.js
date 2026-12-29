@@ -271,6 +271,8 @@ export async function listWorkbenchThreads(config, { client = null, now = Date.n
           workbenchStage: item?.stage ?? null,
           workbenchBench: bench?.name ?? null,
           workbenchBenchSlug: bench?.slug ?? null,
+          workbenchHarnessSessionId: s.harness_session_id ?? null,
+          workbenchSdkSessionId: s.sdk_session_id ?? null,
           ...(ws.slug ? { workbenchWorkspace: ws.slug, workbenchWorkspaceName: ws.name } : {}),
           workbenchAgentRole: s.agent_role ?? null,
           workbenchOwnerId: s.owner_id,
