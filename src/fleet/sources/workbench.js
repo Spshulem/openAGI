@@ -120,157 +120,183 @@ export async function listWorkbenchThreads(config, { client = null, now = Date.n
     if (!st?.configured || !st?.connected || st?.expired) return [];
   }
 
-  let listing;
-  try {
-    listing = await wb.listSessions({ limit: 80 });
-  } catch (err) {
-    if (isWorkbenchUnauthenticatedError(err)) return [];
-    throw err;
-  }
-  const { dir, itemsById, prByItem, sessions, userId } = listing;
-  if (!sessions.length) return [];
-
-  // Load open inbox items for the owner so pending Workbench decisions surface
-  // directly in OpenAGI's Needs You deck.
-  const openInboxBySession = new Map();
-  try {
-    const { data: inboxRows } = wb._isServerTransport
-      ? await wb.serverReq("/inbox", { query: { with_done: false, limit: 60 } })
-      : await wb.rest("inbox_items", {
-          query: { select: "*", user_id: `eq.${userId}`, status: "eq.open", order: "created_at.desc", limit: 60 }
-        });
-    for (const row of inboxRows ?? []) {
-      if (row.session_id && !openInboxBySession.has(row.session_id)) {
-        openInboxBySession.set(row.session_id, row);
-      }
-    }
-  } catch { /* inbox enrichment is best-effort */ }
-
-  // Batch-read recent messages for the top 25 active/recent sessions so
-  // Supervisor has live context and transcripts without N+1 queries.
-  const recentIds = sessions.slice(0, 25).map((s) => s.id);
-  const messagesBySession = new Map();
-  if (recentIds.length) {
+  let workspaces = [{ slug: null, name: null }];
+  if (wb._isServerTransport && typeof wb.listWorkspaces === "function") {
     try {
-      if (wb._isServerTransport) {
-        const perSession = await Promise.all(
-          recentIds.map((sid) =>
-            wb.serverReq(`/sessions/${encodeURIComponent(sid)}/messages`, {
-              query: { kinds: "text,plan,card,page_edit,git,approval,decision", limit: 24 }
-            })
-              .then((r) => ({ sid, rows: Array.isArray(r.data?.messages) ? r.data.messages : [] }))
-              .catch(() => ({ sid, rows: [] }))
-          )
-        );
-        for (const { sid, rows } of perSession) {
-          // Store newest-first in messagesBySession so the shared `.slice().reverse()` below renders oldest-first.
-          messagesBySession.set(sid, rows.slice().reverse());
-        }
-      } else {
-        const { data: msgs } = await wb.rest("messages", {
-          query: {
-            select: "id,session_id,author_type,author_id,kind,body,delivered,created_at",
-            session_id: `in.(${recentIds.join(",")})`,
-            kind: "in.(text,plan,card,page_edit,git,approval,decision)",
-            order: "created_at.desc",
-            limit: 300
-          }
-        });
-        for (const m of msgs ?? []) {
-          if (!messagesBySession.has(m.session_id)) messagesBySession.set(m.session_id, []);
-          const bucket = messagesBySession.get(m.session_id);
-          if (bucket.length < 24) bucket.push(m);
-        }
-      }
-    } catch { /* message enrichment is best-effort */ }
+      const raw = await wb.listWorkspaces();
+      const active = (Array.isArray(raw) ? raw : [])
+        .filter((w) => w && w.slug && w.archived_at == null && w.status !== "archived")
+        .map((w) => ({ slug: String(w.slug), name: w.name ? String(w.name) : String(w.slug) }));
+      if (active.length) workspaces = active;
+    } catch { /* fall back to default workspace */ }
   }
 
-  return sessions.map((s) => {
-    const item = itemsById.get(s.item_id) ?? null;
-    const bench = item ? dir.bench(item.bench_id) : null;
-    const ref = item ? formatWorkbenchRef(bench, item.number) : null;
-    const repoSlug = repoFromRemote(item?.repo_url ?? bench?.repo_url ?? "") ?? null;
-    const prArt = item ? prByItem.get(item.id) : null;
-    const prRef = prArt ? extractPrRefFromArtifact(prArt, repoSlug) : null;
-    const rawMsgs = (messagesBySession.get(s.id) ?? []).slice().reverse();
-    const conv = rawMsgs.map((m) => ({
-      role: m.author_type === "agent" ? "assistant" : "user",
-      text: redactSecrets(formatMessageText(m)).slice(0, 3000),
-      at: m.created_at
-    })).filter((m) => m.text.trim());
+  const seenSessionIds = new Set();
+  const threads = [];
 
-    const lastAgent = [...conv].reverse().find((m) => m.role === "assistant") ?? null;
-    const lastUser = [...conv].reverse().find((m) => m.role === "user" && !m.text.startsWith(SUPERVISOR_PREFIX)) ?? null;
-    const lastSup = [...conv].reverse().find((m) => m.role === "user" && m.text.startsWith(SUPERVISOR_PREFIX)) ?? null;
-    const openInbox = openInboxBySession.get(s.id) ?? null;
-    const pendingCard = buildPendingCard(openInbox);
+  for (const ws of workspaces) {
+    let listing;
+    try {
+      listing = await wb.listSessions({ limit: 80, ...(ws.slug ? { workspace: ws.slug } : {}) });
+    } catch (err) {
+      if (isWorkbenchUnauthenticatedError(err)) return threads;
+      if (workspaces.length > 1) continue;
+      throw err;
+    }
+    const { dir, itemsById, prByItem, sessions, userId } = listing;
+    const uniqueSessions = sessions.filter((s) => {
+      if (!s?.id || seenSessionIds.has(s.id)) return false;
+      seenSessionIds.add(s.id);
+      return true;
+    });
+    if (!uniqueSessions.length) continue;
 
-    const cleanSessionTitle = s.title && s.title !== "Untitled" ? s.title : null;
-    const displayTitle = [ref, cleanSessionTitle || item?.title || s.agent_role].filter(Boolean).join(" · ");
-    const projectName = bench?.name || "Workbench";
-    const subchannel = ref ? `${projectName}/${ref}` : null;
-    const agentStatus = pendingCard ? "waiting" : mapSessionStatus(s.status);
-    const isMine = s.owner_id === userId;
-
-    return {
-      key: `workbench:${s.id}`,
-      kind: "workbench",
-      id: s.id,
-      title: displayTitle,
-      workspace: projectName,
-      project: projectName,
-      subchannel,
-      repo: repoSlug,
-      branch: s.branch ?? item?.branch ?? null,
-      prRefs: prRef ? [prRef] : [],
-      cwd: null,
-      host: "workbench",
-      agentStatus,
-      live: s.status === "working" || s.status === "waiting",
-      archived: false,
-      excluded: null,
-      watchOnly: !isMine,
-      actorLabel: `Workbench · ${s.agent_role || "agent"}`,
-      lastActivityAt: lastAgent?.at ?? lastUser?.at ?? s.updated_at ?? new Date(now).toISOString(),
-      lastAgentAt: lastAgent?.at ?? s.updated_at ?? null,
-      lastAgentText: clampText(lastAgent?.text || s.status_note || "", 1200),
-      lastAgentTail: clampText(lastAgent?.text || s.status_note || "", 600),
-      lastAgentFull: lastAgent?.text || s.status_note || "",
-      lastUserAt: lastUser?.at ?? null,
-      lastUserText: clampText(lastUser?.text ?? "", 400),
-      lastSupervisorAt: lastSup?.at ?? null,
-      openChat: workbenchOpenChat(s, item, bench),
-      meta: {
-        app: "workbench",
-        workbenchSessionId: s.id,
-        workbenchItemId: item?.id ?? null,
-        workbenchItemRef: ref,
-        workbenchItemTitle: item?.title ?? null,
-        workbenchStage: item?.stage ?? null,
-        workbenchBench: bench?.name ?? null,
-        workbenchBenchSlug: bench?.slug ?? null,
-        workbenchAgentRole: s.agent_role ?? null,
-        workbenchOwnerId: s.owner_id,
-        workbenchIsMine: isMine,
-        workbenchStatusNote: s.status_note ?? null,
-        workbenchAhead: s.ahead ?? 0,
-        workbenchDirty: s.dirty ?? 0,
-        workbenchDraftChanged: Array.isArray(s.draft_changed) ? s.draft_changed : [],
-        workbenchWaitingOn: s.waiting_on ?? null,
-        ...(pendingCard ? {
-          pendingCard,
-          ...(pendingCard.kind === "permission" ? { blockedOnOwner: true } : {}),
-          pendingQuestion: pendingCard.headline
-        } : {}),
-        conversation: conv
+    // Load open inbox items for the owner so pending Workbench decisions surface
+    // directly in OpenAGI's Needs You deck.
+    const openInboxBySession = new Map();
+    try {
+      const { data: inboxRows } = wb._isServerTransport
+        ? await wb.serverReq("/inbox", { query: { with_done: false, limit: 60 }, ...(ws.slug ? { workspace: ws.slug } : {}) })
+        : await wb.rest("inbox_items", {
+            query: { select: "*", user_id: `eq.${userId}`, status: "eq.open", order: "created_at.desc", limit: 60 }
+          });
+      for (const row of inboxRows ?? []) {
+        if (row.session_id && !openInboxBySession.has(row.session_id)) {
+          openInboxBySession.set(row.session_id, row);
+        }
       }
-    };
-  });
+    } catch { /* inbox enrichment is best-effort */ }
+
+    // Batch-read recent messages for the top 25 active/recent sessions so
+    // Supervisor has live context and transcripts without N+1 queries.
+    const recentIds = uniqueSessions.slice(0, 25).map((s) => s.id);
+    const messagesBySession = new Map();
+    if (recentIds.length) {
+      try {
+        if (wb._isServerTransport) {
+          const perSession = await Promise.all(
+            recentIds.map((sid) =>
+              wb.serverReq(`/sessions/${encodeURIComponent(sid)}/messages`, {
+                query: { kinds: "text,plan,card,page_edit,git,approval,decision", limit: 24 },
+                ...(ws.slug ? { workspace: ws.slug } : {})
+              })
+                .then((r) => ({ sid, rows: Array.isArray(r.data?.messages) ? r.data.messages : [] }))
+                .catch(() => ({ sid, rows: [] }))
+            )
+          );
+          for (const { sid, rows } of perSession) {
+            // Store newest-first in messagesBySession so the shared `.slice().reverse()` below renders oldest-first.
+            messagesBySession.set(sid, rows.slice().reverse());
+          }
+        } else {
+          const { data: msgs } = await wb.rest("messages", {
+            query: {
+              select: "id,session_id,author_type,author_id,kind,body,delivered,created_at",
+              session_id: `in.(${recentIds.join(",")})`,
+              kind: "in.(text,plan,card,page_edit,git,approval,decision)",
+              order: "created_at.desc",
+              limit: 300
+            }
+          });
+          for (const m of msgs ?? []) {
+            if (!messagesBySession.has(m.session_id)) messagesBySession.set(m.session_id, []);
+            const bucket = messagesBySession.get(m.session_id);
+            if (bucket.length < 24) bucket.push(m);
+          }
+        }
+      } catch { /* message enrichment is best-effort */ }
+    }
+
+    for (const s of uniqueSessions) {
+      const item = itemsById.get(s.item_id) ?? null;
+      const bench = item ? dir.bench(item.bench_id) : null;
+      const ref = item ? formatWorkbenchRef(bench, item.number) : null;
+      const repoSlug = repoFromRemote(item?.repo_url ?? bench?.repo_url ?? "") ?? null;
+      const prArt = item ? prByItem.get(item.id) : null;
+      const prRef = prArt ? extractPrRefFromArtifact(prArt, repoSlug) : null;
+      const rawMsgs = (messagesBySession.get(s.id) ?? []).slice().reverse();
+      const conv = rawMsgs.map((m) => ({
+        role: m.author_type === "agent" ? "assistant" : "user",
+        text: redactSecrets(formatMessageText(m)).slice(0, 3000),
+        at: m.created_at
+      })).filter((m) => m.text.trim());
+
+      const lastAgent = [...conv].reverse().find((m) => m.role === "assistant") ?? null;
+      const lastUser = [...conv].reverse().find((m) => m.role === "user" && !m.text.startsWith(SUPERVISOR_PREFIX)) ?? null;
+      const lastSup = [...conv].reverse().find((m) => m.role === "user" && m.text.startsWith(SUPERVISOR_PREFIX)) ?? null;
+      const openInbox = openInboxBySession.get(s.id) ?? null;
+      const pendingCard = buildPendingCard(openInbox);
+
+      const cleanSessionTitle = s.title && s.title !== "Untitled" ? s.title : null;
+      const displayTitle = [ref, cleanSessionTitle || item?.title || s.agent_role].filter(Boolean).join(" · ");
+      const projectName = bench?.name || "Workbench";
+      const subchannel = ref ? `${projectName}/${ref}` : null;
+      const agentStatus = pendingCard ? "waiting" : mapSessionStatus(s.status);
+      const isMine = s.owner_id === userId;
+
+      threads.push({
+        key: `workbench:${s.id}`,
+        kind: "workbench",
+        id: s.id,
+        title: displayTitle,
+        workspace: projectName,
+        project: projectName,
+        subchannel,
+        repo: repoSlug,
+        branch: s.branch ?? item?.branch ?? null,
+        prRefs: prRef ? [prRef] : [],
+        cwd: null,
+        host: "workbench",
+        agentStatus,
+        live: s.status === "working" || s.status === "waiting",
+        archived: false,
+        excluded: null,
+        watchOnly: !isMine,
+        actorLabel: `Workbench · ${s.agent_role || "agent"}`,
+        lastActivityAt: lastAgent?.at ?? lastUser?.at ?? s.updated_at ?? new Date(now).toISOString(),
+        lastAgentAt: lastAgent?.at ?? s.updated_at ?? null,
+        lastAgentText: clampText(lastAgent?.text || s.status_note || "", 1200),
+        lastAgentTail: clampText(lastAgent?.text || s.status_note || "", 600),
+        lastAgentFull: lastAgent?.text || s.status_note || "",
+        lastUserAt: lastUser?.at ?? null,
+        lastUserText: clampText(lastUser?.text ?? "", 400),
+        lastSupervisorAt: lastSup?.at ?? null,
+        openChat: workbenchOpenChat(s, item, bench),
+        meta: {
+          app: "workbench",
+          workbenchSessionId: s.id,
+          workbenchItemId: item?.id ?? null,
+          workbenchItemRef: ref,
+          workbenchItemTitle: item?.title ?? null,
+          workbenchStage: item?.stage ?? null,
+          workbenchBench: bench?.name ?? null,
+          workbenchBenchSlug: bench?.slug ?? null,
+          ...(ws.slug ? { workbenchWorkspace: ws.slug, workbenchWorkspaceName: ws.name } : {}),
+          workbenchAgentRole: s.agent_role ?? null,
+          workbenchOwnerId: s.owner_id,
+          workbenchIsMine: isMine,
+          workbenchStatusNote: s.status_note ?? null,
+          workbenchAhead: s.ahead ?? 0,
+          workbenchDirty: s.dirty ?? 0,
+          workbenchDraftChanged: Array.isArray(s.draft_changed) ? s.draft_changed : [],
+          workbenchWaitingOn: s.waiting_on ?? null,
+          ...(pendingCard ? {
+            pendingCard,
+            ...(pendingCard.kind === "permission" ? { blockedOnOwner: true } : {}),
+            pendingQuestion: pendingCard.headline
+          } : {}),
+          conversation: conv
+        }
+      });
+    }
+  }
+  return threads;
 }
 
 export async function deliverWorkbench({ config, thread, text, ownerChoice = null, client = null } = {}) {
   const sessionId = thread?.meta?.workbenchSessionId
     ?? String(thread?.key ?? "").replace(/^workbench:/, "").trim();
+  const workspace = thread?.meta?.workbenchWorkspace ?? null;
   const blocked = (detail) => ({ status: "blocked", route: "workbench-send", detail });
   if (!sessionId) return blocked("missing Workbench session id");
 
@@ -286,7 +312,7 @@ export async function deliverWorkbench({ config, thread, text, ownerChoice = nul
   try {
     const pendingInboxId = thread?.meta?.pendingCard?.inboxId ?? null;
     if (ownerChoice && pendingInboxId) {
-      const answered = await wb.answerDecision({ id: pendingInboxId, choice: ownerChoice });
+      const answered = await wb.answerDecision({ id: pendingInboxId, choice: ownerChoice, ...(workspace ? { workspace } : {}) });
       return {
         status: "sent",
         route: "workbench-send",
@@ -295,7 +321,7 @@ export async function deliverWorkbench({ config, thread, text, ownerChoice = nul
     }
     const cleanText = String(text ?? "").trim();
     if (!cleanText) return blocked("empty message");
-    const sent = await wb.sendMessage(sessionId, cleanText, { via: "openagi-supervisor" });
+    const sent = await wb.sendMessage(sessionId, cleanText, { via: "openagi-supervisor", ...(workspace ? { workspace } : {}) });
     return {
       status: "sent",
       route: "workbench-send",
@@ -307,7 +333,7 @@ export async function deliverWorkbench({ config, thread, text, ownerChoice = nul
   }
 }
 
-export async function readWorkbenchTranscript(config, keyOrSessionId, { limit = 25, client = null } = {}) {
+export async function readWorkbenchTranscript(config, keyOrSessionId, { limit = 25, client = null, workspace = null } = {}) {
   const sessionId = String(keyOrSessionId ?? "").replace(/^workbench:/, "").trim();
   const wb = client ?? new WorkbenchClient({
     dataDir: config?.workbench?.dataDir ?? config?.dataDir,
@@ -316,7 +342,7 @@ export async function readWorkbenchTranscript(config, keyOrSessionId, { limit = 
     authFile: config?.workbench?.authFile ?? undefined,
     liveAuthFile: config?.workbench?.liveAuthFile ?? undefined
   });
-  const data = await wb.readSession(sessionId, { limit });
+  const data = await wb.readSession(sessionId, { limit, ...(workspace ? { workspace } : {}) });
   return {
     key: `workbench:${data.sessionId}`,
     kind: "workbench",

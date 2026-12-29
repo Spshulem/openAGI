@@ -384,3 +384,111 @@ test("listWorkbenchThreads works over local/self-hosted workbench-server transpo
   assert.equal(threads[0].meta?.pendingCard?.headline, "Enable Stage 3?");
   assert.equal(threads[0].meta?.conversation?.length, 2);
 });
+
+test("server transport iterates active workspaces, forwards x-workbench-workspace, dedupes sessions, and routes delivery", async () => {
+  const dir = tmpDir();
+  const futureIso = new Date(Date.now() + 3600_000).toISOString();
+  const seenHeaders = [];
+  const wbClient = new WorkbenchClient({
+    dataDir: dir,
+    authFile: path.join(dir, "no-runner.json"),
+    fetchImpl: async (url, init = {}) => {
+      const u = new URL(String(url));
+      const method = init.method || "GET";
+      const ws = init.headers?.["x-workbench-workspace"] || init.headers?.get?.("x-workbench-workspace") || null;
+      seenHeaders.push({ path: u.pathname, method, ws });
+
+      if (u.pathname === "/auth/me") {
+        return jsonResponse({ id: "usr-local", email: "spencer@buildbetter.app", name: "Spencer" });
+      }
+      if (u.pathname === "/workspaces") {
+        return jsonResponse([
+          { id: "w-def", slug: "default", name: "BuildBetter", status: "active" },
+          { id: "w-cl", slug: "contextlimit", name: "ContextLimit", status: "active" },
+          { id: "w-arch", slug: "old", name: "Archived", status: "archived" }
+        ]);
+      }
+      if (u.pathname === "/profiles") {
+        return jsonResponse([{ id: "usr-local", name: "Spencer" }]);
+      }
+      if (u.pathname === "/benches") {
+        if (ws === "contextlimit") {
+          return jsonResponse([{ id: "b-gam", slug: "games", key: "GAM", name: "Games", pack: "build" }]);
+        }
+        return jsonResponse([{ id: "b-bld", slug: "build", key: "BLD", name: "Build", pack: "build" }]);
+      }
+      if (u.pathname === "/sessions/query" && method === "POST") {
+        if (ws === "contextlimit") {
+          return jsonResponse([
+            { id: "sess-dup", item_id: "it-def", scope: "item", owner_id: "usr-local", title: "Dup", status: "idle", agent_role: "lead", updated_at: futureIso },
+            { id: "sess-cl", item_id: "it-cl", scope: "item", owner_id: "usr-local", title: "TitansRTS audit", status: "waiting", agent_role: "lead", updated_at: futureIso }
+          ]);
+        }
+        return jsonResponse([
+          { id: "sess-dup", item_id: "it-def", scope: "item", owner_id: "usr-local", title: "Dup", status: "idle", agent_role: "lead", updated_at: futureIso }
+        ]);
+      }
+      if (u.pathname === "/items") {
+        if (ws === "contextlimit") {
+          return jsonResponse([{ id: "it-cl", bench_id: "b-gam", number: 2, title: "TitansRTS", stage: "In progress" }]);
+        }
+        return jsonResponse([{ id: "it-def", bench_id: "b-bld", number: 1, title: "Build item", stage: "In progress" }]);
+      }
+      if (u.pathname.endsWith("/artifacts")) return jsonResponse([]);
+      if (u.pathname === "/inbox") {
+        if (ws === "contextlimit") {
+          return jsonResponse([{
+            id: "inb-cl-1",
+            user_id: "usr-local",
+            session_id: "sess-cl",
+            item_id: "it-cl",
+            kind: "decision",
+            title: "Approve TitansRTS plan?",
+            status: "open",
+            body: { options: ["Approve", "Hold"] },
+            created_at: futureIso
+          }]);
+        }
+        return jsonResponse([]);
+      }
+      if (u.pathname === "/inbox/inb-cl-1") {
+        return jsonResponse({ id: "inb-cl-1", status: "open", title: "Approve TitansRTS plan?", session_id: "sess-cl", body: { options: ["Approve", "Hold"] } });
+      }
+      if (u.pathname === "/inbox/inb-cl-1/resolve" && method === "POST") {
+        return jsonResponse({ applied: true, choice: "Approve" });
+      }
+      if (u.pathname === "/sessions/sess-cl") {
+        return jsonResponse({ id: "sess-cl", item_id: "it-cl", scope: "item", owner_id: "usr-local", title: "TitansRTS audit", status: "idle", agent_role: "lead", updated_at: futureIso });
+      }
+      if (u.pathname === "/sessions/sess-cl/messages" && method === "POST") {
+        return jsonResponse({ id: "msg-cl-1", delivered: true });
+      }
+      if (u.pathname.endsWith("/messages")) {
+        return jsonResponse({ messages: [] });
+      }
+      return jsonResponse([]);
+    }
+  });
+  wbClient.saveLiveAuth({
+    transport: "server",
+    url: "http://127.0.0.1:8787",
+    accessToken: "local-token-123",
+    userId: "usr-local"
+  });
+
+  const threads = await listWorkbenchThreads({}, { client: wbClient });
+  assert.equal(threads.length, 2, "dedupes sess-dup and skips archived workspace");
+  const clThread = threads.find((t) => t.id === "sess-cl");
+  assert.ok(clThread);
+  assert.equal(clThread.meta.workbenchWorkspace, "contextlimit");
+  assert.equal(clThread.meta.workbenchWorkspaceName, "ContextLimit");
+  assert.equal(seenHeaders.some((h) => h.ws === "old"), false);
+
+  const sent = await deliverWorkbench({ config: {}, thread: clThread, text: "Check PR #7", client: wbClient });
+  assert.equal(sent.status, "sent");
+  assert.ok(seenHeaders.some((h) => h.path === "/sessions/sess-cl/messages" && h.method === "POST" && h.ws === "contextlimit"));
+
+  const answered = await deliverWorkbench({ config: {}, thread: clThread, ownerChoice: "Approve", client: wbClient });
+  assert.equal(answered.status, "sent");
+  assert.ok(seenHeaders.some((h) => h.path === "/inbox/inb-cl-1/resolve" && h.method === "POST" && h.ws === "contextlimit"));
+});
