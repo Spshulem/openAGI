@@ -763,3 +763,68 @@ test("GET /nodes/g2/events enforces G2 scope, streams snapshot + coalesced updat
   assert.equal(runtime.events.listenerCount("fleet"), baseFleet);
   assert.equal(runtime.events.listenerCount("outreach"), baseOutreach);
 });
+
+test("G2 feed and walkthrough prefer ready compiledDecision fields over legacy brief", () => {
+  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "g2-compiled-"));
+  try {
+    const runtime = {
+      outreach: {
+        list: () => [{
+          id: "o-cd-1", status: "unseen", createdAt: new Date().toISOString(),
+          sourceRef: { kind: "fleet", id: "fq_cd_1" },
+          title: "Legacy question title", summary: "Legacy summary", needsDecision: true, actions: ["Old A", "Old B"]
+        }]
+      },
+      fleetSupervisor: {
+        getState: () => ({
+          questions: [{ id: "fq_cd_1", status: "open", threadKey: "t:cd1" }],
+          cards: [{
+            id: "card-cd-1",
+            questionId: "fq_cd_1",
+            threadKey: "t:cd1",
+            headline: "Compiled test card",
+            summary: "Old card summary",
+            brief: { context: "Old goal", currentState: "Old state", decision: "Old decision" },
+            recommendation: "Old rec",
+            prRef: "acme/app#1",
+            compiledDecision: {
+              status: "ready",
+              goal: "Ship clearer onboarding",
+              situation: "PR #99 passed CI and needs owner choice.",
+              blocker: "Waiting for rollout scope.",
+              ask: "Roll out to beta or all users?",
+              recommendation: { label: "Beta first", rationale: "Lowest risk" },
+              options: [
+                { value: "beta", label: "Beta first" },
+                { value: "all", label: "All users" }
+              ],
+              pr: { ref: "acme/app#99", userStory: "Adds guided onboarding checklist", ciState: "PASSING" }
+            }
+          }],
+          snapshot: { threads: [] }
+        })
+      }
+    };
+    const store = new G2Proactive({ dataDir, runtime });
+    store.dispatch("one", { op: "configure", settings: { enabled: true, supervisorOnly: true } });
+    const item = store.dispatch("one", { op: "feed" }).items.find(i => i.id === "o-cd-1");
+    assert.ok(item);
+    assert.equal(item.goal, "Ship clearer onboarding");
+    assert.equal(item.evidence, "PR #99 passed CI and needs owner choice. Waiting for rollout scope.");
+    assert.equal(item.decision, "Roll out to beta or all users?");
+    assert.equal(item.recommendation, "Beta first — Lowest risk");
+    assert.deepEqual(item.options, ["Beta first", "All users"]);
+    assert.equal(item.prRef, "acme/app#99");
+    assert.equal(item.ciState, "PASSING");
+    assert.deepEqual(item.prStories, ["acme/app#99: Adds guided onboarding checklist"]);
+
+    const wt = store.dispatch("one", { op: "walkthrough", command: "start" }).walkthrough;
+    assert.equal(wt.items[0].goal, "Ship clearer onboarding");
+    assert.equal(wt.items[0].decision, "Roll out to beta or all users?");
+    assert.equal(wt.items[0].recommendation, "Beta first — Lowest risk");
+    assert.deepEqual(wt.items[0].options, ["Beta first", "All users"]);
+    assert.equal(wt.items[0].prRef, "acme/app#99");
+  } finally {
+    fs.rmSync(dataDir, { recursive: true, force: true });
+  }
+});

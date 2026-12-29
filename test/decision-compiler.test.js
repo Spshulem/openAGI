@@ -19,8 +19,10 @@ import {
   critiqueCompiledDecision,
   extractBrokenMarkdownLinks,
   extractLocalMediaRefs,
+  extractPrRefsFromEvidence,
   harvestDecisionEvidence,
   isLivePermissionPrompt,
+  normalizeCompiledPr,
   runAskBackLoop,
   selectAskBackRoute,
   validateAutoHandleSafety
@@ -1628,4 +1630,158 @@ test("scheduleDecisionCompilation includes work-blocker and suggestion open ques
 
   await fakeSupervisor.scheduleDecisionCompilation({ limit: 8 });
   assert.deepEqual(scheduledIds, ["fq_wb_1", "fq_sug_1"]);
+});
+
+test("scheduleDecisionCompilation enforces single-flight, backs off failing cards, skips already compiled, and caps timeout", async () => {
+  const { FleetSupervisor } = await import("../src/fleet/supervisor.js");
+  const fakeSupervisor = Object.create(FleetSupervisor.prototype);
+  let nowMs = Date.parse("2026-12-28T15:00:00.000Z");
+  fakeSupervisor._decisionCompilerEnabled = () => true;
+  fakeSupervisor.modelBudgetPause = () => false;
+  fakeSupervisor.now = () => nowMs;
+  fakeSupervisor.config = { review: { timeoutMs: 360_000 } };
+  fakeSupervisor.lastThreads = new Map();
+  fakeSupervisor.knownThreads = new Map();
+  const questions = new Map([
+    ["fq_fail", { id: "fq_fail", kind: "work-blocker", status: "open", title: "Fails once" }],
+    ["fq_ok", { id: "fq_ok", kind: "work-blocker", status: "open", title: "Compiles cleanly" }],
+    ["fq_done", { id: "fq_done", kind: "work-blocker", status: "open", title: "Already done" }]
+  ]);
+  Object.defineProperty(fakeSupervisor, "store", {
+    value: {
+      openQuestions: () => [...questions.values()],
+      question: (id) => questions.get(id) ?? null
+    }
+  });
+  const calls = [];
+  let releaseFirst = null;
+  let firstGate = new Promise((resolve) => { releaseFirst = resolve; });
+  fakeSupervisor.compileDecisionById = async (id, opts) => {
+    calls.push({ id, timeoutMs: opts?.timeoutMs });
+    if (id === "fq_fail") {
+      await firstGate;
+      throw new Error("codex timeout");
+    }
+    if (id === "fq_ok") {
+      questions.get("fq_ok").compiledDecision = { status: "ready", sourceHash: "h-ok" };
+    }
+  };
+  fakeSupervisor._decisionCompileInFlight = null;
+  fakeSupervisor._decisionCompileBackoff = new Map();
+
+  // Single-flight: repeated calls return exact same promise without chaining duplicate batches.
+  const p1 = fakeSupervisor.scheduleDecisionCompilation({ limit: 8 });
+  const p2 = fakeSupervisor.scheduleDecisionCompilation({ limit: 8 });
+  assert.equal(p1, p2);
+
+  // Simulate fq_done finishing externally while batch is in flight so runBatch skips it.
+  questions.get("fq_done").compiledDecision = { status: "ready", sourceHash: "h-done" };
+  releaseFirst();
+  await p1;
+
+  assert.deepEqual(calls.map((c) => c.id), ["fq_fail", "fq_ok"]);
+  assert.ok(calls.every((c) => c.timeoutMs === 120_000));
+
+  // Next tick within 15 min skips fq_fail (backed off) and already-compiled cards.
+  assert.equal(fakeSupervisor.scheduleDecisionCompilation({ limit: 8 }), null);
+
+  // After 15 min backoff expires, fq_fail is eligible again.
+  nowMs += 15 * 60_000 + 1;
+  firstGate = Promise.resolve();
+  fakeSupervisor.compileDecisionById = async (id) => { calls.push({ id, retry: true }); };
+  await fakeSupervisor.scheduleDecisionCompilation({ limit: 8 });
+  assert.equal(calls.at(-1).id, "fq_fail");
+  assert.equal(fakeSupervisor._decisionCompileBackoff.has("fq_fail"), false);
+});
+
+test("cleanPrUserStory flattens Markdown tables into pipe-free prose that passes noNoise", async () => {
+  const norm = normalizeCompiledPr({
+    ref: "buildbetter-app/buildbetter#13008",
+    repo: "buildbetter-app/buildbetter",
+    number: 13008,
+    title: "QA Agent bug handoff",
+    body: [
+      "## Summary",
+      "Automates draft fix PRs.",
+      "| Area | Change |",
+      "| --- | --- |",
+      "| Queue | Caps draft fixes at 10 per run |",
+      "| Safety | No auto merges |",
+      "| codex-pull-request-review | Token usage 1234 |"
+    ].join("\n")
+  });
+  assert.ok(norm.userStory);
+  assert.equal(norm.userStory.includes("|"), false);
+  assert.match(norm.userStory, /Queue: Caps draft fixes at 10 per run/);
+  assert.match(norm.userStory, /Safety: No auto merges/);
+  assert.doesNotMatch(norm.userStory, /codex-pull-request-review/i);
+  assert.doesNotMatch(norm.userStory, /\| --- \|/);
+
+  const compiled = {
+    version: COMPILED_DECISION_VERSION,
+    questionId: "fq_13008",
+    status: "ready",
+    verdict: "needs_owner",
+    compiledAt: "2026-12-28T15:00:00.000Z",
+    sourceHash: "h13008",
+    project: "QA Agent",
+    title: "Choose QA bug handoff mode",
+    situation: "Draft PR #13008 is green and ready for handoff mode selection.",
+    ask: "How should QA bug handoff create draft fix PRs?",
+    pr: norm,
+    options: [
+      { id: "opt_auto", value: "auto", label: "Auto drafts", summary: "Open up to 10 draft PRs per run.", consequence: "No auto merges.", tradeoffs: "Faster triage.", after: "Agent files draft PRs." },
+      { id: "opt_manual", value: "manual", label: "Manual", summary: "Approve each bug first.", consequence: "More owner taps.", tradeoffs: "Tighter control.", after: "Waits for approval." }
+    ],
+    recommendation: { optionValue: "auto", label: "Auto drafts", rationale: "All checks green and no auto merges.", confidence: "high" },
+    media: [],
+    autoHandle: { eligible: false, crossedRedLine: false }
+  };
+  const critic = await critiqueCompiledDecision(compiled, {}, { useModelCritic: false });
+  assert.equal(critic.failedGates.includes("noNoise"), false);
+});
+
+test("extractPrRefsFromEvidence and harvestDecisionEvidence prefer PR ref in ask/latest turn over stale thread.prRefs", async () => {
+  const refs = extractPrRefsFromEvidence({
+    question: {
+      id: "fq_pr_prio",
+      title: "Merge #11685 after rebase?",
+      body: "Ready to finalize #11685 now.",
+      threadKey: "t:prio"
+    },
+    thread: {
+      key: "t:prio",
+      repo: "buildbetter-app/buildbetter",
+      prRef: "buildbetter-app/buildbetter#11996",
+      prRefs: ["buildbetter-app/buildbetter#11996"]
+    },
+    turns: [
+      { role: "assistant", text: "Earlier we merged #11996." },
+      { role: "assistant", text: "Now working on #11685; all checks passed." }
+    ]
+  });
+  assert.equal(refs[0], "buildbetter-app/buildbetter#11685");
+  assert.ok(refs.includes("buildbetter-app/buildbetter#11996"));
+
+  const ev = await harvestDecisionEvidence(
+    {
+      id: "fq_pr_prio",
+      title: "Merge #11685 after rebase?",
+      body: "Ready to finalize #11685 now.",
+      threadKey: "t:prio"
+    },
+    {
+      thread: {
+        key: "t:prio",
+        repo: "buildbetter-app/buildbetter",
+        prRef: "buildbetter-app/buildbetter#11996",
+        prRefs: ["buildbetter-app/buildbetter#11996"]
+      },
+      prsByKey: new Map([
+        ["buildbetter-app/buildbetter#11685", { ref: "buildbetter-app/buildbetter#11685", repo: "buildbetter-app/buildbetter", number: 11685, title: "Target PR 11685", state: "OPEN" }],
+        ["buildbetter-app/buildbetter#11996", { ref: "buildbetter-app/buildbetter#11996", repo: "buildbetter-app/buildbetter", number: 11996, title: "Old PR 11996", state: "MERGED" }]
+      ])
+    }
+  );
+  assert.equal(ev.pr?.ref, "buildbetter-app/buildbetter#11685");
 });

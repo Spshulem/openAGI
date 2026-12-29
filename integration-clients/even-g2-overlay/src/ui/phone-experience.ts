@@ -14,9 +14,9 @@ export class PhoneExperience {
     const actions = this.root.querySelector<HTMLElement>('#actions')!
     const focused = document.createElement('div'); focused.id = 'focused-experience'; this.focused = focused
     focused.innerHTML = `<nav class="experience-nav" aria-label="Main navigation"><button data-destination="talk">Talk</button><button data-destination="inbox">Inbox</button><button data-destination="history">History</button><button data-destination="settings" aria-label="Settings">⚙</button></nav>
-      <section data-page="talk" class="talk-page"><div id="mode-slot"></div><section id="lifelog-simple" class="ambient lifelog-only"><h2>Lifelog</h2><p>Always listening while Agents is open on the glasses. Tap the glasses to talk to the agent.</p><div id="lifelog-primary"></div></section><div id="talk-primary"></div><div id="talk-result"></div><details id="talk-activity"><summary>Activity</summary></details></section>
+      <section data-page="talk" class="talk-page"><section id="lifelog-simple" class="ambient lifelog-only"><h2>Lifelog</h2><p>Always listening while Agents is open on the glasses. Tap the glasses to talk to the agent.</p><div id="lifelog-primary"></div></section><div id="talk-primary"></div><div id="talk-result"></div><details id="talk-activity"><summary>Activity</summary></details></section>
       <section data-page="history" class="history-page"><h2>History</h2><p>Your conversations and saved moments.</p><div id="history-destinations"></div><div id="history-main"></div><div id="history-local"></div></section>
-      <section data-page="settings" class="settings-page"><h2>Settings</h2><div id="settings-content"></div></section>`
+      <section data-page="settings" class="settings-page"><h2>Settings</h2><details class="ambient settings-disclosure"><summary>Glasses mode &amp; layout</summary><div id="mode-slot"></div><div id="interface-slot"></div></details><div id="settings-content"></div></section>`
     actions.prepend(focused)
     const move = (selector: string, destination: string): void => {
       const node = this.root.querySelector<HTMLElement>(selector), target = focused.querySelector(destination)
@@ -35,6 +35,7 @@ export class PhoneExperience {
     for (const selector of ['#live-transcript', '#speech-timing', '#answer-preview', '#previous-page', '#next-page']) move(selector, '#talk-result')
     move('#activity-log', '#talk-activity')
     move('#mode-picker', '#mode-slot')
+    move('.interface-switch', '#interface-slot')
     moveLabel('recording-consent', '#lifelog-primary')
     for (const selector of ['#memory-status', '#save-status', '#pause-lifelog', '#mark-moment']) move(selector, '#lifelog-primary')
     move('#history-controls', '#history-main'); move('#main-history', '#history-main')
@@ -88,6 +89,10 @@ export const experienceStyles = `
   [data-experience="focused"] .ambient>label:has(input[type=checkbox]){display:flex;align-items:center;gap:12px;min-height:44px}
   [data-experience="focused"] :focus-visible{outline:3px solid #b9d8ed;outline-offset:3px}
   .interface-switch{display:flex;align-items:center;gap:10px;font-size:12px}.interface-switch select{padding:8px;min-height:44px}
+  .settings-disclosure{display:grid;gap:14px}.settings-disclosure>summary{font-weight:600;color:var(--ink)}
+  .inbox-meta{display:flex;flex-wrap:wrap;gap:6px}.inbox-badge{display:inline-flex;align-items:center;padding:3px 8px;border-radius:999px;font-size:11px;font-weight:650;letter-spacing:.02em;border:1px solid #415766;background:#111b23;color:#c9d6df}
+  .inbox-badge.hard_red_line{border-color:#d48f48;color:#ffd099;background:#2a1f12}.inbox-badge.safe{border-color:#4b946a;color:#a9ecc3;background:#13261b}
+  .inbox-field{font-size:13px;line-height:1.5;color:#dbe4ea}.inbox-field strong{color:#f0f5f8}
   #connection-card{min-height:100px;width:100%;font:inherit;padding:14px;background:#111b23;color:#edf4fa;border:1px solid #516573;border-radius:12px}
   #connection-readiness{grid-column:1/-1;line-height:1.6;white-space:pre-wrap;font-size:14px}
   @media(prefers-reduced-motion:reduce){*{scroll-behavior:auto!important}}

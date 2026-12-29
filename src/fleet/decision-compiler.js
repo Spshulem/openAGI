@@ -626,41 +626,66 @@ export function extractPrRefsFromEvidence({ question, thread, turns = [] }) {
     refs.push(key);
   };
 
-  addRef(question?.prRef);
-  addRef(thread?.prRef);
-  for (const r of thread?.prRefs ?? []) addRef(r);
-
-  const texts = [
+  // Prioritize PR refs explicitly named in the current ask and newest assistant turn
+  // so stale merged PRs on `thread.prRefs` do not hijack `primaryRef`.
+  const itemTexts = Array.isArray(question?.meta?.items)
+    ? question.meta.items.flatMap((it) => [it?.question, it?.context, ...(it?.options ?? [])])
+    : [];
+  const turnList = Array.isArray(turns) ? turns : [];
+  let latestAssistantIdx = -1;
+  for (let i = turnList.length - 1; i >= 0; i -= 1) {
+    const role = String(turnList[i]?.role ?? "").toLowerCase();
+    if (role === "assistant" && turnList[i]?.text) {
+      latestAssistantIdx = i;
+      break;
+    }
+  }
+  const askTexts = [
     question?.title,
     question?.body,
     question?.askContext,
     question?.originalMessage,
-    ...(Array.isArray(question?.meta?.items)
-      ? question.meta.items.flatMap((it) => [it?.question, it?.context, ...(it?.options ?? [])])
-      : []),
-    ...(turns ?? []).map((t) => t?.text)
+    ...itemTexts,
+    ...(latestAssistantIdx >= 0 ? [turnList[latestAssistantIdx]?.text] : [])
   ].filter(Boolean);
+  const olderTurnTexts = turnList
+    .filter((_, idx) => idx !== latestAssistantIdx)
+    .map((t) => t?.text)
+    .filter(Boolean);
 
-  // Explicit `owner/repo#12345` or `github.com/owner/repo/pull/12345`
-  for (const txt of texts) {
-    for (const m of String(txt).matchAll(/github\.com\/([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)\/pull\/(\d{1,7})\b/gi)) {
-      addRef(`${m[1]}#${m[2]}`);
-    }
-    for (const m of String(txt).matchAll(/\b([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)#(\d{1,7})\b/g)) {
-      addRef(`${m[1]}#${m[2]}`);
-    }
-  }
-
-  // Bare `#(\d{3,6})` resolved against inferred repo
-  const inferredRepo = inferRepoFromThread(thread, question)
-    ?? (refs.length > 0 ? parsePrRef(refs[0])?.repo : null);
-  if (inferredRepo) {
-    for (const txt of texts) {
-      for (const m of String(txt).matchAll(/(?<![A-Za-z0-9_./-])#(\d{3,6})(?!\d)/g)) {
-        addRef(`${inferredRepo}#${m[1]}`);
+  const addExplicitRefsFromTexts = (list) => {
+    for (const txt of list) {
+      for (const m of String(txt).matchAll(/github\.com\/([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)\/pull\/(\d{1,7})\b/gi)) {
+        addRef(`${m[1]}#${m[2]}`);
+      }
+      for (const m of String(txt).matchAll(/\b([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)#(\d{1,7})\b/g)) {
+        addRef(`${m[1]}#${m[2]}`);
       }
     }
-  }
+  };
+  const addBareRefsFromTexts = (list, repo) => {
+    if (!repo) return;
+    for (const txt of list) {
+      for (const m of String(txt).matchAll(/(?<![A-Za-z0-9_./-])#(\d{3,6})(?!\d)/g)) {
+        addRef(`${repo}#${m[1]}`);
+      }
+    }
+  };
+
+  addExplicitRefsFromTexts(askTexts);
+  const inferredRepo = inferRepoFromThread(thread, question)
+    ?? parsePrRef(refs[0])?.repo
+    ?? parsePrRef(question?.prRef)?.repo
+    ?? parsePrRef(thread?.prRef)?.repo
+    ?? parsePrRef(thread?.prRefs?.[0])?.repo
+    ?? null;
+  addBareRefsFromTexts(askTexts, inferredRepo);
+
+  addRef(question?.prRef);
+  addExplicitRefsFromTexts(olderTurnTexts);
+  addBareRefsFromTexts(olderTurnTexts, inferredRepo ?? parsePrRef(refs[0])?.repo ?? null);
+  addRef(thread?.prRef);
+  for (const r of thread?.prRefs ?? []) addRef(r);
 
   return refs;
 }
@@ -672,6 +697,19 @@ function cleanPrUserStory(rawPr) {
     .replace(/<!--[\s\S]*?-->/g, "")
     .split(/\r?\n/)
     .filter((line) => !/^\s*\|.*(?:codex-pull-request-review|token usage|cost estimate)/i.test(line))
+    .filter((line) => !/^\s*\|?\s*:?-{2,}:?\s*(?:\|\s*:?-{2,}:?\s*)+\|?\s*$/.test(line))
+    .map((line) => {
+      if (/^\s*\|.*\|\s*$/.test(line)) {
+        const cells = line.split("|").map((c) => c.trim()).filter(Boolean);
+        if (!cells.length) return "";
+        return (cells.length > 1 ? `${cells[0]}: ${cells.slice(1).join(", ")}` : cells[0])
+          .replace(/\|/g, " ")
+          .replace(/\s+/g, " ")
+          .trim();
+      }
+      return line;
+    })
+    .filter((line, idx, arr) => line.trim() !== "" || (idx > 0 && arr[idx - 1].trim() !== ""))
     .join("\n")
     .trim();
   return cleaned || null;
@@ -919,7 +957,7 @@ export async function harvestDecisionEvidence(question, deps = {}, options = {})
     } catch { /* ignore individual PR lookup error */ }
   }
 
-  const primaryRef = question?.prRef ?? thread?.prRef ?? thread?.prRefs?.[0] ?? prs[0]?.ref ?? null;
+  const primaryRef = extractedRefs[0] ?? question?.prRef ?? thread?.prRef ?? thread?.prRefs?.[0] ?? prs[0]?.ref ?? null;
   const primaryPr = (primaryRef && prByRef.get(String(primaryRef).toLowerCase()))
     ?? prs[0]
     ?? (primaryRef ? normalizeCompiledPr({ ref: primaryRef, title: null }, primaryRef) : null);
@@ -1488,11 +1526,12 @@ function getCompilerRunner(deps, timeoutMs) {
   });
 }
 
-export async function compileDecisionCard(evidence, deps = {}, { criticFeedback = null } = {}) {
+export async function compileDecisionCard(evidence, deps = {}, { criticFeedback = null, timeoutMs: timeoutOverride = null } = {}) {
   if (!evidence || typeof evidence !== "object") {
     throw new TypeError("compileDecisionCard requires harvested evidence");
   }
-  const timeoutMs = Math.max(MIN_COMPILE_TIMEOUT_MS, deps.config?.review?.timeoutMs ?? 60_000);
+  const rawTimeout = timeoutOverride ?? deps.timeoutMs ?? deps.config?.review?.timeoutMs ?? 60_000;
+  const timeoutMs = Math.max(MIN_COMPILE_TIMEOUT_MS, Number.isFinite(Number(rawTimeout)) ? Number(rawTimeout) : 60_000);
   const runner = getCompilerRunner(deps, timeoutMs);
   const compiledAt = toIso(nowMs(deps.now)) ?? new Date().toISOString();
 
@@ -1827,7 +1866,8 @@ export async function critiqueCompiledDecision(compiled, criticInput = {}, deps 
   if (!compiled || typeof compiled !== "object") {
     throw new TypeError("critiqueCompiledDecision requires compiled decision object");
   }
-  const timeoutMs = Math.max(MIN_COMPILE_TIMEOUT_MS, deps.config?.review?.timeoutMs ?? 60_000);
+  const rawTimeout = deps.timeoutMs ?? deps.config?.review?.timeoutMs ?? 60_000;
+  const timeoutMs = Math.max(MIN_COMPILE_TIMEOUT_MS, Number.isFinite(Number(rawTimeout)) ? Number(rawTimeout) : 60_000);
   const gradedAt = toIso(nowMs(deps.now)) ?? new Date().toISOString();
 
   // Strict Zero-Context Isolation: construct payload with zero raw turns / askContext / local paths
@@ -2340,13 +2380,16 @@ export function createDecisionCompiler(deps = {}) {
         return { compiled: priorCompiled, evidence, action: "reused", reused: true };
       }
 
-      const compiled = await compileDecisionCard(evidence, deps);
+      const callDeps = Number.isFinite(opts.timeoutMs) && opts.timeoutMs > 0
+        ? { ...deps, timeoutMs: opts.timeoutMs }
+        : deps;
+      const compiled = await compileDecisionCard(evidence, callDeps);
       const outcome = await runAskBackLoop({
         question,
         evidence,
         compiled,
         priorCompiled,
-        deps: { ...deps, thread },
+        deps: { ...callDeps, thread },
         state
       });
 

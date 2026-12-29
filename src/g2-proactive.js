@@ -4,7 +4,7 @@ import { resolveDataDir } from "./data-dir.js";
 import { readJsonFile, writeJsonAtomic } from "./file-utils.js";
 import { lifelogState, lifelogDispatch, pruneLifelog, moments, reviewLifelog } from "./conversation-lifelog.js";
 import { isSuppressedByQuietCadence } from "./fleet/preferences.js";
-import { SupervisorWalkthrough, WalkthroughError, classifyG2ActionSafety, extractPrStories, buildSameDecisionGroup } from "./fleet/walkthrough.js";
+import { SupervisorWalkthrough, WalkthroughError, classifyG2ActionSafety, extractPrStories, buildSameDecisionGroup, extractG2CompiledFields } from "./fleet/walkthrough.js";
 import { deliveryOutcome } from "./fleet/contracts.js";
 
 const DAY = 86400_000;
@@ -504,25 +504,36 @@ export class G2Proactive {
         // answer it; the answer goes through answerFleet, never free text.
         // Clarification text and non-resolving plans use the main UI/voice
         // paths; glasses only support fixed choices that complete an answer.
-        const options = fleet ? (Array.isArray(i.actions) ? i.actions : []).filter(a => typeof a === "string" && a
+        const cdFields = fleet ? extractG2CompiledFields(card, q) : null;
+        const legacyOptions = fleet ? (Array.isArray(i.actions) ? i.actions : []).filter(a => typeof a === "string" && a
           && !["dismiss", "answer question", "review plan"].includes(a.toLowerCase())).map(a => clean(a, 40)).slice(0, 4) : [];
+        const options = cdFields?.options?.length
+          ? cdFields.options.map(a => clean(a, 40)).filter(Boolean).slice(0, 4)
+          : legacyOptions;
         const cardFields = card ? (() => {
           const safety = classifyG2ActionSafety(card);
-          const prStories = extractPrStories(card);
+          const legacyPrStories = extractPrStories(card);
+          const prStories = cdFields?.prStory
+            ? [cdFields.prStory, ...legacyPrStories.filter(s => s !== cdFields.prStory)].slice(0, 3)
+            : legacyPrStories;
           const sameDecisionGroup = buildSameDecisionGroup(card, safety);
           const reviewedAt = clean(card.reviewedAt ?? card.updatedAt ?? card.createdAt ?? "", 64) || null;
-          const goal = clean(card.brief?.context ?? "", 300) || null;
-          const evidence = [clean(card.brief?.currentState ?? "", 220), clean(card.brief?.whatChanged ?? "", 360)].filter(Boolean).join(" ") || null;
-          const decision = clean(card.brief?.decision ?? "", 300) || null;
-          const recommendation = clean(card.recommendation ?? "", 240) || null;
-          const choices = Array.isArray(card.choices) ? card.choices.slice(0, 5).map(c => clean(c, 60)).filter(Boolean) : undefined;
+          const goal = cdFields?.goal ?? (clean(card.brief?.context ?? "", 300) || null);
+          const evidence = cdFields?.evidence ?? ([clean(card.brief?.currentState ?? "", 220), clean(card.brief?.whatChanged ?? "", 360)].filter(Boolean).join(" ") || null);
+          const decision = cdFields?.decision ?? (clean(card.brief?.decision ?? "", 300) || null);
+          const recommendation = cdFields?.recommendation ?? (clean(card.recommendation ?? "", 240) || null);
+          const choices = cdFields?.options?.length
+            ? cdFields.options.slice(0, 5)
+            : (Array.isArray(card.choices) ? card.choices.slice(0, 5).map(c => clean(c, 60)).filter(Boolean) : undefined);
+          const resolvedPrRef = cdFields?.prRef ?? (card.prRef ? clean(card.prRef, 80) : null);
+          const resolvedCiState = cdFields?.ciState ?? (card.ciState ? clean(card.ciState, 24) : null);
           return {
             cardId: clean(card.id, 120),
             ...(card.kind ? { cardKind: clean(card.kind, 40) } : {}),
             ...(formatPmBrief(card) ? { pmBrief: formatPmBrief(card) } : {}),
             ...(card.primaryAction?.label ? { primaryLabel: clean(card.primaryAction.label, 40) } : {}),
-            ...(card.prRef ? { prRef: clean(card.prRef, 80) } : {}),
-            ...(card.ciState ? { ciState: clean(card.ciState, 24) } : {}),
+            ...(resolvedPrRef ? { prRef: resolvedPrRef } : {}),
+            ...(resolvedCiState ? { ciState: resolvedCiState } : {}),
             ...(goal ? { goal } : {}),
             ...(evidence ? { evidence } : {}),
             ...(decision ? { decision } : {}),
@@ -536,8 +547,19 @@ export class G2Proactive {
             autoAdvance: safety === "safe"
           };
         })() : (() => {
-          const safety = classifyG2ActionSafety({ title: i.title, summary: i.summary, options });
-          return { safety, autoAdvance: safety === "safe" };
+          const safety = classifyG2ActionSafety({ title: i.title, summary: i.summary, options, ...(cdFields?.prRef ? { prRef: cdFields.prRef } : {}) });
+          return {
+            ...(cdFields?.prRef ? { prRef: cdFields.prRef } : {}),
+            ...(cdFields?.ciState ? { ciState: cdFields.ciState } : {}),
+            ...(cdFields?.goal ? { goal: cdFields.goal } : {}),
+            ...(cdFields?.evidence ? { evidence: cdFields.evidence } : {}),
+            ...(cdFields?.decision ? { decision: cdFields.decision } : {}),
+            ...(cdFields?.recommendation ? { recommendation: cdFields.recommendation } : {}),
+            ...(cdFields?.options?.length ? { choices: cdFields.options.slice(0, 5) } : {}),
+            ...(cdFields?.prStory ? { prStories: [cdFields.prStory] } : {}),
+            safety,
+            autoAdvance: safety === "safe"
+          };
         })();
         if (selected.has(category) || (fleet && n.settings.supervisorOnly)) items.push({ id: i.id, title: clean(i.title, 160), summary: clean(i.summary, coding ? 1000 : 400), category,
           important: i.needsDecision === true || coding, at: Date.parse(i.createdAt) || this.now(),
@@ -550,36 +572,44 @@ export class G2Proactive {
           if (!card?.id || seenCardIds.has(card.id)) continue;
           seenCardIds.add(card.id);
           const brief = formatPmBrief(card);
+          const cdFields = extractG2CompiledFields(card);
           const safety = classifyG2ActionSafety(card);
-          const prStories = extractPrStories(card);
+          const legacyPrStories = extractPrStories(card);
+          const prStories = cdFields?.prStory
+            ? [cdFields.prStory, ...legacyPrStories.filter(s => s !== cdFields.prStory)].slice(0, 3)
+            : legacyPrStories;
           const sameDecisionGroup = buildSameDecisionGroup(card, safety);
           const reviewedAt = clean(card.reviewedAt ?? card.updatedAt ?? card.createdAt ?? "", 64) || null;
-          const goal = clean(card.brief?.context ?? "", 300) || null;
-          const evidence = [clean(card.brief?.currentState ?? "", 220), clean(card.brief?.whatChanged ?? "", 360)].filter(Boolean).join(" ") || null;
-          const decision = clean(card.brief?.decision ?? "", 300) || null;
-          const recommendation = clean(card.recommendation ?? "", 240) || null;
+          const goal = cdFields?.goal ?? (clean(card.brief?.context ?? "", 300) || null);
+          const evidence = cdFields?.evidence ?? ([clean(card.brief?.currentState ?? "", 220), clean(card.brief?.whatChanged ?? "", 360)].filter(Boolean).join(" ") || null);
+          const decision = cdFields?.decision ?? (clean(card.brief?.decision ?? "", 300) || null);
+          const recommendation = cdFields?.recommendation ?? (clean(card.recommendation ?? "", 240) || null);
+          const resolvedPrRef = cdFields?.prRef ?? (card.prRef ? clean(card.prRef, 80) : null);
+          const resolvedCiState = cdFields?.ciState ?? (card.ciState ? clean(card.ciState, 24) : null);
+          const cardOptions = cdFields?.options?.length ? cdFields.options.map(a => clean(a, 40)).filter(Boolean).slice(0, 4) : [];
           items.push({
             id: `card:${clean(card.id, 120)}`,
             title: clean(card.headline || card.title || "Supervisor update", 160),
-            summary: clean(card.summary || brief, 400),
+            summary: clean(cdFields?.evidence || card.summary || brief, 400),
             category: "approvals",
             important: card.kind !== "preference",
             at: Date.parse(card.updatedAt ?? card.createdAt) || this.now(),
-            action: card.primaryAction ? "act-fleet-card" : "review-on-main",
+            action: card.primaryAction ? "act-fleet-card" : (cardOptions.length ? "answer-fleet" : "review-on-main"),
             supervisor: true,
-            options: [],
+            options: cardOptions,
             cardId: clean(card.id, 120),
             ...(card.kind ? { cardKind: clean(card.kind, 40) } : {}),
             ...(brief ? { pmBrief: brief } : {}),
             ...(card.primaryAction?.label ? { primaryLabel: clean(card.primaryAction.label, 40) } : {}),
             ...(card.questionId ? { questionId: clean(card.questionId, 80) } : {}),
             ...(card.threadKey ? { threadKey: clean(card.threadKey, 120) } : {}),
-            ...(card.prRef ? { prRef: clean(card.prRef, 80) } : {}),
-            ...(card.ciState ? { ciState: clean(card.ciState, 24) } : {}),
+            ...(resolvedPrRef ? { prRef: resolvedPrRef } : {}),
+            ...(resolvedCiState ? { ciState: resolvedCiState } : {}),
             ...(goal ? { goal } : {}),
             ...(evidence ? { evidence } : {}),
             ...(decision ? { decision } : {}),
             ...(recommendation ? { recommendation } : {}),
+            ...(cdFields?.options?.length ? { choices: cdFields.options.slice(0, 5) } : {}),
             ...(prStories.length ? { prStories } : {}),
             ...(sameDecisionGroup ? { sameDecisionGroup } : {}),
             ...(reviewedAt ? { reviewedAt } : {}),

@@ -97,32 +97,70 @@ function normalizeState(raw) {
   };
 }
 
+export function extractG2CompiledFields(card, question = null) {
+  const cd = (card?.compiledDecision && typeof card.compiledDecision === "object")
+    ? card.compiledDecision
+    : (question?.compiledDecision && typeof question.compiledDecision === "object" ? question.compiledDecision : null);
+  if (!cd) return null;
+  const cdStatusObj = cd.status && typeof cd.status === "object" ? cd.status : null;
+  const hasUsableContent = cd.status === "ready" || cd.status === "auto_handled"
+    || Boolean(cd.goal || cd.ask || cd.decision || cd.recommendation?.label || cd.recommendation?.summary || (Array.isArray(cd.options) && cd.options.length > 0));
+  if (!hasUsableContent) return null;
+  const goal = text(cd.goal, 300);
+  const evidence = [
+    text(cdStatusObj?.summary ?? cd.situation, 240),
+    text(cdStatusObj?.done ?? cd.blocker, 220)
+  ].filter(Boolean).join(" ") || null;
+  const decision = text(cd.decision ?? cd.ask, 300);
+  const recLabel = text(cd.recommendation?.summary || cd.recommendation?.label || "", 120);
+  const recWhy = text(cd.recommendation?.why || cd.recommendation?.rationale || "", 160);
+  const recommendation = recLabel && recWhy && !recLabel.toLowerCase().includes(recWhy.toLowerCase())
+    ? clean(`${recLabel} — ${recWhy}`, 240)
+    : (recLabel || recWhy || null);
+  const options = Array.isArray(cd.options)
+    ? cd.options.map(o => typeof o === "string" ? clean(o, 60) : clean(o?.label ?? o?.value ?? "", 60)).filter(Boolean).slice(0, 4)
+    : [];
+  const prRef = typeof cd.pr?.ref === "string" && cd.pr.ref.trim() ? clean(cd.pr.ref, 100) : null;
+  const prStory = cd.pr?.ref && cd.pr?.userStory ? clean(`${cd.pr.ref}: ${cd.pr.userStory}`, 100) : null;
+  const ciState = typeof cd.pr?.ciState === "string" && cd.pr.ciState.trim() ? clean(cd.pr.ciState, 24) : null;
+  return { goal, evidence, decision, recommendation, options, prRef, prStory, ciState };
+}
+
 function cardItem(card) {
   if (!card || typeof card !== "object" || typeof card.id !== "string" || !card.id) return null;
-  const title = clean(card.decisionHeadline ?? card.headline ?? card.title ?? "Needs your decision", 180);
+  const cdFields = extractG2CompiledFields(card);
+  const title = clean(card.decisionHeadline ?? card.headline ?? card.title ?? cdFields?.decision ?? "Needs your decision", 180);
   const safety = classifyG2ActionSafety(card);
-  const prStories = extractPrStories(card);
+  const prStories = cdFields?.prStory
+    ? [cdFields.prStory, ...extractPrStories(card).filter(s => s !== cdFields.prStory)].slice(0, 3)
+    : extractPrStories(card);
   const sameDecisionGroup = buildSameDecisionGroup(card, safety);
   const reviewedAt = text(card.reviewedAt ?? card.updatedAt ?? card.createdAt, 64);
+  const rawOptions = cdFields?.options?.length ? cdFields.options : card.options;
+  const resolvedPrRef = cdFields?.prRef ?? (typeof card.prRef === "string" ? clean(card.prRef, 100) : null);
+  const resolvedCiState = cdFields?.ciState ?? (typeof card.ciState === "string" ? clean(card.ciState, 24) : null);
+  const resolvedChoices = cdFields?.options?.length
+    ? cdFields.options.slice(0, 5)
+    : decisionChoices(card);
   return {
     id: clean(card.id, ID_MAX), kind: "card", title,
-    summary: clean(card.decisionFact ?? card.summary ?? card.body ?? "Review this Supervisor card.", 500),
+    summary: clean(cdFields?.evidence ?? card.decisionFact ?? card.summary ?? card.body ?? "Review this Supervisor card.", 500),
     questionId: typeof card.questionId === "string" ? clean(card.questionId, ID_MAX) : null,
     threadKey: typeof card.threadKey === "string" ? clean(card.threadKey, ID_MAX) : null,
     cardId: clean(card.id, ID_MAX),
     cardKind: typeof card.kind === "string" ? clean(card.kind, 60) : null,
-    prRef: typeof card.prRef === "string" ? clean(card.prRef, 100) : null,
+    prRef: resolvedPrRef,
     primaryLabel: typeof card.primaryAction?.label === "string" ? clean(card.primaryAction.label, 80) : (typeof card.primaryLabel === "string" ? clean(card.primaryLabel, 80) : null),
-    ciState: typeof card.ciState === "string" ? clean(card.ciState, 24) : null,
+    ciState: resolvedCiState,
     pmBrief: typeof card.pmBrief === "string" ? clean(card.pmBrief, 500) : null,
-    options: supportedOptions(card.options),
-    // Decision-ready context for voice and glasses: what the owner is trying
-    // to do, the facts that bear on it, the choices and the recommendation.
-    goal: text(card.brief?.context, 300),
-    evidence: [text(card.brief?.currentState, 220), text(card.brief?.whatChanged, 360)].filter(Boolean).join(" ") || null,
-    decision: text(card.brief?.decision, 300),
-    recommendation: text(card.recommendation, 240),
-    choices: decisionChoices(card),
+    options: supportedOptions(rawOptions),
+    // Decision-ready context for voice and glasses: prefer compiledDecision
+    // when available, falling back to legacy brief fields.
+    goal: cdFields?.goal ?? text(card.brief?.context, 300),
+    evidence: cdFields?.evidence ?? ([text(card.brief?.currentState, 220), text(card.brief?.whatChanged, 360)].filter(Boolean).join(" ") || null),
+    decision: cdFields?.decision ?? text(card.brief?.decision, 300),
+    recommendation: cdFields?.recommendation ?? text(card.recommendation, 240),
+    choices: resolvedChoices,
     ...(prStories.length ? { prStories } : {}),
     ...(sameDecisionGroup ? { sameDecisionGroup } : {}),
     reviewedAt,
@@ -151,13 +189,19 @@ function decisionChoices(card) {
 function questionItem(question, cards) {
   if (!question || typeof question !== "object" || typeof question.id !== "string" || !question.id) return null;
   if (cards.some(card => card.questionId === question.id)) return null;
-  const options = supportedOptions(question.options);
+  const cdFields = extractG2CompiledFields(null, question);
+  const options = supportedOptions(cdFields?.options?.length ? cdFields.options : question.options);
   return {
     id: clean(question.id, ID_MAX), kind: "question", title: clean(question.title ?? "Needs your decision", 180),
-    summary: clean(question.body ?? question.card ?? "The Supervisor is waiting for your choice.", 500),
+    summary: clean(cdFields?.evidence ?? question.body ?? question.card ?? "The Supervisor is waiting for your choice.", 500),
     questionId: clean(question.id, ID_MAX),
     threadKey: typeof question.threadKey === "string" ? clean(question.threadKey, ID_MAX) : null,
-    cardId: null, cardKind: null, prRef: typeof question.prRef === "string" ? clean(question.prRef, 100) : null,
+    cardId: null, cardKind: null, prRef: cdFields?.prRef ?? (typeof question.prRef === "string" ? clean(question.prRef, 100) : null),
+    ...(cdFields?.goal ? { goal: cdFields.goal } : {}),
+    ...(cdFields?.evidence ? { evidence: cdFields.evidence } : {}),
+    ...(cdFields?.decision ? { decision: cdFields.decision } : {}),
+    ...(cdFields?.recommendation ? { recommendation: cdFields.recommendation } : {}),
+    ...(cdFields?.prStory ? { prStories: [cdFields.prStory] } : {}),
     options,
     choices: options
   };

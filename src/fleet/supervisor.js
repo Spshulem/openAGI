@@ -2483,9 +2483,15 @@ export class FleetSupervisor {
     );
   }
 
-  async compileDecisionById(questionId, { force = true, forceGithubRefresh = false, deepWorkspaceMediaScan = false, dryRun = false, executeAutoHandle = true } = {}) {
+  async compileDecisionById(questionId, { force = true, forceGithubRefresh = false, deepWorkspaceMediaScan = false, dryRun = false, executeAutoHandle = true, timeoutMs = null } = {}) {
     const question = this.store.question(questionId);
     if (!question) return { notFound: true };
+    const compileOpts = {
+      force,
+      forceGithubRefresh,
+      deepWorkspaceMediaScan,
+      ...(Number.isFinite(timeoutMs) && timeoutMs > 0 ? { timeoutMs } : {})
+    };
     if (dryRun) {
       const cloned = structuredClone(question);
       const dryStore = Object.assign(Object.create(this.store), {
@@ -2506,11 +2512,7 @@ export class FleetSupervisor {
         }),
         executeAutoHandleOverride: async () => ({ executed: false, detail: "Dry-run mode" })
       }));
-      const result = await dryCompiler.compileQuestion(cloned, {
-        force,
-        forceGithubRefresh,
-        deepWorkspaceMediaScan
-      });
+      const result = await dryCompiler.compileQuestion(cloned, compileOpts);
       if ((this.mode !== "auto" || executeAutoHandle === false) && result?.compiled?.status === "auto_handled" && !result.compiled.autoHandle?.executedAt) {
         result.compiled.status = "ready";
       }
@@ -2521,11 +2523,7 @@ export class FleetSupervisor {
           executeAutoHandleOverride: async () => ({ executed: false, detail: "executeAutoHandle disabled" })
         }))
       : this.decisionCompiler;
-    const result = await compiler.compileQuestion(question, {
-      force,
-      forceGithubRefresh,
-      deepWorkspaceMediaScan
-    });
+    const result = await compiler.compileQuestion(question, compileOpts);
     if ((this.mode !== "auto" || executeAutoHandle === false) && result?.compiled?.status === "auto_handled" && !result.compiled.autoHandle?.executedAt) {
       result.compiled.status = "ready";
       this.store.recordCompiledDecision(question.id, result.compiled);
@@ -2597,7 +2595,22 @@ export class FleetSupervisor {
   scheduleDecisionCompilation({ byKey = null, limit = 8 } = {}) {
     if (!this._decisionCompilerEnabled()) return null;
     if (this.modelBudgetPause()) return null;
+    // True single-flight guard: never pile up duplicate batches every tick.
+    if (this._decisionCompileInFlight) return this._decisionCompileInFlight;
     const now = this.now();
+    this._decisionCompileBackoff ??= new Map();
+    for (const [id, retryAt] of this._decisionCompileBackoff) {
+      if (!Number.isFinite(retryAt) || retryAt <= now) this._decisionCompileBackoff.delete(id);
+    }
+    if (this._decisionCompileBackoff.size > 500) {
+      const overflow = this._decisionCompileBackoff.size - 500;
+      let dropped = 0;
+      for (const id of this._decisionCompileBackoff.keys()) {
+        this._decisionCompileBackoff.delete(id);
+        dropped += 1;
+        if (dropped >= overflow) break;
+      }
+    }
     const open = this.store.openQuestions();
     const candidates = [];
     for (const q of open) {
@@ -2606,11 +2619,14 @@ export class FleetSupervisor {
       if (["preference", "self-fix"].includes(String(q.kind ?? ""))) continue;
       if (q.needsYou === false && q.compiledDecision?.status !== "enriching" && q.kind === "completed") continue;
       const cd = q.compiledDecision ?? null;
+      const backoffUntil = this._decisionCompileBackoff.get(q.id) ?? 0;
       if (!cd) {
+        if (backoffUntil > now) continue;
         candidates.push({ q, force: false });
         continue;
       }
       if (!cd.sourceHash) {
+        if (backoffUntil > now) continue;
         candidates.push({ q, force: true });
         continue;
       }
@@ -2621,22 +2637,32 @@ export class FleetSupervisor {
         const deadlineMs = Date.parse(cd.critic?.askBackDeadlineAt ?? "");
         const replied = Number.isFinite(lastAgentMs) && Number.isFinite(askBackMs) && lastAgentMs > askBackMs;
         const expired = Number.isFinite(deadlineMs) && now >= deadlineMs;
-        if (replied || expired) {
+        if ((replied || expired) && (replied || backoffUntil <= now)) {
           candidates.push({ q, force: replied });
         }
       }
     }
     if (!candidates.length) return null;
     const batch = candidates.slice(0, Math.max(1, limit));
+    const configuredTimeout = Number(this.config?.review?.timeoutMs);
+    const bgTimeoutMs = Math.max(45_000, Math.min(Number.isFinite(configuredTimeout) && configuredTimeout > 0 ? configuredTimeout : 90_000, 120_000));
     const runBatch = async () => {
       for (const { q, force } of batch) {
+        const latest = typeof this.store.question === "function" ? this.store.question(q.id) : q;
+        if (!latest || latest.status !== "open") continue;
+        if (!force && latest.compiledDecision?.sourceHash && latest.compiledDecision.status !== "enriching") {
+          continue;
+        }
         try {
-          await this.compileDecisionById(q.id, { force });
-        } catch { /* compiler errors never crash tick background compilation */ }
+          await this.compileDecisionById(q.id, { force, timeoutMs: bgTimeoutMs });
+          this._decisionCompileBackoff.delete(q.id);
+        } catch (err) {
+          console.warn("[fleet] background decision compile failed", q.id, err?.message ?? err);
+          this._decisionCompileBackoff.set(q.id, this.now() + 15 * 60_000);
+        }
       }
     };
-    const prev = this._decisionCompileInFlight ?? Promise.resolve();
-    const next = prev.then(runBatch, runBatch).finally(() => {
+    const next = Promise.resolve().then(runBatch).finally(() => {
       if (this._decisionCompileInFlight === next) this._decisionCompileInFlight = null;
     });
     this._decisionCompileInFlight = next;

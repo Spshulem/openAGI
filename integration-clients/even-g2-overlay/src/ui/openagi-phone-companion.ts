@@ -79,24 +79,26 @@ export class OpenAGIPhoneCompanion {
         <label class="interface-switch">Interface<select id="interface-style"><option value="focused">Focused · new</option><option value="classic">Classic</option></select></label>
         <section class="card" role="status" aria-live="polite"><h1 id="status">Starting…</h1><p id="detail">Connecting to your agent.</p></section>
         <section id="pair" class="pair">
-          <h2>Connect to your OpenAGI main</h2>
-          <ol class="setup-steps"><li><strong>Install your main.</strong> Open <a href="https://github.com/Spshulem/openAGI#readme" target="_blank" rel="noopener noreferrer">the computer setup guide</a> on your Mac or server, then finish model setup.</li><li><strong>Connect your phone.</strong> Use the same Wi-Fi, or turn on Tailscale on both devices and HTTPS Serve on your main.</li><li><strong>Pair once.</strong> Open Connect glasses on your computer. Paste its card, or check its address below and enter the six-digit code.</li></ol>
-          <p>Already have OpenAGI? On your main computer, open <strong>Connect glasses</strong> at /g2/connect. Paste its connection card below.</p>
+          <h2>Connect your OpenAGI main</h2>
+          <p>Paste the connection card from <strong>Connect glasses</strong> (<code>/g2/connect</code>) on your computer. That is the fastest way to pair.</p>
           <label for="connection-card">Connection card</label><textarea id="connection-card" autocomplete="off" placeholder="Paste your connection card"></textarea><button id="read-connection-card">Review connection</button><p id="card-status" role="status"></p>
-          <details><summary>New to OpenAGI?</summary><p>Install OpenAGI on a computer, select your model, then connect these glasses. Your computer stays in control; G2 does not need a separate agent subscription.</p><a href="https://github.com/Spshulem/openAGI#readme" target="_blank" rel="noopener noreferrer">Computer installation guide</a><p>You can preview the layout below without a microphone or agent connection.</p><button id="preview-interface">Preview interface · no recording</button></details>
-          <label for="agent-origin">Main server URL</label>
-          <input id="agent-origin" type="url" autocomplete="off" placeholder="https://your-main.example.com" value="${escapeHtml(allowedOrigins[0] ?? '')}">
-          <button id="find-server">Find / check my main</button><p id="server-status" role="status">Checks saved or entered HTTPS addresses without credentials. Even Hub does not expose nearby Wi-Fi or Tailscale peer browsing; paste your main’s address or connection card.</p><div id="server-results"></div>
-          <p>Use the machine that hosts your main, not another node. G2 will connect as a node. Choose ONE method below.</p>
-          <h2>Option 1: Pair with a code</h2>
-          <label for="pair-code">Pairing code</label>
-          <div class="pair-row"><input id="pair-code" inputmode="numeric" autocomplete="one-time-code" maxlength="6" placeholder="000000"><button id="pair-button">Pair G2</button></div>
-          <p>Generate this code on your main in OpenAGI → Nodes. No bearer token is needed for this option.</p>
-          <details><summary>Option 2: Use an existing scoped token</summary>
-          <label for="agent-token">Scoped bearer token</label>
-          <input id="agent-token" type="password" autocomplete="off" placeholder="Paste token">
-          <button id="agent-connect">Add agent</button>
-          <p>No pairing code is needed for this option. Use a G2-scoped token from your main, never its owner token. Connection details stay in this app's local phone storage.</p></details>
+          <details><summary>Manual setup (address, code, or token)</summary>
+            <ol class="setup-steps"><li><strong>Install your main.</strong> Open <a href="https://github.com/Spshulem/openAGI#readme" target="_blank" rel="noopener noreferrer">the computer setup guide</a> on your Mac or server, then finish model setup.</li><li><strong>Connect your phone.</strong> Use the same Wi-Fi, or turn on Tailscale on both devices and HTTPS Serve on your main.</li><li><strong>Pair once.</strong> Check your main address below and enter the six-digit code from Connect glasses.</li></ol>
+            <p>You can preview the layout below without a microphone or agent connection.</p><button id="preview-interface">Preview interface · no recording</button>
+            <label for="agent-origin">Main server URL</label>
+            <input id="agent-origin" type="url" autocomplete="off" placeholder="https://your-main.example.com" value="${escapeHtml(allowedOrigins[0] ?? '')}">
+            <button id="find-server">Find / check my main</button><p id="server-status" role="status">Checks saved or entered HTTPS addresses without credentials. Even Hub does not expose nearby Wi-Fi or Tailscale peer browsing; paste your main’s address or connection card.</p><div id="server-results"></div>
+            <p>Use the machine that hosts your main, not another node. G2 will connect as a node. Choose ONE method below.</p>
+            <h2>Option 1: Pair with a code</h2>
+            <label for="pair-code">Pairing code</label>
+            <div class="pair-row"><input id="pair-code" inputmode="numeric" autocomplete="one-time-code" maxlength="6" placeholder="000000"><button id="pair-button">Pair G2</button></div>
+            <p>Generate this code on your main in OpenAGI → Nodes. No bearer token is needed for this option.</p>
+            <details><summary>Option 2: Use an existing scoped token</summary>
+            <label for="agent-token">Scoped bearer token</label>
+            <input id="agent-token" type="password" autocomplete="off" placeholder="Paste token">
+            <button id="agent-connect">Add agent</button>
+            <p>No pairing code is needed for this option. Use a G2-scoped token from your main, never its owner token. Connection details stay in this app's local phone storage.</p></details>
+          </details>
         </section>
         <section id="actions" class="actions" hidden>
           <nav class="page-nav" aria-label="Agent pages"><button data-page-link="listen" aria-pressed="true">Listen</button><button id="read-lifelog" data-page-link="lifelog">Lifelog</button><button data-page-link="inbox">Inbox</button><button data-page-link="recent">Recent</button></nav>
@@ -120,7 +122,7 @@ export class OpenAGIPhoneCompanion {
             <section id="lifelog-panel" hidden><h2>Saved conversations on main</h2><label>Search this G2’s history<input id="lifelog-query" maxlength="200" type="search"></label><button id="lifelog-search">Search / refresh</button><p id="lifelog-status" role="status"></p><div id="lifelog-moments"></div><button id="lifelog-previous" hidden>Previous conversations</button><button id="lifelog-next" hidden>Older conversations</button><button id="lifelog-close">Close history</button></section>
             <details><summary>Advanced owner controls · main sign-in required</summary><p>This G2 pairing can read its own history here. Owner sign-in is still required for analysis models, speaker edits, screen context and other devices. Your owner token is never put in a link.</p><a id="main-inbox" target="_blank" rel="noopener noreferrer" hidden>Main owner inbox</a><a id="main-lifelog" target="_blank" rel="noopener noreferrer" hidden>Owner lifelog settings</a></details><div id="proactive-items"></div>
           </section>
-          <section id="supervisor-walkthrough" class="ambient"><h2>Needs You walkthrough</h2><p id="supervisor-walkthrough-status">Start a shared walkthrough of the live Supervisor cards. The current card is identified on main before any action.</p><div class="walkthrough-controls"><button id="start-supervisor-walkthrough">Start / refresh</button><button data-walkthrough="back">Back</button><button data-walkthrough="next">Next</button><button data-walkthrough="skip">Skip</button><button data-walkthrough="pause">Pause</button><button data-walkthrough="resume">Resume</button></div></section>
+          <details id="supervisor-walkthrough" class="ambient" data-page="inbox"><summary>Needs You walkthrough</summary><p id="supervisor-walkthrough-status">Start a shared walkthrough of the live Supervisor cards. The current card is identified on main before any action.</p><div class="walkthrough-controls"><button id="start-supervisor-walkthrough">Start / refresh</button><button data-walkthrough="back">Back</button><button data-walkthrough="next">Next</button><button data-walkthrough="skip">Skip</button><button data-walkthrough="pause">Pause</button><button data-walkthrough="resume">Resume</button></div></details>
           <section id="mode-picker" class="ambient"><h2>Glasses mode</h2>
             <div class="mode-options" role="radiogroup" aria-label="Glasses mode">
               <label><input type="radio" name="home-mode" value="unified"> <span><strong>Unified · recommended</strong> · one glance deck with Talk, Supervisor pings, Needs You, and optional Lifelog &amp; Live Cues.</span></label>
@@ -153,7 +155,7 @@ export class OpenAGIPhoneCompanion {
           <button class="secondary" data-action="unlink">Disconnect agent</button>
           <button class="secondary" id="exit-agents">Exit Agents (keep pairing)</button>
         </section>
-        <footer>Double-tap at home: exit · Swipe up: Inbox · Swipe down: Recent (Talk), controls (Lifelog), status (Supervisor)</footer>
+        <footer>Tap: talk or open ping · Hold: talk with context · Swipe up: Needs You · Swipe down: status &amp; controls · Double-tap: exit</footer>
       </main>`
     this.status = required(root.querySelector('#status'))
     this.detail = required(root.querySelector('#detail'))
@@ -428,8 +430,42 @@ export class OpenAGIPhoneCompanion {
     for (const item of items) {
       const card = document.createElement('details'); card.className = 'ambient'
       const title = document.createElement('summary'); title.textContent = item.title
-      const summary = document.createElement('p'); summary.textContent = item.pmBrief && item.pmBrief !== item.summary ? `${item.pmBrief}\n${item.summary}` : item.summary
-      card.append(title, summary)
+      card.append(title)
+      if (item.safety || item.sameDecisionGroup?.count || item.prRef) {
+        const meta = document.createElement('div'); meta.className = 'inbox-meta'
+        if (item.safety) {
+          const b = document.createElement('span'); b.className = `inbox-badge ${item.safety}`
+          b.textContent = item.safety === 'hard_red_line' ? 'Needs confirm' : '1-tap safe'
+          meta.append(b)
+        }
+        if (item.sameDecisionGroup?.count && item.sameDecisionGroup.count > 1) {
+          const g = document.createElement('span'); g.className = 'inbox-badge'
+          g.textContent = `Applies to ${item.sameDecisionGroup.count} threads`
+          meta.append(g)
+        }
+        if (item.prRef) {
+          const p = document.createElement('span'); p.className = 'inbox-badge'
+          p.textContent = item.ciState ? `${item.prRef} · ${item.ciState}` : item.prRef
+          meta.append(p)
+        }
+        card.append(meta)
+      }
+      const addField = (label: string, value?: string | null): void => {
+        if (!value || !value.trim()) return
+        const p = document.createElement('p'); p.className = 'inbox-field'
+        const strong = document.createElement('strong'); strong.textContent = `${label}: `
+        p.append(strong, document.createTextNode(value)); card.append(p)
+      }
+      const hasStructured = Boolean(item.goal || item.evidence || item.decision || item.recommendation)
+      if (hasStructured) {
+        addField('Goal', item.goal)
+        addField('Where it stands', item.evidence)
+        addField('Decision', item.decision)
+        addField('Recommended', item.recommendation)
+      } else {
+        const summary = document.createElement('p'); summary.textContent = item.pmBrief && item.pmBrief !== item.summary ? `${item.pmBrief}\n${item.summary}` : item.summary
+        card.append(summary)
+      }
       const hasCardAct = Boolean(item.supervisor && item.cardId && item.primaryLabel)
       if (hasCardAct) {
         const isMergeCard = item.cardKind === 'merge_ready' || item.cardKind === 'pr_ready'
