@@ -167,7 +167,7 @@ SIGN_USED=""
 if [[ -n "${SIGN_IDENTITY:-}" ]]; then
   SIGN_USED="${SIGN_IDENTITY}"
 else
-  DEV_ID="$(security find-identity -v -p codesigning 2>/dev/null | grep -oE '"Developer ID Application: [^"]+"' | head -1 | tr -d '"')"
+  DEV_ID="$(security find-identity -v -p codesigning 2>/dev/null | grep -oE '"Developer ID Application: [^"]+"' | head -1 | tr -d '"' || true)"
   if [[ -n "${DEV_ID}" ]]; then
     SIGN_USED="${DEV_ID}"
     echo "▶ Auto-detected Developer ID: ${SIGN_USED}"
