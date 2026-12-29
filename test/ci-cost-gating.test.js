@@ -58,6 +58,8 @@ test("all macOS and iOS workflows support opting into the self-hosted Mac mini r
 test("windows-native.yml still requires explicit publish input on tag refs", () => {
   const win = readWorkflow("windows-native.yml");
   assert.match(win, /github\.ref_type == 'tag' && inputs\.publish/);
+  assert.match(win, /^\s+allow_unsigned:/m);
+  assert.match(win, /allow_unsigned:\n[\s\S]*?default: false/);
   assert.doesNotMatch(win, /github\.event_name == 'push'/);
 });
 

@@ -76,6 +76,9 @@ gh workflow run ios-store-archive.yml -R Spshulem/openAGI --ref main -f use_self
 
 # Windows native build / signing
 gh workflow run windows-native.yml -R Spshulem/openAGI --ref vX.Y.Z -f publish=true
+
+# Windows native unsigned release attach (triggers SmartScreen until signed via Azure Trusted Signing or Store MSIX)
+gh workflow run windows-native.yml -R Spshulem/openAGI --ref vX.Y.Z -f publish=true -f allow_unsigned=true
 ```
 
 ## Historical baseline (2026-11-27 to 2026-12-27)
