@@ -6390,3 +6390,85 @@ test("auto-approve never clicks a watch-only session's card", async (t) => {
   assert.equal(clicks.length, 0);
   assert.equal(supervisor.getState().actions.some((action) => action.playbook === "auto-approve" && action.status === "sent"), false);
 });
+
+test("supervisor blocks automatic replies on sign-in and passkey cards while allowing direct owner answers", async (t) => {
+  const signInThread = makeThread({
+    key: "codex:kudos",
+    kind: "codex",
+    id: "kudos",
+    title: "Kudos integration questions & call reply",
+    lastAgentAt: ago(10 * MIN),
+    lastAgentText: "Blocked on: Spencer's own BuildBetter Admin sign-in. Please complete the passkey prompt in the Paseo browser tab."
+  });
+  const { supervisor, delivered } = fixture(t, { threads: [signInThread], prs: new Map(), mode: "auto" });
+  await supervisor.tick({ reason: "test" });
+  const q = supervisor.store.upsertQuestion({
+    kind: "agent-ask",
+    threadKey: signInThread.key,
+    dedupeKey: "kudos-passkey-1",
+    title: "Complete the passkey prompt currently visible in the Paseo browser",
+    body: "Please sign in to https://admin.buildbetter.app/feature-flags in the Paseo browser with Spencer's passkey, then confirm.",
+    options: ["Done — the admin page is open", "The passkey prompt is unavailable"],
+    agentAskedAt: ago(10 * MIN)
+  });
+
+  // Standing Supervisor auto-reply MUST be blocked and must not deliver or close the card.
+  const autoRes = await supervisor.answerQuestion(q.id, "Done — the admin page is open", {
+    actor: { by: "supervisor-chat", standing: "session_messaging" }
+  });
+  assert.equal(autoRes.delivery.status, "blocked");
+  assert.match(autoRes.delivery.detail, /automatic Supervisor replies are blocked/i);
+  assert.equal(delivered.length, 0);
+  assert.equal(supervisor.store.question(q.id).status, "open");
+
+  // Direct owner answer still goes through normally.
+  const ownerRes = await supervisor.answerQuestion(q.id, "Done — the admin page is open");
+  assert.equal(ownerRes.delivery.status, "sent");
+  assert.equal(delivered.length, 1);
+  assert.equal(supervisor.store.question(q.id).status, "answered");
+});
+
+test("reapStaleQuestions auto-closes stale sign-in cards when thread resumes past auth, keeping live auth blockers open", async (t) => {
+  const resumedThread = makeThread({
+    key: "paseo:srv_test.m4",
+    kind: "paseo",
+    id: "srv_test.m4",
+    title: "OpenAGI — train custom small model",
+    lastAgentAt: ago(5 * MIN),
+    lastAgentText: "All 27 focused tests passed. I'll now run a 21-day synthetic replay with delayed imports and two restarts."
+  });
+  const stillBlockedThread = makeThread({
+    key: "paseo:srv_test.kudos2",
+    kind: "paseo",
+    id: "srv_test.kudos2",
+    title: "Kudos integration questions & call reply",
+    lastAgentAt: ago(5 * MIN),
+    lastAgentText: "Blocked on: Spencer's own BuildBetter Admin sign-in. The admin session is still signed out."
+  });
+  const { supervisor } = fixture(t, { threads: [resumedThread, stillBlockedThread], prs: new Map(), mode: "observe" });
+  const staleQ = supervisor.store.upsertQuestion({
+    kind: "agent-card",
+    threadKey: resumedThread.key,
+    dedupeKey: "m4-auth-card",
+    title: "Authenticate M4 privately",
+    body: "Enter the password in the open M4 authenticate terminal.",
+    options: ["I'll enter the password privately"],
+    agentAskedAt: ago(120 * MIN)
+  });
+  const liveQ = supervisor.store.upsertQuestion({
+    kind: "agent-card",
+    threadKey: stillBlockedThread.key,
+    dedupeKey: "kudos-auth-card-2",
+    title: "Complete the passkey prompt currently visible in the Paseo browser",
+    body: "Please sign in to https://admin.buildbetter.app/feature-flags with your passkey.",
+    options: ["Done — the admin page is open"],
+    agentAskedAt: ago(120 * MIN)
+  });
+
+  const byKey = new Map([[resumedThread.key, resumedThread], [stillBlockedThread.key, stillBlockedThread]]);
+  supervisor.reapGhostQuestions({ byKey, prs: new Map(), now: NOW });
+
+  assert.equal(supervisor.store.question(staleQ.id).status, "resolved");
+  assert.match(supervisor.store.question(staleQ.id).resolveReason, /resumed past sign-in/i);
+  assert.equal(supervisor.store.question(liveQ.id).status, "open");
+});

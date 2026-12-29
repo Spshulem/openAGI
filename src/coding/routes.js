@@ -836,9 +836,10 @@ export function createCodingRoute({
           if (parts.length === 2) {
             if (method === "GET") {
               const projectId = url?.searchParams?.get("projectId") || null;
+              const origin = url?.searchParams?.get("origin") || null;
               const includeRevoked = url?.searchParams?.get("includeRevoked") !== "0"
                 && url?.searchParams?.get("includeRevoked") !== "false";
-              return ok({ profiles: browserBroker.vault.listProfiles({ projectId, includeRevoked }) });
+              return ok({ profiles: browserBroker.vault.listProfiles({ projectId, origin, includeRevoked }) });
             }
             if (method === "POST") {
               const body = (await readBody?.()) ?? {};
@@ -876,6 +877,9 @@ export function createCodingRoute({
               const body = (await readBody?.()) ?? {};
               const session = await browserBroker.openSession({
                 ...body,
+                autoReuseProfile: body.autoReuseProfile === true
+                  || body.reuseSavedProfile === true
+                  || (principal?.via === "phone" && body.ephemeral !== true),
                 actor,
                 hostNodeId: body.hostNodeId ?? (typeof localHostNodeId === "function" ? localHostNodeId() : String(localHostNodeId))
               });
@@ -905,7 +909,7 @@ export function createCodingRoute({
                 return ok({ session });
               }
               if (action === "handback") {
-                const res = await browserBroker.handback(sessionId, { actor, device });
+                const res = await browserBroker.handback(sessionId, { actor, device, persistProfile: body.persistProfile });
                 return ok(res);
               }
               if (action === "input") {

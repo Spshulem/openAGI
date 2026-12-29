@@ -204,6 +204,7 @@ export class BrowserSessionBroker {
     ownerId = "owner",
     agentId = null,
     profileId = null,
+    autoReuseProfile = false,
     initialUrl = null,
     previewOrigin = null,
     engine = this.defaultEngine,
@@ -228,13 +229,21 @@ export class BrowserSessionBroker {
 
     const sessionId = `bsess_${crypto.randomUUID().replace(/-/g, "").slice(0, 20)}`;
 
-    // 3. Profile resolution: default ephemeral_qa vs opt-in owner_authorized.
+    // 3. Profile resolution: default ephemeral_qa vs explicit or opt-in autoReuseProfile owner_authorized.
+    let effectiveProfileId = profileId ?? null;
+    if (!effectiveProfileId && autoReuseProfile === true && projectId && initialUrl) {
+      const origin = sanitizeHandbackTarget(initialUrl).origin;
+      const match = origin ? this.vault.findMatchingProfile({ ownerId, projectId, agentId, origin }) : null;
+      if (match?.profileId) {
+        effectiveProfileId = match.profileId;
+      }
+    }
     let profileKind = "ephemeral_qa";
     let userDataDir = null;
-    if (profileId) {
+    if (effectiveProfileId) {
       const origin = initialUrl ? normalizeOrigin(initialUrl) : null;
       const auth = this.vault.authorizeAccess({
-        profileId,
+        profileId: effectiveProfileId,
         ownerId,
         projectId,
         agentId,
@@ -272,7 +281,7 @@ export class BrowserSessionBroker {
       ownerId,
       agentId,
       profileKind,
-      profileId: profileId ?? null,
+      profileId: effectiveProfileId,
       userDataDir,
       ephemeralUserDataDir: profileKind === "ephemeral_qa",
       engineKind: page.engineKind ?? engine,
@@ -296,22 +305,22 @@ export class BrowserSessionBroker {
     this._rotateLease(session, "browser:agent_control");
     this.sessions.set(sessionId, session);
 
-    if (profileId) {
+    if (effectiveProfileId) {
       const closer = async (reason) => {
         await this._revokeSessionInternal(session, { actor: "vault", reason: reason || "profile_revoked" });
       };
       session.profileCloser = closer;
-      this.vault.registerActiveContext(profileId, closer);
+      this.vault.registerActiveContext(effectiveProfileId, closer);
     }
 
     this.vault.appendAudit({
-      op: profileId ? "profile_reused" : "session_opened",
+      op: effectiveProfileId ? "profile_reused" : "session_opened",
       sessionId,
       chatId,
       projectId,
       agentId,
       profileKind,
-      profileId: profileId ?? null,
+      profileId: effectiveProfileId,
       origin: sanitizeHandbackTarget(session.currentUrl).origin,
       controlMode: session.controlMode,
       fencingToken: session.fencingToken,
@@ -375,7 +384,7 @@ export class BrowserSessionBroker {
     return pub;
   }
 
-  async handback(sessionId, { actor = "owner", device = "iphone" } = {}) {
+  async handback(sessionId, { actor = "owner", device = "iphone", persistProfile = true } = {}) {
     const session = this._requireSession(sessionId);
     const wasPrivateLogin = session.controlMode === "human_private_login";
     session.controlMode = "agent_control";
@@ -389,13 +398,80 @@ export class BrowserSessionBroker {
     // Sanitized handback: strip query strings, hash fragments, OAuth code/state, and Set-Cookie.
     const sanitized = sanitizeHandbackTarget(session.currentUrl);
     const safeTitle = redactCodingText(session.currentTitle || "").text;
+
+    // Auto-persist Private Login sessions into a scoped owner_authorized profile (30d TTL)
+    // so logins survive session close and daemon restarts while keeping the original
+    // .ephemeral directory flag intact so closing still wipes temp files.
+    let savedProfileId = null;
+    if (wasPrivateLogin && persistProfile !== false && session.projectId && sanitized.origin) {
+      let gmailBlocked = false;
+      try {
+        assertBrowserNotUsedForGmail({ agentId: session.agentId, url: session.currentUrl, origin: sanitized.origin });
+      } catch {
+        gmailBlocked = true;
+      }
+      if (!gmailBlocked) {
+        try {
+          const slug = (val, maxLen) => String(val ?? "")
+            .toLowerCase()
+            .replace(/[^a-z0-9._-]+/g, "-")
+            .replace(/\.{2,}/g, ".")
+            .replace(/^-+|-+$/g, "")
+            .slice(0, maxLen) || "default";
+          const host = new URL(sanitized.origin).host;
+          const targetProfileId = session.profileId || `auto-${slug(session.projectId, 28)}-${slug(host, 36)}`;
+          const eligibleAgents = [...new Set([session.agentId, "codex", "claude", "antigravity"].filter(Boolean))];
+          const profile = this.vault.touchOrUpsertProfile({
+            profileId: targetProfileId,
+            ownerId: session.ownerId,
+            projectId: session.projectId,
+            allowedOrigins: [sanitized.origin],
+            eligibleAgents,
+            label: `${session.projectId} (${host})`,
+            actor
+          });
+          const targetDir = this.vault.getProfileUserDataDir(profile.profileId);
+          if (typeof session.page.exportStateTo === "function") {
+            await session.page.exportStateTo(targetDir, { allowedOrigins: profile.allowedOrigins });
+          }
+          if (session.profileId && session.profileCloser && session.profileId !== profile.profileId) {
+            this.vault.unregisterActiveContext(session.profileId, session.profileCloser);
+            session.profileCloser = null;
+          }
+          session.profileId = profile.profileId;
+          session.profileKind = "owner_authorized";
+          if (!session.profileCloser) {
+            const closer = async (reason) => {
+              await this._revokeSessionInternal(session, { actor: "vault", reason: reason || "profile_revoked" });
+            };
+            session.profileCloser = closer;
+            this.vault.registerActiveContext(profile.profileId, closer);
+          }
+          savedProfileId = profile.profileId;
+          this.vault.appendAudit({
+            op: "profile_auto_saved_on_handback",
+            sessionId,
+            chatId: session.chatId,
+            profileId: profile.profileId,
+            projectId: profile.projectId,
+            allowedOrigins: profile.allowedOrigins,
+            actor,
+            device
+          });
+        } catch {
+          // Non-fatal: handback must still complete even if auto-save fails.
+        }
+      }
+    }
+
     const handbackEvent = {
       op: wasPrivateLogin ? "private_login_completed" : "handback_completed",
       sessionId,
       chatId: session.chatId,
       origin: sanitized.origin,
       title: safeTitle,
-      fencingToken: session.fencingToken
+      fencingToken: session.fencingToken,
+      ...(savedProfileId ? { savedProfileId } : {})
     };
 
     this.vault.appendAudit({
@@ -408,7 +484,7 @@ export class BrowserSessionBroker {
     const pub = this._publicSession(session);
     this._broadcast(session, { type: "state", session: pub, event: handbackEvent });
     this._emitEvent(handbackEvent);
-    return { session: pub, event: handbackEvent };
+    return { session: pub, event: handbackEvent, ...(savedProfileId ? { savedProfileId } : {}) };
   }
 
   async humanInput(sessionId, input = {}, { actor = "owner", device = "iphone" } = {}) {

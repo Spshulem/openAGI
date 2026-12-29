@@ -22,7 +22,7 @@ import {
 } from "../../file-utils.js";
 import { redactCodingText, stripSecretFields } from "../redact.js";
 
-export const DEFAULT_PROFILE_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+export const DEFAULT_PROFILE_TTL_MS = 30 * 24 * 60 * 60 * 1000;
 const PROFILE_ID_RE = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,79}$/;
 const SENSITIVE_AUDIT_KEY_RE = /^(?:password|passwd|otp|totp|mfa|code|cookie|cookies|set-cookie|setcookie|token|access_token|refresh_token|accesstoken|refreshtoken|secret|authorization|keystrokes?|inputvalue|rawtext|credentials?|storagestate)$/i;
 
@@ -267,8 +267,9 @@ export class BrowserProfileVault {
     return manifest.userDataDir ?? this._userDataDir(profileId);
   }
 
-  listProfiles({ projectId = null, includeRevoked = true } = {}) {
+  listProfiles({ projectId = null, origin = null, includeRevoked = true } = {}) {
     if (!fs.existsSync(this.vaultDir)) return [];
+    const normalizedOrigin = origin ? normalizeOrigin(origin) : null;
     const out = [];
     let entries = [];
     try {
@@ -282,11 +283,89 @@ export class BrowserProfileVault {
       const manifest = this._readManifest(entry.name);
       if (!manifest) continue;
       if (projectId && manifest.projectId !== projectId) continue;
+      if (normalizedOrigin && !(manifest.allowedOrigins ?? []).includes(normalizedOrigin)) continue;
       if (!includeRevoked && manifest.status !== "active") continue;
       out.push(this._publicManifest(manifest));
     }
     out.sort((a, b) => String(b.updatedAt ?? "").localeCompare(String(a.updatedAt ?? "")));
     return out;
+  }
+
+  findMatchingProfile({ ownerId = "owner", projectId = null, agentId = null, origin = null } = {}) {
+    const normalizedOrigin = origin ? normalizeOrigin(origin) : null;
+    const nowMs = this.now();
+    const candidates = this.listProfiles({ projectId: projectId || null, origin: normalizedOrigin, includeRevoked: false });
+    for (const prof of candidates) {
+      if (prof.status !== "active" || prof.wiped) continue;
+      if (prof.expiresAt && Date.parse(prof.expiresAt) <= nowMs) continue;
+      if (ownerId && prof.ownerId && prof.ownerId !== ownerId) continue;
+      if (projectId && prof.projectId !== projectId) continue;
+      if (normalizedOrigin && !(prof.allowedOrigins ?? []).includes(normalizedOrigin)) continue;
+      const eligible = Array.isArray(prof.eligibleAgents) ? prof.eligibleAgents : [];
+      if (agentId && agentId !== "owner" && eligible.length > 0 && !eligible.includes(agentId)) continue;
+      return prof;
+    }
+    return null;
+  }
+
+  touchOrUpsertProfile({
+    profileId,
+    ownerId = "owner",
+    projectId,
+    allowedOrigins,
+    eligibleAgents = [],
+    ttlMs = DEFAULT_PROFILE_TTL_MS,
+    label = null,
+    actor = "owner"
+  } = {}) {
+    const existing = this._readManifest(profileId);
+    if (
+      existing
+      && existing.status === "active"
+      && !existing.wiped
+      && existing.ownerId === String(ownerId || "owner")
+      && existing.projectId === String(projectId || "").trim()
+    ) {
+      const normalizedOrigins = Array.isArray(allowedOrigins)
+        ? allowedOrigins.map((o) => normalizeOrigin(o))
+        : [];
+      const normalizedAgents = Array.isArray(eligibleAgents)
+        ? eligibleAgents.map((a) => String(a ?? "").trim()).filter(Boolean)
+        : [];
+      const safeTtlMs = Math.max(60_000, Number(ttlMs) || DEFAULT_PROFILE_TTL_MS);
+      const nowMs = this.now();
+      const nowIso = new Date(nowMs).toISOString();
+      existing.allowedOrigins = [...new Set([...(existing.allowedOrigins ?? []), ...normalizedOrigins])];
+      existing.eligibleAgents = [...new Set([...(existing.eligibleAgents ?? []), ...normalizedAgents])];
+      if (typeof label === "string" && label.trim()) existing.label = label.trim().slice(0, 120);
+      existing.ttlMs = safeTtlMs;
+      existing.updatedAt = nowIso;
+      existing.expiresAt = new Date(nowMs + safeTtlMs).toISOString();
+      const userDataDir = existing.userDataDir ?? this._userDataDir(profileId);
+      ensureDir(userDataDir, DIR_MODE);
+      chmodOwnerOnly(userDataDir, DIR_MODE);
+      writeJsonAtomic(this._manifestPath(profileId), existing, FILE_MODE);
+      this.appendAudit({
+        op: "profile_refreshed",
+        profileId,
+        ownerId: existing.ownerId,
+        projectId: existing.projectId,
+        allowedOrigins: existing.allowedOrigins,
+        eligibleAgents: existing.eligibleAgents,
+        actor
+      });
+      return this._publicManifest(existing);
+    }
+    return this.createProfile({
+      profileId,
+      ownerId,
+      projectId,
+      allowedOrigins,
+      eligibleAgents,
+      ttlMs,
+      label,
+      actor
+    });
   }
 
   authorizeAccess({ profileId, ownerId = "owner", projectId = null, agentId = null, origin = null } = {}) {

@@ -689,3 +689,28 @@ test("computer_screenshot saves live PNG to mediaStore and returns mediaId, medi
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("MediaStore.saveFile supports UTF-8 .md and magic-byte .pdf documents", () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "openagi-media-docs-"));
+  try {
+    const store = new MediaStore({ mediaDir: path.join(dir, "media") });
+    const mdPath = path.join(dir, "build-status.md");
+    const pdfPath = path.join(dir, "report.pdf");
+    const fakePdfPath = path.join(dir, "fake.pdf");
+    fs.writeFileSync(mdPath, "# Build status\n\nAll green.\n", "utf8");
+    fs.writeFileSync(pdfPath, "%PDF-1.4\n1 0 obj\n<<>>\nendobj\n", "utf8");
+    fs.writeFileSync(fakePdfPath, "not a pdf file", "utf8");
+
+    const mdSaved = store.saveFile(mdPath, { label: "All 35 drafts", kind: "document" });
+    assert.equal(mdSaved.mediaType, "document");
+    assert.equal(mdSaved.mimeType, "text/markdown; charset=utf-8");
+
+    const pdfSaved = store.saveFile(pdfPath, { label: "Report", kind: "document" });
+    assert.equal(pdfSaved.mediaType, "document");
+    assert.equal(pdfSaved.mimeType, "application/pdf");
+
+    assert.throws(() => store.saveFile(fakePdfPath), /not a valid PDF/i);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

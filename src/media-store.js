@@ -20,7 +20,9 @@ const MIME_TO_EXT = Object.freeze({
   "video/quicktime": "mov",
   "video/x-m4v": "m4v",
   "video/webm": "webm",
-  "text/html; charset=utf-8": "html"
+  "text/html; charset=utf-8": "html",
+  "text/markdown; charset=utf-8": "md",
+  "application/pdf": "pdf"
 });
 
 const EXT_TO_MIME = Object.freeze({
@@ -34,7 +36,10 @@ const EXT_TO_MIME = Object.freeze({
   ".m4v": "video/x-m4v",
   ".webm": "video/webm",
   ".html": "text/html; charset=utf-8",
-  ".htm": "text/html; charset=utf-8"
+  ".htm": "text/html; charset=utf-8",
+  ".md": "text/markdown; charset=utf-8",
+  ".markdown": "text/markdown; charset=utf-8",
+  ".pdf": "application/pdf"
 });
 
 const ISO_BMFF_VIDEO_MIMES = new Set(["video/mp4", "video/quicktime", "video/x-m4v"]);
@@ -70,6 +75,8 @@ function normalizeMimeType(value) {
   const clean = value.split(";")[0].trim().toLowerCase();
   if (clean === "image/jpg") return "image/jpeg";
   if (clean === "text/html") return "text/html; charset=utf-8";
+  if (clean === "text/markdown") return "text/markdown; charset=utf-8";
+  if (clean === "application/pdf") return "application/pdf";
   return Object.hasOwn(MIME_TO_EXT, clean) ? clean : null;
 }
 
@@ -78,6 +85,7 @@ export function mediaTypeForMime(mimeType) {
   if (!normalized) return null;
   if (normalized.startsWith("video/")) return "video";
   if (normalized.startsWith("text/html")) return "html";
+  if (normalized.startsWith("text/markdown") || normalized === "application/pdf") return "document";
   return "image";
 }
 
@@ -652,10 +660,20 @@ export class MediaStore {
           throw new Error("File is not valid UTF-8 HTML markup.");
         }
         detectedMime = "text/html; charset=utf-8";
+      } else if (extMime === "text/markdown; charset=utf-8") {
+        if (detectImageMimeType(head) || detectVideoMimeType(head) || head.includes(0x00)) {
+          throw new Error("File is not valid UTF-8 Markdown text.");
+        }
+        detectedMime = "text/markdown; charset=utf-8";
+      } else if (extMime === "application/pdf") {
+        if (head.length < 5 || head.subarray(0, 5).toString("ascii") !== "%PDF-") {
+          throw new Error("File is not a valid PDF document.");
+        }
+        detectedMime = "application/pdf";
       } else {
         detectedMime = detectImageMimeType(head) ?? detectVideoMimeType(head, { expectedExt: ext });
         if (!detectedMime) {
-          throw new Error("File is not a valid supported image, video, or HTML artifact.");
+          throw new Error("File is not a valid supported image, video, HTML, or document artifact.");
         }
         if (extMime && extMime !== detectedMime) {
           throw new Error(`Media file extension (${ext}) does not match file contents (${detectedMime}).`);
@@ -672,7 +690,10 @@ export class MediaStore {
       const outExt = MIME_TO_EXT[detectedMime];
       const hash = crypto.createHash("sha256");
       const chunkBuf = Buffer.allocUnsafe(Math.min(STREAM_CHUNK_BYTES, stat.size));
-      const htmlDecoder = mediaType === "html" ? new TextDecoder("utf-8", { fatal: true }) : null;
+      const textDecoder = (detectedMime === "text/html; charset=utf-8" || detectedMime === "text/markdown; charset=utf-8")
+        ? new TextDecoder("utf-8", { fatal: true })
+        : null;
+      const requireHtmlTag = detectedMime === "text/html; charset=utf-8";
       let htmlTagSeen = false;
       let htmlTail = "";
       const memChunks = this.mediaDir ? null : [];
@@ -689,20 +710,20 @@ export class MediaStore {
         const bytesRead = fs.readSync(srcFd, chunkBuf, 0, chunkBuf.length, offset);
         if (bytesRead <= 0) break;
         const slice = bytesRead === chunkBuf.length ? chunkBuf : chunkBuf.subarray(0, bytesRead);
-        if (htmlDecoder) {
+        if (textDecoder) {
           if (slice.includes(0x00)) {
-            throw new Error("HTML file contains binary NUL bytes.");
+            throw new Error(requireHtmlTag ? "HTML file contains binary NUL bytes." : "Markdown file contains binary NUL bytes.");
           }
           let decoded;
           try {
-            decoded = htmlDecoder.decode(slice, { stream: true });
+            decoded = textDecoder.decode(slice, { stream: true });
           } catch {
-            throw new Error("HTML file is not valid UTF-8 text.");
+            throw new Error(requireHtmlTag ? "HTML file is not valid UTF-8 text." : "Markdown file is not valid UTF-8 text.");
           }
           if (HTML_BINARY_CONTROL_RE.test(decoded)) {
-            throw new Error("HTML file contains binary control bytes.");
+            throw new Error(requireHtmlTag ? "HTML file contains binary control bytes." : "Markdown file contains binary control bytes.");
           }
-          if (!htmlTagSeen) {
+          if (requireHtmlTag && !htmlTagSeen) {
             const windowStr = htmlTail + decoded;
             if (HTML_TAG_SANITY_RE.test(windowStr)) {
               htmlTagSeen = true;
@@ -723,17 +744,17 @@ export class MediaStore {
         offset += bytesRead;
       }
 
-      if (htmlDecoder) {
+      if (textDecoder) {
         let flushed;
         try {
-          flushed = htmlDecoder.decode();
+          flushed = textDecoder.decode();
         } catch {
-          throw new Error("HTML file is not valid UTF-8 text.");
+          throw new Error(requireHtmlTag ? "HTML file is not valid UTF-8 text." : "Markdown file is not valid UTF-8 text.");
         }
         if (HTML_BINARY_CONTROL_RE.test(flushed)) {
-          throw new Error("HTML file contains binary control bytes.");
+          throw new Error(requireHtmlTag ? "HTML file contains binary control bytes." : "Markdown file contains binary control bytes.");
         }
-        if (!htmlTagSeen && !HTML_TAG_SANITY_RE.test(htmlTail + flushed)) {
+        if (requireHtmlTag && !htmlTagSeen && !HTML_TAG_SANITY_RE.test(htmlTail + flushed)) {
           throw new Error("HTML file does not contain recognizable HTML tags.");
         }
       }

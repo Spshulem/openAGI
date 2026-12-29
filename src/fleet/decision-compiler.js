@@ -148,8 +148,8 @@ export const COMPILED_DECISION_SCHEMA = Object.freeze({
         properties: {
           id: { type: "string" },
           mediaId: { type: ["string", "null"] },
-          kind: { type: "string", enum: ["before", "after", "diff", "screenshot", "video", "html"] },
-          mediaType: { type: "string", enum: ["image", "video", "html"] },
+          kind: { type: "string", enum: ["before", "after", "diff", "screenshot", "video", "html", "document"] },
+          mediaType: { type: "string", enum: ["image", "video", "html", "document"] },
           mimeType: { type: "string" },
           label: { type: "string" },
           url: { type: "string" },
@@ -337,7 +337,7 @@ export const COMPILED_DECISION_CRITIC_STRICT_SCHEMA = Object.freeze(toCodexStric
 // ---------------------------------------------------------------------------
 // Internal helpers
 
-const MEDIA_EXT_RE = /\.(png|jpe?g|webp|gif|mp4|mov|webm|m4v|html?)$/i;
+const MEDIA_EXT_RE = /\.(png|jpe?g|webp|gif|mp4|mov|webm|m4v|html?|md|markdown|pdf)$/i;
 const MEDIA_MIME_BY_EXT = Object.freeze({
   ".png": { mimeType: "image/png", mediaType: "image" },
   ".jpg": { mimeType: "image/jpeg", mediaType: "image" },
@@ -349,7 +349,10 @@ const MEDIA_MIME_BY_EXT = Object.freeze({
   ".webm": { mimeType: "video/webm", mediaType: "video" },
   ".m4v": { mimeType: "video/x-m4v", mediaType: "video" },
   ".html": { mimeType: "text/html; charset=utf-8", mediaType: "html" },
-  ".htm": { mimeType: "text/html; charset=utf-8", mediaType: "html" }
+  ".htm": { mimeType: "text/html; charset=utf-8", mediaType: "html" },
+  ".md": { mimeType: "text/markdown; charset=utf-8", mediaType: "document" },
+  ".markdown": { mimeType: "text/markdown; charset=utf-8", mediaType: "document" },
+  ".pdf": { mimeType: "application/pdf", mediaType: "document" }
 });
 
 const INTERNAL_NOISE_ID_RE = /\b(?:fq_[a-z0-9]{4,}|srv_[a-z0-9_-]+|wks_[a-z0-9_-]+|(?:paseo|coding|workbench|antigravity|conductor|codex|claude):[A-Za-z0-9_.-]{2,})\b/i;
@@ -420,6 +423,7 @@ function inferMediaKind(label, filePath, mediaType) {
   const combined = `${label ?? ""} ${filePath ?? ""}`.toLowerCase();
   if (mediaType === "video") return "video";
   if (mediaType === "html") return "html";
+  if (mediaType === "document") return "document";
   if (/\bbefore\b/.test(combined)) return "before";
   if (/\bafter\b/.test(combined)) return "after";
   if (/\bdiff\b|\bcompare\b|\bcomparison\b|\bpaired\b/.test(combined)) return "diff";
@@ -512,13 +516,13 @@ export function extractLocalMediaRefs(text) {
   }
 
   // 2. Plain `file://` URLs
-  const fileUrlRe = /file:\/\/\/[^\s)"'<>]+?\.(?:png|jpe?g|webp|gif|mp4|mov|webm|m4v|html?)(?=$|[\s"'`),.>\]!?;:])/gi;
+  const fileUrlRe = /file:\/\/\/[^\s)"'<>]+?\.(?:png|jpe?g|webp|gif|mp4|mov|webm|m4v|html?|md|markdown|pdf)(?=$|[\s"'`),.>\]!?;:])/gi;
   for (const m of src.matchAll(fileUrlRe)) {
     add(m[0], null, m[0]);
   }
 
   // 3. Bare absolute local paths (e.g. `/home/dev/.../preview.png`, `/Users/.../demo.mp4`, `/tmp/.../report.html`)
-  const barePathRe = /(?:^|[\s"'`(,<])(\/(?:home|Users|tmp|var|opt|srv|workspace|workspaces|data)\/[^\s"'`),<>]+?\.(?:png|jpe?g|webp|gif|mp4|mov|webm|m4v|html?))(?=$|[\s"'`),.>\]!?;:])/gi;
+  const barePathRe = /(?:^|[\s"'`(,<])(\/(?:home|Users|tmp|var|opt|srv|workspace|workspaces|data)\/[^\s"'`),<>]+?\.(?:png|jpe?g|webp|gif|mp4|mov|webm|m4v|html?|md|markdown|pdf))(?=$|[\s"'`),.>\]!?;:])/gi;
   for (const m of src.matchAll(barePathRe)) {
     add(m[1], null, m[1]);
   }
@@ -737,14 +741,16 @@ export function normalizeCompiledPr(rawPr, fallbackRef = null) {
   const number = Number.isInteger(rawPr.number) ? rawPr.number : parsed?.number ?? null;
   if (!repo || !Number.isInteger(number)) return null;
   const ref = prRefKey(repo, number);
+  const state = rawPr.state ?? null;
+  const isMerged = String(state ?? "").toUpperCase() === "MERGED";
   return {
     ref,
     repo,
     number,
     url: rawPr.url ?? prUrlForRef(ref) ?? `https://github.com/${repo}/pull/${number}`,
     title: rawPr.title ? cleanNarrativeText(rawPr.title) : null,
-    state: rawPr.state ?? null,
-    isDraft: typeof rawPr.isDraft === "boolean" ? rawPr.isDraft : null,
+    state,
+    isDraft: isMerged ? false : (typeof rawPr.isDraft === "boolean" ? rawPr.isDraft : null),
     headRef: rawPr.headRef ?? rawPr.headRefName ?? null,
     baseRef: rawPr.baseRef ?? rawPr.baseRefName ?? null,
     ciState: rawPr.ciState ?? rawPr.ci?.state ?? null,
@@ -975,17 +981,6 @@ export async function harvestDecisionEvidence(question, deps = {}, options = {})
     ...turns.map((t) => t.text)
   ].filter((v) => typeof v === "string" && v.trim());
 
-  const brokenLinks = [];
-  const brokenSeen = new Set();
-  for (const txt of allTexts) {
-    for (const bl of extractBrokenMarkdownLinks(txt)) {
-      const key = `${bl.label}::${bl.raw}`;
-      if (brokenSeen.has(key)) continue;
-      brokenSeen.add(key);
-      brokenLinks.push(bl);
-    }
-  }
-
   let latestAssistantIdx = -1;
   for (let i = turns.length - 1; i >= 0; i -= 1) {
     if (String(turns[i]?.role ?? "").toLowerCase() === "assistant" && turns[i]?.text) {
@@ -1005,6 +1000,19 @@ export async function harvestDecisionEvidence(question, deps = {}, options = {})
     .filter((_, idx) => idx !== latestAssistantIdx)
     .map((t) => t.text)
     .filter((v) => typeof v === "string" && v.trim());
+
+  // Only scan current ask surfaces + newest assistant turn for broken markdown links
+  // so superseded pre-fix links in older history do not poison recovered cards.
+  const brokenLinksRaw = [];
+  const brokenSeen = new Set();
+  for (const txt of askTextsForMedia) {
+    for (const bl of extractBrokenMarkdownLinks(txt)) {
+      const key = `${bl.label}::${bl.raw}`;
+      if (brokenSeen.has(key)) continue;
+      brokenSeen.add(key);
+      brokenLinksRaw.push(bl);
+    }
+  }
 
   const localMediaCandidates = [];
   const localByPath = new Map();
@@ -1173,6 +1181,34 @@ export async function harvestDecisionEvidence(question, deps = {}, options = {})
       links.push({ ...lnk, label: cleanDisplayLabel(lnk.label) || lnk.label });
     }
   }
+
+  // Drop broken-link placeholders whose label matches a published media artifact or valid external link.
+  const normLinkLabel = (s) => String(s ?? "").toLowerCase().replace(/[^a-z0-9]+/g, " ").trim();
+  const resolvedLabelTokens = [
+    ...media.map((m) => normLinkLabel(m?.label)),
+    ...links.map((l) => normLinkLabel(l?.label))
+  ].filter(Boolean);
+  const resolvedBasenames = localMediaCandidates
+    .filter((c) => !unresolvedLocalPaths.includes(c.localPath))
+    .map((c) => path.basename(c.localPath).replace(/\.[^.]+$/, ""));
+  const brokenLinks = brokenLinksRaw.filter((bl) => {
+    const label = normLinkLabel(bl?.label);
+    if (!label) return false;
+    if (resolvedLabelTokens.some((tok) => tok === label || (tok.length >= 6 && (label.includes(tok) || tok.includes(label))))) {
+      return false;
+    }
+    const labelWords = label.split(" ").filter((w) => w.length >= 4 && !/^(?:with|from|this|that|into|your|over|more|page|file|view|link)$/.test(w));
+    if (labelWords.length >= 2 && resolvedLabelTokens.some((tok) => labelWords.filter((w) => tok.includes(w)).length >= 2)) {
+      return false;
+    }
+    if (resolvedBasenames.some((base) => {
+      const baseWords = normLinkLabel(base).split(" ").filter((w) => w.length >= 4);
+      return baseWords.length >= 1 && baseWords.every((bw) => label.includes(bw));
+    })) {
+      return false;
+    }
+    return true;
+  });
 
   const normalizedGoal = typeof goal === "string"
     ? cleanNarrativeText(goal)

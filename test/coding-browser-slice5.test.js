@@ -973,3 +973,88 @@ test("Self-hosted Steel CDP Adapter enforces zero /creds mount, no raw :9223 exp
   await hub.broker.closeSession(opened.sessionId);
   assert.equal(steelReleased, true);
 });
+
+test("Private Login handback auto-saves a 30-day scoped profile and autoReuseProfile / phone sessions reuse it across close", async (t) => {
+  const demo = await startSyntheticDemoApp();
+  t.after(() => demo.close());
+
+  const hub = await createTestHub(t);
+  const ownerHdr = authHeaders(hub.ownerToken);
+  const phoneHdr = authHeaders(hub.phoneToken, "node:iphone-owner-1");
+
+  const opened = await hub.broker.openSession({
+    projectId: "demo/persist",
+    agentId: "codex",
+    initialUrl: `${demo.origin}/`
+  });
+  const ephDir = path.join(hub.dir, "coding", "browser-profiles", ".ephemeral", opened.sessionId);
+  assert.equal(opened.profileKind, "ephemeral_qa");
+  assert.equal(fs.existsSync(ephDir), true);
+
+  await hub.broker.startPrivateLogin(opened.sessionId, { actor: "owner", device: "iphone" });
+  for (const payload of [
+    { op: "fill", name: "email", value: FAKE_USER },
+    { op: "fill", name: "password", value: FAKE_PASS },
+    { op: "click", selector: "button[type=submit]" },
+    { op: "fill", name: "otp", value: FAKE_TOTP },
+    { op: "click", selector: "button[type=submit]" }
+  ]) {
+    await hub.broker.humanInput(opened.sessionId, payload, { actor: "owner", device: "iphone" });
+  }
+
+  const hb = await hub.broker.handback(opened.sessionId, { actor: "owner", device: "iphone" });
+  assert.ok(hb.savedProfileId, "expected handback to auto-save a scoped profile");
+  assert.equal(hb.event.savedProfileId, hb.savedProfileId);
+  assert.equal(hb.session.profileKind, "owner_authorized");
+  assert.equal(hb.session.profileId, hb.savedProfileId);
+
+  const prof = hub.broker.vault.getProfile(hb.savedProfileId);
+  assert.ok(prof);
+  assert.equal(prof.projectId, "demo/persist");
+  assert.equal(prof.ttlMs, 30 * 24 * 60 * 60 * 1000);
+  const savedDir = hub.broker.vault.getProfileUserDataDir(hb.savedProfileId);
+  assert.equal(fs.existsSync(savedDir), true);
+
+  // Closing the session wipes .ephemeral/<id> while keeping the auto-saved profile intact.
+  await hub.broker.closeSession(opened.sessionId);
+  assert.equal(fs.existsSync(ephDir), false);
+  assert.equal(fs.existsSync(savedDir), true);
+
+  // Direct openSession without autoReuseProfile still stays isolated ephemeral_qa.
+  const isolatedRes = await fetch(`${hub.url}/coding/api/browser/sessions`, {
+    method: "POST",
+    headers: ownerHdr,
+    body: JSON.stringify({ projectId: "demo/persist", agentId: "codex", initialUrl: `${demo.origin}/` })
+  });
+  const { session: isolatedSess } = await isolatedRes.json();
+  assert.equal(isolatedSess.profileKind, "ephemeral_qa");
+  assert.equal(isolatedSess.profileId, null);
+
+  // Phone-initiated session automatically reuses the saved profile and sees the authenticated dashboard.
+  const phoneReuseRes = await fetch(`${hub.url}/coding/api/browser/sessions`, {
+    method: "POST",
+    headers: phoneHdr,
+    body: JSON.stringify({ projectId: "demo/persist", agentId: "codex", initialUrl: `${demo.origin}/dashboard` })
+  });
+  assert.equal(phoneReuseRes.status, 201);
+  const { session: reusedSess } = await phoneReuseRes.json();
+  assert.equal(reusedSess.profileKind, "owner_authorized");
+  assert.equal(reusedSess.profileId, hb.savedProfileId);
+  const snap = await hub.broker.agentAction(reusedSess.sessionId, { op: "snapshot", agentId: "codex" });
+  assert.match(snap.text, new RegExp(`Signed in as ${FAKE_USER}`));
+
+  // Explicit autoReuseProfile: true also reuses the saved profile.
+  const optIn = await hub.broker.openSession({
+    projectId: "demo/persist",
+    agentId: "claude",
+    autoReuseProfile: true,
+    initialUrl: `${demo.origin}/dashboard`
+  });
+  assert.equal(optIn.profileId, hb.savedProfileId);
+
+  // GET /coding/api/browser/profiles supports ?origin= filtering.
+  const listRes = await fetch(`${hub.url}/coding/api/browser/profiles?origin=${encodeURIComponent(demo.origin)}`, { headers: ownerHdr });
+  assert.equal(listRes.status, 200);
+  const listData = await listRes.json();
+  assert.ok(listData.profiles.some((p) => p.profileId === hb.savedProfileId));
+});

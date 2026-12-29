@@ -43,7 +43,7 @@ import { TranscriptUsageMeter } from "./transcript-usage.js";
 import { analyticsItems, summarizeAnalytics } from "./analytics.js";
 import { DEVICE_MESSAGE, DEVICE_RETRY, deviceStep, latestTurn } from "./session-outcomes.js";
 import { createDecisionCompiler, isLivePermissionPrompt, validateAutoHandleSafety } from "./decision-compiler.js";
-import { questionHasVerifiedOwnerBlocker, buildCatchUpSummary, summaryCards, buildOwnerDecision, buildSupervisorDeck, computeBlockingImpact, deriveActorLabel, deriveBoardLabels, deriveCardProject, deriveSubchannel, extractExplicitQuestionPrRef, extractExplicitQuestionPrRefs, hasConflictingNamedRepoPr, isReviewerWork, isSameDecisionGroupable, needsOwnerDecision, normalizedOptionSignature, noticeHoldScope, ownerInterruptionTier, prOnlyInRecoveryContext, resolveCanonicalCardProject } from "./cards.js";
+import { questionHasVerifiedOwnerBlocker, buildCatchUpSummary, summaryCards, buildOwnerDecision, buildSupervisorDeck, computeBlockingImpact, deriveActorLabel, deriveBoardLabels, deriveCardProject, deriveSubchannel, extractExplicitQuestionPrRef, extractExplicitQuestionPrRefs, extractSignInMeta, hasConflictingNamedRepoPr, isReviewerWork, isSameDecisionGroupable, needsOwnerDecision, normalizedOptionSignature, noticeHoldScope, ownerInterruptionTier, prOnlyInRecoveryContext, resolveCanonicalCardProject } from "./cards.js";
 import { ADMIN_MERGE_WAIVER, executeAdminMerge, executeOrdinaryCardMerge, executeSafePrMerge, preflightAdminMerge } from "./intent-resolver.js";
 import { MergeAttempts, mergeAttemptKey } from "./merge-attempts.js";
 import { HANDOFF_RETRY_MS, HandoffQueue, handoffStaleReason } from "./handoff-queue.js";
@@ -1894,6 +1894,35 @@ const STALE_PROMPT_TRIAGE_MAX_AGE_MS = 48 * 60 * 60_000;
 const AUTO_MODEL_FAILOVER_COOLDOWN_MS = 30 * 60_000;
 
 const TRANSIENT_MODEL_STUCK_ERR_RE = /\b400\b[^\n]{0,40}\bunknown provider for model\b|\bunknown provider for model\b|\bmodel_not_found\b|\bunsupported model\b|\binvalid model\b|\bdoes not have access to model\b/i;
+
+const OWNER_SIGN_IN_PROMPT_RE = /\b(?:passkey\s+prompt|authenticate\s+\S+\s+privately|enter\s+the\s+password|complete\s+the\s+passkey|sign\s+in\s+to\s+https?:\/\/)\b/i;
+const STILL_AUTH_BLOCKED_RE = /\b(?:blocked\s+on|sign[- ]?in|signed\s+out|log[- ]?in|logged\s+out|passkey|password|authenticate|2fa|captcha|recaptcha|cloudflare|sso\s+code|paseo\s+browser|waiting\s+on\s+your\s+[^\n.]{0,40}(?:sign|auth|passkey|password))\b/i;
+
+export function isOwnerOnlySignInQuestion(question, thread = null) {
+  if (!question) return false;
+  const signInMeta = extractSignInMeta(question, thread);
+  if (signInMeta?.requiresBrowserTakeover) return true;
+  const blob = [question.title, question.body, question.askContext]
+    .filter((v) => typeof v === "string" && v.trim())
+    .join("\n");
+  return OWNER_SIGN_IN_PROMPT_RE.test(blob);
+}
+
+export function hasThreadResumedPastSignIn(question, thread, nowMs = Date.now()) {
+  if (!question || !thread) return false;
+  if (!["agent-card", "agent-ask"].includes(question.kind)) return false;
+  if (question.pinned === true || isQuestionSnoozed(question, nowMs)) return false;
+  if (!isOwnerOnlySignInQuestion(question, thread)) return false;
+  const createdMs = Date.parse(question.agentAskedAt ?? question.createdAt ?? "");
+  const threadAgentMs = Date.parse(thread.lastAgentAt ?? "");
+  if (!Number.isFinite(createdMs) || !Number.isFinite(threadAgentMs)) return false;
+  if (threadAgentMs <= createdMs + 60_000) return false;
+  const latestText = String(thread.lastAgentFull || thread.lastAgentText || "").trim();
+  if (latestText.length < 40) return false;
+  if (/^Supervisor automatic reply:/i.test(latestText)) return false;
+  if (STILL_AUTH_BLOCKED_RE.test(latestText)) return false;
+  return true;
+}
 
 export function isTransientModelErrorStuckQuestion(question, thread = null) {
   if (!question || question.kind !== "stuck") return false;
@@ -5544,6 +5573,16 @@ export class FleetSupervisor {
         }
       }
 
+      // 2b. Auto-close stale sign-in / auth agent-card & agent-ask items once newer
+      //     assistant turns in the same thread resumed cleanly past the auth blocker.
+      if (hasThreadResumedPastSignIn(q, known, nowMs)) {
+        const reason = "stale: thread resumed past sign-in/auth blocker";
+        store.resolveQuestion(q.id, reason);
+        this.resolveOutreach(q, "resolved", "dismissed");
+        reaped.push({ id: q.id, reason });
+        continue;
+      }
+
       // 3. Auto-expire stale prompt / triage / agent-card questions older than
       //    48 hours when the underlying thread has moved on or been idle >48h
       //    without re-raising.
@@ -7704,6 +7743,21 @@ Command preview: ${card.command ?? "(not supplied)"}`,
     } catch { /* non-fatal */ }
     if (question.kind === "self-fix" && (question.options ?? []).includes(answer)) return this.selfFixHub.answer(id, answer, actor);
     const isAgentCardDismiss = question.kind === "agent-card" && String(answer ?? "").trim().toLowerCase() === "dismiss";
+    if (actor?.by !== "owner" && answer !== "dismiss" && !isAgentCardDismiss) {
+      const signInThread = question.threadKey
+        ? (this.lastThreads?.get?.(question.threadKey) ?? this.knownThreads?.get?.(question.threadKey) ?? null)
+        : null;
+      if (isOwnerOnlySignInQuestion(question, signInThread)) {
+        return {
+          question,
+          delivery: {
+            status: "blocked",
+            route: null,
+            detail: "Sign-in, passkey, and browser takeover prompts require the owner directly; automatic Supervisor replies are blocked."
+          }
+        };
+      }
+    }
     if (answer === "dismiss" || isAgentCardDismiss) {
       let delivery = null;
       const paseoNotify = this._dismissPaseoAgentCard(question);
@@ -20592,6 +20646,7 @@ Command preview: ${card.command ?? "(not supplied)"}`,
         && !fields.risky
         && !isQuestionSnoozed(question, started)
         && !store.mutedUntil(fields.threadKey)
+        && !isOwnerOnlySignInQuestion(fields, byKey.get(fields.threadKey) ?? askThread)
         && allowsAutonomousPaseoAction(byKey.get(fields.threadKey) ?? askThread, config, this.runtime)
       ) {
         const prefs = store.preferences();
@@ -20934,6 +20989,7 @@ Command preview: ${card.command ?? "(not supplied)"}`,
         && !fields.meta?.ownerGate
         && fields.meta?.ownerBlocker !== "true"
         && !store.mutedUntil(fields.threadKey)
+        && !isOwnerOnlySignInQuestion(fields, byKey.get(fields.threadKey) ?? askThread)
         // Precedents never answer a watch-only session on the owner's behalf,
         // and never race a peer supervisor on a remote Paseo host.
         && !(byKey.get(fields.threadKey)?.watchOnly || askThread?.watchOnly)
@@ -21183,6 +21239,7 @@ Command preview: ${card.command ?? "(not supplied)"}`,
             continue;
           }
         }
+        if (isOwnerOnlySignInQuestion(openQ, targetThread)) continue;
         existingPrecEvaluated += 1;
         this.precReevalTriedAt.set(openQ.id, started);
         const precMatch = await this.precedentMemory.evaluateCandidate(

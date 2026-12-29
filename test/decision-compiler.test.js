@@ -1845,3 +1845,65 @@ test("mediaAccessible does not falsely fail for historical-turn local paths or w
   }, { useModelCritic: false });
   assert.equal(cNoPreview.failedGates.includes("mediaAccessible"), true);
 });
+
+test("decision-compiler publishes angle-bracketed .md docs, ignores superseded broken links, and fixes MERGED+isDraft contradiction", async (t) => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "openagi-dc-docs-"));
+  t.after(() => fs.rmSync(tmpDir, { recursive: true, force: true }));
+  const mdPath = path.join(tmpDir, "build-status.md");
+  const htmlPath = path.join(tmpDir, "backend-preview.html");
+  fs.writeFileSync(mdPath, "# All 35 drafts\n\nEverything verified.\n", "utf8");
+  fs.writeFileSync(htmlPath, "<!doctype html><html><body><h1>Backend preview</h1></body></html>", "utf8");
+
+  const refs = extractLocalMediaRefs(`[All 35 drafts](<${mdPath}>) and ${htmlPath}`);
+  assert.equal(refs.length, 2);
+  assert.equal(refs[0].mediaType, "document");
+  assert.equal(refs[1].mediaType, "html");
+
+  const normalizedPr = normalizeCompiledPr({
+    ref: "buildbetter-app/buildbetter#13008",
+    state: "MERGED",
+    isDraft: true,
+    title: "QA channel updates"
+  });
+  assert.equal(normalizedPr.state, "MERGED");
+  assert.equal(normalizedPr.isDraft, false);
+
+  const published = [];
+  const ev = await harvestDecisionEvidence({
+    id: "fq_doc_test",
+    kind: "agent-card",
+    threadKey: "paseo:srv_test.1",
+    title: "Review backend preview",
+    body: "Backend fix and configuration preview: [backend fix and configuration preview]( )"
+  }, {
+    thread: {
+      key: "paseo:srv_test.1",
+      title: "Slack review"
+    },
+    loadThreadMessages: async () => [
+      { role: "assistant", at: "2026-12-28T10:00:00Z", text: "Old broken turn: [stale doc]( )" },
+      { role: "assistant", at: "2026-12-28T11:00:00Z", text: `Backend fix and configuration preview:\n${htmlPath}\n[All 35 drafts](<${mdPath}>)` }
+    ],
+    mediaPublisher: {
+      publishLocalFile(filePath, opts) {
+        published.push({ filePath, opts });
+        const id = `med_${String(published.length).padStart(16, "0")}`;
+        return {
+          mediaId: id,
+          id,
+          url: `/api/media/${id}`,
+          tailscaleUrl: `https://buildbot3.tailfc2f1c.ts.net:43210/api/media/${id}`,
+          previewUrl: `https://buildbot3.tailfc2f1c.ts.net:43210/api/media/${id}?mt=tok`,
+          mediaType: opts.mediaType,
+          mimeType: opts.mimeType,
+          label: opts.label,
+          byteSize: 42
+        };
+      }
+    }
+  });
+
+  assert.equal(published.length, 2);
+  assert.equal(ev.media.length, 2);
+  assert.equal(ev.brokenLinks.length, 0, "resolved and superseded broken links must be dropped");
+});
