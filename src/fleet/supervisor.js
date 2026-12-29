@@ -1912,11 +1912,16 @@ export function hasThreadResumedPastSignIn(question, thread, nowMs = Date.now())
   if (!question || !thread) return false;
   if (!["agent-card", "agent-ask"].includes(question.kind)) return false;
   if (question.pinned === true || isQuestionSnoozed(question, nowMs)) return false;
+  if (thread.meta?.pendingCard || thread.meta?.pendingPermission) return false;
   if (!isOwnerOnlySignInQuestion(question, thread)) return false;
-  const createdMs = Date.parse(question.agentAskedAt ?? question.createdAt ?? "");
+  const createdMs = Date.parse(question.createdAt ?? "");
+  const askedMs = Date.parse(question.agentAskedAt ?? "");
+  const baselineMs = Number.isFinite(createdMs) && Number.isFinite(askedMs)
+    ? Math.min(createdMs, askedMs)
+    : (Number.isFinite(createdMs) ? createdMs : askedMs);
   const threadAgentMs = Date.parse(thread.lastAgentAt ?? "");
-  if (!Number.isFinite(createdMs) || !Number.isFinite(threadAgentMs)) return false;
-  if (threadAgentMs <= createdMs + 60_000) return false;
+  if (!Number.isFinite(baselineMs) || !Number.isFinite(threadAgentMs)) return false;
+  if (threadAgentMs <= baselineMs + 60_000) return false;
   const latestText = String(thread.lastAgentFull || thread.lastAgentText || "").trim();
   if (latestText.length < 40) return false;
   if (/^Supervisor automatic reply:/i.test(latestText)) return false;

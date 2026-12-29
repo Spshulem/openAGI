@@ -6464,11 +6464,41 @@ test("reapStaleQuestions auto-closes stale sign-in cards when thread resumes pas
     options: ["Done — the admin page is open"],
     agentAskedAt: ago(120 * MIN)
   });
+  const pendingCardThread = makeThread({
+    key: "paseo:srv_test.pendingcard",
+    kind: "paseo",
+    id: "srv_test.pendingcard",
+    title: "Still has live permission card",
+    lastAgentAt: ago(5 * MIN),
+    lastAgentText: "All 27 focused tests passed. I'll now run a 21-day synthetic replay with delayed imports and two restarts.",
+    meta: { pendingCard: { title: "Authenticate M4 privately" } }
+  });
+  const pendingCardQ = supervisor.store.upsertQuestion({
+    kind: "agent-card",
+    threadKey: pendingCardThread.key,
+    dedupeKey: "m4-pending-card",
+    title: "Authenticate M4 privately",
+    body: "Enter the password in the open M4 authenticate terminal.",
+    options: ["I'll enter the password privately"],
+    agentAskedAt: ago(120 * MIN)
+  });
+  // Simulate upsertQuestion refreshing agentAskedAt to thread.lastActivityAt (12s after lastAgentAt)
+  // while the original card createdAt stays 2 days old.
+  const staleRecord = supervisor.store.question(staleQ.id);
+  staleRecord.createdAt = ago(2 * 24 * 60 * MIN);
+  staleRecord.agentAskedAt = ago(4 * MIN);
+  const pendingRecord = supervisor.store.question(pendingCardQ.id);
+  pendingRecord.createdAt = ago(2 * 24 * 60 * MIN);
 
-  const byKey = new Map([[resumedThread.key, resumedThread], [stillBlockedThread.key, stillBlockedThread]]);
+  const byKey = new Map([
+    [resumedThread.key, resumedThread],
+    [stillBlockedThread.key, stillBlockedThread],
+    [pendingCardThread.key, pendingCardThread]
+  ]);
   supervisor.reapGhostQuestions({ byKey, prs: new Map(), now: NOW });
 
   assert.equal(supervisor.store.question(staleQ.id).status, "resolved");
   assert.match(supervisor.store.question(staleQ.id).resolveReason, /resumed past sign-in/i);
   assert.equal(supervisor.store.question(liveQ.id).status, "open");
+  assert.equal(supervisor.store.question(pendingCardQ.id).status, "open");
 });
