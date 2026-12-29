@@ -11,6 +11,10 @@ on:
         description: 'Sign and attach the installer to an existing release (dispatch from its vX.Y.Z tag)'
         type: boolean
         default: false
+      allow_unsigned:
+        description: 'Attach unsigned installer and portable ZIP to the release when signing secrets are unavailable (use with publish=true on a vX.Y.Z tag)'
+        type: boolean
+        default: false
 
 concurrency:
   group: windows-native-${{ github.ref }}
@@ -128,7 +132,7 @@ jobs:
           retention-days: 14
 
       - uses: actions/upload-artifact@v4
-        if: github.repository == 'Spshulem/openAGI' && github.ref_type == 'tag' && inputs.publish
+        if: github.repository == 'Spshulem/openAGI' && github.ref_type == 'tag' && inputs.publish && !inputs.allow_unsigned
         with:
           # Reuse the exact publish tree and the installer fixture verified above.
           name: openagi-windows-signing-input-${{ github.sha }}
@@ -148,7 +152,7 @@ jobs:
           retention-days: 14
 
   sign-and-verify:
-    if: github.repository == 'Spshulem/openAGI' && github.ref_type == 'tag' && inputs.publish
+    if: github.repository == 'Spshulem/openAGI' && github.ref_type == 'tag' && inputs.publish && !inputs.allow_unsigned
     needs: [core-tests-linux, build-test-package]
     runs-on: windows-latest
     timeout-minutes: 25
@@ -182,7 +186,16 @@ jobs:
           retention-days: 7
 
   publish:
-    needs: sign-and-verify
+    needs: [core-tests-linux, build-test-package, sign-and-verify]
+    if: >-
+      always() &&
+      github.repository == 'Spshulem/openAGI' &&
+      github.ref_type == 'tag' &&
+      inputs.publish &&
+      needs.core-tests-linux.result == 'success' &&
+      needs.build-test-package.result == 'success' &&
+      ((inputs.allow_unsigned && needs.sign-and-verify.result == 'skipped') ||
+       (!inputs.allow_unsigned && needs.sign-and-verify.result == 'success'))
     runs-on: ubuntu-latest
     timeout-minutes: 55
     permissions:
@@ -190,7 +203,7 @@ jobs:
     steps:
       - uses: actions/download-artifact@v4
         with:
-          name: openagi-windows-release-${{ github.sha }}
+          name: ${{ inputs.allow_unsigned && format('openagi-windows-native-unsigned-{0}', github.sha) || format('openagi-windows-release-{0}', github.sha) }}
           path: downloads
       - name: Attach the verified installer and checksum to the existing release
         working-directory: downloads
@@ -217,8 +230,12 @@ jobs:
           # A job rerun may see a file already uploaded. Keep any published asset
           # immutable; require the exact digest before treating one as complete.
           assets="$(gh api "repos/$GH_REPO/releases/tags/$RELEASE_TAG" --jq '.assets[] | [.name, .digest] | @tsv')"
+          candidates=(OpenAGI-Setup-x64.exe OpenAGI-Setup-x64.exe.sha256)
+          if [[ -f OpenAGI-Windows-Native-x64.zip ]]; then
+            candidates+=(OpenAGI-Windows-Native-x64.zip)
+          fi
           pending=()
-          for name in OpenAGI-Setup-x64.exe OpenAGI-Setup-x64.exe.sha256; do
+          for name in "${candidates[@]}"; do
             digest="$(sha256sum "$name" | cut -d ' ' -f1)"
             if awk -F '\t' -v name="$name" '$1 == name { found=1 } END { exit !found }' <<< "$assets"; then
               [[ "$(awk -F '\t' -v name="$name" '$1 == name { print $2 }' <<< "$assets")" == "sha256:$digest" ]] || {

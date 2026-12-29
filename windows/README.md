@@ -105,6 +105,13 @@ Release maintainers must configure `WINDOWS_SIGNING_PFX_BASE64` and
 environment to release tags. To run again after the release exists, dispatch
 the workflow from that tag with **publish** enabled.
 
+If signing secrets are not yet configured, you can opt in to attaching the
+unsigned installer (`OpenAGI-Setup-x64.exe`, `.sha256`) and portable ZIP
+(`OpenAGI-Windows-Native-x64.zip`) by dispatching from the release tag with both
+`publish=true` and `allow_unsigned=true`. Unsigned executables trigger Windows
+SmartScreen warnings until signed via Azure Trusted Signing or Microsoft Store
+MSIX distribution.
+
 Updates are installed manually. Windows capture/computer-use adapters and
 image attachments are outside this client. The browser/CLI runtime ZIP
 (`OpenAGI-Windows-x64.zip`) is a separate download.
