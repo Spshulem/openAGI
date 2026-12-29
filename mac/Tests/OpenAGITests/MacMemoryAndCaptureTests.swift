@@ -83,4 +83,36 @@ final class MacMemoryAndCaptureTests: XCTestCase {
     XCTAssertEqual(cache.pendingApprovalCodes, ["101"])
     XCTAssertEqual(publishedCount, 0, "Derived cache updates must not trigger redundant objectWillChange emissions")
   }
+
+  func testCappedCaptureDimensionsPreservesAspectRatioAndLeavesSmallerDisplaysAlone() {
+    let wide = ScreenCapturer.cappedCaptureDimensions(width: 5120, height: 2880)
+    XCTAssertEqual(wide.width, 1920)
+    XCTAssertEqual(wide.height, 1080)
+
+    let small = ScreenCapturer.cappedCaptureDimensions(width: 1280, height: 720)
+    XCTAssertEqual(small.width, 1280)
+    XCTAssertEqual(small.height, 720)
+
+    let portrait = ScreenCapturer.cappedCaptureDimensions(width: 2160, height: 3840)
+    XCTAssertEqual(portrait.width, 1080)
+    XCTAssertEqual(portrait.height, 1920)
+  }
+
+  func testShouldSkipIdleCaptureLatchesOnceAndResetsOnActivity() {
+    let active = ScreenCapturer.shouldSkipIdleCapture(idleSeconds: 5, alreadyCapturedWhileIdle: false)
+    XCTAssertFalse(active.skip)
+    XCTAssertFalse(active.nextCapturedWhileIdle)
+
+    let firstIdle = ScreenCapturer.shouldSkipIdleCapture(idleSeconds: 60, alreadyCapturedWhileIdle: active.nextCapturedWhileIdle)
+    XCTAssertFalse(firstIdle.skip)
+    XCTAssertTrue(firstIdle.nextCapturedWhileIdle)
+
+    let secondIdle = ScreenCapturer.shouldSkipIdleCapture(idleSeconds: 180, alreadyCapturedWhileIdle: firstIdle.nextCapturedWhileIdle)
+    XCTAssertTrue(secondIdle.skip)
+    XCTAssertTrue(secondIdle.nextCapturedWhileIdle)
+
+    let resumed = ScreenCapturer.shouldSkipIdleCapture(idleSeconds: 2, alreadyCapturedWhileIdle: secondIdle.nextCapturedWhileIdle)
+    XCTAssertFalse(resumed.skip)
+    XCTAssertFalse(resumed.nextCapturedWhileIdle)
+  }
 }
