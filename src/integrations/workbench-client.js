@@ -761,7 +761,7 @@ export class WorkbenchClient {
     return this._resolveEndpoint().transport === "server";
   }
 
-  async serverReq(pathname, { method = "GET", query = {}, body = undefined, timeoutMs = this.timeoutMs } = {}) {
+  async serverReq(pathname, { method = "GET", query = {}, body = undefined, timeoutMs = this.timeoutMs, workspace = null } = {}) {
     const auth = await this.resolveAuth();
     const cleanPath = String(pathname ?? "").startsWith("/") ? String(pathname) : `/${pathname}`;
     const target = new URL(cleanPath, `${auth.url}/`);
@@ -772,9 +772,19 @@ export class WorkbenchClient {
       authorization: `Bearer ${auth.accessToken}`,
       accept: "application/json"
     };
+    const ws = String(workspace ?? "").trim();
+    if (ws) headers["x-workbench-workspace"] = ws;
     if (body !== undefined) headers["content-type"] = "application/json";
     const res = await this._fetchJson(target.toString(), { method, headers, body, timeoutMs });
     return { data: res.data, headers: res.headers, userId: auth.userId };
+  }
+
+  async listWorkspaces() {
+    if (!this._isServerTransport) return [];
+    const { data } = await this.serverReq("/workspaces");
+    if (Array.isArray(data)) return data;
+    if (Array.isArray(data?.workspaces)) return data.workspaces;
+    return [];
   }
 
   async rest(tableOrRpc, { method = "GET", query = {}, body = undefined, prefer = null, single = false, rpc = false, timeoutMs = this.timeoutMs } = {}) {
@@ -809,11 +819,11 @@ export class WorkbenchClient {
 
   // ---------- Directory & Resolution ----------
 
-  async loadDirectory() {
+  async loadDirectory({ workspace = null } = {}) {
     const [benchesRes, profilesRes] = this._isServerTransport
       ? await Promise.all([
-          this.serverReq("/benches"),
-          this.serverReq("/profiles")
+          this.serverReq("/benches", { workspace }),
+          this.serverReq("/profiles", { workspace })
         ])
       : await Promise.all([
           this.rest("benches", { query: { select: "*", archived_at: "is.null", order: "position.asc" } }),
@@ -1197,8 +1207,8 @@ export class WorkbenchClient {
     };
   }
 
-  async listSessions({ bench = null, itemId = null, status = null, onlyMine = false, limit = 60 } = {}) {
-    const dir = await this.loadDirectory();
+  async listSessions({ bench = null, itemId = null, status = null, onlyMine = false, limit = 60, workspace = null } = {}) {
+    const dir = await this.loadDirectory({ workspace });
     const maxLimit = Math.min(200, Math.max(1, Number(limit) || 60));
     let sessions = [];
     let items = [];
@@ -1208,14 +1218,14 @@ export class WorkbenchClient {
       if (itemId) q.item_id = itemId;
       if (status) q.statuses = Array.isArray(status) ? status.map((s) => String(s).trim()) : [String(status).trim()];
       if (onlyMine) q.owner_id = dir.userId;
-      const { data: sessionsRaw } = await this.serverReq("/sessions/query", { method: "POST", body: q });
+      const { data: sessionsRaw } = await this.serverReq("/sessions/query", { method: "POST", body: q, workspace });
       sessions = Array.isArray(sessionsRaw) ? sessionsRaw : [];
       if (sessions.length) {
         const itemIds = [...new Set(sessions.map((s) => s.item_id).filter(Boolean))];
         const [itemsRes, ...prLists] = await Promise.all([
-          this.serverReq("/items").catch(() => ({ data: [] })),
+          this.serverReq("/items", { workspace }).catch(() => ({ data: [] })),
           ...itemIds.slice(0, 30).map((id) =>
-            this.serverReq(`/items/${encodeURIComponent(id)}/artifacts`, { query: { kind: "git.pr" } })
+            this.serverReq(`/items/${encodeURIComponent(id)}/artifacts`, { query: { kind: "git.pr" }, workspace })
               .then((r) => (Array.isArray(r.data) ? r.data : []))
               .catch(() => [])
           )
@@ -1264,10 +1274,10 @@ export class WorkbenchClient {
     };
   }
 
-  async readSession(sessionId, { limit = 30 } = {}) {
+  async readSession(sessionId, { limit = 30, workspace = null } = {}) {
     const cleanId = String(sessionId ?? "").replace(/^workbench:/, "").trim();
     if (!cleanId) throw new WorkbenchError("Session id is required.", 400);
-    const dir = await this.loadDirectory();
+    const dir = await this.loadDirectory({ workspace });
     const maxLimit = Math.min(80, Math.max(1, Number(limit) || 30));
     let session = null;
     let item = null;
@@ -1277,7 +1287,7 @@ export class WorkbenchClient {
 
     if (this._isServerTransport) {
       const [sessionRes, messagesRes, inboxRes] = await Promise.all([
-        this.serverReq(`/sessions/${encodeURIComponent(cleanId)}`).catch((err) => {
+        this.serverReq(`/sessions/${encodeURIComponent(cleanId)}`, { workspace }).catch((err) => {
           if (err instanceof WorkbenchError && err.status === 404) return { data: null };
           throw err;
         }),
@@ -1285,14 +1295,15 @@ export class WorkbenchClient {
           query: {
             kinds: "text,plan,card,page_edit,git,approval,decision,notice",
             limit: maxLimit
-          }
+          },
+          workspace
         }).catch(() => ({ data: { messages: [] } })),
-        this.serverReq("/inbox", { query: { with_done: false, limit: 20 } }).catch(() => ({ data: [] }))
+        this.serverReq("/inbox", { query: { with_done: false, limit: 20 }, workspace }).catch(() => ({ data: [] }))
       ]);
       session = sessionRes.data;
       if (!session) throw new WorkbenchError(`Workbench session "${cleanId}" not found.`, 404);
       if (session.item_id) {
-        item = (await this.serverReq(`/items/${encodeURIComponent(session.item_id)}`).catch(() => ({ data: null }))).data;
+        item = (await this.serverReq(`/items/${encodeURIComponent(session.item_id)}`, { workspace }).catch(() => ({ data: null }))).data;
       }
       // workbench-server returns messages oldest-first already.
       rows = Array.isArray(messagesRes.data?.messages) ? messagesRes.data.messages : [];
@@ -1604,16 +1615,16 @@ export class WorkbenchClient {
 
   // ---------- Actions ----------
 
-  async sendMessage(sessionId, text, { via = "openagi-supervisor", confirmDelivery = true, confirmMs = 4500 } = {}) {
+  async sendMessage(sessionId, text, { via = "openagi-supervisor", confirmDelivery = true, confirmMs = 4500, workspace = null } = {}) {
     const cleanId = String(sessionId ?? "").replace(/^workbench:/, "").trim();
     const cleanText = String(text ?? "").trim();
     if (!cleanId) throw new WorkbenchError("Session id is required.", 400);
     if (!cleanText) throw new WorkbenchError("Message text cannot be empty.", 400);
-    const dir = await this.loadDirectory();
+    const dir = await this.loadDirectory({ workspace });
     let session = null;
     let msg = null;
     if (this._isServerTransport) {
-      const sRes = await this.serverReq(`/sessions/${encodeURIComponent(cleanId)}`).catch((err) => {
+      const sRes = await this.serverReq(`/sessions/${encodeURIComponent(cleanId)}`, { workspace }).catch((err) => {
         if (err instanceof WorkbenchError && err.status === 404) return { data: null };
         throw err;
       });
@@ -1631,6 +1642,7 @@ export class WorkbenchClient {
     if (this._isServerTransport) {
       const { data: inserted } = await this.serverReq(`/sessions/${encodeURIComponent(session.id)}/messages`, {
         method: "POST",
+        workspace,
         body: {
           author_type: "user",
           author_id: dir.userId,
@@ -1662,8 +1674,8 @@ export class WorkbenchClient {
         await new Promise((r) => setTimeout(r, 450));
         const [mRow, sRow] = this._isServerTransport
           ? await Promise.all([
-              this.serverReq(`/messages/${encodeURIComponent(msg.id)}`).then((r) => r.data).catch(() => null),
-              this.serverReq(`/sessions/${encodeURIComponent(session.id)}`).then((r) => r.data).catch(() => null)
+              this.serverReq(`/messages/${encodeURIComponent(msg.id)}`, { workspace }).then((r) => r.data).catch(() => null),
+              this.serverReq(`/sessions/${encodeURIComponent(session.id)}`, { workspace }).then((r) => r.data).catch(() => null)
             ])
           : await Promise.all([
               this.rest("messages", { query: { select: "id,delivered", id: `eq.${msg.id}`, limit: 1 } })
@@ -1746,14 +1758,14 @@ export class WorkbenchClient {
     };
   }
 
-  async answerDecision({ id, choice }) {
+  async answerDecision({ id, choice, workspace = null }) {
     const cleanId = String(id ?? "").trim();
     const cleanChoice = String(choice ?? "").trim();
     if (!cleanId) throw new WorkbenchError("Decision inbox id is required.", 400);
     const auth = await this.resolveAuth();
     let row = null;
     if (this._isServerTransport) {
-      const { data } = await this.serverReq(`/inbox/${encodeURIComponent(cleanId)}`).catch((err) => {
+      const { data } = await this.serverReq(`/inbox/${encodeURIComponent(cleanId)}`, { workspace }).catch((err) => {
         if (err instanceof WorkbenchError && err.status === 404) return { data: null };
         throw err;
       });
@@ -1778,6 +1790,7 @@ export class WorkbenchClient {
     if (this._isServerTransport) {
       await this.serverReq(`/inbox/${encodeURIComponent(row.id)}/resolve`, {
         method: "POST",
+        workspace,
         body: { choice: pick ?? cleanChoice }
       });
     } else {
