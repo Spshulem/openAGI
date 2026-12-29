@@ -37,6 +37,43 @@ final class ScreenCapturer {
   private var timer: Timer?
   private var capturing = false
   private var ocrInFlight = false
+  private var capturedWhileIdle = false
+
+  nonisolated static let maxCaptureDimension: Int = 1920
+  nonisolated static let idleSkipThresholdSeconds: TimeInterval = 60
+
+  nonisolated static func cappedCaptureDimensions(
+    width: Int,
+    height: Int,
+    maxDimension: Int = maxCaptureDimension
+  ) -> (width: Int, height: Int) {
+    let w = max(1, width)
+    let h = max(1, height)
+    let longest = max(w, h)
+    let cap = max(1, maxDimension)
+    guard longest > cap else { return (w, h) }
+    let scale = Double(cap) / Double(longest)
+    return (
+      max(1, Int((Double(w) * scale).rounded())),
+      max(1, Int((Double(h) * scale).rounded()))
+    )
+  }
+
+  nonisolated static func shouldSkipIdleCapture(
+    idleSeconds: TimeInterval,
+    threshold: TimeInterval = idleSkipThresholdSeconds,
+    alreadyCapturedWhileIdle: Bool
+  ) -> (skip: Bool, nextCapturedWhileIdle: Bool) {
+    if idleSeconds >= threshold {
+      return (skip: alreadyCapturedWhileIdle, nextCapturedWhileIdle: true)
+    }
+    return (skip: false, nextCapturedWhileIdle: false)
+  }
+
+  private final class OneShotImageBox: @unchecked Sendable {
+    var image: CGImage?
+    init(_ image: CGImage) { self.image = image }
+  }
   /// Consecutive SCK failures while the preflight still claims we're granted.
   /// Bounds the damage if TCC state and the capture daemon ever disagree —
   /// we shut the timer down instead of retrying (and possibly re-prompting)
@@ -112,6 +149,14 @@ final class ScreenCapturer {
       return
     }
     if capturing || ocrInFlight { return }
+    let anyInput = CGEventType(rawValue: ~0)!
+    let idleSeconds = CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: anyInput)
+    let idleDecision = Self.shouldSkipIdleCapture(
+      idleSeconds: idleSeconds,
+      alreadyCapturedWhileIdle: capturedWhileIdle
+    )
+    capturedWhileIdle = idleDecision.nextCapturedWhileIdle
+    if idleDecision.skip { return }
     capturing = true
     defer { capturing = false }
 
@@ -148,8 +193,9 @@ final class ScreenCapturer {
       lastSkipReason = nil
       let filter = SCContentFilter(display: display, excludingWindows: excludedWindows)
       let cfg = SCStreamConfiguration()
-      cfg.width = display.width
-      cfg.height = display.height
+      let capped = Self.cappedCaptureDimensions(width: display.width, height: display.height)
+      cfg.width = capped.width
+      cfg.height = capped.height
       cfg.minimumFrameInterval = CMTime(value: 1, timescale: 1)
       cfg.queueDepth = 1
       cfg.scalesToFit = true
@@ -166,6 +212,7 @@ final class ScreenCapturer {
       // Compress thumbnail and copy OCR pixels off the main thread so capture
       // ticks never stall SwiftUI scrolling or input handling.
       let thumbPath = thumbnailsDir.appendingPathComponent("\(uid).jpg").path
+      let imageBox = OneShotImageBox(cgImage)
       ocrInFlight = true
       ocrQueue.async { [weak self] in
         defer {
@@ -173,15 +220,18 @@ final class ScreenCapturer {
             self?.ocrInFlight = false
           }
         }
-        let prepared: (thumbnailPath: String?, ocrImage: CGImage) = autoreleasepool {
+        let prepared: (thumbnailPath: String?, ocrImage: CGImage)? = autoreleasepool {
+          guard let source = imageBox.image else { return nil }
+          imageBox.image = nil
           let savedPath = Self.saveThumbnail(
-            cgImage: cgImage,
+            cgImage: source,
             to: thumbPath,
             maxWidth: 640,
             quality: 0.5
           ) ? thumbPath : nil
-          return (savedPath, Self.ownedCopyForOCR(cgImage))
+          return (savedPath, Self.ownedCopyForOCR(source))
         }
+        guard let prepared else { return }
         Self.runOcr(image: prepared.ocrImage) { text, confidence in
           CaptureStorage.shared.recordFrame(
             uid: uid,
@@ -296,8 +346,9 @@ final class ScreenCapturer {
           excluded = content.windows.filter { idSet.contains(UInt32($0.windowID)) }
         }
         filter = SCContentFilter(display: display, excludingWindows: excluded)
-        cfg.width = display.width
-        cfg.height = display.height
+        let capped = Self.cappedCaptureDimensions(width: display.width, height: display.height)
+        cfg.width = capped.width
+        cfg.height = capped.height
       }
       cfg.minimumFrameInterval = CMTime(value: 1, timescale: 1)
       cfg.queueDepth = 1
