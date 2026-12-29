@@ -657,7 +657,7 @@ function classifyRest(thread, { pr, infra, now, config, limits, readiness, resul
   // Once the owner replied, the agent's last words are stale.
   const text = agentSpokeLast(thread) ? String(thread.lastAgentText ?? "") : "";
 
-  const infraKind = infraBlockKind(thread, infra, text);
+  const infraKind = infraBlockKind(thread, infra, text, now);
   if (infraKind) return result("infra-blocked", `blocked: ${infraKind}`, { infraKind });
 
   // A turn that ended without finishing (an app restart kills open turns
@@ -890,9 +890,15 @@ function agentSpokeLast(thread) {
   return agentAt >= userAt;
 }
 
-function infraBlockKind(thread, infra, text) {
+function infraBlockKind(thread, infra, text, now = Date.now()) {
   const kind = thread.error?.kind;
-  if (kind && kind !== "other" && ERROR_KINDS.includes(kind)) return kind;
+  if (kind && kind !== "other" && ERROR_KINDS.includes(kind)) {
+    if (kind === "usage-limit" && thread.error?.resetAt) {
+      const resetMs = Date.parse(thread.error.resetAt);
+      if (Number.isFinite(resetMs) && resetMs <= now) return null;
+    }
+    return kind;
+  }
   // Codex-lb stalls never reach the rollout; they only show in the log DB.
   const lbHit = (infra?.lb?.recentErrors ?? []).some((entry) => entry.threadIds?.includes(thread.id));
   if (thread.kind === "codex" && STOPPED.has(thread.agentStatus) && lbHit) return "lb";

@@ -824,3 +824,12 @@ test("a PR merged after a compound ask leaves its named next-step choices outsta
   assert.equal(result.state, "needs-human");
   assert.deepEqual(result.ask.options, ["PostHog", "PEEC", "competitor ad libraries"]);
 });
+
+test("expired usage-limit errors clear infra-blocked while active limits stay blocked", () => {
+  const expired = makeThread({ error: { kind: "usage-limit", resetAt: ago(60 * MIN), text: "usage limit" } });
+  const active = makeThread({ error: { kind: "usage-limit", resetAt: new Date(NOW + 60 * MIN).toISOString(), text: "usage limit" } });
+  const noReset = makeThread({ error: { kind: "usage-limit", resetAt: null, text: "usage limit" } });
+  assert.notEqual(classify(expired, { pr: null }).state, "infra-blocked");
+  assert.equal(classify(active, { pr: null }).state, "infra-blocked");
+  assert.equal(classify(noReset, { pr: null }).state, "infra-blocked");
+});
