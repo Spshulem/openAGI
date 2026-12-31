@@ -25,6 +25,7 @@ const LABELS = {
   conductor: "Conductor chats",
   antigravity: "Antigravity chats",
   paseo: "Paseo chats",
+  workbench: "Workbench chats",
   github: "GitHub PRs",
   models: "Supervisor models",
   bb3: "BuildBot3",
@@ -273,7 +274,7 @@ function bannerFor(notLive, { scanStale, lastTickAt }) {
   const headline = scanStale
     ? `Needs You may be out of date: the Supervisor has not scanned since ${hhmm(lastTickAt) ?? "it started"}.`
     : notLive.length === 1
-      ? `${notLive[0].label} is ${notLive[0].status === "paused" ? "paused" : notLive[0].status}. Other sources are live.`
+      ? `${notLive[0].label} is ${notLive[0].status === "error" ? "unavailable" : notLive[0].status}. Other sources are live.`
       : `${notLive.length} sources are not live. Others keep updating.`;
   return {
     tone: scanStale || notLive.some((s) => s.status === "error" || s.status === "offline") ? "warning" : "notice",

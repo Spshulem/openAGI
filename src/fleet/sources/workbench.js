@@ -112,7 +112,7 @@ export async function listWorkbenchThreads(config, { client = null, now = Date.n
     anonKey: config?.workbench?.anonKey ?? undefined,
     authFile: config?.workbench?.authFile ?? undefined,
     liveAuthFile: config?.workbench?.liveAuthFile ?? undefined,
-    timeoutMs: config?.workbench?.timeoutMs ?? 15_000
+    timeoutMs: config?.workbench?.timeoutMs ?? 30_000
   });
   if (!wb.configured) return [];
   if (typeof wb.status === "function") {
@@ -136,12 +136,25 @@ export async function listWorkbenchThreads(config, { client = null, now = Date.n
 
   for (const ws of workspaces) {
     let listing;
+    const retryDelayMs = Math.max(0, Number(config?.workbench?.retryDelayMs ?? 500));
     try {
       listing = await wb.listSessions({ limit: 80, ...(ws.slug ? { workspace: ws.slug } : {}) });
     } catch (err) {
       if (isWorkbenchUnauthenticatedError(err)) return threads;
-      if (workspaces.length > 1) continue;
-      throw err;
+      const isTimeout = err?.status === 504 || /timed out/i.test(String(err?.message ?? ""));
+      if (isTimeout) {
+        if (retryDelayMs > 0) await new Promise((resolve) => setTimeout(resolve, retryDelayMs));
+        try {
+          listing = await wb.listSessions({ limit: 80, ...(ws.slug ? { workspace: ws.slug } : {}) });
+        } catch (retryErr) {
+          if (isWorkbenchUnauthenticatedError(retryErr)) return threads;
+          if (workspaces.length > 1) continue;
+          throw retryErr;
+        }
+      } else {
+        if (workspaces.length > 1) continue;
+        throw err;
+      }
     }
     const { dir, itemsById, prByItem, sessions, userId } = listing;
     const uniqueSessions = sessions.filter((s) => {
@@ -174,16 +187,22 @@ export async function listWorkbenchThreads(config, { client = null, now = Date.n
     if (recentIds.length) {
       try {
         if (wb._isServerTransport) {
-          const perSession = await Promise.all(
-            recentIds.map((sid) =>
-              wb.serverReq(`/sessions/${encodeURIComponent(sid)}/messages`, {
-                query: { kinds: "text,plan,card,page_edit,git,approval,decision", limit: 24 },
-                ...(ws.slug ? { workspace: ws.slug } : {})
-              })
-                .then((r) => ({ sid, rows: Array.isArray(r.data?.messages) ? r.data.messages : [] }))
-                .catch(() => ({ sid, rows: [] }))
-            )
-          );
+          const perSession = [];
+          const concurrency = 5;
+          for (let i = 0; i < recentIds.length; i += concurrency) {
+            const batch = recentIds.slice(i, i + concurrency);
+            const settled = await Promise.all(
+              batch.map((sid) =>
+                wb.serverReq(`/sessions/${encodeURIComponent(sid)}/messages`, {
+                  query: { kinds: "text,plan,card,page_edit,git,approval,decision", limit: 24 },
+                  ...(ws.slug ? { workspace: ws.slug } : {})
+                })
+                  .then((r) => ({ sid, rows: Array.isArray(r.data?.messages) ? r.data.messages : [] }))
+                  .catch(() => ({ sid, rows: [] }))
+              )
+            );
+            perSession.push(...settled);
+          }
           for (const { sid, rows } of perSession) {
             // Store newest-first in messagesBySession so the shared `.slice().reverse()` below renders oldest-first.
             messagesBySession.set(sid, rows.slice().reverse());
