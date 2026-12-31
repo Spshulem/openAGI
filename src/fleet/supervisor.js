@@ -14713,10 +14713,16 @@ Command preview: ${card.command ?? "(not supplied)"}`,
         Date.parse(item.updatedAt ?? "") || 0,
         Date.parse(item.createdAt ?? "") || 0
       );
+      const isAutoCapturedRequest = /^request:req_/i.test(String(item.dedupeKey ?? ""))
+        && !item.pinned
+        && !["high", "asap"].includes(item.urgency)
+        && !item.prRef
+        && !(Date.parse(item.deadlineAt) <= now);
       const isUnassignedStalled = Boolean(
         !item.blocker
         && item.state !== "snoozed"
         && realGoal
+        && !isAutoCapturedRequest
         && (!item.owner?.threadKey || item.owner?.kind === "unassigned")
         && lastProgressMs > 0
         && (now - lastProgressMs) >= stalledUnassignedMs

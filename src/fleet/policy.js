@@ -446,10 +446,36 @@ function providerAuthIntent(ctx) {
       }
     };
   }
-  const fingerprint = shortHash(`${providers.join(",")}|${model}`).slice(0, 8);
   const authOptions = canSwitchRecovery
     ? ["Switch model", "Try another provider", "Retry", "later"]
     : ["Retry", "later"];
+  const missingEnvMatch = /missing environment variable:\s*[`"']?([A-Z0-9_]+)[`"']?/i.exec(String(thread.error?.text ?? ""));
+  if (missingEnvMatch) {
+    const envVar = fact(missingEnvMatch[1], 64);
+    const fingerprint = shortHash(`env|${envVar}`).slice(0, 8);
+    return {
+      type: "ask",
+      reason: `missing environment variable (${envVar}); auto-resume held until it is set`,
+      question: {
+        ...question(
+          ctx,
+          `${ctx.facts.label}: missing ${envVar}. Fix and retry?`,
+          `${ctx.facts.label} stopped: missing required environment variable (${envVar}). Export it in the daemon or shell environment, then retry.`,
+          authOptions,
+          `provider-auth:${thread.key}:${fingerprint}`,
+          "infra"
+        ),
+        ...(canSwitchRecovery ? {
+          meta: {
+            errorKind: "provider-auth",
+            failedProvider: providers[0] || String(thread.meta?.provider ?? "").trim().toLowerCase(),
+            failedModel: model || String(thread.meta?.model ?? "").trim()
+          }
+        } : {})
+      }
+    };
+  }
+  const fingerprint = shortHash(`${providers.join(",")}|${model}`).slice(0, 8);
   return {
     type: "ask", reason: `provider auth missing${scope ? ` (${scope})` : ""}; auto-resume held until it is fixed`,
     question: {
