@@ -150,3 +150,66 @@ test("sessionOutcome drops >48h non-ask owner summaries even when prose mentions
   assert.ok(freshOutcome);
   assert.equal(freshOutcome.kind, "blocker");
 });
+
+test("withPaseo evicts an unhealthy pooled client before checkout based on getConnectionState", async (t) => {
+  t.after(async () => { await closePaseoPool(); });
+  let created = 0;
+  let state1 = "connected";
+  const closed = [];
+  const factory = () => {
+    const id = ++created;
+    return {
+      id,
+      async connect() {},
+      async close() { closed.push(id); },
+      getConnectionState() { return id === 1 ? state1 : { readyState: 1, status: "connected" }; }
+    };
+  };
+  const cfg = { paseo: { enabled: true, url: "ws://127.0.0.1:65433/ws", timeoutMs: 5000 } };
+
+  let seen = [];
+  await withPaseo(cfg, async (c) => { seen.push(c.id); }, factory, { pool: true });
+  state1 = "closing";
+  await withPaseo(cfg, async (c) => { seen.push(c.id); }, factory, { pool: true });
+  assert.deepEqual(seen, [1, 2]);
+  assert.deepEqual(closed, [1]);
+});
+
+test("withPaseo retries once on stale WebSocket error when retryOnStaleSocket is true and never retries writes", async (t) => {
+  t.after(async () => { await closePaseoPool(); });
+  let created = 0;
+  const closed = [];
+  const factory = () => {
+    const id = ++created;
+    return {
+      id,
+      async connect() {},
+      async close() { closed.push(id); }
+    };
+  };
+  const cfg = { paseo: { enabled: true, url: "ws://127.0.0.1:65434/ws", timeoutMs: 5000 } };
+
+  // Seed pool with client 1.
+  await withPaseo(cfg, async () => {}, factory, { pool: true });
+  const readAttempts = [];
+  const result = await withPaseo(cfg, async (c) => {
+    readAttempts.push(c.id);
+    if (c.id === 1) throw new Error("WebSocket not open (readyState=2)");
+    return "ok-from-fresh";
+  }, factory, { pool: true, retryOnStaleSocket: true });
+  assert.equal(result, "ok-from-fresh");
+  assert.deepEqual(readAttempts, [1, 2]);
+  assert.deepEqual(closed, [1]);
+
+  // Write callers (retryOnStaleSocket: false) evict the dead socket but never double-execute.
+  const writeAttempts = [];
+  await assert.rejects(
+    withPaseo(cfg, async (c) => {
+      writeAttempts.push(c.id);
+      throw new Error("WebSocket not open (readyState=2)");
+    }, factory, { pool: true, retryOnStaleSocket: false }),
+    /WebSocket not open/
+  );
+  assert.deepEqual(writeAttempts, [2]);
+  assert.deepEqual(closed, [1, 2]);
+});

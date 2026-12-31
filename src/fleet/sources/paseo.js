@@ -542,7 +542,22 @@ function schedulePaseoIdleClose(poolKey, entry) {
   entry.idleTimer.unref?.();
 }
 
-export async function withPaseo(config, operation, factory, { pool = !factory } = {}) {
+const STALE_PASEO_SOCKET_RE = /WebSocket not open|readyState=[23]|closed|socket|not connected|disconnect|broken pipe|ECONNRESET|timed out/i;
+
+function isPooledClientHealthy(client) {
+  if (typeof client?.getConnectionState !== "function") return true;
+  try {
+    const st = client.getConnectionState();
+    if (typeof st?.readyState === "number" && st.readyState !== 1) return false;
+    const val = typeof st === "string" ? st : String(st?.status ?? st?.state ?? "");
+    if (/^(?:closed|closing|disconnected|error|failed|idle)$/i.test(val.trim())) return false;
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export async function withPaseo(config, operation, factory, { pool = !factory, retryOnStaleSocket = false } = {}) {
   const settings = config.paseo ?? {};
   const url = new URL(settings.url ?? "ws://127.0.0.1:6767/ws");
   if (!["ws:", "wss:"].includes(url.protocol) || url.username || url.password) throw new Error("Invalid Paseo endpoint");
@@ -558,6 +573,7 @@ export async function withPaseo(config, operation, factory, { pool = !factory } 
   const scanStartedAt = Date.now();
   const poolKey = `${url.href}|${settings.password ?? ""}`;
   let pooledEntry = null;
+  let reusedPooled = false;
   let unpooledClient = null;
   let timer;
   const connectOnce = async () => {
@@ -572,13 +588,35 @@ export async function withPaseo(config, operation, factory, { pool = !factory } 
       throw err;
     }
   };
+  const invalidatePooled = (entry) => {
+    if (!entry) return;
+    if (PASEO_POOL.get(poolKey) === entry) PASEO_POOL.delete(poolKey);
+    if (entry.idleTimer) clearTimeout(entry.idleTimer);
+    try { Promise.resolve(entry.client?.close?.()).catch(() => {}); } catch { /* ignore */ }
+    entry.client = null;
+  };
+  const evictPooled = (entry) => {
+    if (!entry) return;
+    if (entry.active === 0) {
+      invalidatePooled(entry);
+    } else {
+      if (PASEO_POOL.get(poolKey) === entry) PASEO_POOL.delete(poolKey);
+      entry.stale = true;
+    }
+  };
   const acquirePooled = async () => {
     let entry = PASEO_POOL.get(poolKey);
     if (entry && entry.client) {
-      if (entry.idleTimer) { clearTimeout(entry.idleTimer); entry.idleTimer = null; }
-      entry.active += 1;
-      pooledEntry = entry;
-      return entry.client;
+      if (entry.stale || !isPooledClientHealthy(entry.client)) {
+        evictPooled(entry);
+        entry = null;
+      } else {
+        if (entry.idleTimer) { clearTimeout(entry.idleTimer); entry.idleTimer = null; }
+        entry.active += 1;
+        pooledEntry = entry;
+        reusedPooled = true;
+        return entry.client;
+      }
     }
     if (!entry) {
       entry = { client: null, connecting: null, active: 0, idleTimer: null, hostsCache: null, hostsCacheAt: 0, stale: false };
@@ -600,6 +638,7 @@ export async function withPaseo(config, operation, factory, { pool = !factory } 
     }
     entry.active += 1;
     pooledEntry = entry;
+    reusedPooled = false;
     try {
       return await entry.connecting;
     } catch (err) {
@@ -607,13 +646,6 @@ export async function withPaseo(config, operation, factory, { pool = !factory } 
       pooledEntry = null;
       throw err;
     }
-  };
-  const invalidatePooled = (entry) => {
-    if (!entry) return;
-    if (PASEO_POOL.get(poolKey) === entry) PASEO_POOL.delete(poolKey);
-    if (entry.idleTimer) clearTimeout(entry.idleTimer);
-    try { Promise.resolve(entry.client?.close?.()).catch(() => {}); } catch { /* ignore */ }
-    entry.client = null;
   };
   try {
     return await Promise.race([
@@ -633,15 +665,36 @@ export async function withPaseo(config, operation, factory, { pool = !factory } 
           connected = canPool ? await acquirePooled() : await connectOnce();
         }
         abort.signal.throwIfAborted();
+        const runOp = (client) => operation(client, abort.signal, {
+          startedAt: scanStartedAt,
+          timeoutMs: totalTimeoutMs,
+          markPoolStale: () => { if (canPool && pooledEntry) pooledEntry.stale = true; }
+        });
         try {
-          return await operation(connected, abort.signal, {
-            startedAt: scanStartedAt,
-            timeoutMs: totalTimeoutMs,
-            markPoolStale: () => { if (canPool && pooledEntry) pooledEntry.stale = true; }
-          });
+          return await runOp(connected);
         } catch (err) {
-          if (canPool && pooledEntry && /closed|socket|not connected|disconnect|broken pipe|ECONNRESET|timed out/i.test(String(err?.message ?? err))) {
-            invalidatePooled(pooledEntry);
+          if (canPool && pooledEntry && STALE_PASEO_SOCKET_RE.test(String(err?.message ?? err))) {
+            const wasReused = reusedPooled;
+            const failedEntry = pooledEntry;
+            failedEntry.active = Math.max(0, failedEntry.active - 1);
+            pooledEntry = null;
+            evictPooled(failedEntry);
+            const canRetry = wasReused
+              && retryOnStaleSocket
+              && !abort.signal.aborted
+              && (Date.now() - scanStartedAt) + 1500 < totalTimeoutMs;
+            if (canRetry) {
+              const fresh = await acquirePooled();
+              abort.signal.throwIfAborted();
+              try {
+                return await runOp(fresh);
+              } catch (retryErr) {
+                if (pooledEntry && STALE_PASEO_SOCKET_RE.test(String(retryErr?.message ?? retryErr))) {
+                  invalidatePooled(pooledEntry);
+                }
+                throw retryErr;
+              }
+            }
           }
           throw err;
         }
@@ -1301,7 +1354,7 @@ export function createPaseoSource({ factory, now: clock = null } = {}) {
         enumerable: false
       });
       return out;
-    }, factory);
+    }, factory, { pool: !factory, retryOnStaleSocket: true });
   };
 }
 
