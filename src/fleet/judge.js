@@ -57,7 +57,7 @@ const RESERVED_OPTIONS = new Set(["dismiss", "later"]);
 // The tool lockdown (codex features list) is read again when the codex
 // binary changes, and at least this often (a shim can update in place).
 const LOCKDOWN_RECHECK_MS = 30 * 60_000;
-const LOCKDOWN_PROBE_MS = 15_000;
+const LOCKDOWN_PROBE_MS = 30_000;
 
 export const JUDGE_SCHEMA = Object.freeze({
   type: "object",
@@ -591,6 +591,23 @@ export function createLockedCodexExec({ config, run = runCommand, env = process.
     }
   };
 
+  async function runLockdownProbe(args, options, began) {
+    const attempt = async (timeoutMs) => {
+      try {
+        return await run(bin, args, { ...options, timeoutMs, maxBytes: OUTPUT_MAX_BYTES });
+      } catch (error) {
+        return { code: null, stdout: "", stderr: "", error: error?.message ?? String(error) };
+      }
+    };
+    const firstTimeout = Math.min(LOCKDOWN_PROBE_MS, Math.max(1_000, options.timeoutMs - (now() - began)));
+    let res = await attempt(firstTimeout);
+    if (res?.timedOut && options.timeoutMs >= LOCKDOWN_PROBE_MS * 2) {
+      const remaining = options.timeoutMs - (now() - began);
+      if (remaining >= 5_000) res = await attempt(Math.min(LOCKDOWN_PROBE_MS, remaining));
+    }
+    return res;
+  }
+
   // Fail closed: codex skips a [features] key its version lacks, so the
   // call never runs on the config's say-so alone. codex features list, with
   // the call's own home and env, must show shell_tool there and off; read
@@ -600,12 +617,7 @@ export function createLockedCodexExec({ config, run = runCommand, env = process.
     if (lockedDown?.mark === mark && now() - lockedDown.at < LOCKDOWN_RECHECK_MS) return 0;
     const began = now();
     lockedDown = null;
-    let result;
-    try {
-      result = await run(bin, ["features", "list"], { ...options, timeoutMs: Math.min(LOCKDOWN_PROBE_MS, options.timeoutMs), maxBytes: OUTPUT_MAX_BYTES });
-    } catch (error) {
-      result = { code: null, stdout: "", stderr: "", error: error?.message ?? String(error) };
-    }
+    const result = await runLockdownProbe(["features", "list"], options, began);
     if (result?.timedOut || result?.error || result?.code !== 0) {
       throw new Error(`tool lockdown unconfirmed: features list ${result?.timedOut ? "timed out" : line(result?.error || lastLine(result?.stderr), 120) || `exit ${result?.code}`}`);
     }
@@ -623,12 +635,7 @@ export function createLockedCodexExec({ config, run = runCommand, env = process.
     // CODEX_HOME replaces only the user layer: a system or managed layer
     // (/etc/codex/config.toml) can still bring MCP servers, which are tools.
     // codex itself, with the call's home and env, must list none.
-    let mcp;
-    try {
-      mcp = await run(bin, ["mcp", "list", "--json"], { ...options, timeoutMs: Math.min(LOCKDOWN_PROBE_MS, options.timeoutMs), maxBytes: OUTPUT_MAX_BYTES });
-    } catch (error) {
-      mcp = { code: null, stdout: "", stderr: "", error: error?.message ?? String(error) };
-    }
+    const mcp = await runLockdownProbe(["mcp", "list", "--json"], options, began);
     if (mcp?.timedOut || mcp?.error || mcp?.code !== 0) {
       throw new Error(`tool lockdown unconfirmed: mcp list ${mcp?.timedOut ? "timed out" : line(mcp?.error || lastLine(mcp?.stderr), 120) || `exit ${mcp?.code}`}`);
     }

@@ -4,7 +4,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { resolveFleetConfig } from "../src/fleet/contracts.js";
-import { JUDGED_PLAYBOOKS, JUDGE_FEATURES_OFF, JUDGE_INSTRUCTIONS, JUDGE_SCHEMA, buildJudgePrompt, createNudgeJudge, parseFeaturesList, parseFirstJson, validateVerdict, judgeCodexConfig, codexModelProvider } from "../src/fleet/judge.js";
+import { JUDGED_PLAYBOOKS, JUDGE_FEATURES_OFF, JUDGE_INSTRUCTIONS, JUDGE_SCHEMA, buildJudgePrompt, createLockedCodexExec, createNudgeJudge, parseFeaturesList, parseFirstJson, validateVerdict, judgeCodexConfig, codexModelProvider } from "../src/fleet/judge.js";
 
 const NOW = Date.parse("2026-10-11T12:00:00.000Z");
 
@@ -533,4 +533,80 @@ test("Claude judge uses a tool-free ephemeral structured review with the request
   assert.ok(call.args.includes("--safe-mode"));
   assert.ok(call.args.includes("--no-session-persistence"));
   assert.equal(call.options.timeoutMs, 12000);
+});
+
+test("locked codex exec gives lockdown probes 30s and retries a single timeout on larger budgets", async (t) => {
+  const cfg = config(t);
+  const okFeatures = { code: 0, stdout: FEATURES, stderr: "", timedOut: false, error: null };
+  const okMcp = { code: 0, stdout: "[]", stderr: "", timedOut: false, error: null };
+  const timeout = { code: null, stdout: "", stderr: "", timedOut: true, error: null };
+
+  // Single transient timeout on features list retries once and succeeds.
+  {
+    const probes = [];
+    const exec = createLockedCodexExec({
+      config: cfg,
+      run: async (_bin, args, options) => {
+        if (args[0] === "features") {
+          probes.push({ kind: "features", timeoutMs: options.timeoutMs });
+          return probes.length === 1 ? timeout : okFeatures;
+        }
+        if (args[0] === "mcp") {
+          probes.push({ kind: "mcp", timeoutMs: options.timeoutMs });
+          return okMcp;
+        }
+        fs.writeFileSync(args[args.indexOf("-o") + 1], JSON.stringify({ ok: true }));
+        return { code: 0, stdout: "", stderr: "", timedOut: false, error: null };
+      }
+    });
+    const out = await exec({ prompt: "P", schema: { type: "object" }, model: "gpt-6-luna", timeoutMs: 120_000 });
+    assert.deepEqual(out, { ok: true });
+    assert.deepEqual(probes, [
+      { kind: "features", timeoutMs: 30_000 },
+      { kind: "features", timeoutMs: 30_000 },
+      { kind: "mcp", timeoutMs: 30_000 }
+    ]);
+  }
+
+  // Single transient timeout on mcp list retries once and succeeds.
+  {
+    const mcpProbes = [];
+    const exec = createLockedCodexExec({
+      config: cfg,
+      run: async (_bin, args, options) => {
+        if (args[0] === "features") return okFeatures;
+        if (args[0] === "mcp") {
+          mcpProbes.push(options.timeoutMs);
+          return mcpProbes.length === 1 ? timeout : okMcp;
+        }
+        fs.writeFileSync(args[args.indexOf("-o") + 1], JSON.stringify({ ok: true }));
+        return { code: 0, stdout: "", stderr: "", timedOut: false, error: null };
+      }
+    });
+    const out = await exec({ prompt: "P", schema: { type: "object" }, model: "gpt-6-luna", timeoutMs: 120_000 });
+    assert.deepEqual(out, { ok: true });
+    assert.deepEqual(mcpProbes, [30_000, 30_000]);
+  }
+
+  // Two consecutive timeouts still fail closed with zero exec calls.
+  for (const failing of ["features", "mcp"]) {
+    let probeCalls = 0;
+    let execCalls = 0;
+    const exec = createLockedCodexExec({
+      config: cfg,
+      run: async (_bin, args) => {
+        if (args[0] === failing) { probeCalls += 1; return timeout; }
+        if (args[0] === "features") return okFeatures;
+        if (args[0] === "mcp") return okMcp;
+        execCalls += 1;
+        return { code: 0, stdout: "", stderr: "", timedOut: false, error: null };
+      }
+    });
+    await assert.rejects(
+      exec({ prompt: "P", schema: { type: "object" }, model: "gpt-6-luna", timeoutMs: 120_000 }),
+      new RegExp(`lockdown unconfirmed: ${failing} list timed out`)
+    );
+    assert.equal(probeCalls, 2);
+    assert.equal(execCalls, 0);
+  }
 });

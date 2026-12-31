@@ -256,7 +256,7 @@ export const DEFAULT_RELAY_MODEL = "claude-haiku-4-5-20251001";
 // codex-lb (DEFAULT_REVIEW_CODEX_MODEL) when a provider is configured, and
 // on Claude when that call fails. OPENAGI_FLEET_REVIEW_PROVIDER=codex|claude
 // pins one.
-export const DEFAULT_REVIEW_MODEL = "claude-sonnet-5";
+export const DEFAULT_REVIEW_MODEL = "claude-sonnet-5-6";
 export const DEFAULT_REVIEW_CODEX_MODEL = "gpt-6-luna";
 // A private Responses call can include an upstream account failover. The
 // public binary predicate endpoint has a much shorter latency budget.
