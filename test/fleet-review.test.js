@@ -507,7 +507,7 @@ test("the review runs on gpt-6-luna through codex-lb, tool-free, when a provider
   const codexOut = { reviews: [{ id: "fq_a", decision: "close", category: "stale", reason: "PR merged", title: null, options: null, duplicateOf: null }, { id: "fq_b", decision: "keep", category: "live", reason: "blocked", title: "app #7: merge?", options: ["merge now", "wait"], duplicateOf: null }] };
   const { run, codex, claudeCalls } = reviewRun({ codexOut });
   const runModel = createReviewRunner({ config: codexConfig(t), run, env: { PATH: "/usr/bin", HOME: "/h", ANTHROPIC_API_KEY: "sk-ant-nope" } });
-  assert.deepEqual([runModel.provider, runModel.model, runModel.fallbackModel], ["codex", "gpt-6-luna", "claude-sonnet-5"]);
+  assert.deepEqual([runModel.provider, runModel.model, runModel.fallbackModel], ["codex", "gpt-6-luna", "claude-sonnet-5-6"]);
   const output = await runModel({ system: "SYS", prompt: "PROMPT", schema: REVIEW_SCHEMA });
   // Nulls dropped: the verdicts read as Claude's would.
   assert.deepEqual(output, { reviews: [{ id: "fq_a", decision: "close", category: "stale", reason: "PR merged" }, { id: "fq_b", decision: "keep", category: "live", reason: "blocked", title: "app #7: merge?", options: ["merge now", "wait"] }] });
@@ -556,14 +556,14 @@ test("a failed codex call falls back to Claude Sonnet and records which ran", as
     assert.equal(codex.length, 1);
     assert.equal(claudeCalls.length, 1);
     const flag = (name) => claudeCalls[0].args[claudeCalls[0].args.indexOf(name) + 1];
-    assert.equal(flag("--model"), "claude-sonnet-5");
+    assert.equal(flag("--model"), "claude-sonnet-5-6");
     assert.deepEqual(JSON.parse(flag("--json-schema")), REVIEW_SCHEMA, "Claude gets the review's own schema");
     assert.equal(claudeCalls[0].options.input, "PROMPT");
     assert.equal(runModel.lastRun.provider, "claude");
-    assert.equal(runModel.lastRun.model, "claude-sonnet-5");
+    assert.equal(runModel.lastRun.model, "claude-sonnet-5-6");
     assert.match(runModel.lastRun.fallbackReason, why);
     // Two requests started: the usage meter counts both.
-    assert.deepEqual(runModel.lastAttempts, [{ provider: "codex", model: "gpt-6-luna", ok: false }, { provider: "claude", model: "claude-sonnet-5", ok: true }]);
+    assert.deepEqual(runModel.lastAttempts, [{ provider: "codex", model: "gpt-6-luna", ok: false }, { provider: "claude", model: "claude-sonnet-5-6", ok: true }]);
   }
   // Both fail: one error naming both.
   const { run } = reviewRun({ codexResult: { ...OK, code: 1, stderr: "ERROR: lb down" }, claude: { ...OK, code: 1, stderr: "You are out of usage credits" } });
@@ -616,7 +616,7 @@ test("the provider: codex when codex-lb is configured, else Claude; OPENAGI_FLEE
   assert.deepEqual(runModel.lastRun, { provider: "claude", model: "claude-opus-5", fallbackReason: null });
   // No codex-lb here: Claude with the current default model.
   const plain = createReviewRunner({ config: codexConfig(t, { enabled: true }, { provider: false }), run, env: { PATH: "/usr/bin" } });
-  assert.deepEqual([plain.provider, plain.model], ["claude", "claude-sonnet-5"]);
+  assert.deepEqual([plain.provider, plain.model], ["claude", "claude-sonnet-5-6"]);
 });
 
 test("the review's schema and verdict contract include optional executive brief fields; the codex form makes optional fields nullable", async (t) => {
