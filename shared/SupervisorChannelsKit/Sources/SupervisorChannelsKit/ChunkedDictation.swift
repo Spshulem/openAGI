@@ -1,4 +1,4 @@
-#if (os(macOS) || os(iOS)) && canImport(Speech)
+#if (os(macOS) || os(iOS) || os(visionOS)) && canImport(Speech)
 @preconcurrency import AVFoundation
 @preconcurrency import Speech
 import Foundation
