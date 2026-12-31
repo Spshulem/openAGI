@@ -237,7 +237,15 @@ const DAY_MS = 24 * 60 * MIN;
 const IDLE_REPORT_DAILY_MAX = 2;
 
 function intentFor(ctx) {
-  const { classified } = ctx;
+  const { classified, thread, limits, now } = ctx;
+  if (classified.state !== "infra-blocked" && thread?.agentStatus === "error" && thread?.error?.kind === "usage-limit" && thread?.error?.resetAt) {
+    const resetMs = Date.parse(thread.error.resetAt);
+    if (Number.isFinite(resetMs)) {
+      const resumeAt = addMs(thread.error.resetAt, limits.sessionLimitGraceMs);
+      if (Date.parse(resumeAt) <= now) return nudge("resume", "usage-limit reset passed", { immediate: true });
+      return { type: "wait", notBefore: resumeAt, reason: `usage-limit until ${ctx.facts.reset}` };
+    }
+  }
   switch (classified.state) {
     case "infra-blocked": return infraIntent(ctx);
     case "waiting-ci": return waitingIntent(ctx);

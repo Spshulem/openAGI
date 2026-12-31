@@ -6,6 +6,7 @@ import test from "node:test";
 import { buildFreshness, labelFor, SourceHealth } from "../src/fleet/freshness.js";
 import { listWorkbenchThreads } from "../src/fleet/sources/workbench.js";
 import { decideThread } from "../src/fleet/policy.js";
+import { loadPlaybooks } from "../src/fleet/playbooks.js";
 import { FleetSupervisor } from "../src/fleet/supervisor.js";
 
 const NOW = Date.parse("2026-12-31T05:30:00.000Z");
@@ -113,6 +114,21 @@ test("syncWorkBlockers skips unpinned unassigned request:req_* snippets while ke
   reqRecord.updatedAt = new Date(NOW - 96 * 3600_000).toISOString();
   reqRecord.createdAt = new Date(NOW - 120 * 3600_000).toISOString();
 
+  const reqWithPrItem = sup.activeWork.trackWork({
+    dedupeKey: "request:req_stale_with_pr",
+    project: "DemoApp",
+    theme: "General",
+    goal: "check old merged PR",
+    prRef: "acme/demo#42",
+    state: "active",
+    pinned: false,
+    urgency: "normal"
+  }).item;
+  const reqWithPrRecord = sup.activeWork.state.items.find((it) => it.id === reqWithPrItem.id);
+  reqWithPrRecord.lastMeaningfulProgressAt = new Date(NOW - 96 * 3600_000).toISOString();
+  reqWithPrRecord.updatedAt = new Date(NOW - 96 * 3600_000).toISOString();
+  reqWithPrRecord.createdAt = new Date(NOW - 120 * 3600_000).toISOString();
+
   const recItem = sup.activeWork.trackWork({
     dedupeKey: "recovery-dec15:demo:real-goal",
     project: "DemoApp",
@@ -131,4 +147,24 @@ test("syncWorkBlockers skips unpinned unassigned request:req_* snippets while ke
   const openWbs = sup.store.openQuestions().filter((q) => q.kind === "work-blocker");
   assert.equal(openWbs.length, 1);
   assert.equal(openWbs[0].meta?.workId, recItem.id);
+});
+
+test("decideThread resumes agentStatus=error threads whose usage-limit resetAt has passed even when not infra-blocked", () => {
+  const expiredReset = new Date(NOW - 10 * 60_000).toISOString();
+  const thread = {
+    key: "antigravity:a1",
+    kind: "antigravity",
+    title: "Data room",
+    agentStatus: "error",
+    lastAgentAt: new Date(NOW - 20 * 60_000).toISOString(),
+    error: { kind: "usage-limit", text: "Individual quota reached.", resetAt: expiredReset }
+  };
+  const intent = decideThread(
+    { state: "stopped", reason: "agent stopped" },
+    thread,
+    { ledger: {}, playbooks: loadPlaybooks(), now: NOW, mode: "auto", config: {} }
+  );
+  assert.equal(intent.action, "nudge");
+  assert.equal(intent.playbook, "resume");
+  assert.match(intent.reason, /usage-limit reset passed/);
 });
