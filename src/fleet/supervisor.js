@@ -14716,7 +14716,6 @@ Command preview: ${card.command ?? "(not supplied)"}`,
       const isAutoCapturedRequest = /^request:req_/i.test(String(item.dedupeKey ?? ""))
         && !item.pinned
         && !["high", "asap"].includes(item.urgency)
-        && !item.prRef
         && !(Date.parse(item.deadlineAt) <= now);
       const isUnassignedStalled = Boolean(
         !item.blocker
