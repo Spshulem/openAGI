@@ -37,7 +37,7 @@ settings:
     # mobile/ios/Tests/CredentialsTests.swift and mobile/README.md's manual
     # checklist.
     #
-    # Supervisor push (APNs alerts + push-to-start Live Activities) needs a
+    # Supervisor push (APNs alerts) needs a
     # real Apple Developer Team: set DEVELOPMENT_TEAM, enable Push
     # Notifications on the com.spencershulem.openagi App ID, and sign with a profile.
     # The aps-environment entitlement below is declared unconditionally:
@@ -92,7 +92,6 @@ targets:
         NSBonjourServices: ["_openagi._tcp"]
         BGTaskSchedulerPermittedIdentifiers: [sh.openagi.refresh]
         UIBackgroundModes: [fetch, remote-notification]
-        NSSupportsLiveActivities: true
         # Self-hosted push relay; empty means https://push.openagi.sh.
         OpenAGIPushRelay: $(OPENAGI_PUSH_RELAY)
     entitlements:

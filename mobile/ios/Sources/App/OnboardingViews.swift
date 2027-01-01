@@ -301,7 +301,7 @@ struct StepByStepWelcomeView: View {
                             capabilityTile(icon: "checklist", title: "Requests Ledger", detail: "Track every handoff & confirm done")
                             capabilityTile(icon: "magnifyingglass", title: "Unified Cmd-K", detail: "Claude Code, Codex, Paseo, Antigravity")
                             capabilityTile(icon: "gauge.with.dots.needle.67percent", title: "Local + Load Balancer", detail: "Apple Intelligence, Ollama & quota pools")
-                            capabilityTile(icon: "waveform", title: "Voice, Watch & Duo", detail: "Live Activities & split-pane workspace")
+                            capabilityTile(icon: "waveform", title: "Voice, Watch & Duo", detail: "Push alerts & split-pane workspace")
                         }
                     }
 

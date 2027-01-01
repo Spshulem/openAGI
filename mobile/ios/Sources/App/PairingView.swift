@@ -218,7 +218,7 @@ struct PairingView: View {
                     readyHighlightRow(
                         icon: "rectangle.split.2x1",
                         title: "iPhone Duo, iPad & Apple Watch",
-                        detail: "Split-pane workspace, Lock Screen Live Activities & Watch quick decisions."
+                        detail: "Split-pane workspace, push alerts & Watch quick decisions."
                     )
                 }
 
@@ -227,7 +227,7 @@ struct PairingView: View {
                         Image(systemName: notificationStatus == .authorized ? "bell.badge.fill" : "bell.badge")
                             .font(.subheadline.weight(.semibold))
                             .foregroundStyle(notificationStatus == .authorized ? Theme.live : Theme.caution)
-                        Text("Needs You Alerts & Live Activities")
+                        Text("Needs You Alerts")
                             .font(.subheadline.weight(.semibold))
                             .foregroundStyle(Theme.ink)
                         Spacer()
@@ -240,7 +240,7 @@ struct PairingView: View {
                                 .background(Theme.live.opacity(0.14), in: Capsule())
                         }
                     }
-                    Text("Get notified when an agent needs your decision or a PR is ready to merge, with Live Activity updates on your Lock Screen.")
+                    Text("Get notified when an agent needs your decision or a PR is ready to merge.")
                         .font(.caption)
                         .foregroundStyle(Theme.muted)
                         .fixedSize(horizontal: false, vertical: true)

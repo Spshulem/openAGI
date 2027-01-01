@@ -150,12 +150,4 @@ final class PushEnvelopeTests: XCTestCase {
         XCTAssertTrue(replyable.canReply)
         XCTAssertThrowsError(try JSONDecoder().decode(SupervisorAlertPlaintext.self, from: Data(#"{"title":"x"}"#.utf8)))
     }
-
-    func testActivityAttributesKeepTheWireShape() throws {
-        let attributes = try JSONSerialization.jsonObject(with: JSONEncoder().encode(SupervisorActivityAttributes())) as? [String: String]
-        XCTAssertEqual(attributes, ["slot": "fleet"])
-        let state = try JSONSerialization.jsonObject(with: JSONEncoder().encode(SupervisorActivityAttributes.ContentState(sealed: "v1.a.b"))) as? [String: String]
-        XCTAssertEqual(state, ["sealed": "v1.a.b"])
-        XCTAssertEqual(String(describing: SupervisorActivityAttributes.self), "SupervisorActivityAttributes")
-    }
 }
