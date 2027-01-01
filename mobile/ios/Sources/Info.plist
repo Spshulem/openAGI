@@ -62,8 +62,6 @@
 	<string>OpenAGI uses your microphone when you tap Dictate to write a message, or start a voice conversation with your Supervisor. Voice audio goes to your paired OpenAGI hub, which uses OpenAI to understand and answer it.</string>
 	<key>NSSpeechRecognitionUsageDescription</key>
 	<string>OpenAGI transcribes your dictated messages on this iPhone. Audio is not sent to your agent or a cloud transcription service.</string>
-	<key>NSSupportsLiveActivities</key>
-	<true/>
 	<key>OpenAGIAppGroup</key>
 	<string>$(OPENAGI_APP_GROUP)</string>
 	<key>OpenAGIPushRelay</key>

@@ -114,11 +114,6 @@ final class AppModel {
             persistFleetSnapshot(state: latestFleetState, hierarchy: latestFleetHierarchy, fetchedAt: Date())
             // Widgets and complications show the same Needs You count the app does.
             publishSupervisorGlance()
-            if let latestFleetState, !credentials.isEmbedded {
-                Task { @MainActor in
-                    await PushRegistrar.shared.syncLocalLiveActivity(from: latestFleetState)
-                }
-            }
         }
     }
     var latestFleetHierarchy: FleetHierarchyResponse? = nil {

@@ -1,11 +1,10 @@
-import ActivityKit
 import SwiftUI
 import UIKit
 import UserNotifications
 
-/// The phone's notification contract is explicit and inspectable. Progress
-/// stays in the Live Activity; alerts are reserved for a real owner decision,
-/// an approval, a message or a verified outcome.
+/// The phone's notification contract is explicit and inspectable. Alerts are
+/// reserved for a real owner decision, an approval, a message or a verified
+/// outcome.
 struct NotificationSettingsView: View {
     @Environment(\.scenePhase) private var scenePhase
     @Environment(AppModel.self) private var model
@@ -14,11 +13,9 @@ struct NotificationSettingsView: View {
     @AppStorage(PushRegistrar.messagesEnabledKey) private var messagesEnabled = true
     @AppStorage(PushRegistrar.approvalsEnabledKey) private var approvalsEnabled = true
     @AppStorage(PushRegistrar.outcomesEnabledKey) private var outcomesEnabled = true
-    @AppStorage(PushRegistrar.activitiesEnabledKey) private var activitiesEnabled = true
     @AppStorage(PushRegistrar.previewsKey) private var previews = "full"
 
     @State private var authorization: UNAuthorizationStatus = .notDetermined
-    @State private var systemAllowsActivities = ActivityAuthorizationInfo().areActivitiesEnabled
     @State private var registration: PushRegistrationStatus?
     @State private var localStatus = PushRegistrar.localStatus()
     @State private var isLoading = false
@@ -80,23 +77,10 @@ struct NotificationSettingsView: View {
                     .onChange(of: approvalsEnabled) { _, _ in syncPreferences() }
                 Toggle("Verified outcome alerts", isOn: $outcomesEnabled)
                     .onChange(of: outcomesEnabled) { _, _ in syncPreferences() }
-                if !model.isOnPhone {
-                    Toggle("OpenAGI Live", isOn: systemAllowsActivities ? $activitiesEnabled : .constant(false))
-                        .disabled(!systemAllowsActivities)
-                        .accessibilityIdentifier("settings-live-activity")
-                        .onChange(of: activitiesEnabled) { _, _ in syncPreferences() }
-                }
             } header: {
                 Text("What can interrupt you")
             } footer: {
-                VStack(alignment: .leading, spacing: 6) {
-                    Text("Needs You and approval alerts offer actions. Message alerts open the conversation without showing chat text.")
-                    if !model.isOnPhone {
-                        Text(systemAllowsActivities
-                             ? "OpenAGI Live shows active sessions and CI on the Lock Screen and in the Dynamic Island."
-                             : "Turn on Live Activities in iOS Settings › Apps › OpenAGI to use OpenAGI Live.")
-                    }
-                }
+                Text("Needs You and approval alerts offer actions. Message alerts open the conversation without showing chat text.")
             }
 
             Section {
@@ -125,11 +109,6 @@ struct NotificationSettingsView: View {
         .navigationTitle("Notifications")
         .navigationBarTitleDisplayMode(.inline)
         .task(id: scenePhase) { if scenePhase == .active { await refresh() } }
-        .task {
-            for await enabled in ActivityAuthorizationInfo().activityEnablementUpdates {
-                systemAllowsActivities = enabled
-            }
-        }
     }
 
     private var statusRow: some View {
@@ -185,8 +164,7 @@ struct NotificationSettingsView: View {
             registration.questions ? "Needs You" : nil,
             registration.messages == true ? "messages" : nil,
             registration.approvals ? "approvals" : nil,
-            registration.outcomes ? "verified outcomes" : nil,
-            registration.activities && !registration.noLiveActivity ? "Live Activity" : "alerts only"
+            registration.outcomes ? "verified outcomes" : nil
         ].compactMap { $0 }
         return parts.isEmpty ? "No interrupting channels are enabled." : "Connected: " + parts.joined(separator: " · ")
     }
